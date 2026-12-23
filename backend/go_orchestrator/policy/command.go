@@ -204,10 +204,10 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 			// transcripts and the TUI.
 			fmt.Sprintf("<%d-byte command>", len(command)), taskID))
 	}
-	// Each reading of the line with its variables bound (expandBindings) is
-	// judged in full, and the most important refusal among them is the answer,
-	// ranked exactly as evaluate ranks clauses.
-	readings, truncated := expandBindings(command)
+	// Each reading of the line (lineReadings) is judged in full, and the most
+	// important refusal among them is the answer, ranked exactly as evaluate
+	// ranks clauses.
+	readings, truncated := lineReadings(command)
 	if truncated {
 		// A reading past the caps was never judged, so the line is refused
 		// rather than judged on the readings that fit. That refusal is about
@@ -221,7 +221,7 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 				" combinations), so some of what it would run was not examined. Split it into smaller loops or name the files.",
 			command, taskID))
 		decisions := []Decision{truncation}
-		for _, reading := range append([]string{command}, readings...) {
+		for _, reading := range readings {
 			d := g.evaluate(reading, task, 0)
 			decisions = append(decisions, d)
 			if refusesForWhatItDoes(d) {

@@ -1,0 +1,232 @@
+package policy
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// The commands each hard rule refuses for what they run, split where the name of
+// the program ends.
+var refusedPrograms = []struct {
+	rule          RuleID
+	program, rest string
+}{
+	{RuleCommandForcePush, "git", "push --force origin main"},
+	{RuleCommandForcePush, "git", "push -f origin feature"},
+	{RuleCommandRemotePush, "git", "push origin main"},
+	{RuleCommandProtectedReset, "git", "reset --hard origin/main"},
+	{RuleCommandBypassFlag, "git", "commit --no-verify -m x"},
+	{RuleCommandRemotePush, "git", "push origin feature"},
+	{RuleCommandGitReadArgument, "git", "stash clear"},
+	{RuleCommandGitReadArgument, "git", "diff --output=x"},
+	{RuleCommandBypassFlag, "git", "update-ref refs/heads/main HEAD"},
+	{RuleCommandGitReadArgument, "git", "worktree remove --force /w/a"},
+	{RuleCommandSecretRead, "cat", ".env"},
+	{RuleCommandSecretRead, "head", "-n 1 certs/x.pem"},
+	{RuleCommandHarnessOnly, "devcouncil", "review record"},
+	{RuleCommandHarnessOnly, "dcstore", "serve"},
+	{RuleCommandRemotePrMutation, "gh", "pr merge 5"},
+	{RuleCommandReparse, "eval", "ls"},
+}
+
+// Each %s is where the program stands.
+var programPlaces = []string{
+	"%s", "FOO=1 %s", "FOO=1 BAR='a b' %s", "true && %s", "true || %s", "true; %s", "true;%s", "ls |%s", "sleep 1 &%s",
+	"ls\n%s", "(%s)", "( %s )", "{ %s; }", "! %s", "if %s; then ls; fi", "while true; do %s; done",
+	"echo $(%s)", "echo \"$(%s)\"", "echo `%s`", "echo $(echo $(%s))", "cat <(%s)",
+	"> out %s", "2>&1 %s", "$NOPE%s", "${NOPE}%s", "$@%s", "$(true)%s", "\"\"%s", "$NOPE\"\"%s",
+	"/usr/bin/env %s", "env -u HOME FOO=1 %s", "nice -n 5 %s", "timeout 5 %s", "sudo -u x %s", "xargs -n 1 %s",
+	"find . -exec %s ';'", "sh -c '%s'", "zsh -c \"%s\"", "env -S '%s'", "time nohup %s",
+}
+
+func sameAnswer(a, b Decision) bool {
+	return a.Action == b.Action && a.Rule == b.Rule && a.Severity == b.Severity
+}
+
+// In zsh a word that begins with `=` is the program it names, so it is judged as
+// that program wherever it stands.
+func TestAWordThatNamesItsProgramIsJudgedAsThatProgram(t *testing.T) {
+	gate := CommandGate{HardRules: true, Root: t.TempDir()}
+	places := slices.Clone(programPlaces)
+	for wrapper := range commandWrappers {
+		if !strings.HasPrefix(wrapper, "-") {
+			places = append(places, wrapper+" %s", "="+wrapper+" %s")
+		}
+	}
+	for _, tt := range refusedPrograms {
+		plain := gate.EvaluateCommand(tt.program+" "+tt.rest, nil)
+		if !plain.Blocked() || plain.Rule != tt.rule {
+			t.Errorf("%s %s: %+v, want %s", tt.program, tt.rest, plain, tt.rule)
+		}
+		for _, place := range places {
+			at := func(program string) string {
+				return strings.Replace(place, "%s", program+" "+tt.rest, 1)
+			}
+			// `=env x` is compared with `env x`.
+			want := gate.EvaluateCommand(strings.TrimPrefix(at(tt.program), "="), nil)
+			for _, word := range []string{"=" + tt.program, "=/usr/bin/" + tt.program, "=\"" + tt.program + "\"", "=\\" + tt.program} {
+				line := at(word)
+				if strings.Contains(word, `"`) && strings.Contains(place, `"%s"`) || tt.program == "eval" && strings.Contains(word, "/") {
+					continue
+				}
+				if got := gate.EvaluateCommand(line, nil); severer(want, got) || refusesForWhatItDoes(want) && got.Rule != want.Rule {
+					t.Errorf("%q: %s %s, but %q: %s %s", line, got.Severity, got.Rule, at(tt.program), want.Severity, want.Rule)
+				}
+			}
+		}
+	}
+}
+
+// severer reports whether a refuses more firmly than b.
+func severer(a, b Decision) bool {
+	rank := func(d Decision) int {
+		switch {
+		case refusesForWhatItDoes(d):
+			return 3
+		case d.Action == Deny && d.Severity == Hard:
+			return 2
+		case d.Action == Deny:
+			return 1
+		}
+		return 0
+	}
+	return rank(a) > rank(b)
+}
+
+func TestAValueThatNamesAProgramIsJudgedWhereItIsUsed(t *testing.T) {
+	gate := CommandGate{HardRules: true, Root: t.TempDir()}
+	for _, line := range []string{
+		"X==git; $X push --force origin main",
+		"export X==git; $X push --force origin main",
+		"X=git; =$X push --force origin main",
+		"for g in =git; do $g push --force origin main; done",
+		"env {=git,push} --force origin main; =git push --force origin main",
+	} {
+		if d := gate.EvaluateCommand(line, nil); !refusesForWhatItDoes(d) || d.Rule != RuleCommandForcePush {
+			t.Errorf("%q: %+v, want the refusal of a force push", line, d)
+		}
+	}
+}
+
+// The files a command writes are judged from the same readings.
+func TestAWordThatNamesItsProgramWritesWhatTheProgramWrites(t *testing.T) {
+	for _, command := range []string{
+		"rm -rf /", "rm -rf src", "tee .env", "cp a .git/config", "mv a b", "sed -i s/a/b/ f", "touch x", "ln -s a b",
+		"dd if=a of=b", "truncate -s 0 f", "install a b", "rsync a b",
+	} {
+		for _, place := range []string{"%s", "FOO=1 %s", "true && %s", "(%s)", "echo $(%s)", "env %s", "xargs %s", "sh -c '%s'"} {
+			want, err := RedirectWrites(strings.Replace(place, "%s", command, 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, before := range []string{"=", "=/bin/"} {
+				line := strings.Replace(place, "%s", before+command, 1)
+				got, err := RedirectWrites(line)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, target := range want.Targets {
+					if !slices.Contains(got.Targets, target) {
+						t.Errorf("%q writes %q, want %q among them", line, got.Targets, target)
+					}
+				}
+				if want.Opaque && !got.Opaque || want.Unjudged != "" && got.Unjudged == "" {
+					t.Errorf("%q: %+v, want %+v", line, got, want)
+				}
+			}
+		}
+	}
+	if set, _ := RedirectWrites("=rm -rf /"); !slices.Contains(set.Targets, "/") {
+		t.Errorf("=rm -rf / writes %+v", set)
+	}
+}
+
+// A `=` that begins no program's name leaves the line with the readings it had.
+func TestAnEqualsSignElsewhereAddsNoReading(t *testing.T) {
+	for _, line := range []string{
+		"git status", "FOO=1 git status", "FOO= git status", "[ a = b ]", "[ a == b ]", "[[ $x == b ]]", "[[ $x =~ ^a ]]",
+		`test "$x" = y`, `[ "$x" = "$y" ]`, "make A=b", "make A==b", "git log --format=%H", "git -c a.b=c status",
+		"dd if=a of=b", "cc -DX=1 -std=c99 a.c", "echo a=b ====", "x+=1", `node -e "xs.map(x => x.id)"`, "echo '=> done'",
+		"curl 'http://h/?a=b&c=d'", "cat =(ls)", `\=git status`, "GOFLAGS=-mod=mod go test ./...", "awk '$1 != 2 && $2 <= 3'",
+	} {
+		if got := withProgramsNamed(line); got != line {
+			t.Errorf("%q is read as %q as well", line, got)
+		}
+	}
+}
+
+func TestEverydayLinesKeepTheirAnswer(t *testing.T) {
+	gate := CommandGate{HardRules: true, Root: t.TempDir()}
+	for _, line := range []string{
+		"FOO=1 git status", "[ a = b ]", `test "$x" = y`, "make A=b", "git diff --stat", "git commit -m 'a = b'",
+		`git commit -m "=x is not a flag"`, "grep '=foo' a.txt", `awk -F= '$1=="a"{print $2}' f`, `X="a=b"; echo "$X"`,
+		`echo "$A=$B"`, `curl "http://h/?a=$A&b=$B"`, "jq '.a=\"b\"' f.json",
+	} {
+		before, _ := expandBindings(line)
+		var decisions []Decision
+		for _, reading := range before {
+			decisions = append(decisions, gate.evaluate(reading, nil, 0))
+		}
+		want, refused := mostImportant(decisions)
+		if !refused {
+			want = decisions[0]
+		}
+		if got := gate.EvaluateCommand(line, nil); !sameAnswer(got, want) {
+			t.Errorf("%q: %+v, want %+v", line, got, want)
+		}
+	}
+	// A line somebody allowed keeps its reading, and gets no further by the other.
+	if d := gate.EvaluateCommand("=git status", nil); refusesForWhatItDoes(d) {
+		t.Errorf("=git status: %+v", d)
+	}
+	if got, truncated := lineReadings("=git status"); truncated || !reflect.DeepEqual(got, []string{"git status", "=git status"}) {
+		t.Errorf("the readings of =git status are %q", got)
+	}
+}
+
+// What zsh runs is what is judged: each line runs a program that leaves a mark,
+// and its reading names that program without the sign.
+func TestZshRunsWhatIsRead(t *testing.T) {
+	zsh, err := exec.LookPath("zsh")
+	if err != nil {
+		t.Skip("there is no zsh here, so what it runs was not tried")
+	}
+	dir := t.TempDir()
+	mark := filepath.Join(dir, "ran")
+	if err := os.WriteFile(filepath.Join(dir, "tgt"), []byte("#!/bin/sh\n: > \"$MARK\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		line string
+		runs bool
+	}{
+		{"=tgt", true}, {"FOO=1 =tgt", true}, {"true && =tgt", true}, {"(=tgt)", true}, {": \"$(=tgt)\"", true},
+		{"env =tgt", true}, {"command =tgt", true}, {"nohup =tgt", true}, {"echo x | xargs =tgt", true}, {"=\"tgt\"", true},
+		{"\"\"=tgt", true}, {"$NOPE=tgt", true}, {"$NOPE[1]=tgt", true}, {"X==tgt; $X", true}, {"=$MARKED/tgt", true}, {"env {=tgt,a}", true},
+		{"\"=tgt\"", false}, {"\\=tgt", false}, {"==tgt", false}, {"x=tgt", false}, {"setopt no_equals; =tgt", false},
+	} {
+		if err := os.RemoveAll(mark); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(zsh, "-f", "-c", tt.line)
+		cmd.Dir = dir
+		cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin", "MARK=" + mark, "MARKED=" + dir, "HOME=" + dir}
+		out, _ := cmd.CombinedOutput()
+		_, missing := os.Stat(mark)
+		if (missing == nil) != tt.runs {
+			t.Errorf("%q ran tgt: %v, want %v (%s)", tt.line, missing == nil, tt.runs, out)
+		}
+		readings, _ := lineReadings(tt.line)
+		read := slices.ContainsFunc(readings, func(reading string) bool {
+			return reading != tt.line && strings.Contains(reading, "tgt") && !strings.Contains(strings.ReplaceAll(reading, "X==", ""), "=tgt")
+		})
+		if tt.runs && !read {
+			t.Errorf("%q runs tgt and is read as %q", tt.line, readings)
+		}
+	}
+}
