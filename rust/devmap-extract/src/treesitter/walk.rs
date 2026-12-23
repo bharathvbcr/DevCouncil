@@ -8,8 +8,16 @@ pub(super) fn unparsed_extraction(
     engine: ExtractionEngine,
     parse_outcome: ParseOutcome,
 ) -> Extraction {
-    let wiring = extract_wiring_annotations(path, source);
+    let mut wiring = extract_wiring_annotations(path, source);
     let is_test_file = wiring.iter().any(|w| w.kind == WiringKind::TestFile);
+    // No declarations were read, so only a file-scoped directive can land.
+    let (inline_suppressions, suppression_warnings) =
+        crate::wiring::extract_inline_suppressions(path, lang, source, &[]);
+    wiring.extend(
+        inline_suppressions
+            .iter()
+            .map(crate::model::InlineSuppression::to_wiring_annotation),
+    );
     Extraction {
         file_path: path.to_string(),
         language: lang.to_string(),
@@ -40,7 +48,7 @@ pub(super) fn unparsed_extraction(
         calls: Vec::new(),
         exports: Vec::new(),
         references: Vec::new(),
-        diagnostics: Vec::new(),
+        diagnostics: suppression_warnings,
         routes: Vec::new(),
         wiring,
         go_package: None,
@@ -160,8 +168,18 @@ pub(super) fn unavailable_extraction(
     // dead-symbol sweep) and are skipped as `Contains` sources in the resolver,
     // so this widens what the graph can address without adding a single
     // dead-symbol candidate.
-    let wiring = extract_wiring_annotations(path, source);
+    let mut wiring = extract_wiring_annotations(path, source);
     let is_test_file = wiring.iter().any(|w| w.kind == WiringKind::TestFile);
+    // The line rules alone: no tree was built for this file. The scan's
+    // declarations carry real spans, so a directive attaches to them as it
+    // does to a parsed one.
+    let (inline_suppressions, suppression_warnings) =
+        crate::wiring::extract_inline_suppressions(path, lang, source, &scan.symbols);
+    wiring.extend(
+        inline_suppressions
+            .iter()
+            .map(crate::model::InlineSuppression::to_wiring_annotation),
+    );
     let mut symbols = Vec::with_capacity(scan.symbols.len() + 1);
     symbols.push(ExtractedSymbol {
         name: path.rsplit('/').next().unwrap_or(path).to_string(),
@@ -189,7 +207,7 @@ pub(super) fn unavailable_extraction(
             sym.is_test_scoped = true;
         }
     }
-    let mut diagnostics: Vec<String> = Vec::new();
+    let mut diagnostics: Vec<String> = suppression_warnings;
     if scan.truncated > 0 {
         // Reported, not silently dropped: the symbol list is a prefix, and a
         // consumer that reads it as complete would conclude the rest of the

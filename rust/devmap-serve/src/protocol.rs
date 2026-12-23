@@ -787,6 +787,24 @@ pub enum IpcCommand {
         since: Option<String>,
         #[serde(default)]
         delta: bool,
+        /// Hide the findings an inline `devmap: allow(...)` directive or an
+        /// allowlist rule waives, and report how many were hidden. Off by
+        /// default: every finding is returned.
+        #[serde(default)]
+        apply_suppressions: bool,
+        /// Allowlist to read instead of `.devmap/suppressions.toml`:
+        /// repository-relative, or absolute under the indexed root. Implies
+        /// `apply_suppressions`.
+        #[serde(default)]
+        suppressions_path: Option<String>,
+        /// List the hidden findings with their reasons. Implies
+        /// `apply_suppressions`.
+        #[serde(default)]
+        include_suppressed: bool,
+        /// Report expired suppressions and, on an un-narrowed query, the ones
+        /// that match no finding. Implies `apply_suppressions`.
+        #[serde(default)]
+        audit_suppressions: bool,
     },
     /// Whole-repository token-budgeted PageRank symbol map.
     RepoMap {
@@ -1064,6 +1082,24 @@ pub enum IpcCommand {
         since: Option<String>,
         #[serde(default)]
         delta: bool,
+        /// Hide the findings an inline `devmap: allow(...)` directive or an
+        /// allowlist rule waives, and report how many were hidden. Off by
+        /// default: every finding is returned.
+        #[serde(default)]
+        apply_suppressions: bool,
+        /// Allowlist to read instead of `.devmap/suppressions.toml`:
+        /// repository-relative, or absolute under the indexed root. Implies
+        /// `apply_suppressions`.
+        #[serde(default)]
+        suppressions_path: Option<String>,
+        /// List the hidden findings with their reasons. Implies
+        /// `apply_suppressions`.
+        #[serde(default)]
+        include_suppressed: bool,
+        /// Report expired suppressions and, on an un-narrowed query, the ones
+        /// that match no finding. Implies `apply_suppressions`.
+        #[serde(default)]
+        audit_suppressions: bool,
     },
     /// Ephemeral credential handoff from Waylode's AccountService over the
     /// local domain socket. Secrets are held strictly in memory inside
@@ -1109,6 +1145,24 @@ pub enum IpcCommand {
         /// Whether to include test paths in the bloat report (default: false).
         #[serde(default)]
         include_tests: bool,
+        /// Hide the findings an inline `devmap: allow(...)` directive or an
+        /// allowlist rule waives, and report how many were hidden. Off by
+        /// default: every finding is returned.
+        #[serde(default)]
+        apply_suppressions: bool,
+        /// Allowlist to read instead of `.devmap/suppressions.toml`:
+        /// repository-relative, or absolute under the indexed root. Implies
+        /// `apply_suppressions`.
+        #[serde(default)]
+        suppressions_path: Option<String>,
+        /// List the hidden findings with their reasons. Implies
+        /// `apply_suppressions`.
+        #[serde(default)]
+        include_suppressed: bool,
+        /// Report expired suppressions and, on an un-narrowed query, the ones
+        /// that match no finding. Implies `apply_suppressions`.
+        #[serde(default)]
+        audit_suppressions: bool,
     },
     /// Hardened graph intelligence: god nodes, circular imports, and churn hotspots.
     Intel {
@@ -1175,6 +1229,25 @@ pub enum IpcCommand {
         /// Snapshot-only flag: skip git-log churn computation.
         #[serde(default)]
         no_churn: bool,
+        /// Hide the findings an inline `devmap: allow(...)` directive or an
+        /// allowlist rule waives, and report how many were hidden. Off by
+        /// default: every finding is returned. Rejected for `graph_health`,
+        /// as the three after it are.
+        #[serde(default)]
+        apply_suppressions: bool,
+        /// Allowlist to read instead of `.devmap/suppressions.toml`:
+        /// repository-relative, or absolute under the indexed root. Implies
+        /// `apply_suppressions`.
+        #[serde(default)]
+        suppressions_path: Option<String>,
+        /// List the hidden findings with their reasons. Implies
+        /// `apply_suppressions`.
+        #[serde(default)]
+        include_suppressed: bool,
+        /// Report expired suppressions and, on an un-narrowed query, the ones
+        /// that match no finding. Implies `apply_suppressions`.
+        #[serde(default)]
+        audit_suppressions: bool,
     },
     /// Compare two branches or worktree paths for hunk-scoped direct and
     /// 1-hop caller/callee semantic conflicts against the shared base CSR graph.
@@ -1498,6 +1571,53 @@ fn check_workspace_rows(limit: u32) -> Result<(), String> {
         return Err(format!("limit must be between 1 and {max}, got {limit}"));
     }
     Ok(())
+}
+
+/// Refuse an explicit allowlist path the engine would refuse anyway, before
+/// a store is opened for it: empty, oversized, or reaching out of the
+/// repository with `..`. What the path resolves to is checked where it is
+/// read, against the indexed root.
+fn validate_suppressions_path(tool: &str, path: Option<&str>) -> Result<(), String> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    if path.trim().is_empty() {
+        return Err(format!("{tool} `suppressions_path` must not be empty"));
+    }
+    if path.len() > MAX_QUERY_BYTES {
+        return Err(format!(
+            "{tool} `suppressions_path` exceeds {MAX_QUERY_BYTES} bytes"
+        ));
+    }
+    if path.contains('\0') {
+        return Err(format!(
+            "{tool} `suppressions_path` must not contain a NUL byte"
+        ));
+    }
+    if path.split(['/', '\\']).any(|component| component == "..") {
+        return Err(format!(
+            "{tool} `suppressions_path` must not contain a `..` component; name a file inside \
+             the repository"
+        ));
+    }
+    Ok(())
+}
+
+/// The suppression a `dead`, `clones`, `bloat` or `diagnostics` request asked
+/// for. All four fields default to off on the wire, and a request that sets
+/// none of them gets every finding.
+fn suppression_options(
+    apply: bool,
+    suppressions_path: Option<&str>,
+    include_suppressed: bool,
+    audit_suppressions: bool,
+) -> devmap_query::SuppressionOptions<'_> {
+    devmap_query::SuppressionOptions {
+        apply,
+        suppressions_path,
+        include_suppressed,
+        audit_suppressions,
+    }
 }
 
 pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
@@ -1990,8 +2110,10 @@ trace or pass a symbol name, file path, or `file::symbol`"
             min_confidence,
             since,
             delta,
+            suppressions_path,
             ..
         } => {
+            validate_suppressions_path("dead", suppressions_path.as_deref())?;
             if *delta && since.is_none() {
                 return Err("dead `delta: true` requires `since`".to_string());
             }
@@ -2161,8 +2283,10 @@ trace or pass a symbol name, file path, or `file::symbol`"
             granularity,
             since,
             delta,
+            suppressions_path,
             ..
         } => {
+            validate_suppressions_path("clones", suppressions_path.as_deref())?;
             if *delta && since.is_none() {
                 return Err("clones `delta: true` requires `since`".to_string());
             }
@@ -2253,7 +2377,12 @@ trace or pass a symbol name, file path, or `file::symbol`"
             min_bytes,
             path,
             include_tests: _,
+            apply_suppressions: _,
+            suppressions_path,
+            include_suppressed: _,
+            audit_suppressions: _,
         } => {
+            validate_suppressions_path("bloat", suppressions_path.as_deref())?;
             if *min_nodes == Some(0) {
                 return Err("min_nodes must be at least 1".to_string());
             }
@@ -2304,7 +2433,12 @@ trace or pass a symbol name, file path, or `file::symbol`"
             since,
             delta,
             no_churn,
+            apply_suppressions,
+            suppressions_path,
+            include_suppressed,
+            audit_suppressions,
         } => {
+            validate_suppressions_path("diagnostics", suppressions_path.as_deref())?;
             if let Some(raw) = kind.as_deref() {
                 if devmap_query::parse_clone_kind(raw).is_some() {
                     return Err(format!(
@@ -2414,6 +2548,22 @@ trace or pass a symbol name, file path, or `file::symbol`"
                     }
                     if *no_churn {
                         rejected.push("no_churn");
+                    }
+                    // The graph-health panels are read from `code_graph.json`
+                    // and hold no suppressible finding. Accepting these and
+                    // doing nothing would let a caller believe its allowlist
+                    // had been applied, or audited, by a check that read none.
+                    if *apply_suppressions {
+                        rejected.push("apply_suppressions");
+                    }
+                    if suppressions_path.is_some() {
+                        rejected.push("suppressions_path");
+                    }
+                    if *include_suppressed {
+                        rejected.push("include_suppressed");
+                    }
+                    if *audit_suppressions {
+                        rejected.push("audit_suppressions");
                     }
                     if !rejected.is_empty() {
                         return Err(format!(
@@ -3796,6 +3946,10 @@ pub(crate) fn dispatch_with_stacked(
             min_confidence,
             since,
             delta,
+            apply_suppressions,
+            suppressions_path,
+            include_suppressed,
+            audit_suppressions,
         } => {
             let filter = devmap_query::NameQueryFilter::new(&paths, &languages, &kinds)
                 .map_err(anyhow::Error::msg)?;
@@ -3805,8 +3959,14 @@ pub(crate) fn dispatch_with_stacked(
                 since: since.as_deref(),
                 delta,
             };
+            let suppress = suppression_options(
+                apply_suppressions,
+                suppressions_path.as_deref(),
+                include_suppressed,
+                audit_suppressions,
+            );
             Ok(serde_json::to_value(
-                engine.dead_symbols_with_options(budget, &options)?,
+                engine.dead_symbols_suppressed(budget, &options, &suppress)?,
             )?)
         }
         IpcCommand::Skeleton { file, budget } => {
@@ -4210,6 +4370,10 @@ pub(crate) fn dispatch_with_stacked(
             granularity,
             since,
             delta,
+            apply_suppressions,
+            suppressions_path,
+            include_suppressed,
+            audit_suppressions,
         } => {
             let wanted = clone_kind.as_deref().and_then(devmap_query::parse_clone_kind);
             let gran = granularity
@@ -4234,8 +4398,14 @@ pub(crate) fn dispatch_with_stacked(
                 since: since.as_deref(),
                 delta,
             };
+            let suppress = suppression_options(
+                apply_suppressions,
+                suppressions_path.as_deref(),
+                include_suppressed,
+                audit_suppressions,
+            );
             Ok(serde_json::to_value(
-                engine.clones_with_options(budget, &options)?,
+                engine.clones_suppressed(budget, &options, &suppress)?,
             )?)
         }
         IpcCommand::CacheSyncConfig { .. } => {
@@ -4263,12 +4433,22 @@ pub(crate) fn dispatch_with_stacked(
             min_bytes,
             path,
             include_tests,
-        } => Ok(serde_json::to_value(engine.bloat(
+            apply_suppressions,
+            suppressions_path,
+            include_suppressed,
+            audit_suppressions,
+        } => Ok(serde_json::to_value(engine.bloat_suppressed(
             budget,
             min_nodes,
             min_bytes,
             path.as_deref(),
             include_tests,
+            &suppression_options(
+                apply_suppressions,
+                suppressions_path.as_deref(),
+                include_suppressed,
+                audit_suppressions,
+            ),
         )?)?),
         IpcCommand::Intel {
             budget,
@@ -4302,8 +4482,18 @@ pub(crate) fn dispatch_with_stacked(
             since,
             delta,
             no_churn,
+            apply_suppressions,
+            suppressions_path,
+            include_suppressed,
+            audit_suppressions,
         } => match check.as_str() {
             "dead_symbols" => {
+                let suppress = suppression_options(
+                    apply_suppressions,
+                    suppressions_path.as_deref(),
+                    include_suppressed,
+                    audit_suppressions,
+                );
                 let mut all_paths = paths;
                 if let Some(p) = path {
                     all_paths.push(p);
@@ -4322,14 +4512,21 @@ pub(crate) fn dispatch_with_stacked(
                     since: since.as_deref(),
                     delta,
                 };
-                let mut payload =
-                    serde_json::to_value(engine.dead_symbols_with_options(budget, &options)?)?;
+                let mut payload = serde_json::to_value(
+                    engine.dead_symbols_suppressed(budget, &options, &suppress)?,
+                )?;
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("check".to_string(), json!("dead_symbols"));
                 }
                 Ok(payload)
             }
             "clones" => {
+                let suppress = suppression_options(
+                    apply_suppressions,
+                    suppressions_path.as_deref(),
+                    include_suppressed,
+                    audit_suppressions,
+                );
                 let wanted = clone_kind.as_deref().and_then(devmap_query::parse_clone_kind);
                 let gran = granularity
                     .as_deref()
@@ -4354,7 +4551,7 @@ pub(crate) fn dispatch_with_stacked(
                     delta,
                 };
                 let mut payload =
-                    serde_json::to_value(engine.clones_with_options(budget, &options)?)?;
+                    serde_json::to_value(engine.clones_suppressed(budget, &options, &suppress)?)?;
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("check".to_string(), json!("clones"));
                 }
@@ -4362,6 +4559,12 @@ pub(crate) fn dispatch_with_stacked(
             }
             "graph_health" => load_graph_health_from_store(store, stacked, budget),
             "snapshot" => {
+                let suppress = suppression_options(
+                    apply_suppressions,
+                    suppressions_path.as_deref(),
+                    include_suppressed,
+                    audit_suppressions,
+                );
                 let mut all_paths = paths;
                 if let Some(p) = path {
                     all_paths.push(p);
@@ -4394,7 +4597,7 @@ pub(crate) fn dispatch_with_stacked(
                         .unwrap_or(devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY),
                     granularity: gran,
                 };
-                let report = engine.diagnostics_with_options(budget, &options)?;
+                let report = engine.diagnostics_suppressed(budget, &options, &suppress)?;
                 let mut payload = serde_json::to_value(report)?;
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("check".to_string(), json!("snapshot"));
@@ -9214,6 +9417,10 @@ mod workspace_socket_tests {
                     since: None,
                     delta: false,
                     no_churn: false,
+                    apply_suppressions: false,
+                    suppressions_path: None,
+                    include_suppressed: false,
+                    audit_suppressions: false,
                 },
             },
             &devmap_query::Cancel::new(),
@@ -9417,6 +9624,10 @@ mod workspace_socket_tests {
                 since: None,
                 delta: false,
                 no_churn: false,
+                apply_suppressions: false,
+                suppressions_path: None,
+                include_suppressed: false,
+                audit_suppressions: false,
             },
         };
 

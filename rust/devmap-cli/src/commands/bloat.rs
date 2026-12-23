@@ -2,8 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_honesty_summary, emit_text_footer, emit_truncation, emit_unavailable, open_for_read,
-    ReadStore, TextFooter, WIDEN_BUDGET,
+    emit_honesty_summary, emit_suppressions, emit_text_footer, emit_truncation, emit_unavailable,
+    open_for_read, ReadStore, SuppressionArgs, TextFooter, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -23,6 +23,8 @@ pub(crate) struct Args {
     /// Include test files and symbols in the bloat report.
     #[arg(long, default_value_t = false)]
     pub(crate) include_tests: bool,
+    #[command(flatten)]
+    pub(crate) suppression: SuppressionArgs,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -32,14 +34,16 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         min_bytes,
         path,
         include_tests,
+        suppression,
     } = args;
     let store = open_for_read(cli)?;
-    let report = store.engine().bloat(
+    let report = store.engine().bloat_suppressed(
         *budget,
         *min_nodes,
         *min_bytes,
         path.as_deref(),
         *include_tests,
+        &suppression.options(),
     )?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
@@ -119,6 +123,7 @@ fn emit_bloat(
             Some(WIDEN_BUDGET),
         );
     }
+    emit_suppressions(report.suppressions.as_ref());
     if !report.churn_computed {
         outln!(
             "churn: unavailable ({}) — scored by size and coupling only",
