@@ -676,6 +676,12 @@ func TestPrivatePRQuotaAndTierDeniedFailClosed(t *testing.T) {
 			payload:        `{"error":"internal"}`,
 			wantConclusion: "failure",
 		},
+		{
+			name:           "malformed_200_fail_closed",
+			status:         http.StatusOK,
+			payload:        `{"allowed":true,"repos_used":"3"}`,
+			wantConclusion: "failure",
+		},
 	}
 
 	for i, tc := range cases {
