@@ -26,6 +26,9 @@ const (
 	recordsUnread      = "The repository's records of its worktrees could not be read, so what a repair changes was not checked."
 	repairFollows      = "A repair rewrites every worktree this repository has a record of, and the `.git` of one of those folders is a link: "
 	repairTakes        = "A repair rewrites every worktree this repository has a record of, and one of those folders is now another worktree: "
+	repairUnread       = "A repair rewrites every worktree this repository has a record of, and the `.git` file of one of those folders could not be read: "
+	repairUnclaimed    = "A repair rewrites every worktree this repository has a record of, and the `.git` file of one of those folders leads to a repository that is not there any more, which may be somebody else's: "
+	repairStale        = "The `.git` file of this folder leads to a repository that is not there any more, and nothing shows that it was this one."
 )
 
 // commonGitDirectory is the git directory root's worktrees share. ok is false
@@ -51,9 +54,9 @@ func (r *hostRequest) moveSourceRefusal(path string) string {
 	return ""
 }
 
-// repairRefusal is why path is not repaired, or "". It reads the folder's `.git`
-// file as git does: one that leads to a git directory names its record, and of
-// one that leads nowhere only the record's name counts.
+// repairRefusal is why path is not repaired, or "". Git takes the record that
+// has the name the folder's `.git` file ends in, whichever repository the file
+// leads to, so here it has to lead to that very record, or to have led there.
 func (r *hostRequest) repairRefusal(path string) string {
 	records, ok := r.worktreeRecords()
 	if !ok {
@@ -64,7 +67,8 @@ func (r *hostRequest) repairRefusal(path string) string {
 		return notRepairable
 	}
 	record := filepath.Join(records, filepath.Base(target))
-	if isGitDirectory(target) && !sameFile(target, record) {
+	leadsHere := sameFile(target, record)
+	if !leadsHere && isGitDirectory(target) {
 		return repairsAnother
 	}
 	holder, ok := recordedWorktree(record)
@@ -74,12 +78,18 @@ func (r *hostRequest) repairRefusal(path string) string {
 	if current, ok := gitFileTarget(holder); ok && sameFile(current, record) && !sameFile(holder, path) {
 		return repairReplaces
 	}
+	if !leadsHere && !onceLedTo(path, holder, record) {
+		return repairStale
+	}
 	return ""
 }
 
 // evaluateRecordedWorktrees asks about the worktrees a repair rewrites without
-// being given them. One whose `.git` file is in order is left alone, and one
-// that is not there is skipped.
+// being given them. One whose `.git` file is in order is left alone, one that is
+// not there is skipped, and one without the file gets it back. A file that leads
+// anywhere else is somebody's, or was: nothing on disk tells a repository that
+// was moved from another one that was. With no path git also repairs the folder
+// it runs in, so a root that is a linked worktree is asked about like one named.
 func (g FileGate) evaluateRecordedWorktrees(path HostPath, task *dc.Task, taskID string) Decision {
 	refuse := func(reason string) Decision {
 		return g.noteHardRules(deny(RuleRestrictedPath, reason, path.Path, taskID))
@@ -87,6 +97,11 @@ func (g FileGate) evaluateRecordedWorktrees(path HostPath, task *dc.Task, taskID
 	records, ok := path.request.worktreeRecords()
 	if !ok {
 		return refuse(recordsUnread)
+	}
+	if info, err := os.Lstat(filepath.Join(path.request.root, ".git")); err == nil && !info.IsDir() {
+		if why := path.request.repairRefusal(path.request.root); why != "" {
+			return refuse(why)
+		}
 	}
 	entries, err := os.ReadDir(records)
 	if err != nil && !isMissingPathErr(err) {
@@ -107,14 +122,24 @@ func (g FileGate) evaluateRecordedWorktrees(path HostPath, task *dc.Task, taskID
 		if _, err := os.Stat(folder); isMissingPathErr(err) {
 			continue
 		}
-		if info, err := os.Lstat(filepath.Join(folder, ".git")); err == nil && safefile.IsReparsePoint(info) {
+		switch info, err := os.Lstat(filepath.Join(folder, ".git")); {
+		case isMissingPathErr(err):
+		case err != nil:
+			return refuse(repairUnread + folder)
+		case safefile.IsReparsePoint(info):
 			return refuse(repairFollows + folder)
-		}
-		if target, ok := gitFileTarget(folder); ok && isGitDirectory(target) {
+		case !info.IsDir():
+			target, ok := gitFileTarget(folder)
+			if !ok {
+				return refuse(repairUnread + folder)
+			}
 			if sameFile(target, record) {
 				continue
 			}
-			return refuse(repairTakes + folder)
+			if isGitDirectory(target) {
+				return refuse(repairTakes + folder)
+			}
+			return refuse(repairUnclaimed + folder)
 		}
 		place, ok := path.request.locate(folder)
 		if !ok {
@@ -144,10 +169,55 @@ func recordedWorktree(record string) (folder string, ok bool) {
 	return filepath.Dir(named), ok && filepath.Base(named) == ".git"
 }
 
+// onceLedTo reports whether the `.git` file of the worktree at path, which leads
+// nowhere now, led to record before something was moved. holder is where record
+// says the worktree is. Two moves leave a proof:
+//
+//   - The worktree alone, with a relative file: read from holder it leads to
+//     record. (An absolute one still leads there from anywhere.)
+//   - The repository together with the worktree, in a folder that holds both:
+//     the file and the record name their old places, and what became of the
+//     worktree's, done to the repository's, gives this repository.
+//
+// A repository moved without its worktree leaves none.
+func onceLedTo(path, holder, record string) bool {
+	named, ok := gitFileText(path)
+	if !ok {
+		return false
+	}
+	if !filepath.IsAbs(filepath.FromSlash(normalizeSlashes(named))) {
+		from, ok := resolveMetadataTarget(holder, named)
+		return ok && sameFile(from, record)
+	}
+	oldCommon, name, ok := extractStaleWorktreeAdmin(named)
+	if !ok || name != filepath.Base(record) {
+		return false
+	}
+	place, err := safefile.ResolvePath(path)
+	if err != nil {
+		return false
+	}
+	from, to := holder, place
+	for filepath.Base(from) == filepath.Base(to) && filepath.Dir(from) != from && filepath.Dir(to) != to {
+		from, to = filepath.Dir(from), filepath.Dir(to)
+	}
+	inside, err := filepath.Rel(from, oldCommon)
+	return err == nil && filepath.IsLocal(inside) && filepath.Join(to, inside) == filepath.Dir(filepath.Dir(record))
+}
+
 // gitFileTarget is where the `.git` file of the checkout at dir leads, there or
 // not. ok is false when there is no such file; a `.git` that is a link or a
 // folder is none.
 func gitFileTarget(dir string) (target string, ok bool) {
+	named, ok := gitFileText(dir)
+	if !ok {
+		return "", false
+	}
+	return resolveMetadataTarget(dir, named)
+}
+
+// gitFileText is what the `.git` file of the checkout at dir names.
+func gitFileText(dir string) (named string, ok bool) {
 	file := filepath.Join(dir, ".git")
 	info, err := os.Lstat(file)
 	if err != nil || !info.Mode().IsRegular() || safefile.IsReparsePoint(info) {
@@ -157,11 +227,7 @@ func gitFileTarget(dir string) (target string, ok bool) {
 	if !ok {
 		return "", false
 	}
-	named, ok := strings.CutPrefix(raw, "gitdir: ")
-	if !ok {
-		return "", false
-	}
-	return resolveMetadataTarget(dir, named)
+	return strings.CutPrefix(raw, "gitdir: ")
 }
 
 // sameFile reports whether a and b are there and the same file.

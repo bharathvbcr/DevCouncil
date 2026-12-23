@@ -160,13 +160,81 @@ func TestAWorktreeMovedByHandMayBeRepaired(t *testing.T) {
 	allowedHost(t, r.main, repair(byHand))
 	allowedHost(t, byHand, repair())
 
-	// The repository moved too, so the folder's own pointer leads nowhere.
+	// A repository that moved without its worktree leaves a `.git` file that
+	// says no more than another repository's would.
 	main := filepath.Join(filepath.Dir(r.main), "repo-2")
 	mustRename(t, r.main, main)
-	allowedHost(t, main, repair(byHand))
-	allowedHost(t, main, repair())
-	gitIn(t, main, repair(byHand)[1:]...)
+	refusedBecause(t, main, repair(byHand), repairStale)
+	refusedBecause(t, main, repair(), repairUnclaimed)
+}
+
+// Waylode makes worktrees with relative links, and one that is moved to a folder
+// of another depth has a `.git` file that leads nowhere.
+func TestAWorktreeWithRelativeLinksMovedByHandMayBeRepaired(t *testing.T) {
+	r := newVerifyRepo(t)
+	base := filepath.Dir(r.main)
+	lane, byHand := filepath.Join(base, "lane"), filepath.Join(base, "deeper", "by", "hand")
+	gitIn(t, r.main, "worktree", "add", "-q", "--relative-paths", "--detach", lane)
+	mustMkdir(t, filepath.Dir(byHand))
+	mustRename(t, lane, byHand)
+	if target, ok := gitFileTarget(byHand); !ok || isGitDirectory(target) {
+		t.Fatalf("the link still leads to %q", target)
+	}
+	allowedHost(t, r.main, repair(byHand))
+	gitIn(t, r.main, repair(byHand)[1:]...)
 	gitIn(t, byHand, "status")
+	allowedHost(t, r.main, repair())
+
+	// The same words written for a record of another name.
+	mustWrite(t, filepath.Join(byHand, ".git"), "gitdir: ../repo/.git/worktrees/linked\n")
+	refusedHard(t, r.main, repair(byHand))
+}
+
+// A folder that holds the repository and its worktrees was moved as a whole.
+func TestWorktreesMovedWithTheirRepositoryMayBeRepaired(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, after := filepath.Join(base, "before"), filepath.Join(base, "after")
+	main := filepath.Join(before, "repo")
+	mustMkdir(t, main)
+	gitIn(t, main, "init", "-q", "-b", "main")
+	gitIn(t, main, "commit", "-q", "--allow-empty", "-m", "one")
+	gitIn(t, main, "worktree", "add", "-q", "--no-relative-paths", "--detach", filepath.Join(before, "side"))
+	mustRename(t, before, after)
+	main, side, apart := filepath.Join(after, "repo"), filepath.Join(after, "side"), filepath.Join(after, "x", "side")
+	allowedHost(t, main, repair(side))
+	// Another repository beside this one, with a worktree of the same name.
+	raw, err := os.ReadFile(filepath.Join(side, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(side, ".git"), strings.Replace(string(raw), "/repo/", "/other/", 1))
+	refusedBecause(t, main, repair(side), repairStale)
+	mustWrite(t, filepath.Join(side, ".git"), string(raw))
+	// Moved once more on its own.
+	mustMkdir(t, filepath.Dir(apart))
+	mustRename(t, side, apart)
+	refusedBecause(t, main, repair(apart), repairStale)
+	mustRename(t, apart, side)
+	gitIn(t, main, repair(side)[1:]...)
+	gitIn(t, side, "status")
+}
+
+// With no path git repairs the folder it runs in as well.
+func TestARepairFromACopyIsNoWayToRepairTheCopy(t *testing.T) {
+	r := newVerifyRepo(t)
+	copied := filepath.Join(filepath.Dir(r.main), "copied")
+	mustMkdir(t, copied)
+	raw, err := os.ReadFile(filepath.Join(r.linked, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(copied, ".git"), string(raw))
+	refusedBecause(t, copied, repair(), repairReplaces)
+	allowedHost(t, r.linked, repair())
+	allowedHost(t, r.main, repair())
 }
 
 func TestARepairNamesOnlyThisRepositorysWorktrees(t *testing.T) {
@@ -197,6 +265,44 @@ func TestARepairNamesOnlyThisRepositorysWorktrees(t *testing.T) {
 	refusedHard(t, r.main, repair(r.linked, stranger.linked))
 	refusedHard(t, r.main, repair(stranger.linked, r.linked))
 	allowedHost(t, r.main, repair(r.linked))
+}
+
+// The other repository was moved, so its worktree, where one of ours was, leads
+// nowhere. It is still somebody's.
+func TestARepairTakesNoWorktreeOfARepositoryThatMoved(t *testing.T) {
+	r, stranger := newVerifyRepo(t), newVerifyRepo(t)
+	if err := os.RemoveAll(r.linked); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, stranger.main, "worktree", "move", stranger.linked, r.linked)
+	mustRename(t, stranger.main, stranger.main+"-2")
+	refusedBecause(t, r.main, repair(), repairUnclaimed)
+	refusedBecause(t, r.main, repair(r.linked), repairStale)
+}
+
+// A `.git` file that cannot be followed for certain is not taken for none.
+func TestARepairStopsAtAGitFileItCannotRead(t *testing.T) {
+	r, stranger := newVerifyRepo(t), newVerifyRepo(t)
+	base := filepath.Dir(r.main)
+	file := filepath.Join(r.linked, ".git")
+	for name, text := range map[string]string{
+		"no gitfile": "something else\n", "empty": "", "too long": "gitdir: " + strings.Repeat("x", maxGitMetadataBytes), "no end": "gitdir: \n",
+	} {
+		mustWrite(t, file, text)
+		if d, _ := judgeHost(r.main, repair(), hostTask()); !strings.Contains(d.Reason, repairUnread) || !d.Blocked() {
+			t.Errorf("%s: %+v", name, d)
+		}
+	}
+	// Through a link the ".." of a path is another folder than its text says:
+	// git finds the other repository's record here.
+	record := filepath.Join(stranger.main, ".git", "worktrees", "linked")
+	mustMkdir(t, filepath.Join(record, "inner"))
+	mustSymlink(t, filepath.Join(record, "inner"), filepath.Join(r.linked, "through"))
+	mustWrite(t, file, "gitdir: through/..\n")
+	gitIn(t, r.linked, "rev-parse", "--git-dir")
+	refusedBecause(t, r.main, repair(), repairUnread)
+	refusedHard(t, r.main, repair(r.linked))
+	refusedHard(t, r.main, repair(filepath.Join(base, "nowhere")))
 }
 
 // A repair rewrites every worktree on record, so those are asked about too.
@@ -249,7 +355,9 @@ func TestARepairKeepsTheForbiddenListForWhatItRewrites(t *testing.T) {
 	if d := files.EvaluateHostPath(all, nil); d.Blocked() {
 		t.Errorf("a worktree in order: %+v", d)
 	}
-	mustWrite(t, filepath.Join(r.linked, ".git"), "gitdir: "+filepath.Join(filepath.Dir(r.main), "gone")+"\n")
+	if err := os.Remove(filepath.Join(r.linked, ".git")); err != nil {
+		t.Fatal(err)
+	}
 	if d := files.EvaluateHostPath(all, nil); d.Rule != RuleOrgForbiddenChange || d.Severity != Hard {
 		t.Errorf("a worktree it rewrites: %+v", d)
 	}
