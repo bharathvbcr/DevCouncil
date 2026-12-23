@@ -143,7 +143,7 @@ fn cache_pack_and_unpack_into_fresh_worktree_executes_incremental_delta_build() 
         ],
     );
     // Confirm the packed manifest contains NO external resolution-delta-*,
-    // resolution-reuse-*, or local resolver-snapshot.bin.zst entries.
+    // resolution-reuse-*, or local resolver sidecar entries.
     let entries = pack["entries"]
         .as_array()
         .map(|arr| {
@@ -157,8 +157,9 @@ fn cache_pack_and_unpack_into_fresh_worktree_executes_incremental_delta_build() 
             p.starts_with("resolution-delta-")
                 || p.starts_with("resolution-reuse-")
                 || p.contains(devmap_store::RESOLVER_SNAPSHOT_SIDECAR_NAME)
+                || p.contains(devmap_store::RESOLVER_STATE_SIDECAR_NAME)
         }),
-        "cache pack must not package external delta/reuse sidecar dirs or resolver-snapshot.bin.zst: {entries:?}"
+        "cache pack must not package external delta/reuse sidecar dirs or local resolver sidecars: {entries:?}"
     );
 
     // Plant a stale resolution-delta-* dir in target_repo to verify unpack cleans it.
@@ -181,18 +182,21 @@ fn cache_pack_and_unpack_into_fresh_worktree_executes_incremental_delta_build() 
         !stale_delta.exists(),
         "cache unpack must remove stale external resolution-delta-* directories"
     );
-    let target_sidecar = devmap_store::resolver_snapshot_sidecar_path(
-        &devmap_extract::paths::store_path(&target_repo),
-    )
-    .unwrap();
+    let target_db = devmap_extract::paths::store_path(&target_repo);
+    let target_legacy_sidecar = devmap_store::resolver_snapshot_sidecar_path(&target_db).unwrap();
+    let target_state_sidecar = devmap_store::resolver_state_sidecar_path(&target_db).unwrap();
     assert!(
-        !target_sidecar.exists(),
-        "cache unpack must omit local resolver-snapshot.bin.zst"
+        !target_legacy_sidecar.exists(),
+        "cache unpack must omit legacy resolver-snapshot.bin.zst"
+    );
+    assert!(
+        !target_state_sidecar.exists(),
+        "cache unpack must omit local resolver-state.sqlite"
     );
 
     // First local build after unpack cleanly falls back to full resolution
     // (still reusing cached extractions from devmap.sqlite) and populates the
-    // local `resolver-snapshot.bin.zst` sidecar.
+    // local `resolver-state.sqlite` sidecar.
     std::fs::write(
         target_repo.join("src/mod_11.py"),
         "def leaf_11(x):\n    return x + 999\n\n\ndef caller_11(x):\n    return leaf_11(x) * 2\n",
@@ -205,8 +209,12 @@ fn cache_pack_and_unpack_into_fresh_worktree_executes_incremental_delta_build() 
         "first build after unpack without local sidecar must fall back cleanly: {first_local}"
     );
     assert!(
-        target_sidecar.is_file(),
-        "first local build after unpack must populate resolver-snapshot.bin.zst"
+        target_state_sidecar.is_file(),
+        "first local build after unpack must populate resolver-state.sqlite"
+    );
+    assert!(
+        !target_legacy_sidecar.exists(),
+        "first local build after unpack must not populate legacy resolver-snapshot.bin.zst"
     );
 
     // Second edit in target_repo executes the incremental delta fast path using
