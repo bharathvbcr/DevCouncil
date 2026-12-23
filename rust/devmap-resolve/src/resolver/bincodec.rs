@@ -1045,6 +1045,26 @@ mod tests {
 
     use super::*;
 
+    /// Stored blobs name a `Resolution` by position, so a variant added before
+    /// the last one stored would make them decode as something else.
+    #[test]
+    fn stored_resolution_variants_keep_their_positions() {
+        use crate::model::Resolution;
+
+        let namespaced = Resolution::UniqueNamespaced {
+            target_symbol: "s".into(),
+            target_file: "f".into(),
+        };
+        let scip = Resolution::Scip {
+            target_symbol: "s".into(),
+            target_file: "f".into(),
+            indexer: "i".into(),
+            indexer_version: "v".into(),
+        };
+        assert_eq!(to_bytes(&namespaced).unwrap()[0], 12);
+        assert_eq!(to_bytes(&scip).unwrap()[0], 13);
+    }
+
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     enum SampleEnum {
         Unit,
