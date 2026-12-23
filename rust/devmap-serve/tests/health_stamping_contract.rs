@@ -260,6 +260,59 @@ async fn graph_health_with_unavailable_panels_reports_degraded_even_on_fresh_sto
 }
 
 #[tokio::test]
+async fn graph_health_from_an_older_generation_reports_stale() {
+    let root = scratch_dir("graph-health-old-generation");
+    let db = build_fixture(&root, json!([]));
+
+    // Advance the store without rewriting code_graph.json, as a `devmap build`
+    // without `--manifest` does. Sources are unchanged, so only the artifact
+    // is behind.
+    let sources = ["app.py", "web.js"].map(|path| {
+        let src = std::fs::read_to_string(root.join(path)).expect("read source");
+        devmap_extract::extract_file(path, &src)
+    });
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&sources);
+    let resolution = resolver.resolve_all(&sources).expect("resolve");
+    let analysis = devmap_analyze::analyze(&sources, &resolution);
+    Store::open(&db)
+        .expect("open store")
+        .save_generation_with_opts(
+            &sources,
+            &resolution,
+            &analysis,
+            devmap_store::GenerationWriteOpts {
+                repo_root: Some(root.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("save second generation");
+
+    let slot = Arc::new(StoreSlot::new(&db).with_tool_set(ToolSet::All));
+    let reply = call_tool(
+        &slot,
+        "devmap_diagnostics",
+        json!({"check": "graph_health"}),
+    )
+    .await;
+    let sc = &reply["result"]["structuredContent"];
+    assert_eq!(sc["index_state"], json!("stale"), "{reply}");
+    assert_eq!(sc["stale"], json!(true), "{reply}");
+    assert!(
+        sc["stale_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("devmap build --manifest")),
+        "{reply}"
+    );
+    assert!(
+        structured_content_violation("devmap_diagnostics", sc).is_none(),
+        "graph_health violated outputSchema: {sc}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn healthy_fresh_store_reports_ready_without_recovery_action_across_four_surfaces() {
     let root = scratch_dir("healthy-fresh");
     let db = build_fixture(&root, json!([]));
