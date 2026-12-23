@@ -76,6 +76,8 @@ func TestHostShapes(t *testing.T) {
 	lane := filepath.Join(root, ".gitpulse", "worktrees", "feat-x")
 	sibling := filepath.Join(parent, "repo.worktrees", "feat-x")
 	scratch := filepath.Join(t.TempDir(), "gitpulse-candidate-1-1")
+	repository := newVerifyRepo(t)
+	linked := repository.linked
 
 	tests := []struct {
 		shape string
@@ -95,6 +97,11 @@ func TestHostShapes(t *testing.T) {
 		{"worktree lock", []string{"worktree", "lock", sibling}},
 		{"worktree unlock", []string{"worktree", "unlock", sibling}},
 		{"worktree prune", []string{"worktree", "prune", "--expire", "now"}},
+		{"worktree move", []string{"worktree", "move", linked, filepath.Join(filepath.Dir(linked), "moved")}},
+		{"worktree move", []string{"worktree", "move", linked, filepath.Join(filepath.Dir(linked), "a b [1]")}},
+		{worktreeRepairShape, []string{"worktree", "repair"}},
+		{worktreeRepairShape, []string{"worktree", "repair", linked}},
+		{worktreeRepairShape, []string{"worktree", "repair", linked, linked}},
 		{"sparse checkout", []string{"sparse-checkout", "init", "--cone"}},
 		{"sparse checkout", []string{"sparse-checkout", "set", "--cone", "--", "src", "docs/a b"}},
 		{"merge preview", []string{"merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", hostOID, hostOID2}},
@@ -118,6 +125,7 @@ func TestHostShapes(t *testing.T) {
 		{"stash", []string{"stash", "apply", "--index", hostOID}},
 		{"stash", []string{"stash", "pop", "stash@{0}"}},
 		{"stash", []string{"stash", "drop", "stash@{12}"}},
+		{"stash clear", []string{"stash", "clear"}},
 		{"bisect reset", []string{"bisect", "reset"}},
 		{"mailbox action", []string{"am", "--abort"}},
 		{"mailbox action", []string{"am", "--continue"}},
@@ -162,8 +170,11 @@ func TestHostShapes(t *testing.T) {
 				t.Fatalf("matched %q (%v), want %q", shape, ok, tt.shape)
 			}
 			root := root
-			if tt.shape == verifyCheckoutShape {
-				root = newVerifyRepo(t).checkout
+			switch tt.shape {
+			case verifyCheckoutShape:
+				root = repository.checkout
+			case "worktree move", worktreeRepairShape:
+				root = repository.main
 			}
 			if d, matched := judgeHost(root, argv, hostTask()); !matched || !reachesAllowlist(d) {
 				t.Errorf("matched=%v, decision %+v", matched, d)
@@ -224,10 +235,38 @@ func TestHostShapesRefuseTheirNeighbours(t *testing.T) {
 		{"worktree", "remove", "--", "--force"},
 		{"worktree", "remove", "--", outside, outside},
 		{"worktree", "remove", "-f", outside},
-		{"worktree", "move", outside, outside + "2"},
-		{"worktree", "repair"},
+		{"worktree", "move"},
+		{"worktree", "move", outside},
+		{"worktree", "move", outside, "relative/path"},
+		{"worktree", "move", "relative/path", outside},
+		{"worktree", "move", "--force", outside, outside + "2"},
+		{"worktree", "move", "-f", outside, outside + "2"},
+		{"worktree", "move", "-f", "-f", outside, outside + "2"},
+		{"worktree", "move", outside, outside + "2", "--force"},
+		{"worktree", "move", "--", outside, outside + "2"},
+		{"worktree", "move", "--relative-paths", outside, outside + "2"},
+		{"worktree", "move", outside, outside + "2", outside + "3"},
+		{"worktree", "mov", outside, outside + "2"},
+		{"worktree", "Move", outside, outside + "2"},
+		{"worktree", "repair", "relative/path"},
+		{"worktree", "repair", "."},
+		{"worktree", "repair", "--"},
+		{"worktree", "repair", "--", outside},
+		{"worktree", "repair", "--relative-paths"},
+		{"worktree", "repair", "--no-relative-paths", outside},
+		{"worktree", "repair", outside, "--force"},
+		{"worktree", "repair", outside, "relative/path"},
+		{"worktree", "rep"},
 		{"worktree", "prune"},
-		{"stash", "clear"},
+		{"stash", "clear", "stash@{0}"},
+		{"stash", "clear", "--"},
+		{"stash", "clear", "-q"},
+		{"stash", "clear", "--all"},
+		{"stash", "clear", "clear"},
+		{"stash", "-q", "clear"},
+		{"stash", "cle"},
+		{"stash", "Clear"},
+		{"stash", "clear "},
 		{"stash", "branch", "x"},
 		{"stash", "push", "a.txt"},
 		{"stash", "push", "--", "a.txt"},
@@ -412,6 +451,18 @@ func TestHostShapesRefuseTheirNeighbours(t *testing.T) {
 		{"-C", outside, "stash", "create"},
 		{"--git-dir=x", "stash", "create"},
 		{"--no-pager", "stash", "create"},
+		{"-c", "alias.x=stash clear", "x"},
+		{"-c", "core.logAllRefUpdates=false", "stash", "clear"},
+		{"-c", "worktree.useRelativePaths=true", "worktree", "repair"},
+		{"-C", outside, "stash", "clear"},
+		{"-C", outside, "worktree", "move", outside, outside + "2"},
+		{"-C", outside, "worktree", "repair"},
+		{"--git-dir=x", "stash", "clear"},
+		{"--git-dir", outside, "worktree", "repair"},
+		{"--work-tree=x", "worktree", "move", outside, outside + "2"},
+		{"--no-pager", "stash", "clear"},
+		{"clear"},
+		{"stash-clear"},
 	}
 	for _, args := range tests {
 		argv := append([]string{"git"}, args...)
@@ -423,7 +474,9 @@ func TestHostShapesRefuseTheirNeighbours(t *testing.T) {
 		}
 	}
 	for _, argv := range [][]string{nil, {}, {"git"}, {"sh", "-c", "git stash create"}, {"/usr/bin/git", "stash", "create"},
-		{"env", "git", "stash", "create"}, {"GIT_DIR=x", "git", "stash", "create"}, {"Git", "stash", "create"}} {
+		{"env", "git", "stash", "create"}, {"GIT_DIR=x", "git", "stash", "create"}, {"Git", "stash", "create"},
+		{"GIT_DIR=x", "git", "stash", "clear"}, {"GIT_COMMON_DIR=x", "git", "worktree", "repair"}, {"env", "GIT_DIR=x", "git", "stash", "clear"},
+		{"/usr/bin/git", "stash", "clear"}, {"git.exe", "stash", "clear"}, {"sh", "-c", "git stash clear"}} {
 		if shape, _, ok := matchHostCommand(argv); ok {
 			t.Errorf("%q matched %q", argv, shape)
 		}
@@ -767,5 +820,49 @@ func TestWaylodesRenderingOfAwkwardWordsReadsBackAsTheSameWords(t *testing.T) {
 				t.Errorf("%q matched words it does not hold", line)
 			}
 		})
+	}
+}
+
+// Each of the three is believed only as the line it is, on its own.
+func TestALineAroundAMarkedCommandIsNotThatCommand(t *testing.T) {
+	r := newVerifyRepo(t)
+	gate := CommandGate{HardRules: true, Root: r.main}
+	for _, argv := range [][]string{
+		{"git", "stash", "clear"},
+		{"git", "worktree", "repair"},
+		{"git", "worktree", "move", r.linked, r.linked + "2"},
+	} {
+		line := shellLine(argv)
+		for _, other := range []string{
+			"GIT_DIR=/x " + line,
+			"GIT_COMMON_DIR=/x " + line,
+			"GIT_WORK_TREE=/x " + line,
+			"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/x " + line,
+			"env GIT_DIR=/x " + line,
+			"git -c core.hooksPath=/x " + strings.TrimPrefix(line, "git "),
+			"cd /x && " + line,
+			line + "; " + line,
+			line + " && git stash drop",
+			line + " | cat",
+			line + " > out",
+			line + " &",
+			line + " --force",
+			line + " $X",
+			"(" + line + ")",
+			"$(" + line + ")",
+			"sh -c '" + line + "'",
+			"command " + line,
+		} {
+			if d, shape := gate.EvaluateHostCommand(other, argv, hostTask(), nil); shape != "" {
+				t.Errorf("%q was judged as %q: %+v", other, argv, d)
+			}
+			if d := gate.EvaluateCommand(other, hostTask()); !d.Blocked() {
+				t.Errorf("%q is allowed with no mark: %+v", other, d)
+			}
+		}
+		d := gate.EvaluateCommand(line, hostTask())
+		if d.Severity != Hard || !HostCommandMayWaive(d.Rule) {
+			t.Errorf("%q with no mark: %+v, want a hard refusal a shape may stand in for", line, d)
+		}
 	}
 }

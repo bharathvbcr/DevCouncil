@@ -45,6 +45,9 @@ func (g FileGate) EvaluateHostPath(path HostPath, task *dc.Task) (d Decision) {
 	if path.Role == HostPathTree {
 		return g.evaluateHostTree(path, task, taskID)
 	}
+	if path.Role == HostPathRecordedWorktrees {
+		return g.evaluateRecordedWorktrees(path, task, taskID)
+	}
 	if hasDotComponent(path.Path) {
 		return refuse(dotComponentRule(path.Role), dotComponentReason)
 	}
@@ -70,13 +73,14 @@ func (g FileGate) EvaluateHostPath(path HostPath, task *dc.Task) (d Decision) {
 		}
 		return g.noteHardRules(allow("Host path is a checkout landings are tested in.", path.Path, taskID))
 	}
-	if path.Role == HostPathNewWorktree && place.rootInGitDirectory {
+	if (path.Role == HostPathNewWorktree || path.Role == HostPathMoveTarget) && place.rootInGitDirectory {
 		return refuse(RuleRestrictedPath, "A worktree is not made from inside a git directory.")
 	}
+	existing := path.Role == HostPathWorktree || path.Role == HostPathMovedWorktree || path.Role == HostPathRepairedWorktree
 	var names []string
 	for _, named := range place.names {
 		name := named.name
-		if path.Role == HostPathWorktree && !place.linked {
+		if existing && !place.linked {
 			name = withoutAgentWorktreeParent(name)
 		}
 		names = append(names, name)
@@ -86,6 +90,22 @@ func (g FileGate) EvaluateHostPath(path HostPath, task *dc.Task) (d Decision) {
 		if d.Blocked() && d.Rule != RuleNoTask && (d.Severity == Hard || d.Rule == RuleForbiddenChange) {
 			return d
 		}
+	}
+	// What the command does with it comes last: a protected place is reported as
+	// that.
+	why := ""
+	switch path.Role {
+	case HostPathMovedWorktree:
+		why = path.request.moveSourceRefusal(full)
+	case HostPathRepairedWorktree:
+		why = path.request.repairRefusal(full)
+	case HostPathMoveTarget:
+		if place.above[0].tail == "" {
+			why = moveTargetExists
+		}
+	}
+	if why != "" {
+		return refuse(RuleRestrictedPath, why)
 	}
 	return g.noteHardRules(allow("Host path passed the hard rules.", path.Path, taskID))
 }
@@ -449,12 +469,9 @@ func isVerifyCheckoutPath(root, path string) bool {
 		!verifyCheckoutName().MatchString(name) {
 		return false
 	}
-	common, disk := "", newHostRequest(root)
-	if repository, _, ok := readWorktreeIdentity(root, false); ok {
-		common = repository.commonDir
-	} else if bare, ok := disk.resolveHostPath(root); ok && isGitDirectory(bare) && isBareRepository(bare) {
-		common = bare
-	} else {
+	disk := newHostRequest(root)
+	common, ok := disk.commonGitDirectory()
+	if !ok {
 		return false
 	}
 	resolved, ok := disk.resolveHostPath(path)
