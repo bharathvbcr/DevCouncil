@@ -1,7 +1,7 @@
 use anyhow::bail;
 
 use crate::cli::Cli;
-use crate::output::{open_for_read, ReadStore};
+use crate::output::{emit_completeness_footer, open_for_read, ReadStore};
 
 #[derive(clap::Args)]
 #[group(id = "DiffCheck")]
@@ -54,7 +54,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         read_store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
         emit_diff_check(&report);
-        read_store.warn_incomplete()?;
+        emit_completeness_footer(&report, Some(&read_store), cli.verbose)?;
     }
 
     if *strict && (!report.findings.is_empty() || !report.complete || !report.degraded.is_empty()) {

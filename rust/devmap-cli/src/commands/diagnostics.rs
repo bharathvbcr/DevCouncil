@@ -2,8 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_text_footer, emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read,
-    ReadStore, TextFooter, WIDEN_BUDGET,
+    emit_completeness_footer, emit_truncation, emit_unavailable, emit_walk_incomplete,
+    open_for_read, ReadStore, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -217,10 +217,7 @@ fn emit_diagnostics(
     if let Some(reason) = gi.incomplete_reason.as_ref() {
         outln!("  graph intel incomplete: {reason}");
     }
-    emit_text_footer(
-        &TextFooter::freshness_and_lane(Some(&report.source_freshness), Some(store)),
-        verbose,
-    )
+    emit_completeness_footer(report, Some(store), verbose)
 }
 
 fn unwired_section_lines(unwired: &devmap_query::UnwiredReport) -> Vec<String> {

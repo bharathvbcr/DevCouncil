@@ -959,6 +959,22 @@ pub fn preview_output_schema(waylode_wrapper: bool) -> Value {
     if waylode_wrapper {
         properties.insert("available".into(), json!({ "type": "boolean" }));
         properties.insert("reason".into(), json!({ "type": ["string", "null"] }));
+        properties.insert(
+            "truncated".into(),
+            json!({
+                "type": "boolean",
+                "description": "True when any inner budgeted section was trimmed by the token budget."
+            }),
+        );
+        properties.insert(
+            "walk_incomplete".into(),
+            json!({
+                "type": ["string", "null"],
+                "description": "Deduplicated incompleteness summary rolled up from inner sections; omitted when complete."
+            }),
+        );
+        properties.insert("honesty".into(), honesty_summary_schema());
+        properties.insert("source_freshness".into(), source_freshness_schema());
         with_repository_output(json!({
             "type": "object",
             "properties": Value::Object(properties),
@@ -966,7 +982,7 @@ pub fn preview_output_schema(waylode_wrapper: bool) -> Value {
             "additionalProperties": true
         }))
     } else {
-        with_repository_output(json!({
+        with_repository_output(with_composite_completeness_schema(json!({
             "type": "object",
             "properties": Value::Object(properties),
             "required": [
@@ -980,7 +996,7 @@ pub fn preview_output_schema(waylode_wrapper: bool) -> Value {
                 "broken_callers"
             ],
             "additionalProperties": true
-        }))
+        })))
     }
 }
 
