@@ -535,11 +535,7 @@ func TestServerExactSHAVerdictCacheHitReopenedAndMergeGroup(t *testing.T) {
 		if rr.Code != http.StatusAccepted {
 			t.Fatalf("webhook %s/%s: got status %d body=%s", event, delivery, rr.Code, rr.Body.String())
 		}
-		waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := srv.WaitIdle(waitCtx); err != nil {
-			t.Fatalf("WaitIdle: %v", err)
-		}
+		waitIdle(t, srv)
 	}
 
 	// 1. pull_request opened -> cache miss, RunSuite called once.
