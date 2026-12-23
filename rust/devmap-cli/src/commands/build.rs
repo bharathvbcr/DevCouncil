@@ -672,6 +672,9 @@ fn run_build(
         }
     }
     let package_manifests = devmap_extract::PackageManifestSet::from_project_manifests(&manifests);
+    // Kept past `manifests` for the one caller that reassembles a whole
+    // resolution from per-file state and has to put the contract nodes back.
+    let contract_artifacts = manifests.contracts.clone();
     let manifest_refused: Vec<&(String, devmap_extract::model::DiscoverySkipReason)> = manifests
         .refusals
         .iter()
@@ -2090,6 +2093,9 @@ fn run_build(
             affected_paths.iter().cloned().collect();
         let (mut res_edges, _prev_wired_to) = load_resolution_edges_from_store(&store)
             .map_err(|err| anyhow::anyhow!("lazy full-corpus resolution load failed: {err}"))?;
+        // Per-file state holds no edge whose source is not a file, and what
+        // is assembled here is written back as the whole graph.
+        res_edges.restore_contract_nodes(&contract_artifacts);
         let (new_edges, new_unresolved, receiver_types, reexport_chains) = match resolution {
             BuildResolution::Owned(res) => (
                 std::mem::take(&mut res.edges),
