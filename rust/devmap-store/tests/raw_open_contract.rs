@@ -39,29 +39,9 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "a temporary blob this process spilled",
     ),
     (
-        "db/delta_reuse.rs::load_delta_resolver",
-        1,
-        "the resolver snapshot file",
-    ),
-    (
         "db/delta_reuse.rs::read_all",
         1,
         "a temporary blob this process spilled",
-    ),
-    (
-        "db/delta_reuse.rs::sha256_regular_file_hex",
-        1,
-        "the resolver snapshot file",
-    ),
-    (
-        "db/delta_reuse.rs::stage",
-        1,
-        "creates the staged resolver snapshot",
-    ),
-    (
-        "db/delta_reuse.rs::stage_from_file",
-        2,
-        "a temporary resolver snapshot, and the staged copy it creates",
     ),
     (
         "db/integrity.rs::read",
@@ -97,6 +77,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "db/open.rs::writer_lock_holder",
         1,
         "the .writer.lock file, or its .owner file on Windows",
+    ),
+    (
+        "db/resolver_store.rs::commit_temp_resolver_state_file",
+        3,
+        "a staged resolver state and its cross-device copy, to sync them; SQLite files, but this process closed its connections to them when it finished writing",
     ),
     (
         "db/write.rs::save_generation_tx",

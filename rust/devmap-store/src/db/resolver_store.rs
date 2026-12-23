@@ -212,6 +212,59 @@ fn check_regular_non_symlink(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Prefix of the legacy resolver snapshot's staging files
+/// (`resolver-snapshot.bin.zst.tmp.<pid>.<seq>`), still swept.
+#[cfg(feature = "parse")]
+const LEGACY_RESOLVER_SIDECAR_TEMP_PREFIX: &str = "resolver-snapshot.bin.zst.tmp.";
+
+/// Remove the staging files in `dir` that a process no longer alive left
+/// behind: `resolver-state.sqlite.<pid>.<seq>.tmp` with its SQLite companion
+/// files, the `resolver-state.sqlite.<pid>.swap.tmp` of a cross-device commit,
+/// and the legacy `resolver-snapshot.bin.zst.tmp.<pid>.<seq>`. A build killed
+/// while staging otherwise leaves tens of megabytes behind each time.
+#[cfg(feature = "parse")]
+pub(crate) fn sweep_orphaned_resolver_state_temps(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let own = std::process::id();
+    let state_prefix = format!("{RESOLVER_STATE_SIDECAR_NAME}.");
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let rest = if let Some(rest) = name.strip_prefix(LEGACY_RESOLVER_SIDECAR_TEMP_PREFIX) {
+            rest
+        } else if let Some(rest) = name.strip_prefix(&state_prefix) {
+            // Only this module's own staging names: `<pid>.<seq>.tmp`,
+            // `<pid>.swap.tmp`, and those with a `-journal`/`-wal`/`-shm` tail.
+            if !rest.contains(".tmp") {
+                continue;
+            }
+            rest
+        } else {
+            continue;
+        };
+        let pid_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if rest.as_bytes().get(pid_digits) != Some(&b'.') {
+            continue;
+        }
+        let Ok(pid) = rest[..pid_digits].parse::<u32>() else {
+            continue;
+        };
+        if pid == own || crate::seed::process_is_alive(pid) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if !meta.is_dir() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 /// Export `resolver` into a freshly created temporary `resolver-state.sqlite`
 /// file (placed beside `db_path` when on disk, or in `temp_dir()` otherwise)
 /// with parallel zstd level-1 shard compression.
@@ -234,6 +287,7 @@ pub fn write_exported_shards_to_temp_file(
     let token = generate_resolver_state_token();
     let temp_path = if let Some(sidecar) = db_path.and_then(resolver_state_sidecar_path) {
         let dir = sidecar.parent().unwrap_or_else(|| Path::new("."));
+        sweep_orphaned_resolver_state_temps(dir);
         let pid = std::process::id();
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -252,7 +306,7 @@ pub fn write_exported_shards_to_temp_file(
             .map(|(path, digest_bytes, shard_bytes)| {
                 let compressed =
                     compress_zst_checksummed_level(&shard_bytes, RESOLVER_STATE_COLD_ZSTD_LEVEL)?;
-                Ok((path, digest_bytes, compressed))
+                Ok((path, compress_zst_checksummed(&digest_bytes)?, compressed))
             })
             .collect();
         let file_rows = file_rows?;
@@ -417,6 +471,20 @@ pub(crate) fn commit_temp_resolver_state_file(
             ));
         }
     }
+    // The staged file was written with `synchronous = OFF`. Flush it before
+    // it takes the final name: the store names it by token and generation
+    // only, and after a power loss a file whose pages never reached the disk
+    // would still carry both. No connection has the staged file open here
+    // (the writer and the stamp have closed theirs), so opening and closing
+    // it drops no SQLite lock.
+    std::fs::File::open(temp_file.path())
+        .and_then(|file| file.sync_all())
+        .map_err(|e| {
+            format!(
+                "sync staged resolver state sidecar {}: {e}",
+                temp_file.path().display()
+            )
+        })?;
     // Remove any companion journal files for the old sidecar before swapping.
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut os = final_path.as_os_str().to_os_string();
@@ -433,9 +501,12 @@ pub(crate) fn commit_temp_resolver_state_file(
             let dir = final_path.parent().unwrap_or_else(|| Path::new("."));
             let pid = std::process::id();
             let sibling = dir.join(format!("{RESOLVER_STATE_SIDECAR_NAME}.{pid}.swap.tmp"));
-            std::fs::copy(temp_file.path(), &sibling).map_err(|e| {
-                format!("copy resolver state sidecar to {}: {e}", sibling.display())
-            })?;
+            std::fs::copy(temp_file.path(), &sibling)
+                .and_then(|_| std::fs::File::open(&sibling)?.sync_all())
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&sibling);
+                    format!("copy resolver state sidecar to {}: {e}", sibling.display())
+                })?;
             if let Err(e) = std::fs::rename(&sibling, final_path) {
                 let _ = std::fs::remove_file(&sibling);
                 return Err(format!(
@@ -474,7 +545,11 @@ pub(crate) fn apply_indexed_resolver_patch(
             .par_iter()
             .map(|(path, digest_bytes, shard_bytes)| {
                 let compressed = compress_zst_checksummed(shard_bytes)?;
-                Ok((path.clone(), digest_bytes.clone(), compressed))
+                Ok((
+                    path.clone(),
+                    compress_zst_checksummed(digest_bytes)?,
+                    compressed,
+                ))
             })
             .collect::<Result<Vec<_>, String>>()?,
         _ => Vec::new(),
@@ -728,10 +803,14 @@ impl ResolverShardStore for SqliteResolverShardStore {
                 .query_row(params![file_path], |row| row.get(0))
                 .optional()
                 .map_err(|e| format!("query digest_blob for {file_path}: {e}"))?;
-            if let Some(ref b) = blob {
-                self.bytes_read.fetch_add(b.len() as u64, Ordering::Relaxed);
+            match blob {
+                Some(compressed) => {
+                    self.bytes_read
+                        .fetch_add(compressed.len() as u64, Ordering::Relaxed);
+                    Ok(Some(decompress_zst_checksummed(&compressed)?))
+                }
+                None => Ok(None),
             }
-            Ok(blob)
         })();
         self.checkin(conn);
         res
