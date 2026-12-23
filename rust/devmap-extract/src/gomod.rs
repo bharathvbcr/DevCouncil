@@ -1259,14 +1259,18 @@ pub(crate) fn finalize_project_manifests(
     // looked there, so "names no package.json" would be a false gap; the
     // exclusion itself is already in the discovery report.
     let excluded = |dir: &str| policy.evaluate_dir(dir).is_some() && root.join(dir).is_dir();
-    read_ignored_members(
+    let excluded_members = read_ignored_members(
         root,
         excluded,
         &mut package_manifests,
         &mut examined,
         &mut refusals,
     );
-    let workspaces = crate::workspaces::link_workspaces_excluding(&package_manifests, excluded);
+    let workspaces = crate::workspaces::link_workspaces_excluding(
+        &package_manifests,
+        excluded,
+        &excluded_members,
+    );
     refusals.extend(
         workspaces
             .gaps
@@ -1331,13 +1335,17 @@ pub(crate) fn finalize_project_manifests(
 /// stays out, and so does one inside a directory `excluded` names: the graph
 /// holds none of its sources. A `**` pattern is not
 /// expanded here, only matched against the manifests already read.
+///
+/// Returns the member directories left out because `excluded` names them, so a
+/// pattern that selects only those is not reported as selecting nothing.
 fn read_ignored_members(
     root: &Path,
     excluded: impl Fn(&str) -> bool,
     manifests: &mut Vec<(String, crate::workspaces::PackageManifest)>,
     examined: &mut BTreeSet<String>,
     refusals: &mut Vec<(String, DiscoverySkipReason)>,
-) {
+) -> BTreeSet<String> {
+    let mut excluded_members = BTreeSet::new();
     let mut candidates = BTreeSet::new();
     for (path, manifest) in manifests.iter() {
         let base = path.rsplit_once('/').map_or("", |(dir, _)| dir);
@@ -1351,6 +1359,7 @@ fn read_ignored_members(
             continue;
         }
         if excluded(&dir) {
+            excluded_members.insert(dir);
             continue;
         }
         let mut refuse = |reason: String| {
@@ -1375,6 +1384,7 @@ fn read_ignored_members(
         examined.insert(path);
     }
     manifests.sort_by(|left, right| left.0.cmp(&right.0));
+    excluded_members
 }
 
 fn join_rel(dir: &str, rel: &str) -> String {
