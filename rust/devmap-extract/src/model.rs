@@ -1008,6 +1008,10 @@ pub const SWIFT_PROPERTY_REQUIREMENT: &str = "property requirement";
 /// synthesis are not flagged as dead.
 pub const RUST_DERIVED_FIELD: &str = "rust derived field";
 /// See [`RUST_DERIVED_FIELD`].
+pub const RUST_REPR_C_FIELD: &str = "rust repr(C) field";
+/// See [`RUST_DERIVED_FIELD`].
+pub const RUST_SERDE_FIELD: &str = "rust serde field";
+/// See [`RUST_DERIVED_FIELD`].
 pub const GO_TAGGED_FIELD: &str = "go tagged field";
 /// See [`RUST_DERIVED_FIELD`].
 pub const GO_EMBEDDED_FIELD: &str = "go embedded field";
@@ -1110,6 +1114,12 @@ pub struct ExtractedImport {
     /// can only be decided where the whole corpus is in hand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_load: Option<PathLoad>,
+    /// A Rust `mod name;` that only a test build compiles: the declaration, or
+    /// a module around it, is under `#[cfg(test)]`. The file it mounts is then a
+    /// test file, which that file's own text does not say. `false` for every
+    /// other import.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub test_scoped: bool,
 }
 
 /// Where a path-loaded Python module's handle lives, and what its path is
@@ -4338,6 +4348,7 @@ impl Extraction {
     /// allocations immediately.
     pub fn into_liveness_projection(self) -> Self {
         let is_go = self.language == "go";
+        let is_rust = self.language == "rust";
         let is_c_family = matches!(self.language.as_str(), "c" | "cpp" | "objc" | "cuda");
         let symbols = self
             .symbols
@@ -4354,12 +4365,16 @@ impl Extraction {
             .imports
             .into_iter()
             .map(|mut imp| {
-                imp.raw_import = String::new();
+                // Which files a crate mounts, and as what, is read from the
+                // `mod` declarations.
+                if !(is_rust && rust_mod_declaration_name(&imp.raw_import).is_some()) {
+                    imp.raw_import = String::new();
+                }
                 imp.path_load = None;
                 imp
             })
             .collect();
-        let exports = if is_c_family {
+        let exports = if is_c_family || is_rust {
             self.exports
         } else {
             Vec::new()
@@ -4804,6 +4819,7 @@ mod gate_and_binding_tests {
                 end_byte: 0,
             },
             path_load: None,
+            test_scoped: false,
         };
 
         let import = ExtractedImport {

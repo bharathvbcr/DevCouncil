@@ -1565,6 +1565,7 @@ impl<'a, 'tree> Pass<'a, 'tree> {
                 anchor_up,
                 kind: PathLoadKind::SearchDirectory,
             }),
+            test_scoped: false,
         }
     }
 }
@@ -1629,6 +1630,7 @@ fn path_import(
                 PathLoadKind::Module
             },
         }),
+        test_scoped: false,
     }
 }
 

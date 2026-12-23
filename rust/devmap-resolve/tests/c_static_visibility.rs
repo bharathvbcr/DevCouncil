@@ -215,6 +215,7 @@ fn reference_and_route_import_rungs_do_not_bind_cross_file_tu_private_static() {
             end_byte: 1,
         },
         path_load: None,
+        test_scoped: false,
     });
     caller.references.push(ExtractedReference {
         name: "tu_hidden".to_string(),

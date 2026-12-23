@@ -2876,6 +2876,7 @@ fn merge_located_regions(
                     alias: None,
                     span: attr_span.clone(),
                     path_load: None,
+                    test_scoped: false,
                 });
             }
         }

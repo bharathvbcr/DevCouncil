@@ -1789,7 +1789,7 @@ pub(super) fn extract_c_family_call(
     if is_inside_c_attribute(node) {
         return;
     }
-    if node.kind() == "preproc_function_def" {
+    if matches!(node.kind(), "preproc_function_def" | "preproc_def") {
         extract_c_macro_body_calls(lang, node, source, file_symbol_name, calls, references);
         return;
     }
@@ -2224,8 +2224,8 @@ pub(super) const C_MACRO_PROBE: &str = "__devmap_macro_probe";
 /// nine Metal `inline` template helpers, each stamped into a kernel by a
 /// `KERNEL(...)` macro and each published confidently dead.
 ///
-/// The body is parsed, not scanned — the way [`probe_macro_body`] treats a
-/// Rust macro invocation — by the file's own grammar, twice: bare, for a
+/// The body is parsed, not scanned — the way [`probe_macro_uses`] treats a
+/// Rust macro invocation — by the file's own grammar, bare for a
 /// declaration-shaped body (`kernel void NAME(…) { … }`), and wrapped in a
 /// function, for a statement-shaped one. A `call_expression` outside any
 /// `ERROR` subtree in either parse is a syntactic call; a name inside a comment
@@ -2252,7 +2252,8 @@ pub(super) fn extract_c_macro_body_calls(
         return;
     };
     let raw = get_node_text(value, source);
-    if raw.len() > C_MACRO_BODY_MAX_BYTES {
+    let is_object_like = node.kind() == "preproc_def";
+    if raw.len() > C_MACRO_BODY_MAX_BYTES || (is_object_like && !raw.contains('(')) {
         return;
     }
     let mut parameters = BTreeSet::new();
@@ -2278,7 +2279,23 @@ pub(super) fn extract_c_macro_body_calls(
         };
         collect_c_probe_calls(tree.root_node(), &probe, &parameters, &mut found);
     }
-    let caller = format!("{file_symbol_name}::{name}");
+    // `#define LEAF do_thing(x)` leaves the `;` to its use site, and without one
+    // the grammar places no call. A supplied `;` proves nothing about a body
+    // that still does not parse, so that one is left alone.
+    if !body.trim_end().ends_with([';', '}']) {
+        let probe = format!("void {C_MACRO_PROBE}() {{\n{body};\n}}\n");
+        if let Some(tree) = parse_c_probe(lang, &probe).filter(|tree| !tree.root_node().has_error())
+        {
+            collect_c_probe_calls(tree.root_node(), &probe, &parameters, &mut found);
+        }
+    }
+    // Only a function-like macro is a symbol; the calls of `#define LEAF f(x)`
+    // are the file's.
+    let caller = if is_object_like {
+        file_symbol_name.to_string()
+    } else {
+        format!("{file_symbol_name}::{name}")
+    };
     let span = node_span(value);
     for (callee, receiver) in found {
         references.push(ExtractedReference {

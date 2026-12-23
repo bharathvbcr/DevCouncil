@@ -239,6 +239,7 @@ pub(crate) fn named_import(
         alias: None,
         span,
         path_load: None,
+        test_scoped: false,
     }
 }
 
@@ -263,6 +264,7 @@ pub(crate) fn aliased_import(
         alias,
         span,
         path_load: None,
+        test_scoped: false,
     }
 }
 

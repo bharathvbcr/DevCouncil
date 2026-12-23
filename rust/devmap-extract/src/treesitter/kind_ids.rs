@@ -422,6 +422,7 @@ fn specialized_extract_kinds(lang: &str) -> Option<&'static [&'static str]> {
             "call_expression",
             "let_declaration",
             "struct_expression",
+            "struct_pattern",
         ],
         "go" => &[
             "function_declaration",

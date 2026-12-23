@@ -124,6 +124,7 @@ pub(crate) fn extract_using(node: Node, source: &str, imports: &mut Vec<Extracte
         alias: parsed.alias,
         span: node_span(node),
         path_load: None,
+        test_scoped: false,
     });
 }
 

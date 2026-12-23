@@ -274,6 +274,10 @@ name = "resolved_edges_survive_a_refused_first_pass"
 required-features = ["parse"]
 
 [[test]]
+name = "rust_dead_tier_fixes"
+required-features = ["parse"]
+
+[[test]]
 name = "field_and_private_global_liveness"
 required-features = ["parse"]
 

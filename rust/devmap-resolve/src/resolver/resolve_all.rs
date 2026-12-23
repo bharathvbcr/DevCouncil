@@ -241,7 +241,8 @@ use super::*;
 /// so imports of them bind; stored JS/TS edges and unresolved classes are stale.
 /// A TypeScript chain looks a method up on the file that declares its type, a
 /// Swift array reaches the tree's array extensions and `Type.member` its type,
-/// and an annotated Python `self.field` types its receiver.
+/// and an annotated Python `self.field` types its receiver. A Rust receiver
+/// written as a type (`Row`, `Event::Done`, `Self`) owns the field read from it.
 pub const RESOLUTION_REUSE_EPOCH: &str = "42";
 
 /// How the reuse cache's per-file blobs are encoded on disk.

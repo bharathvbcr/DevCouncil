@@ -25,7 +25,7 @@ use crate::graph_intel::{
     compute_precomputed_intel, god_node_path_and_name, FileCouplingRecord, GodNode,
     PrecomputedGraphIntel,
 };
-use crate::liveness::{analyze_liveness_with_coverage, DiscoveryCoverage};
+use crate::liveness::{analyze_liveness_with_coverage, rust_test_mod_files, DiscoveryCoverage};
 use crate::model::{AnalysisStatus, AnalysisSummary};
 use crate::resolution_rate::{Permille, ResolutionRate, UnresolvedTaxonomy};
 
@@ -604,6 +604,7 @@ fn imports_semantically_equal(
                 && x.imported_names == y.imported_names
                 && x.local_names == y.local_names
                 && x.alias == y.alias
+                && x.test_scoped == y.test_scoped
         })
 }
 
@@ -674,6 +675,9 @@ fn liveness_inputs_unchanged<R: ResolutionView>(
                 || a.kind != b.kind
                 || a.is_exported != b.is_exported
                 || a.is_test_scoped != b.is_test_scoped
+                // What a member's declaration says of it (derived, serde,
+                // tagged) decides whether it can be reported dead.
+                || a.signature != b.signature
                 || span_changed
             {
                 return false;
@@ -1261,7 +1265,17 @@ pub fn analyze_incremental_view<R: ResolutionView>(
         }
         false
     });
-    if external_exemption_hits_component {
+    // A Rust file is a test file when `#[cfg(test)]` mounts it from another file.
+    // An import edge normally keeps the two in one component; where it does not,
+    // the component alone would read the file as production code.
+    let all_test_mods = rust_test_mod_files(input.new_extractions);
+    let test_mods_differ = !all_test_mods.is_empty() && {
+        let own_test_mods = rust_test_mod_files(&component_extractions);
+        component_files
+            .iter()
+            .any(|file| all_test_mods.contains(file) != own_test_mods.contains(file))
+    };
+    if external_exemption_hits_component || test_mods_differ {
         return fallback_full(
             &input,
             precomputed_clone_coverage,

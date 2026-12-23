@@ -398,7 +398,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                     .is_some_and(|text| text.contains("super"))
                     && rust_inline_module_depth(node) > 0;
                 let macro_calls_inside = if may_absorb {
-                    super::calls::rust_macro_calls(node, source, "")
+                    super::calls::rust_macro_calls(node, source)
                 } else {
                     Vec::new()
                 };
@@ -859,6 +859,48 @@ fn rust_item_has_cfg_test_attr(node: Node, source: &str) -> bool {
     false
 }
 
+/// Whether a declaration carries `#[cfg_attr(not(test), allow(dead_code))]` (or
+/// `expect`): the author's statement that only tests call it.
+///
+/// Not a test scope. The item is compiled into every build, so what it calls is
+/// still called from production code.
+pub(super) fn rust_item_is_waived_outside_tests(node: Node, source: &str) -> bool {
+    let mut previous = crate::parent_index::prev_sibling_of(node);
+    while let Some(sibling) = previous {
+        match sibling.kind() {
+            "attribute_item" => {
+                let text = get_node_text(sibling, source);
+                let args = rust_attribute_body(&text)
+                    .strip_prefix("cfg_attr")
+                    .and_then(|rest| rest.trim().strip_prefix('('))
+                    .and_then(|rest| rest.trim_end().strip_suffix(')'))
+                    .map(rust_split_top_level_commas)
+                    .unwrap_or_default();
+                let compact = |part: &str| part.split_whitespace().collect::<String>();
+                let waives = |part: &str| {
+                    let part = compact(part);
+                    ["allow(", "expect("].iter().any(|lint| {
+                        part.strip_prefix(lint)
+                            .and_then(|rest| rest.strip_suffix(')'))
+                            .is_some_and(|lints| lints.split(',').any(|name| name == "dead_code"))
+                    })
+                };
+                if let [predicate, attributes @ ..] = args.as_slice() {
+                    if compact(predicate) == "not(test)"
+                        && attributes.iter().any(|part| waives(part))
+                    {
+                        return true;
+                    }
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        previous = crate::parent_index::prev_sibling_of(sibling);
+    }
+    false
+}
+
 /// Collect byte spans of every Rust item/module gated by `#[cfg(test)]` (or
 /// `#[cfg(all(test, ...))]`), plus whether the entire file has `#![cfg(test)]`.
 ///
@@ -935,6 +977,15 @@ pub(super) fn stamp_test_scopes(
             .wiring
             .iter()
             .any(|w| w.kind == WiringKind::TestFile);
+    // A `mod helpers;` under `#[cfg(test)]` makes a test file of another file,
+    // which says nothing about it itself.
+    for import in &mut extraction.imports {
+        import.test_scoped = (rust_file_is_cfg_test
+            || rust_cfg_test_spans.iter().any(|&(start, end)| {
+                start <= import.span.start_byte && import.span.end_byte <= end
+            }))
+            && crate::model::rust_mod_declaration_name(&import.raw_import).is_some();
+    }
     if is_test_file {
         for sym in &mut extraction.symbols {
             sym.is_test_scoped = true;
@@ -1520,6 +1571,7 @@ pub(super) fn rust_use_imports(
             alias: None,
             span: span.clone(),
             path_load: None,
+            test_scoped: false,
         });
     }
     for (specifier, alias) in whole_module {
@@ -1531,6 +1583,7 @@ pub(super) fn rust_use_imports(
             alias,
             span: span.clone(),
             path_load: None,
+            test_scoped: false,
         });
     }
     Some(())

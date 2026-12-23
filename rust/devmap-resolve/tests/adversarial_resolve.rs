@@ -97,6 +97,7 @@ fn import(specifier: &str) -> ExtractedImport {
         alias: None,
         span: span(),
         path_load: None,
+        test_scoped: false,
     }
 }
 
