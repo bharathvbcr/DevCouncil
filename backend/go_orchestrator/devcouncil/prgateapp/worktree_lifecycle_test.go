@@ -167,7 +167,10 @@ func TestCLIRunnerConcurrentWarmMirrorStage4AndCleanRebaseReuse(t *testing.T) {
 			ExitCode: prgate.ExitPass,
 			BaseSHA:  base1,
 			HeadSHA:  head1,
-			Blast:    prgate.BlastQualification{Complete: true},
+			// head1 forks at base1. Reuse is refused for a cached report
+			// that does not name the merge-base it was evaluated against.
+			MergeBaseSHA: base1,
+			Blast:        prgate.BlastQualification{Complete: true},
 		},
 		Verify: VerifyReport{
 			BaseSHA: base1,
