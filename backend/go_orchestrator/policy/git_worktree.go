@@ -19,10 +19,12 @@ import (
 const (
 	maxGitMetadataBytes      = 4096
 	maxRelocationClimbDepth  = 4
-	worktreeRepairTimeout    = 10 * time.Second
 	minRelativePathsGitMajor = 2
 	minRelativePathsGitMinor = 48
 )
+
+// worktreeRepairTimeout bounds one repair of a relocated worktree.
+var worktreeRepairTimeout = 10 * time.Second
 
 var (
 	gitRelativePathsOnce sync.Once
@@ -77,7 +79,7 @@ func gitSupportsRelativeWorktreePaths() bool {
 		if err, timedOut := proc.RunBounded(ctx, cmd.Run); err != nil || timedOut || out.Overflowed() {
 			return
 		}
-		maj, min, _, ok := parseGitVersion(string(out.Bytes()))
+		maj, min, _, ok := parseGitVersion(out.String())
 		if ok && versionSupportsRelativeWorktreePaths(maj, min) {
 			gitRelativePathsOK = true
 		}
@@ -467,10 +469,8 @@ func tryRepairRelocatedWorktree(candPath, knownCommonDir string) bool {
 		"GIT_CONFIG_GLOBAL="+emptyCfg,
 		"GIT_TERMINAL_PROMPT=0",
 	)
-	if err, timedOut := proc.RunBounded(ctx, cmd.Run); err != nil || timedOut {
-		return false
-	}
-	return true
+	err, timedOut := proc.RunBounded(ctx, cmd.Run)
+	return err == nil && !timedOut
 }
 
 // isRegisteredMember enforces bidirectional verification between the common Git
