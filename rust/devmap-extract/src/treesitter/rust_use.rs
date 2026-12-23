@@ -318,6 +318,9 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
     let mut macros = BTreeSet::new();
     let mut macro_calls: Vec<RustMacroCall> = Vec::new();
     let mut macros_defined = BTreeSet::new();
+    // Per `macro_rules!` name: what its definitions invoke, while every one of
+    // them declares nothing by itself.
+    let mut macro_inertness: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
     let mut attr_macros: Vec<RustAttrMacro> = Vec::new();
     let mut macro_use = false;
     let mut no_std = false;
@@ -413,6 +416,8 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                             name,
                             start: node.start_byte(),
                             declares,
+                            plain_arguments: rust_macro_invocation_tokens(node)
+                                .and_then(|tokens| rust_tokens_declare_nothing(tokens, source)),
                         });
                     }
                 }
@@ -529,6 +534,14 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
             }
             "macro_definition" => {
                 if let Some(name) = get_child_text(node, "name", source) {
+                    let inert = rust_macro_definition_declares_nothing(node, source);
+                    match (macro_inertness.get_mut(&name), inert) {
+                        (None, inert) => {
+                            macro_inertness.insert(name.clone(), inert);
+                        }
+                        (Some(Some(known)), Some(more)) => known.extend(more),
+                        (Some(known), _) => *known = None,
+                    }
                     macros_defined.insert(name);
                 }
             }
@@ -631,6 +644,15 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                 no_implicit_prelude,
                 calls: macro_calls,
                 defined: macros_defined.into_iter().collect(),
+                inert: macro_inertness
+                    .into_iter()
+                    .filter_map(|(name, invokes)| {
+                        let mut invokes = invokes?;
+                        invokes.sort();
+                        invokes.dedup();
+                        Some(RustInertMacro { name, invokes })
+                    })
+                    .collect(),
                 attrs: attr_macros,
                 macro_use,
                 extern_crates,
@@ -1315,6 +1337,144 @@ fn rust_macro_stands_as_statement(node: Node) -> bool {
         }
         _ => false,
     }
+}
+
+/// The token tree of a macro invocation.
+fn rust_macro_invocation_tokens(invocation: Node) -> Option<Node> {
+    let mut cursor = invocation.walk();
+    let tokens = invocation
+        .children(&mut cursor)
+        .find(|child| child.kind() == "token_tree");
+    tokens
+}
+
+/// [`rust_tokens_declare_nothing`] over what a `macro_rules!` definition can
+/// expand to: the right-hand side of each of its rules. A rule the grammar
+/// could not split into its two sides answers `None`.
+fn rust_macro_definition_declares_nothing(definition: Node, source: &str) -> Option<Vec<String>> {
+    let mut invoked: Vec<String> = Vec::new();
+    let mut cursor = definition.walk();
+    let mut rules = 0usize;
+    for child in definition.children(&mut cursor) {
+        if child.is_error() || child.is_missing() {
+            return None;
+        }
+        if child.kind() != "macro_rule" {
+            continue;
+        }
+        rules += 1;
+        let right = child.child_by_field_name("right")?;
+        invoked.extend(rust_tokens_declare_nothing(right, source)?);
+    }
+    if rules == 0 {
+        return None;
+    }
+    Some(invoked)
+}
+
+/// The keywords one of which every declaration of a name in a scope needs: an
+/// item, a `use`, an `extern crate`, a `let`, or a macro definition.
+const RUST_DECLARING_KEYWORDS: &[&str] = &[
+    "fn",
+    "struct",
+    "enum",
+    "union",
+    "trait",
+    "impl",
+    "mod",
+    "use",
+    "type",
+    "const",
+    "static",
+    "extern",
+    "let",
+    "macro",
+    "macro_rules",
+];
+
+/// Whether the tokens under `root` (a `macro_rules!` definition, or the token
+/// tree of an invocation) hold nothing that can declare a name: `Some` with the
+/// macros invoked among them when no token is one of
+/// [`RUST_DECLARING_KEYWORDS`] and every macro invoked is written as a bare
+/// name; `None` otherwise, and when the walk is cut short.
+///
+/// Strings, characters and comments are nodes of their own and are not read.
+/// The name of the `'static` lifetime is not the keyword. A token the grammar
+/// could not place (an error node) answers `None`.
+fn rust_tokens_declare_nothing(root: Node, source: &str) -> Option<Vec<String>> {
+    const MAX_TOKENS: usize = 4096;
+    let mut invoked: Vec<String> = Vec::new();
+    let mut seen = 0usize;
+    // Depth-first, in source order: the last three leaves decide what a `!` is.
+    let mut stack = vec![root];
+    let mut previous: [Option<(&str, &str)>; 2] = [None, None];
+    let mut pending_bang: Option<String> = None;
+    while let Some(node) = stack.pop() {
+        if node.is_error() || node.is_missing() {
+            return None;
+        }
+        let kind = node.kind();
+        if matches!(
+            kind,
+            "string_literal"
+                | "raw_string_literal"
+                | "char_literal"
+                | "line_comment"
+                | "block_comment"
+        ) {
+            pending_bang = None;
+            previous = [previous[1], Some((kind, ""))];
+            continue;
+        }
+        if node.child_count() > 0 {
+            // `name ! ( .. )`: the delimited tree right after the `!`.
+            if matches!(kind, "token_tree" | "token_tree_pattern") {
+                if let Some(name) = pending_bang.take() {
+                    invoked.push(name);
+                }
+            }
+            let mut cursor = node.walk();
+            let children: Vec<Node> = node.children(&mut cursor).collect();
+            stack.extend(children.into_iter().rev());
+            continue;
+        }
+        seen += 1;
+        if seen > MAX_TOKENS {
+            return None;
+        }
+        let text = source.get(node.byte_range())?;
+        // A `!` that was not followed by a delimited tree invoked nothing.
+        let opens_tree = matches!(text, "(" | "[" | "{");
+        if !opens_tree {
+            pending_bang = None;
+        }
+        let after_apostrophe = previous[1].is_some_and(|(_, text)| text == "'");
+        if RUST_DECLARING_KEYWORDS.contains(&text) && !(text == "static" && after_apostrophe) {
+            return None;
+        }
+        if text == "!" {
+            if let Some((prev_kind, prev_text)) = previous[1] {
+                // `$m!(..)` invokes whatever macro the caller names.
+                if prev_kind == "metavariable" {
+                    return None;
+                }
+                if prev_kind == "identifier" {
+                    // A path (`a::b!`, `$crate::b!`) names a macro this reader
+                    // cannot place.
+                    if previous[0].is_some_and(|(_, before)| before.ends_with("::")) {
+                        return None;
+                    }
+                    pending_bang = Some(prev_text.to_string());
+                }
+            }
+        }
+        if !opens_tree {
+            previous = [previous[1], Some((kind, text))];
+        }
+    }
+    invoked.sort();
+    invoked.dedup();
+    Some(invoked)
 }
 
 /// Whether a child of a block is a statement-position macro invocation.

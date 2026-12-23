@@ -2391,6 +2391,29 @@ pub struct RustMacroCall {
     /// all it declares. Empty for every other macro.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declares: Vec<String>,
+    /// `Some` when the invocation's own tokens hold nothing that could declare
+    /// a name whatever the macro does with them (see [`RustInertMacro`]); the
+    /// list is the macros invoked among those tokens. `None` otherwise, and for
+    /// a payload written before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain_arguments: Option<Vec<String>>,
+}
+
+/// A `macro_rules!` definition that cannot declare a name in the scope of its
+/// invocation by itself: none of its tokens is a keyword that opens an item, a
+/// `use`, an `extern crate` or a `let`, and every macro it invokes is written
+/// as a bare name, listed in `invokes`. What such a macro expands to can still
+/// declare a name through the tokens it is handed
+/// ([`RustMacroCall::plain_arguments`]) or through a macro it invokes, so a
+/// reader checks those too.
+///
+/// A name with two definitions in one file is listed only when both qualify,
+/// with the union of what they invoke.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustInertMacro {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invokes: Vec<String>,
 }
 
 /// An attribute macro (anything but a known inert built-in) written on an item
@@ -2444,6 +2467,11 @@ pub struct RustMacroFacts {
     pub facts_version: u32,
     pub calls: Vec<RustMacroCall>,
     pub defined: Vec<String>,
+    /// The definitions among `defined` that declare nothing by themselves.
+    /// Absent from a payload written before it was recorded, which reads as
+    /// "none known": the cautious direction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inert: Vec<RustInertMacro>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attrs: Vec<RustAttrMacro>,
     /// A `#[macro_use]` sits on something this file cannot account for: not an
