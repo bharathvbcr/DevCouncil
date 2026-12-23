@@ -1265,7 +1265,11 @@ impl Store {
     /// no external SQLite write has mutated `generations.analysis_json` since the
     /// last verified commit). In-memory stores have no file/WAL watermark to
     /// detect direct SQL mutations and fall back to `generations.analysis_json`.
-    fn analysis_meta_trusted(&self, conn: &rusqlite::Connection, generation: u32) -> Result<bool> {
+    pub(super) fn analysis_meta_trusted(
+        &self,
+        conn: &rusqlite::Connection,
+        generation: u32,
+    ) -> Result<bool> {
         if self.db_path.is_none() {
             return Ok(false);
         }

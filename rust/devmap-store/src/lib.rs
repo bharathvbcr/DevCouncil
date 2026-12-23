@@ -1,5 +1,6 @@
 pub mod architecture;
 pub mod ask_fts;
+mod attribution_chunks;
 pub mod coverage;
 pub mod csr;
 pub mod db;

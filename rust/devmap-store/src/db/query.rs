@@ -96,7 +96,7 @@ impl Store {
             total: u32::try_from(rows.len()).map_err(|_| refusal("symbol count exceeds u32"))?,
             rows,
             repo_root: self.generation_repo_root_in(&snapshot, generation)?,
-            analysis: Self::analysis_disclosure_in(&snapshot, generation)?,
+            analysis: self.analysis_disclosure_in(&snapshot, generation)?,
             narrowing: None,
         }))
     }
@@ -132,7 +132,7 @@ impl Store {
                     .map_err(|_| refusal("symbol count exceeds u32"))?,
                 rows,
                 repo_root: self.generation_repo_root_in(&snapshot, generation)?,
-                analysis: Self::analysis_disclosure_in(&snapshot, generation)?,
+                analysis: self.analysis_disclosure_in(&snapshot, generation)?,
                 narrowing: None,
             },
             files,
@@ -330,7 +330,7 @@ impl Store {
             // one reader that strips the summary's two vectors in SQLite. A
             // search that finds nothing is only a completed check if the corpus
             // it searched was complete, and that is the fact this carries.
-            analysis: Self::analysis_disclosure_in(&snapshot, generation)?,
+            analysis: self.analysis_disclosure_in(&snapshot, generation)?,
             narrowing: None,
         }))
     }
@@ -517,7 +517,7 @@ impl Store {
             total,
             rows,
             repo_root: self.generation_repo_root_in(&snapshot, generation)?,
-            analysis: Self::analysis_disclosure_in(&snapshot, generation)?,
+            analysis: self.analysis_disclosure_in(&snapshot, generation)?,
             narrowing: applied,
         }))
     }
@@ -1679,7 +1679,7 @@ impl Store {
                 path,
                 min_confidence,
             )?,
-            analysis: Self::analysis_disclosure_in(&snapshot, generation)?,
+            analysis: self.analysis_disclosure_in(&snapshot, generation)?,
         }))
     }
 
@@ -1935,13 +1935,14 @@ impl Store {
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
-        let Some(index) = Self::latest_edge_snapshot_in_tx(&snapshot, gen)? else {
+        let Some(index) = self.latest_edge_snapshot_in_tx(&snapshot, gen)? else {
             return Ok(None);
         };
         Ok(Some((gen, index)))
     }
 
     fn latest_edge_snapshot_in_tx(
+        &self,
         snapshot: &Connection,
         gen: u32,
     ) -> Result<Option<GenerationEdges>> {
@@ -1972,7 +1973,7 @@ impl Store {
         {
             return Ok(None);
         }
-        let analysis = Self::analysis_disclosure_in(snapshot, gen)?;
+        let analysis = self.analysis_disclosure_in(snapshot, gen)?;
         let index = match GenerationEdges::decode_snapshot(&blob, gen, analysis) {
             Ok(index) if index.len() as i64 == stored_edge_count => index,
             _ => return Ok(None),
@@ -2068,10 +2069,10 @@ impl Store {
     /// for `generation`.
     ///
     /// Returns `Ok(None)` when `generation` does not exist (pruned mid-query),
-    /// when `generation_scoped_attribution_buckets` is absent (pre-v43 store),
-    /// or when `generation` has no persisted bucket rows (e.g. an unmigrated
-    /// v42 generation or a clean generation with zero unattributed sites) — in
-    /// all such cases callers fall back deterministically to
+    /// when a stored run does not decode, or when `generation` has no persisted
+    /// buckets (e.g. an unmigrated v42 generation or a clean generation with
+    /// zero unattributed sites) — in all such cases callers fall back
+    /// deterministically to
     /// [`Self::unattributed_sites_naming`].
     pub fn scoped_attribution_index(
         &self,
@@ -2104,45 +2105,9 @@ impl Store {
             let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
                 return Ok(None);
             };
-            if !Self::relation_is_table(&snapshot, "generation_scoped_attribution_buckets")? {
+            let Some(buckets) = crate::attribution_chunks::load_all(&snapshot, generation)? else {
                 return Ok(None);
-            }
-            let mut stmt = snapshot.prepare(
-                "SELECT scope_kind, scope_id, callee_name, sites_json, overflow_count
-                   FROM generation_scoped_attribution_buckets
-                  WHERE generation_id = ?1",
-            )?;
-            let mut rows = stmt.query(params![generation])?;
-            let mut buckets = std::collections::HashMap::new();
-            while let Some(row) = rows.next()? {
-                super::record_scoped_attribution_row_scan();
-                let kind_str: String = row.get(0)?;
-                let Some(scope_kind) =
-                    crate::scoped_attribution::AttributionScopeKind::parse(&kind_str)
-                else {
-                    continue;
-                };
-                let scope_id: String = row.get(1)?;
-                let callee_name: String = row.get(2)?;
-                let sites_json: String = row.get(3)?;
-                let overflow_count: i64 = row.get(4)?;
-                let sites: Vec<crate::scoped_attribution::ScopedAttributionSite> =
-                    match serde_json::from_str(&sites_json) {
-                        Ok(parsed) => parsed,
-                        Err(_) => return Ok(None),
-                    };
-                buckets.insert(
-                    crate::scoped_attribution::ScopedBucketKey {
-                        scope_kind,
-                        scope_id,
-                        callee_name,
-                    },
-                    crate::scoped_attribution::ScopedAttributionBucket {
-                        sites,
-                        overflow_count: u32::try_from(overflow_count.max(0)).unwrap_or(u32::MAX),
-                    },
-                );
-            }
+            };
             if buckets.is_empty() {
                 return Ok(None);
             }
@@ -2158,12 +2123,12 @@ impl Store {
     }
 
     /// Batch-probe specific `(scope_kind, scope_id, callee_name)` buckets at
-    /// `generation` directly on the `WITHOUT ROWID` primary key.
+    /// `generation`, decoding only the stored runs that hold them.
     ///
-    /// Returns `Ok(None)` when `generation` is absent, the v43 table does not
-    /// exist, `generation` has no v43 bucket rows at all, or any probed row
-    /// contains malformed `sites_json` — in all such cases callers fall back
-    /// deterministically to [`Self::unattributed_sites_naming`].
+    /// Returns `Ok(None)` when `generation` is absent, `generation` has no
+    /// buckets at all, or any run read for a probe does not decode — in all such
+    /// cases callers fall back deterministically to
+    /// [`Self::unattributed_sites_naming`].
     pub fn scoped_attribution_buckets(
         &self,
         generation: u32,
@@ -2180,67 +2145,10 @@ impl Store {
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
-        if !Self::relation_is_table(&snapshot, "generation_scoped_attribution_buckets")? {
+        if !crate::attribution_chunks::has_buckets(&snapshot, generation)? {
             return Ok(None);
         }
-        let has_rows: bool = snapshot.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM generation_scoped_attribution_buckets
-                  WHERE generation_id = ?1
-             )",
-            params![generation],
-            |row| row.get(0),
-        )?;
-        if !has_rows {
-            return Ok(None);
-        }
-        if keys.is_empty() {
-            return Ok(Some(std::collections::BTreeMap::new()));
-        }
-
-        let mut stmt = snapshot.prepare(
-            "SELECT sites_json, overflow_count
-               FROM generation_scoped_attribution_buckets
-              WHERE generation_id = ?1
-                AND scope_kind = ?2
-                AND scope_id = ?3
-                AND callee_name = ?4",
-        )?;
-        let mut out = std::collections::BTreeMap::new();
-        let mut seen = std::collections::HashSet::with_capacity(keys.len());
-        for key in keys {
-            if !seen.insert(key) {
-                continue;
-            }
-            let Some((sites_json, overflow_count)) = stmt
-                .query_row(
-                    params![
-                        generation,
-                        key.scope_kind.as_str(),
-                        key.scope_id.as_str(),
-                        key.callee_name.as_str()
-                    ],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-                )
-                .optional()?
-            else {
-                continue;
-            };
-            super::record_scoped_attribution_row_scan();
-            let sites: Vec<crate::scoped_attribution::ScopedAttributionSite> =
-                match serde_json::from_str(&sites_json) {
-                    Ok(parsed) => parsed,
-                    Err(_) => return Ok(None),
-                };
-            out.insert(
-                key.clone(),
-                crate::scoped_attribution::ScopedAttributionBucket {
-                    sites,
-                    overflow_count: u32::try_from(overflow_count.max(0)).unwrap_or(u32::MAX),
-                },
-            );
-        }
-        Ok(Some(out))
+        crate::attribution_chunks::load_keys(&snapshot, generation, keys)
     }
 
     /// Batch-lookup `is_exported` for a set of symbol `qualified_name`s at
@@ -2612,7 +2520,7 @@ impl Store {
         drop(stmt);
         // Read for `gen` specifically — the generation the rows came from,
         // which may already be behind the store's latest.
-        let analysis = Self::analysis_disclosure_in(&snapshot, gen)?;
+        let analysis = self.analysis_disclosure_in(&snapshot, gen)?;
         let index = builder
             .finish_with_stored_evidence(analysis, EdgeOrder::ReadOrder)
             .map_err(|error| refusal(error.to_string()))?
@@ -2695,7 +2603,7 @@ impl Store {
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
-        Self::analysis_disclosure_in(&snapshot, generation)
+        self.analysis_disclosure_in(&snapshot, generation)
     }
 
     /// Count of `(pattern_recovered, parse_failed)` files in the latest
@@ -2729,9 +2637,17 @@ impl Store {
     }
 
     fn analysis_disclosure_in(
+        &self,
         snapshot: &Connection,
         generation: u32,
     ) -> Result<Option<AnalysisDisclosure>> {
+        if let Some(json) = self.analysis_extract_in(snapshot, generation, "disclosure_json")? {
+            return serde_json::from_str::<AnalysisDisclosure>(&json)
+                .map(Some)
+                .map_err(|error| {
+                    refusal(format!("stored generation analysis is invalid: {error}"))
+                });
+        }
         let raw: Option<String> = snapshot
             .query_row(
                 "SELECT json_remove(analysis_json, '$.dead_symbols', '$.communities')
@@ -2750,6 +2666,34 @@ impl Store {
         .transpose()
     }
 
+    /// One part of `generation`'s analysis document from
+    /// `generation_analysis_meta`, or `None` when the document has to be read.
+    ///
+    /// The row counts only while nothing but this store's own write has touched
+    /// the database since it was written, the rule its status and epoch columns
+    /// are read under (`Store::analysis_meta_trusted`).
+    fn analysis_extract_in(
+        &self,
+        snapshot: &Connection,
+        generation: u32,
+        column: &'static str,
+    ) -> Result<Option<String>> {
+        debug_assert!(crate::schema::GENERATION_ANALYSIS_META_EXTRACTS.contains(&column));
+        if !Self::has_column(snapshot, "generation_analysis_meta", column)?
+            || !self.analysis_meta_trusted(snapshot, generation)?
+        {
+            return Ok(None);
+        }
+        Ok(snapshot
+            .query_row(
+                &format!("SELECT {column} FROM generation_analysis_meta WHERE generation_id = ?1"),
+                params![generation],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// The abandoned cycles one generation's analysis recorded.
     ///
     /// `None` means the column could not be read as a scan: no analysis row, or
@@ -2760,16 +2704,24 @@ impl Store {
     /// Read with its own `json_extract` rather than through
     /// `AnalysisDisclosure`, which is deserialized on search, edge and status
     /// paths that have no use for a cluster list and would pay for parsing one.
-    fn dead_clusters_in(snapshot: &Connection, generation: u32) -> Result<Option<DeadClusterScan>> {
-        let raw: Option<String> = snapshot
-            .query_row(
-                "SELECT json_extract(analysis_json, '$.dead_clusters')
-                 FROM generations WHERE id = ?1",
-                params![generation],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
+    fn dead_clusters_in(
+        &self,
+        snapshot: &Connection,
+        generation: u32,
+    ) -> Result<Option<DeadClusterScan>> {
+        let raw: Option<String> =
+            match self.analysis_extract_in(snapshot, generation, "dead_clusters_json")? {
+                Some(json) => Some(json),
+                None => snapshot
+                    .query_row(
+                        "SELECT json_extract(analysis_json, '$.dead_clusters')
+                         FROM generations WHERE id = ?1",
+                        params![generation],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten(),
+            };
         let Some(raw) = raw else {
             return Ok(None);
         };
@@ -2785,16 +2737,20 @@ impl Store {
     /// `None` means no analysis row or a generation written before `unwired`
     /// existed — never an empty scan. Read with its own `json_extract` so
     /// unrelated query paths never pay to parse it.
-    fn unwired_in(snapshot: &Connection, generation: u32) -> Result<Option<UnwiredScan>> {
-        let raw: Option<String> = snapshot
-            .query_row(
-                "SELECT json_extract(analysis_json, '$.unwired')
-                 FROM generations WHERE id = ?1",
-                params![generation],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
+    fn unwired_in(&self, snapshot: &Connection, generation: u32) -> Result<Option<UnwiredScan>> {
+        let raw: Option<String> =
+            match self.analysis_extract_in(snapshot, generation, "unwired_json")? {
+                Some(json) => Some(json),
+                None => snapshot
+                    .query_row(
+                        "SELECT json_extract(analysis_json, '$.unwired')
+                         FROM generations WHERE id = ?1",
+                        params![generation],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten(),
+            };
         let Some(raw) = raw else {
             return Ok(None);
         };
@@ -2826,7 +2782,7 @@ impl Store {
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
-        Self::unwired_in(&snapshot, generation)
+        self.unwired_in(&snapshot, generation)
     }
 
     /// Check whether v44 precomputed graph-intelligence tables are populated
@@ -3118,7 +3074,8 @@ impl Store {
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
-        Self::dead_page_in(&snapshot, generation, limit, active_filter).map(Some)
+        self.dead_page_in(&snapshot, generation, limit, active_filter)
+            .map(Some)
     }
 
     /// [`Self::dead_page_filtered`] pinned to a caller-selected `generation`.
@@ -3139,18 +3096,20 @@ impl Store {
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
-        Self::dead_page_in(&snapshot, generation, limit, active_filter).map(Some)
+        self.dead_page_in(&snapshot, generation, limit, active_filter)
+            .map(Some)
     }
 
     fn dead_page_in(
+        &self,
         snapshot: &Connection,
         generation: u32,
         limit: usize,
         active_filter: Option<&DeadFilter>,
     ) -> Result<DeadPage> {
-        let analysis = Self::analysis_disclosure_in(snapshot, generation)?;
-        let mut dead_clusters = Self::dead_clusters_in(snapshot, generation)?;
-        let mut unwired = Self::unwired_in(snapshot, generation)?;
+        let analysis = self.analysis_disclosure_in(snapshot, generation)?;
+        let mut dead_clusters = self.dead_clusters_in(snapshot, generation)?;
+        let mut unwired = self.unwired_in(snapshot, generation)?;
         if let Some(f) = active_filter {
             if !f.paths.is_empty() || !f.languages.is_empty() {
                 let lang_paths = if f.languages.is_empty() {
@@ -3282,9 +3241,8 @@ impl Store {
         let mut sql = String::from(
             "SELECT COALESCE(f.language, ''), d.exemption_reason, COUNT(*)
              FROM generation_dead_symbols d
-             LEFT JOIN paths p ON p.path = d.file_path
              LEFT JOIN generation_files f
-                    ON f.generation_id = d.generation_id AND f.file_id = p.id
+                    ON f.generation_id = d.generation_id AND f.file_id = d.file_id
              WHERE d.generation_id = ? AND d.is_exempt = 1",
         );
         let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(i64::from(gen))];
@@ -3349,7 +3307,7 @@ impl Store {
                     test_reachability, test_caller_count
              FROM generation_dead_symbols
              WHERE generation_id = ?1
-               AND file_path = ?2
+               AND file_id = (SELECT id FROM paths WHERE path = ?2)
                AND is_exempt = 0
              ORDER BY confidence DESC, symbol_name, ordinal
              LIMIT ?3",
@@ -3577,7 +3535,7 @@ impl Store {
     }
 
     /// Reads every compound sub-function AST block signature of the latest
-    /// generation from `payload_clone_blocks`. Available in read-only builds
+    /// generation from the stored clone blocks. Available in read-only builds
     /// without the `parse` feature.
     pub fn latest_clone_block_candidates(&self) -> Result<Vec<CloneCandidate>> {
         let conn = lock_conn(&self.conn)?;
@@ -3601,60 +3559,61 @@ impl Store {
     }
 
     fn clone_block_candidates_in(snapshot: &Connection, gen: u32) -> Result<Vec<CloneCandidate>> {
+        // The stored ids, not the `payload_clone_blocks` view: a corpus has a
+        // handful of kinds and a few blocks per owner, so each name is looked
+        // up once and not once per row.
+        let kinds: std::collections::HashMap<i64, String> = snapshot
+            .prepare("SELECT id, text FROM clone_block_kinds")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_>>()?;
+        let mut owners = super::symbols::SymbolNames::default();
         let mut stmt = snapshot.prepare(
-            "SELECT p.path, b.owner_name, b.owner_qualified_name, b.block_kind,
+            "SELECT p.path, b.owner_symbol_id, b.name_tail, b.owner_name, b.kind_id,
                     b.span_start, b.span_end, b.body_exact, b.body_structural,
                     b.body_nodes, b.body_sketch
              FROM generations g
              JOIN file_rows r
                ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
-             JOIN payload_clone_blocks b ON b.payload_id = r.payload_id
+             JOIN clone_block_sites b ON b.payload_id = r.payload_id
              JOIN paths p ON p.id = r.file_id
              WHERE g.id = ?1
              ORDER BY r.row_id, b.ord_in_file",
         )?;
-        let rows = stmt.query_map(params![gen], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, Option<Vec<u8>>>(9)?,
-            ))
-        })?;
-
+        let mut rows = stmt.query(params![gen])?;
         let mut candidates = Vec::new();
-        for row in rows {
-            let (
-                path,
-                owner_name,
-                owner_qn,
-                block_kind,
-                start,
-                end,
-                exact,
-                structural,
-                nodes,
-                sketch_blob,
-            ) = row?;
-            let (span_start, span_end) = checked_span(&path, &owner_name, start, end)?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            let owner_id: i64 = row.get(1)?;
+            owners.ensure(snapshot, owner_id)?;
+            let qualified_name = owners.get(owner_id)?.to_string();
+            let symbol_name = match row.get::<_, Option<String>>(3)? {
+                Some(name) => name,
+                None => super::symbols::name_tail(&qualified_name, row.get(2)?).to_string(),
+            };
+            let kind_id: i64 = row.get(4)?;
+            let block_kind = kinds.get(&kind_id).cloned().ok_or_else(|| {
+                refusal(format!(
+                    "a clone block names clone_block_kinds id {kind_id}, which the store does \
+                     not hold"
+                ))
+            })?;
+            let (span_start, span_end) =
+                checked_span(&path, &symbol_name, row.get(5)?, row.get(6)?)?;
+            let exact: i64 = row.get(7)?;
+            let structural: i64 = row.get(8)?;
+            let nodes: i64 = row.get(9)?;
             candidates.push(CloneCandidate {
                 repo: None,
                 file_path: path,
-                symbol_name: owner_name,
-                qualified_name: owner_qn,
+                symbol_name,
+                qualified_name,
                 span_start,
                 span_end,
                 kind: SymbolKind::Function,
                 exact: exact as u64,
                 structural: structural as u64,
                 nodes: nodes.clamp(0, i64::from(u32::MAX)) as u32,
-                sketch: decode_sketch(sketch_blob),
+                sketch: decode_sketch(row.get(10)?),
                 is_block: true,
                 block_kind: Some(block_kind),
             });
@@ -4101,7 +4060,7 @@ impl Store {
         let Some((snapshot, generation)) = Self::latest_snapshot_paused(&conn)? else {
             return Ok(None);
         };
-        let analysis = Self::analysis_disclosure_in(&snapshot, generation)?;
+        let analysis = self.analysis_disclosure_in(&snapshot, generation)?;
 
         if let Some(paths) = allowed_paths {
             let mut stmt = snapshot.prepare(
@@ -4248,7 +4207,7 @@ impl Store {
         let Some((snapshot, generation)) = Self::latest_snapshot_paused(&conn)? else {
             return Ok(None);
         };
-        let analysis = Self::analysis_disclosure_in(&snapshot, generation)?;
+        let analysis = self.analysis_disclosure_in(&snapshot, generation)?;
         let mut stmt = snapshot.prepare(
             "SELECT p.path, n.kind, COUNT(*)
                FROM generations g
@@ -4309,7 +4268,7 @@ impl Store {
             return Ok(None);
         };
         let repo_root = self.generation_repo_root_in(&snapshot, generation)?;
-        let analysis = Self::analysis_disclosure_in(&snapshot, generation)?;
+        let analysis = self.analysis_disclosure_in(&snapshot, generation)?;
 
         let (corpus_symbols, scoped_symbols) = if let Some(paths) = allowed_paths {
             let mut stmt = snapshot.prepare(
@@ -5838,7 +5797,7 @@ impl Store {
         // allocations), and only the `<= limit` winning endpoints are hydrated via
         // indexed point lookups.
         if path_prefix.is_none() && name_needle_ascii_lower.is_none() {
-            if let Some(edges) = Self::latest_edge_snapshot_in_tx(&snapshot, gen)? {
+            if let Some(edges) = self.latest_edge_snapshot_in_tx(&snapshot, gen)? {
                 if stop() {
                     return Ok(None);
                 }

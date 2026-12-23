@@ -17,9 +17,10 @@ use crate::schema::{
     MIGRATION_V39_TO_V40_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41,
     MIGRATION_V41_TO_V42, MIGRATION_V42_TO_V43, MIGRATION_V43_TO_V44, MIGRATION_V44_TO_V45,
     MIGRATION_V45_TO_V46, MIGRATION_V46_TO_V47, MIGRATION_V47_EDGES_AND_LITERALS,
-    MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
-    MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
-    READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    MIGRATION_V47_GENERATION_COPIES, MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES,
+    MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9,
+    MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE, SEED_REBIND_TABLE,
+    VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -661,7 +662,79 @@ impl Store {
             }
         }
         Self::compact_ledger_reasons(conn)?;
-        Self::move_edges_and_literals_onto_symbols(conn)
+        Self::move_edges_and_literals_onto_symbols(conn)?;
+        Self::share_generation_copies(conn)
+    }
+
+    /// The third part of the v47 rung ([`MIGRATION_V47_GENERATION_COPIES`]):
+    /// dead lists, attribution buckets and clone blocks onto the tables that
+    /// hold each of them once, and the superseded generations' dead lists out
+    /// of `analysis_json`.
+    ///
+    /// Guarded on the shape and counted on both sides like the parts before it.
+    fn share_generation_copies(conn: &Connection) -> Result<()> {
+        let dead_is_table = Self::relation_is_table(conn, "generation_dead_symbols")?;
+        let blocks_are_table = Self::relation_is_table(conn, "payload_clone_blocks")?;
+        if !dead_is_table && !blocks_are_table {
+            return Ok(());
+        }
+        if dead_is_table != blocks_are_table {
+            return Err(refusal(
+                "the store holds one of generation_dead_symbols and payload_clone_blocks as a \
+                 table and the other as a view; schema 47 moves both at once and cannot finish a \
+                 store left between the two",
+            ));
+        }
+        let count = |relation: &str| -> Result<i64> {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {relation}"), [], |row| {
+                row.get(0)
+            })
+        };
+        let before = (
+            count("generation_dead_symbols")?,
+            count("payload_clone_blocks")?,
+        );
+        conn.execute_batch(MIGRATION_V47_GENERATION_COPIES)?;
+        let after = (
+            count("generation_dead_symbols")?,
+            count("payload_clone_blocks")?,
+        );
+        if before != after {
+            return Err(refusal(format!(
+                "moving dead lists and clone blocks onto shared rows lost some: \
+                 (dead, blocks) {before:?} before, {after:?} after; the store has been left \
+                 unmigrated"
+            )));
+        }
+        crate::attribution_chunks::convert_bucket_rows(conn)?;
+        let latest: Option<i64> =
+            conn.query_row("SELECT MAX(id) FROM generations", [], |row| row.get(0))?;
+        if let Some(latest) = latest {
+            Self::drop_superseded_dead_lists(conn, latest)?;
+        }
+        Ok(())
+    }
+
+    /// Take the dead-symbol list out of the analysis document of every
+    /// generation before `latest`.
+    ///
+    /// The list is 8.2 of the document's 8.6 MB on DevCouncil and
+    /// `generation_dead_symbols` holds it too. Only the newest generation's
+    /// document is ever read as a whole summary (`Store::latest_analysis`, in
+    /// this binary and in every binary back to the reader floor), so that one
+    /// keeps it and a superseded one does not. The field goes rather than
+    /// becoming `[]`: a summary without it does not parse, where an empty list
+    /// would read as a generation with no dead code.
+    pub(super) fn drop_superseded_dead_lists(conn: &Connection, latest: i64) -> Result<usize> {
+        conn.execute(
+            "UPDATE generations
+                SET analysis_json = json_remove(analysis_json, '$.dead_symbols')
+              WHERE id < ?1
+                AND CASE WHEN json_valid(analysis_json)
+                         THEN json_type(analysis_json, '$.dead_symbols') IS NOT NULL
+                         ELSE 0 END",
+            params![latest],
+        )
     }
 
     /// The second half of the v47 rung ([`MIGRATION_V47_EDGES_AND_LITERALS`]):
@@ -1104,6 +1177,13 @@ impl Store {
         if !conn.is_readonly(rusqlite::MAIN_DB)? {
             conn.execute_batch(FTS_INTEGRITY_WATERMARK_TABLE)?;
             conn.execute_batch(GENERATION_ANALYSIS_META_TABLE)?;
+            for column in crate::schema::GENERATION_ANALYSIS_META_EXTRACTS {
+                if !Self::has_column(conn, "generation_analysis_meta", column)? {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE generation_analysis_meta ADD COLUMN {column} TEXT;"
+                    ))?;
+                }
+            }
             conn.execute_batch(DELTA_REUSE_TABLES)?;
         }
         Ok(())

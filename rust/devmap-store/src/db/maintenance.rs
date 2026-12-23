@@ -99,6 +99,7 @@ const SYMBOL_REFERENCES: &[&str] = &[
     "SELECT target_symbol_id FROM edge_ranges",
     "SELECT source_symbol_id FROM unresolved_ledger",
     "SELECT owner_symbol_id FROM literal_sites",
+    "SELECT owner_symbol_id FROM clone_block_sites",
 ];
 
 /// The most `symbols.id`s the sweep marks in memory: one bit each, 32 MiB.
@@ -1100,7 +1101,7 @@ impl Store {
             .execute(params![low, high])?;
         tx.prepare_cached("DELETE FROM payload_nodes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
-        tx.prepare_cached("DELETE FROM payload_clone_blocks WHERE payload_id = ?1")?
+        tx.prepare_cached("DELETE FROM clone_block_sites WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM literal_sites WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
@@ -1315,7 +1316,7 @@ impl Store {
                 params![old_gen],
             )?;
             tx.execute(
-                "DELETE FROM generation_dead_symbols WHERE generation_id = ?1",
+                "DELETE FROM dead_lists WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute(
@@ -1424,6 +1425,29 @@ impl Store {
             "DELETE FROM digest_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
         )?;
+        tx.execute(
+            "DELETE FROM attribution_chunks WHERE valid_to IS NOT NULL AND valid_to <= ?1",
+            params![cutoff],
+        )?;
+        // A dead list outlives the generation that wrote it for as long as a
+        // retained one still points at it, and its labels for as long as a list
+        // does.
+        let dead_rows_deleted = tx.execute(
+            "DELETE FROM dead_reports WHERE list_id NOT IN (SELECT list_id FROM dead_lists)",
+            [],
+        )?;
+        if dead_rows_deleted > 0 {
+            tx.execute(
+                "DELETE FROM dead_labels WHERE id NOT IN (
+                     SELECT exemption_reason_id FROM dead_reports
+                      WHERE exemption_reason_id IS NOT NULL
+                      UNION SELECT evidence_path_id FROM dead_reports
+                      WHERE evidence_path_id IS NOT NULL
+                      UNION SELECT test_reachability_id FROM dead_reports
+                      WHERE test_reachability_id IS NOT NULL)",
+                [],
+            )?;
+        }
 
         // A payload outlives its generations only for as long as some range
         // still names it. Closing and deleting the ranges above frees nothing on
@@ -1466,7 +1490,8 @@ impl Store {
                 AND id NOT IN (SELECT file_id FROM digest_rows)
                 AND id NOT IN (SELECT source_file_id FROM edge_ranges)
                 AND id NOT IN (SELECT target_file_id FROM edge_ranges)
-                AND id NOT IN (SELECT source_file_id FROM unresolved_ledger)",
+                AND id NOT IN (SELECT source_file_id FROM unresolved_ledger)
+                AND id NOT IN (SELECT file_id FROM dead_reports)",
             [],
         )?;
 
@@ -1509,10 +1534,10 @@ impl Store {
         // The symbol dictionary, retired the same way and under the same
         // condition as the text pool: a name becomes unreferenced only when a
         // row naming it goes, and every id column below is written once, at
-        // insert. Three relations name a symbol — the ledger's source, an
-        // edge's two ends and a literal site's owner — and a literal site goes
-        // only with its payload, which goes only when a file row did. Every
-        // column is `NOT NULL`, so `NOT IN` has no NULL trap.
+        // insert. Four relations name a symbol — the ledger's source, an
+        // edge's two ends, a literal site's owner and a clone block's — and the
+        // last two go only with their payload, which goes only when a file row
+        // did. Every column is `NOT NULL`, so `NOT IN` has no NULL trap.
         //
         // Marked and swept here rather than asked of SQLite as one `NOT IN` per
         // column: that builds four transient indexes, one over every edge

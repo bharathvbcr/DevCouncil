@@ -183,3 +183,55 @@ impl SymbolNames {
             })
     }
 }
+
+/// The short name stored as the last `tail` characters of `qualified_name`:
+/// what the views cut out with `substr(name, -tail)`.
+pub(crate) fn name_tail(qualified_name: &str, tail: Option<i64>) -> &str {
+    let tail = usize::try_from(tail.unwrap_or(0)).unwrap_or(0);
+    let start = qualified_name
+        .char_indices()
+        .rev()
+        .take(tail)
+        .last()
+        .map_or(qualified_name.len(), |(at, _)| at);
+    &qualified_name[start..]
+}
+
+/// Ids of a pool of short texts (`dead_labels`, `clone_block_kinds`) for one
+/// write transaction, inserting a text the first time it is used.
+#[cfg(feature = "parse")]
+pub(super) struct TextPool {
+    table: &'static str,
+    ids: std::collections::HashMap<Box<str>, i64>,
+}
+
+#[cfg(feature = "parse")]
+impl TextPool {
+    pub(super) fn load(conn: &Connection, table: &'static str) -> Result<Self> {
+        let ids = conn
+            .prepare_cached(&format!("SELECT text, id FROM {table}"))?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_>>()?;
+        Ok(Self { table, ids })
+    }
+
+    pub(super) fn id(&mut self, conn: &Connection, text: &str) -> Result<i64> {
+        if let Some(id) = self.ids.get(text) {
+            return Ok(*id);
+        }
+        conn.prepare_cached(&format!("INSERT INTO {} (text) VALUES (?1)", self.table))?
+            .execute(params![text])?;
+        let id = conn.last_insert_rowid();
+        self.ids.insert(Box::from(text), id);
+        Ok(id)
+    }
+
+    /// [`Self::id`] of a text that may be absent.
+    pub(super) fn optional_id(
+        &mut self,
+        conn: &Connection,
+        text: Option<&str>,
+    ) -> Result<Option<i64>> {
+        text.map(|text| self.id(conn, text)).transpose()
+    }
+}

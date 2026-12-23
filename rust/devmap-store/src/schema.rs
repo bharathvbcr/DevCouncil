@@ -2419,6 +2419,13 @@ pub fn batch_without_indexes_on(batch: &str, relations: &[&str]) -> String {
 /// itself carries, and the four index names the index gate demands. No reader
 /// selects a reason out of `unresolved_texts` directly; only the view does.
 /// So `MIN_READER_SCHEMA_VERSION` stays 30.
+///
+/// The floor is not the last word, though. A reader that has
+/// `Store::reject_redefined_views` compares each view it declares with its own
+/// text, and v47 has to restate `generation_unresolved` and
+/// `generation_edges`, so such a v45 reader admits the version and then
+/// refuses the store by the view's name. Only a reader from before that check
+/// gets the compatibility described here.
 pub const MIGRATION_V46_TO_V47: &str = r#"
 CREATE TABLE IF NOT EXISTS symbols (
     id   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2721,6 +2728,179 @@ CREATE INDEX IF NOT EXISTS idx_payload_literals_value
     ON literal_sites(value);
 "#;
 
+/// v47, third part: the results a generation used to copy whole, and the clone
+/// blocks. Part of the v47 rung, run straight after
+/// [`MIGRATION_V47_EDGES_AND_LITERALS`].
+///
+/// Measured on DevCouncil with two retained generations:
+///
+/// * `generation_scoped_attribution_buckets` was 60.1 MiB: 45,616 rows of JSON
+///   per generation, copied in full by every build, and byte-identical in both
+///   generations. `attribution_chunks` holds each scope's buckets as compressed
+///   runs on validity ranges (see `attribution_chunks.rs`), so a build writes the
+///   runs that changed. The old table stays, empty: a v43..v46 reader takes a
+///   generation with no rows in it as one it must answer from the ledger, the
+///   fallback those readers already have (it counts sites by bare name, so it
+///   may count more of them).
+/// * `generation_dead_symbols` was 12.9 MiB: a path and a sentence per row, 59
+///   distinct sentences over 33,846 rows. `dead_reports` holds the rows once
+///   per *list*, and `dead_lists` says which list a generation has, so a build
+///   that changes no verdict adds one row. The old name stays as a view.
+/// * `payload_clone_blocks` was 32.1 MiB: 19,079 distinct owner names and 31
+///   distinct block kinds over 106,107 rows. `clone_block_sites` names both by
+///   id. The old name stays as a view. The sketches (13.6 MB) stay a column of
+///   their row: one compressed blob per payload is about 12 MiB smaller again,
+///   but no view can decompress it, so it would raise the reader floor.
+///
+/// Converting the attribution rows and dropping the superseded dead lists out
+/// of `generations.analysis_json` is Rust (`Store::migrate_to_v47`).
+pub const MIGRATION_V47_GENERATION_COPIES: &str = r#"
+CREATE TABLE attribution_chunks (
+    chunk_id     INTEGER PRIMARY KEY,
+    scope_kind   INTEGER NOT NULL CHECK (scope_kind IN (1, 2, 3)),
+    scope_id     TEXT NOT NULL,
+    first_callee TEXT NOT NULL,
+    bucket_count INTEGER NOT NULL CHECK (bucket_count > 0),
+    valid_from   INTEGER NOT NULL,
+    valid_to     INTEGER,
+    buckets      BLOB NOT NULL,
+    CHECK (valid_to IS NULL OR valid_to > valid_from)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_attribution_chunks_scope
+    ON attribution_chunks(scope_kind, scope_id, first_callee, valid_from);
+
+CREATE TABLE dead_labels (
+    id   INTEGER PRIMARY KEY,
+    text TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE dead_lists (
+    generation_id INTEGER PRIMARY KEY,
+    list_id       INTEGER NOT NULL
+);
+
+CREATE TABLE dead_reports (
+    list_id              INTEGER NOT NULL,
+    ordinal              INTEGER NOT NULL,
+    file_id              INTEGER NOT NULL REFERENCES paths(id),
+    symbol_name          TEXT NOT NULL,
+    confidence           REAL NOT NULL,
+    is_exempt            INTEGER NOT NULL,
+    exemption_reason_id  INTEGER REFERENCES dead_labels(id),
+    evidence_sites       INTEGER,
+    evidence_path_id     INTEGER REFERENCES dead_labels(id),
+    evidence_byte        INTEGER,
+    test_reachability_id INTEGER REFERENCES dead_labels(id),
+    test_caller_count    INTEGER,
+    PRIMARY KEY (list_id, ordinal)
+) WITHOUT ROWID;
+
+INSERT OR IGNORE INTO paths (path)
+SELECT DISTINCT file_path FROM generation_dead_symbols
+ WHERE file_path NOT IN (SELECT path FROM paths)
+ ORDER BY file_path;
+
+INSERT OR IGNORE INTO dead_labels (text)
+SELECT exemption_reason FROM generation_dead_symbols WHERE exemption_reason IS NOT NULL
+ UNION SELECT evidence_path FROM generation_dead_symbols WHERE evidence_path IS NOT NULL
+ UNION SELECT test_reachability FROM generation_dead_symbols WHERE test_reachability IS NOT NULL
+ ORDER BY 1;
+
+INSERT INTO dead_lists (generation_id, list_id)
+SELECT DISTINCT generation_id, generation_id FROM generation_dead_symbols;
+
+INSERT INTO dead_reports
+    (list_id, ordinal, file_id, symbol_name, confidence, is_exempt, exemption_reason_id,
+     evidence_sites, evidence_path_id, evidence_byte, test_reachability_id, test_caller_count)
+SELECT d.generation_id, d.ordinal,
+       (SELECT p.id FROM paths p WHERE p.path = d.file_path),
+       d.symbol_name, d.confidence, d.is_exempt,
+       (SELECT t.id FROM dead_labels t WHERE t.text = d.exemption_reason),
+       d.evidence_sites,
+       (SELECT t.id FROM dead_labels t WHERE t.text = d.evidence_path),
+       d.evidence_byte,
+       (SELECT t.id FROM dead_labels t WHERE t.text = d.test_reachability),
+       d.test_caller_count
+  FROM generation_dead_symbols d
+ ORDER BY d.generation_id, d.ordinal;
+
+DROP TABLE generation_dead_symbols;
+
+CREATE VIEW generation_dead_symbols AS
+SELECT l.generation_id     AS generation_id,
+       d.ordinal           AS ordinal,
+       (SELECT p.path FROM paths p WHERE p.id = d.file_id) AS file_path,
+       d.symbol_name       AS symbol_name,
+       d.confidence        AS confidence,
+       d.is_exempt         AS is_exempt,
+       (SELECT t.text FROM dead_labels t WHERE t.id = d.exemption_reason_id) AS exemption_reason,
+       d.evidence_sites    AS evidence_sites,
+       (SELECT t.text FROM dead_labels t WHERE t.id = d.evidence_path_id) AS evidence_path,
+       d.evidence_byte     AS evidence_byte,
+       (SELECT t.text FROM dead_labels t WHERE t.id = d.test_reachability_id) AS test_reachability,
+       d.test_caller_count AS test_caller_count,
+       d.file_id           AS file_id
+  FROM dead_lists l
+  JOIN dead_reports d ON d.list_id = l.list_id;
+
+CREATE TABLE clone_block_kinds (
+    id   INTEGER PRIMARY KEY,
+    text TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE clone_block_sites (
+    payload_id      INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file     INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    owner_symbol_id INTEGER NOT NULL REFERENCES symbols(id),
+    name_tail       INTEGER,
+    owner_name      TEXT,
+    kind_id         INTEGER NOT NULL REFERENCES clone_block_kinds(id),
+    span_start      INTEGER NOT NULL,
+    span_end        INTEGER NOT NULL,
+    body_exact      INTEGER NOT NULL,
+    body_structural INTEGER NOT NULL,
+    body_nodes      INTEGER NOT NULL,
+    body_sketch     BLOB,
+    PRIMARY KEY (payload_id, ord_in_file),
+    CHECK ((name_tail IS NULL) <> (owner_name IS NULL))
+) WITHOUT ROWID;
+
+INSERT OR IGNORE INTO symbols (name)
+SELECT DISTINCT owner_qualified_name FROM payload_clone_blocks ORDER BY owner_qualified_name;
+
+INSERT OR IGNORE INTO clone_block_kinds (text)
+SELECT DISTINCT block_kind FROM payload_clone_blocks ORDER BY block_kind;
+
+INSERT INTO clone_block_sites
+    (payload_id, ord_in_file, owner_symbol_id, name_tail, owner_name, kind_id,
+     span_start, span_end, body_exact, body_structural, body_nodes, body_sketch)
+SELECT b.payload_id, b.ord_in_file,
+       (SELECT s.id FROM symbols s WHERE s.name = b.owner_qualified_name),
+       CASE WHEN b.owner_name <> '' AND instr(b.owner_name, char(0)) = 0 AND instr(b.owner_qualified_name, char(0)) = 0 AND substr(b.owner_qualified_name, -length(b.owner_name)) = b.owner_name THEN length(b.owner_name) END,
+       CASE WHEN b.owner_name <> '' AND instr(b.owner_name, char(0)) = 0 AND instr(b.owner_qualified_name, char(0)) = 0 AND substr(b.owner_qualified_name, -length(b.owner_name)) = b.owner_name THEN NULL ELSE b.owner_name END,
+       (SELECT k.id FROM clone_block_kinds k WHERE k.text = b.block_kind),
+       b.span_start, b.span_end, b.body_exact, b.body_structural, b.body_nodes, b.body_sketch
+  FROM payload_clone_blocks b
+ ORDER BY b.payload_id, b.ord_in_file;
+
+DROP TABLE payload_clone_blocks;
+
+CREATE VIEW payload_clone_blocks AS
+SELECT b.payload_id      AS payload_id,
+       b.ord_in_file     AS ord_in_file,
+       COALESCE(b.owner_name, substr((SELECT s.name FROM symbols s WHERE s.id = b.owner_symbol_id), -b.name_tail)) AS owner_name,
+       (SELECT s.name FROM symbols s WHERE s.id = b.owner_symbol_id) AS owner_qualified_name,
+       (SELECT k.text FROM clone_block_kinds k WHERE k.id = b.kind_id) AS block_kind,
+       b.span_start      AS span_start,
+       b.span_end        AS span_end,
+       b.body_exact      AS body_exact,
+       b.body_structural AS body_structural,
+       b.body_nodes      AS body_nodes,
+       b.body_sketch     AS body_sketch
+  FROM clone_block_sites b;
+"#;
+
 pub const CURRENT_SCHEMA_VERSION: i32 = 47;
 
 /// The oldest reader schema that can read a store this binary writes.
@@ -2849,14 +3029,27 @@ CREATE TABLE IF NOT EXISTS fts_integrity_watermark (
 /// Added without a `user_version` bump (preserving `MIN_READER_SCHEMA_VERSION = 30`).
 /// Readers fall back cleanly to `generations.analysis_json` on pre-existing stores
 /// that lack this table or row.
+///
+/// The last three columns ([`GENERATION_ANALYSIS_META_EXTRACTS`]) came later and
+/// are added to a table that lacks them by the writer's open.
 pub const GENERATION_ANALYSIS_META_TABLE: &str = r#"
 CREATE TABLE IF NOT EXISTS generation_analysis_meta (
     generation_id INTEGER PRIMARY KEY REFERENCES generations(id) ON DELETE CASCADE,
     status_json TEXT NOT NULL,
     resolver_epoch TEXT NOT NULL,
-    resolution_rate_json TEXT
+    resolution_rate_json TEXT,
+    disclosure_json TEXT,
+    dead_clusters_json TEXT,
+    unwired_json TEXT
 );
 "#;
+
+/// The parts of `generations.analysis_json` that search, impact and dead-code
+/// answers read, kept beside the document so that reading a few hundred bytes
+/// does not parse the megabytes of dead-symbol list around them. `NULL` means
+/// not recorded here, and the reader goes to the document.
+pub const GENERATION_ANALYSIS_META_EXTRACTS: &[&str] =
+    &["disclosure_json", "dead_clusters_json", "unwired_json"];
 
 /// Compact SQLite-backed delta reuse tables replacing external `.bin.zst`
 /// delta sidecars and legacy per-file `.json.zst` resolution reuse blobs.
@@ -3011,6 +3204,10 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // Still v47: resolved edges onto `edge_ranges` and literal sites onto
     // `literal_sites`, leaving `edge_rows` and `payload_literals` as views.
     MIGRATION_V47_EDGES_AND_LITERALS,
+    // Still v47: the per-generation dead lists and attribution buckets, and the
+    // clone blocks, leaving `generation_dead_symbols` and
+    // `payload_clone_blocks` as views.
+    MIGRATION_V47_GENERATION_COPIES,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

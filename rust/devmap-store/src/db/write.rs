@@ -210,6 +210,58 @@ fn insert_literal_site(
     Ok(())
 }
 
+/// One clone block as a write binds it, before its names become ids.
+#[cfg(feature = "parse")]
+struct CloneBlockRow<'a> {
+    ord_in_file: i64,
+    owner_name: &'a str,
+    owner_qualified_name: &'a str,
+    block_kind: &'a str,
+    span_start: i64,
+    span_end: i64,
+    body_exact: i64,
+    body_structural: i64,
+    body_nodes: i64,
+    body_sketch: Option<Vec<u8>>,
+}
+
+/// Insert one clone block, resolving its owner through `symbols` and its kind
+/// through `clone_block_kinds`. The owner's short name is stored the way a
+/// literal's is ([`literal_owner_name`]).
+#[cfg(feature = "parse")]
+fn insert_clone_block(
+    tx: &Connection,
+    symbol_ids: &mut super::symbols::SymbolIds,
+    kinds: &mut super::symbols::TextPool,
+    payload_id: i64,
+    block: CloneBlockRow<'_>,
+) -> Result<()> {
+    let owner = symbol_ids.id(tx, block.owner_qualified_name)?;
+    let kind = kinds.id(tx, block.block_kind)?;
+    let (name_tail, kept_name) = literal_owner_name(block.owner_qualified_name, block.owner_name);
+    tx.prepare_cached(
+        "INSERT INTO clone_block_sites
+            (payload_id, ord_in_file, owner_symbol_id, name_tail, owner_name, kind_id,
+             span_start, span_end, body_exact, body_structural, body_nodes, body_sketch)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?
+    .execute(params![
+        payload_id,
+        block.ord_in_file,
+        owner,
+        name_tail,
+        kept_name,
+        kind,
+        block.span_start,
+        block.span_end,
+        block.body_exact,
+        block.body_structural,
+        block.body_nodes,
+        block.body_sketch,
+    ])?;
+    Ok(())
+}
+
 /// How many extractions may be handed to the serializer threads, per thread,
 /// ahead of the one being inserted. The window of a write is this times the
 /// threads it started.
@@ -231,6 +283,49 @@ struct StampedAnalysis<'a> {
     #[serde(flatten)]
     summary: &'a AnalysisSummary,
     resolver_epoch: &'static str,
+}
+
+/// The fields [`devmap_analyze::model::AnalysisDisclosure`] reads out of the
+/// analysis document, written apart from it for
+/// `generation_analysis_meta.disclosure_json`.
+///
+/// `the_stored_disclosure_reads_as_the_document_does` holds the two together: a
+/// field added to the disclosure and not here would read as "not recorded".
+#[cfg(feature = "parse")]
+#[derive(serde::Serialize)]
+struct StoredDisclosure<'a> {
+    total_files: usize,
+    total_symbols: usize,
+    total_edges: usize,
+    status: &'a devmap_analyze::model::AnalysisStatus,
+    partial_causes: &'a Option<devmap_analyze::model::PartialCauses>,
+    unresolved_calls: usize,
+    resolution_rate: StoredAttributionCoverage,
+}
+
+#[cfg(feature = "parse")]
+#[derive(serde::Serialize)]
+struct StoredAttributionCoverage {
+    unresolved_sites: usize,
+    explained_sites: usize,
+}
+
+#[cfg(feature = "parse")]
+impl<'a> StoredDisclosure<'a> {
+    fn of(summary: &'a AnalysisSummary) -> Self {
+        Self {
+            total_files: summary.total_files,
+            total_symbols: summary.total_symbols,
+            total_edges: summary.total_edges,
+            status: &summary.status,
+            partial_causes: &summary.partial_causes,
+            unresolved_calls: summary.unresolved_calls,
+            resolution_rate: StoredAttributionCoverage {
+                unresolved_sites: summary.resolution_rate.unresolved_sites,
+                explained_sites: summary.resolution_rate.explained_sites,
+            },
+        }
+    }
 }
 
 /// The most actual JSON, in bytes, the write holds that has been serialized and
@@ -879,7 +974,7 @@ impl Store {
                 .prepare_cached("SELECT COUNT(*) FROM payload_routes WHERE payload_id = ?1")?
                 .query_row(params![payload_id], |row| row.get(0))?;
             let stored_blocks: i64 = tx
-                .prepare_cached("SELECT COUNT(*) FROM payload_clone_blocks WHERE payload_id = ?1")?
+                .prepare_cached("SELECT COUNT(*) FROM clone_block_sites WHERE payload_id = ?1")?
                 .query_row(params![payload_id], |row| row.get(0))?;
             if usize::try_from(stored_nodes).ok() == Some(extraction.symbols.len())
                 && usize::try_from(stored_routes).ok() == Some(extraction.routes.len())
@@ -1072,31 +1167,30 @@ impl Store {
         }
         if !clone_blocks_slice.is_empty() {
             let _charge = charge(&mut spent.nodes);
-            let mut block_stmt = tx.prepare_cached(
-                "INSERT INTO payload_clone_blocks
-                    (payload_id, ord_in_file, owner_name, owner_qualified_name, block_kind,
-                     span_start, span_end, body_exact, body_structural, body_nodes, body_sketch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            )?;
+            let mut kinds = super::symbols::TextPool::load(tx, "clone_block_kinds")?;
+            let offset = |byte: usize| {
+                i64::try_from(byte)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+            };
             for (ord_in_file, block) in clone_blocks_slice.iter().enumerate() {
-                let sketch_blob = encode_sketch(block.sketch);
-                block_stmt.execute(params![
+                insert_clone_block(
+                    tx,
+                    symbol_ids,
+                    &mut kinds,
                     payload_id,
-                    ord_in_file as i64,
-                    block.owner_name,
-                    block.owner_qualified_name,
-                    block.block_kind,
-                    i64::try_from(block.span.start_byte).map_err(|error| {
-                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                    })?,
-                    i64::try_from(block.span.end_byte).map_err(|error| {
-                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                    })?,
-                    block.exact as i64,
-                    block.structural as i64,
-                    i64::from(block.nodes),
-                    sketch_blob,
-                ])?;
+                    CloneBlockRow {
+                        ord_in_file: ord_in_file as i64,
+                        owner_name: &block.owner_name,
+                        owner_qualified_name: &block.owner_qualified_name,
+                        block_kind: &block.block_kind,
+                        span_start: offset(block.span.start_byte)?,
+                        span_end: offset(block.span.end_byte)?,
+                        body_exact: block.exact as i64,
+                        body_structural: block.structural as i64,
+                        body_nodes: i64::from(block.nodes),
+                        body_sketch: encode_sketch(block.sketch),
+                    },
+                )?;
             }
         }
         let _charge = charge(&mut spent.literals);
@@ -1321,7 +1415,7 @@ impl Store {
 
     /// Staged variant of [`Self::save_generation_view_with_policy`] that
     /// streams `file_payloads`, `payload_nodes`, `nodes_fts`, `ask_fts`,
-    /// `ask_body_fts`, `payload_clone_blocks`, `payload_literals`,
+    /// `ask_body_fts`, `clone_block_sites`, `payload_literals`,
     /// `payload_routes`, and `payload_route_sites` sequentially out of a
     /// [`crate::payload_stage::PayloadStagingDb`] while `extractions` holds
     /// only lightweight liveness projections.
@@ -1715,6 +1809,9 @@ impl Store {
         let effective_policy_rule_set: Option<&str> =
             policy_rule_set.or(prev_policy_rule_set.as_deref());
 
+        // Before the insert, so the pages the superseded list frees hold the new
+        // document instead of growing the file.
+        Self::drop_superseded_dead_lists(&tx, i64::MAX)?;
         tx.execute(
             "INSERT INTO generations (created_at, head_sha, analysis_json, repo_root, policy_rule_set)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1731,15 +1828,26 @@ impl Store {
                 serde_json::to_string(&analysis.resolution_rate).map_err(|error| {
                     refusal(format!("resolution_rate serialization failed: {error}"))
                 })?;
+            let extract = |json: std::result::Result<String, serde_json::Error>| {
+                json.map_err(|error| refusal(format!("analysis serialization failed: {error}")))
+            };
             tx.execute(
                 "INSERT INTO generation_analysis_meta
-                    (generation_id, status_json, resolver_epoch, resolution_rate_json)
-                 VALUES (?1, ?2, ?3, ?4)",
+                    (generation_id, status_json, resolver_epoch, resolution_rate_json,
+                     disclosure_json, dead_clusters_json, unwired_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     gen_id,
                     status_json,
                     devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH,
                     resolution_rate_json,
+                    extract(serde_json::to_string(&StoredDisclosure::of(analysis)))?,
+                    extract(serde_json::to_string(&analysis.dead_clusters))?,
+                    analysis
+                        .unwired
+                        .as_ref()
+                        .map(|scan| extract(serde_json::to_string(scan)))
+                        .transpose()?,
                 ],
             )?;
         }
@@ -4739,15 +4847,11 @@ impl Store {
                             &fresh_paths,
                         )?
                     {
+                        // The same list, so the same rows: this generation points
+                        // at them.
                         tx.execute(
-                            "INSERT INTO generation_dead_symbols
-                             (generation_id, ordinal, file_path, symbol_name, confidence, is_exempt,
-                              exemption_reason, evidence_sites, evidence_path, evidence_byte,
-                              test_reachability, test_caller_count)
-                             SELECT ?1, ordinal, file_path, symbol_name, confidence, is_exempt,
-                                    exemption_reason, evidence_sites, evidence_path, evidence_byte,
-                                    test_reachability, test_caller_count
-                               FROM generation_dead_symbols WHERE generation_id = ?2",
+                            "INSERT INTO dead_lists (generation_id, list_id)
+                             SELECT ?1, list_id FROM dead_lists WHERE generation_id = ?2",
                             params![gen_id, prev],
                         )?;
                         fast_path_stats.dead_symbols_carried = true;
@@ -4756,11 +4860,18 @@ impl Store {
                 }
             }
             if !carried_dead {
+                if !analysis.dead_symbols.is_empty() {
+                    tx.execute(
+                        "INSERT INTO dead_lists (generation_id, list_id) VALUES (?1, ?1)",
+                        params![gen_id],
+                    )?;
+                }
+                let mut labels = super::symbols::TextPool::load(&tx, "dead_labels")?;
                 let mut insert_dead = tx.prepare_cached(
-                    "INSERT INTO generation_dead_symbols
-                     (generation_id, ordinal, file_path, symbol_name, confidence, is_exempt,
-                      exemption_reason, evidence_sites, evidence_path, evidence_byte,
-                      test_reachability, test_caller_count)
+                    "INSERT INTO dead_reports
+                     (list_id, ordinal, file_id, symbol_name, confidence, is_exempt,
+                      exemption_reason_id, evidence_sites, evidence_path_id, evidence_byte,
+                      test_reachability_id, test_caller_count)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 )?;
                 for (ordinal, dead) in analysis.dead_symbols.iter().enumerate() {
@@ -4771,15 +4882,18 @@ impl Store {
                     insert_dead.execute(params![
                         gen_id,
                         ordinal,
-                        dead.file_path,
+                        Self::ensure_path_id_cached(&tx, &mut path_ids, &dead.file_path)?,
                         dead.symbol_name,
                         confidence_millis(dead.confidence) as f64 / 1000.0,
                         dead.is_exempt as i32,
-                        dead.exemption_reason,
+                        labels.optional_id(&tx, dead.exemption_reason.as_deref())?,
                         evidence.map(|evidence| evidence.sites),
-                        evidence.and_then(|evidence| evidence.first_path.as_deref()),
+                        labels.optional_id(
+                            &tx,
+                            evidence.and_then(|evidence| evidence.first_path.as_deref()),
+                        )?,
                         evidence.and_then(|evidence| evidence.first_byte),
-                        dead.test_reachability.map(|r| r.as_str()),
+                        labels.optional_id(&tx, dead.test_reachability.map(|r| r.as_str()))?,
                         dead.test_caller_count,
                     ])?;
                 }
@@ -5439,14 +5553,8 @@ impl Store {
                                 &prev_blob, prev, gen_id,
                             )
                         {
-                            tx.execute(
-                                "INSERT OR REPLACE INTO generation_scoped_attribution_buckets
-                                 (generation_id, scope_kind, scope_id, callee_name, sites_json, overflow_count)
-                                 SELECT ?1, scope_kind, scope_id, callee_name, sites_json, overflow_count
-                                   FROM generation_scoped_attribution_buckets
-                                  WHERE generation_id = ?2",
-                                params![gen_id, prev],
-                            )?;
+                            // The attribution runs are on validity ranges and stay
+                            // open: carrying them forward writes nothing.
                             tx.execute(
                                 "INSERT OR REPLACE INTO generation_summary_snapshots
                                  (generation_id, format_version, snapshot_blob)
@@ -5469,6 +5577,8 @@ impl Store {
             let mut live_file_inputs_opt: Option<Vec<crate::summary_snapshot::SummaryFileInput>> =
                 None;
             if !carried_summary_snapshot {
+                let mut attribution =
+                    crate::attribution_chunks::AttributionWriter::new(&tx, gen_id)?;
                 let (live_file_inputs, live_symbol_names) = if extractions_cover_all {
                     let mut files = Vec::with_capacity(member_files.len());
                     let mut sym_names = std::collections::BTreeSet::new();
@@ -5641,32 +5751,12 @@ impl Store {
                             live_file_inputs,
                             live_symbol_names.clone(),
                         );
-                    let mut insert_bucket = tx.prepare(
-                        "INSERT OR REPLACE INTO generation_scoped_attribution_buckets
-                         (generation_id, scope_kind, scope_id, callee_name, sites_json, overflow_count)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    )?;
                     let mut sql_err: Option<rusqlite::Error> = None;
                     let stream_res = streamed_unresolved.for_each_chunk(|chunk| {
                         let file_buckets = scoped_builder.push_chunk(&chunk);
-                        for (key, bucket) in &file_buckets {
-                            let sites_json =
-                                serde_json::to_string(&bucket.sites).map_err(|err| {
-                                    format!(
-                                        "could not encode scoped attribution bucket sites: {err}"
-                                    )
-                                })?;
-                            if let Err(err) = insert_bucket.execute(params![
-                                gen_id,
-                                key.scope_kind.as_str(),
-                                key.scope_id,
-                                key.callee_name,
-                                sites_json,
-                                i64::from(bucket.overflow_count),
-                            ]) {
-                                sql_err = Some(err);
-                                return Err("sqlite scoped bucket insert error".to_string());
-                            }
+                        if let Err(err) = attribution.write(&file_buckets) {
+                            sql_err = Some(err);
+                            return Err("sqlite scoped bucket insert error".to_string());
                         }
                         drop(file_buckets);
                         for u in &chunk {
@@ -5687,23 +5777,9 @@ impl Store {
                     }
                     stream_res.map_err(refusal)?;
                     let outer_buckets = scoped_builder.finish();
-                    for (key, bucket) in &outer_buckets {
-                        let sites_json = serde_json::to_string(&bucket.sites).map_err(|err| {
-                            refusal(format!(
-                                "could not encode scoped attribution bucket sites: {err}"
-                            ))
-                        })?;
-                        insert_bucket.execute(params![
-                            gen_id,
-                            key.scope_kind.as_str(),
-                            key.scope_id,
-                            key.callee_name,
-                            sites_json,
-                            i64::from(bucket.overflow_count),
-                        ])?;
-                    }
+                    attribution.write(&outer_buckets)?;
                     drop(outer_buckets);
-                    drop(insert_bucket);
+                    attribution.finish()?;
                     drop(live_sym_refs);
                     drop(live_symbol_names);
 
@@ -5737,29 +5813,8 @@ impl Store {
                             opts.package_manifests.as_ref(),
                         )
                     };
-                    if !scoped_buckets.is_empty() {
-                        let mut insert_bucket = tx.prepare(
-                            "INSERT OR REPLACE INTO generation_scoped_attribution_buckets
-                             (generation_id, scope_kind, scope_id, callee_name, sites_json, overflow_count)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        )?;
-                        for (key, bucket) in &scoped_buckets {
-                            let sites_json =
-                                serde_json::to_string(&bucket.sites).map_err(|err| {
-                                    refusal(format!(
-                                        "scoped attribution sites serialization failed: {err}"
-                                    ))
-                                })?;
-                            insert_bucket.execute(params![
-                                gen_id,
-                                key.scope_kind.as_str(),
-                                key.scope_id,
-                                key.callee_name,
-                                sites_json,
-                                i64::from(bucket.overflow_count),
-                            ])?;
-                        }
-                    }
+                    attribution.write(&scoped_buckets)?;
+                    attribution.finish()?;
                     let unresolved_inputs: Vec<
                         crate::summary_snapshot::SummaryUnresolvedInput<'_>,
                     > = if scoped_resolution_slice {
@@ -6158,7 +6213,7 @@ impl Store {
     }
 
     /// Streams pre-serialized `file_payloads`, `payload_nodes`, FTS tables,
-    /// `payload_clone_blocks`, `payload_literals`, `payload_routes`, and
+    /// `clone_block_sites`, `literal_sites`, `payload_routes`, and
     /// `payload_route_sites` sequentially out of a [`crate::payload_stage::PayloadStagingDb`]
     /// into the active generation commit transaction with O(1) memory overhead.
     #[cfg(feature = "parse")]
@@ -6444,7 +6499,7 @@ impl Store {
                         .query_row(params![payload_id], |r| r.get(0))?;
                     let stored_blocks: i64 = tx
                         .prepare_cached(
-                            "SELECT COUNT(*) FROM payload_clone_blocks WHERE payload_id = ?1",
+                            "SELECT COUNT(*) FROM clone_block_sites WHERE payload_id = ?1",
                         )?
                         .query_row(params![payload_id], |r| r.get(0))?;
                     if stored_nodes == symbol_count
@@ -6644,12 +6699,7 @@ impl Store {
 
                     {
                         let _charge = charge(&mut spent.nodes);
-                        let mut block_stmt = tx.prepare_cached(
-                            "INSERT INTO payload_clone_blocks
-                                (payload_id, ord_in_file, owner_name, owner_qualified_name, block_kind,
-                                 span_start, span_end, body_exact, body_structural, body_nodes, body_sketch)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                        )?;
+                        let mut kinds = super::symbols::TextPool::load(tx, "clone_block_kinds")?;
                         while let Some((
                             ord_in_file,
                             owner_name,
@@ -6663,19 +6713,24 @@ impl Store {
                             body_sketch,
                         )) = blocks_cursor.next_for_ord(ord)?
                         {
-                            block_stmt.execute(params![
+                            insert_clone_block(
+                                tx,
+                                symbol_ids,
+                                &mut kinds,
                                 payload_id,
-                                ord_in_file,
-                                owner_name,
-                                owner_qualified_name,
-                                block_kind,
-                                span_start,
-                                span_end,
-                                body_exact,
-                                body_structural,
-                                body_nodes,
-                                body_sketch,
-                            ])?;
+                                CloneBlockRow {
+                                    ord_in_file,
+                                    owner_name: &owner_name,
+                                    owner_qualified_name: &owner_qualified_name,
+                                    block_kind: &block_kind,
+                                    span_start,
+                                    span_end,
+                                    body_exact,
+                                    body_structural,
+                                    body_nodes,
+                                    body_sketch,
+                                },
+                            )?;
                         }
                     }
 
@@ -7391,7 +7446,7 @@ fn dead_symbols_match_prev_for_files(
                 exemption_reason, evidence_sites, evidence_path, evidence_byte,
                 test_reachability, test_caller_count
            FROM generation_dead_symbols
-          WHERE generation_id = ?1 AND file_path = ?2
+          WHERE generation_id = ?1 AND file_id = (SELECT id FROM paths WHERE path = ?2)
           ORDER BY ordinal",
     )?;
     for &path in fresh_paths {
@@ -7581,6 +7636,7 @@ fn insert_fresh_texts(
 }
 
 #[cfg(feature = "parse")]
+#[allow(clippy::too_many_arguments)]
 fn write_unresolved_rows<R: ResolutionView>(
     tx: &rusqlite::Transaction<'_>,
     ledger_matched: &[bool],
