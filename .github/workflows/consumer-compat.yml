@@ -127,6 +127,8 @@ jobs:
       - name: Setup Rust (GitPulse)
         if: matrix.consumer == 'gitpulse'
         uses: ./devcouncil/.github/actions/setup-rust
+        with:
+          working-directory: devcouncil
 
       - name: Run GitPulse live dcgrep compatibility suite
         if: matrix.consumer == 'gitpulse'
@@ -177,6 +179,8 @@ jobs:
       - name: Setup Rust (Jarvis)
         if: matrix.consumer == 'jarvis'
         uses: ./devcouncil/.github/actions/setup-rust
+        with:
+          working-directory: devcouncil
 
       - name: Build jarvis backend binary
         if: matrix.consumer == 'jarvis'
