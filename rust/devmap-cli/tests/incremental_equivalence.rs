@@ -5492,3 +5492,225 @@ fn a_path_with_a_colon_gets_no_lazy_resolver_state_and_matches_cold() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A small Rust crate whose hub file two others read, beside a script whose
+/// parse lost a region outside every declaration (so the analysis status is
+/// `Partial`, with every cause a file) and one checked-in contract that a
+/// source file names (so the graph holds a contract node).
+fn write_edit_shapes_tree(root: &std::path::Path) {
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(root.join("contracts")).unwrap();
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"shapes\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("contracts/shape.schema.json"),
+        "{\n  \"$id\": \"shape.v1\",\n  \"type\": \"object\"\n}\n",
+    )
+    .unwrap();
+    // A clean file of the same language: a hole is charged against the
+    // files whose calls it could hide, and there have to be some.
+    std::fs::write(
+        root.join("scripts/clean.py"),
+        "def tidy():\n    return 1\n\n\ndef neat():\n    return tidy()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("scripts/broken.py"),
+        "def ok():\n    return 1\n\n\n?? !! ))) (((\n\n\ndef after():\n    return ok()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "pub mod first;\npub mod hub;\npub mod second;\npub mod third;\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("hub.rs"), EDIT_SHAPES_HUB).unwrap();
+    std::fs::write(
+        src.join("first.rs"),
+        "use crate::hub::{open, Store};\n\n\
+         pub fn run_first() -> u32 {\n    let mut store: Store = open();\n    store.bump()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("second.rs"),
+        "use crate::hub::Store;\n\n\
+         pub fn run_second(store: &Store) -> u32 {\n    store.peek() + store.count\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("third.rs"),
+        "pub const SHAPE_SCHEMA: &str = \"contracts/shape.schema.json\";\n\n\
+         pub fn lone() -> usize {\n    SHAPE_SCHEMA.len()\n}\n",
+    )
+    .unwrap();
+}
+
+const EDIT_SHAPES_HUB: &str = "\
+pub struct Cache {
+    pub hits: u32,
+}
+
+pub struct Store {
+    pub count: u32,
+    cache: Cache,
+}
+
+impl Store {
+    pub fn new() -> Self {
+        Store {
+            count: 0,
+            cache: Cache { hits: 0 },
+        }
+    }
+
+    pub fn bump(&mut self) -> u32 {
+        self.count += 1;
+        self.count
+    }
+
+    pub fn peek(&self) -> u32 {
+        self.cache.hits
+    }
+}
+
+pub fn open() -> Store {
+    Store::new()
+}
+";
+
+fn has_contract_node(root: &std::path::Path) -> bool {
+    graph(root)
+        .iter()
+        .any(|row| row.matches("contract:contracts/shape.schema.json").count() >= 2)
+}
+
+/// The four shapes a one-file edit takes, each built from the delta index on
+/// top of the one before and each held to a cold build of the same tree: a
+/// comment appended, a comment inserted above everything (every byte offset
+/// in the file moves), symbols added, symbols deleted.
+///
+/// The first two change nothing another file can see, so they must resolve
+/// the edited file and no other. The stored status is `Partial` throughout,
+/// which used to send every one of these builds to a full-corpus analysis.
+#[test]
+fn comment_shift_add_and_delete_edits_through_the_delta_index_equal_a_cold_build() {
+    let root = scratch("edit-shapes");
+    write_edit_shapes_tree(&root);
+    let hub = root.join("src/hub.rs");
+
+    let cold = build_json(&root);
+    assert_eq!(cold["delta_index_used"].as_bool(), Some(false));
+    assert!(
+        analysis(&root).contains("\"partial_charged\": 1")
+            && analysis(&root).contains("\"corpus_wide\": false"),
+        "the fixture must build to a Partial status every cause of which is a file: {}",
+        analysis(&root)
+    );
+    assert!(has_contract_node(&root), "{:?}", graph(&root));
+
+    // A comment appended: no symbol moves.
+    std::fs::write(&hub, format!("{EDIT_SHAPES_HUB}// a trailing note\n")).unwrap();
+    let out = build_json(&root);
+    assert_eq!(out["delta_index_used"].as_bool(), Some(true), "{out}");
+    assert_eq!(out["files_resolved"].as_u64(), Some(1), "{out}");
+    assert_eq!(
+        out["incremental_analysis"].as_bool(),
+        Some(true),
+        "a comment-only edit under a Partial status is analysed in place: {out}"
+    );
+    assert!(out["scoped_analysis_fallback"].is_null(), "{out}");
+    assert!(has_contract_node(&root));
+    assert_store_parity_with_cold(&root, "edit-shapes-comment");
+
+    // A comment inserted at the top: every symbol's bytes move, none changes.
+    std::fs::write(
+        &hub,
+        format!("// a leading note\n{EDIT_SHAPES_HUB}// a trailing note\n"),
+    )
+    .unwrap();
+    let out = build_json(&root);
+    assert_eq!(out["delta_index_used"].as_bool(), Some(true), "{out}");
+    assert_eq!(out["files_resolved"].as_u64(), Some(1), "{out}");
+    assert!(has_contract_node(&root));
+    assert_store_parity_with_cold(&root, "edit-shapes-shift");
+
+    // Symbols added: a method, a free function, and a caller of both.
+    let added = EDIT_SHAPES_HUB.replace(
+        "    pub fn peek(&self) -> u32 {",
+        "    pub fn total(&self) -> u32 {\n        self.count + self.cache.hits\n    }\n\n    pub fn peek(&self) -> u32 {",
+    ) + "\npub fn spare() -> u32 {\n    open().total()\n}\n";
+    assert_ne!(added, EDIT_SHAPES_HUB);
+    std::fs::write(&hub, &added).unwrap();
+    build(&root);
+    assert!(has_contract_node(&root));
+    assert_store_parity_with_cold(&root, "edit-shapes-add");
+    std::fs::write(
+        root.join("src/second.rs"),
+        "use crate::hub::{spare, Store};\n\n\
+         pub fn run_second(store: &Store) -> u32 {\n    store.peek() + store.total() + spare()\n}\n",
+    )
+    .unwrap();
+    build(&root);
+    assert_store_parity_with_cold(&root, "edit-shapes-add-caller");
+
+    // Symbols deleted, their callers left behind to go unresolved.
+    std::fs::write(&hub, EDIT_SHAPES_HUB).unwrap();
+    build(&root);
+    assert!(has_contract_node(&root));
+    assert_store_parity_with_cold(&root, "edit-shapes-delete");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A contract node is an edge whose source is the node, not a file, so it is
+/// in no file's stored share of the resolution. An incremental build that
+/// could not analyse the edit in place reassembled the whole graph from those
+/// shares and wrote it back, closing every contract node: one edited comment
+/// cost this repository all 35 of them.
+#[test]
+fn an_incremental_build_keeps_every_contract_node() {
+    let root = scratch("contract-nodes");
+    write_edit_shapes_tree(&root);
+    std::fs::write(
+        root.join("contracts/other.schema.json"),
+        "{\n  \"$id\": \"other.v1\"\n}\n",
+    )
+    .unwrap();
+    build(&root);
+    let contract_nodes = |root: &std::path::Path| -> Vec<String> {
+        graph(root)
+            .into_iter()
+            .filter(|row| row.contains("contract:"))
+            .collect()
+    };
+    let cold_nodes = contract_nodes(&root);
+    assert!(
+        cold_nodes.len() >= 3,
+        "two contract nodes and one file that depends on one: {cold_nodes:?}"
+    );
+
+    // One more call in a file that names no contract: the delta index takes
+    // the edit, and its edges changed, so the analysis reads the corpus back.
+    std::fs::write(
+        root.join("src/first.rs"),
+        "use crate::hub::{open, Store};\n\n\
+         pub fn run_first() -> u32 {\n    let mut store: Store = open();\n    store.bump() + store.peek()\n}\n",
+    )
+    .unwrap();
+    let out = build_json(&root);
+    assert_eq!(out["delta_index_used"].as_bool(), Some(true), "{out}");
+    assert_eq!(
+        out["persist_fast_path"]["scoped_stage2_stage3"].as_bool(),
+        Some(false),
+        "the edit must take the path that reassembles the graph: {out}"
+    );
+    assert_eq!(contract_nodes(&root), cold_nodes);
+    assert_store_parity_with_cold(&root, "contract-nodes");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

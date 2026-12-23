@@ -2079,6 +2079,12 @@ fn run_build(
     let explicit_deleted = split_csv(deleted);
     let explicit_affected = split_csv(affected_flag);
     let mut incremental_analysis_used = false;
+    // Why the scoped analysis (affected files only, nothing else loaded)
+    // declined this edit, and why the incremental analysis over the whole
+    // corpus then ran in full, when either did. Reported in `--json` so a
+    // slow one-file build names its own cause.
+    let mut scoped_analysis_fallback: Option<String> = None;
+    let mut incremental_analysis_fallback: Option<String> = None;
     let mut scoped_resolution_slice = delta_index_used;
     let materialize_full_corpus = |extractions: &mut Vec<devmap_extract::Extraction>,
                                    resolution: &mut BuildResolution,
@@ -2179,6 +2185,9 @@ fn run_build(
                                     manifest_changed,
                                 },
                             )
+                            .map_err(|reason| {
+                                scoped_analysis_fallback = Some(format!("{reason:?}"));
+                            })
                             .ok()
                             .and_then(|outcome| {
                                 let arch = devmap_store::architecture::try_derive_generation_architecture_incremental(
@@ -2242,6 +2251,8 @@ fn run_build(
                     ))
                 })?;
                 incremental_analysis_used = outcome.incremental;
+                incremental_analysis_fallback =
+                    outcome.fallback_reason.map(|reason| format!("{reason:?}"));
                 let arch = progress.timed("analyze:architecture", || {
                     Ok::<_, !>(
                         devmap_store::architecture::derive_generation_architecture_incremental_view(
@@ -2649,6 +2660,8 @@ fn run_build(
                 "files_resolved": files_resolved,
                 "delta_index_used": delta_index_used,
                 "incremental_analysis": incremental_analysis_used,
+                "scoped_analysis_fallback": scoped_analysis_fallback,
+                "incremental_analysis_fallback": incremental_analysis_fallback,
                 // Its own number, never folded into the parse-failure
                 // count: a refused file is fixed by making it smaller or
                 // readable, a parse failure by a grammar, and an operator
