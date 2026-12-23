@@ -302,6 +302,42 @@ const QUARANTINE_NAME_ATTEMPTS: usize = 8;
 /// Monotonic sequence counter for unique quarantine directory names.
 static QUARANTINE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Longest path Windows opens without the `\\?\` prefix.
+const WINDOWS_LEGACY_PATH_LIMIT: usize = 260;
+
+/// A `\\?\` Windows path rewritten in ordinary spelling, or `None` when the
+/// prefix has to stay: a path with no prefix, a device path such as
+/// `\\?\Volume{...}`, and a path that only opens in the long form.
+/// `\\?\UNC\server\share` becomes `\\server\share`.
+pub fn simplified_windows_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    let simplified = if let Some(unc) = rest.strip_prefix(r"UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        let bytes = rest.as_bytes();
+        let is_drive_root = bytes.first().is_some_and(u8::is_ascii_alphabetic)
+            && bytes.get(1) == Some(&b':')
+            && bytes.get(2) == Some(&b'\\');
+        if !is_drive_root {
+            return None;
+        }
+        rest.to_string()
+    };
+    (simplified.len() <= WINDOWS_LEGACY_PATH_LIMIT).then_some(simplified)
+}
+
+/// `path` in the spelling Git takes. On Windows `std::fs::canonicalize`
+/// answers with a `\\?\` path, and Git does not take one as a folder, after
+/// `-C` or in a `GIT_*` variable. Unchanged on other systems, where a
+/// backslash is part of a file name.
+pub fn plain_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(simplified) = path.to_str().and_then(simplified_windows_path) {
+        return PathBuf::from(simplified);
+    }
+    path.to_path_buf()
+}
+
 /// A scratch Git object directory that is deleted when dropped.
 ///
 /// Read-only commands that must write temporary Git objects (such as
@@ -377,7 +413,7 @@ impl ObjectQuarantine {
     /// to an existing [`Command`].
     pub fn apply<'a>(&self, command: &'a mut Command) -> &'a mut Command {
         command
-            .env("GIT_OBJECT_DIRECTORY", &self.dir)
+            .env("GIT_OBJECT_DIRECTORY", plain_path(&self.dir))
             .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.alternates)
     }
 
@@ -404,7 +440,7 @@ impl ObjectQuarantine {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut command = git_with_program(program, root, args)?;
+        let mut command = git_with_program(program, &plain_path(root), args)?;
         self.apply(&mut command);
         Ok(command)
     }
@@ -417,6 +453,7 @@ impl Drop for ObjectQuarantine {
 }
 
 fn resolve_common_objects_dir(repo: &Path) -> Result<PathBuf, Failure> {
+    let repo = &plain_path(repo);
     let mut cmd = git(repo, ["rev-parse", "--git-common-dir"])?;
     let captured = run_bounded(
         &mut cmd,
@@ -474,7 +511,8 @@ fn resolve_common_objects_dir(repo: &Path) -> Result<PathBuf, Failure> {
             reason: format!("{} is not a repository object directory", objects.display()),
         });
     }
-    Ok(objects)
+    // The canonical spelling is not one Git takes on Windows.
+    Ok(plain_path(&objects))
 }
 
 fn create_private_quarantine_dir(base: &Path) -> Result<PathBuf, Failure> {
@@ -3704,6 +3742,98 @@ mod tests {
             after_fsck, before_fsck,
             "quarantined merge-tree must not add dangling objects to .git/objects"
         );
+    }
+
+    #[test]
+    fn a_windows_long_form_path_is_spelled_plainly_only_where_that_names_it() {
+        for (given, plain) in [
+            (r"\\?\C:\Users\a\repo", Some(r"C:\Users\a\repo")),
+            (r"\\?\UNC\server\share\repo", Some(r"\\server\share\repo")),
+            (r"\\?\Volume{0000}\repo", None),
+            (r"C:\Users\a\repo", None),
+            ("/home/a/repo", None),
+        ] {
+            assert_eq!(simplified_windows_path(given).as_deref(), plain, "{given}");
+        }
+        let long = format!(r"\\?\C:\{}", "a".repeat(WINDOWS_LEGACY_PATH_LIMIT));
+        assert_eq!(simplified_windows_path(&long), None);
+    }
+
+    // Fails on Windows only without the plain spelling: `canonicalize` answers
+    // with a `\\?\` path there.
+    #[test]
+    fn object_quarantine_merges_through_a_canonical_repository_path() {
+        let tmp = std::env::temp_dir().join(format!(
+            "dc-proc-quarantine-canonical-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "base"]);
+        run_git(&["checkout", "-b", "br-a"]);
+        std::fs::write(repo.join("shared.txt"), "branch a\n").unwrap();
+        run_git(&["commit", "-am", "a"]);
+        run_git(&["checkout", "main"]);
+        run_git(&["checkout", "-b", "br-b"]);
+        std::fs::write(repo.join("shared.txt"), "branch b\n").unwrap();
+        run_git(&["commit", "-am", "b"]);
+        let objects = repo.join(".git").join("objects");
+        let before = count_loose_objects(&objects);
+
+        let canonical = std::fs::canonicalize(&repo).unwrap();
+        let scratch_base = std::fs::canonicalize(&tmp).unwrap();
+        let quarantine =
+            ObjectQuarantine::new_in(&canonical, &scratch_base).expect("quarantine setup");
+        let mut cmd = quarantine
+            .git(
+                &canonical,
+                ["merge-tree", "--write-tree", "--name-only", "br-a", "br-b"],
+            )
+            .expect("build quarantined git cmd");
+        let captured = run_bounded(
+            &mut cmd,
+            Bounds {
+                deadline: Duration::from_secs(30),
+                stdout_cap: 64 * 1024,
+                stderr_cap: 16 * 1024,
+            },
+        )
+        .expect("quarantined merge-tree runs");
+        // Exit 1 is git's answer for a merge with conflicts: it read both
+        // branches' objects through the alternates and wrote the result.
+        assert_eq!(
+            captured.status.code(),
+            Some(1),
+            "expected a conflicted merge: {}",
+            captured.stderr_trimmed()
+        );
+        assert!(String::from_utf8_lossy(&captured.stdout).contains("shared.txt"));
+        assert!(count_loose_objects(quarantine.path()) > 0);
+        assert_eq!(count_loose_objects(&objects), before);
+        drop(quarantine);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
