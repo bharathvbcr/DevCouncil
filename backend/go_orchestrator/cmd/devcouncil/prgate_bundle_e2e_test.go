@@ -301,6 +301,13 @@ exec env DEVMAP_AUTOSPAWN=0 "` + realDevmap + `" "$@"
 
 	dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
 
+	// Clone the repo directory before the first run so bundle and legacy runs
+	// both start from an identical index and cold breaking-check cache.
+	legacyDir := filepath.Join(t.TempDir(), "legacy-repo")
+	if out, err := exec.Command("cp", "-a", dir, legacyDir).CombinedOutput(); err != nil {
+		t.Fatalf("cp -a failed: %v: %s", err, out)
+	}
+
 	outDirA := t.TempDir()
 	repA, exitA := evaluateAndEmitPRGate(context.Background(), prGateEvalOptions{
 		Root:             dir,
@@ -320,7 +327,7 @@ exec env DEVMAP_AUTOSPAWN=0 "` + realDevmap + `" "$@"
 
 	outDirB := t.TempDir()
 	repB, exitB := evaluateAndEmitPRGate(context.Background(), prGateEvalOptions{
-		Root:             dir,
+		Root:             legacyDir,
 		BaseSHA:          baseSHA,
 		HeadSHA:          headSHA,
 		Mode:             "enforce",

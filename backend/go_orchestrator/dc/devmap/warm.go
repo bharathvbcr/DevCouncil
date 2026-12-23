@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -231,6 +232,7 @@ func startMCPSession(ctx, owner context.Context, binary, root string, maxOut, ma
 	}
 	procCtx, procCancel := context.WithCancel(owner)
 	cmd := exec.CommandContext(procCtx, binary, "--root", root, "mcp")
+	cmd.Env = append(os.Environ(), "DEVMAP_MCP_TOOLS=all")
 	proc.ConfigureGroup(cmd)
 	cmd.Dir = root
 	cmd.WaitDelay = 500 * time.Millisecond
@@ -1767,6 +1769,9 @@ func isUnsupportedWarmToolError(cliCmd string, code int, msg string) bool {
 
 func isUnsupportedWarmToolResult(cliCmd, msg string) bool {
 	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "is not served by this server") {
+		return true
+	}
 	if cliCmd == "diagnostics" && strings.Contains(lower, "dead_symbols") && strings.Contains(lower, "graph_health") && !strings.Contains(lower, "snapshot") {
 		return true
 	}
