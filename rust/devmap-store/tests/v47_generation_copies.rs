@@ -451,6 +451,125 @@ fn a_v45_store_migrates_and_reads_the_same() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A store that stopped at v46 keeps its buckets as sets: one copy of the rows,
+/// and a row per generation naming the set it reads. v47 has to follow that
+/// indirection, or a generation that carried its set forward migrates with no
+/// buckets at all.
+#[test]
+fn a_v46_store_whose_generations_share_a_bucket_set_migrates_and_reads_the_same() {
+    let dir = tmp_dir("v47-copies-from-v46");
+    let db = dir.join("devmap.sqlite");
+    let mut wanted = BTreeMap::new();
+    {
+        let store = Store::open(&db).unwrap();
+        for tag in ["a", "b", "b"] {
+            let (generation, ..) = save(&store, tag);
+            wanted.insert(generation, buckets(&store, generation));
+        }
+    }
+    let generations: Vec<u32> = wanted.keys().copied().collect();
+    let (writer, reader) = (generations[1], generations[2]);
+    assert!(!wanted[&writer].is_empty());
+    assert_eq!(
+        wanted[&writer], wanted[&reader],
+        "fixture precondition: the last build changed no bucket"
+    );
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V47_TO_V46).unwrap();
+        for (generation, buckets) in &wanted {
+            for (key, bucket) in buckets {
+                conn.execute(
+                    "INSERT INTO generation_scoped_attribution_buckets VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        generation,
+                        key.scope_kind.as_str(),
+                        key.scope_id,
+                        key.callee_name,
+                        serde_json::to_string(&bucket.sites).unwrap(),
+                        bucket.overflow_count
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        // The v46 rung as that binary ran it, then what its next unchanged
+        // build did: name the previous generation's set.
+        conn.execute_batch(devmap_store::schema::MIGRATION_V45_TO_V46)
+            .unwrap();
+        conn.execute(
+            "DELETE FROM attribution_bucket_rows WHERE set_id = ?1",
+            [reader],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE generation_attribution_sets SET set_id = ?1 WHERE generation_id = ?2",
+            [writer, reader],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "UPDATE generations SET analysis_json = json_set(analysis_json, '$.dead_symbols',
+                 json((SELECT json_extract(l.analysis_json, '$.dead_symbols') FROM generations l
+                   WHERE l.id = (SELECT MAX(id) FROM generations))));
+             ALTER TABLE generation_analysis_meta DROP COLUMN disclosure_json;
+             ALTER TABLE generation_analysis_meta DROP COLUMN dead_clusters_json;
+             ALTER TABLE generation_analysis_meta DROP COLUMN unwired_json;
+             PRAGMA user_version = 46;",
+        )
+        .unwrap();
+        let view: String = conn
+            .query_row(
+                "SELECT type FROM sqlite_master WHERE name = 'generation_scoped_attribution_buckets'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(view, "view");
+    }
+
+    let store = Store::open(&db).expect("a v46 store must migrate and open");
+    assert_eq!(count(&db, "PRAGMA user_version"), 47);
+    for (generation, buckets_then) in &wanted {
+        assert_eq!(&buckets(&store, *generation), buckets_then);
+    }
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM sqlite_master
+              WHERE name IN ('attribution_bucket_rows', 'generation_attribution_sets')"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM sqlite_master
+              WHERE name = 'generation_scoped_attribution_buckets' AND type = 'table'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM generation_scoped_attribution_buckets"
+        ),
+        0
+    );
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM pragma_foreign_key_check"),
+        0
+    );
+    // A second open walks no rung and leaves the runs where they are.
+    drop(store);
+    let runs = count(&db, "SELECT COUNT(*) FROM attribution_chunks");
+    let store = Store::open(&db).unwrap();
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM attribution_chunks"), runs);
+    save(&store, "b");
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM attribution_chunks"), runs);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_prune_takes_what_no_retained_generation_reads_and_nothing_else() {
     let dir = tmp_dir("v47-copies-prune");
