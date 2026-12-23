@@ -1516,10 +1516,117 @@ pub struct UnresolvedAnalysisSummary {
     /// `"implicit receiver method is overridden by an indexed subtype"`:
     /// `(source_file, source_symbol, callee_name)`.
     pub implicit_override_sites: Vec<(String, String, String)>,
-    /// Distinct formatted `unresolved_texts` strings (`reason` debug format and
-    /// `class.label()`) observed across all streamed unresolved rows, for
+    /// Distinct stored `unresolved_texts` strings (the reason as
+    /// [`write_ledger_reason_text`] spells it, and `class.label()`) observed
+    /// across all streamed unresolved rows, for
     /// deterministic sorted interning into `unresolved_texts` during Stage 4.
     pub distinct_ledger_texts: std::collections::BTreeSet<String>,
+}
+
+/// First character of a stored ledger reason that is a template, and the slot
+/// inside a template that stands for the row's quoted callee name.
+pub const LEDGER_REASON_TEMPLATE_MARK: char = '\u{1}';
+/// The slot inside a ledger reason template that stands for the row's source
+/// file path.
+pub const LEDGER_REASON_PATH_SLOT: char = '\u{2}';
+
+/// Write the text the store keeps for one ledger row's reason into `out`.
+///
+/// The reason a row carries is `format!("{resolution:?}")`, and almost every
+/// one is a sentence that repeats two things the row already holds in columns
+/// of its own: the callee name, quoted, and the source file. On DevCouncil
+/// that made 114,576 distinct texts (15.2 MB, plus an 18 MB unique index over
+/// them) for 573,419 rows; with the two repeated values lifted out, 429
+/// distinct texts and 74 KB.
+///
+/// So a reason that contains either is stored as a *template*:
+/// [`LEDGER_REASON_TEMPLATE_MARK`], then the formatted text with every
+/// occurrence of the source file replaced by [`LEDGER_REASON_PATH_SLOT`] and
+/// every occurrence of the callee as `Debug` quotes it inside the sentence
+/// (`\"name\"`) replaced by [`LEDGER_REASON_TEMPLATE_MARK`]. A reason that
+/// contains neither is stored as it is.
+///
+/// [`expand_ledger_reason_text`] is the exact inverse, and the
+/// `generation_unresolved` view applies the same expansion in SQL, so every
+/// reader still sees the formatted sentence byte for byte. The substitution is
+/// reversible whatever the names are, because each step replaces every
+/// occurrence of one string with a character the text did not contain and the
+/// expansion undoes the steps in reverse order; a text, callee or path that
+/// already contains either slot character is left verbatim, which is what
+/// keeps that statement true. A formatted `Resolution` starts with its variant
+/// name, so a verbatim text can never be mistaken for a template.
+pub fn write_ledger_reason_text(
+    out: &mut String,
+    resolution: &Resolution,
+    callee_name: &str,
+    source_file: &str,
+) {
+    use std::fmt::Write as _;
+    out.clear();
+    match resolution {
+        // What the derive emits for this variant, spelled out: it is almost
+        // every row, and going through `{:?}` for the whole enum costs more.
+        Resolution::Unresolved { reason } => {
+            let _ = write!(out, "Unresolved {{ reason: {reason:?} }}");
+        }
+        other => {
+            let _ = write!(out, "{other:?}");
+        }
+    }
+    ledger_reason_template(out, callee_name, source_file);
+}
+
+/// Turn an already formatted reason into the text the store keeps for it, in
+/// place: the second half of [`write_ledger_reason_text`], for a caller that
+/// holds the sentence rather than the `Resolution` (a migration does).
+pub fn ledger_reason_template(out: &mut String, callee_name: &str, source_file: &str) {
+    let slots = [LEDGER_REASON_TEMPLATE_MARK, LEDGER_REASON_PATH_SLOT];
+    if out.contains(slots) || callee_name.contains(slots) || source_file.contains(slots) {
+        return;
+    }
+    let names_file = !source_file.is_empty() && out.contains(source_file);
+    let mut quoted = String::with_capacity(callee_name.len() + 4);
+    quoted.push_str("\\\"");
+    quoted.push_str(callee_name);
+    quoted.push_str("\\\"");
+    let names_callee = out.contains(quoted.as_str());
+    if !names_file && !names_callee {
+        return;
+    }
+    let mut template = String::with_capacity(out.len() + 1);
+    template.push(LEDGER_REASON_TEMPLATE_MARK);
+    if names_file {
+        let mut rest = out.as_str();
+        while let Some(at) = rest.find(source_file) {
+            template.push_str(&rest[..at]);
+            template.push(LEDGER_REASON_PATH_SLOT);
+            rest = &rest[at + source_file.len()..];
+        }
+        template.push_str(rest);
+    } else {
+        template.push_str(out);
+    }
+    if names_callee {
+        let replaced = template[1..].replace(quoted.as_str(), "\u{1}");
+        template.truncate(1);
+        template.push_str(&replaced);
+    }
+    *out = template;
+}
+
+/// The formatted reason a stored ledger text stands for on a row with this
+/// callee and source file: the inverse of [`write_ledger_reason_text`].
+pub fn expand_ledger_reason_text(stored: &str, callee_name: &str, source_file: &str) -> String {
+    let Some(template) = stored.strip_prefix(LEDGER_REASON_TEMPLATE_MARK) else {
+        return stored.to_string();
+    };
+    let mut quoted = String::with_capacity(callee_name.len() + 4);
+    quoted.push_str("\\\"");
+    quoted.push_str(callee_name);
+    quoted.push_str("\\\"");
+    template
+        .replace(LEDGER_REASON_TEMPLATE_MARK, quoted.as_str())
+        .replace(LEDGER_REASON_PATH_SLOT, source_file)
 }
 
 /// The canonical namesake-veto predicate shared between streaming Stage 2
@@ -1556,13 +1663,11 @@ pub struct UnresolvedAnalysisAccumulator {
     ambiguous_call_sites: Vec<AmbiguousCallSite>,
     implicit_override_sites: Vec<(String, String, String)>,
     distinct_ledger_texts: std::collections::BTreeSet<String>,
-    seen_reasons: std::collections::HashSet<String>,
     scratch: String,
 }
 
 impl UnresolvedAnalysisAccumulator {
     pub fn record(&mut self, row: &UnresolvedReference) {
-        use std::fmt::Write as _;
         self.total_unresolved += 1;
         self.tier_counts.record(&row.class);
         self.budget_gaps.record(row);
@@ -1623,22 +1728,17 @@ impl UnresolvedAnalysisAccumulator {
         }
 
         // Track distinct `unresolved_texts` strings for deterministic Stage 4 interning.
-        match row.resolution.as_ref() {
-            Resolution::Unresolved { reason } => {
-                if !self.seen_reasons.contains(reason.as_str()) {
-                    self.seen_reasons.insert(reason.clone());
-                    self.scratch.clear();
-                    let _ = write!(self.scratch, "Unresolved {{ reason: {reason:?} }}");
-                    self.distinct_ledger_texts.insert(self.scratch.clone());
-                }
-            }
-            other => {
-                self.scratch.clear();
-                let _ = write!(self.scratch, "{other:?}");
-                if !self.distinct_ledger_texts.contains(self.scratch.as_str()) {
-                    self.distinct_ledger_texts.insert(self.scratch.clone());
-                }
-            }
+        // The text is the stored one: a reason that names its own row's callee
+        // or source file is a template (see `write_ledger_reason_text`), so the
+        // distinct set is a few hundred shapes rather than one per call site.
+        write_ledger_reason_text(
+            &mut self.scratch,
+            row.resolution.as_ref(),
+            row.callee_name.as_str(),
+            row.source_file.as_str(),
+        );
+        if !self.distinct_ledger_texts.contains(self.scratch.as_str()) {
+            self.distinct_ledger_texts.insert(self.scratch.clone());
         }
         let label = row.class.label();
         if !self.distinct_ledger_texts.contains(label) {
@@ -1655,7 +1755,6 @@ impl UnresolvedAnalysisAccumulator {
         self.ambiguous_call_sites.clear();
         self.implicit_override_sites.clear();
         self.distinct_ledger_texts.clear();
-        self.seen_reasons.clear();
     }
 
     pub fn finish(self) -> UnresolvedAnalysisSummary {
