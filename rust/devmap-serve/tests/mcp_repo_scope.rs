@@ -1683,10 +1683,19 @@ async fn mcp_stacked_graph_tools_merge_delta_with_zero_writes_and_refuse_legacy_
     let before = state_snapshot(&state);
     assert!(
         before.contains_key(Path::new("delta.sqlite"))
-            && before.contains_key(Path::new("stack_lease.json"))
-            && before.keys().any(|p| p.starts_with("stack")),
-        "the fixture must hold a delta, a lease and a stack/ dir: {:?}",
+            && before.contains_key(Path::new("stack_lease.json")),
+        "the fixture must hold a delta and a lease: {:?}",
         before.keys().collect::<Vec<_>>()
+    );
+    // The base every lane shares is outside the state dir.
+    let shared_base = devmap_query::stacked::StackLease::read_from(&state.join("stack_lease.json"))
+        .unwrap()
+        .base_dir();
+    let base_before = state_snapshot(&shared_base);
+    assert!(
+        base_before.contains_key(Path::new("base.sqlite")),
+        "{}",
+        shared_base.display()
     );
 
     let slot = Arc::new(
@@ -1775,6 +1784,11 @@ async fn mcp_stacked_graph_tools_merge_delta_with_zero_writes_and_refuse_legacy_
         "{explore}"
     );
 
+    assert_eq!(
+        base_before,
+        state_snapshot(&shared_base),
+        "an MCP read changed the shared base"
+    );
     let after = state_snapshot(&state);
     // `stack/sessions/` is the MCP query log (`session_log`), which every
     // `tools/call` appends to beside the store. It is documented, best-effort
@@ -2419,41 +2433,48 @@ async fn stacked_worktree_subdirectory_mcp_call_without_repo_path_and_pinned_db_
         canon_wt.as_path()
     );
 
-    // 2. Pinned --db pointing to <wt>/.devmap/codeintel/stack/base.sqlite must infer <wt>
-    //    and open the stacked lane with merged delta results.
+    // 2. A --db pinned to the base every lane shares names no lane: it is refused,
+    //    never served without the edits of whichever lane was meant.
     let base_sqlite = devmap_query::stacked::StackedStore::open(&stacked_wt)
         .unwrap()
         .lease()
         .base_sqlite_path();
-    let pinned_slot = Arc::new(StoreSlot::new(&base_sqlite));
-    let pinned_search = call(
-        &pinned_slot,
+    let shared_slot = Arc::new(StoreSlot::new(&base_sqlite));
+    let shared = call(
+        &shared_slot,
         "devmap_search",
         json!({"query": "subdir_delta_symbol"}),
     )
     .await;
-    assert_eq!(
-        pinned_search["result"]["isError"],
-        json!(false),
-        "{pinned_search}"
+    assert_eq!(shared["result"]["isError"], json!(true), "{shared}");
+    assert!(
+        shared
+            .to_string()
+            .contains("without the worktree delta overlay"),
+        "{shared}"
     );
+
+    // 3. The same server answers for the lane once the call names it.
+    let named = call(
+        &shared_slot,
+        "devmap_search",
+        json!({"query": "subdir_delta_symbol", "repo_path": canon_wt}),
+    )
+    .await;
+    assert_eq!(named["result"]["isError"], json!(false), "{named}");
     assert_eq!(
         Path::new(
-            structured(&pinned_search)["repository"]["root"]
+            structured(&named)["repository"]["root"]
                 .as_str()
                 .unwrap_or_default()
         ),
         canon_wt.as_path(),
-        "pinned stacked base.sqlite must infer <wt>, not <wt>/.devmap: {pinned_search}"
+        "{named}"
     );
     assert_eq!(
-        structured(&pinned_search)["repository"]["resolved_from"],
-        json!("db")
-    );
-    assert_eq!(
-        structured(&pinned_search)["shown"],
+        structured(&named)["shown"],
         json!(1),
-        "pinned stacked base.sqlite must serve merged delta edits: {pinned_search}"
+        "a call naming the lane must serve merged delta edits: {named}"
     );
 
     let _ = std::fs::remove_dir_all(&base);

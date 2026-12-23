@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use devmap_query::{Request, StoreQueryEngine};
 use devmap_serve::handle_stream;
-use devmap_serve::mcp::{handle_line, StoreSlot};
+use devmap_serve::mcp::{handle_line, StoreSlot, ToolSet};
 use devmap_store::Store;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -72,7 +72,7 @@ fn engine_says(store: &Store, query: &str, budget: u32) -> Said {
 }
 
 async fn mcp_says(store: &Arc<Store>, query: &str, budget: u32) -> Said {
-    let slot = Arc::new(StoreSlot::ready("in-memory", store.clone()));
+    let slot = Arc::new(StoreSlot::ready("in-memory", store.clone()).with_tool_set(ToolSet::All));
     let frame = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "devmap_dependencies", "arguments": {"target": query, "budget": budget}}

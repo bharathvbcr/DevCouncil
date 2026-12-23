@@ -36,6 +36,10 @@ impl Repo {
             ".devcouncil/state.json",
             "{\"note\": \"needle-harness-state\"}\n",
         );
+        repo.write(
+            ".devmap/repo_map.json",
+            "{\"note\": \"needle-harness-state\"}\n",
+        );
         repo.write("src/lib.rs", "// needle-ordinary\n");
         repo
     }
@@ -93,6 +97,9 @@ const MACHINERY_SPELLINGS: &[&str] = &[
     ".devcouncil",
     ".devcouncil/",
     "src/../.devcouncil",
+    ".devmap",
+    ".DEVMAP/",
+    "src/../.devmap",
 ];
 
 #[test]

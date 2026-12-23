@@ -7,9 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -178,7 +176,6 @@ func TestRunPRGateActionRejectsInvalidReviewModeAndUntrustedManvi(t *testing.T) 
 			t.Fatalf("write %s: %v", name, err)
 		}
 	}
-	writeFakeScrubbingDCRedact(t, filepath.Join(binDir, "dcredact"), "")
 	repoDir := filepath.Join(tmp, "repo")
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
 		t.Fatalf("mkdir repo: %v", err)
@@ -251,9 +248,8 @@ func TestRunPRGateActionManviReviewForkSafetyAndSameRepoPost(t *testing.T) {
 			t.Fatalf("write %s: %v", name, err)
 		}
 	}
-	secretToken := "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
-	writeFakeScrubbingDCRedact(t, filepath.Join(binDir, "dcredact"), secretToken)
 	fakeManvi := filepath.Join(binDir, "manvi")
+	secretToken := "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
 	manviScript := `#!/bin/sh
 cat <<'JSON'
 {"summary":"Found issue with ` + secretToken + `","comments":[{"path":"pkg/app.go","line":7,"body":"Avoid logging ` + secretToken + `","severity":"warning"}]}
@@ -261,6 +257,14 @@ JSON
 `
 	if err := os.WriteFile(fakeManvi, []byte(manviScript), 0o755); err != nil {
 		t.Fatalf("write fake manvi: %v", err)
+	}
+	// The action refuses to run without a dcredact in its binary directory.
+	redactor, err := os.ReadFile(makeFakeDCRedactForPRGate(t))
+	if err != nil {
+		t.Fatalf("read fake dcredact: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "dcredact"), redactor, 0o755); err != nil {
+		t.Fatalf("write fake dcredact: %v", err)
 	}
 
 	baseSHA := strings.Repeat("a", 40)
@@ -324,38 +328,5 @@ JSON
 	}
 	if len(reviewPosts[0].Comments) != 1 || strings.Contains(reviewPosts[0].Comments[0].Body, secretToken) {
 		t.Fatalf("review comment leaked secret token or missing: %+v", reviewPosts[0].Comments)
-	}
-}
-
-func writeFakeScrubbingDCRedact(t *testing.T, dest, secret string) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("shell script fakes require unix")
-	}
-	pyPath, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 required for fake dcredact script")
-	}
-	script := "#!/bin/sh\nexec " + pyPath + ` -c '
-import json, sys
-secret = sys.argv[1]
-args = sys.argv[2:]
-if args and args[0] == "health":
-    print(json.dumps({"ok": True, "id": "dcredact", "component": "dc-redact", "version": "0.2.5", "schema_version": 1, "limits": {"max_request_bytes": 8388608, "max_text_bytes": 1048576}}))
-    sys.exit(0)
-req = json.loads(sys.stdin.read())
-t = req["text"]
-in_bytes = len(t.encode("utf-8"))
-spans = 0
-kinds = []
-if secret and secret in t:
-    spans = t.count(secret)
-    t = t.replace(secret, "[REDACTED]")
-    kinds = ["github_token"]
-out_bytes = len(t.encode("utf-8"))
-print(json.dumps({"ok": True, "id": "dcredact", "component": "dc-redact", "schema_version": 1, "redaction_ran": True, "text": t, "redacted_lines": 1 if spans else 0, "redacted_spans": spans, "kinds": kinds, "input_bytes": in_bytes, "output_bytes": out_bytes}))
-' ` + "'" + secret + "'" + ` "$@"` + "\n"
-	if err := os.WriteFile(dest, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake dcredact: %v", err)
 	}
 }

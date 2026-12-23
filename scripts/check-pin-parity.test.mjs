@@ -61,16 +61,6 @@ describe("DevCouncil check-pin-parity", () => {
     }
   });
 
-  it("passes when go.mod uses X.Y.0 language floor paired with matching toolchain", () => {
-    const dir = makeFixture({ goMod: "module example.com/dc\n\ngo 1.27.0\n\ntoolchain go1.27.5\n" });
-    try {
-      const res = checkDevCouncilParity({ root: dir });
-      assert.equal(res.ok, true, res.errors.join("\n"));
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("fails when toolchain directive is removed from go.mod when go_toolchain > go", () => {
     const dir = makeFixture({
       manifest: { toolchains: { go: "1.27.0", go_toolchain: "go1.27.5", rust: "1.100.0" } },
@@ -82,6 +72,23 @@ describe("DevCouncil check-pin-parity", () => {
       assert.match(res.errors.join("\n"), /missing toolchain directive/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts the .0 language floor only with the manifest's exact toolchain", () => {
+    for (const [directives, ok] of [
+      ["go 1.27.0\n\ntoolchain go1.27.5\n", true],
+      ["go 1.27.0\n\ntoolchain go1.27.4\n", false],
+      ["go 1.27.0\n", false],
+      ["go 1.26.0\n\ntoolchain go1.27.5\n", false],
+    ]) {
+      const dir = makeFixture({ goMod: `module example.com/dc\n\n${directives}` });
+      try {
+        const res = checkDevCouncilParity({ root: dir });
+        assert.equal(res.ok, ok, `${directives}${res.errors.join("\n")}`);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
 
