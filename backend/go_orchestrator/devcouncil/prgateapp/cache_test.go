@@ -1068,13 +1068,13 @@ func publishBaseSnapshotForTest(t *testing.T, runner *CLIRunner, repoWorkDir, ba
 	if _, err := client.Build(ctx, time.Minute); err != nil {
 		t.Fatalf("devmap build for snapshot %s: %v", baseSHA, err)
 	}
-	binVer, schemaVer, ok := runner.devmapIdentity(ctx, baseEnv, t.TempDir())
+	binVer, schemaVer, ok := runner.devmapIdentity(ctx, runner.DevMapBin, baseEnv, t.TempDir())
 	if !ok {
 		t.Fatalf("devmapIdentity failed for %s", runner.DevMapBin)
 	}
 	storeDir := filepath.Dir(devmap.StorePath(wtDir))
 	archivePath := filepath.Join(storeDir, snapshotArchiveFileName)
-	if err := runner.runDevMapCachePack(ctx, wtDir, baseEnv, archivePath); err != nil {
+	if err := runDevMapCachePack(ctx, runner.DevMapBin, wtDir, baseEnv, archivePath); err != nil {
 		t.Fatalf("devmap cache pack for %s: %v", baseSHA, err)
 	}
 	key := SnapshotKey{
