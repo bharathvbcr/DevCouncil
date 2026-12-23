@@ -391,6 +391,60 @@ fn scan_streaming_fallback(
 /// Runs one ranked search across all active segments (with bounded streaming
 /// fallback for `Vocabulary::CodeV1`).
 pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> {
+    match ranked_search_or_missing(request)? {
+        Ranked::Answered(response) => Ok(*response),
+        Ranked::NoPublishedIndex {
+            root,
+            target,
+            scope,
+            limit,
+            fallback_max_files,
+            fallback_max_duration,
+        } => ranked_search_live_only(
+            &root,
+            &target,
+            &scope,
+            request,
+            limit,
+            fallback_max_files,
+            fallback_max_duration,
+        ),
+    }
+}
+
+/// [`ranked_search`] for a caller that only wants a ranking backed by a
+/// published index: `Ok(None)` where [`ranked_search`] would have scored the
+/// tree live because no index was ever published.
+///
+/// The live scan reads up to `fallback_max_files` files. A caller that discards
+/// its answer must not pay for it, and must not have to recognise it after the
+/// fact by its counters either. Every refusal [`ranked_search`] makes, including
+/// the one for a query with no indexable term, is made here too.
+pub fn ranked_search_published(request: &RankedRequest) -> Result<Option<RankedResponse>, String> {
+    match ranked_search_or_missing(request)? {
+        Ranked::Answered(response) => Ok(Some(*response)),
+        Ranked::NoPublishedIndex { .. } => {
+            parse_code_v1_query(&request.query)?;
+            Ok(None)
+        }
+    }
+}
+
+/// What [`ranked_search_or_missing`] found: an answer from the published index,
+/// or the bounds a live scan would run under because there is none.
+enum Ranked {
+    Answered(Box<RankedResponse>),
+    NoPublishedIndex {
+        root: PathBuf,
+        target: PathBuf,
+        scope: String,
+        limit: usize,
+        fallback_max_files: usize,
+        fallback_max_duration: Duration,
+    },
+}
+
+fn ranked_search_or_missing(request: &RankedRequest) -> Result<Ranked, String> {
     if request.query.trim().is_empty() {
         return Err("query is required".to_string());
     }
@@ -426,15 +480,14 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
     let published = match Published::open(&root) {
         Ok(published) => published,
         Err(OpenFault::Missing(_)) => {
-            return ranked_search_live_only(
-                &root,
-                &target,
-                &scope,
-                request,
+            return Ok(Ranked::NoPublishedIndex {
+                root,
+                target,
+                scope,
                 limit,
                 fallback_max_files,
                 fallback_max_duration,
-            );
+            });
         }
         Err(OpenFault::Busy(message)) => return Err(message),
         Err(OpenFault::Unusable(message)) => return Err(unusable_index(&message)),
@@ -673,7 +726,7 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
         && manifest.walk_errors == 0
         && manifest.lexical_unindexed == 0;
 
-    Ok(RankedResponse {
+    Ok(Ranked::Answered(Box::new(RankedResponse {
         ok: true,
         schema_version: crate::SCHEMA_VERSION,
         query: request.query.clone(),
@@ -700,7 +753,7 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
         fallback_hits,
         fallback_truncated,
         windowed_files: manifest.lexical_windowed_files,
-    })
+    })))
 }
 
 type ParsedQuery = (Vec<(u32, f32)>, usize, usize);

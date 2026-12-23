@@ -592,3 +592,46 @@ fn rebuilding_after_a_change_reranks_and_clears_staleness() {
         "a rebuilt index must see the new content: {after}"
     );
 }
+
+/// The library entry for a caller that has its own answer when there is no
+/// index: it must say so without reading the tree, and otherwise be
+/// `ranked_search`.
+#[test]
+fn a_search_of_the_published_index_alone_never_scores_the_tree_live() {
+    let repo = Repo::new();
+    repo.write("src/a.rs", "fn retry_backoff() {}\n");
+    let request = |query: &str| dc_grep::RankedRequest {
+        query: query.to_string(),
+        root: repo.0.clone(),
+        path: String::new(),
+        max_results: 0,
+        fallback_max_files: 0,
+        fallback_max_duration_ms: 0,
+    };
+    let live = dc_grep::ranked_search(&request("retry backoff")).expect("live answer");
+    assert!(live.fallback_used && live.files_indexed == 0);
+    assert!(
+        dc_grep::ranked_search_published(&request("retry backoff"))
+            .expect("no index is not an error")
+            .is_none()
+    );
+    // What `ranked_search` refuses without an index is refused here too.
+    for query in ["", "???"] {
+        assert_eq!(
+            dc_grep::ranked_search(&request(query)).err(),
+            dc_grep::ranked_search_published(&request(query)).err(),
+            "{query:?}"
+        );
+    }
+
+    repo.index();
+    let whole = dc_grep::ranked_search(&request("retry backoff")).expect("indexed answer");
+    let published = dc_grep::ranked_search_published(&request("retry backoff"))
+        .expect("indexed answer")
+        .expect("there is an index now");
+    assert_eq!(published.files_indexed, 1);
+    assert_eq!(
+        serde_json::to_value(&published).unwrap(),
+        serde_json::to_value(&whole).unwrap()
+    );
+}
