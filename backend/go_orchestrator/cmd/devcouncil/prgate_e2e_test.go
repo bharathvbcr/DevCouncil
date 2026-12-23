@@ -1759,12 +1759,15 @@ func TestPRGateE2EResolvePRAndPostSubcommands(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	dcredactBin := makeFakeDCRedactForPRGate(t)
+
 	// 2. post validates artifacts and publishes commit status + sticky comment.
 	_, restoreOut2 := swapStdout(t)
 	stderr2, restoreErr2 := swapStderr(t)
 	code2 := dispatch([]string{
 		"pr-gate", "post",
 		"--artifacts-dir", artDir,
+		"--dcredact", dcredactBin,
 		"--github-repository", "octo/repo",
 		"--base-repo-id", "100",
 		"--workflow-run-head-sha", headSHA,
@@ -1788,6 +1791,7 @@ func TestPRGateE2EResolvePRAndPostSubcommands(t *testing.T) {
 	code3 := dispatch([]string{
 		"pr-gate", "post",
 		"--artifacts-dir", artDir,
+		"--dcredact", dcredactBin,
 		"--github-repository", "octo/repo",
 		"--base-repo-id", "100",
 		"--workflow-run-head-sha", headSHA,

@@ -233,12 +233,14 @@ use super::*;
 /// `rust_call_unique_rung_declines` decline `RustOrigin::Glob` when no in-repo
 /// glob import in scope resolves to `target_file`. Stored Rust edges and
 /// unresolved rows are stale.
-/// 41: Enforces Go package boundaries (requiring same-package or dot-import)
+/// 41: a Swift name is vetoed as an SDK or prelude name only by a declaration
+/// its file can name, so stored Swift unresolved classes are stale.
+/// 42: Enforces Go package boundaries (requiring same-package or dot-import)
 /// and JS/TS ES-module boundaries (declining cross-module bare UniqueGlobal
 /// leaks unless target is an ambient `.d.ts` or HTML script) in
 /// `unique_global_is_out_of_scope`. Stored Go and JS/TS edges and unresolved
 /// rows are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "41";
+pub const RESOLUTION_REUSE_EPOCH: &str = "42";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

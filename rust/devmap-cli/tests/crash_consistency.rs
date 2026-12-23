@@ -355,16 +355,24 @@ fn a_lost_wal_tail_loses_whole_generations_never_half_of_one() {
     let checkpointed = fs::read(&db).unwrap();
 
     let store = Store::open(&db).unwrap();
+    // A save empties the WAL when nothing reads it; a reader on generation 1
+    // keeps generation 2 out of the main file.
+    let reader = rusqlite::Connection::open(&db).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM generations", [], |row| row.get(0))
+        .unwrap();
     assert_eq!(save(&store, &generation_inputs(FILES, 2)), 2);
-    // Copied while the writer is still open, so nothing is checkpointed: this
+    // Copied while both are still open, so nothing is checkpointed: this
     // is what the disk holds if the machine stops now and the WAL's tail never
     // reached it. Plain file reads, not a second SQLite connection.
     let main = fs::read(&db).unwrap();
     let wal = fs::read(&wal_path).unwrap();
+    drop(reader);
     drop(store);
     assert_eq!(
         main, checkpointed,
-        "generation 2 must still be WAL-only; an autocheckpoint moved it into the main file"
+        "generation 2 must still be WAL-only; a checkpoint moved it into the main file"
     );
     let (page_size, frames) = wal_frames(&wal);
     let last_commit = frames

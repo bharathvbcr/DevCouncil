@@ -49,25 +49,26 @@ pub use db::{
     checked_min_confidence, current_git_head, resolve_base_branch_head_shas,
     resolver_snapshot_sidecar_path, AskFtsCandidate, AskFtsOptions, AskFtsPage, BuildHistoryRow,
     CallersPage, CypherEdgeRow, CypherNodeRow, DeadFilter, DeadPage, DeltaGenerationPersist,
-    DeltaResolverPatchPersist, FileEdges, FileSymbolsPage, GenerationKindStats,
-    GenerationSidecars, GenerationWriteOpts, KeywordNarrowing, LiteralPage, MissingDeclaredIndexes,
-    MultiFileSymbolsPage, PageSizeConversion, PendingClaim, PendingEnqueueReport,
-    PendingReconcile, PendingSupersede, PendingWatermark, PersistFastPathStats,
-    PrecomputedIntelMeta, QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing,
-    SearchPage, SourceTreeDelta, Store, StoreHealthSummary, StoreStatus, StoredEdge, StoredFile,
+    DeltaResolverPatchPersist, FileEdges, FileSymbolsPage, GenerationKindStats, GenerationSidecars,
+    GenerationWriteOpts, KeywordNarrowing, LiteralPage, MissingDeclaredIndexes,
+    MultiFileSymbolsPage, PageSizeConversion, PendingClaim, PendingEnqueueReport, PendingReconcile,
+    PendingSupersede, PendingWatermark, PersistFastPathStats, PrecomputedIntelMeta,
+    QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage,
+    SourceTreeDelta, Store, StoreHealthSummary, StoreStatus, StoredEdge, StoredFile,
     StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan,
     StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol, StoredSymbolDefinition,
-    StreamedDeltaFileState, TempBlobFile, UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome,
-    WalCheckpointMode, WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockHeld,
-    WriterLockWait, DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD, MAX_PENDING_ATTEMPTS,
-    RESOLVER_NEWER_REASON, RESOLVER_SNAPSHOT_SIDECAR_NAME, UNAVAILABLE_HEAD,
+    StreamedDeltaFileState, TempBlobFile, UnresolvedSiteRow, UnresolvedSitesByName,
+    UnsupportedSchema, VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult,
+    WriteBreakdown, WriterLock, WriterLockHeld, WriterLockWait,
+    DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON,
+    RESOLVER_SNAPSHOT_SIDECAR_NAME, UNAVAILABLE_HEAD,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use db::{count_query_reads, QueryReadCounts};
 #[cfg(feature = "parse")]
 pub use db::{
     encode_resolver_snapshot_zst, encode_resolver_snapshot_zst_to_temp_file, encode_seam_state_zst,
-    serialize_delta_limits_json, serialize_delta_usage_json,
+    serialize_delta_limits_json, serialize_delta_usage_json, store_names_its_resolver_snapshot,
 };
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{
@@ -85,8 +86,10 @@ pub use index_state::{IndexError, IndexState, RecoveryAction};
 pub use schema::*;
 pub use scoped_attribution::{
     build_scoped_attribution_buckets, build_scoped_attribution_buckets_view, AttributionScopeKind,
-    ScopedAttributionBucket, ScopedAttributionIndex, ScopedAttributionSite, ScopedAttributionStreamBuilder, ScopedBucketKey,
+    ScopedAttributionBucket, ScopedAttributionIndex, ScopedAttributionSite,
+    ScopedAttributionStreamBuilder, ScopedBucketKey,
 };
+pub use seed::{snapshot_files, STORE_FILE_NAME};
 pub use summary_snapshot::{
     GenerationSummarySnapshot, GenerationSummarySnapshotBuilder, SummaryFileInput, SummaryFileMeta,
     SummaryUnattributedSite, SummaryUnresolvedInput, SUMMARY_SNAPSHOT_FORMAT_VERSION,

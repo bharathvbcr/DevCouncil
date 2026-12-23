@@ -194,8 +194,14 @@ fn live_probes_with_fake_binaries_and_vendor_check_mismatches() {
         ..Default::default()
     };
 
-    let report = run_parity(&opts);
-    assert!(report.ok, "expected parity ok, got: {:?}", report.rows);
+    let mut report = run_parity(&opts);
+    // No option names the legacy server: it is looked up on PATH, so this row
+    // describes the machine running the test.
+    report
+        .rows
+        .retain(|row| !row.reader.starts_with("gitpulse-mcp (PATH"));
+    let (ok, _) = summarize(&report.rows);
+    assert!(ok, "expected parity ok, got: {:?}", report.rows);
     for expected_reader in [
         "DevCouncil protocols/schema-versions/v1.json",
         "devmap (PATH)",
@@ -507,6 +513,44 @@ fn devmap_probe_rejects_missing_or_mismatched_host_contract_version() {
     let row = devmap_row(Some(&ok_status), None, &owner);
     assert_eq!(row.verdict, Verdict::Match, "{}", row.detail);
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Linux refuses to run a file another process still has open for writing. An
+/// installer finishing its copy, or a fork that inherited the handle, clears in
+/// milliseconds, so the probe waits instead of calling the reader unverifiable.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_probe_waits_out_a_binary_that_is_still_open_for_writing() {
+    use std::os::unix::fs::PermissionsExt;
+    let owner = OwnerSchemas::compiled();
+    let tmp = std::env::temp_dir().join(format!("dc-parity-busy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let bin = tmp.join("dcstore");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\necho '{{\"schema_version\":{},\"workbench_schema\":{}}}'\n",
+            owner.dc_store, owner.workbench
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let writer = std::fs::OpenOptions::new().append(true).open(&bin).unwrap();
+    let refused = std::process::Command::new(&bin).output();
+    assert_eq!(
+        refused.expect_err("the open handle must block it").kind(),
+        std::io::ErrorKind::ExecutableFileBusy
+    );
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        drop(writer);
+    });
+    let row = dc_parity::probes::dcstore_row(Some(&bin), &owner);
+    closer.join().unwrap();
+    assert_eq!(row.verdict, Verdict::Match, "{}", row.detail);
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

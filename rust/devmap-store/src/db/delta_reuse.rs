@@ -80,8 +80,8 @@ use sha2::{Digest, Sha256};
 pub const DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD: usize = 16;
 
 /// Local-only resolver snapshot sidecar stored beside `devmap.sqlite` (e.g.
-/// `.devcouncil/codeintel/resolver-snapshot.bin.zst`). Excluded from worktree
-/// seeds and remote cache archives.
+/// `.devcouncil/codeintel/resolver-snapshot.bin.zst`). Cloned into worktree
+/// seeds, which check it by digest, and excluded from remote cache archives.
 pub const RESOLVER_SNAPSHOT_SIDECAR_NAME: &str = "resolver-snapshot.bin.zst";
 
 /// Resolve the local resolver snapshot sidecar path for a store at `db_path`.
@@ -96,6 +96,31 @@ pub fn resolver_snapshot_sidecar_path(db_path: &Path) -> Option<PathBuf> {
         parent
     };
     Some(parent.join(RESOLVER_SNAPSHOT_SIDECAR_NAME))
+}
+
+/// Whether the resolver snapshot beside the store file at `db_path` is the one
+/// that store names by digest. For a store no other process has open, such as
+/// one staged for a seed; a store that cannot be read names none.
+#[cfg(feature = "parse")]
+pub fn store_names_its_resolver_snapshot(db_path: &Path) -> bool {
+    let Some(sidecar) = resolver_snapshot_sidecar_path(db_path) else {
+        return false;
+    };
+    let recorded = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|conn| {
+        conn.query_row(
+            "SELECT limits_json FROM delta_resolution_meta WHERE singleton = 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+    })
+    .ok()
+    .and_then(|limits| parse_delta_limits_record(&limits).ok())
+    .and_then(|record| record.resolver_snapshot_sha256);
+    recorded.is_some_and(|sha256| sha256_regular_file_hex(&sidecar).is_ok_and(|now| now == sha256))
 }
 
 impl Store {
@@ -243,7 +268,6 @@ const RESOLVER_SIDECAR_TEMP_PREFIX: &str = "resolver-snapshot.bin.zst.tmp.";
 
 #[cfg(feature = "parse")]
 static RESOLVER_SIDECAR_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 
 #[cfg(feature = "parse")]
 static DELTA_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1451,9 +1475,8 @@ impl Store {
         drop(wired_to_edges);
 
         if has_resolver_snapshot {
-            let snapshot_sha256 = resolver_snapshot_sha256.ok_or_else(|| {
-                refusal("missing resolver_snapshot_sha256 for staged sidecar")
-            })?;
+            let snapshot_sha256 = resolver_snapshot_sha256
+                .ok_or_else(|| refusal("missing resolver_snapshot_sha256 for staged sidecar"))?;
             let limits_json_with_digest =
                 attach_resolver_snapshot_sha256(&delta.limits_json, snapshot_sha256)
                     .map_err(refusal)?;
@@ -1545,11 +1568,10 @@ impl Store {
             // `resolver_snapshot_blob`, and `limits_json` (which carries the
             // sidecar digest), updating only the generation metadata, seam
             // state, and wired_to edges.
-            let patch_count: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM delta_resolver_patches",
-                [],
-                |row| row.get(0),
-            )?;
+            let patch_count: i64 =
+                tx.query_row("SELECT COUNT(*) FROM delta_resolver_patches", [], |row| {
+                    row.get(0)
+                })?;
             if patch_count > 0 {
                 tx.execute(
                     "INSERT INTO delta_patch_meta
@@ -1628,8 +1650,10 @@ impl Store {
         }
 
         if let Some(streamed) = streamed_file_state {
-            let mut edges_by_file: std::collections::HashMap<&str, Vec<devmap_resolve::EdgeRef<'_>>> =
-                std::collections::HashMap::new();
+            let mut edges_by_file: std::collections::HashMap<
+                &str,
+                Vec<devmap_resolve::EdgeRef<'_>>,
+            > = std::collections::HashMap::new();
             for edge in resolution.edges_iter() {
                 if edge.edge_kind == EdgeKind::WiredTo {
                     continue;
@@ -1785,7 +1809,9 @@ impl Store {
                             unresolved_by_file.get(path).map_or(&[][..], Vec::as_slice);
                         let file_unresolved: Vec<WireUnresolvedReference<'_>> = unres_indices
                             .iter()
-                            .map(|&idx| WireUnresolvedReference::from(resolution.unresolved_at(idx)))
+                            .map(|&idx| {
+                                WireUnresolvedReference::from(resolution.unresolved_at(idx))
+                            })
                             .collect();
                         let edges_blob = encode_zst_bincode(&file_edges)?;
                         let unresolved_blob = encode_zst_bincode(&file_unresolved)?;
@@ -1839,7 +1865,9 @@ impl Store {
                             unresolved_by_file.get(path).map_or(&[][..], Vec::as_slice);
                         let file_unresolved: Vec<WireUnresolvedReference<'_>> = unres_indices
                             .iter()
-                            .map(|&idx| WireUnresolvedReference::from(resolution.unresolved_at(idx)))
+                            .map(|&idx| {
+                                WireUnresolvedReference::from(resolution.unresolved_at(idx))
+                            })
                             .collect();
                         let edges_blob = encode_zst_bincode(&file_edges)?;
                         let unresolved_blob = encode_zst_bincode(&file_unresolved)?;
@@ -1953,14 +1981,15 @@ impl Store {
 
             // Reconcile base snapshot generation against any pending
             // `delta_resolver_patches` + `delta_patch_meta`.
-            let (patch_count, min_patch_gen, max_patch_gen): (i64, Option<i64>, Option<i64>) = snapshot
-                .query_row(
-                    "SELECT COUNT(*), MIN(generation_id), MAX(generation_id)
+            let (patch_count, min_patch_gen, max_patch_gen): (i64, Option<i64>, Option<i64>) =
+                snapshot
+                    .query_row(
+                        "SELECT COUNT(*), MIN(generation_id), MAX(generation_id)
                        FROM delta_resolver_patches",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .map_err(|e| e.to_string())?;
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(|e| e.to_string())?;
             let patch_meta_gen: Option<i64> = snapshot
                 .query_row(
                     "SELECT generation_id FROM delta_patch_meta WHERE singleton = 1",
@@ -1992,7 +2021,7 @@ impl Store {
             } else {
                 if patch_meta_gen.is_some() {
                     return Err(
-                        "delta_patch_meta present with zero delta_resolver_patches".to_string(),
+                        "delta_patch_meta present with zero delta_resolver_patches".to_string()
                     );
                 }
                 base_gen_id
@@ -2481,6 +2510,35 @@ impl Store {
         ))
     }
 
+    /// Read the latest `wired_to_edges_blob`, preferring `delta_patch_meta`
+    /// (populated by narrow patched builds and post-patch unmutated builds)
+    /// and falling back to `delta_resolution_meta` when absent or on legacy
+    /// stores without `delta_patch_meta`.
+    fn read_latest_wired_to_edges_blob(conn: &rusqlite::Connection) -> Result<Vec<u8>, String> {
+        let patch_wired_to: Option<Vec<u8>> =
+            if Self::relation_is_table(conn, "delta_patch_meta").map_err(|e| e.to_string())? {
+                conn.query_row(
+                    "SELECT wired_to_edges_blob FROM delta_patch_meta WHERE singleton = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("read delta_patch_meta wired_to_edges_blob: {e}"))?
+            } else {
+                None
+            };
+        match patch_wired_to {
+            Some(blob) => Ok(blob),
+            None => conn
+                .query_row(
+                    "SELECT wired_to_edges_blob FROM delta_resolution_meta WHERE singleton = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("read delta wired_to_edges_blob from SQLite: {e}")),
+        }
+    }
+
     /// Load [`ResolutionEdgesSnapshot`] (non-`WiredTo` edges and unresolved
     /// references in deterministic `source_file` order) plus the previous
     /// generation's `WiredTo` edges from SQLite, decoding per-file blobs in
@@ -2491,28 +2549,7 @@ impl Store {
         type RawEdgeBlobs = Vec<(Vec<u8>, Vec<u8>)>;
         let (wired_to_blob, raw_rows): (Vec<u8>, RawEdgeBlobs) = {
             let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
-            let patch_wired_to: Option<Vec<u8>> =
-                if Self::relation_is_table(&conn, "delta_patch_meta").map_err(|e| e.to_string())? {
-                    conn.query_row(
-                        "SELECT wired_to_edges_blob FROM delta_patch_meta WHERE singleton = 1",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| format!("read delta_patch_meta wired_to_edges_blob: {e}"))?
-                } else {
-                    None
-                };
-            let wired_to_blob: Vec<u8> = match patch_wired_to {
-                Some(blob) => blob,
-                None => conn
-                    .query_row(
-                        "SELECT wired_to_edges_blob FROM delta_resolution_meta WHERE singleton = 1",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .map_err(|e| format!("read delta wired_to_edges_blob from SQLite: {e}"))?,
-            };
+            let wired_to_blob = Self::read_latest_wired_to_edges_blob(&conn)?;
             let mut stmt = conn
                 .prepare(
                     "SELECT d.edges_blob, d.unresolved_blob
@@ -2571,13 +2608,7 @@ impl Store {
     ) -> Result<(InternedResolutionResult, Vec<ResolvedEdge>), String> {
         let (wired_to_blob, ordered_file_ids): (Vec<u8>, Vec<i64>) = {
             let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
-            let wired_to_blob: Vec<u8> = conn
-                .query_row(
-                    "SELECT wired_to_edges_blob FROM delta_resolution_meta WHERE singleton = 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|e| format!("read delta wired_to_edges_blob from SQLite: {e}"))?;
+            let wired_to_blob = Self::read_latest_wired_to_edges_blob(&conn)?;
             let mut stmt = conn
                 .prepare(
                     "SELECT d.file_id, p.path
@@ -2669,7 +2700,6 @@ impl Store {
         Ok((result, wired_to))
     }
 
-
     /// Load [`ResolutionEdgesSnapshot`] ONLY for `paths` (in deterministic
     /// `source_file` order) plus the previous generation's `WiredTo` edges
     /// from SQLite, without touching unaffected rows in `delta_file_state`.
@@ -2680,13 +2710,7 @@ impl Store {
         type RawEdgeBlobs = Vec<(String, Vec<u8>, Vec<u8>)>;
         let (wired_to_blob, mut raw_rows): (Vec<u8>, RawEdgeBlobs) = {
             let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
-            let wired_to_blob: Vec<u8> = conn
-                .query_row(
-                    "SELECT wired_to_edges_blob FROM delta_resolution_meta WHERE singleton = 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|e| format!("read delta wired_to_edges_blob from SQLite: {e}"))?;
+            let wired_to_blob = Self::read_latest_wired_to_edges_blob(&conn)?;
             let mut raw = Vec::with_capacity(paths.len());
             if !paths.is_empty() {
                 let path_vec: Vec<&str> = paths.iter().map(String::as_str).collect();

@@ -51,26 +51,25 @@ impl TempDirGuard {
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
+        #[cfg(unix)]
         make_tree_writable(&self.0);
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
+#[cfg(unix)]
 fn make_tree_writable(dir: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::symlink_metadata(dir) {
-            if meta.is_dir() {
-                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-                if let Ok(entries) = fs::read_dir(dir) {
-                    for entry in entries.flatten() {
-                        make_tree_writable(&entry.path());
-                    }
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.is_dir() {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    make_tree_writable(&entry.path());
                 }
-            } else if meta.is_file() {
-                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o600));
             }
+        } else if meta.is_file() {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o600));
         }
     }
 }
