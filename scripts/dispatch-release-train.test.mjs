@@ -327,3 +327,12 @@ test("dispatchReleaseTrain fails closed when protocols/release-train/v1.json dri
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("verifyReleaseTrainManifest reports an unreadable repository copy as an error", () => {
+  // A directory exists but cannot be read as a file.
+  const result = verifyReleaseTrainManifest(path.join(REPO_ROOT, "packages/shared-contracts"), {
+    repoReleaseTrainPath: path.join(REPO_ROOT, "protocols/release-train"),
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.errors.join("; "), /could not be compared/);
+});

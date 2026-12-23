@@ -17,11 +17,10 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { computeManifestDigest, readManifest, verifyManifest, verifyReleaseTrainManifest } from "../packages/shared-contracts/index.mjs";
+import { computeManifestDigest, readManifest, sha256Hex, verifyManifest, verifyReleaseTrainManifest } from "../packages/shared-contracts/index.mjs";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/;
@@ -191,7 +190,7 @@ export function dispatchReleaseTrain({
       // every later manifest check (gen-docs runs next) refuses the promotion.
       fs.writeFileSync(path.join(contractsDir, "release-train", "v1.json"), text, "utf8");
       const promoted = readManifest(contractsDir);
-      promoted.files["release-train/v1.json"] = createHash("sha256").update(text).digest("hex");
+      promoted.files["release-train/v1.json"] = sha256Hex(text);
       promoted.digest = computeManifestDigest(promoted);
       fs.writeFileSync(path.join(contractsDir, "manifest.json"), `${JSON.stringify(promoted, null, 2)}\n`, "utf8");
     }
