@@ -188,7 +188,7 @@ pub(crate) fn grammar_for(lang: &str) -> Option<(&'static str, Language)> {
 /// [`linked_grammar_keys_cover_every_grammar_for_arm`]. Hosts compare
 /// [`linked_grammar_count`] against a vendored expectation; the count is
 /// derived from this list rather than asserted, so it cannot silently drift.
-pub(super) const GRAMMAR_LANGUAGE_KEYS: &[&str] = &[
+pub(crate) const GRAMMAR_LANGUAGE_KEYS: &[&str] = &[
     "python",
     "javascript",
     "typescript",
@@ -1351,8 +1351,11 @@ pub(super) fn extract_treesitter_before_deadline(
                 // The walk emits symbols from more than thirty grammar-specific
                 // branches; hashing in each is thirty chances to add a grammar
                 // later and silently omit its signatures.
-                crate::clonesig::stamp_signatures(&mut symbols, root, source);
-                let clone_blocks = crate::clonesig::extract_clone_blocks(&symbols, root, source);
+                let clone_blocks = crate::clonesig::stamp_signatures_and_extract_clone_blocks(
+                    &mut symbols,
+                    root,
+                    source,
+                );
                 crate::clonesig::stamp_declaration_hashes(&mut symbols, root, source);
                 crate::returns::stamp_return_types(&mut symbols, root, source);
 
