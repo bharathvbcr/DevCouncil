@@ -249,7 +249,19 @@ pub(super) struct FileShardCache {
     /// Cached read-only shards loaded on demand via `OnceLock`, handing out
     /// `&FileResolverShard` with zero locking and zero `unsafe`.
     slots: Box<[OnceLock<Option<Box<FileResolverShard>>>]>,
+    /// `known_files` position by path. Every read of a per-file table on a
+    /// lazy resolver starts here, so it is one hash of the path and not a
+    /// binary search over strings that share long directory prefixes.
+    index: super::jvm_tables::FxMap<Box<str>, u32>,
     errors: Arc<LazyErrorLatch>,
+}
+
+/// Where a known file's entries are read from: the resolver's own maps once a
+/// delta hydrated the file, otherwise its stored shard.
+#[derive(Clone, Copy)]
+pub(super) struct FileSlot {
+    index: u32,
+    pub(super) hydrated: bool,
 }
 
 impl FileShardCache {
@@ -271,10 +283,45 @@ impl FileShardCache {
             .into_boxed_slice();
         Self {
             store,
+            index: known_files
+                .iter()
+                .enumerate()
+                .map(|(at, file)| (file.as_str().into(), at as u32))
+                .collect(),
             known_files,
             hydrated,
             slots,
             errors,
+        }
+    }
+
+    /// The slot of `file`, with whether a delta has hydrated it; `None` for a
+    /// file the index does not hold.
+    #[inline]
+    pub(super) fn locate(&self, file: &str) -> Option<FileSlot> {
+        let index = *self.index.get(file)?;
+        Some(FileSlot {
+            index,
+            hydrated: self.hydrated[index as usize].load(Ordering::Acquire),
+        })
+    }
+
+    /// The stored shard of the file at `slot`, loaded on first use. `None`
+    /// when it could not be read, which is latched as an error.
+    #[inline]
+    pub(super) fn shard_at(&self, slot: FileSlot, file: &str) -> Option<&FileResolverShard> {
+        self.slots[slot.index as usize]
+            .get_or_init(|| self.load_or_latch(file))
+            .as_deref()
+    }
+
+    fn load_or_latch(&self, file: &str) -> Option<Box<FileResolverShard>> {
+        match self.load_from_store(file) {
+            Ok(shard) => shard.map(Box::new),
+            Err(error) => {
+                self.errors.record(|| error);
+                None
+            }
         }
     }
 
@@ -284,9 +331,7 @@ impl FileShardCache {
 
     #[inline]
     fn file_index(&self, file: &str) -> Option<usize> {
-        self.known_files
-            .binary_search_by(|s| s.as_str().cmp(file))
-            .ok()
+        self.index.get(file).map(|at| *at as usize)
     }
 
     #[inline]
@@ -314,13 +359,7 @@ impl FileShardCache {
     pub(super) fn get_or_load(&self, file: &str) -> Option<&FileResolverShard> {
         let idx = self.file_index(file)?;
         self.slots[idx]
-            .get_or_init(|| match self.load_from_store(file) {
-                Ok(shard) => shard.map(Box::new),
-                Err(error) => {
-                    self.errors.record(|| error);
-                    None
-                }
-            })
+            .get_or_init(|| self.load_or_latch(file))
             .as_deref()
     }
 
@@ -684,27 +723,40 @@ where
 
 /// Extract a single `shard_id` from `map.as_untracked()` and encode it (or
 /// return `None` if the shard is now empty).
-fn export_single_shared_shard<K, V>(
+/// Encode the shards `shard_ids` of `map` in one walk of the table, in
+/// `shard_ids` order: `None` for a shard that holds nothing now.
+fn export_shared_shards<K, V>(
     map: &TrackedMap<K, V>,
     mode: SharedShardMode,
-    shard_id: u16,
-) -> Result<Option<Vec<u8>>, String>
+    shard_ids: &[u16],
+) -> Result<Vec<Option<Vec<u8>>>, String>
 where
-    K: deps::LazyKey + Clone + Serialize,
-    V: Clone + Serialize,
+    K: deps::LazyKey + Serialize,
+    V: Serialize,
 {
     let table = map.table_id();
-    let mut shard: BTreeMap<K, V> = BTreeMap::new();
-    for (k, v) in map.as_untracked() {
-        if mode.shard_id(table, k) == shard_id {
-            shard.insert(k.clone(), v.clone());
+    let mut shards: BTreeMap<u16, BTreeMap<&K, &V>> = shard_ids
+        .iter()
+        .map(|&shard_id| (shard_id, BTreeMap::new()))
+        .collect();
+    if !shards.is_empty() {
+        for (k, v) in map.as_untracked() {
+            if let Some(shard) = shards.get_mut(&mode.shard_id(table, k)) {
+                shard.insert(k, v);
+            }
         }
     }
-    if shard.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(encode_bincode(&shard)?))
-    }
+    shard_ids
+        .iter()
+        .map(|shard_id| {
+            let shard = &shards[shard_id];
+            if shard.is_empty() {
+                Ok(None)
+            } else {
+                encode_bincode(shard).map(Some)
+            }
+        })
+        .collect()
 }
 
 fn insert_arc_map<K: Ord, V>(target: &mut TrackedMap<K, V>, src: BTreeMap<K, V>) {
@@ -1899,52 +1951,67 @@ impl Resolver {
             file_shards.push((file.clone(), digest_bytes, shard_bytes));
         }
 
-        let mut shared_shards = Vec::with_capacity(dirty_shared.len());
+        // One walk of each table for all of its dirty shards, and one of the
+        // fingerprints for all of theirs.
+        let mut dirty_by_table: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
         for (table_u16, sid) in dirty_shared {
+            dirty_by_table.entry(table_u16).or_default().push(sid);
+        }
+        let mut shared_shards = Vec::new();
+        for (table_u16, sids) in dirty_by_table {
             let encoded = match table_u16 {
-                x if x == TableId::SymbolIndex as u16 => export_single_shared_shard(
+                x if x == TableId::SymbolIndex as u16 => export_shared_shards(
                     &self.symbol_index,
                     SharedShardMode::ByBucket(SYMBOL_INDEX_SHARDS),
-                    sid,
+                    &sids,
                 )?,
-                x if x == TableId::TypeMethods as u16 => export_single_shared_shard(
+                x if x == TableId::TypeMethods as u16 => export_shared_shards(
                     &self.type_methods,
                     SharedShardMode::ByTypeGroup(TYPE_METHODS_SHARDS),
-                    sid,
+                    &sids,
                 )?,
-                x if x == TableId::TypeFields as u16 => export_single_shared_shard(
+                x if x == TableId::TypeFields as u16 => export_shared_shards(
                     &self.type_fields,
                     SharedShardMode::ByTypeGroup(TYPE_FIELDS_SHARDS),
-                    sid,
+                    &sids,
                 )?,
-                x if x == TableId::SelectorSymbols as u16 => export_single_shared_shard(
+                x if x == TableId::SelectorSymbols as u16 => export_shared_shards(
                     &self.selector_symbols,
                     SharedShardMode::ByBucket(SELECTOR_SYMBOLS_SHARDS),
-                    sid,
+                    &sids,
                 )?,
-                x if x == TableId::GoPackageSymbols as u16 => export_single_shared_shard(
+                x if x == TableId::GoPackageSymbols as u16 => export_shared_shards(
                     &self.go_package_symbols,
                     SharedShardMode::ByBucket(GO_PACKAGE_SYMBOLS_SHARDS),
-                    sid,
+                    &sids,
                 )?,
-                x if x == TableId::GoPackageMethods as u16 => export_single_shared_shard(
+                x if x == TableId::GoPackageMethods as u16 => export_shared_shards(
                     &self.go_package_methods,
                     SharedShardMode::ByBucket(GO_PACKAGE_METHODS_SHARDS),
-                    sid,
+                    &sids,
                 )?,
                 _ => continue,
             };
-            shared_shards.push((table_u16, sid, encoded));
+            shared_shards.extend(
+                sids.into_iter()
+                    .zip(encoded)
+                    .map(|(sid, bytes)| (table_u16, sid, bytes)),
+            );
         }
 
-        let mut bucket_shards = Vec::with_capacity(dirty_bucket_shards.len());
-        for sid in dirty_bucket_shards {
-            let mut entries: Vec<(u64, u64)> = self
-                .bucket_fingerprints
-                .iter()
-                .filter(|&(&bid, _)| shard_bucket_id(bid) == sid)
-                .map(|(&bid, &fp)| (bid, fp))
-                .collect();
+        let mut dirty_buckets: BTreeMap<u16, Vec<(u64, u64)>> = dirty_bucket_shards
+            .into_iter()
+            .map(|sid| (sid, Vec::new()))
+            .collect();
+        if !dirty_buckets.is_empty() {
+            for (&bid, &fp) in self.bucket_fingerprints.iter() {
+                if let Some(entries) = dirty_buckets.get_mut(&shard_bucket_id(bid)) {
+                    entries.push((bid, fp));
+                }
+            }
+        }
+        let mut bucket_shards = Vec::with_capacity(dirty_buckets.len());
+        for (sid, mut entries) in dirty_buckets {
             if entries.is_empty() {
                 bucket_shards.push((sid, None));
             } else {

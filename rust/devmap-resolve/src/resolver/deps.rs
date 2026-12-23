@@ -709,8 +709,16 @@ pub(super) enum SharedShardMode {
 impl SharedShardMode {
     #[inline]
     pub(super) fn shard_id<Q: LazyKey + ?Sized>(self, table: TableId, key: &Q) -> u16 {
+        self.shard_id_of_bucket(bucket_id(table, key), key)
+    }
+
+    /// [`Self::shard_id`] for a key whose `bucket_id` the caller already has:
+    /// a tracked read hashes its key once for the dependency record, and the
+    /// shard is a function of the same hash.
+    #[inline]
+    pub(super) fn shard_id_of_bucket<Q: LazyKey + ?Sized>(self, bucket: u64, key: &Q) -> u16 {
         match self {
-            Self::ByBucket(n) => (bucket_id(table, key) % u64::from(n.max(1))) as u16,
+            Self::ByBucket(n) => (bucket % u64::from(n.max(1))) as u16,
             Self::ByTypeGroup(n) => key.type_group_shard(n),
         }
     }
@@ -944,7 +952,8 @@ impl<K: Ord, V> TrackedMap<K, V> {
         K: Borrow<Q>,
         Q: LazyKey + ?Sized,
     {
-        record_bucket(bucket_id(self.table, key));
+        let bucket = bucket_id(self.table, key);
+        record_bucket(bucket);
         let Some(backing) = self.lazy.as_ref() else {
             return self.inner.get(key);
         };
@@ -956,14 +965,15 @@ impl<K: Ord, V> TrackedMap<K, V> {
                 ..
             } => {
                 let file = mode.extract_file(key)?;
-                if cache.is_hydrated(file) {
+                let slot = cache.locate(file)?;
+                if slot.hydrated {
                     return self.inner.get(key);
                 }
-                let shard = cache.get_or_load(file)?;
+                let shard = cache.shard_at(slot, file)?;
                 select(shard).get(key)
             }
             LazyMapBacking::Shared { cache, mode } => {
-                let shard_id = mode.shard_id(self.table, key);
+                let shard_id = mode.shard_id_of_bucket(bucket, key);
                 if cache.is_hydrated(shard_id) {
                     return self.inner.get(key);
                 }
@@ -978,7 +988,8 @@ impl<K: Ord, V> TrackedMap<K, V> {
         K: Borrow<Q>,
         Q: LazyKey + ?Sized,
     {
-        record_bucket(bucket_id(self.table, key));
+        let bucket = bucket_id(self.table, key);
+        record_bucket(bucket);
         let Some(backing) = self.lazy.as_ref() else {
             return self.inner.get_key_value(key);
         };
@@ -990,14 +1001,15 @@ impl<K: Ord, V> TrackedMap<K, V> {
                 ..
             } => {
                 let file = mode.extract_file(key)?;
-                if cache.is_hydrated(file) {
+                let slot = cache.locate(file)?;
+                if slot.hydrated {
                     return self.inner.get_key_value(key);
                 }
-                let shard = cache.get_or_load(file)?;
+                let shard = cache.shard_at(slot, file)?;
                 select(shard).get_key_value(key)
             }
             LazyMapBacking::Shared { cache, mode } => {
-                let shard_id = mode.shard_id(self.table, key);
+                let shard_id = mode.shard_id_of_bucket(bucket, key);
                 if cache.is_hydrated(shard_id) {
                     return self.inner.get_key_value(key);
                 }
@@ -1012,7 +1024,8 @@ impl<K: Ord, V> TrackedMap<K, V> {
         K: Borrow<Q>,
         Q: LazyKey + ?Sized,
     {
-        record_bucket(bucket_id(self.table, key));
+        let bucket = bucket_id(self.table, key);
+        record_bucket(bucket);
         let Some(backing) = self.lazy.as_ref() else {
             return self.inner.contains_key(key);
         };
@@ -1026,18 +1039,21 @@ impl<K: Ord, V> TrackedMap<K, V> {
                 let Some(file) = mode.extract_file(key) else {
                     return false;
                 };
-                if cache.is_hydrated(file) {
+                let Some(slot) = cache.locate(file) else {
+                    return false;
+                };
+                if slot.hydrated {
                     return self.inner.contains_key(key);
                 }
                 if *known_files_membership {
-                    return cache.contains_known_file(file);
+                    return true;
                 }
                 cache
-                    .get_or_load(file)
+                    .shard_at(slot, file)
                     .is_some_and(|shard| select(shard).contains_key(key))
             }
             LazyMapBacking::Shared { cache, mode } => {
-                let shard_id = mode.shard_id(self.table, key);
+                let shard_id = mode.shard_id_of_bucket(bucket, key);
                 if cache.is_hydrated(shard_id) {
                     return self.inner.contains_key(key);
                 }
@@ -1291,11 +1307,14 @@ impl<K: Ord> TrackedSet<K> {
                 let Some(file) = mode.extract_file(value) else {
                     return false;
                 };
-                if cache.is_hydrated(file) {
+                let Some(slot) = cache.locate(file) else {
+                    return false;
+                };
+                if slot.hydrated {
                     return self.inner.contains(value);
                 }
                 cache
-                    .get_or_load(file)
+                    .shard_at(slot, file)
                     .is_some_and(|shard| select(shard).contains(value))
             }
         }
