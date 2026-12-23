@@ -4876,6 +4876,7 @@ impl StackedStore {
 
         let mut resolver = resolver_with_manifests(&self.worktree_root, cancel)?;
         resolver.index_extractions(&extractions);
+        mark_unvouched_go_dirs(&mut resolver, &self.worktree_root, &extractions);
         cancel.check()?;
         let resolution = resolver.resolve_all(&extractions)?;
         cancel.check()?;
@@ -8305,6 +8306,26 @@ fn resolver_with_manifests(
     Ok(resolver)
 }
 
+/// Tell a whole-corpus resolver which Go package directories of the worktree
+/// hold a `.go` file the merged corpus does not, as `devmap build` and the
+/// daemon do. Go compiles every `.go` file in a directory, so a gitignored
+/// `*.pb.go` there can declare the second method that makes an
+/// unexported-selector answer ambiguous; the resolver abstains in a marked
+/// directory rather than vouch for a package it only partly read.
+///
+/// Must follow `index_extractions`, which resets the set this extends. Costs
+/// one `read_dir` per Go package directory.
+fn mark_unvouched_go_dirs(
+    resolver: &mut devmap_resolve::Resolver,
+    root: &Path,
+    extractions: &[Extraction],
+) {
+    resolver.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
+        root,
+        extractions.iter().map(|ext| ext.file_path.as_str()),
+    ));
+}
+
 /// Full merged resolution fallback via `devmap_resolve::Resolver`, used when the
 /// affected file set reaches half of the corpus (matching `affected_closure` in
 /// `devmap-cli`).
@@ -8349,6 +8370,7 @@ fn resolve_full_merged_edges(
     cancel.check()?;
     let mut resolver = resolver_with_manifests(root, cancel)?;
     resolver.index_extractions(&extractions);
+    mark_unvouched_go_dirs(&mut resolver, root, &extractions);
     cancel.check()?;
     let res = resolver.resolve_all(&extractions)?;
     cancel.check()?;
@@ -17829,6 +17851,109 @@ mod tests {
         );
 
         let _ = remove_readonly_tree(&root);
+    }
+
+    /// A Go package directory of the lane holding a `.go` file the index never
+    /// read (a gitignored `*.pb.go`) is one the whole-corpus resolvers must not
+    /// vouch for, exactly as `devmap build` does not: the unexported-selector
+    /// rung abstains there. Without the extra file the edge stays.
+    ///
+    /// This pins the whole-corpus paths only. The affected-closure merge
+    /// resolves a dirty file against a neighbourhood and does not consult the
+    /// directory listing, so a small edit can still be answered with the edge.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn full_merged_resolve_abstains_in_a_go_dir_holding_an_unindexed_file() {
+        const YOLO: &str = "package api\n\ntype YoloJob struct {\n\treplayBuffer []int\n}\n\n\
+            func (j *YoloJob) recordReplayEvent(e int) {\n\tj.replayBuffer = append(j.replayBuffer, e)\n}\n";
+        const HANDLER: &str = "package api\n\nfunc WisDevJobCancelHandler(id string) {\n\
+            \tif job, ok := lookupJob(id); ok {\n\t\tjob.recordReplayEvent(7)\n\t}\n}\n";
+        let files: &[(&str, &str)] = &[("api/yolo.go", YOLO), ("api/handler.go", HANDLER)];
+        let handler_v2 = format!("{HANDLER}\nfunc Extra() {{}}\n");
+        let reaches_method = |edges: Vec<StoredEdge>| -> bool {
+            edges.iter().any(|e| {
+                e.edge_kind == "Calls"
+                    && e.source_symbol == "api/handler.go::WisDevJobCancelHandler"
+                    && e.target_symbol == "api/yolo.go::YoloJob.recordReplayEvent"
+            })
+        };
+
+        for (tag, stray, expect_edge) in [
+            ("go-unvouched-control", false, true),
+            ("go-unvouched-stray", true, false),
+        ] {
+            let (root, _anchor, lane) = lane_over(tag, files);
+            fs::write(lane.join(".gitignore"), ".devmap/\n.devcouncil/\n*.pb.go\n").unwrap();
+            fs::write(lane.join("api/handler.go"), &handler_v2).unwrap();
+            if stray {
+                fs::write(
+                    lane.join("api/zz_generated.pb.go"),
+                    "package api\n\ntype other struct{}\n\nfunc (o *other) recordReplayEvent(e int) {}\n",
+                )
+                .unwrap();
+            }
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            stacked.sync_worktree().unwrap();
+            assert!(stacked.has_delta_changes());
+            assert!(
+                !stacked
+                    .overlay
+                    .added_extractions
+                    .contains_key("api/zz_generated.pb.go"),
+                "the ignored file must stay out of the lane's index"
+            );
+
+            let cancel = crate::cancel::Cancel::new();
+            let (generation, base_index) =
+                stacked.base.generation_edges_with_id().unwrap().unwrap();
+            STACKED_MERGE_FULL_FALLBACKS.with(|c| c.set(0));
+            let full = resolve_full_merged_edges(
+                &stacked.worktree_root,
+                &base_index,
+                &stacked.overlay,
+                &stacked.base,
+                generation,
+                &cancel,
+            )
+            .unwrap();
+            assert_eq!(STACKED_MERGE_FULL_FALLBACKS.with(|c| c.get()), 1);
+            assert_eq!(
+                reaches_method(full.stored_edges()),
+                expect_edge,
+                "{tag}: full merged resolve"
+            );
+
+            // What `devmap build` resolves over the same tree.
+            let cold_exts: Vec<Extraction> = ["api/handler.go", "api/yolo.go"]
+                .iter()
+                .map(|rel| {
+                    devmap_extract::extract_file(rel, &fs::read_to_string(lane.join(rel)).unwrap())
+                })
+                .collect();
+            let mut cold = devmap_resolve::Resolver::new();
+            cold.index_extractions(&cold_exts);
+            cold.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
+                &lane,
+                cold_exts.iter().map(|ext| ext.file_path.as_str()),
+            ));
+            let cold_has = cold.resolve_all(&cold_exts).unwrap().edges.iter().any(|e| {
+                e.edge_kind == EdgeKind::Calls
+                    && e.source_symbol == "api/handler.go::WisDevJobCancelHandler"
+                    && e.target_symbol == "api/yolo.go::YoloJob.recordReplayEvent"
+            });
+            assert_eq!(cold_has, expect_edge, "{tag}: cold build");
+
+            // The dirty-lane dead analysis runs the same whole-corpus resolve:
+            // the method is called only through that edge.
+            let analysis = stacked.recompute_dead_analysis(&cancel).unwrap().unwrap();
+            let method_dead = analysis
+                .non_exempt_rows
+                .iter()
+                .any(|row| row.symbol_name.contains("recordReplayEvent"));
+            assert_eq!(method_dead, !expect_edge, "{tag}: dirty-lane dead analysis");
+
+            let _ = remove_readonly_tree(&root);
+        }
     }
 
     #[cfg(feature = "parse")]
