@@ -4494,6 +4494,12 @@ impl Store {
                 let mut total_tokens: u64 = 0;
                 let mut in_scope_rows: Vec<(StoredSymbol, SymbolWords)> =
                     Vec::with_capacity(matched.len());
+                // In rowid order, which is file then position in the file: the
+                // ranking sort below is stable and compares score, path and
+                // qualified name only, so rows that tie on all three keep this
+                // order. A hash map's own order differs from run to run.
+                let mut matched: Vec<(i64, SymbolWords)> = matched.into_iter().collect();
+                matched.sort_unstable_by_key(|&(rowid, _)| rowid);
                 for (rowid, mut found) in matched {
                     let payload_id = rowid >> NODE_ORD_BITS;
                     let Some(path) = scoped_files.get(&payload_id) else {
@@ -4884,12 +4890,15 @@ impl Store {
                 .into_iter()
                 .map(|(rowid, (symbol, score))| (rowid, symbol, score))
                 .collect();
-            ranked_rows.sort_by(|(_, a, a_score), (_, b, b_score)| {
+            // The rowid last: the rows come out of a hash map, and two
+            // definitions of one name in one file tie on everything else.
+            ranked_rows.sort_by(|(a_rowid, a, a_score), (b_rowid, b, b_score)| {
                 b_score
                     .partial_cmp(a_score)
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| a.path.cmp(&b.path))
                     .then_with(|| a.qualified_name.cmp(&b.qualified_name))
+                    .then_with(|| a_rowid.cmp(b_rowid))
             });
             let merged_count = ranked_rows.len();
             ranked_rows.truncate(limit);
