@@ -314,3 +314,72 @@ func TestBuildServerRepoCacheConfigFailClosed(t *testing.T) {
 	}
 	defer srv.Shutdown(t.Context())
 }
+
+// TestBuildServerRefusesUnusableToolPaths covers tool paths that every checkout
+// would refuse: the operator must hear about them at startup, by flag name.
+func TestBuildServerRefusesUnusableToolPaths(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	})
+	root := t.TempDir()
+	keyPath := filepath.Join(root, "app.pem")
+	if err := os.WriteFile(keyPath, pemBytes, 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tool := filepath.Join(root, "bin", "tool")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	notExecutable := filepath.Join(root, "bin", "data")
+	if err := os.WriteFile(notExecutable, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+	t.Setenv("PATH", filepath.Dir(tool))
+	t.Setenv("DEVCOUNCIL_WEBHOOK_SECRET", "whsec_tool_paths")
+
+	for flagName, set := range map[string]func(*appConfig, string){
+		"--devmap-bin":   func(c *appConfig, p string) { c.devmapBin = p },
+		"--dcverify-bin": func(c *appConfig, p string) { c.dcverifyBin = p },
+		"--dcredact-bin": func(c *appConfig, p string) { c.dcredactBin = p },
+	} {
+		for _, tc := range []struct {
+			name, path, wantErr string
+		}{
+			{"relative", "./bin/tool", "refusing relative binary path"},
+			{"missing", filepath.Join(root, "missing"), "no such file"},
+			{"directory", filepath.Join(root, "bin"), "bin"},
+			{"not executable", notExecutable, "permission denied"},
+			{"bare name not on PATH", "no-such-tool", "not found"},
+			{"absolute", tool, ""},
+			{"bare name on PATH", "tool", ""},
+			{"unset", " ", ""},
+		} {
+			t.Run(flagName+" "+tc.name, func(t *testing.T) {
+				cfg := appConfig{appID: "999", privateKeyFile: keyPath}
+				set(&cfg, tc.path)
+				srv, err := buildServerFromEnv(cfg)
+				if srv != nil {
+					defer srv.Shutdown(t.Context())
+				}
+				if tc.wantErr == "" {
+					if err != nil {
+						t.Fatalf("usable path refused: %v", err)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), flagName) || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want one naming %s and %q", err, flagName, tc.wantErr)
+				}
+			})
+		}
+	}
+}

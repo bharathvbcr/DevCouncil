@@ -1902,8 +1902,8 @@ func resolveBinaryOutside(repoDir, candidate string) (string, error) {
 	}
 	path := candidate
 	if !filepath.IsAbs(path) {
-		if strings.ContainsAny(path, `/\`) {
-			return "", fmt.Errorf("refusing relative binary path %q; configure an absolute path", candidate)
+		if err := refuseRelativeToolPath(path); err != nil {
+			return "", err
 		}
 		found, err := proc.LookPathOutside(path, repoDir)
 		if err != nil {
@@ -1921,6 +1921,29 @@ func resolveBinaryOutside(repoDir, candidate string) (string, error) {
 		return "", err
 	}
 	return resolved, nil
+}
+
+func refuseRelativeToolPath(path string) error {
+	if !filepath.IsAbs(path) && strings.ContainsAny(path, `/\`) {
+		return fmt.Errorf("refusing relative binary path %q; configure an absolute path", path)
+	}
+	return nil
+}
+
+// CheckToolPath reports a configured tool path that could not run for any
+// checkout: a relative one, or one that names no executable. A server calls it
+// at startup, because per checkout the refusal surfaces only as a failing check.
+// An unset path is not an error. Each checkout is still checked on its own.
+func CheckToolPath(candidate string) error {
+	candidate = strings.TrimSpace(candidate)
+	if candidate == "" {
+		return nil
+	}
+	if err := refuseRelativeToolPath(candidate); err != nil {
+		return err
+	}
+	_, err := exec.LookPath(candidate)
+	return err
 }
 
 // ensurePathOutside refuses a candidate that is inside root, or whose position

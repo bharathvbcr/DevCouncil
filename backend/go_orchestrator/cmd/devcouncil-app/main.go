@@ -110,12 +110,18 @@ func buildServerAndCacheFromEnv(cfg appConfig) (*prgateapp.Server, *prgateapp.Re
 		}
 	}
 
+	for _, tool := range []struct{ flag, env, path string }{
+		{"--devmap-bin", "DEVMAP_BIN", cfg.devmapBin},
+		{"--dcverify-bin", "DCVERIFY_BIN", cfg.dcverifyBin},
+		{"--dcredact-bin", "DCREDACT_BIN", cfg.dcredactBin},
+	} {
+		if err := prgateapp.CheckToolPath(tool.path); err != nil {
+			return nil, nil, fmt.Errorf("%s (or %s): %w", tool.flag, tool.env, err)
+		}
+	}
+
 	var scrubber *redact.Scrubber
 	if bin := strings.TrimSpace(cfg.dcredactBin); bin != "" {
-		info, err := os.Stat(bin)
-		if err != nil || info.IsDir() {
-			return nil, nil, fmt.Errorf("resolve --dcredact-bin %q: executable not found", bin)
-		}
 		scrubber = &redact.Scrubber{Client: redact.New(bin), RequireBinary: true}
 	}
 
@@ -244,9 +250,9 @@ func run(args []string) int {
 	fs.StringVar(&cfg.reviewSignersFile, "review-signers-file", os.Getenv("DEVCOUNCIL_REVIEW_SIGNERS_FILE"), "Path to JSON file of trusted Ed25519 public keys for verifying dc.ReviewRecord attestations")
 	fs.IntVar(&cfg.reviewSliceBudget, "review-slice-budget", envIntOr("DEVCOUNCIL_REVIEW_SLICE_BUDGET", prgateapp.DefaultReviewSliceBudget), "Token budget for InternalReviewSlice built via devmap slice-pr")
 	fs.StringVar(&cfg.devcouncilBin, "devcouncil-bin", os.Getenv("DEVCOUNCIL_BIN"), "Deprecated (ignored): PR gate now executes in-process")
-	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("DEVMAP_BIN"), "Path to pinned devmap binary")
-	fs.StringVar(&cfg.dcverifyBin, "dcverify-bin", os.Getenv("DCVERIFY_BIN"), "Path to pinned dcverify binary")
-	fs.StringVar(&cfg.dcredactBin, "dcredact-bin", os.Getenv("DCREDACT_BIN"), "Optional path to pinned dcredact binary")
+	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("DEVMAP_BIN"), "Absolute path to pinned devmap binary, or a bare name on PATH")
+	fs.StringVar(&cfg.dcverifyBin, "dcverify-bin", os.Getenv("DCVERIFY_BIN"), "Absolute path to pinned dcverify binary, or a bare name on PATH")
+	fs.StringVar(&cfg.dcredactBin, "dcredact-bin", os.Getenv("DCREDACT_BIN"), "Optional absolute path to pinned dcredact binary, or a bare name on PATH")
 	fs.BoolVar(&cfg.buildIndex, "build-index", true, "Run devmap build before blast")
 	fs.DurationVar(&cfg.gateTimeout, "timeout", 5*time.Minute, "Per-PR background verification timeout")
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")
