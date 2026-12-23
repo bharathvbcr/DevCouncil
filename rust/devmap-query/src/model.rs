@@ -443,6 +443,11 @@ pub struct Response<T> {
     /// Omitted when `None` so non-delta envelopes stay byte-compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_basis: Option<DeltaBasis>,
+    /// What suppression did to this answer: how many findings it hid and, when
+    /// asked, which ones and which rules are stale. Present only when the
+    /// caller opted in to suppression; an answer without it is unfiltered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressions: Option<crate::suppressions::SuppressionSummary>,
 }
 
 impl<T> Response<T> {
@@ -910,6 +915,10 @@ pub struct CloneReport {
     /// Baseline comparison provenance when `--since` / `--delta` is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_basis: Option<DeltaBasis>,
+    /// What suppression did to `groups`. Present only when the caller opted
+    /// in to suppression; a report without it is unfiltered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressions: Option<crate::suppressions::SuppressionSummary>,
 }
 
 /// A bloat-diagnostics report (oversized symbols and god files) with explicit
@@ -933,6 +942,10 @@ pub struct BloatReport {
     pub churn_computed: bool,
     pub churn_unavailable_reason: String,
     pub churn_truncated: bool,
+    /// What suppression did to `oversized_symbols` and `god_files`. Present
+    /// only when the caller opted in to suppression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressions: Option<crate::suppressions::SuppressionSummary>,
 }
 
 /// Which section of [`GraphIntelReport`] a caller asked for.
@@ -990,6 +1003,10 @@ pub struct UnwiredReport {
     pub excluded_exempt: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_reason: Option<String>,
+    /// What suppression did to the candidates; `total` no longer counts the
+    /// ones it hid. Present only when the caller opted in to suppression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressions: Option<crate::suppressions::SuppressionSummary>,
 }
 
 /// Graph intelligence (`god_nodes`, `hotspots`, `circular_imports`) inside
@@ -1607,6 +1624,7 @@ mod composite_completeness_tests {
             recovery: None,
             access_accounting: None,
             delta_basis: None,
+            suppressions: None,
         }
     }
 

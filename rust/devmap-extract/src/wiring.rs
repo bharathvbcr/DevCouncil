@@ -1971,6 +1971,784 @@ pub fn extract_wiring_annotations(path: &str, source: &str) -> Vec<WiringAnnotat
 /// ignores — silently, and only for the files that use it.
 pub const ALLOW_UNWIRED: &str = "devcouncil: allow-unwired";
 
+// ---------------------------------------------------------------------------
+// Inline suppression directives
+
+/// What starts an inline suppression directive inside a comment. The directive
+/// is the whole comment line: the prefix, then `allow(<kind>, reason="...")`
+/// with an optional `expires="YYYY-MM-DD"`.
+pub const DEVMAP_DIRECTIVE_PREFIX: &str = "devmap:";
+
+/// What every warning about a directive this file could not honour starts with.
+pub const DEVMAP_DIRECTIVE_WARNING_PREFIX: &str = "warning: devmap directive at ";
+
+/// What a syntax tree says about the bytes a directive candidate occupies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectiveSite {
+    /// Inside the comment node that spans these bytes.
+    Comment { start_byte: usize, end_byte: usize },
+    /// Inside a string, template or heredoc. Never a directive, whatever the
+    /// line looks like.
+    NotComment,
+    /// No tree, or the tree does not say. The line rules decide.
+    Unknown,
+}
+
+/// Whether `raw` is a calendar date written `YYYY-MM-DD`.
+pub fn is_valid_iso_date(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 4 | 7) || b.is_ascii_digit())
+    {
+        return false;
+    }
+    let (Ok(year), Ok(month), Ok(day)) = (
+        raw[0..4].parse::<u32>(),
+        raw[5..7].parse::<u32>(),
+        raw[8..10].parse::<u32>(),
+    ) else {
+        return false;
+    };
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    year >= 1970 && (1..=max_day).contains(&day)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultiLineState {
+    Normal,
+    BlockComment,
+    TripleDoubleQuote,
+    TripleSingleQuote,
+    Backtick,
+    RustRawString(usize),
+}
+
+/// The text of a line that is nothing but a comment, without its opener.
+fn comment_line_text(trimmed: &str) -> Option<&str> {
+    comment_line_split(trimmed).map(|(text, _)| text)
+}
+
+/// [`comment_line_text`], and how the comment ends: `Some` closer for a block
+/// comment (which may close on this line, or on a later one), `None` for a
+/// line comment, which ends with its line.
+fn comment_line_split(trimmed: &str) -> Option<(&str, Option<&'static str>)> {
+    if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
+        return None;
+    }
+    for opener in ["///", "//!", "//"] {
+        if let Some(rest) = trimmed.strip_prefix(opener) {
+            return Some((rest, None));
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("/*") {
+        let text = rest.split_once("*/").map_or(rest, |(before, _)| before);
+        // `/** ... */`: the second star belongs to the opener.
+        return Some((text.trim_start_matches('*'), Some("*/")));
+    }
+    if let Some(rest) = trimmed.strip_prefix("<!--") {
+        return Some((
+            rest.split_once("-->").map_or(rest, |(before, _)| before),
+            Some("-->"),
+        ));
+    }
+    ["--", "#", ";", "%"]
+        .iter()
+        .find_map(|opener| trimmed.strip_prefix(opener))
+        .map(|rest| (rest, None))
+}
+
+/// The byte after the first `closer` at or after `from`, or the end of the
+/// source for a comment that is never closed.
+fn block_comment_end(source: &str, from: usize, closer: &str) -> usize {
+    source
+        .get(from..)
+        .and_then(|rest| rest.find(closer))
+        .map_or(source.len(), |at| from + at + closer.len())
+}
+
+/// A line that may sit between a directive and the declaration it is attached
+/// to: another comment, an attribute or a decorator. Never a blank line.
+///
+/// Only the line that opens an attribute is asked; the lines a multi-line one
+/// continues over are followed by [`bracket_depth_after`].
+fn is_attachable_line(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && (comment_line_text(trimmed).is_some()
+            || trimmed.starts_with('*')
+            || opens_attribute(trimmed))
+}
+
+/// Whether a line opens an attribute or a decorator: `#[..]`, `@name(..)`,
+/// `[Name(..)]`. A bracketed line counts when it closes on itself or is left
+/// open, never when something follows the closing bracket (`[a, b] = pair`).
+fn opens_attribute(trimmed: &str) -> bool {
+    trimmed.starts_with("#[")
+        || trimmed.starts_with('@')
+        || (trimmed.starts_with('[')
+            && (trimmed.ends_with(']') || bracket_depth_after(trimmed, 0) > 0))
+}
+
+/// The bracket depth after `text`, entered at `depth`. Quoted text and what
+/// follows `//` are not counted. A closer with nothing open stays at zero.
+fn bracket_depth_after(text: &str, mut depth: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'/' if bytes.get(i + 1) == Some(&b'/') => break,
+            quote @ (b'"' | b'\'' | b'`') => {
+                // A quote that does not close on this line is a lifetime or an
+                // apostrophe, not a string.
+                let mut j = i + 1;
+                let mut closed = None;
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == quote {
+                        closed = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(end) = closed {
+                    i = end;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    depth
+}
+
+/// A line of the comment block that opens a file. A block comment that closes
+/// with code after it is that code's line, not the header's.
+fn is_header_preamble_line(trimmed: &str, in_block_comment: bool) -> bool {
+    let nothing_follows = |text: &str, closer: &str| {
+        text.split_once(closer)
+            .is_none_or(|(_, after)| after.trim().is_empty())
+    };
+    if trimmed.is_empty() {
+        return true;
+    }
+    if in_block_comment {
+        return nothing_follows(trimmed, "*/");
+    }
+    if trimmed.starts_with("#!") || trimmed.starts_with('*') {
+        return true;
+    }
+    match comment_line_split(trimmed) {
+        Some((_, Some(closer))) => {
+            let opener = if closer == "*/" { "/*" } else { "<!--" };
+            nothing_follows(&trimmed[opener.len()..], closer)
+        }
+        Some((_, None)) => true,
+        None => false,
+    }
+}
+
+fn path_uses_hash_line_comments(path: &str) -> bool {
+    let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if matches!(
+        file_name,
+        "Makefile" | "GNUmakefile" | "Dockerfile" | "Containerfile" | "Rakefile" | "Gemfile"
+    ) {
+        return true;
+    }
+    file_name.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "py" | "pyi"
+                | "rb"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "fish"
+                | "yaml"
+                | "yml"
+                | "toml"
+                | "r"
+                | "pl"
+                | "pm"
+                | "nim"
+                | "cr"
+                | "ex"
+                | "exs"
+                | "tf"
+                | "hcl"
+                | "mk"
+                | "cmake"
+                | "conf"
+        )
+    })
+}
+
+/// Carry the multi-line string and block-comment state across one line.
+///
+/// Only consulted where no syntax tree answers ([`DirectiveSite::Unknown`]):
+/// an unparsed file, or a region the outer grammar holds as raw text.
+fn advance_multiline_state(
+    line: &str,
+    mut state: MultiLineState,
+    hash_is_line_comment: bool,
+) -> MultiLineState {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match state {
+            MultiLineState::Normal => {
+                if (bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/'))
+                    || (bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-'))
+                    || (hash_is_line_comment && bytes[i] == b'#')
+                {
+                    break;
+                }
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = MultiLineState::BlockComment;
+                    i += 2;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    state = MultiLineState::TripleDoubleQuote;
+                    i += 3;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"'''") {
+                    state = MultiLineState::TripleSingleQuote;
+                    i += 3;
+                    continue;
+                }
+                if bytes[i] == b'`' {
+                    state = MultiLineState::Backtick;
+                    i += 1;
+                    continue;
+                }
+                // `r#"..."#` and `br#"..."#`.
+                if bytes[i] == b'r'
+                    && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+                {
+                    let mut j = i + 1;
+                    while j < bytes.len() && bytes[j] == b'#' {
+                        j += 1;
+                    }
+                    let hashes = j - (i + 1);
+                    if hashes > 0 && bytes.get(j) == Some(&b'"') {
+                        state = MultiLineState::RustRawString(hashes);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                // A quoted string that ends on its own line: skip it so the
+                // delimiters inside it do not change the state.
+                if bytes[i] == b'"' || bytes[i] == b'\'' {
+                    let quote = bytes[i];
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == quote {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            MultiLineState::BlockComment => {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    state = MultiLineState::Normal;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            MultiLineState::TripleDoubleQuote => {
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    state = MultiLineState::Normal;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            MultiLineState::TripleSingleQuote => {
+                if bytes[i..].starts_with(b"'''") {
+                    state = MultiLineState::Normal;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            MultiLineState::Backtick => {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'`' {
+                    state = MultiLineState::Normal;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            MultiLineState::RustRawString(hashes) => {
+                if bytes[i] == b'"'
+                    && i + 1 + hashes <= bytes.len()
+                    && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+                {
+                    state = MultiLineState::Normal;
+                    i += 1 + hashes;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    state
+}
+
+struct ParsedDirective {
+    kind: crate::model::SuppressionKind,
+    reason: String,
+    expires: Option<String>,
+}
+
+/// What follows `allow` when `comment_text` is a directive and nothing else.
+///
+/// The directive has to open the comment. Prose that mentions the syntax
+/// further along a sentence is documentation, and reading it as a directive
+/// would waive a finding nobody asked to waive.
+fn directive_arguments(comment_text: &str) -> Option<&str> {
+    let after_prefix = comment_text
+        .trim_start()
+        .strip_prefix(DEVMAP_DIRECTIVE_PREFIX)?
+        .trim_start();
+    let after_allow = after_prefix.strip_prefix("allow")?;
+    // `allowed`, `allowlist`, `allow-unwired`: other words, not this one.
+    if after_allow
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some(after_allow)
+}
+
+/// Byte offsets of the top-level `separator`s in `text`, outside quotes.
+fn unquoted_positions(text: &str, separator: char) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in text.char_indices() {
+        match in_quote {
+            Some(_) if escaped => escaped = false,
+            Some(_) if ch == '\\' => escaped = true,
+            Some(quote) if ch == quote => in_quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => in_quote = Some(ch),
+            None if ch == separator => found.push(idx),
+            None => {}
+        }
+    }
+    found
+}
+
+fn parse_directive_arguments(after_allow: &str) -> Result<ParsedDirective, String> {
+    let Some(rest) = after_allow.trim_start().strip_prefix('(') else {
+        return Err("expected '(' after 'allow'".to_string());
+    };
+    let Some(close) = unquoted_positions(rest, ')').first().copied() else {
+        return Err("unclosed '(' in 'allow(...)'".to_string());
+    };
+    let inside = rest[..close].trim();
+    if inside.is_empty() {
+        return Err("empty 'allow()'; expected a kind and a reason".to_string());
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    let mut start = 0;
+    for comma in unquoted_positions(inside, ',') {
+        parts.push(inside[start..comma].trim());
+        start = comma + 1;
+    }
+    parts.push(inside[start..].trim());
+
+    let Some(kind) = crate::model::SuppressionKind::parse(parts[0]) else {
+        return Err(format!(
+            "unknown suppression kind '{}'; expected one of dead, unwired, clone, bloat",
+            parts[0]
+        ));
+    };
+    let mut reason: Option<String> = None;
+    let mut expires: Option<String> = None;
+    for part in parts[1..].iter().filter(|part| !part.is_empty()) {
+        let Some((key, value)) = part.split_once('=') else {
+            return Err(format!("expected key=\"value\", got '{part}'"));
+        };
+        let key = key.trim();
+        let value = unquote_directive_value(value.trim())
+            .ok_or_else(|| format!("the value of '{key}' must be a quoted string"))?;
+        match key {
+            "reason" if value.trim().is_empty() => {
+                return Err("a suppression requires a non-empty reason".to_string());
+            }
+            "reason" => reason = Some(value.trim().to_string()),
+            "expires" if !is_valid_iso_date(&value) => {
+                return Err(format!(
+                    "invalid expires date '{value}'; expected YYYY-MM-DD"
+                ));
+            }
+            "expires" => expires = Some(value),
+            other => {
+                return Err(format!(
+                    "unknown key '{other}'; the keys are reason and expires"
+                ));
+            }
+        }
+    }
+    let Some(reason) = reason else {
+        return Err("a suppression requires reason=\"...\"".to_string());
+    };
+    Ok(ParsedDirective {
+        kind,
+        reason,
+        expires,
+    })
+}
+
+fn unquote_directive_value(raw: &str) -> Option<String> {
+    let quote = raw.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    if raw.len() < 2 || !raw.ends_with(quote) {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut escaped = false;
+    for ch in raw[1..raw.len() - 1].chars() {
+        if escaped || ch != '\\' {
+            out.push(ch);
+            escaped = false;
+        } else {
+            escaped = true;
+        }
+    }
+    (!escaped).then_some(out)
+}
+
+/// [`extract_inline_suppressions_with`] with no syntax tree to consult.
+pub fn extract_inline_suppressions(
+    path: &str,
+    language: &str,
+    source: &str,
+    symbols: &[crate::model::ExtractedSymbol],
+) -> (Vec<crate::model::InlineSuppression>, Vec<String>) {
+    extract_inline_suppressions_with(path, language, source, symbols, &mut |_, _| {
+        DirectiveSite::Unknown
+    })
+}
+
+/// The inline suppression directives of one file, each attached to the
+/// declaration that follows it or, in the file header, to the file.
+///
+/// A directive is a comment line that starts with the directive prefix. It is
+/// attached to the next declaration when only comments, attributes or
+/// decorators stand between them (a multi-line attribute included), or to the
+/// declaration that follows its comment on the same line. A blank line
+/// detaches it. A detached directive in the leading comment block of the file
+/// is file-scoped; anywhere else it is ignored and reported. A directive with
+/// code that is not a declaration directly below it is ignored and reported
+/// wherever it sits: it was aimed at something, and the file is not it.
+/// `unwired` is a verdict on a file, so an `unwired` directive is always
+/// file-scoped.
+///
+/// `classify` is asked about the bytes of each candidate. A tree that places
+/// them in a comment is believed over the line rules, and one that places them
+/// in a string, template or heredoc ends the question. The second element of
+/// the result is one warning per directive that was malformed or attached to
+/// nothing.
+///
+/// Prose and data files carry none: a document that describes the syntax is
+/// not using it.
+pub fn extract_inline_suppressions_with(
+    path: &str,
+    language: &str,
+    source: &str,
+    symbols: &[crate::model::ExtractedSymbol],
+    classify: &mut dyn FnMut(usize, usize) -> DirectiveSite,
+) -> (Vec<crate::model::InlineSuppression>, Vec<String>) {
+    use crate::model::{InlineSuppression, SuppressionKind, SymbolKind};
+
+    if !source.contains(DEVMAP_DIRECTIVE_PREFIX)
+        || crate::languages::non_code_path_reason(path).is_some()
+        || crate::languages::liveness_unit_for_language(language)
+            == crate::languages::LivenessUnit::Data
+    {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut declarations: Vec<&crate::model::ExtractedSymbol> = symbols
+        .iter()
+        .filter(|sym| sym.kind != SymbolKind::File)
+        .collect();
+    declarations.sort_by(|a, b| {
+        a.span
+            .start_byte
+            .cmp(&b.span.start_byte)
+            .then_with(|| b.span.end_byte.cmp(&a.span.end_byte))
+    });
+
+    let hash_is_line_comment = path_uses_hash_line_comments(path);
+    let mut suppressions = Vec::new();
+    let mut warnings = Vec::new();
+    let mut state = MultiLineState::Normal;
+    let mut in_file_header = true;
+    let mut line_start = 0usize;
+
+    for (line_idx, raw_line) in source.split_inclusive('\n').enumerate() {
+        let line_end = line_start + raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim();
+        let line_no = u32::try_from(line_idx + 1).unwrap_or(u32::MAX);
+        let was_block_comment = state == MultiLineState::BlockComment;
+
+        // The comment's text on this line, and the byte its comment ends at
+        // (on this line, or on a later one for a block comment left open).
+        let content_end = line_start + line.len();
+        let candidate: Option<(&str, usize)> = line.find(DEVMAP_DIRECTIVE_PREFIX).and_then(|col| {
+            let at = line_start + col;
+            match classify(at, at + DEVMAP_DIRECTIVE_PREFIX.len()) {
+                DirectiveSite::NotComment => None,
+                DirectiveSite::Comment {
+                    start_byte,
+                    end_byte,
+                } => {
+                    let from = start_byte.max(line_start);
+                    let to = end_byte.min(content_end);
+                    // A comment that trails code on its own line annotates
+                    // that code, not the declaration below.
+                    if start_byte > line_start
+                        && !source.get(line_start..start_byte)?.trim().is_empty()
+                    {
+                        return None;
+                    }
+                    let text = source.get(from..to)?.trim();
+                    Some((
+                        comment_line_text(text).unwrap_or_else(|| {
+                            text.trim_start_matches(|c: char| !c.is_alphanumeric())
+                        }),
+                        end_byte,
+                    ))
+                }
+                DirectiveSite::Unknown => match state {
+                    MultiLineState::Normal => {
+                        let (text, closer) = comment_line_split(trimmed)?;
+                        let opened_at = content_end - line.trim_start().len();
+                        let end = closer.map_or(content_end, |closer| {
+                            let opener = if closer == "*/" { "/*" } else { "<!--" };
+                            block_comment_end(source, opened_at + opener.len(), closer)
+                        });
+                        Some((text, end))
+                    }
+                    MultiLineState::BlockComment => Some((
+                        trimmed
+                            .split_once("*/")
+                            .map_or(trimmed, |(before, _)| before)
+                            .trim_start_matches('*'),
+                        block_comment_end(source, line_start, "*/"),
+                    )),
+                    MultiLineState::TripleDoubleQuote
+                    | MultiLineState::TripleSingleQuote
+                    | MultiLineState::Backtick
+                    | MultiLineState::RustRawString(_) => None,
+                },
+            }
+        });
+
+        if let Some((arguments, comment_end)) =
+            candidate.and_then(|(text, end)| Some((directive_arguments(text)?, end)))
+        {
+            match parse_directive_arguments(arguments) {
+                Ok(parsed) => {
+                    let attachment = attachment_below(source, comment_end, &declarations);
+                    // `unwired` is a verdict on a file, so it never names a
+                    // declaration and cannot be widened by losing one. Every
+                    // other kind is file-scoped only when it is detached in the
+                    // header; code that is not a declaration directly below it
+                    // means the author aimed at something this pass cannot
+                    // name, and the whole file is not what they asked for.
+                    let target = match (parsed.kind, attachment) {
+                        (SuppressionKind::Unwired, Attachment::Declaration(_)) => Ok(None),
+                        (SuppressionKind::Unwired, _) if in_file_header => Ok(None),
+                        (SuppressionKind::Unwired, _) => Err(DETACHED_DIRECTIVE),
+                        (_, Attachment::Declaration(sym)) => Ok(Some(sym)),
+                        (_, Attachment::Detached) if in_file_header => Ok(None),
+                        (_, Attachment::Detached) => Err(DETACHED_DIRECTIVE),
+                        (_, Attachment::Blocked) => Err(BLOCKED_DIRECTIVE),
+                    };
+                    match target {
+                        Ok(sym) => suppressions.push(InlineSuppression {
+                            kind: parsed.kind,
+                            file_path: path.to_string(),
+                            target_symbol: sym.map(|sym| sym.qualified_name.clone()),
+                            symbol_name: sym.map(|sym| sym.name.clone()),
+                            reason: parsed.reason,
+                            line: line_no,
+                            expires: parsed.expires,
+                        }),
+                        Err(why) => warnings.push(format!(
+                            "{DEVMAP_DIRECTIVE_WARNING_PREFIX}{path}:{line_no} {why}"
+                        )),
+                    }
+                }
+                Err(err) => warnings.push(format!(
+                    "{DEVMAP_DIRECTIVE_WARNING_PREFIX}{path}:{line_no} is malformed and was \
+                     ignored: {err}"
+                )),
+            }
+        }
+
+        if in_file_header && !is_header_preamble_line(trimmed, was_block_comment) {
+            in_file_header = false;
+        }
+        state = advance_multiline_state(line, state, hash_is_line_comment);
+        line_start = line_end;
+    }
+
+    (suppressions, warnings)
+}
+
+const DETACHED_DIRECTIVE: &str = "is attached to nothing and was ignored: put it on the line \
+     above a declaration, or in the comment block that opens the file";
+
+const BLOCKED_DIRECTIVE: &str = "is attached to nothing and was ignored: the code below it is \
+     not a declaration. Put it on the line above a declaration, or leave a blank line after it in \
+     the comment block that opens the file to waive the whole file";
+
+/// What stands below a directive.
+enum Attachment<'a> {
+    /// The declaration it is attached to.
+    Declaration(&'a crate::model::ExtractedSymbol),
+    /// Nothing it could be aimed at: a blank line, a file-level attribute or
+    /// the end of the file comes before any code.
+    Detached,
+    /// Code that is not a declaration comes first.
+    Blocked,
+}
+
+/// What the directive whose comment ends at `comment_end` is attached to.
+///
+/// Code that shares the comment's last line (`/* .. */ fn f() {}`) is what the
+/// directive is about: the declaration that starts there, or nothing. It never
+/// falls through to the line below.
+///
+/// Otherwise every whole line down to the declaration has to be a comment, an
+/// attribute or a decorator, a multi-line one included: its lines are followed
+/// by bracket depth from the line that opens it to the one that closes it.
+/// What precedes the declaration on its own line is not asked about beyond
+/// that depth: it is the indentation of a method, or the modifiers the
+/// declaration's span starts after.
+fn attachment_below<'a>(
+    source: &str,
+    comment_end: usize,
+    sorted_declarations: &[&'a crate::model::ExtractedSymbol],
+) -> Attachment<'a> {
+    let comment_end = comment_end.min(source.len());
+    // A line comment's node may hold its newline; then nothing shares its line.
+    let (tail, below) = if comment_end > 0 && source.as_bytes()[comment_end - 1] == b'\n' {
+        ("", comment_end)
+    } else {
+        let rest = source.get(comment_end..).unwrap_or_default();
+        let len = rest.find('\n').map_or(rest.len(), |at| at + 1);
+        (&rest[..len], comment_end + len)
+    };
+    let first = sorted_declarations.partition_point(|sym| sym.span.start_byte < comment_end);
+    let next = sorted_declarations.get(first).copied();
+    let tail = tail.trim();
+    if !tail.is_empty() && !tail.starts_with("//") {
+        return match next {
+            Some(sym) if sym.span.start_byte < below => Attachment::Declaration(sym),
+            _ => Attachment::Blocked,
+        };
+    }
+
+    let mut depth = 0usize;
+    let mut closes_with_bracket = false;
+    let mut open_comment: Option<&str> = None;
+    let mut offset = below;
+    for raw_line in source
+        .get(below..)
+        .unwrap_or_default()
+        .split_inclusive('\n')
+    {
+        let line_end = offset + raw_line.len();
+        if let Some(sym) = next.filter(|sym| sym.span.start_byte < line_end) {
+            // Its own line: what stands before it there is the end of a
+            // comment or an attribute, indentation, or its modifiers.
+            let before = source.get(offset..sym.span.start_byte).unwrap_or_default();
+            let code = match open_comment {
+                Some(closer) => before.split_once(closer).map(|(_, after)| after),
+                None => Some(before),
+            };
+            return match code {
+                Some(code) if bracket_depth_after(code, depth) == 0 => Attachment::Declaration(sym),
+                _ => Attachment::Blocked,
+            };
+        }
+        let trimmed = raw_line.trim();
+        if let Some(closer) = open_comment {
+            if let Some((_, after)) = trimmed.split_once(closer) {
+                open_comment = None;
+                if !after.trim().is_empty() {
+                    return Attachment::Blocked;
+                }
+            }
+        } else if depth > 0 {
+            depth = bracket_depth_after(trimmed, depth);
+            if depth == 0 && closes_with_bracket && !trimmed.ends_with(']') {
+                return Attachment::Blocked;
+            }
+        } else if trimmed.is_empty() || trimmed.starts_with("#![") {
+            // An inner attribute is about the file, as the blank line says the
+            // directive is.
+            return Attachment::Detached;
+        } else if let Some((_, Some(closer))) = comment_line_split(trimmed) {
+            let opener = if closer == "*/" { "/*" } else { "<!--" };
+            match trimmed[opener.len()..].split_once(closer) {
+                None => open_comment = Some(closer),
+                Some((_, after)) if after.trim().is_empty() => {}
+                Some(_) => return Attachment::Blocked,
+            }
+        } else if !is_attachable_line(trimmed) {
+            return Attachment::Blocked;
+        } else if opens_attribute(trimmed) {
+            depth = bracket_depth_after(trimmed, 0);
+            closes_with_bracket = !trimmed.starts_with('@');
+        }
+        offset = line_end;
+    }
+    if depth > 0 || open_comment.is_some() {
+        Attachment::Blocked
+    } else {
+        Attachment::Detached
+    }
+}
+
 /// Suffixes whose source is worth scanning for dynamic references.
 ///
 /// Mirrors `_CODE_CONFIG_SUFFIXES`. Config formats are in the list because
@@ -3381,5 +4159,872 @@ mod test_path_conformance {
             .map(|(path, expected)| format!("{path} (expected {expected})"))
             .collect();
         assert!(wrong.is_empty(), "{wrong:?}");
+    }
+}
+
+#[cfg(test)]
+mod inline_suppression_tests {
+    use super::{extract_inline_suppressions, is_valid_iso_date};
+    #[cfg(feature = "parse")]
+    use crate::model::InlineSuppression;
+    use crate::model::{ExtractedSymbol, Span, SuppressionKind, SymbolKind};
+
+    fn symbol(file: &str, name: &str, source: &str, needle: &str) -> ExtractedSymbol {
+        let start = source.find(needle).expect("needle in source");
+        ExtractedSymbol {
+            name: name.to_string(),
+            qualified_name: format!("{file}::{name}"),
+            kind: SymbolKind::Function,
+            span: Span {
+                start_byte: start,
+                end_byte: start + needle.len(),
+            },
+            is_exported: false,
+            docstring: None,
+            signature: None,
+            parent_symbol: Some(file.to_string()),
+            body_signature: None,
+            declaration_hash: None,
+            return_type: None,
+            php_namespace: None,
+            is_test_scoped: false,
+        }
+    }
+
+    #[cfg(feature = "parse")]
+    fn parsed(path: &str, source: &str) -> (Vec<InlineSuppression>, Vec<String>) {
+        let extraction = crate::extract_file(path, source);
+        let suppressions = extraction
+            .wiring
+            .iter()
+            .filter_map(|w| InlineSuppression::from_wiring_annotation(&extraction.file_path, w))
+            .collect();
+        let warnings = extraction
+            .diagnostics
+            .into_iter()
+            .filter(|note| note.starts_with(super::DEVMAP_DIRECTIVE_WARNING_PREFIX))
+            .collect();
+        (suppressions, warnings)
+    }
+
+    #[test]
+    fn a_directive_attaches_to_the_next_declaration_only() {
+        let src = "\
+// devmap: allow(dead, reason=\"plugin entry\")
+fn plugin_entry() {}
+
+fn sibling_dead() {}
+";
+        let syms = vec![
+            symbol("src/mod.rs", "plugin_entry", src, "fn plugin_entry() {}"),
+            symbol("src/mod.rs", "sibling_dead", src, "fn sibling_dead() {}"),
+        ];
+        let (sups, warns) = extract_inline_suppressions("src/mod.rs", "rust", src, &syms);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1, "{sups:?}");
+        assert_eq!(sups[0].kind, SuppressionKind::Dead);
+        assert_eq!(
+            sups[0].target_symbol.as_deref(),
+            Some("src/mod.rs::plugin_entry")
+        );
+        assert_eq!(sups[0].symbol_name.as_deref(), Some("plugin_entry"));
+        assert_eq!(sups[0].reason, "plugin entry");
+        assert_eq!(sups[0].line, 1);
+    }
+
+    #[test]
+    fn attributes_and_doc_comments_may_stand_between() {
+        let src = "\
+// devmap: allow(bloat, reason=\"dispatch table\", expires=\"2027-01-15\")
+#[inline]
+/// Doc comment
+fn big_dispatch() {}
+";
+        let syms = vec![symbol(
+            "src/mod.rs",
+            "big_dispatch",
+            src,
+            "fn big_dispatch() {}",
+        )];
+        let (sups, warns) = extract_inline_suppressions("src/mod.rs", "rust", src, &syms);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1, "{sups:?}");
+        assert_eq!(sups[0].kind, SuppressionKind::Bloat);
+        assert_eq!(
+            sups[0].target_symbol.as_deref(),
+            Some("src/mod.rs::big_dispatch")
+        );
+        assert_eq!(sups[0].expires.as_deref(), Some("2027-01-15"));
+    }
+
+    /// Must-fix (h). The declaration's span starts after its indentation, so
+    /// the bytes between the directive and the method are whitespace on the
+    /// method's own line. Read as a line of their own they are a blank line,
+    /// and a blank line detaches: the directive attached to nothing.
+    #[test]
+    fn a_directive_above_an_indented_method_attaches_to_it() {
+        let src = "\
+class Plugin:
+    def live(self):
+        return 1
+
+    # devmap: allow(dead, reason=\"called by the host\")
+    def on_load(self):
+        return 2
+
+    def other(self):
+        return 3
+";
+        let syms = vec![
+            symbol("src/p.py", "Plugin", src, "class Plugin:"),
+            symbol("src/p.py", "live", src, "def live(self):"),
+            symbol("src/p.py", "on_load", src, "def on_load(self):"),
+            symbol("src/p.py", "other", src, "def other(self):"),
+        ];
+        let (sups, warns) = extract_inline_suppressions("src/p.py", "python", src, &syms);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1, "{sups:?}");
+        assert_eq!(sups[0].target_symbol.as_deref(), Some("src/p.py::on_load"));
+        assert_eq!(sups[0].line, 5);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_parsed_indented_python_method_and_a_decorated_one_both_attach() {
+        let src = "\
+class Plugin:
+    def live(self):
+        return 1
+
+    # devmap: allow(dead, reason=\"called by the host\")
+    def on_load(self):
+        return 2
+
+    # devmap: allow(dead, reason=\"registered by name\")
+    @staticmethod
+    def on_unload():
+        return 3
+
+    def other(self):
+        return 4
+";
+        let (sups, warns) = parsed("src/p.py", src);
+        assert!(warns.is_empty(), "{warns:?}");
+        let names: Vec<_> = sups.iter().map(|s| s.symbol_name.as_deref()).collect();
+        assert_eq!(names, [Some("on_load"), Some("on_unload")], "{sups:?}");
+        assert!(
+            sups.iter().all(|s| s
+                .target_symbol
+                .as_deref()
+                .is_some_and(|t| t.contains("Plugin"))),
+            "a method's directive names the method, not a namesake: {sups:?}"
+        );
+    }
+
+    #[test]
+    fn a_detached_header_directive_is_file_scoped() {
+        let src = "\
+// devmap: allow(dead, reason=\"generated bindings\")
+
+fn a() {}
+fn b() {}
+";
+        let syms = vec![
+            symbol("src/gen.rs", "a", src, "fn a() {}"),
+            symbol("src/gen.rs", "b", src, "fn b() {}"),
+        ];
+        let (sups, warns) = extract_inline_suppressions("src/gen.rs", "rust", src, &syms);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1, "{sups:?}");
+        assert_eq!(sups[0].target_symbol, None);
+        assert_eq!(sups[0].reason, "generated bindings");
+    }
+
+    #[test]
+    fn an_unwired_directive_is_file_scoped_wherever_it_attaches() {
+        let src = "\
+// devmap: allow(unwired, reason=\"loaded by path\")
+fn a() {}
+";
+        let syms = vec![symbol("src/x.rs", "a", src, "fn a() {}")];
+        let (sups, warns) = extract_inline_suppressions("src/x.rs", "rust", src, &syms);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1, "{sups:?}");
+        assert_eq!(sups[0].kind, SuppressionKind::Unwired);
+        assert_eq!(sups[0].target_symbol, None);
+    }
+
+    #[test]
+    fn a_malformed_directive_suppresses_nothing_and_is_reported() {
+        let src = "\
+// devmap: allow(dead)
+fn a() {}
+// devmap: allow(clone, reason=\"   \")
+fn b() {}
+// devmap: allow(bogus, reason=\"nope\")
+fn c() {}
+// devmap: allow(dead, reason=\"ok\", expires=\"2026-02-30\")
+fn d() {}
+// devmap: allow(dead, reason=\"ok\", until=\"2027-01-01\")
+fn e() {}
+";
+        let syms: Vec<_> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|name| symbol("src/x.rs", name, src, &format!("fn {name}() {{}}")))
+            .collect();
+        let (sups, warns) = extract_inline_suppressions("src/x.rs", "rust", src, &syms);
+        assert!(sups.is_empty(), "{sups:?}");
+        assert_eq!(warns.len(), 5, "{warns:?}");
+        assert!(warns[0].contains("src/x.rs:1") && warns[0].contains("reason"));
+        assert!(warns[1].contains("non-empty reason"));
+        assert!(warns[2].contains("unknown suppression kind"));
+        assert!(warns[3].contains("invalid expires date"));
+        assert!(warns[4].contains("unknown key 'until'"));
+    }
+
+    #[test]
+    fn a_directive_attached_to_nothing_is_reported_not_silently_dropped() {
+        let src = "\
+fn live() {
+    // devmap: allow(dead, reason=\"mid-function note\")
+    let _x = 1;
+}
+
+// devmap: allow(dead, reason=\"a blank line follows\")
+
+fn dead_sibling() {}
+";
+        let syms = vec![
+            symbol("src/x.rs", "live", src, "fn live()"),
+            symbol("src/x.rs", "dead_sibling", src, "fn dead_sibling() {}"),
+        ];
+        let (sups, warns) = extract_inline_suppressions("src/x.rs", "rust", src, &syms);
+        assert!(sups.is_empty(), "{sups:?}");
+        assert_eq!(warns.len(), 2, "{warns:?}");
+        assert!(warns[0].contains("src/x.rs:2") && warns[0].contains("attached to nothing"));
+        assert!(warns[1].contains("src/x.rs:6"));
+    }
+
+    /// Without a tree the line rules still keep a directive-shaped line of a
+    /// string out.
+    #[test]
+    fn the_line_rules_ignore_string_content() {
+        let src = "\
+fn live() {
+    let s = \"// devmap: allow(dead, reason=\\\"in string\\\")\";
+    let raw = r#\"
+    // devmap: allow(dead, reason=\"in raw string\")
+    \"#;
+    let _x = s.len() + raw.len();
+}
+
+fn dead_sibling() {}
+";
+        let syms = vec![
+            symbol("src/x.rs", "live", src, "fn live()"),
+            symbol("src/x.rs", "dead_sibling", src, "fn dead_sibling() {}"),
+        ];
+        let (sups, warns) = extract_inline_suppressions("src/x.rs", "rust", src, &syms);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert!(sups.is_empty(), "{sups:?}");
+    }
+
+    /// The tree is the authority where there is one. Each of these puts a
+    /// comment-shaped directive line inside a string the line rules cannot
+    /// see the start of, directly above a declaration.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn the_tree_refuses_a_directive_inside_a_string_template_or_heredoc() {
+        // A regex literal holding one backtick opens a "template" for the line
+        // rules, and the real template below then reads as closing it.
+        let js = "\
+const tick = /`/;
+const text = `
+// devmap: allow(dead, reason=\"inside a template literal\")
+`;
+function unusedHelper() { return text.length + tick.source.length; }
+";
+        let (_, by_lines) = extract_inline_suppressions("src/a.js", "javascript", js, &[]);
+        assert_eq!(by_lines.len(), 1, "the fixture must fool the line rules");
+        let (sups, warns) = parsed("src/a.js", js);
+        assert!(sups.is_empty(), "template literal: {sups:?}");
+        assert!(warns.is_empty(), "{warns:?}");
+
+        // An apostrophe in a comment opens a "string" for no line rule, but a
+        // docstring holding `#` lines is a string to the tree alone.
+        let py = "\
+def documented():
+    \"\"\"Explains the syntax.
+
+# devmap: allow(dead, reason=\"inside a docstring\")
+\"\"\"
+    return 1
+";
+        let (sups, warns) = parsed("src/a.py", py);
+        assert!(sups.is_empty(), "docstring: {sups:?}");
+        assert!(warns.is_empty(), "{warns:?}");
+
+        let sh = "\
+cat <<EOF
+# devmap: allow(dead, reason=\"inside a heredoc\")
+EOF
+unused_helper() { echo hi; }
+";
+        let (_, by_lines) = extract_inline_suppressions("scripts/a.sh", "bash", sh, &[]);
+        assert_eq!(by_lines.len(), 1, "the fixture must fool the line rules");
+        let (sups, warns) = parsed("scripts/a.sh", sh);
+        assert!(sups.is_empty(), "heredoc: {sups:?}");
+        assert!(warns.is_empty(), "{warns:?}");
+    }
+
+    /// The other direction: a real comment the line rules lose track of. The
+    /// regex literal leaves them inside a "template" for the rest of the file.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn the_tree_accepts_a_comment_the_line_rules_lost() {
+        let js = "\
+const tick = /`/;
+
+// devmap: allow(dead, reason=\"called from the host page\")
+function hostHook() { return tick.source; }
+";
+        let symbols = crate::extract_file("src/a.js", js).symbols;
+        let (by_lines, _) = extract_inline_suppressions("src/a.js", "javascript", js, &symbols);
+        assert!(
+            by_lines.is_empty(),
+            "the fixture must defeat the line rules: {by_lines:?}"
+        );
+        let (sups, warns) = parsed("src/a.js", js);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1, "{sups:?}");
+        assert_eq!(sups[0].symbol_name.as_deref(), Some("hostHook"));
+        assert_eq!(sups[0].line, 3);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_comment_trailing_code_is_not_a_directive_for_the_next_declaration() {
+        let src = "\
+const a = 1; // devmap: allow(dead, reason=\"about a, not about b\")
+function b() { return a; }
+";
+        let (sups, warns) = parsed("src/a.js", src);
+        assert!(sups.is_empty(), "{sups:?}");
+        assert!(warns.is_empty(), "{warns:?}");
+    }
+
+    #[test]
+    fn prose_that_mentions_the_syntax_is_not_a_directive() {
+        let src = "\
+// Write devmap: allow(dead, reason=\"...\") above a declaration to waive it.
+// devmap:doc-drift ignore-next-line
+// devmap: allowlist entries live in the TOML file.
+fn documented() {}
+";
+        let syms = vec![symbol("src/x.rs", "documented", src, "fn documented() {}")];
+        let (sups, warns) = extract_inline_suppressions("src/x.rs", "rust", src, &syms);
+        assert!(sups.is_empty(), "{sups:?}");
+        assert!(warns.is_empty(), "{warns:?}");
+
+        // A document that shows the directive is not using it.
+        let md = "# devmap: allow(dead, reason=\"an example in the manual\")\n";
+        let (sups, warns) = extract_inline_suppressions("docs/README.md", "markdown", md, &[]);
+        assert!(sups.is_empty() && warns.is_empty(), "{sups:?} {warns:?}");
+    }
+
+    #[test]
+    fn text_after_a_comment_closes_is_not_read_as_the_comment() {
+        let js = "\
+/* note */ const s = \"devmap: allow(dead, reason=\\\"example\\\")\";
+
+/* multi
+   line */ const t = \"devmap: allow(dead, reason=\\\"after close\\\")\";
+
+function foo() {}
+";
+        let syms = vec![symbol("src/a.js", "foo", js, "function foo() {}")];
+        let (sups, warns) = extract_inline_suppressions("src/a.js", "javascript", js, &syms);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert!(sups.is_empty(), "{sups:?}");
+    }
+
+    #[test]
+    fn a_backtick_in_a_hash_comment_does_not_swallow_the_next_directive() {
+        let py = "\
+# note with unmatched `backtick
+# devmap: allow(dead, reason=\"plugin hook\")
+def plugin_hook():
+    pass
+";
+        let syms = vec![symbol("src/a.py", "plugin_hook", py, "def plugin_hook():")];
+        let (sups, warns) = extract_inline_suppressions("src/a.py", "python", py, &syms);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1, "{sups:?}");
+        assert_eq!(sups[0].symbol_name.as_deref(), Some("plugin_hook"));
+    }
+
+    #[test]
+    fn an_expiry_is_a_real_calendar_date() {
+        for bad in [
+            "2099-+1-01",
+            "2099-01-+1",
+            "+099-01-01",
+            "2026-02-30",
+            "2026-13-01",
+            "1969-12-31",
+        ] {
+            assert!(!is_valid_iso_date(bad), "{bad}");
+        }
+        for good in ["2099-01-01", "2028-02-29", "1970-01-01"] {
+            assert!(is_valid_iso_date(good), "{good}");
+        }
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_directive_on_one_cfg_copy_names_that_copy_alone() {
+        let src = "\
+#[cfg(unix)]
+// devmap: allow(dead, reason=\"unix only hook\")
+fn platform_hook() {}
+
+#[cfg(not(unix))]
+fn platform_hook() {}
+";
+        let extraction = crate::extract_file("src/platform.rs", src);
+        let (sups, warns) = parsed("src/platform.rs", src);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1, "{sups:?}");
+        let copies: Vec<_> = extraction
+            .symbols
+            .iter()
+            .filter(|s| s.name == "platform_hook")
+            .collect();
+        assert_eq!(copies.len(), 2, "two split #[cfg] copies");
+        assert_ne!(copies[0].qualified_name, copies[1].qualified_name);
+        assert_eq!(
+            sups[0].target_symbol.as_deref(),
+            Some(copies[0].qualified_name.as_str())
+        );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_vue_script_directive_carries_the_outer_files_line() {
+        let src = "\
+<template>
+  <div>hello</div>
+</template>
+
+<script setup lang=\"ts\">
+// devmap: allow(dead, reason=\"vue lifecycle hook\")
+function unusedHook() {
+  return 42;
+}
+</script>
+";
+        let (sups, warns) = parsed("src/App.vue", src);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1, "{sups:?}");
+        assert_eq!(sups[0].line, 6, "{:?}", sups[0]);
+        assert_eq!(sups[0].symbol_name.as_deref(), Some("unusedHook"));
+    }
+
+    /// A block comment and the declaration it is about on one line. The search
+    /// for the declaration used to start at the end of the line, so the
+    /// directive skipped its own declaration and waived the one below: a
+    /// finding nobody waived was hidden, and the waived one stayed.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_directive_sharing_its_line_with_a_declaration_names_that_one() {
+        // In the header, where falling through would also have been possible
+        // as a file-scoped waiver.
+        let header = "\
+/* devmap: allow(dead, reason=\"sameline a\") */ function aaa() { return 1; }
+function bbb() { return 2; }
+";
+        let (sups, warns) = parsed("src/h.js", header);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1, "{sups:?}");
+        assert_eq!(sups[0].symbol_name.as_deref(), Some("aaa"), "{sups:?}");
+        assert_eq!(sups[0].line, 1);
+
+        let mid_file = "\
+import { x } from './x';
+const k = x;
+
+/* devmap: allow(dead, reason=\"sameline a\") */ function aaa() { return k; }
+function bbb() { return 2; }
+";
+        let (sups, warns) = parsed("src/m.js", mid_file);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1, "{sups:?}");
+        assert_eq!(sups[0].symbol_name.as_deref(), Some("aaa"), "{sups:?}");
+        assert_eq!(sups[0].line, 4);
+
+        // The line rules, with no tree to say where the comment ends.
+        let symbols = crate::extract_file("src/m.js", mid_file).symbols;
+        let (sups, warns) =
+            extract_inline_suppressions("src/m.js", "javascript", mid_file, &symbols);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1, "{sups:?}");
+        assert_eq!(sups[0].symbol_name.as_deref(), Some("aaa"), "{sups:?}");
+    }
+
+    /// Code that is not a declaration after the comment: the directive is
+    /// about that code. It names nothing, and never the declaration below.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_directive_sharing_its_line_with_other_code_never_falls_to_the_next_line() {
+        for (path, src) in [
+            (
+                "src/h.js",
+                "\
+/* devmap: allow(dead, reason=\"about the call\") */ setup();
+function bbb() { return 2; }
+",
+            ),
+            (
+                "src/m.js",
+                "\
+const k = 1;
+
+/* devmap: allow(dead, reason=\"about the call\") */ setup(k);
+function bbb() { return 2; }
+",
+            ),
+        ] {
+            let (sups, warns) = parsed(path, src);
+            assert!(sups.is_empty(), "{path}: {sups:?}");
+            assert_eq!(warns.len(), 1, "{path}: {warns:?}");
+            assert!(warns[0].contains("not a declaration"), "{warns:?}");
+
+            let symbols = crate::extract_file(path, src).symbols;
+            let (sups, warns) = extract_inline_suppressions(path, "javascript", src, &symbols);
+            assert!(sups.is_empty(), "{path}, line rules: {sups:?}");
+            assert_eq!(warns.len(), 1, "{path}, line rules: {warns:?}");
+        }
+    }
+
+    /// An attribute that runs over several lines stands between a directive
+    /// and its declaration as a one-line attribute does. Its inner lines used
+    /// to read as code: mid-file the directive was dropped, and in the header
+    /// it became a waiver for the whole file.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_multi_line_attribute_or_decorator_keeps_the_directive_attached() {
+        let rust_header = "\
+// devmap: allow(dead, reason=\"Cfg only\")
+#[derive(
+    Debug,
+    Clone,
+)]
+struct Cfg {
+    a: u32,
+}
+
+fn innocent_rs() {}
+";
+        let (sups, warns) = parsed("src/attr.rs", rust_header);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1, "{sups:?}");
+        assert_eq!(sups[0].symbol_name.as_deref(), Some("Cfg"), "{sups:?}");
+        assert!(sups[0].target_symbol.is_some(), "never the file: {sups:?}");
+
+        let rust_mid_file = "\
+use std::fmt;
+
+fn live() -> fmt::Result { Ok(()) }
+
+// devmap: allow(dead, reason=\"feature gated\")
+#[cfg_attr(
+    feature = \"x\",
+    inline
+)]
+fn multiattr() {}
+
+fn innocent_rs() {}
+";
+        let (sups, warns) = parsed("src/mid.rs", rust_mid_file);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1, "{sups:?}");
+        assert_eq!(sups[0].symbol_name.as_deref(), Some("multiattr"));
+
+        let python = "\
+# devmap: allow(dead, reason=\"registered by the router\")
+@route(
+    \"/health\",
+    methods=[\"GET\"],
+)
+def health():
+    return 1
+
+
+class Api:
+    # devmap: allow(dead, reason=\"registered by name\")
+    @hook(
+        \"load\",
+    )
+    def on_load(self):
+        return 2
+
+    def innocent_py(self):
+        return 3
+";
+        let (sups, warns) = parsed("src/api.py", python);
+        assert!(warns.is_empty(), "{warns:?}");
+        let names: Vec<_> = sups.iter().map(|s| s.symbol_name.as_deref()).collect();
+        assert_eq!(names, [Some("health"), Some("on_load")], "{sups:?}");
+
+        let typescript = "\
+// devmap: allow(dead, reason=\"instantiated by the framework\")
+@Component({
+  selector: 'app-root',
+  template: '<div></div>',
+})
+class AppRoot {}
+
+function innocentTs() { return 1; }
+
+// devmap: allow(dead, reason=\"instantiated by the framework too\")
+@Injectable({
+  providedIn: 'root',
+})
+class Service {}
+";
+        let (sups, warns) = parsed("src/app.ts", typescript);
+        assert!(warns.is_empty(), "{warns:?}");
+        let names: Vec<_> = sups.iter().map(|s| s.symbol_name.as_deref()).collect();
+        assert_eq!(names, [Some("AppRoot"), Some("Service")], "{sups:?}");
+    }
+
+    /// The line rules follow a multi-line attribute too, and a bracketed line
+    /// that is a statement is not one.
+    #[test]
+    fn the_line_rules_follow_a_multi_line_attribute_by_bracket_depth() {
+        let src = "\
+// devmap: allow(dead, reason=\"Cfg only\")
+#[serde(
+    rename = \"a) b\",
+    bound(deserialize = \"T: De<'de>\"),
+)]
+// explains the struct
+struct Cfg {}
+
+fn innocent() {}
+";
+        let syms = vec![
+            symbol("src/a.rs", "Cfg", src, "struct Cfg {}"),
+            symbol("src/a.rs", "innocent", src, "fn innocent() {}"),
+        ];
+        let (sups, warns) = extract_inline_suppressions("src/a.rs", "rust", src, &syms);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1, "{sups:?}");
+        assert_eq!(sups[0].symbol_name.as_deref(), Some("Cfg"));
+
+        let csharp = "\
+// devmap: allow(dead, reason=\"called by the serializer\")
+[Obsolete(
+    \"use the other one\"
+)]
+void Old() {}
+";
+        let syms = vec![symbol("src/a.cs", "Old", csharp, "void Old() {}")];
+        let (sups, warns) = extract_inline_suppressions("src/a.cs", "csharp", csharp, &syms);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups[0].symbol_name.as_deref(), Some("Old"), "{sups:?}");
+
+        let statement = "\
+const k = 1;
+
+// devmap: allow(dead, reason=\"about the loop\")
+[1, 2].forEach((x) => {
+  console.log(x);
+});
+function next() {}
+";
+        let syms = vec![symbol("src/a.js", "next", statement, "function next() {}")];
+        let (sups, warns) = extract_inline_suppressions("src/a.js", "javascript", statement, &syms);
+        assert!(sups.is_empty(), "{sups:?}");
+        assert_eq!(warns.len(), 1, "{warns:?}");
+    }
+
+    /// The file-scoped fallback is for a directive that is detached. One with
+    /// code that is not a declaration directly below it was aimed at that
+    /// code; read as a waiver for the file it would hide every finding in it.
+    #[test]
+    fn a_header_directive_directly_above_other_code_is_not_widened_to_the_file() {
+        let src = "\
+// devmap: allow(dead, reason=\"the table below\")
+lazy_static! {
+    static ref TABLE: u32 = 1;
+}
+
+fn innocent() {}
+";
+        let syms = vec![symbol("src/a.rs", "innocent", src, "fn innocent() {}")];
+        let (sups, warns) = extract_inline_suppressions("src/a.rs", "rust", src, &syms);
+        assert!(sups.is_empty(), "{sups:?}");
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(
+            warns[0].contains("src/a.rs:1") && warns[0].contains("not a declaration"),
+            "{warns:?}"
+        );
+
+        // Detached by a blank line, or by a file-level attribute, it is the
+        // header's: the whole file.
+        for src in [
+            "\
+// devmap: allow(dead, reason=\"generated\")
+
+lazy_static! {}
+fn a() {}
+",
+            "\
+// devmap: allow(dead, reason=\"generated\")
+#![allow(non_snake_case)]
+
+fn a() {}
+",
+            "\
+/* devmap: allow(dead, reason=\"generated\")
+   by the build script */
+
+fn a() {}
+",
+        ] {
+            let syms = vec![symbol("src/gen.rs", "a", src, "fn a() {}")];
+            let (sups, warns) = extract_inline_suppressions("src/gen.rs", "rust", src, &syms);
+            assert!(warns.is_empty(), "{src}: {warns:?}");
+            assert_eq!(sups.len(), 1, "{src}: {sups:?}");
+            assert_eq!(sups[0].target_symbol, None, "{src}");
+        }
+
+        // `unwired` is about the file wherever it sits in the header.
+        let src = "\
+# devmap: allow(unwired, reason=\"loaded by path\")
+import os
+";
+        let (sups, warns) = extract_inline_suppressions("src/a.py", "python", src, &[]);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1, "{sups:?}");
+        assert_eq!(sups[0].target_symbol, None);
+    }
+
+    /// A comment after a same-line declaration is past the header: the line
+    /// held code.
+    #[test]
+    fn a_block_comment_with_code_after_it_ends_the_file_header() {
+        let src = "\
+/* note */ fn first() {}
+// devmap: allow(dead, reason=\"not a header any more\")
+
+fn second() {}
+";
+        let syms = vec![
+            symbol("src/a.rs", "first", src, "fn first() {}"),
+            symbol("src/a.rs", "second", src, "fn second() {}"),
+        ];
+        let (sups, warns) = extract_inline_suppressions("src/a.rs", "rust", src, &syms);
+        assert!(sups.is_empty(), "{sups:?}");
+        assert_eq!(warns.len(), 1, "{warns:?}");
+    }
+
+    /// A block comment may stand between a directive and its declaration,
+    /// and may close on the declaration's own line.
+    #[test]
+    fn a_block_comment_may_stand_between() {
+        for closing in [
+            "   over two lines (and a bracket */\n",
+            "   and closes here */ ",
+        ] {
+            let src = format!(
+                "fn live() {{}}\n\n// devmap: allow(dead, reason=\"host hook\")\n\
+                 /* explains the hook,\n{closing}fn hook() {{}}\n"
+            );
+            let syms = vec![
+                symbol("src/a.rs", "live", &src, "fn live() {}"),
+                symbol("src/a.rs", "hook", &src, "fn hook() {}"),
+            ];
+            let (sups, warns) = extract_inline_suppressions("src/a.rs", "rust", &src, &syms);
+            assert!(warns.is_empty(), "{src}: {warns:?}");
+            assert_eq!(sups.len(), 1, "{src}: {sups:?}");
+            assert_eq!(sups[0].symbol_name.as_deref(), Some("hook"), "{src}");
+        }
+    }
+
+    /// A Rust doc comment is a comment. Its tree node starts after the
+    /// slashes, which read as code before the comment, and the directive was
+    /// dropped without a word in a parsed file while an unparsed one took it.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_doc_comment_directive_is_read_in_a_parsed_file() {
+        let src = "\
+fn live() {}
+
+/// devmap: allow(dead, reason=\"called from the linker script\")
+fn doced() {}
+
+/** devmap: allow(dead, reason=\"block doc\") */
+fn block_doced() {}
+";
+        let (sups, warns) = parsed("src/doc.rs", src);
+        assert!(warns.is_empty(), "{warns:?}");
+        let names: Vec<_> = sups.iter().map(|s| s.symbol_name.as_deref()).collect();
+        assert_eq!(names, [Some("doced"), Some("block_doced")], "{sups:?}");
+        assert_eq!(sups[0].line, 3);
+    }
+
+    /// The Kotlin recovery re-parses a swallowed declaration inside a wrapper.
+    /// Its own reading of a directive (numbered from the wrapper's first line)
+    /// used to be merged beside the outer one: two copies of one directive, on
+    /// two lines, and an audit that called one of them unmatched.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_recovered_kotlin_declaration_carries_its_directive_once() {
+        let src = "\
+package k
+
+@Preview(name = \"A\")
+@Composable
+private class Box {
+    // devmap: allow(dead, reason=\"kt inner\")
+    private fun inner() {}
+    private fun other() {}
+}
+fun after() {}
+";
+        let extraction = crate::extract_file("src/K.kt", src);
+        assert!(
+            !extraction.recovered_decl_ranges.is_empty(),
+            "the fixture must go through the recovery: {:?}",
+            extraction.parse_outcome
+        );
+        let (sups, warns) = parsed("src/K.kt", src);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1, "one directive in the source: {sups:?}");
+        assert_eq!(sups[0].line, 6, "{sups:?}");
+        assert_eq!(sups[0].symbol_name.as_deref(), Some("inner"), "{sups:?}");
+    }
+
+    /// A build must compute what it computed before: the annotation is not an
+    /// exemption, for the file or for the declaration.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_suppression_is_not_a_liveness_exemption() {
+        let src = "\
+// devmap: allow(dead, reason=\"generated\")
+
+// devmap: allow(unwired, reason=\"loaded by path\")
+fn a() {}
+";
+        let extraction = crate::extract_file("src/gen.rs", src);
+        let (sups, _) = parsed("src/gen.rs", src);
+        assert_eq!(sups.len(), 2, "{sups:?}");
+        assert!(
+            extraction.file_liveness().is_candidate(),
+            "{:?}",
+            extraction.file_liveness()
+        );
     }
 }
