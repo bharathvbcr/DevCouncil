@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -233,6 +234,9 @@ func startMCPSession(ctx, owner context.Context, binary, root string, maxOut, ma
 	cmd := exec.CommandContext(procCtx, binary, "--root", root, "mcp")
 	proc.ConfigureGroup(cmd)
 	cmd.Dir = root
+	// This session asks for tools outside the default `core` set, such as
+	// devmap_dependencies, and an inherited DEVMAP_MCP_TOOLS must not hide them.
+	cmd.Env = append(os.Environ(), "DEVMAP_MCP_TOOLS=all")
 	cmd.WaitDelay = 500 * time.Millisecond
 
 	stdin, err := cmd.StdinPipe()

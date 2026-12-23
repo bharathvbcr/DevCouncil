@@ -384,6 +384,20 @@ func mustReadBundleFile(t *testing.T, path string) []byte {
 	return b
 }
 
+func dropJSONKey(value any, key string) {
+	switch node := value.(type) {
+	case map[string]any:
+		delete(node, key)
+		for _, child := range node {
+			dropJSONKey(child, key)
+		}
+	case []any:
+		for _, child := range node {
+			dropJSONKey(child, key)
+		}
+	}
+}
+
 func normalizeReportJSON(t *testing.T, raw []byte) []byte {
 	t.Helper()
 	var m map[string]any
@@ -391,6 +405,8 @@ func normalizeReportJSON(t *testing.T, raw []byte) []byte {
 		t.Fatalf("unmarshal report json: %v", err)
 	}
 	delete(m, "generated_at")
+	// Whichever report runs second reads the range cache the first one filled.
+	dropJSONKey(m, "range_cache_hit")
 	out, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		t.Fatalf("marshal report json: %v", err)

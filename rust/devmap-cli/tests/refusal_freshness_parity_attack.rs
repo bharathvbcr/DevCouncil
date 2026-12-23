@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 
-use devmap_serve::mcp::{handle_line, StoreSlot};
+use devmap_serve::mcp::{handle_line, StoreSlot, ToolSet};
 use devmap_store::Store;
 use serde_json::{json, Value};
 
@@ -143,9 +143,12 @@ fn the_cli_and_the_mcp_dispatch_disclose_the_same_freshness_for_a_refusal() {
     let db = devmap_extract::paths::store_path(&root);
     let lazy_store = Store::open_read_only(&db).unwrap();
     lazy_store.enable_lazy_source_verification();
-    let lazy_slot = Arc::new(StoreSlot::ready(db.clone(), Arc::new(lazy_store)));
+    let lazy_slot =
+        Arc::new(StoreSlot::ready(db.clone(), Arc::new(lazy_store)).with_tool_set(ToolSet::All));
     let unverified_store = Store::open_read_only(&db).unwrap();
-    let unverified_slot = Arc::new(StoreSlot::ready(db.clone(), Arc::new(unverified_store)));
+    let unverified_slot = Arc::new(
+        StoreSlot::ready(db.clone(), Arc::new(unverified_store)).with_tool_set(ToolSet::All),
+    );
 
     // (label, CLI argv, MCP tool, MCP arguments)
     let cases: Vec<(&str, Vec<&str>, &str, Value)> = vec![

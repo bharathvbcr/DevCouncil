@@ -90,6 +90,12 @@ describe("release-train orchestrator", () => {
     assert.match(after, /DevCouncil\/backend\/go_orchestrator v0\.0\.0-20261219150459-7a38ae6409e9/);
     assert.match(after, /Manvi\/manvi v0\.0\.0-20261219144918-f13549ef90d0/);
 
+    const floor = "module x\n\ngo 1.27.0\n\ntoolchain go1.27.4\n";
+    assert.equal(
+      updateGoModText(floor, { goVersion: "1.27.5", goToolchain: "go1.27.5" }),
+      "module x\n\ngo 1.27.0\n\ntoolchain go1.27.5\n",
+    );
+
     const replaceMod = "module x\n\ngo 1.27.4\n\nrequire github.com/bharathvbcr/gusset v0.0.0\n";
     const replaceAfter = updateGoModText(replaceMod, {
       goVersion: "1.27.5",
