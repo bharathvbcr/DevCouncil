@@ -61,8 +61,7 @@ use self::traversal::{
     indexed_traversed_edges, node_id_of, reached_by, refuse_ambiguous_endpoint,
     sort_traversed_edges_by_hop_depth, stratify_edges_by_depth, symbol_not_indexed_reason,
     BlastBand, BlastWalk, NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS,
-    EXPLORE_DEFINITION_OVERHEAD_TOKENS, MAX_NEAR_MATCH_CANDIDATES, NO_TARGET_MATCHED_REASON,
-    TRAVERSAL_MAX_NODES,
+    EXPLORE_DEFINITION_OVERHEAD_TOKENS, MAX_NEAR_MATCH_CANDIDATES, TRAVERSAL_MAX_NODES,
 };
 pub use self::traversal::{traversal_starts, traversed_resolution_edges, BLAST_LAYER_NODE_SAMPLE};
 

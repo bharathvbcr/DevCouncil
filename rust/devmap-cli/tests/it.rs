@@ -101,6 +101,7 @@ mod export_write_security;
 mod failure_class_gates;
 mod file_liveness_reaches_every_artifact;
 mod freshness_unification_and_stacked_checks;
+mod fts_watermark_stream_hash_parity;
 mod guide_blocks_through_the_binary;
 mod head_stamp_skip;
 mod honesty_summary_contract;

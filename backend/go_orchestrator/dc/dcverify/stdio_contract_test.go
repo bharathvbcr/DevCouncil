@@ -165,7 +165,11 @@ func TestTheLiveDCVerifyStdioContractReplay(t *testing.T) {
 
 	// evidence-check against the canonical v1 fixture in rust/dc-evidence/fixtures/v1/.
 	fixtureSrc := filepath.Join("..", "..", "..", "..", "rust", "dc-evidence", "fixtures", "v1")
-	evDir := t.TempDir()
+	// macOS's temporary directory is behind a symlink, which dcverify refuses.
+	evDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"contract.json", "bundle.json", "note.txt"} {
 		data, err := os.ReadFile(filepath.Join(fixtureSrc, name))
 		if err != nil {

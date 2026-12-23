@@ -739,6 +739,27 @@ func TestAHostCommandThatTakesTooLongIsRefused(t *testing.T) {
 	}
 }
 
+// A list of changed files that was cut short is not judged: what was cut may be
+// what the list forbids.
+func TestATreeThatChangesTooMuchToListIsRefused(t *testing.T) {
+	r := newVerifyRepo(t)
+	if err := os.WriteFile(filepath.Join(r.main, "added.txt"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, r.main, "add", "added.txt")
+	files := FileGate{Root: r.main, HardRules: true, OrgForbiddenChanges: []string{"**/*.pem"}}
+	tree := HostPath{Path: "HEAD", Op: dc.OpWrite, Role: HostPathTree}
+	if d := files.EvaluateHostPath(tree, nil); d.Rule == RuleOrgForbiddenChange {
+		t.Fatalf("a whole list: %+v", d)
+	}
+	old := hostTreeOutputCap
+	t.Cleanup(func() { hostTreeOutputCap = old })
+	hostTreeOutputCap = 1
+	if d := files.EvaluateHostPath(tree, nil); d.Rule != RuleOrgForbiddenChange || !strings.Contains(d.Reason, "too many of them") {
+		t.Errorf("a list cut short: %+v", d)
+	}
+}
+
 // What many paths have in common is read once for all of them: the folders they
 // are in, and the list.
 func TestAHostCommandReadsWhatItsPathsShareOnce(t *testing.T) {
