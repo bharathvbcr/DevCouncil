@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use devmap_query::CODE_GRAPH_SCHEMA_VERSION;
 use devmap_store::Store;
@@ -573,7 +573,7 @@ fn skills_receipt_warning(root: &Path) -> Option<String> {
 }
 
 fn claude_plugin_provides_skills() -> bool {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+    let Some(home) = user_home_dir() else {
         return false;
     };
     let install = crate::claude::claude_plugin_install(&home);
@@ -634,7 +634,7 @@ fn devmap_skills_remedy(devmap_differing: &[String], claude_plugin_enabled: bool
 /// Read-only check for `.claude/skills/<name>/SKILL.md` copies that duplicate
 /// an enabled DevMap Claude plugin.
 fn duplicate_skills_warning(root: &Path) -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = user_home_dir()?;
     let install = crate::claude::claude_plugin_install(&home);
     let plugin_skills = crate::integrate::claude_plugin_skills(&install)?;
     let duplicates: Vec<String> = crate::claude::PLUGIN_SKILLS

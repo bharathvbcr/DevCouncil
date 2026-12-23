@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use dc_redact::redact_secrets;
+use dc_redact::{RedactionMode, redact_secrets, redact_secrets_with_mode};
 use serde_json::Value;
 
 struct Run {
@@ -319,7 +319,7 @@ fn output_equals_the_library_over_the_existing_fixtures() {
     for line in &lines {
         let run = run(&["redact"], &request(line));
         assert_eq!(run.code, Some(0), "{line:?}: {}", run.stdout);
-        let want = redact_secrets(line);
+        let want = redact_secrets_with_mode(line, RedactionMode::StrictEgress);
         redacted_any |= want != *line;
         assert_eq!(
             run.json["text"],
@@ -336,7 +336,10 @@ fn output_equals_the_library_over_the_existing_fixtures() {
     let whole = lines.join("\n") + "\n";
     let run = run(&["redact"], &request(&whole));
     assert_eq!(run.code, Some(0), "{}", run.stderr);
-    assert_eq!(run.json["text"], redact_secrets(&whole).as_str());
+    assert_eq!(
+        run.json["text"],
+        redact_secrets_with_mode(&whole, RedactionMode::StrictEgress).as_str()
+    );
 }
 
 #[test]
@@ -490,4 +493,92 @@ fn redacts_encoded_composed_and_vendor_tokens_with_kinds_and_convergence() {
             "{label}: expected kind {expected_kind:?} in {kinds:?}"
         );
     }
+}
+
+/// `dcredact` is the last thing between a report and the network, so it runs
+/// the strict profile: a value the default profile reads as a placeholder, an
+/// opaque `Authorization` value and a short cookie are all withheld.
+#[test]
+fn redact_uses_the_strict_egress_profile() {
+    let cases = [
+        (
+            "fake-worded password",
+            format!("{}=\"fake-password-123\"\nkeep\n", "password"),
+            "fake-password-123",
+            "credential assigned to a named key",
+        ),
+        (
+            "double-brace value",
+            format!("{}=\"{{{{live_key_9f8e}}}}\"\nkeep\n", "api_key"),
+            "live_key_9f8e",
+            "credential assigned to a named key",
+        ),
+        (
+            "angle-bracket value",
+            format!("{}=\"<prod-token-9f8e>\"\nkeep\n", "api_key"),
+            "prod-token-9f8e",
+            "credential assigned to a named key",
+        ),
+        (
+            "short unclosed quoted password",
+            format!("{}=\"abc\nkeep\n", "password"),
+            "abc",
+            "credential assigned to a named key",
+        ),
+        (
+            "opaque Authorization value",
+            format!("{}: Opaque abcdef123456\nkeep\n", "Authorization"),
+            "abcdef123456",
+            "http authorization header",
+        ),
+        (
+            "unclosed quoted Authorization header",
+            format!(
+                "{}: \"{} UnclosedAuth999\nkeep\n",
+                "Authorization", "Bearer"
+            ),
+            "UnclosedAuth999",
+            "http authorization header",
+        ),
+        (
+            "short cookie",
+            format!("{}: session=abc123\nkeep\n", "Cookie"),
+            "abc123",
+            "http cookie header",
+        ),
+    ];
+    for (label, input, needle, kind) in cases {
+        assert!(
+            redact_secrets(&input).contains(needle),
+            "{label}: the default profile already covers this; the case proves nothing"
+        );
+        let r = run(&["redact"], &request(&input));
+        assert_eq!(r.code, Some(0), "{label}: {} {}", r.stderr, r.stdout);
+        assert_eq!(r.json["ok"], true, "{label}");
+        assert_eq!(r.json["redaction_ran"], true, "{label}");
+        let out = r.json["text"].as_str().expect("text");
+        assert!(!out.contains(needle), "{label}: leaked in {out:?}");
+        assert!(
+            out.ends_with("\nkeep\n"),
+            "{label}: redacted too far: {out:?}"
+        );
+        assert_eq!(r.json["redacted_lines"], 1, "{label}");
+        let kinds = r.json["kinds"].as_array().expect("kinds");
+        assert!(
+            kinds.iter().any(|k| k.as_str() == Some(kind)),
+            "{label}: expected kind {kind:?} in {kinds:?}"
+        );
+        // Its own output is a fixed point: redacting it again changes nothing.
+        let again = run(&["redact"], &request(out));
+        assert_eq!(again.code, Some(0), "{label}: {}", again.stderr);
+        assert_eq!(again.json["text"], out, "{label}: not idempotent");
+        assert_eq!(again.json["redacted_lines"], 0, "{label}");
+    }
+
+    // A reference is not a literal, and stays readable.
+    let references = "password = get_password()\ntoken: ${{ secrets.GH }}\npassword=$DB_PASSWORD\n";
+    let r = run(&["redact"], &request(references));
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert_eq!(r.json["text"], references);
+    assert_eq!(r.json["redacted_lines"], 0);
 }

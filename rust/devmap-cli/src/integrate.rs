@@ -2932,9 +2932,9 @@ fn dirs_home() -> anyhow::Result<PathBuf> {
     if let Some(home) = TEST_HOME_OVERRIDE.with(|cell| cell.borrow().clone()) {
         return Ok(home);
     }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow!("HOME is unset; cannot register global MCP"))
+    crate::installation::user_home_dir().ok_or_else(|| {
+        anyhow!("HOME and USERPROFILE are both unset or empty; cannot find the user home directory")
+    })
 }
 
 /// Merge `devmap mcp` (no `--db`) into a global host config without clobbering
