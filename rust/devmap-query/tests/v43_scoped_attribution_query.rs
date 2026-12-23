@@ -12,7 +12,6 @@ use devmap_query::{Request, StoreQueryEngine};
 use devmap_resolve::Resolver;
 use devmap_store::{GenerationWriteOpts, Store};
 use rusqlite::Connection;
-use std::fs;
 use std::path::PathBuf;
 
 fn tmp_dir(label: &str) -> PathBuf {

@@ -16,7 +16,6 @@ use devmap_store::{
 };
 use rusqlite::Connection;
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::PathBuf;
 
 fn tmp_dir(label: &str) -> PathBuf {

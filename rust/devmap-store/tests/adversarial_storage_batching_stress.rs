@@ -4,7 +4,6 @@
 //! 3. Incremental parse failure counter correctness vs cold-build ground truth across rapid additions/deletions.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::PathBuf;
 
 use devmap_analyze::analyze;

@@ -6,9 +6,7 @@ use devmap_extract::extract_file;
 use devmap_resolve::Resolver;
 use devmap_store::Store;
 use rusqlite::Connection;
-use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Fixture {
     store: Store,

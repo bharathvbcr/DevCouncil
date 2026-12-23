@@ -1604,7 +1604,6 @@ mod tests {
     use super::*;
     use devmap_store::{CsrGraphWriter, CsrNodeRecord};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn scratch_path(tag: &str) -> PathBuf {
         crate::testdir::unused_path(&format!("merge-queue-{tag}"))
