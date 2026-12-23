@@ -208,6 +208,15 @@ pub struct ProjectManifests {
     /// collected from workspace build manifests (`package.json` scripts and
     /// referenced local bundle scripts). Sorted and deduplicated.
     pub asset_bundles: Vec<AssetBundleMapping>,
+    /// Each `package.json` read past an ignore rule (see
+    /// `read_ignored_members`), with the identity of the bytes read, sorted by
+    /// path.
+    ///
+    /// Discovery never admits these, so no file hash covers them, and the
+    /// package fingerprint holds a member's name and directory but not its
+    /// `main` or `exports`. A build that compares only those would call a
+    /// generation current after the entry point it resolved through moved.
+    pub unindexed_manifests: Vec<(String, u64)>,
 }
 
 /// One workspace executable binary declared by a Cargo manifest or Go `cmd/`
@@ -1259,7 +1268,7 @@ pub(crate) fn finalize_project_manifests(
     // walk never looked there, and the graph holds none of its sources.
     let excluded =
         |directory: &str| policy.evaluate_dir(directory).is_some() && root.join(directory).is_dir();
-    read_ignored_members(
+    let unindexed_manifests = read_ignored_members(
         root,
         excluded,
         &mut package_manifests,
@@ -1320,6 +1329,7 @@ pub(crate) fn finalize_project_manifests(
         contracts,
         workspace_binaries,
         asset_bundles,
+        unindexed_manifests,
     })
 }
 
@@ -1333,13 +1343,17 @@ pub(crate) fn finalize_project_manifests(
 /// that the path policy excludes (`excluded`), stays out: the graph holds none
 /// of its sources. A `**` pattern is not
 /// expanded here, only matched against the manifests already read.
+///
+/// Returns each manifest read this way with the identity of its bytes: no file
+/// hash covers a file discovery never admits, so the caller has to carry it.
 fn read_ignored_members(
     root: &Path,
     excluded: impl Fn(&str) -> bool,
     manifests: &mut Vec<(String, crate::workspaces::PackageManifest)>,
     examined: &mut BTreeSet<String>,
     refusals: &mut Vec<(String, DiscoverySkipReason)>,
-) {
+) -> Vec<(String, u64)> {
+    let mut read = Vec::new();
     let mut candidates = BTreeSet::new();
     for (path, manifest) in manifests.iter() {
         let base = path.rsplit_once('/').map_or("", |(dir, _)| dir);
@@ -1367,16 +1381,20 @@ fn read_ignored_members(
             }
         }
         match read_manifest(root, &path, crate::tsconfig::MAX_CONFIG_BYTES) {
-            ManifestRead::Read(source) => match crate::workspaces::parse_package_json(&source) {
-                Ok(manifest) => manifests.push((path.clone(), manifest)),
-                Err(reason) => refuse(reason),
-            },
+            ManifestRead::Read(source) => {
+                read.push((path.clone(), crate::source_identity(&source)));
+                match crate::workspaces::parse_package_json(&source) {
+                    Ok(manifest) => manifests.push((path.clone(), manifest)),
+                    Err(reason) => refuse(reason),
+                }
+            }
             ManifestRead::Absent | ManifestRead::Skipped => {}
             ManifestRead::Refused(reason) => refuse(reason),
         }
         examined.insert(path);
     }
     manifests.sort_by(|left, right| left.0.cmp(&right.0));
+    read
 }
 
 fn join_rel(dir: &str, rel: &str) -> String {

@@ -2311,6 +2311,7 @@ fn run_build(
         build_started: Some(build_started),
         discovery_refusals: Some(discovery_inventory.refusals),
         over_limit: Some(discovery_inventory.over_limit),
+        unindexed_manifests: Some(discovery_inventory.unindexed_manifests),
         package_manifests: Some(package_manifests),
         architecture: Some(architecture),
         precomputed_intel: None,
