@@ -203,6 +203,8 @@ const FEATURE_OFF_SAFE: &[(&str, &[&str])] = &[
             "one_schema_no_shadow_tables",
             "one_symlink_rule",
             "page_size_and_index_contracts",
+            // Reads this crate's own source files; no store, no extraction.
+            "raw_open_contract",
             // Store opens and hand-stamped schema rows; no extraction anywhere.
             "reader_floor",
             // Compares two crate constants with protocols/schema-versions/v1.json;
