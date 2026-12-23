@@ -132,7 +132,9 @@ impl<'tree> ParentIndex<'tree> {
         let mut prev_sibling = NONE;
         let mut cursor = root.walk();
         'walk: loop {
-            if nodes.len() >= MAX_LINKS || (nodes.len() % 256 == 0 && Instant::now() >= deadline) {
+            if nodes.len() >= MAX_LINKS
+                || (nodes.len().is_multiple_of(256) && Instant::now() >= deadline)
+            {
                 break;
             }
             let raw = cursor.node().into_raw();

@@ -186,6 +186,7 @@ mod tests {
                 let mut stack = vec![tree.root_node()];
                 while let Some(node) = stack.pop() {
                     assert_eq!(NodeExt::kind(node), Node::kind(&node), "{key}");
+                    assert_eq!(NodeExt::parent(node), Node::parent(&node), "{key}");
                     for &field in FIELDS {
                         assert_eq!(
                             NodeExt::child_by_field_name(node, field),
