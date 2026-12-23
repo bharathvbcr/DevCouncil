@@ -134,7 +134,7 @@ impl Store {
 }
 
 #[cfg(feature = "parse")]
-const DELTA_ZSTD_LEVEL: i32 = 1;
+const DELTA_ZSTD_LEVEL: i32 = 5;
 
 #[cfg(feature = "parse")]
 const BUCKET_QUERY_CHUNK_SIZE: usize = 500;

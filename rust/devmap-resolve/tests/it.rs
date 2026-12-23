@@ -273,6 +273,8 @@ mod rust_type_route;
 #[cfg(feature = "parse")]
 mod same_file_type_position;
 #[cfg(feature = "parse")]
+mod scip_caller_precision;
+#[cfg(feature = "parse")]
 mod self_in_a_type_is_that_type;
 #[cfg(feature = "parse")]
 mod semantic_scope_and_identity;

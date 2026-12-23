@@ -55,7 +55,7 @@ pub const DELTA_JOURNAL_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const BLOBS_FINGERPRINT_FILE: &str = "blobs-fingerprint.json";
 pub const SIDECAR_STAMP_FILE: &str = "sidecar-stamp.json";
 /// Fast zstd compression level for generation-bound delta sidecars.
-const SIDECAR_ZSTD_LEVEL: i32 = 1;
+const SIDECAR_ZSTD_LEVEL: i32 = 3;
 /// `02`: frames carry `prior_changed_extractions`, which the resolver's delta
 /// update needs to remove a changed file's prior shared-table contributions.
 const DELTA_JOURNAL_MAGIC: &[u8; 8] = b"DMJRNL02";
