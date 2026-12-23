@@ -3356,6 +3356,10 @@ impl Store {
         // block it is filled in is scoped to the charge it belongs to.
         let mut fresh_unresolved_digests: std::collections::HashMap<u32, RowSetDigest> =
             std::collections::HashMap::new();
+        // `symbols.id` for each row's `source_symbol`, resolved as rows are
+        // inserted. One cache for the whole ledger write, whichever of the
+        // paths below runs.
+        let mut ledger_symbols = super::symbols::SymbolIds::default();
         let mut used_scoped_unresolved_digests = false;
         let mut unresolved_changed = true;
         {
@@ -3366,9 +3370,11 @@ impl Store {
                     .map(|digest| digest.rows)
                     .fold(0u64, u64::saturating_add);
                 let total_unresolved: i64 =
-                    tx.query_row("SELECT COUNT(*) FROM unresolved_rows", [], |row| row.get(0))?;
+                    tx.query_row("SELECT COUNT(*) FROM unresolved_ledger", [], |row| {
+                        row.get(0)
+                    })?;
                 let closed_unresolved: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM unresolved_rows WHERE valid_to IS NOT NULL",
+                    "SELECT COUNT(*) FROM unresolved_ledger WHERE valid_to IS NOT NULL",
                     [],
                     |row| row.get(0),
                 )?;
@@ -3468,48 +3474,21 @@ impl Store {
                                     slot_of_text.insert(owned, slot);
                                     Ok(slot)
                                 };
-                                let mut by_reason: std::collections::HashMap<
-                                    std::rc::Rc<str>,
-                                    u32,
-                                > = std::collections::HashMap::new();
                                 for (slot_idx, &(unres_idx, fid)) in
                                     scoped_entries.iter().enumerate()
                                 {
                                     if !changed_set.contains(&fid) {
                                         continue;
                                     }
-                                    use std::fmt::Write as _;
                                     let unresolved = resolution.unresolved_at(unres_idx);
-                                    let reason_slot = match unresolved.resolution {
-                                        devmap_resolve::model::Resolution::Unresolved {
-                                            reason,
-                                        } => {
-                                            if let Some(slot) = by_reason.get(reason.as_str()) {
-                                                *slot
-                                            } else {
-                                                scratch.clear();
-                                                let _ = write!(
-                                                    scratch,
-                                                    "Unresolved {{ reason: {reason:?} }}"
-                                                );
-                                                let slot = slot_for(
-                                                    &scratch,
-                                                    &mut slot_of_text,
-                                                    &mut slot_text,
-                                                )?;
-                                                by_reason.insert(
-                                                    std::rc::Rc::from(reason.as_str()),
-                                                    slot,
-                                                );
-                                                slot
-                                            }
-                                        }
-                                        other => {
-                                            scratch.clear();
-                                            let _ = write!(scratch, "{other:?}");
-                                            slot_for(&scratch, &mut slot_of_text, &mut slot_text)?
-                                        }
-                                    };
+                                    devmap_resolve::write_ledger_reason_text(
+                                        &mut scratch,
+                                        unresolved.resolution,
+                                        unresolved.callee_name,
+                                        unresolved.source_file,
+                                    );
+                                    let reason_slot =
+                                        slot_for(&scratch, &mut slot_of_text, &mut slot_text)?;
                                     reason_slots[slot_idx] = reason_slot;
                                     class_slots[slot_idx] = slot_for(
                                         unresolved.class.label(),
@@ -3579,9 +3558,9 @@ impl Store {
                             let mut close_rows: Vec<i64> = Vec::new();
                             for chunk in changed_scoped_files.chunks(SCOPED_IN_CHUNK_SIZE) {
                                 let sql = format!(
-                                    "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
-                                            reason_id, classification_id, receiver
-                                     FROM unresolved_rows
+                                    "SELECT u.unresolved_id, u.source_file_id, s.name, u.callee_name,
+                                            u.reason_id, u.classification_id, u.receiver
+                                     FROM unresolved_ledger u JOIN symbols s ON s.id = u.source_symbol_id
                                      WHERE source_file_id IN ({}) AND valid_to IS NULL",
                                     placeholders(chunk.len()),
                                 );
@@ -3613,7 +3592,7 @@ impl Store {
                                 }
                             }
                             let mut close = tx.prepare_cached(
-                                "UPDATE unresolved_rows SET valid_to = ?2
+                                "UPDATE unresolved_ledger SET valid_to = ?2
                                   WHERE unresolved_id = ?1 AND valid_to IS NULL",
                             )?;
                             for unresolved_id in &close_rows {
@@ -3630,7 +3609,10 @@ impl Store {
                                     continue;
                                 };
                                 stmt.bind_i64(1, i64::from(tuple.source_file_id))?;
-                                stmt.bind_text(2, tuple.source_symbol.as_ref())?;
+                                stmt.bind_i64(
+                                    2,
+                                    ledger_symbols.id(&tx, tuple.source_symbol.as_ref())?,
+                                )?;
                                 stmt.bind_text(3, tuple.callee_name.as_ref())?;
                                 stmt.bind_i64(4, tuple.reason_id)?;
                                 stmt.bind_i64(5, tuple.classification_id)?;
@@ -3753,7 +3735,7 @@ impl Store {
 
                 if let Some(ref streamed_unresolved) = sidecars.streamed_unresolved {
                     let ledger_table_empty: bool = tx.query_row(
-                        "SELECT NOT EXISTS(SELECT 1 FROM unresolved_rows)",
+                        "SELECT NOT EXISTS(SELECT 1 FROM unresolved_ledger)",
                         [],
                         |row| row.get(0),
                     )?;
@@ -3808,7 +3790,6 @@ impl Store {
                             let mut sql_err: Option<rusqlite::Error> = None;
 
                             let stream_res = streamed_unresolved.for_each_chunk(|chunk| {
-                                use std::fmt::Write as _;
                                 for unresolved in &chunk {
                                     let file_id = match last_path.as_ref() {
                                         Some((seen, id)) if seen == &unresolved.source_file => *id,
@@ -3828,20 +3809,12 @@ impl Store {
                                             }
                                         },
                                     };
-                                    reason_scratch.clear();
-                                    match unresolved.resolution.as_ref() {
-                                        devmap_resolve::model::Resolution::Unresolved {
-                                            reason,
-                                        } => {
-                                            let _ = write!(
-                                                reason_scratch,
-                                                "Unresolved {{ reason: {reason:?} }}"
-                                            );
-                                        }
-                                        other => {
-                                            let _ = write!(reason_scratch, "{other:?}");
-                                        }
-                                    }
+                                    devmap_resolve::write_ledger_reason_text(
+                                        &mut reason_scratch,
+                                        unresolved.resolution.as_ref(),
+                                        unresolved.callee_name.as_str(),
+                                        unresolved.source_file.as_str(),
+                                    );
                                     let Some(&reason_id) = text_id_of.get(reason_scratch.as_str())
                                     else {
                                         return Err(format!(
@@ -3858,8 +3831,11 @@ impl Store {
                                     };
                                     let step_res = (|| -> Result<()> {
                                         insert_stmt.bind_i64(1, i64::from(file_id))?;
-                                        insert_stmt
-                                            .bind_text(2, unresolved.source_symbol.as_str())?;
+                                        insert_stmt.bind_i64(
+                                            2,
+                                            ledger_symbols
+                                                .id(&tx, unresolved.source_symbol.as_str())?,
+                                        )?;
                                         insert_stmt
                                             .bind_text(3, unresolved.callee_name.as_str())?;
                                         insert_stmt.bind_i64(4, reason_id)?;
@@ -3892,8 +3868,7 @@ impl Store {
                         }
                         drop(text_id_of);
                         if rebuild_ledger_indexes {
-                            tx.execute_batch(crate::schema::MIGRATION_V23_TO_V24)?;
-                            tx.execute_batch(crate::schema::MIGRATION_V30_TO_V31)?;
+                            tx.execute_batch(crate::schema::UNRESOLVED_LEDGER_INDEXES)?;
                         }
                         unresolved_changed = total_unresolved > 0;
                     } else {
@@ -3911,7 +3886,6 @@ impl Store {
                         let mut sql_err: Option<rusqlite::Error> = None;
 
                         let stream_res = streamed_unresolved.for_each_chunk(|chunk| {
-                            use std::fmt::Write as _;
                             if chunk.is_empty() {
                                 return Ok(());
                             }
@@ -3945,18 +3919,12 @@ impl Store {
                                 seen_file_ids.insert(file_id);
                                 chunk_file_set.insert(file_id);
                                 chunk_source_ids.push(file_id);
-                                reason_scratch.clear();
-                                match unresolved.resolution.as_ref() {
-                                    devmap_resolve::model::Resolution::Unresolved { reason } => {
-                                        let _ = write!(
-                                            reason_scratch,
-                                            "Unresolved {{ reason: {reason:?} }}"
-                                        );
-                                    }
-                                    other => {
-                                        let _ = write!(reason_scratch, "{other:?}");
-                                    }
-                                }
+                                devmap_resolve::write_ledger_reason_text(
+                                        &mut reason_scratch,
+                                        unresolved.resolution.as_ref(),
+                                        unresolved.callee_name.as_str(),
+                                        unresolved.source_file.as_str(),
+                                    );
                                 let Some(&reason_id) = text_id_of.get(reason_scratch.as_str())
                                 else {
                                     return Err(format!(
@@ -4007,9 +3975,9 @@ impl Store {
                             let diff_res = (|| -> Result<()> {
                                 for file_chunk in chunk_files.chunks(SCOPED_IN_CHUNK_SIZE) {
                                     let sql = format!(
-                                        "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
-                                                reason_id, classification_id, receiver
-                                           FROM unresolved_rows
+                                        "SELECT u.unresolved_id, u.source_file_id, s.name, u.callee_name,
+                                                u.reason_id, u.classification_id, u.receiver
+                                           FROM unresolved_ledger u JOIN symbols s ON s.id = u.source_symbol_id
                                           WHERE source_file_id IN ({}) AND valid_to IS NULL",
                                         placeholders(file_chunk.len()),
                                     );
@@ -4048,7 +4016,7 @@ impl Store {
                                     }
                                     let u = &chunk[idx];
                                     insert_stmt.bind_i64(1, i64::from(chunk_source_ids[idx]))?;
-                                    insert_stmt.bind_text(2, u.source_symbol.as_str())?;
+                                    insert_stmt.bind_i64(2, ledger_symbols.id(&tx, u.source_symbol.as_str())?)?;
                                     insert_stmt.bind_text(3, u.callee_name.as_str())?;
                                     insert_stmt.bind_i64(4, chunk_reason_ids[idx])?;
                                     insert_stmt.bind_i64(5, chunk_class_ids[idx])?;
@@ -4080,7 +4048,7 @@ impl Store {
                         {
                             let mut stmt = tx.prepare(
                                 "SELECT unresolved_id, source_file_id
-                                   FROM unresolved_rows WHERE valid_to IS NULL",
+                                   FROM unresolved_ledger WHERE valid_to IS NULL",
                             )?;
                             let mut rows = stmt.query([])?;
                             while let Some(row) = rows.next()? {
@@ -4092,7 +4060,7 @@ impl Store {
                             }
                         }
                         let mut close = tx.prepare_cached(
-                            "UPDATE unresolved_rows SET valid_to = ?2
+                            "UPDATE unresolved_ledger SET valid_to = ?2
                               WHERE unresolved_id = ?1 AND valid_to IS NULL",
                         )?;
                         for unresolved_id in &close_rows {
@@ -4213,11 +4181,11 @@ impl Store {
                             .map(|digest| digest.rows)
                             .fold(0u64, u64::saturating_add);
                         let total_unresolved: i64 =
-                            tx.query_row("SELECT COUNT(*) FROM unresolved_rows", [], |row| {
+                            tx.query_row("SELECT COUNT(*) FROM unresolved_ledger", [], |row| {
                                 row.get(0)
                             })?;
                         let closed_unresolved: i64 = tx.query_row(
-                            "SELECT COUNT(*) FROM unresolved_rows WHERE valid_to IS NOT NULL",
+                            "SELECT COUNT(*) FROM unresolved_ledger WHERE valid_to IS NOT NULL",
                             [],
                             |row| row.get(0),
                         )?;
@@ -4231,7 +4199,7 @@ impl Store {
                                 .map(|file_id| (*file_id, 0))
                                 .collect();
                             let mut stmt = tx.prepare(
-                                "SELECT source_file_id FROM unresolved_rows WHERE valid_to IS NULL",
+                                "SELECT source_file_id FROM unresolved_ledger WHERE valid_to IS NULL",
                             )?;
                             let mut rows = stmt.query([])?;
                             while let Some(row) = rows.next()? {
@@ -4299,34 +4267,19 @@ impl Store {
                             Ok(slot)
                         };
                         let mut class_memo: Vec<((*const u8, usize), u32)> = Vec::new();
-                        let mut by_reason: std::collections::HashMap<std::rc::Rc<str>, u32> =
-                            std::collections::HashMap::with_capacity(slot_hint);
 
                         for (index, unresolved) in resolution.unresolved_iter().enumerate() {
                             if unchanged_unresolved_files.contains(&source_ids[index]) {
                                 continue;
                             }
-                            use std::fmt::Write as _;
-                            let reason_slot = match unresolved.resolution {
-                                devmap_resolve::model::Resolution::Unresolved { reason } => {
-                                    if let Some(slot) = by_reason.get(reason.as_str()) {
-                                        *slot
-                                    } else {
-                                        scratch.clear();
-                                        let _ =
-                                            write!(scratch, "Unresolved {{ reason: {reason:?} }}");
-                                        let slot =
-                                            slot_for(&scratch, &mut slot_of_text, &mut slot_text)?;
-                                        by_reason.insert(std::rc::Rc::from(reason.as_str()), slot);
-                                        slot
-                                    }
-                                }
-                                other => {
-                                    scratch.clear();
-                                    let _ = write!(scratch, "{other:?}");
-                                    slot_for(&scratch, &mut slot_of_text, &mut slot_text)?
-                                }
-                            };
+                            devmap_resolve::write_ledger_reason_text(
+                                &mut scratch,
+                                unresolved.resolution,
+                                unresolved.callee_name,
+                                unresolved.source_file,
+                            );
+                            let reason_slot =
+                                slot_for(&scratch, &mut slot_of_text, &mut slot_text)?;
                             reason_slots[index] = reason_slot;
 
                             let label = unresolved.class.label();
@@ -4475,9 +4428,9 @@ impl Store {
                                 total_stored_live_files,
                             ) {
                                 let mut stmt = tx.prepare(
-                                "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
-                                    reason_id, classification_id, receiver
-                             FROM unresolved_rows WHERE valid_to IS NULL",
+                                "SELECT u.unresolved_id, u.source_file_id, s.name, u.callee_name,
+                                    u.reason_id, u.classification_id, u.receiver
+                             FROM unresolved_ledger u JOIN symbols s ON s.id = u.source_symbol_id WHERE valid_to IS NULL",
                             )?;
                                 let mut rows = stmt.query([])?;
                                 while let Some(row) = rows.next()? {
@@ -4486,9 +4439,9 @@ impl Store {
                             } else {
                                 for chunk in changed_live_files.chunks(SCOPED_IN_CHUNK_SIZE) {
                                     let sql = format!(
-                                "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
-                                        reason_id, classification_id, receiver
-                                 FROM unresolved_rows
+                                "SELECT u.unresolved_id, u.source_file_id, s.name, u.callee_name,
+                                        u.reason_id, u.classification_id, u.receiver
+                                 FROM unresolved_ledger u JOIN symbols s ON s.id = u.source_symbol_id
                                  WHERE source_file_id IN ({}) AND valid_to IS NULL",
                                 placeholders(chunk.len()),
                             );
@@ -4502,9 +4455,9 @@ impl Store {
                             }
                         } else {
                             let mut stmt = tx.prepare(
-                                "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
-                                reason_id, classification_id, receiver
-                         FROM unresolved_rows WHERE valid_to IS NULL",
+                                "SELECT u.unresolved_id, u.source_file_id, s.name, u.callee_name,
+                                u.reason_id, u.classification_id, u.receiver
+                         FROM unresolved_ledger u JOIN symbols s ON s.id = u.source_symbol_id WHERE valid_to IS NULL",
                             )?;
                             let mut rows = stmt.query([])?;
                             while let Some(row) = rows.next()? {
@@ -4513,7 +4466,7 @@ impl Store {
                         }
                     }
                     let mut close = tx.prepare_cached(
-                        "UPDATE unresolved_rows SET valid_to = ?2
+                        "UPDATE unresolved_ledger SET valid_to = ?2
                   WHERE unresolved_id = ?1 AND valid_to IS NULL",
                     )?;
                     for unresolved_id in &close_rows {
@@ -4600,12 +4553,12 @@ impl Store {
                     drop(close);
                     let inserting = ledger_matched.iter().any(|kept| !*kept);
                     let ledger_table_empty: bool = tx.query_row(
-                        "SELECT NOT EXISTS(SELECT 1 FROM unresolved_rows)",
+                        "SELECT NOT EXISTS(SELECT 1 FROM unresolved_ledger)",
                         [],
                         |row| row.get(0),
                     )?;
                     let rebuild_ledger_indexes = inserting && ledger_table_empty;
-                    let insert_rows = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
+                    let mut insert_rows = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
                         if !inserting {
                             return Ok(());
                         }
@@ -4625,10 +4578,10 @@ impl Store {
                             &class_ids,
                             resolution,
                             gen_id,
+                            &mut ledger_symbols,
                         )?;
                         if rebuild_ledger_indexes {
-                            tx.execute_batch(crate::schema::MIGRATION_V23_TO_V24)?;
-                            tx.execute_batch(crate::schema::MIGRATION_V30_TO_V31)?;
+                            tx.execute_batch(crate::schema::UNRESOLVED_LEDGER_INDEXES)?;
                         }
                         Ok(())
                     };
@@ -6805,9 +6758,10 @@ impl Store {
         tx: &rusqlite::Transaction<'_>,
     ) -> Result<Vec<UnresolvedReference>> {
         let mut stmt = tx.prepare(
-            "SELECT p.path, u.source_symbol, u.callee_name, c.text, u.receiver
-               FROM unresolved_rows u
+            "SELECT p.path, s.name, u.callee_name, c.text, u.receiver
+               FROM unresolved_ledger u
                JOIN paths p ON p.id = u.source_file_id
+               JOIN symbols s ON s.id = u.source_symbol_id
                JOIN unresolved_texts c ON c.id = u.classification_id
               WHERE u.valid_to IS NULL
               ORDER BY u.unresolved_id",
@@ -6862,7 +6816,7 @@ impl Store {
         let conn = lock_conn(&self.conn)?;
         let mut stmt = conn.prepare(
             "SELECT c.text, COUNT(*)
-               FROM unresolved_rows u
+               FROM unresolved_ledger u
                JOIN unresolved_texts c ON c.id = u.classification_id
               WHERE u.valid_to IS NULL
               GROUP BY c.text",
@@ -6926,8 +6880,8 @@ fn should_use_full_scan(changed_len: usize, total_stored_live_files: usize) -> b
 }
 
 #[cfg(feature = "parse")]
-const UNRESOLVED_INSERT_SQL: &str = "INSERT INTO unresolved_rows
-                 (source_file_id, source_symbol, callee_name, reason_id, classification_id,
+const UNRESOLVED_INSERT_SQL: &str = "INSERT INTO unresolved_ledger
+                 (source_file_id, source_symbol_id, callee_name, reason_id, classification_id,
                   receiver, valid_from, valid_to)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)";
 
@@ -7525,6 +7479,7 @@ fn write_unresolved_rows<R: ResolutionView>(
     class_ids: &[i64],
     resolution: &R,
     gen_id: u32,
+    ledger_symbols: &mut super::symbols::SymbolIds,
 ) -> Result<()> {
     let stmt = BoundStmt::prepare(tx, UNRESOLVED_INSERT_SQL)?;
     let valid_from = i64::from(gen_id);
@@ -7534,7 +7489,7 @@ fn write_unresolved_rows<R: ResolutionView>(
         }
         let tuple = unresolved_tuple_at(index, source_ids, reason_ids, class_ids, resolution);
         stmt.bind_i64(1, i64::from(tuple.source_file_id))?;
-        stmt.bind_text(2, tuple.source_symbol.as_ref())?;
+        stmt.bind_i64(2, ledger_symbols.id(tx, tuple.source_symbol.as_ref())?)?;
         stmt.bind_text(3, tuple.callee_name.as_ref())?;
         stmt.bind_i64(4, tuple.reason_id)?;
         stmt.bind_i64(5, tuple.classification_id)?;

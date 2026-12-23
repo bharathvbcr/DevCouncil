@@ -36,6 +36,8 @@ mod migrate;
 mod open;
 mod pending;
 mod query;
+#[cfg(feature = "parse")]
+mod symbols;
 mod write;
 #[cfg(feature = "parse")]
 pub(crate) use write::serialize_payload;
@@ -3715,6 +3717,24 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "unresolved_id",
             "source_file_id",
             "source_symbol",
+            "callee_name",
+            "reason_id",
+            "classification_id",
+            "receiver",
+            "valid_from",
+            "valid_to",
+        ],
+    ),
+    // v47's symbol dictionary and the ledger's backing table. `unresolved_rows`
+    // above is a view over these since v47, and `PRAGMA table_info` on a view
+    // says nothing about what it is over.
+    ("symbols", &["id", "name"]),
+    (
+        "unresolved_ledger",
+        &[
+            "unresolved_id",
+            "source_file_id",
+            "source_symbol_id",
             "callee_name",
             "reason_id",
             "classification_id",

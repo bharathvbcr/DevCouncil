@@ -2233,7 +2233,164 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
 );
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 45;
+/// v46: reserved. A version-only rung, like v23 and v25: nothing in the store
+/// changes shape. The number is held for a change developed alongside v47, so
+/// that the two can land in either order without renumbering a rung that
+/// stores in the field have already walked.
+pub const MIGRATION_V45_TO_V46: &str = "";
+
+/// The three secondary indexes on the ledger's backing table that a bulk load
+/// drops and rebuilds once afterwards (see `db/write.rs`), and that
+/// [`MIGRATION_V46_TO_V47`] declares.
+///
+/// They keep the names v24 and v31 gave them. `idx_unresolved_rows_source_symbol`
+/// is the same partial index it was, over the interned id instead of the text:
+/// 46.1 MiB on DevCouncil's 573,419 rows before, about 5 MiB after.
+pub const UNRESOLVED_LEDGER_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_callee
+    ON unresolved_ledger(callee_name);
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_live_source
+    ON unresolved_ledger(source_file_id);
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_source_symbol
+    ON unresolved_ledger(source_symbol_id) WHERE valid_to IS NULL;
+"#;
+
+/// Index names whose pre-v47 declarations name `unresolved_rows`, which v47
+/// turns into a view.
+///
+/// The fresh schema is the old batches followed by [`MIGRATION_V46_TO_V47`],
+/// and that batch declares all three again over `unresolved_ledger`. Without
+/// this list the earlier text would be replayed against a view by
+/// `heal_declared_indexes`, and indexing a view is an error even under
+/// `IF NOT EXISTS`. The names stay demanded by the index gate; only the
+/// superseded statements are dropped (see [`declared_index_statements`]).
+pub const INDEXES_REDECLARED_BY_V47: &[&str] = &[
+    "idx_unresolved_rows_closed",
+    "idx_unresolved_rows_callee",
+    "idx_unresolved_rows_live_source",
+    "idx_unresolved_rows_source_symbol",
+];
+
+/// v47: a shared symbol dictionary, and the unresolved ledger moved onto it.
+///
+/// # `symbols`
+///
+/// One pool of qualified symbol names, `id` standing for `name` for the life
+/// of the store (`AUTOINCREMENT`, for the reason `paths` and
+/// `unresolved_texts` are: an id that was retired and later handed to a
+/// different name would make two different rows compare equal). The ledger is
+/// its first user; the other relations that repeat a qualified name per row
+/// are meant to follow onto the same table rather than grow one each.
+///
+/// # The ledger
+///
+/// Measured on DevCouncil (573,419 rows): `unresolved_rows` 61.7 MiB, of which
+/// `source_symbol` text was 42.6 MB over only 40,304 distinct values;
+/// `idx_unresolved_rows_source_symbol`, an index over that same text, 46.1
+/// MiB; `unresolved_texts` and its unique index 33.7 MiB for 114,576 reason
+/// sentences that differ only in the callee and file they name.
+///
+/// * `unresolved_ledger` is the backing table. It is `unresolved_rows` with
+///   `source_symbol` replaced by `source_symbol_id`.
+/// * `unresolved_rows` stays, as a view with the columns the table had, so a
+///   reader that selects from it by name — every binary back to the reader
+///   floor does — still reads the same rows. Writes name the backing table.
+/// * A reason that names its row's callee or source file is stored once, as a
+///   template (`devmap_resolve::write_ledger_reason_text`), and
+///   `generation_unresolved` expands it: a template starts with `char(1)`,
+///   `char(1)` inside it stands for the callee in escaped quotes and `char(2)`
+///   for the source file. The view's `reason` column is the same sentence it
+///   always was.
+///
+/// The batch moves the rows and interns the symbols. Rewriting the reasons of
+/// rows that already exist onto templates is Rust (`Store::migrate_to_v47`),
+/// because the template has to be the one the writer would produce or the
+/// next build would not recognise its own rows; a fresh store has none.
+///
+/// # Why older readers are not refused
+///
+/// Every relation and column a v30..v45 reader selects is still there under
+/// the same name and holds the same values: `unresolved_rows` through the
+/// view, `generation_unresolved.reason` through the expansion the store
+/// itself carries, and the four index names the index gate demands. No reader
+/// selects a reason out of `unresolved_texts` directly; only the view does.
+/// So `MIN_READER_SCHEMA_VERSION` stays 30.
+pub const MIGRATION_V46_TO_V47: &str = r#"
+CREATE TABLE IF NOT EXISTS symbols (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE unresolved_ledger (
+    unresolved_id     INTEGER PRIMARY KEY,
+    source_file_id    INTEGER NOT NULL REFERENCES paths(id),
+    source_symbol_id  INTEGER NOT NULL REFERENCES symbols(id),
+    callee_name       TEXT NOT NULL,
+    reason_id         INTEGER NOT NULL REFERENCES unresolved_texts(id),
+    classification_id INTEGER NOT NULL REFERENCES unresolved_texts(id),
+    receiver          TEXT,
+    valid_from        INTEGER NOT NULL,
+    valid_to          INTEGER,
+    CHECK (valid_to IS NULL OR valid_to > valid_from)
+);
+
+INSERT OR IGNORE INTO symbols (name)
+SELECT DISTINCT source_symbol FROM unresolved_rows ORDER BY source_symbol;
+
+INSERT INTO unresolved_ledger
+    (unresolved_id, source_file_id, source_symbol_id, callee_name,
+     reason_id, classification_id, receiver, valid_from, valid_to)
+SELECT u.unresolved_id, u.source_file_id, s.id, u.callee_name,
+       u.reason_id, u.classification_id, u.receiver, u.valid_from, u.valid_to
+  FROM unresolved_rows u
+  JOIN symbols s ON s.name = u.source_symbol
+ ORDER BY u.unresolved_id;
+
+DROP VIEW IF EXISTS generation_unresolved;
+DROP TABLE unresolved_rows;
+
+CREATE VIEW unresolved_rows AS
+SELECT u.unresolved_id     AS unresolved_id,
+       u.source_file_id    AS source_file_id,
+       s.name              AS source_symbol,
+       u.callee_name       AS callee_name,
+       u.reason_id         AS reason_id,
+       u.classification_id AS classification_id,
+       u.receiver          AS receiver,
+       u.valid_from        AS valid_from,
+       u.valid_to          AS valid_to
+  FROM unresolved_ledger u
+  JOIN symbols s ON s.id = u.source_symbol_id;
+
+CREATE VIEW generation_unresolved AS
+SELECT g.id             AS generation_id,
+       u.unresolved_id  AS ordinal,
+       p.path           AS source_file,
+       s.name           AS source_symbol,
+       u.callee_name    AS callee_name,
+       CASE WHEN substr(r.text, 1, 1) = char(1) THEN replace(replace(substr(r.text, 2), char(1), '\"' || u.callee_name || '\"'), char(2), p.path) ELSE r.text END AS reason,
+       c.text           AS classification,
+       u.receiver       AS receiver
+  FROM unresolved_ledger u
+  JOIN generations g
+    ON g.id >= u.valid_from
+   AND (u.valid_to IS NULL OR g.id < u.valid_to)
+  JOIN paths p            ON p.id = u.source_file_id
+  JOIN symbols s          ON s.id = u.source_symbol_id
+  JOIN unresolved_texts r ON r.id = u.reason_id
+  JOIN unresolved_texts c ON c.id = u.classification_id;
+
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_closed
+    ON unresolved_ledger(valid_to) WHERE valid_to IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_callee
+    ON unresolved_ledger(callee_name);
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_live_source
+    ON unresolved_ledger(source_file_id);
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_source_symbol
+    ON unresolved_ledger(source_symbol_id) WHERE valid_to IS NULL;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 47;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2292,6 +2449,8 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (43, 30),
     (44, 30),
     (45, 30),
+    (46, 30),
+    (47, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2513,6 +2672,11 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V43_TO_V44,
     // v45 adds `ask_body_fts` for bounded symbol body-token BM25 seeding.
     MIGRATION_V44_TO_V45,
+    // Empty: v46 only stamps `user_version`.
+    MIGRATION_V45_TO_V46,
+    // v47 adds `symbols` and moves the unresolved ledger onto
+    // `unresolved_ledger`, leaving `unresolved_rows` as a view.
+    MIGRATION_V46_TO_V47,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
@@ -2611,6 +2775,13 @@ pub fn declared_index_statements() -> Vec<String> {
             if INDEXES_REMOVED_BY_V28
                 .iter()
                 .any(|removed| index_name_of(body) == *removed)
+            {
+                continue;
+            }
+            // v47 declares these again over the backing table; the earlier
+            // text names what is now a view and must not be replayed.
+            if INDEXES_REDECLARED_BY_V47.contains(&index_name_of(body))
+                && !statement.contains(" unresolved_ledger(")
             {
                 continue;
             }

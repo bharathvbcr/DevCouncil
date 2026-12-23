@@ -842,7 +842,7 @@ fn assert_unchanged_attribution_upgrade(
         .unwrap();
         let changed = conn
             .execute(
-                "UPDATE unresolved_rows \
+                "UPDATE unresolved_ledger \
              SET classification_id = (SELECT id FROM unresolved_texts WHERE text = ?1) \
              WHERE callee_name = ?2 \
                AND source_file_id = (SELECT id FROM paths WHERE path = ?3) \

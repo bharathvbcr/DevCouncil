@@ -2633,7 +2633,7 @@ fn busy_writer_pause() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.busy_timeout(Duration::from_millis(300)).unwrap();
     let t = Instant::now();
-    let r = conn.execute("DELETE FROM unresolved_rows", []);
+    let r = conn.execute("DELETE FROM unresolved_ledger", []);
     STARVE_LOG.with(|slot| *slot.borrow_mut() = vec![("raw_delete", t.elapsed(), step_outcome(r))]);
 }
 

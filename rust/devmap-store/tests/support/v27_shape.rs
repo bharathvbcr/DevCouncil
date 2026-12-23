@@ -117,3 +117,79 @@ pub const REDUCE_V28_TO_V27: &str = "DROP INDEX idx_file_payloads_digest_identit
      INSERT INTO nodes_fts (rowid, name, qualified_name, path)
          SELECT (n.generation_id << 32) | n.ordinal, n.name, n.qualified_name, p.path
            FROM generation_nodes n JOIN paths p ON p.id = n.file_id;";
+
+/// v47's symbol dictionary, the ledger's backing table and the two views over
+/// it, put back into the shape v31 left: `unresolved_rows` a table holding
+/// `source_symbol` as text, every reason a whole sentence in `unresolved_texts`,
+/// and the four indexes and the v22 view over it.
+///
+/// The sentences are refilled from the same expansion `generation_unresolved`
+/// applies, so the reduced store reads exactly the ledger the v47 one did.
+#[allow(dead_code)]
+pub const REDUCE_V47_TO_V46: &str = "INSERT OR IGNORE INTO unresolved_texts (text)
+         SELECT DISTINCT replace(replace(substr(r.text, 2), char(1),
+                                         '\\\"' || u.callee_name || '\\\"'),
+                                 char(2), p.path)
+           FROM unresolved_ledger u
+           JOIN paths p            ON p.id = u.source_file_id
+           JOIN unresolved_texts r ON r.id = u.reason_id
+          WHERE substr(r.text, 1, 1) = char(1);
+         CREATE TABLE unresolved_rows_v46 (
+             unresolved_id     INTEGER PRIMARY KEY,
+             source_file_id    INTEGER NOT NULL REFERENCES paths(id),
+             source_symbol     TEXT NOT NULL,
+             callee_name       TEXT NOT NULL,
+             reason_id         INTEGER NOT NULL REFERENCES unresolved_texts(id),
+             classification_id INTEGER NOT NULL REFERENCES unresolved_texts(id),
+             receiver          TEXT,
+             valid_from        INTEGER NOT NULL,
+             valid_to          INTEGER,
+             CHECK (valid_to IS NULL OR valid_to > valid_from)
+         );
+         INSERT INTO unresolved_rows_v46
+             (unresolved_id, source_file_id, source_symbol, callee_name,
+              reason_id, classification_id, receiver, valid_from, valid_to)
+         SELECT u.unresolved_id, u.source_file_id, s.name, u.callee_name,
+                CASE WHEN substr(r.text, 1, 1) = char(1)
+                     THEN (SELECT x.id FROM unresolved_texts x
+                            WHERE x.text = replace(replace(substr(r.text, 2), char(1),
+                                                           '\\\"' || u.callee_name || '\\\"'),
+                                                   char(2), p.path))
+                     ELSE u.reason_id
+                END,
+                u.classification_id, u.receiver, u.valid_from, u.valid_to
+           FROM unresolved_ledger u
+           JOIN paths p            ON p.id = u.source_file_id
+           JOIN symbols s          ON s.id = u.source_symbol_id
+           JOIN unresolved_texts r ON r.id = u.reason_id;
+         DROP VIEW generation_unresolved;
+         DROP VIEW unresolved_rows;
+         DROP TABLE unresolved_ledger;
+         DROP TABLE symbols;
+         DELETE FROM sqlite_sequence WHERE name = 'symbols';
+         ALTER TABLE unresolved_rows_v46 RENAME TO unresolved_rows;
+         DELETE FROM unresolved_texts WHERE substr(text, 1, 1) = char(1);
+         CREATE INDEX idx_unresolved_rows_closed
+             ON unresolved_rows(valid_to) WHERE valid_to IS NOT NULL;
+         CREATE INDEX idx_unresolved_rows_callee
+             ON unresolved_rows(callee_name);
+         CREATE INDEX idx_unresolved_rows_live_source
+             ON unresolved_rows(source_file_id);
+         CREATE INDEX idx_unresolved_rows_source_symbol
+             ON unresolved_rows(source_symbol) WHERE valid_to IS NULL;
+         CREATE VIEW generation_unresolved AS
+         SELECT g.id             AS generation_id,
+                u.unresolved_id  AS ordinal,
+                p.path           AS source_file,
+                u.source_symbol  AS source_symbol,
+                u.callee_name    AS callee_name,
+                r.text           AS reason,
+                c.text           AS classification,
+                u.receiver       AS receiver
+           FROM unresolved_rows u
+           JOIN generations g
+             ON g.id >= u.valid_from
+            AND (u.valid_to IS NULL OR g.id < u.valid_to)
+           JOIN paths p            ON p.id = u.source_file_id
+           JOIN unresolved_texts r ON r.id = u.reason_id
+           JOIN unresolved_texts c ON c.id = u.classification_id;";

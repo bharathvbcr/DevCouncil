@@ -2138,7 +2138,7 @@ impl Store {
                 }
                 let live_unresolved: i64 = snapshot
                     .query_row(
-                        "SELECT COUNT(*) FROM unresolved_rows WHERE valid_to IS NULL",
+                        "SELECT COUNT(*) FROM unresolved_ledger WHERE valid_to IS NULL",
                         [],
                         |row| row.get(0),
                     )

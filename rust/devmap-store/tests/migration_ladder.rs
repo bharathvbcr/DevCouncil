@@ -137,10 +137,11 @@ fn seed_current_store(db_path: &Path) {
         -- reads them back out of, so the reduction down to v21 has real text to
         -- materialise rather than a dangling id.
         INSERT INTO unresolved_texts (text) VALUES ('no candidate'), ('unresolved');
-        INSERT INTO unresolved_rows
-            (source_file_id, source_symbol, callee_name, reason_id, classification_id, receiver,
+        INSERT INTO symbols (name) VALUES ('b.py::main');
+        INSERT INTO unresolved_ledger
+            (source_file_id, source_symbol_id, callee_name, reason_id, classification_id, receiver,
              valid_from, valid_to)
-        VALUES (3, 'b.py::main', 'mystery',
+        VALUES (3, (SELECT id FROM symbols WHERE name = 'b.py::main'), 'mystery',
                 (SELECT id FROM unresolved_texts WHERE text = 'no candidate'),
                 (SELECT id FROM unresolved_texts WHERE text = 'unresolved'),
                 'obj', 1, NULL);
@@ -189,6 +190,15 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // MIGRATION_V46_TO_V47: the symbol dictionary, the ledger's backing
+        // table and the two views over it. Materialise the view back into the
+        // flat-symbol table v31 left, with every reason written out as the
+        // sentence it stands for (`generation_unresolved.reason` is that
+        // sentence, so the pool is refilled from the same expansion), drop the
+        // templates, and put the four indexes and the v22 view back.
+        47 => v27_shape::REDUCE_V47_TO_V46,
+        // MIGRATION_V45_TO_V46: version stamp only. No DDL to undo.
+        46 => "",
         // MIGRATION_V44_TO_V45: `ask_body_fts` virtual table.
         45 => "DROP TABLE IF EXISTS ask_body_fts;",
         // MIGRATION_V43_TO_V44: precomputed graph-intelligence summary tables.
@@ -1512,11 +1522,13 @@ fn migrating_the_ledger_preserves_every_column_and_not_only_the_count() {
         for (ordinal, (file, symbol, callee, reason, class, receiver, from, to)) in
             seeded.iter().enumerate()
         {
+            conn.execute("INSERT OR IGNORE INTO symbols (name) VALUES (?1)", [symbol])
+                .unwrap();
             conn.execute(
-                "INSERT INTO unresolved_rows
-                     (unresolved_id, source_file_id, source_symbol, callee_name,
+                "INSERT INTO unresolved_ledger
+                     (unresolved_id, source_file_id, source_symbol_id, callee_name,
                       reason_id, classification_id, receiver, valid_from, valid_to)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 VALUES (?1, ?2, (SELECT id FROM symbols WHERE name = ?3), ?4, ?5, ?6, ?7, ?8, ?9)",
                 rusqlite::params![
                     ordinal as i64 + 1,
                     file,

@@ -1346,7 +1346,7 @@ impl Store {
             params![cutoff],
         )?;
         let ledger_rows_deleted = tx.execute(
-            "DELETE FROM unresolved_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
+            "DELETE FROM unresolved_ledger WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
         )?;
 
@@ -1400,7 +1400,7 @@ impl Store {
                 AND id NOT IN (SELECT file_id FROM digest_rows)
                 AND id NOT IN (SELECT source_file_id FROM edge_rows)
                 AND id NOT IN (SELECT target_file_id FROM edge_rows)
-                AND id NOT IN (SELECT source_file_id FROM unresolved_rows)",
+                AND id NOT IN (SELECT source_file_id FROM unresolved_ledger)",
             [],
         )?;
 
@@ -1432,8 +1432,27 @@ impl Store {
         // contract.
         let texts_retired = if ledger_rows_deleted > 0 {
             tx.execute(
-                "DELETE FROM unresolved_texts WHERE id NOT IN (SELECT reason_id FROM unresolved_rows)
-                    AND id NOT IN (SELECT classification_id FROM unresolved_rows)",
+                "DELETE FROM unresolved_texts WHERE id NOT IN (SELECT reason_id FROM unresolved_ledger)
+                    AND id NOT IN (SELECT classification_id FROM unresolved_ledger)",
+                [],
+            )?
+        } else {
+            0
+        };
+
+        // The symbol dictionary, retired the same way and under the same
+        // condition as the text pool: a name becomes unreferenced only when a
+        // row naming it goes, and `source_symbol_id` is written once, at
+        // insert. The column is `NOT NULL`, so `NOT IN` has no NULL trap.
+        //
+        // Every relation that comes to store a `symbols.id` joins this
+        // anti-join, and the condition, exactly as `paths` lists its relations
+        // above; `refuse_dangling_references` below is what fails the prune if
+        // one is forgotten.
+        let symbols_retired = if ledger_rows_deleted > 0 {
+            tx.execute(
+                "DELETE FROM symbols
+                  WHERE id NOT IN (SELECT source_symbol_id FROM unresolved_ledger)",
                 [],
             )?
         } else {
@@ -1451,6 +1470,9 @@ impl Store {
         }
         if texts_retired > 0 {
             refuse_dangling_references(&tx, "unresolved_texts")?;
+        }
+        if symbols_retired > 0 {
+            refuse_dangling_references(&tx, "symbols")?;
         }
 
         // FTS5 deletes only tombstone their postings; without a merge the freed

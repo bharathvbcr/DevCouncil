@@ -153,9 +153,14 @@ pub(super) fn keyed_ledger_sql(
             "u.callee_name",
             format!("u.callee_name IN ({placeholders})"),
         ),
+        // Through the dictionary to the id, so the search is the partial
+        // index over `source_symbol_id`; a name the dictionary does not hold
+        // has no rows.
         LedgerKey::SourceSymbol => (
-            "u.source_symbol",
-            format!("u.source_symbol IN ({placeholders})"),
+            "s.name",
+            format!(
+                "u.source_symbol_id IN (SELECT id FROM symbols WHERE name IN ({placeholders}))"
+            ),
         ),
         LedgerKey::SourceFile => (
             "p.path",
@@ -186,14 +191,15 @@ pub(super) fn keyed_ledger_sql(
         format!(
             "SELECT key, path, source_symbol, receiver, class, rn, callee_name FROM (
                  SELECT {column} AS key, p.path AS path,
-                        u.source_symbol AS source_symbol, u.receiver AS receiver,
+                        s.name AS source_symbol, u.receiver AS receiver,
                         c.text AS class, u.callee_name AS callee_name,
                         ROW_NUMBER() OVER (
                             PARTITION BY {column}
-                            ORDER BY p.path, u.source_symbol, u.unresolved_id
+                            ORDER BY p.path, s.name, u.unresolved_id
                         ) AS rn
-                 FROM unresolved_rows u
+                 FROM unresolved_ledger u
                  JOIN paths p            ON p.id = u.source_file_id
+                 JOIN symbols s          ON s.id = u.source_symbol_id
                  JOIN unresolved_texts c ON c.id = u.classification_id
                  WHERE {key_filter}
                    {validity_filter}
@@ -205,15 +211,16 @@ pub(super) fn keyed_ledger_sql(
     } else {
         format!(
             "SELECT {column} AS key, p.path AS path,
-                    u.source_symbol AS source_symbol, u.receiver AS receiver,
+                    s.name AS source_symbol, u.receiver AS receiver,
                     c.text AS class, u.callee_name AS callee_name
-             FROM unresolved_rows u
+             FROM unresolved_ledger u
              JOIN paths p            ON p.id = u.source_file_id
+             JOIN symbols s          ON s.id = u.source_symbol_id
              JOIN unresolved_texts c ON c.id = u.classification_id
              WHERE {key_filter}
                {validity_filter}
                {class_filter}
-             ORDER BY key, p.path, u.source_symbol, u.unresolved_id"
+             ORDER BY key, p.path, s.name, u.unresolved_id"
         )
     }
 }
