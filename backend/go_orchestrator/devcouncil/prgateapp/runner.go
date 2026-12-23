@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate/pipeline"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/repocache"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
@@ -149,6 +151,7 @@ type cachedDevMapIdentity struct {
 	modTimeUnix   int64
 	binaryVersion string
 	schemaVersion int
+	snapshotFiles []string
 }
 
 // CLIRunner shallow-clones (or updates a tenant-isolated warm git mirror and
@@ -171,6 +174,9 @@ type CLIRunner struct {
 	// BaseSHA DevMap stores are cached separately by SnapshotCache.
 	Cache         *RepoCacheManager
 	SnapshotCache *SnapshotCache
+	// Logger receives structured operational warnings (e.g. seeded checkout
+	// cold-build fallbacks). Defaults to slog.Default() when nil.
+	Logger *slog.Logger
 
 	identityMu sync.Mutex
 	devmapID   *cachedDevMapIdentity
@@ -942,8 +948,9 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 
 	// Seed the ephemeral checkout from the read-only BaseSHA snapshot cache
 	// (if available) so the pipeline's `devmap build` runs incrementally.
+	seeded := false
 	if r.BuildIndex && r.SnapshotCache != nil {
-		_ = r.seedCheckoutFromBaseSnapshot(runCtx, checkout, req, checkout.repoDir)
+		seeded = r.seedCheckoutFromBaseSnapshot(runCtx, checkout, req, checkout.repoDir)
 	}
 
 	// Stages 2 & 3 unified: Run the shared in-process PR gate pipeline once
@@ -964,6 +971,9 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		AccessProvenance: true,
 		CheckCollisions:  true,
 	})
+	if seeded {
+		r.warnIfSeededColdBuild(req, pipeRes.BuildReport)
+	}
 
 	result := SuiteResult{
 		Dedup: dedupReport,
@@ -1090,7 +1100,7 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 
 	// Try seeding base-worktree from the read-only standalone BaseSHA snapshot
 	// cache so Stage 4 skips its second cold `devmap build`.
-	snapshotKey, hasSnapshotKey := r.snapshotKeyForBase(ctx, checkout, req)
+	snapshotKey, snapshotFiles, hasSnapshotKey := r.snapshotKeyAndFilesForBase(ctx, checkout, req)
 	seeded := false
 	if hasSnapshotKey {
 		baseStoreDir := filepath.Dir(devmap.StorePath(baseWorktreeDir))
@@ -1127,7 +1137,7 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 			baseStoreDir := filepath.Dir(devmap.StorePath(baseWorktreeDir))
 			archivePath := filepath.Join(baseStoreDir, snapshotArchiveFileName)
 			_ = r.runDevMapCachePack(ctx, baseWorktreeDir, checkout.baseEnv, archivePath)
-			_ = r.SnapshotCache.Put(snapshotKey, baseStoreDir)
+			_ = r.SnapshotCache.Put(snapshotKey, baseStoreDir, resolveSnapshotFiles(snapshotFiles)...)
 			_ = os.Remove(archivePath)
 		}
 	}
@@ -1225,10 +1235,53 @@ func (r *CLIRunner) ToolVersion() string {
 	return strings.Join(parts, "|")
 }
 
+func (r *CLIRunner) logger() *slog.Logger {
+	if r != nil && r.Logger != nil {
+		return r.Logger
+	}
+	return slog.Default()
+}
+
+func (r *CLIRunner) warnIfSeededColdBuild(req RunRequest, report *devmap.BuildReport) {
+	if report == nil || report.Unchanged() {
+		return
+	}
+	deltaUsed, _ := report.Stats["delta_index_used"].(bool)
+	if deltaUsed {
+		return
+	}
+	incAnalysis, _ := report.Stats["incremental_analysis"].(bool)
+	filesResolved, _ := report.Stat("files_resolved")
+	filesIndexed, _ := report.Stat("files_indexed")
+	r.logger().Warn(
+		"seeded checkout fell back to cold devmap build",
+		"owner", req.Owner,
+		"repo", req.Repo,
+		"base_sha", req.BaseSHA,
+		"head_sha", req.HeadSHA,
+		"delta_index_used", deltaUsed,
+		"incremental_analysis", incAnalysis,
+		"files_resolved", filesResolved,
+		"files_indexed", filesIndexed,
+	)
+}
+
+func resolveSnapshotFiles(declared []string) []string {
+	if len(declared) > 0 {
+		return append([]string(nil), declared...)
+	}
+	return repocache.DefaultSnapshotFiles()
+}
+
 func (r *CLIRunner) devmapIdentity(ctx context.Context, baseEnv []string, workDir string) (string, int, bool) {
+	binVer, schemaVer, _, ok := r.devmapIdentityWithSnapshotFiles(ctx, baseEnv, workDir)
+	return binVer, schemaVer, ok
+}
+
+func (r *CLIRunner) devmapIdentityWithSnapshotFiles(ctx context.Context, baseEnv []string, workDir string) (string, int, []string, bool) {
 	bin := strings.TrimSpace(r.DevMapBin)
 	if bin == "" {
-		return "", 0, false
+		return "", 0, nil, false
 	}
 	var fileSize, modTime int64
 	if info, err := os.Stat(bin); err == nil && !info.IsDir() {
@@ -1243,14 +1296,15 @@ func (r *CLIRunner) devmapIdentity(ctx context.Context, baseEnv []string, workDi
 		r.devmapID.modTimeUnix == modTime &&
 		r.devmapID.schemaVersion > 0 {
 		ver, schema := r.devmapID.binaryVersion, r.devmapID.schemaVersion
+		files := append([]string(nil), r.devmapID.snapshotFiles...)
 		r.identityMu.Unlock()
-		return ver, schema, true
+		return ver, schema, files, true
 	}
 	r.identityMu.Unlock()
 
 	probeDir := filepath.Join(workDir, "devmap-probe")
 	if err := os.MkdirAll(probeDir, 0o700); err != nil {
-		return "", 0, false
+		return "", 0, nil, false
 	}
 	defer func() { _ = os.RemoveAll(probeDir) }()
 
@@ -1259,12 +1313,13 @@ func (r *CLIRunner) devmapIdentity(ctx context.Context, baseEnv []string, workDi
 	client.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
 	st, err := client.Status(ctx)
 	if err != nil || st == nil || st.ExpectedSchemaVersion <= 0 {
-		return "", 0, false
+		return "", 0, nil, false
 	}
 	binVer := strings.TrimSpace(st.BinaryVersion)
 	if binVer == "" {
 		binVer = "unknown"
 	}
+	snapshotFiles := append([]string(nil), st.SnapshotFiles...)
 
 	r.identityMu.Lock()
 	r.devmapID = &cachedDevMapIdentity{
@@ -1273,18 +1328,24 @@ func (r *CLIRunner) devmapIdentity(ctx context.Context, baseEnv []string, workDi
 		modTimeUnix:   modTime,
 		binaryVersion: binVer,
 		schemaVersion: st.ExpectedSchemaVersion,
+		snapshotFiles: snapshotFiles,
 	}
 	r.identityMu.Unlock()
-	return binVer, st.ExpectedSchemaVersion, true
+	return binVer, st.ExpectedSchemaVersion, append([]string(nil), snapshotFiles...), true
 }
 
 func (r *CLIRunner) snapshotKeyForBase(ctx context.Context, checkout *ephemeralCheckout, req RunRequest) (SnapshotKey, bool) {
+	key, _, ok := r.snapshotKeyAndFilesForBase(ctx, checkout, req)
+	return key, ok
+}
+
+func (r *CLIRunner) snapshotKeyAndFilesForBase(ctx context.Context, checkout *ephemeralCheckout, req RunRequest) (SnapshotKey, []string, bool) {
 	if r.SnapshotCache == nil || checkout == nil || req.InstallationID <= 0 || !gitrev.IsSHA40(req.BaseSHA) {
-		return SnapshotKey{}, false
+		return SnapshotKey{}, nil, false
 	}
-	binVer, schemaVer, ok := r.devmapIdentity(ctx, checkout.baseEnv, checkout.workDir)
+	binVer, schemaVer, snapshotFiles, ok := r.devmapIdentityWithSnapshotFiles(ctx, checkout.baseEnv, checkout.workDir)
 	if !ok {
-		return SnapshotKey{}, false
+		return SnapshotKey{}, nil, false
 	}
 	key := SnapshotKey{
 		InstallationID: req.InstallationID,
@@ -1295,9 +1356,9 @@ func (r *CLIRunner) snapshotKeyForBase(ctx context.Context, checkout *ephemeralC
 		SchemaVersion:  schemaVer,
 	}
 	if !key.Valid() {
-		return SnapshotKey{}, false
+		return SnapshotKey{}, nil, false
 	}
-	return key, true
+	return key, snapshotFiles, true
 }
 
 func (r *CLIRunner) seedCheckoutFromBaseSnapshot(ctx context.Context, checkout *ephemeralCheckout, req RunRequest, targetRoot string) bool {

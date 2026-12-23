@@ -516,6 +516,44 @@ fn devmap_probe_rejects_missing_or_mismatched_host_contract_version() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Linux refuses to run a file another process still has open for writing. An
+/// installer finishing its copy, or a fork that inherited the handle, clears in
+/// milliseconds, so the probe waits instead of calling the reader unverifiable.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_probe_waits_out_a_binary_that_is_still_open_for_writing() {
+    use std::os::unix::fs::PermissionsExt;
+    let owner = OwnerSchemas::compiled();
+    let tmp = std::env::temp_dir().join(format!("dc-parity-busy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let bin = tmp.join("dcstore");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\necho '{{\"schema_version\":{},\"workbench_schema\":{}}}'\n",
+            owner.dc_store, owner.workbench
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let writer = std::fs::OpenOptions::new().append(true).open(&bin).unwrap();
+    let refused = std::process::Command::new(&bin).output();
+    assert_eq!(
+        refused.expect_err("the open handle must block it").kind(),
+        std::io::ErrorKind::ExecutableFileBusy
+    );
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        drop(writer);
+    });
+    let row = dc_parity::probes::dcstore_row(Some(&bin), &owner);
+    closer.join().unwrap();
+    assert_eq!(row.verdict, Verdict::Match, "{}", row.detail);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn pin_checks_detect_drift_across_all_newly_added_constants_and_vendored_host_contract() {
     let owner = OwnerSchemas::compiled();

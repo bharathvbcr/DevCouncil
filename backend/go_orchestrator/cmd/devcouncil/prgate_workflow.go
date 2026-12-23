@@ -578,11 +578,34 @@ func runPRGateAction(args []string) int {
 	)
 	if mode != "off" && reviewMode == "manvi-review" {
 		reviewOut := filepath.Join(outDir, "pr-review.json")
-		parsedReq, reviewBytes, revErr := runManviReviewAction(ctx, manviReviewActionOptions{
+		// recordReview makes the report agree with the review: the commit status,
+		// pr-gate.json and the action's outputs must not say more than it does.
+		recordReview := func(newOutcome string, newExitCode int, state, description string) bool {
+			outcome, exitCode = newOutcome, newExitCode
+			rep.Outcome, rep.ExitCode = newOutcome, newExitCode
+			rep.StatusState, rep.StatusDescription = state, description
+			rawJSON, err := prgate.RenderJSON(rep)
+			if err != nil {
+				emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: render pr-gate.json: %v", err))
+				return false
+			}
+			scrubbedJSON, err := prgate.ScrubJSON(ctx, rawJSON, dcredactScrubber)
+			if err != nil {
+				emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: scrub pr-gate.json: %v", err))
+				return false
+			}
+			if err := writeFileAtomic(jsonOut, scrubbedJSON); err != nil {
+				emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: write pr-gate.json: %v", err))
+				return false
+			}
+			return true
+		}
+		parsedReq, reviewBytes, manviExitCode, revErr := runManviReviewAction(ctx, manviReviewActionOptions{
 			ManviBin:    manviBin,
 			DevmapBin:   devmapBin,
 			DCVerifyBin: dcverifyBin,
 			DCRedactBin: dcredactBin,
+			Scrubber:    dcredactScrubber,
 			RepoRoot:    repoReal,
 			BaseSHA:     baseFlag,
 			HeadSHA:     headFlag,
@@ -591,51 +614,40 @@ func runPRGateAction(args []string) int {
 		})
 		if revErr != nil {
 			emitWorkflowError("devcouncil pr-gate: manvi review: " + revErr.Error())
-			outcome = prgate.OutcomeError
-			exitCode = prgate.ExitError
-			rep.Outcome = prgate.OutcomeError
-			rep.ExitCode = prgate.ExitError
-			rep.StatusState = "error"
-			rep.StatusDescription = "devcouncil pr-gate: manvi review failed"
-			rawJSON, err := prgate.RenderJSON(rep)
-			if err != nil {
-				emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: render pr-gate.json: %v", err))
-				return prgate.ExitError
-			}
-			scrubbedJSON, err := prgate.ScrubJSON(ctx, rawJSON, dcredactScrubber)
-			if err != nil {
-				emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: scrub pr-gate.json: %v", err))
-				return prgate.ExitError
-			}
-			if err := writeFileAtomic(jsonOut, scrubbedJSON); err != nil {
-				emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: write pr-gate.json: %v", err))
+			if !recordReview(prgate.OutcomeError, prgate.ExitError, "error", "devcouncil pr-gate: manvi review failed") {
 				return prgate.ExitError
 			}
 		} else if err := writeFileAtomic(reviewOut, reviewBytes); err != nil {
 			emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: write pr-review.json: %v", err))
-			outcome = prgate.OutcomeError
-			exitCode = prgate.ExitError
-			rep.Outcome = prgate.OutcomeError
-			rep.ExitCode = prgate.ExitError
-			rep.StatusState = "error"
-			rep.StatusDescription = "devcouncil pr-gate: failed to write pr-review.json"
-			rawJSON, err := prgate.RenderJSON(rep)
-			if err != nil {
-				emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: render pr-gate.json: %v", err))
-				return prgate.ExitError
-			}
-			scrubbedJSON, err := prgate.ScrubJSON(ctx, rawJSON, dcredactScrubber)
-			if err != nil {
-				emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: scrub pr-gate.json: %v", err))
-				return prgate.ExitError
-			}
-			if err := writeFileAtomic(jsonOut, scrubbedJSON); err != nil {
-				emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: write pr-gate.json: %v", err))
+			if !recordReview(prgate.OutcomeError, prgate.ExitError, "error", "devcouncil pr-gate: failed to write pr-review.json") {
 				return prgate.ExitError
 			}
 		} else {
 			reviewOutPath = reviewOut
 			reviewReq = parsedReq
+			finding := ""
+			switch manviExitCode {
+			case manviReviewExitChangesRequired:
+				finding = "devcouncil pr-gate: manvi review requires changes"
+			case manviReviewExitNeedsReview:
+				finding = "devcouncil pr-gate: manvi review has a coverage gap; manual review required"
+				fmt.Fprintln(os.Stdout, gitrev.Annotate("warning", "DevCouncil PR Gate: manvi review reported needs_review (exit 11): coverage gap detected; manual review required."))
+				if strings.TrimSpace(reviewReq.Body) == "" && len(reviewReq.Comments) == 0 {
+					reviewReq.Body = "Manvi review reported `needs_review` (coverage gap); manual review is required."
+				}
+			}
+			// A gate that already failed keeps its own, earlier reason.
+			if finding != "" && exitCode == prgate.ExitPass {
+				recorded := false
+				if mode == "enforce" {
+					recorded = recordReview(prgate.OutcomeFailure, prgate.ExitFail, "failure", finding)
+				} else {
+					recorded = recordReview(outcome, exitCode, rep.StatusState, finding+" (advisory)")
+				}
+				if !recorded {
+					return prgate.ExitError
+				}
+			}
 		}
 	}
 
@@ -1203,11 +1215,18 @@ func appendGitHubSummary(path string, content []byte) error {
 	return errors.Join(werr, f.Close())
 }
 
+const (
+	manviReviewExitOK              = 0
+	manviReviewExitChangesRequired = 10
+	manviReviewExitNeedsReview     = 11
+)
+
 type manviReviewActionOptions struct {
 	ManviBin    string
 	DevmapBin   string
 	DCVerifyBin string
 	DCRedactBin string
+	Scrubber    *redact.Scrubber
 	RepoRoot    string
 	BaseSHA     string
 	HeadSHA     string
@@ -1216,11 +1235,13 @@ type manviReviewActionOptions struct {
 }
 
 // runManviReviewAction invokes `manvi review --json --refresh-devmap-index`
-// directly (no separate harness), bounds output to MaxReviewArtifactBytes, and
-// parses the resulting review artifact.
-func runManviReviewAction(ctx context.Context, opts manviReviewActionOptions) (*prgate.PullRequestReviewRequest, []byte, error) {
+// directly (no separate harness), bounds output to MaxReviewArtifactBytes,
+// accepts Manvi structured review exit codes (0, 10, 11), scrubs the JSON
+// artifact fail-closed via ScrubStructured, and parses the resulting review
+// request.
+func runManviReviewAction(ctx context.Context, opts manviReviewActionOptions) (*prgate.PullRequestReviewRequest, []byte, int, error) {
 	if strings.TrimSpace(opts.ManviBin) == "" {
-		return nil, nil, errors.New("manvi binary path is empty")
+		return nil, nil, 0, errors.New("manvi binary path is empty")
 	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -1271,30 +1292,65 @@ func runManviReviewAction(ctx context.Context, opts manviReviewActionOptions) (*
 
 	err, timedOut := proc.RunBoundedWithCleanup(reviewCtx, cmd.Run)
 	if timedOut {
-		return nil, nil, fmt.Errorf("timed out after %s", timeout)
+		return nil, nil, 0, fmt.Errorf("timed out after %s", timeout)
 	}
 	if stdout.Overflowed() {
-		return nil, nil, fmt.Errorf("review JSON output exceeded %d bytes", prgate.MaxReviewArtifactBytes)
+		return nil, nil, 0, fmt.Errorf("review JSON output exceeded %d bytes", prgate.MaxReviewArtifactBytes)
 	}
+	manviExitCode := manviReviewExitOK
 	if err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			if len(msg) > 400 {
-				msg = msg[:400] + "..."
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) &&
+			(exitErr.ExitCode() == manviReviewExitChangesRequired || exitErr.ExitCode() == manviReviewExitNeedsReview) {
+			manviExitCode = exitErr.ExitCode()
+		} else {
+			msg := strings.TrimSpace(stderr.String())
+			if msg != "" {
+				if len(msg) > 400 {
+					msg = msg[:400] + "..."
+				}
+				return nil, nil, 0, fmt.Errorf("exit error: %w (%s)", err, msg)
 			}
-			return nil, nil, fmt.Errorf("exit error: %w (%s)", err, msg)
+			return nil, nil, 0, fmt.Errorf("exit error: %w", err)
 		}
-		return nil, nil, fmt.Errorf("exit error: %w", err)
 	}
 	raw := stdout.Bytes()
-	req, reviewedHeadSHA, parseErr := prgate.ParseManviReviewArtifact(raw, opts.HeadSHA)
+	_, reviewedHeadSHA, parseErr := prgate.ParseManviReviewArtifact(raw, opts.HeadSHA)
 	if parseErr != nil {
-		return nil, nil, parseErr
+		return nil, nil, 0, parseErr
 	}
 	if reviewedHeadSHA != "" && reviewedHeadSHA != opts.HeadSHA {
-		return nil, nil, fmt.Errorf("pr-review.json reviewed_head_sha %q does not match head %q", reviewedHeadSHA, opts.HeadSHA)
+		return nil, nil, 0, fmt.Errorf("pr-review.json reviewed_head_sha %q does not match head %q", reviewedHeadSHA, opts.HeadSHA)
 	}
-	return &req, raw, nil
+	scrubbedRaw, scrubErr := scrubManviReviewArtifact(reviewCtx, opts.Scrubber, raw)
+	if scrubErr != nil {
+		return nil, nil, 0, scrubErr
+	}
+	req, scrubbedHeadSHA, parseErr := prgate.ParseManviReviewArtifact(scrubbedRaw, opts.HeadSHA)
+	if parseErr != nil {
+		return nil, nil, 0, parseErr
+	}
+	if scrubbedHeadSHA != "" && scrubbedHeadSHA != opts.HeadSHA {
+		return nil, nil, 0, fmt.Errorf("pr-review.json reviewed_head_sha %q does not match head %q", scrubbedHeadSHA, opts.HeadSHA)
+	}
+	return &req, scrubbedRaw, manviExitCode, nil
+}
+
+func scrubManviReviewArtifact(ctx context.Context, scrubber *redact.Scrubber, raw []byte) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var payload map[string]any
+	if err := dec.Decode(&payload); err != nil {
+		return nil, fmt.Errorf("decode pr-review.json for redaction: %w", err)
+	}
+	if err := scrubber.ScrubStructured(ctx, &payload, redact.StructuredOptions{}); err != nil {
+		return nil, err
+	}
+	scrubbed, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("encode scrubbed pr-review.json: %w", err)
+	}
+	return append(scrubbed, '\n'), nil
 }
 
 func boundPRGateReviewRequest(req prgate.PullRequestReviewRequest) (prgate.PullRequestReviewRequest, bool) {

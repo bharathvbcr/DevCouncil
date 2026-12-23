@@ -14,8 +14,27 @@ use crate::owner::OwnerSchemas;
 use crate::{Row, Verdict};
 
 const MAX_RESPONSE_BYTES: usize = 1_048_576;
+/// Bounds on one command-line probe. `doctor` and `status` read a real index,
+/// so the deadline is generous; it exists so a hung binary cannot hang the check.
+const PROBE_BOUNDS: dc_proc::Bounds = dc_proc::Bounds {
+    deadline: Duration::from_secs(60),
+    stdout_cap: 8 * MAX_RESPONSE_BYTES,
+    stderr_cap: MAX_RESPONSE_BYTES,
+};
 const MANIFEST_URI: &str = "waylode://server/manifest";
 const LEGACY_MANIFEST_URI: &str = "gitpulse://server/manifest";
+
+/// Runs one probe to completion. A cut-off answer is an error, not an answer.
+fn run_probe(command: &mut Command) -> Result<dc_proc::Captured, String> {
+    let out = dc_proc::run_bounded(command, PROBE_BOUNDS).map_err(|e| e.to_string())?;
+    if out.stdout_truncated {
+        return Err(format!(
+            "the answer was cut off (limit {} bytes)",
+            PROBE_BOUNDS.stdout_cap
+        ));
+    }
+    Ok(out)
+}
 
 /// Parsed schema numbers reported by `devmap`.
 #[derive(Debug, Clone, Default)]
@@ -93,7 +112,7 @@ fn probe_status_host_contract(bin: &Path, cwd: Option<&Path>) -> Option<i64> {
     {
         status_cmd.current_dir(dir);
     }
-    let st_out = status_cmd.output().ok()?;
+    let st_out = run_probe(&mut status_cmd).ok()?;
     if !st_out.status.success() {
         return None;
     }
@@ -110,7 +129,7 @@ pub fn probe_devmap(bin: &Path, cwd: Option<&Path>) -> DevmapProbe {
     {
         doctor_cmd.current_dir(dir);
     }
-    if let Ok(out) = doctor_cmd.output()
+    if let Ok(out) = run_probe(&mut doctor_cmd)
         && out.status.success()
     {
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -118,7 +137,7 @@ pub fn probe_devmap(bin: &Path, cwd: Option<&Path>) -> DevmapProbe {
             && let Ok(parsed) = serde_json::from_str::<Value>(last_line)
             && let Some(expected) = parsed["expected_schema_version"].as_i64()
         {
-            let ver_out = Command::new(bin).arg("--version").output().ok();
+            let ver_out = run_probe(Command::new(bin).arg("--version")).ok();
             let ver_text = ver_out
                 .as_ref()
                 .filter(|o| o.status.success())
@@ -171,12 +190,12 @@ pub fn probe_devmap(bin: &Path, cwd: Option<&Path>) -> DevmapProbe {
         }
     }
 
-    let ver_out = match Command::new(bin).arg("--version").output() {
+    let ver_out = match run_probe(Command::new(bin).arg("--version")) {
         Ok(o) => o,
         Err(err) => {
             return DevmapProbe {
                 available: false,
-                reason: Some(err.to_string()),
+                reason: Some(err),
                 ..Default::default()
             };
         }
@@ -211,7 +230,7 @@ pub fn probe_devmap(bin: &Path, cwd: Option<&Path>) -> DevmapProbe {
     {
         status_cmd.current_dir(dir);
     }
-    if let Ok(st_out) = status_cmd.output()
+    if let Ok(st_out) = run_probe(&mut status_cmd)
         && st_out.status.success()
         && let Ok(parsed) = serde_json::from_slice::<Value>(&st_out.stdout)
     {
@@ -288,10 +307,7 @@ pub fn devmap_row(bin: Option<&Path>, cwd: Option<&Path>, owner: &OwnerSchemas) 
 
 /// Probes a JSON `--version` binary (`dcstore`, `dcverify`, `dcgrep`).
 fn probe_json_version(bin: &Path) -> Result<Value, String> {
-    let out = Command::new(bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
+    let out = run_probe(Command::new(bin).arg("--version"))
         .map_err(|e| format!("{} --version failed: {e}", bin.display()))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -474,12 +490,12 @@ fn parse_mcp_manifest_message(msg: &Value, accept_legacy_uri: bool) -> McpManife
 /// Probes an installed `waylode-mcp` (or legacy `gitpulse-mcp`) server over
 /// stdio JSON-RPC with a bounded timeout and response cap.
 pub fn probe_mcp_server(bin: &Path, timeout: Duration, accept_legacy_uri: bool) -> McpManifest {
-    let mut child = match Command::new(bin)
+    let mut command = Command::new(bin);
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+        .stderr(Stdio::null());
+    let mut child = match dc_proc::spawn_bounded(&mut command, timeout) {
         Ok(c) => c,
         Err(err) => {
             return McpManifest {
