@@ -5028,3 +5028,95 @@ fn patched_wired_to_edges_three_generation_parity_with_cold() {
     // Case B: 1 -> 0 -> 1 WiredTo edges
     run_case("wired-to-3gen-case-b-1-0-1", true);
 }
+
+/// A contract node is an edge whose source is the node, not a file, so it is in
+/// no file's stored share of the resolution. A build that puts the whole graph
+/// together from those shares has to add every contract node back.
+///
+/// The broken script makes the stored status `Partial`, which the scoped
+/// analysis refuses, so the edit takes the path that reassembles the graph.
+#[test]
+fn an_incremental_build_keeps_every_contract_node() {
+    let root = scratch("contract-nodes");
+    for dir in ["src", "contracts", "scripts"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for (path, text) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"shapes\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "contracts/shape.schema.json",
+            "{\n  \"$id\": \"shape.v1\",\n  \"type\": \"object\"\n}\n",
+        ),
+        (
+            "contracts/other.schema.json",
+            "{\n  \"$id\": \"other.v1\"\n}\n",
+        ),
+        (
+            "scripts/clean.py",
+            "def tidy():\n    return 1\n\n\ndef neat():\n    return tidy()\n",
+        ),
+        (
+            "scripts/broken.py",
+            "def ok():\n    return 1\n\n\n?? !! ))) (((\n\n\ndef after():\n    return ok()\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod first;\npub mod hub;\npub mod named;\n",
+        ),
+        (
+            "src/hub.rs",
+            "pub fn bump() -> u32 {\n    1\n}\n\npub fn peek() -> u32 {\n    2\n}\n",
+        ),
+        (
+            "src/first.rs",
+            "use crate::hub::{bump, peek};\n\npub fn run() -> u32 {\n    bump()\n}\n",
+        ),
+        (
+            "src/named.rs",
+            "pub const SHAPE: &str = \"contracts/shape.schema.json\";\n\n\
+             pub fn lone() -> usize {\n    SHAPE.len()\n}\n",
+        ),
+    ] {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+    let contract_rows = |rows: &[String]| -> Vec<String> {
+        rows.iter()
+            .filter(|row| row.contains("contract:"))
+            .cloned()
+            .collect()
+    };
+    build(&root);
+    let nodes = contract_rows(&graph(&root));
+    for contract in ["shape", "other"] {
+        assert!(
+            nodes.iter().any(|row| row
+                .matches(&format!("contract:contracts/{contract}.schema.json"))
+                .count()
+                >= 2),
+            "the cold build must write the node of {contract}: {nodes:?}"
+        );
+    }
+
+    // One more call, in a file that names no contract.
+    std::fs::write(
+        root.join("src/first.rs"),
+        "use crate::hub::{bump, peek};\n\npub fn run() -> u32 {\n    bump() + peek()\n}\n",
+    )
+    .unwrap();
+    let out = build_json(&root);
+    assert_eq!(out["delta_index_used"].as_bool(), Some(true), "{out}");
+    assert_eq!(
+        out["persist_fast_path"]["scoped_stage2_stage3"].as_bool(),
+        Some(false),
+        "the edit must take the path that reassembles the graph: {out}"
+    );
+    assert_eq!(contract_rows(&graph(&root)), nodes);
+    let cold = scratch("contract-nodes-cold");
+    assert_eq!(graph(&root), cold_generation(&root, &cold).0);
+
+    let _ = std::fs::remove_dir_all(&cold);
+    let _ = std::fs::remove_dir_all(&root);
+}
