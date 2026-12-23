@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
@@ -417,4 +418,33 @@ func TestHTTPRelayNotifierScrubsBeforeHMACSigningAndFailsClosed(t *testing.T) {
 			t.Fatal("relay server must not be called when wrapped scrubber fails")
 		}
 	})
+}
+
+func TestAppendAutoFixIntentSummaryTruncatesOnRuneBoundary(t *testing.T) {
+	intent := AutoFixIntent{Schema: AutoFixIntentSchema}
+	block, err := FormatAutoFixIntentBlock(intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := MaxCheckRunSummaryBytes - len(block) - len("\n\n")
+	// Both branches: room for the truncation marker, and (with an oversized
+	// repository name padding the block) room for only a few bytes of prose.
+	tiny := intent
+	tiny.Repo = strings.Repeat("r", room-5)
+	for name, tc := range map[string]AutoFixIntent{"marker": intent, "tiny budget": tiny} {
+		// Offsetting by 0..3 bytes puts a 4-byte rune across the cut.
+		for pad := 0; pad < 4; pad++ {
+			summary := strings.Repeat("a", pad) + strings.Repeat("\U0001F600", MaxCheckRunSummaryBytes/4)
+			got := AppendAutoFixIntentSummary(summary, tc)
+			if !utf8.ValidString(got) {
+				t.Fatalf("%s pad=%d: summary is not valid UTF-8", name, pad)
+			}
+			if len(got) > MaxCheckRunSummaryBytes {
+				t.Fatalf("%s pad=%d: %d bytes", name, pad, len(got))
+			}
+			if _, ok, err := ParseAutoFixIntentBlock(got); err != nil || !ok {
+				t.Fatalf("%s pad=%d: intent block lost: ok=%v err=%v", name, pad, ok, err)
+			}
+		}
+	}
 }
