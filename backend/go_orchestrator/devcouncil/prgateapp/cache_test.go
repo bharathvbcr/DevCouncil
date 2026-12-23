@@ -555,7 +555,10 @@ func TestServerExactSHAVerdictCacheHitReopenedAndMergeGroup(t *testing.T) {
 		"pull_request": map[string]any{
 			"number": 7,
 			"base":   map[string]any{"ref": "main", "sha": baseSHA},
-			"head":   map[string]any{"ref": "feat", "sha": headSHA},
+			"head": map[string]any{
+				"ref": "feat", "sha": headSHA,
+				"repo": map[string]any{"id": 1, "full_name": "acme/demo"},
+			},
 		},
 	})
 	if runner.suiteCalls.Load() != 1 {
@@ -576,7 +579,10 @@ func TestServerExactSHAVerdictCacheHitReopenedAndMergeGroup(t *testing.T) {
 		"pull_request": map[string]any{
 			"number": 7,
 			"base":   map[string]any{"ref": "main", "sha": baseSHA},
-			"head":   map[string]any{"ref": "feat", "sha": headSHA},
+			"head": map[string]any{
+				"ref": "feat", "sha": headSHA,
+				"repo": map[string]any{"id": 1, "full_name": "acme/demo"},
+			},
 		},
 	})
 	if runner.suiteCalls.Load() != 1 {
@@ -637,7 +643,10 @@ func TestServerExactSHAVerdictCacheHitReopenedAndMergeGroup(t *testing.T) {
 		"pull_request": map[string]any{
 			"number": 7,
 			"base":   map[string]any{"ref": "main", "sha": baseSHA},
-			"head":   map[string]any{"ref": "feat", "sha": headSHA},
+			"head": map[string]any{
+				"ref": "feat", "sha": headSHA,
+				"repo": map[string]any{"id": 1, "full_name": "acme/demo"},
+			},
 		},
 	})
 	if runner.suiteCalls.Load() != 2 {

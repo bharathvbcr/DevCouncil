@@ -239,7 +239,7 @@ func makePRPayload(t *testing.T, private bool, visibility string) []byte {
 			Number: 42,
 			State:  "open",
 			Base:   GitCommitRef{SHA: testBaseSHA},
-			Head:   GitCommitRef{SHA: testHeadSHA},
+			Head:   GitCommitRef{SHA: testHeadSHA, Repo: &RepositoryBody{ID: 42, FullName: "acme/widget"}},
 		},
 		Repository: RepositoryBody{
 			ID:         42,

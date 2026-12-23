@@ -176,7 +176,7 @@ func TestEgressScrubbingAllCheckRunSurfaces(t *testing.T) {
 					Number: 42,
 					State:  "open",
 					Base:   GitCommitRef{SHA: testBaseSHA, Ref: "main"},
-					Head:   GitCommitRef{SHA: testHeadSHA, Ref: "feat/" + stripeKey},
+					Head:   GitCommitRef{SHA: testHeadSHA, Ref: "feat/" + stripeKey, Repo: &RepositoryBody{ID: 42, FullName: "acme/widget"}},
 				},
 				Repository: RepositoryBody{
 					ID:         42,

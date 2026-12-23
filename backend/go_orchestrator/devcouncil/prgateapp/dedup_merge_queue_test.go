@@ -860,7 +860,7 @@ func TestIdenticalSHADistinctPRsFailWithDuplicatePatch(t *testing.T) {
 			Number: 42,
 			State:  "open",
 			Base:   GitCommitRef{Ref: "main", SHA: baseSHA},
-			Head:   GitCommitRef{Ref: "feat-42", SHA: sharedHeadSHA},
+			Head:   GitCommitRef{Ref: "feat-42", SHA: sharedHeadSHA, Repo: &RepositoryBody{ID: 42, FullName: "acme/widget"}},
 		},
 		Repository: RepositoryBody{
 			ID:         42,
