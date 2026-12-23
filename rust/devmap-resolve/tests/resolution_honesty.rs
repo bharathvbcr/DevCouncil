@@ -57,12 +57,13 @@ fn entitled(resolution: &Resolution) -> Confidence {
         // One declaration of the name and nothing tying it to this file:
         // the same rung whether the name is an identifier or a selector.
         Resolution::UniqueGlobal { .. } | Resolution::UniqueNamespaced { .. } => Confidence::HIGH,
-        Resolution::LanguageServer { .. } => Confidence::HIGH,
+        Resolution::LanguageServer { .. } | Resolution::Scip { .. } => Confidence::HIGH,
         // Interface dispatch: each candidate is a possible runtime target.
         Resolution::Dispatch { .. } => Confidence::LOW,
         Resolution::AmbiguousGlobal { .. }
         | Resolution::CappedGlobal { .. }
         | Resolution::LanguageServerDispatch { .. }
+        | Resolution::ScipDispatch { .. }
         | Resolution::Unresolved { .. } => Confidence::SPECULATIVE,
     }
 }

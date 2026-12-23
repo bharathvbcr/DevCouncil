@@ -349,6 +349,38 @@ impl Resolver {
         })
     }
 
+    /// Whether `file` can name an indexed declaration spelled `name`: one in its
+    /// own module, in a module it imports, or in a file no manifest places. A
+    /// `protocol View` in a package the file does not import is not a candidate
+    /// for its SwiftUI `View`, so it does not veto the SDK's.
+    fn swift_can_name(&self, file: &str, name: &str) -> bool {
+        let modules_of = |path: &str| {
+            self.swift_module_by_file
+                .get(path)
+                .filter(|modules| !modules.is_empty())
+        };
+        self.symbol_index.get(name).is_some_and(|hits| {
+            hits.iter().any(|(target, _, family, _)| {
+                if !LangFamily::Swift.admits(*family) {
+                    return false;
+                }
+                let Some(declaring) = modules_of(target) else {
+                    return true;
+                };
+                let shares = |path: &str| {
+                    modules_of(path).is_some_and(|own| own.iter().any(|m| declaring.contains(m)))
+                };
+                // An import of an indexed module binds that module's names.
+                target == file
+                    || shares(file)
+                    || self
+                        .import_bindings
+                        .get(file)
+                        .is_some_and(|bound| bound.values().any(|(from, _)| shares(from)))
+            })
+        })
+    }
+
     /// Whether the corpus declares a non-member symbol in `family` that shadows
     /// a host-global object name (e.g., `class Date`, `class Document`,
     /// `function process`, `const window = ...`).
@@ -881,7 +913,7 @@ impl Resolver {
             if crate::builtins::is_builtin(family, callee_name) {
                 return UnresolvedClass::Builtin;
             }
-            if family == LangFamily::Swift && !self.family_declares(family, callee_name) {
+            if family == LangFamily::Swift && !self.swift_can_name(file_path, callee_name) {
                 if crate::builtins::is_prelude_type(family, callee_name) {
                     return UnresolvedClass::Builtin;
                 }
@@ -1108,7 +1140,7 @@ impl Resolver {
                 {
                     return UnresolvedClass::Builtin;
                 }
-                if family == LangFamily::Swift && !self.family_declares(family, declared_type) {
+                if family == LangFamily::Swift && !self.swift_can_name(file_path, declared_type) {
                     let modules = self.imported_swift_modules(file_path);
                     if let Some(module) = crate::builtins::swift_sdk_module(
                         modules.iter().map(String::as_str),

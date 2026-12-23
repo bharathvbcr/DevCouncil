@@ -508,6 +508,29 @@ pub enum Resolution {
         target_symbol: String,
         target_file: String,
     },
+    // Stored blobs name a variant by its position: add new ones at the end.
+    /// One target an offline SCIP index named under `DEVMAP_EXP_HYBRID_ENRICH=1`.
+    ///
+    /// `indexer` / `indexer_version` travel on the edge payload (`details` and
+    /// this variant) so syntax edges, LSP edges, and SCIP edges remain
+    /// auditable and separable. Persisted under [`ResolutionKind::LanguageServer`]
+    /// (`Confidence::HIGH`, strictly below deterministic syntax rungs) so the
+    /// store schema version stays backward-compatible.
+    Scip {
+        target_symbol: String,
+        target_file: String,
+        indexer: String,
+        indexer_version: String,
+    },
+    /// Multiple in-repo targets an offline SCIP index named for one site.
+    ///
+    /// Speculative, like [`Self::LanguageServerDispatch`]: default walks
+    /// exclude it, and it never falls through to [`Self::UniqueGlobal`].
+    ScipDispatch {
+        candidates: Arc<[(String, String)]>,
+        indexer: String,
+        indexer_version: String,
+    },
 }
 
 impl Resolution {
@@ -521,14 +544,18 @@ impl Resolution {
             Resolution::SamePackage { .. } => ResolutionKind::SamePackage,
             Resolution::ImportScoped { .. } => ResolutionKind::ImportScoped,
             Resolution::ReceiverType { .. } => ResolutionKind::ReceiverType,
-            Resolution::LanguageServer { .. } => ResolutionKind::LanguageServer,
+            Resolution::LanguageServer { .. } | Resolution::Scip { .. } => {
+                ResolutionKind::LanguageServer
+            }
             Resolution::UniqueGlobal { .. } => ResolutionKind::UniqueGlobal,
             // A capped row is the same rung with less evidence kept; persisted
             // under the same label, so no stored generation changes meaning.
             Resolution::AmbiguousGlobal { .. } | Resolution::CappedGlobal { .. } => {
                 ResolutionKind::AmbiguousGlobal
             }
-            Resolution::LanguageServerDispatch { .. } => ResolutionKind::LanguageServerDispatch,
+            Resolution::LanguageServerDispatch { .. } | Resolution::ScipDispatch { .. } => {
+                ResolutionKind::LanguageServerDispatch
+            }
             Resolution::Dispatch { .. } => ResolutionKind::Dispatch,
             Resolution::Unresolved { .. } => ResolutionKind::Unresolved,
             Resolution::Structural { .. } => ResolutionKind::Structural,
@@ -558,7 +585,8 @@ impl Resolution {
         match self {
             Resolution::AmbiguousGlobal { .. }
             | Resolution::CappedGlobal { .. }
-            | Resolution::LanguageServerDispatch { .. } => true,
+            | Resolution::LanguageServerDispatch { .. }
+            | Resolution::ScipDispatch { .. } => true,
             Resolution::Dispatch { candidates, .. } => candidates.len() > 1,
             _ => false,
         }
@@ -597,6 +625,11 @@ impl Resolution {
                 target_file,
                 ..
             }
+            | Resolution::Scip {
+                target_symbol,
+                target_file,
+                ..
+            }
             | Resolution::UniqueGlobal {
                 target_symbol,
                 target_file,
@@ -614,6 +647,7 @@ impl Resolution {
             Resolution::AmbiguousGlobal { .. }
             | Resolution::CappedGlobal { .. }
             | Resolution::LanguageServerDispatch { .. }
+            | Resolution::ScipDispatch { .. }
             | Resolution::Dispatch { .. }
             | Resolution::Unresolved { .. } => None,
         }

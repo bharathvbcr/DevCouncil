@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 )
@@ -25,6 +26,10 @@ import (
 // fits no shape is reported as unmatched and the ordinary refusal stands.
 //
 // To add a shape, add a line to hostShapes and a case to TestHostShapes.
+
+// treeRestoreShape is the restore of a checkpoint. It writes files its line does
+// not name.
+const treeRestoreShape = "tree restore"
 
 // A pattern is a git argv without its "git", written with these forms:
 //
@@ -51,20 +56,29 @@ var hostShapes = []hostShape{
 	{"hook list", "hook list <event>", dc.OpWrite},
 	{"index refresh", "update-index -q --refresh", dc.OpWrite},
 	{"checkout advance", "read-tree -m -u <oid> <oid>", dc.OpWrite},
+	// Without --ref-action=print, replay moves the branch itself. With it, it
+	// writes objects and prints the update; a merge driver is the one program it
+	// can start, as merge-tree can.
+	{"rebase preview", "replay --ref-action=print --onto <oid> <branch-commits>", dc.OpWrite},
 
-	// Refs. An update names its ref in full, or HEAD without following it.
+	// Resetting a checkout Waylode tests landings in. Each discards what is
+	// there, so EvaluateHostCommand accepts them in such a checkout only.
+	{verifyCheckoutShape, "read-tree --reset -u <oid>", dc.OpWrite},
+	{verifyCheckoutShape, "update-ref --no-deref HEAD <oid>", dc.OpWrite},
+
+	// Refs. An update names its ref in full.
 	{"ref update", "update-ref <full-ref> [ <oid> [ <oid> ] ]", dc.OpWrite},
-	{"ref update", "update-ref --no-deref HEAD <oid>", dc.OpWrite},
 	{"ref delete", "update-ref -d <host-ref>", dc.OpWrite},
 	{"ref transaction", "update-ref --stdin", dc.OpWrite},
 
 	// Undo and checkpoint restore.
-	{"tree restore", "read-tree --reset -u <restore-rev>", dc.OpWrite},
+	{treeRestoreShape, "read-tree --reset -u <turn-checkpoint>", dc.OpWrite},
 	{"stash", "stash create", dc.OpWrite},
 	{"stash", "stash push [ -u ] [ --keep-index ] [ -m <text> ] [ -- :(literal)<file>... ]", dc.OpWrite},
 	{"stash", "stash apply [ --index ] <oid>", dc.OpWrite},
 	{"stash", "stash { pop | drop } <stash-entry>", dc.OpWrite},
 	{"bisect reset", "bisect reset", dc.OpWrite},
+	{"mailbox action", "am { --abort | --continue | --skip }", dc.OpWrite},
 
 	// Saving a resolved conflict, and paths spelled so no character in them is
 	// a pattern.
@@ -136,11 +150,17 @@ const (
 	HostPathWrite HostPathRole = iota
 	// HostPathNewWorktree is the directory a new checkout is made in.
 	HostPathNewWorktree
+	// HostPathVerifyCheckout is the directory of a checkout landings are tested
+	// in. Only the exact command that makes one gives a path this role.
+	HostPathVerifyCheckout
 	// HostPathWorktree is an existing linked worktree.
 	HostPathWorktree
 	// HostPathDirectory is a directory a sparse checkout keeps. Nothing in it
 	// is changed, so scope does not apply; the hard rules do.
 	HostPathDirectory
+	// HostPathTree is a saved tree a checkout is reset to, not a path. The
+	// files that would change are asked about.
+	HostPathTree
 )
 
 // HostPath is a path a host command names.
@@ -148,6 +168,8 @@ type HostPath struct {
 	Path string
 	Op   dc.Operation
 	Role HostPathRole
+	// request is the command it was named in, for what its paths share.
+	request *hostRequest
 }
 
 // HostPathJudge judges one path a host command names.
@@ -171,15 +193,31 @@ func (g CommandGate) EvaluateHostCommand(command string, argv []string, task *dc
 		taskID = task.ID
 	}
 	shape, paths, ok := matchHostCommand(argv)
-	if !ok || !sameWords(command, argv) {
+	if !ok || !sameWords(command, argv) || shape == verifyCheckoutShape && !isVerifyCheckout(g.Root) {
 		return Decision{}, ""
 	}
 	defer failClosed(&d, RuleCommandEngineUnavailable, command, taskID, g.HardRules)
 	normalized := NormalizeAllowlistCommandInRoot(command, g.Root)
+	for _, path := range paths {
+		if hasDotComponent(path.Path) {
+			return g.noteHardRules(deny(dotComponentRule(path.Role), dotComponentReason, path.Path, taskID)), shape
+		}
+	}
+	if makesVerifyCheckout(g.Root, argv) {
+		paths[0].Role = HostPathVerifyCheckout
+	}
+	if shape == treeRestoreShape {
+		paths = append(paths, HostPath{Path: argv[len(argv)-1], Op: dc.OpWrite, Role: HostPathTree})
+	}
 	// Every path is judged, and a hard refusal outranks a soft one that came
 	// first, so a credential late in a long line is reported as itself.
 	var refused *Decision
+	request := newHostRequest(g.Root)
 	for _, path := range paths {
+		if request.expired() {
+			return g.noteHardRules(deny(RuleCommandEngineUnavailable, hostRequestTooSlow, normalized, taskID)), shape
+		}
+		path.request = request
 		if judge == nil {
 			return g.noteHardRules(deny(RuleCommandEngineUnavailable,
 				"This host command names a path and no judge was provided for it.", normalized, taskID)), shape
@@ -201,86 +239,6 @@ func (g CommandGate) EvaluateHostCommand(command string, argv []string, task *dc
 	d = g.matchAllowlists(command, collapseSpaces(command), normalized, task, taskID)
 	d.Reason = "Host command (" + shape + "): " + d.Reason
 	return d, shape
-}
-
-// EvaluateHostPath judges a path that is not a repository file to be written: a
-// worktree's own directory, or a directory a sparse checkout keeps. The
-// credential, restricted, prompt-input, forbidden and enterprise rules apply
-// wherever the directory is. "Outside the root" does not, since a worktree
-// usually is, and neither does the plan: no task lists a checkout as a file it
-// changes.
-func (g FileGate) EvaluateHostPath(path HostPath, task *dc.Task) Decision {
-	taskID := ""
-	if task != nil {
-		taskID = task.ID
-	}
-	if path.Role == HostPathWrite {
-		return g.EvaluateFileChange(path.Path, task, path.Op, false)
-	}
-	full := path.Path
-	if !filepath.IsAbs(full) {
-		full = filepath.Join(g.Root, full)
-	}
-	// Judged as written and as it resolves, so neither a link to a protected
-	// directory nor a protected name that links elsewhere passes.
-	// A name inside the root that a link takes out of it is refused as outside
-	// the root, which is the write gate's own answer about it.
-	named := []string{belowSharedDirectory(g.Root, full)}
-	root, rootOK := resolveExisting(g.Root)
-	resolved, resolvedOK := resolveExisting(full)
-	if !rootOK || !resolvedOK {
-		return g.noteHardRules(deny(RuleOutsideRoot,
-			"Path could not be resolved, so where it leads was not checked.", path.Path, taskID))
-	}
-	linked := belowSharedDirectory(root, resolved) != named[0]
-	if linked {
-		named = append(named, belowSharedDirectory(root, resolved))
-	}
-	for _, name := range named {
-		if name == "" {
-			return g.noteHardRules(deny(RuleRestrictedPath,
-				"Path is this repository's own directory or holds it.", path.Path, taskID))
-		}
-		if path.Role == HostPathWorktree && !linked {
-			name = withoutAgentWorktreeParent(name)
-		}
-		d := g.EvaluateFileChange(name, task, path.Op, false)
-		if d.Blocked() && d.Rule != RuleNoTask && (d.Severity == Hard || d.Rule == RuleForbiddenChange) {
-			return d
-		}
-	}
-	return g.noteHardRules(allow("Host path passed the hard rules.", path.Path, taskID))
-}
-
-// belowSharedDirectory is the part of full below the deepest directory it
-// shares with root, slash-separated: what a rule written for repository paths
-// can be asked about. Empty when full is root or one of its parents.
-func belowSharedDirectory(root, full string) string {
-	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(full))
-	if err != nil {
-		rel = strings.TrimPrefix(filepath.Clean(full), filepath.VolumeName(full))
-	}
-	parts := strings.FieldsFunc(filepath.ToSlash(rel), func(r rune) bool { return r == '/' })
-	for len(parts) > 0 && (parts[0] == ".." || parts[0] == ".") {
-		parts = parts[1:]
-	}
-	return strings.Join(parts, "/")
-}
-
-// agentWorktreeParent is where Claude Code keeps the worktrees it makes.
-const agentWorktreeParent = ".claude/worktrees/"
-
-// withoutAgentWorktreeParent drops agentWorktreeParent from a worktree directly
-// inside it. Everything else under .claude is agent configuration and stays
-// restricted, but a checkout there is a checkout, and git removes or locks only
-// a directory it has registered as one. A link there is not a checkout there, so
-// EvaluateHostPath does not ask this about one.
-func withoutAgentWorktreeParent(path string) string {
-	name, found := strings.CutPrefix(path, agentWorktreeParent)
-	if !found || name == "" || strings.Contains(name, "/") {
-		return path
-	}
-	return name
 }
 
 // sameWords reports whether command is one simple command whose words are argv,
@@ -306,9 +264,10 @@ func matchHostCommand(argv []string) (shape string, paths []HostPath, ok bool) {
 	if len(argv) < 2 || argv[0] != "git" {
 		return "", nil, false
 	}
+	patterns := hostPatterns()
 	for i, candidate := range hostShapes {
 		var found []HostPath
-		if hostPatterns[i].match(argv[1:], nil, func(rest []string, named []HostPath) bool {
+		if patterns[i].match(argv[1:], nil, func(rest []string, named []HostPath) bool {
 			found = named
 			return len(rest) == 0
 		}) {
@@ -340,10 +299,11 @@ var hostSlots = map[string]hostSlot{
 	"remote":             {valid: isRefName},
 	"full-ref":           {valid: isFullRef},
 	"host-ref":           {valid: isHostRef},
-	"restore-rev":        {valid: isRestorePoint},
+	"branch-commits":     {valid: isBranchCommits},
+	"turn-checkpoint":    {valid: isTurnCheckpoint},
 	"restore-source":     {valid: func(s string) bool { return isObjectID(strings.TrimSuffix(s, "^")) }},
-	"stash-entry":        {valid: stashEntry.MatchString},
-	"event":              {valid: hookEvent.MatchString},
+	"stash-entry":        {valid: func(s string) bool { return stashEntry().MatchString(s) }},
+	"event":              {valid: func(s string) bool { return hookEvent().MatchString(s) }},
 	"text":               {valid: func(s string) bool { return !strings.ContainsRune(s, 0) }},
 	"person":             {valid: isPersonName},
 	"email":              {valid: isEmail},
@@ -355,12 +315,12 @@ var hostSlots = map[string]hostSlot{
 }
 
 var (
-	objectID   = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
-	stashEntry = regexp.MustCompile(`^stash@\{[0-9]{1,9}\}$`)
-	hookEvent  = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+	objectID   = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`) })
+	stashEntry = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^stash@\{[0-9]{1,9}\}$`) })
+	hookEvent  = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^[a-z][a-z0-9-]*$`) })
 )
 
-func isObjectID(s string) bool { return objectID.MatchString(s) }
+func isObjectID(s string) bool { return objectID().MatchString(s) }
 
 // isRefName holds a name to git's check-ref-format rules, and refuses the
 // characters that would make it a refspec, a revision expression or an option.
@@ -387,15 +347,23 @@ func isHostRef(s string) bool {
 	})
 }
 
-// isRestorePoint is a tree the host may put back over a checkout: a commit it
-// resolved to its full id, or a turn checkpoint of its own. A restore discards
-// what is in the checkout, so nothing that can be somebody's branch is one.
-func isRestorePoint(s string) bool {
-	return isObjectID(s) || isRefName(s) && strings.HasPrefix(s, "refs/gitpulse/turns/")
+// isTurnCheckpoint is a tree the host may put back over any checkout. A restore
+// discards what is in the checkout, so it names a checkpoint the host recorded:
+// not a commit id, which says nothing about where it came from, and nothing
+// that can be somebody's branch.
+func isTurnCheckpoint(s string) bool {
+	return isRefName(s) && strings.HasPrefix(s, "refs/gitpulse/turns/")
 }
 
 func isFullRef(s string) bool {
 	return isHostRef(s) || isRefName(s) && strings.HasPrefix(s, "refs/heads/")
+}
+
+// isBranchCommits is the commits a branch has on top of one commit:
+// `<oid>..refs/heads/<branch>`, both ends in full.
+func isBranchCommits(s string) bool {
+	base, branch, found := strings.Cut(s, "..")
+	return found && isObjectID(base) && isRefName(branch) && strings.HasPrefix(branch, "refs/heads/")
 }
 
 // isUnprotectedBranch is a branch a push may rewrite or delete. It is a branch
@@ -436,7 +404,7 @@ func hasControl(s string) bool {
 }
 
 // hostPatterns are hostShapes' patterns, parsed once.
-var hostPatterns = func() []hostSequence {
+var hostPatterns = sync.OnceValue(func() []hostSequence {
 	out := make([]hostSequence, len(hostShapes))
 	for i, shape := range hostShapes {
 		sequence, rest := parseHostSequence(strings.Fields(shape.pattern))
@@ -446,7 +414,7 @@ var hostPatterns = func() []hostSequence {
 		out[i] = sequence
 	}
 	return out
-}()
+})
 
 type hostSequence []hostTerm
 

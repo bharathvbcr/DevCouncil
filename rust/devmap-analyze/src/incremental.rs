@@ -300,6 +300,7 @@ fn file_rate_contrib<R: ResolutionView>(
                 *res,
                 Resolution::AmbiguousGlobal { .. }
                     | Resolution::LanguageServerDispatch { .. }
+                    | Resolution::ScipDispatch { .. }
                     | Resolution::Dispatch { .. }
             ) && !seen_fanouts.insert(res as *const Resolution)
             {

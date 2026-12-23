@@ -135,6 +135,7 @@ has these compatibility fields:
 | `capabilities` | Operations and flags derived from the executable's command parser. |
 | `content_bearing_keys` | Additive v1 array of JSON keys (`devmap_query::model::CONTENT_BEARING_KEYS`) whose string values carry repository file text. |
 | `path_keys` | Additive v1 array of JSON keys (`devmap_query::model::PATH_KEYS`) under which content-bearing objects name their repository-relative file path locally. |
+| `snapshot_files` | Additive v1 array of flat file names (`devmap_store::snapshot_files`) a cache must copy together to restore a warm store: the store, its SQLite and store sidecars, and the resolver snapshot. A listed file may be absent. |
 
 Proceed only when `host_contract_version == 2`, `reader_ready == true`, the
 required capability is `true`, and `query_ready == true` for a query. Treat an

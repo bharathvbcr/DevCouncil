@@ -290,6 +290,21 @@ pub(crate) fn sweep(engine: &StoreQueryEngine) -> (Seen, Vec<String>) {
             Err(e) => errored.push(format!("affected_tests({targets:?}): {e}")),
         }
     }
+    for targets in [vec!["chain.py"], vec!["d"], vec!["nope_unknown"], vec![]] {
+        match engine.affected_tests_with_cursor(&s(&targets), 4_000, 0.0, 3, None) {
+            Ok(r) => {
+                rec!(
+                    format!("affected_tests_with_cursor({targets:?}).tests"),
+                    r.tests.source_freshness
+                );
+                rec!(
+                    format!("affected_tests_with_cursor({targets:?}).layers"),
+                    r.blast_radius.layers.source_freshness
+                );
+            }
+            Err(e) => errored.push(format!("affected_tests_with_cursor({targets:?}): {e}")),
+        }
+    }
     // The preloaded-symbols variant a chunking caller uses; on a store with no
     // generation the preload is empty and the answer must still be refused
     // with the store's verdict.

@@ -1576,9 +1576,14 @@ pub const JS_LITERAL_SLOT: &str = ".<js_literal>";
 /// and indexed elements resolve to `T`.
 pub const JS_ELEMENT_SLOT: &str = ".<js_element>";
 
+/// The receiver-typing slot a Python `self.<field>: T` files its written type
+/// under: `self.<field>.<py_field_type>`. The names inside `T` have references
+/// of their own.
+pub const PYTHON_FIELD_TYPE_SLOT: &str = ".<py_field_type>";
+
 /// Whether a reference is one of the receiver-typing slots filed for
 /// receiver typing (`RUST_HELD_BY`, `RUST_UPGRADE_SLOT`, `JS_BUILTIN_SLOT`,
-/// `JS_LITERAL_SLOT`, `JS_ELEMENT_SLOT`) rather than a use of a type. Such a
+/// `JS_LITERAL_SLOT`, `JS_ELEMENT_SLOT`, `PYTHON_FIELD_TYPE_SLOT`) rather than a use of a type. Such a
 /// reference is a fact the resolver indexes for typing receivers: a reader
 /// counting uses must skip the slot.
 pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
@@ -1590,6 +1595,7 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
                 || slot.ends_with(JS_BUILTIN_SLOT)
                 || slot.ends_with(JS_LITERAL_SLOT)
                 || slot.ends_with(JS_ELEMENT_SLOT)
+                || slot.ends_with(PYTHON_FIELD_TYPE_SLOT)
         })
 }
 
@@ -4224,7 +4230,6 @@ impl Extraction {
             .into_iter()
             .map(|mut sym| {
                 sym.docstring = None;
-                sym.body_signature = None;
                 sym.declaration_hash = None;
                 sym.return_type = None;
                 sym.php_namespace = None;
@@ -4325,9 +4330,10 @@ impl Extraction {
 
     /// Strip heavy payload fields not read by `Resolver::index_extractions`
     /// (`source_code`, `literals`, `diagnostics`, `routes`, `clone_blocks`,
-    /// seam-only fields, and symbol docstrings/body signatures/declaration
-    /// hashes) after the full `Extraction` has been staged to SQLite and
-    /// ingested into `SeamIndexState`.
+    /// seam-only fields, and symbol docstrings/declaration hashes) after the
+    /// full `Extraction` has been staged to SQLite and ingested into
+    /// `SeamIndexState`. Body signatures stay: they are stored inline, so
+    /// clearing them frees nothing, and the store reads symbol sizes from them.
     pub fn into_index_projection(mut self) -> Self {
         self.source_code = None;
         self.literals = Vec::new();
@@ -4340,7 +4346,6 @@ impl Extraction {
         self.http_client_calls = Vec::new();
         for sym in &mut self.symbols {
             sym.docstring = None;
-            sym.body_signature = None;
             sym.declaration_hash = None;
         }
         self
@@ -5081,7 +5086,8 @@ mod go_interface_exemption_tests {
         assert_eq!(projected.symbols.len(), 1);
         assert_eq!(projected.symbols[0].qualified_name, "main.go::alpha");
         assert!(projected.symbols[0].docstring.is_none());
-        assert!(projected.symbols[0].body_signature.is_none());
+        // The store reads symbol sizes from the projection.
+        assert!(projected.symbols[0].body_signature.is_some());
         assert!(projected.symbols[0].declaration_hash.is_none());
         assert!(projected.symbols[0].signature.is_some());
         assert_eq!(projected.references.len(), 1);
