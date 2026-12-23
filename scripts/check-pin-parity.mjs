@@ -6,7 +6,8 @@
  *   1. release-train.json is valid and declares concrete Go/Rust toolchains and
  *      40-hex upstream commit SHAs.
  *   2. Every active go.mod declares `go <manifest.toolchains.go>` AND
- *      `toolchain <manifest.toolchains.go_toolchain>`.
+ *      `toolchain <manifest.toolchains.go_toolchain>`, or the `.0` language
+ *      floor of that release with the same toolchain named explicitly.
  *   3. rust-toolchain.toml pins `channel = "<manifest.toolchains.rust>"`.
  *   4. When local sibling checkouts or --upstream-head overrides are available,
  *      no upstream pin lags upstream HEAD past manifest.lag_limits.max_commits.
@@ -62,6 +63,19 @@ export function parseGoModDirectives(text) {
     goVersion: goMatch ? goMatch[1] : null,
     toolchain: tcMatch ? tcMatch[1] : null,
   };
+}
+
+/**
+ * Whether a go.mod declares the `.0` language floor of `expectedGo` and names
+ * its toolchain. ci-local requires that shape of the Go host's module, because
+ * a patch-level `go` line fails consumers that build with an earlier patch.
+ * The caller still compares the toolchain.
+ * @param {{ goVersion: string | null, toolchain: string | null }} directives
+ * @param {string} expectedGo
+ * @returns {boolean}
+ */
+export function isLanguageFloor({ goVersion, toolchain }, expectedGo) {
+  return toolchain !== null && goVersion === expectedGo.replace(/\.\d+$/, ".0");
 }
 
 /**
@@ -190,7 +204,7 @@ export function checkDevCouncilParity({
   for (const rel of goMods) {
     const text = readFileSync(path.join(root, rel), "utf8");
     const { goVersion, toolchain } = parseGoModDirectives(text);
-    if (goVersion !== expectedGo) {
+    if (goVersion !== expectedGo && !isLanguageFloor({ goVersion, toolchain }, expectedGo)) {
       errors.push(`${rel}: declares go ${goVersion ?? "(missing)"}, expected go ${expectedGo}`);
     }
     if (needsExplicitToolchain) {
