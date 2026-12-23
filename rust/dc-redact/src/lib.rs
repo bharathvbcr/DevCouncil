@@ -1349,6 +1349,10 @@ type ContextSpanFn = fn(&str, &dyn Fn(usize) -> bool, ScanOptions) -> Vec<std::o
 
 struct ContextPattern {
     name: &'static str,
+    /// What a line must hold for `spans` to find anything on it. A necessary
+    /// condition, never a sufficient one: it may let a line through that has no
+    /// match, and must not turn one away that has.
+    possible: fn(LineBytes) -> bool,
     /// Bytes of a match the redaction keeps visible.
     keep: usize,
     spans: ContextSpanFn,
@@ -1360,66 +1364,89 @@ const CONTEXT_PATTERNS: &[ContextPattern] = &[
     ContextPattern {
         name: "private key block",
         keep: "-----BEGIN".len(),
+        possible: |line| line.has(b"-"),
         spans: pem_partial_block_spans,
     },
     ContextPattern {
         name: "json web token",
         keep: 3,
+        possible: |line| line.has(b"."),
         spans: jwt_spans,
     },
     ContextPattern {
         name: "discord bot token",
         keep: 0,
+        possible: |line| line.has(b".") && line.has_digit(),
         spans: discord_bot_token_spans,
     },
     ContextPattern {
         name: "telegram bot token",
         keep: 0,
+        possible: |line| line.has(b":") && line.has_digit(),
         spans: telegram_bot_token_spans,
     },
     ContextPattern {
         name: "http authorization credential",
         keep: 0,
+        possible: |line| {
+            line.has(b" \t")
+                && (line.spells(b"bearer")
+                    || line.spells(b"token")
+                    || line.spells(b"basic")
+                    || line.spells(b"negotiate")
+                    || line.spells(b"digest")
+                    || (line.has(b"4") && line.spells(b"hmac")))
+        },
         spans: auth_scheme_spans,
     },
     ContextPattern {
         name: "http cookie credential",
         keep: 0,
+        possible: |line| line.has(b":") && line.spells(b"cookie"),
         spans: cookie_header_spans,
     },
     ContextPattern {
         name: "http auth header",
         keep: 0,
+        possible: |line| {
+            line.has(b"-") && line.has(b":=") && (line.spells(b"token") || line.spells(b"apikey"))
+        },
         spans: auth_header_spans,
     },
     ContextPattern {
         name: "password in a url",
         keep: 0,
+        possible: |line| line.has(b":") && line.has(b"/") && line.has(b"@"),
         spans: url_password_spans,
     },
     ContextPattern {
         name: "gitlab incoming email token",
         keep: 0,
+        possible: |line| line.has(b"+") && line.has(b"@"),
         spans: gitlab_incoming_email_spans,
     },
     ContextPattern {
         name: "password on a command line",
         keep: 0,
+        possible: |line| line.has_whitespace() && (line.has(b"-") || line.spells(b"password")),
         spans: cli_password_spans,
     },
     ContextPattern {
         name: "http authorization header",
         keep: 0,
+        possible: |_| true,
         spans: strict_authorization_header_spans,
     },
     ContextPattern {
         name: "http cookie header",
         keep: 0,
+        possible: |_| true,
         spans: strict_cookie_header_spans,
     },
     ContextPattern {
         name: "credential assigned to a named key",
         keep: 0,
+        possible: |line| line.has(b":="),
         spans: assignment_spans,
     },
 ];
@@ -2448,16 +2475,129 @@ fn detections_at<'a>(
     boundary: &'a dyn Fn(usize) -> bool,
     options: ScanOptions,
 ) -> impl Iterator<Item = (&'static str, std::ops::Range<usize>, usize)> + 'a {
-    let prefixed = SECRET_PATTERNS.iter().flat_map(move |p| {
-        p.spans(line, boundary)
-            .map(move |s| (p.name, s, p.prefix.len()))
-    });
-    let contextual = CONTEXT_PATTERNS.iter().flat_map(move |p| {
-        (p.spans)(line, boundary, options)
-            .into_iter()
-            .map(move |s| (p.name, s, p.keep))
-    });
+    let present = prefixes_on(line);
+    let prefixed = SECRET_PATTERNS
+        .iter()
+        .enumerate()
+        .filter(move |(i, _)| present[i / 64] >> (i % 64) & 1 == 1)
+        .flat_map(move |(_, p)| {
+            p.spans(line, boundary)
+                .map(move |s| (p.name, s, p.prefix.len()))
+        });
+    let bytes = LineBytes::of(line);
+    let contextual = CONTEXT_PATTERNS
+        .iter()
+        .filter(move |p| (p.possible)(bytes))
+        .flat_map(move |p| {
+            (p.spans)(line, boundary, options)
+                .into_iter()
+                .map(move |s| (p.name, s, p.keep))
+        });
     prefixed.chain(contextual)
+}
+
+/// One bit per entry of [`SECRET_PATTERNS`].
+type PatternSet = [u64; SECRET_PATTERNS.len().div_ceil(64)];
+
+/// The two bytes every prefix opens with, as a set of all 65,536 pairs. PEM
+/// labels are read in any case, but their pair is two dashes.
+static PREFIX_PAIRS: [u64; 1024] = {
+    let mut set = [0u64; 1024];
+    let mut i = 0;
+    while i < SECRET_PATTERNS.len() {
+        let prefix = SECRET_PATTERNS[i].prefix.as_bytes();
+        let pair = (prefix[0] as usize) << 8 | prefix[1] as usize;
+        set[pair / 64] |= 1 << (pair % 64);
+        i += 1;
+    }
+    set
+};
+
+/// The patterns whose prefix opens with each byte.
+static PREFIXES_BY_BYTE: [PatternSet; 256] = {
+    let mut sets = [[0; SECRET_PATTERNS.len().div_ceil(64)]; 256];
+    let mut i = 0;
+    while i < SECRET_PATTERNS.len() {
+        let first = SECRET_PATTERNS[i].prefix.as_bytes()[0] as usize;
+        sets[first][i / 64] |= 1 << (i % 64);
+        i += 1;
+    }
+    sets
+};
+
+/// The patterns whose prefix occurs anywhere on `line`.
+///
+/// Almost every line holds none, and searching for each prefix in turn cost a
+/// searcher per pattern per line. One pass over the byte pairs finds the few
+/// positions where any prefix could begin, and only those are compared.
+fn prefixes_on(line: &str) -> PatternSet {
+    let bytes = line.as_bytes();
+    let mut present: PatternSet = [0; SECRET_PATTERNS.len().div_ceil(64)];
+    for (at, pair) in bytes.windows(2).enumerate() {
+        let key = usize::from(pair[0]) << 8 | usize::from(pair[1]);
+        if PREFIX_PAIRS[key / 64] >> (key % 64) & 1 == 0 {
+            continue;
+        }
+        let rest = &bytes[at..];
+        for (word, candidates) in PREFIXES_BY_BYTE[usize::from(pair[0])].iter().enumerate() {
+            // A pattern already found is not looked for again, so a line that
+            // repeats one prefix costs one comparison of it.
+            let mut left = candidates & !present[word];
+            while left != 0 {
+                let bit = left.trailing_zeros() as usize;
+                left &= left - 1;
+                let prefix = SECRET_PATTERNS[word * 64 + bit].prefix.as_bytes();
+                if rest.len() >= prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(prefix) {
+                    present[word] |= 1 << bit;
+                }
+            }
+        }
+    }
+    present
+}
+
+/// Which bytes a line holds, for [`ContextPattern::possible`].
+#[derive(Clone, Copy)]
+struct LineBytes {
+    /// One bit per ASCII byte.
+    ascii: u128,
+    /// Whether any byte is outside ASCII.
+    other: bool,
+}
+
+impl LineBytes {
+    fn of(line: &str) -> Self {
+        let mut ascii = 0u128;
+        let mut other = false;
+        for &byte in line.as_bytes() {
+            other |= byte >= 0x80;
+            ascii |= 1 << (byte & 0x7f);
+        }
+        // A byte outside ASCII also set the bit of its low half. That only
+        // ever claims a byte the line lacks, which is the safe direction.
+        LineBytes { ascii, other }
+    }
+
+    /// Whether the line may hold one of `bytes`.
+    fn has(self, bytes: &[u8]) -> bool {
+        bytes.iter().any(|&byte| self.ascii >> byte & 1 == 1)
+    }
+
+    fn has_digit(self) -> bool {
+        self.has(b"0123456789")
+    }
+
+    /// Whether the line may hold a character `str::split_whitespace` splits on.
+    fn has_whitespace(self) -> bool {
+        self.other || self.has(b" \t\n\x0b\x0c\r")
+    }
+
+    /// Whether every letter of `word` is on the line in some case, in any
+    /// order: without them the word is not there either.
+    fn spells(self, word: &[u8]) -> bool {
+        word.iter()
+            .all(|&letter| self.has(&[letter.to_ascii_lowercase(), letter.to_ascii_uppercase()]))
+    }
 }
 
 /// Maximum trailing base64url header window inspected first in
@@ -8336,5 +8476,186 @@ mod redaction_tests {
                 full.spans > 0
             );
         }
+    }
+}
+
+/// [`detections_at`] passes over the patterns a line cannot match. These hold it
+/// to running every pattern on every line, which is what it did before.
+#[cfg(test)]
+mod prefilter_tests {
+    use super::*;
+
+    type Found = Vec<(&'static str, std::ops::Range<usize>, usize)>;
+
+    fn unfiltered(line: &str, boundary: &dyn Fn(usize) -> bool, options: ScanOptions) -> Found {
+        let mut found = Vec::new();
+        for pattern in SECRET_PATTERNS {
+            for span in pattern.spans(line, boundary) {
+                found.push((pattern.name, span, pattern.prefix.len()));
+            }
+        }
+        for pattern in CONTEXT_PATTERNS {
+            for span in (pattern.spans)(line, boundary, options) {
+                found.push((pattern.name, span, pattern.keep));
+            }
+        }
+        found
+    }
+
+    /// How many detections `line` has, having checked both ways agree on them.
+    fn check(line: &str) -> usize {
+        let mut detected = 0;
+        for mode in [RedactionMode::HighConfidence, RedactionMode::StrictEgress] {
+            for templates in [
+                TemplatePolicy::DollarBraceOnly,
+                TemplatePolicy::AllowDoubleBrace,
+            ] {
+                let options = ScanOptions::new().with_mode(mode).with_templates(templates);
+                for everywhere in [false, true] {
+                    let boundary = |_: usize| everywhere;
+                    let want = unfiltered(line, &boundary, options);
+                    let got: Found = detections_at(line, &boundary, options).collect();
+                    assert_eq!(got, want, "{line:?} {options:?} {everywhere}");
+                    detected += got.len();
+                }
+            }
+        }
+        detected
+    }
+
+    #[test]
+    fn the_golden_corpus_and_this_source_detect_the_same_filtered_or_not() {
+        let mut detected = 0;
+        for text in [
+            include_str!("../tests/corpus_golden.tsv"),
+            include_str!("lib.rs"),
+            include_str!("contextual.rs"),
+        ] {
+            for line in text.lines() {
+                detected += check(line);
+            }
+        }
+        assert!(detected > 1_000, "only {detected} detections were compared");
+    }
+
+    /// Lines assembled from every prefix, every word and separator a detector
+    /// looks for, and filler, so each detector is met with its anchors present,
+    /// missing by one, in either case, and beside characters outside ASCII.
+    #[test]
+    fn assembled_lines_detect_the_same_filtered_or_not() {
+        const PIECES: &[&str] = &[
+            "bearer",
+            "Token",
+            "basic",
+            "Negotiate",
+            "digest",
+            "AWS4-HMAC-SHA256",
+            "response=",
+            "signature=",
+            "Cookie",
+            "set-cookie",
+            "session",
+            "private-token",
+            "X-API-Key",
+            "x-auth-token",
+            "x-access-token",
+            "authorization",
+            "incoming+",
+            "-issue",
+            "proj-12-",
+            "@host",
+            "://",
+            "user:pa55w0rdLong",
+            "mysql",
+            "curl",
+            "docker",
+            "login",
+            "sshpass",
+            "machine",
+            "password",
+            "passwd",
+            "--password",
+            "--passphrase",
+            "-p",
+            "-u",
+            "--user=",
+            "api_key",
+            "secret",
+            "dbPassword",
+            ":",
+            ":=",
+            "=",
+            " = ",
+            ": ",
+            "\"",
+            "'",
+            "`",
+            " ",
+            "\t",
+            "\u{b}",
+            "\r",
+            "\u{a0}",
+            "\u{2003}",
+            "\u{85}",
+            "é",
+            "${X}",
+            "{{x}}",
+            ".",
+            "/",
+            "+",
+            "-",
+            "_",
+            "%2D",
+            "\\u002d",
+            "PRIVATE KEY-----",
+            " RSA private key-----",
+            "… (12 chars)",
+            "-----begin",
+            "dXNlcjpwYXNzd29yZA==",
+            "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0",
+            "0123456789",
+            "123456789",
+            "abcdef0123456789abcdef0123456789",
+            "hunter2hunter2",
+            "MTIzNDU2Nzg5MDEyMzQ1Njc4",
+            "GabcD1",
+            "AbCdEfGhIjKlMnOpQrStUvWxYz012345678",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "x",
+            "Z",
+            "7",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        let mut detected = 0;
+        for round in 0..40_000 {
+            let mut line = String::new();
+            for _ in 0..2 + random(7) {
+                let piece = match random(4) {
+                    0 => SECRET_PATTERNS[random(SECRET_PATTERNS.len())].prefix,
+                    _ => PIECES[random(PIECES.len())],
+                };
+                match random(8) {
+                    0 => line.push_str(&piece.to_ascii_uppercase()),
+                    1 => line.push_str(&piece.to_ascii_lowercase()),
+                    _ => line.push_str(piece),
+                }
+            }
+            // Every prefix with a long body, whatever the assembly drew.
+            if let Some(pattern) = SECRET_PATTERNS.get(round) {
+                line = format!("{}{}", pattern.prefix, "A1b2C3d4".repeat(6));
+            }
+            detected += check(&line);
+        }
+        assert!(
+            detected > 10_000,
+            "only {detected} detections were compared"
+        );
     }
 }
