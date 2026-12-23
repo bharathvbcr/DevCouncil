@@ -2728,16 +2728,21 @@ pub struct WriteBreakdown {
     pub digests: f64,
     /// `generation_coverage_gaps`, including the carry-forward scan.
     pub gaps: f64,
+    /// The four architecture tables (`generation_layers`, `generation_subsystems`,
+    /// `generation_file_subsystems`, `generation_subsystem_edges`), whether
+    /// carried from the previous generation or derived and inserted.
+    pub architecture: f64,
     /// `generation_dead_symbols`.
     pub dead: f64,
     /// `build_history` and the aggregate queries it is computed from.
     pub history: f64,
-    /// `tx.commit()` -- the durability the whole write is waiting for.
+    /// `tx.commit()` -- the durability the whole write is waiting for -- and the
+    /// second commit that records the search-index watermark after it.
     pub commit: f64,
-    /// Everything the thirteen spans above do not bracket, as a residual.
+    /// Everything the fourteen spans above do not bracket, as a residual.
     ///
     /// Set once by [`Self::attribute_residual`] at the end of the write, as
-    /// `total - (the thirteen named spans)`, so the split adds up to the write by
+    /// `total - (the fourteen named spans)`, so the split adds up to the write by
     /// construction rather than by anyone remembering to bracket a new
     /// statement.
     ///
@@ -2781,6 +2786,7 @@ impl WriteBreakdown {
             unresolved,
             digests,
             gaps,
+            architecture,
             dead,
             history,
             commit,
@@ -2797,6 +2803,7 @@ impl WriteBreakdown {
             ("unresolved", unresolved),
             ("digests", digests),
             ("gaps", gaps),
+            ("architecture", architecture),
             ("dead", dead),
             ("history", history),
             ("commit", commit),
@@ -2804,7 +2811,7 @@ impl WriteBreakdown {
         ]
     }
 
-    /// The thirteen bracketed spans, without the residual.
+    /// The fourteen bracketed spans, without the residual.
     ///
     /// Separate from [`Self::parts`] because the residual is *defined* as the
     /// total minus this, and a sum that included it would define `other` in
