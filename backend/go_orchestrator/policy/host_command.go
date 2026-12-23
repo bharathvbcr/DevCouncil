@@ -78,6 +78,9 @@ var hostShapes = []hostShape{
 	{treeRestoreShape, "read-tree --reset -u <turn-checkpoint>", dc.OpWrite},
 	{"stash", "stash create", dc.OpWrite},
 	{"stash", "stash push [ -u ] [ --keep-index ] [ -m <text> ] [ -- :(literal)<file>... ]", dc.OpWrite},
+	// Of what is staged, all of it: beside --staged git takes a path for the
+	// files it cleans up and not for what it saves.
+	{"stash", "stash push --staged -m <text>", dc.OpWrite},
 	{"stash", "stash apply [ --index ] <oid>", dc.OpWrite},
 	{"stash", "stash { pop | drop } <stash-entry>", dc.OpWrite},
 	// Every entry at once, for every worktree. The line names the newest entry
