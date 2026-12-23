@@ -12,16 +12,19 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 const (
 	maxGitMetadataBytes      = 4096
 	maxRelocationClimbDepth  = 4
-	worktreeRepairTimeout    = 10 * time.Second
 	minRelativePathsGitMajor = 2
 	minRelativePathsGitMinor = 48
 )
+
+// worktreeRepairTimeout bounds one repair of a relocated worktree.
+var worktreeRepairTimeout = 10 * time.Second
 
 var (
 	gitRelativePathsOnce sync.Once
@@ -69,11 +72,14 @@ func gitSupportsRelativeWorktreePaths() bool {
 	gitRelativePathsOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		out, err := exec.CommandContext(ctx, "git", "--version").Output()
-		if err != nil {
+		cmd := exec.CommandContext(ctx, "git", "--version")
+		proc.ConfigureGroup(cmd)
+		out := &proc.CappedBuffer{Limit: maxGitMetadataBytes}
+		cmd.Stdout = out
+		if err, timedOut := proc.RunBounded(ctx, cmd.Run); err != nil || timedOut || out.Overflowed() {
 			return
 		}
-		maj, min, _, ok := parseGitVersion(string(out))
+		maj, min, _, ok := parseGitVersion(out.String())
 		if ok && versionSupportsRelativeWorktreePaths(maj, min) {
 			gitRelativePathsOK = true
 		}
@@ -453,6 +459,7 @@ func tryRepairRelocatedWorktree(candPath, knownCommonDir string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), worktreeRepairTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
+	proc.ConfigureGroup(cmd)
 	emptyCfg := "/dev/null"
 	if runtime.GOOS == "windows" {
 		emptyCfg = "NUL"
@@ -462,10 +469,8 @@ func tryRepairRelocatedWorktree(candPath, knownCommonDir string) bool {
 		"GIT_CONFIG_GLOBAL="+emptyCfg,
 		"GIT_TERMINAL_PROMPT=0",
 	)
-	if err := cmd.Run(); err != nil {
-		return false
-	}
-	return true
+	err, timedOut := proc.RunBounded(ctx, cmd.Run)
+	return err == nil && !timedOut
 }
 
 // isRegisteredMember enforces bidirectional verification between the common Git

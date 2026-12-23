@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 // This file is the one reading of an enterprise's or a task's forbidden list for
@@ -37,6 +38,11 @@ const (
 // hostFolderCap is how many entries of a folder are searched before it is
 // refused as too large.
 var hostFolderCap = 1_000_000
+
+// hostTreeOutputCap is how many bytes of changed file names are read before the
+// change is refused as too large: a list that was cut short is not judged. It
+// is about a million paths, many more than hostRequestTimeout leaves time for.
+var hostTreeOutputCap = 64 << 20
 
 // hostPathListed is the first refusal the enterprise's or the task's list has
 // for path, if any.
@@ -79,18 +85,23 @@ func (g FileGate) evaluateHostTree(path HostPath, task *dc.Task, taskID string) 
 	// Submodules are named, not looked into.
 	cmd := exec.CommandContext(ctx, "git", "-C", g.Root, "-c", "core.fsmonitor=false",
 		"diff-index", "-z", "--name-only", "--no-renames", "--ignore-submodules=dirty", path.Path, "--")
+	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = time.Second
 	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(pair string) bool {
 		return strings.HasPrefix(pair, "GIT_")
 	}), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
-	out, err := cmd.Output()
+	out := &proc.CappedBuffer{Limit: hostTreeOutputCap}
+	cmd.Stdout = out
+	err, timedOut := proc.RunBounded(ctx, cmd.Run)
 	switch {
-	case ctx.Err() != nil:
+	case timedOut || ctx.Err() != nil:
 		return unchecked("it took longer than " + hostRequestTimeout.String())
 	case err != nil:
 		return unchecked("git could not list them")
+	case out.Overflowed():
+		return unchecked("there are too many of them")
 	}
-	for name := range strings.SplitSeq(strings.TrimSuffix(string(out), "\x00"), "\x00") {
+	for name := range strings.SplitSeq(strings.TrimSuffix(out.String(), "\x00"), "\x00") {
 		if name == "" {
 			continue
 		}

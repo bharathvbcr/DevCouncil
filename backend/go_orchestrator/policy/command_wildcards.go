@@ -2,7 +2,6 @@ package policy
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -17,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/fnmatch"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 // A command that writes, restores or deletes files is judged by the paths it
@@ -38,9 +38,12 @@ const (
 	// wildcardTimeout bounds asking git what broad patterns reach, for all the
 	// commands of one line together: a line can hold thousands.
 	wildcardTimeout = 3 * time.Second
-	// maxWildcardOutput bounds what is read of its answer: over 100,000 paths.
-	maxWildcardOutput = 32 << 20
+	// maxWildcardComplaint bounds what is kept of its error text.
+	maxWildcardComplaint = 64 << 10
 )
+
+// maxWildcardOutput bounds what is read of git's answer: over 100,000 paths.
+var maxWildcardOutput int64 = 32 << 20
 
 const nameTheFiles = " Name the files instead of using a pattern."
 
@@ -528,43 +531,64 @@ func (q gitQuestion) list(extra ...string) (rule RuleID, reason string, answered
 	began := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), *q.time)
 	defer func() { cancel(); *q.time -= time.Since(began) }()
-	cmd := exec.CommandContext(ctx, "git", argv...)
+	// Stopping git early is not the deadline, which RunBounded watches.
+	running, stop := context.WithCancel(ctx)
+	defer stop()
+	cmd := exec.CommandContext(running, "git", argv...)
+	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = time.Second
 	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(pair string) bool {
 		return strings.HasPrefix(pair, "GIT_")
 	}), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
-	var complaint bytes.Buffer
-	cmd.Stderr = &complaint
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		return unchecked(err.Error())
-	}
-	if err := cmd.Start(); err != nil {
-		return unchecked(err.Error())
-	}
-	bounded := &io.LimitedReader{R: out, N: maxWildcardOutput}
-	paths := bufio.NewReader(bounded)
+	complaint := &proc.CappedBuffer{Limit: maxWildcardComplaint}
+	cmd.Stderr = complaint
 	// Whether an operand names a folder of secrets is asked once, not per file.
 	namesSecretFolder := sync.OnceValue(q.namesSecretFolder)
-	for {
-		name, readErr := paths.ReadString(0)
-		if readErr != nil {
-			break
+	// Set by the call below, and read only when it has returned in time.
+	var secret string
+	var truncated bool
+	var failed error
+	// Reading is inside the bound: a program git started can hold the pipe open
+	// after git is gone.
+	err, timedOut := proc.RunBounded(ctx, func() error {
+		out, err := cmd.StdoutPipe()
+		if err != nil {
+			failed = err
+			return nil
 		}
-		name = strings.TrimSuffix(name, "\x00")
-		if holdsCredentials(name, namesSecretFolder) {
-			cancel()
-			_ = cmd.Wait() // stopped on purpose: the answer is already known
-			return RuleSecretPath, q.named() + " reaches `" + name + "`, which may hold credentials. " +
-				"List the paths you want without that one, such as `git " + q.sub + " -- <folder>`.", true
+		if err := cmd.Start(); err != nil {
+			failed = err
+			return nil
 		}
-	}
-	truncated := bounded.N <= 0
-	if truncated {
-		cancel()
-	}
-	err = cmd.Wait()
+		bounded := &io.LimitedReader{R: out, N: maxWildcardOutput}
+		paths := bufio.NewReader(bounded)
+		for {
+			name, readErr := paths.ReadString(0)
+			if readErr != nil {
+				break
+			}
+			name = strings.TrimSuffix(name, "\x00")
+			if holdsCredentials(name, namesSecretFolder) {
+				secret = name
+				stop()
+				_ = cmd.Wait() // stopped on purpose: the answer is already known
+				return nil
+			}
+		}
+		truncated = bounded.N <= 0
+		if truncated {
+			stop()
+		}
+		return cmd.Wait()
+	})
 	switch {
+	case timedOut:
+		return unchecked("git took longer than " + wildcardTimeout.String())
+	case failed != nil:
+		return unchecked(failed.Error())
+	case secret != "":
+		return RuleSecretPath, q.named() + " reaches `" + secret + "`, which may hold credentials. " +
+			"List the paths you want without that one, such as `git " + q.sub + " -- <folder>`.", true
 	case truncated:
 		return unchecked("it reaches too many files")
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
