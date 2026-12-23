@@ -260,6 +260,11 @@ required-features = ["parse"]
 name = "v47_symbols_and_ledger_templates"
 required-features = ["parse"]
 
+# v47: edges and literal sites on the symbol dictionary.
+[[test]]
+name = "v47_edges_and_literals"
+required-features = ["parse"]
+
 [[test]]
 name = "streaming_sidecar_parity"
 required-features = ["parse"]
