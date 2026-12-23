@@ -126,7 +126,8 @@ func TestHostShapes(t *testing.T) {
 		{"stash", []string{"stash", "apply", "--index", hostOID}},
 		{"stash", []string{"stash", "pop", "stash@{0}"}},
 		{"stash", []string{"stash", "drop", "stash@{12}"}},
-		{"stash clear", []string{"stash", "clear"}},
+		{"stash clear", []string{"update-ref", "-d", "refs/stash", hostOID}},
+		{"stash clear", []string{"update-ref", "-d", "refs/stash", strings.Repeat("a", 64)}},
 		{"stash store", []string{"stash", "store", "-m", "On main: it's $(half) done", hostOID}},
 		{"stash store", []string{"stash", "store", "-m", "--quiet", hostOID}},
 		{"stash store", []string{"stash", "store", "-m", "", strings.Repeat("a", 64)}},
@@ -262,6 +263,37 @@ func TestHostShapesRefuseTheirNeighbours(t *testing.T) {
 		{"worktree", "repair", outside, "relative/path"},
 		{"worktree", "rep"},
 		{"worktree", "prune"},
+		{"update-ref", "-d", "refs/stash"},
+		{"update-ref", "-d", "refs/stash", ""},
+		{"update-ref", "-d", "refs/stash", strings.Repeat("0", 40)},
+		{"update-ref", "-d", "refs/stash", strings.Repeat("0", 64)},
+		{"update-ref", "-d", "refs/stash", hostOID[:12]},
+		{"update-ref", "-d", "refs/stash", hostOID[:39]},
+		{"update-ref", "-d", "refs/stash", hostOID + "0"},
+		{"update-ref", "-d", "refs/stash", strings.Repeat("A", 40)},
+		{"update-ref", "-d", "refs/stash", hostOID + "^1"},
+		{"update-ref", "-d", "refs/stash", " " + hostOID},
+		{"update-ref", "-d", "refs/stash", "stash@{0}"},
+		{"update-ref", "-d", "refs/stash", "refs/stash"},
+		{"update-ref", "-d", "refs/stash", "HEAD"},
+		{"update-ref", "-d", "refs/stash", hostOID, hostOID},
+		{"update-ref", "-d", "refs/stash", "--", hostOID},
+		{"update-ref", "-d", "--", "refs/stash", hostOID},
+		{"update-ref", "-d", "--no-deref", "refs/stash", hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/stash", hostOID},
+		{"update-ref", "-d", "-m", "x", "refs/stash", hostOID},
+		{"update-ref", "-d", "stash", hostOID},
+		{"update-ref", "-d", "refs/Stash", hostOID},
+		{"update-ref", "-d", "refs/stash/x", hostOID},
+		{"update-ref", "-d", "refs//stash", hostOID},
+		{"update-ref", "-d", "refs/heads/main", hostOID},
+		{"update-ref", "-d", "refs/heads/stash", hostOID},
+		{"update-ref", "-d", "refs/tags/v1", hostOID},
+		{"update-ref", "-d", "refs/remotes/origin/main", hostOID},
+		{"update-ref", "-d", "HEAD", hostOID},
+		{"update-ref", "-D", "refs/stash", hostOID},
+		{"update-ref", "refs/stash", strings.Repeat("0", 40), hostOID},
+		{"stash", "clear"},
 		{"stash", "clear", "stash@{0}"},
 		{"stash", "clear", "--"},
 		{"stash", "clear", "-q"},
@@ -497,6 +529,10 @@ func TestHostShapesRefuseTheirNeighbours(t *testing.T) {
 		{"--git-dir", outside, "worktree", "repair"},
 		{"--work-tree=x", "worktree", "move", outside, outside + "2"},
 		{"--no-pager", "stash", "clear"},
+		{"-c", "core.fsync=reference", "update-ref", "-d", "refs/stash", hostOID},
+		{"-C", outside, "update-ref", "-d", "refs/stash", hostOID},
+		{"--git-dir=x", "update-ref", "-d", "refs/stash", hostOID},
+		{"--no-pager", "update-ref", "-d", "refs/stash", hostOID},
 		{"-c", "core.hooksPath=/dev/null", "stash", "store", "-m", "x", hostOID},
 		{"-C", outside, "stash", "store", "-m", "x", hostOID},
 		{"--git-dir=x", "stash", "store", "-m", "x", hostOID},
@@ -518,6 +554,7 @@ func TestHostShapesRefuseTheirNeighbours(t *testing.T) {
 		{"env", "git", "stash", "create"}, {"GIT_DIR=x", "git", "stash", "create"}, {"Git", "stash", "create"},
 		{"GIT_DIR=x", "git", "stash", "clear"}, {"GIT_COMMON_DIR=x", "git", "worktree", "repair"}, {"env", "GIT_DIR=x", "git", "stash", "clear"},
 		{"/usr/bin/git", "stash", "clear"}, {"git.exe", "stash", "clear"}, {"sh", "-c", "git stash clear"},
+		{"GIT_DIR=x", "git", "update-ref", "-d", "refs/stash", hostOID}, {"git.exe", "update-ref", "-d", "refs/stash", hostOID},
 		{"GIT_DIR=x", "git", "stash", "store", "-m", "x", hostOID}, {"env", "git", "stash", "store", "-m", "x", hostOID},
 		{"/usr/bin/git", "stash", "store", "-m", "x", hostOID}, {"git.exe", "stash", "store", "-m", "x", hostOID}} {
 		if shape, _, ok := matchHostCommand(argv); ok {
@@ -871,7 +908,7 @@ func TestALineAroundAMarkedCommandIsNotThatCommand(t *testing.T) {
 	r := newVerifyRepo(t)
 	gate := CommandGate{HardRules: true, Root: r.main}
 	for _, argv := range [][]string{
-		{"git", "stash", "clear"},
+		{"git", "update-ref", "-d", "refs/stash", hostOID},
 		{"git", "stash", "store", "-m", "x", hostOID},
 		{"git", "worktree", "repair"},
 		{"git", "worktree", "move", r.linked, r.linked + "2"},
@@ -907,6 +944,42 @@ func TestALineAroundAMarkedCommandIsNotThatCommand(t *testing.T) {
 		d := gate.EvaluateCommand(line, hostTask())
 		if d.Severity != Hard || !HostCommandMayWaive(d.Rule) {
 			t.Errorf("%q with no mark: %+v, want a hard refusal a shape may stand in for", line, d)
+		}
+	}
+}
+
+// The table lets a host delete the stash ref because the line names what the ref
+// must hold: git compares it under the lock of the ref. An id of zeros compares
+// nothing, which is why the table refuses it.
+func TestADeleteThatNamesAnIDIsOnlyDoneWhileItIsThere(t *testing.T) {
+	r := newVerifyRepo(t)
+	run := func(args ...string) (string, error) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = r.main
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+		text, err := cmd.Output()
+		return strings.TrimSpace(string(text)), err
+	}
+	head, err := run("rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ref = "refs/keep/one"
+	for _, tt := range []struct {
+		id      string
+		deletes bool
+	}{
+		{hostOID, false},
+		{head, true},
+		{strings.Repeat("0", 40), true},
+	} {
+		if _, err := run("update-ref", ref, head); err != nil {
+			t.Fatal(err)
+		}
+		_, err := run("update-ref", "-d", ref, tt.id)
+		_, missing := run("rev-parse", "--verify", "--quiet", ref)
+		if (err == nil) != tt.deletes || (missing != nil) != tt.deletes {
+			t.Errorf("a delete that names %s: %v, gone: %v, want it done: %v", tt.id, err, missing != nil, tt.deletes)
 		}
 	}
 }

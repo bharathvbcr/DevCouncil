@@ -79,9 +79,11 @@ var hostShapes = []hostShape{
 	{"stash", "stash push [ -u ] [ --keep-index ] [ -m <text> ] [ -- :(literal)<file>... ]", dc.OpWrite},
 	{"stash", "stash apply [ --index ] <oid>", dc.OpWrite},
 	{"stash", "stash { pop | drop } <stash-entry>", dc.OpWrite},
-	// Every entry at once, for every worktree. Asking first and keeping a copy
-	// are the host's to do: the line says nothing about either.
-	{"stash clear", "stash clear", dc.OpDelete},
+	// Every entry at once, for every worktree. The line names the newest entry
+	// the host saw, and git deletes nothing when another one is on top by then.
+	// Asking first and keeping a copy are the host's to do: the line says
+	// nothing about either.
+	{"stash clear", "update-ref -d refs/stash <existing-oid>", dc.OpDelete},
 	// Puts a saved entry on the list and changes no other. Git takes a merge or
 	// an annotated tag for an entry as well, and an id does not say which it is:
 	// a host names only commits it finds in its own copy.
@@ -316,9 +318,11 @@ type hostSlot struct {
 
 // hostSlots checks each value itself. A host sends values it has already
 // checked, and this does not rely on that: every kind that stands where git
-// could read an option refuses a leading dash.
+// could read an option refuses a leading dash. An existing-oid is not all zeros,
+// which git reads as no id: a delete with it asks nothing about the ref.
 var hostSlots = map[string]hostSlot{
 	"oid":                {valid: isObjectID},
+	"existing-oid":       {valid: func(s string) bool { return isObjectID(s) && strings.Trim(s, "0") != "" }},
 	"rev":                {valid: func(s string) bool { return isObjectID(s) || isRefName(s) }},
 	"branch":             {valid: isRefName},
 	"unprotected-branch": {valid: isUnprotectedBranch},
