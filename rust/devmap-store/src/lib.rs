@@ -46,29 +46,30 @@ pub use csr::{
     IncrementalDigestEngine, CSR_FLAG_HASH_INDICES, DC_GRAPH_MAGIC, DC_GRAPH_VERSION,
 };
 pub use db::{
-    checked_min_confidence, current_git_head, resolve_base_branch_head_shas,
-    resolver_snapshot_sidecar_path, AskFtsCandidate, AskFtsOptions, AskFtsPage, BuildHistoryRow,
-    CallersPage, CypherEdgeRow, CypherNodeRow, DeadFilter, DeadPage, DeltaGenerationPersist,
-    DeltaResolverPatchPersist, FileEdges, FileSymbolsPage, GenerationKindStats, GenerationSidecars,
-    GenerationWriteOpts, InlineSuppressionRead, KeywordNarrowing, LiteralPage,
+    checked_min_confidence, current_git_head, remove_resolver_state_sidecar_files,
+    resolve_base_branch_head_shas, resolver_snapshot_sidecar_path, resolver_state_sidecar_path,
+    AskFtsCandidate, AskFtsOptions, AskFtsPage, BuildHistoryRow, CallersPage, CypherEdgeRow,
+    CypherNodeRow, DeadFilter, DeadPage, DeltaGenerationPersist, FileEdges, FileSymbolsPage,
+    GenerationKindStats, GenerationSidecars, GenerationWriteOpts, InlineSuppressionRead, KeywordNarrowing, LiteralPage,
     MissingDeclaredIndexes, MultiFileSymbolsPage, PageSizeConversion, PendingClaim,
     PendingEnqueueReport, PendingReconcile, PendingSupersede, PendingWatermark,
     PersistFastPathStats, PrecomputedIntelMeta, QuerySourceFreshness, ReaderMemory, ResolverStamp,
     SearchNarrowing, SearchPage, SourceTreeDelta, Store, StoreHealthSummary, StoreStatus,
     StoredEdge, StoredFile, StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite,
     StoredRouteSiteScan, StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol,
-    StoredSymbolDefinition, StreamedDeltaFileState, TempBlobFile, UnresolvedSiteRow,
-    UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome, WalCheckpointMode,
-    WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockHeld, WriterLockWait,
-    DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON,
-    RESOLVER_SNAPSHOT_SIDECAR_NAME, UNAVAILABLE_HEAD,
+    StoredSymbolDefinition, StreamedDeltaFileState, TempBlobFile, TempResolverStateFile,
+    UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome,
+    WalCheckpointMode, WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockHeld,
+    WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, RESOLVER_SNAPSHOT_SIDECAR_NAME,
+    RESOLVER_STATE_SIDECAR_NAME, UNAVAILABLE_HEAD,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use db::{count_query_reads, QueryReadCounts};
 #[cfg(feature = "parse")]
 pub use db::{
-    encode_resolver_snapshot_zst, encode_resolver_snapshot_zst_to_temp_file, encode_seam_state_zst,
-    serialize_delta_limits_json, serialize_delta_usage_json, store_names_its_resolver_snapshot,
+    release_freed_heap_pages, serialize_delta_limits_json, serialize_delta_usage_json, store_names_its_resolver_state,
+    write_exported_shards_to_temp_file, write_indexed_resolver_state_to_temp_file,
+    SqliteResolverShardStore,
 };
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{

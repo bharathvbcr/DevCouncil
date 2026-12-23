@@ -199,11 +199,17 @@ impl Resolver {
 
     /// Number of indexed files currently tracked by this resolver.
     pub fn indexed_file_count(&self) -> usize {
+        if let Some(rt) = self.lazy_runtime.as_ref() {
+            return rt.file_cache.known_file_count();
+        }
         self.file_symbols.as_untracked().len()
     }
 
     /// Returns `true` if `path` is currently present in the indexed file set.
     pub fn has_indexed_file(&self, path: &str) -> bool {
+        if let Some(rt) = self.lazy_runtime.as_ref() {
+            return rt.file_cache.contains_known_file(path);
+        }
         self.file_symbols.as_untracked().contains_key(path)
     }
 
@@ -215,10 +221,25 @@ impl Resolver {
     /// Helper for tests: return all current bucket fingerprints as a sorted map.
     #[cfg(all(test, feature = "parse"))]
     pub(super) fn bucket_fingerprints_sorted(&self) -> std::collections::BTreeMap<u64, u64> {
-        self.bucket_fingerprints
-            .iter()
-            .map(|(&k, &v)| (k, v))
-            .collect()
+        let mut merged: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        if let Some(rt) = self.lazy_runtime.as_ref() {
+            for sid in 0..super::lazy_store::BUCKET_FINGERPRINT_SHARDS {
+                if rt.hydrated_bucket_shards.contains(&sid) {
+                    continue;
+                }
+                if let Ok(Some(bytes)) = rt.store.load_bucket_shard(sid) {
+                    if let Ok(entries) = super::lazy_store::decode_bucket_shard(sid, &bytes) {
+                        for (bid, fp) in entries {
+                            merged.insert(bid, fp);
+                        }
+                    }
+                }
+            }
+        }
+        for (&k, &v) in &self.bucket_fingerprints {
+            merged.insert(k, v);
+        }
+        merged
     }
 
     /// Helper: collect mutated bucket set into a sorted `BTreeSet<u64>`.

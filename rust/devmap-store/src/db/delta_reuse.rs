@@ -38,17 +38,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "parse")]
-use std::io::{BufReader, Read, Write};
-
+use super::resolver_store::{
+    apply_indexed_resolver_patch, commit_temp_resolver_state_file, generate_resolver_state_token,
+    open_lazy_resolver, remove_resolver_state_sidecar_files, resolver_state_sidecar_path,
+    stamp_temp_resolver_state_generation, verify_indexed_resolver_sidecar,
+    write_exported_shards_to_temp_file, TempResolverStateFile,
+};
 use super::Store;
 #[cfg(feature = "parse")]
 use super::{lock_conn, refusal};
 #[cfg(feature = "parse")]
 use devmap_analyze::AnalysisStatus;
-#[cfg(feature = "parse")]
-use devmap_extract::cache::CacheKey;
-#[cfg(feature = "parse")]
-use devmap_extract::detect_language;
 #[cfg(feature = "parse")]
 use devmap_extract::intern::CorpusInterner;
 #[cfg(feature = "parse")]
@@ -62,8 +62,9 @@ use devmap_resolve::interned::{
 use devmap_resolve::model::{AccessMode, Evidence, Resolution, UnresolvedKind};
 #[cfg(feature = "parse")]
 use devmap_resolve::resolver::{
-    DeltaIndexOutcome, ResolutionBudgetUsage, ResolutionEdgesSnapshot, ResolutionMetaSnapshot,
-    ReuseBudgetReceipt, RESOLUTION_REUSE_EPOCH,
+    FileSeamEntry, ResolutionBudgetUsage, ResolutionEdgesSnapshot, ResolutionMetaSnapshot,
+    ResolverDeltaPatch, ResolverExportedShards, ReuseBudgetReceipt, SeamIndexState,
+    RESOLUTION_REUSE_EPOCH,
 };
 #[cfg(feature = "parse")]
 use devmap_resolve::{LimitPolicy, ResolutionLimits, ResolvedEdge, Resolver, UnresolvedReference};
@@ -71,23 +72,14 @@ use devmap_resolve::{LimitPolicy, ResolutionLimits, ResolvedEdge, Resolver, Unre
 use rayon::prelude::*;
 #[cfg(feature = "parse")]
 use rusqlite::{params, params_from_iter, OptionalExtension, Transaction};
-#[cfg(feature = "parse")]
-use sha2::{Digest, Sha256};
 
-/// Number of incremental edits accumulated in `delta_resolver_patches` before
-/// compacting the updated [`Resolver`] back into the local
-/// `resolver-snapshot.bin.zst` sidecar.
-pub const DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD: usize = 16;
-
-/// Local-only resolver snapshot sidecar stored beside `devmap.sqlite` (e.g.
-/// `.devcouncil/codeintel/resolver-snapshot.bin.zst`). Cloned into worktree
-/// seeds, which check it by digest, and excluded from remote cache archives.
+/// Legacy local-only resolver snapshot sidecar filename (`resolver-snapshot.bin.zst`),
+/// retained for cleanup of pre-indexed stores and cache pack exclusion. The
+/// live resolver state is `resolver-state.sqlite`, which worktree seeds clone
+/// and check by token and generation.
 pub const RESOLVER_SNAPSHOT_SIDECAR_NAME: &str = "resolver-snapshot.bin.zst";
 
-/// Resolve the local resolver snapshot sidecar path for a store at `db_path`.
-///
-/// For `.devcouncil/codeintel/devmap.sqlite`, this returns
-/// `.devcouncil/codeintel/resolver-snapshot.bin.zst`.
+/// Resolve the legacy resolver snapshot sidecar path for a store at `db_path`.
 pub fn resolver_snapshot_sidecar_path(db_path: &Path) -> Option<PathBuf> {
     let parent = db_path.parent()?;
     let parent = if parent.as_os_str().is_empty() {
@@ -98,12 +90,14 @@ pub fn resolver_snapshot_sidecar_path(db_path: &Path) -> Option<PathBuf> {
     Some(parent.join(RESOLVER_SNAPSHOT_SIDECAR_NAME))
 }
 
-/// Whether the resolver snapshot beside the store file at `db_path` is the one
-/// that store names by digest. For a store no other process has open, such as
-/// one staged for a seed; a store that cannot be read names none.
+/// Whether the `resolver-state.sqlite` beside the store file at `db_path` is
+/// the one that store names: the token in `delta_resolution_meta.limits_json`
+/// and that row's generation both match the sidecar's `resolver_meta`. For a
+/// store no other process has open, such as one staged for a seed; a store
+/// that cannot be read names none.
 #[cfg(feature = "parse")]
-pub fn store_names_its_resolver_snapshot(db_path: &Path) -> bool {
-    let Some(sidecar) = resolver_snapshot_sidecar_path(db_path) else {
+pub fn store_names_its_resolver_state(db_path: &Path) -> bool {
+    let Some(sidecar) = resolver_state_sidecar_path(db_path) else {
         return false;
     };
     let recorded = rusqlite::Connection::open_with_flags(
@@ -112,24 +106,38 @@ pub fn store_names_its_resolver_snapshot(db_path: &Path) -> bool {
     )
     .and_then(|conn| {
         conn.query_row(
-            "SELECT limits_json FROM delta_resolution_meta WHERE singleton = 1",
+            "SELECT limits_json, generation_id FROM delta_resolution_meta WHERE singleton = 1",
             [],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
         )
     })
     .ok()
-    .and_then(|limits| parse_delta_limits_record(&limits).ok())
-    .and_then(|record| record.resolver_snapshot_sha256);
-    recorded.is_some_and(|sha256| sha256_regular_file_hex(&sidecar).is_ok_and(|now| now == sha256))
+    .and_then(|(limits, generation)| {
+        let token = parse_delta_limits_record(&limits)
+            .ok()?
+            .resolver_state_token?;
+        Some((token, u32::try_from(generation).ok()?))
+    });
+    recorded.is_some_and(|(token, generation)| {
+        !token.is_empty() && verify_indexed_resolver_sidecar(&sidecar, &token, generation).is_ok()
+    })
 }
 
 impl Store {
-    /// Path to the local resolver snapshot sidecar beside this store's SQLite
+    /// Path to the legacy resolver snapshot sidecar beside this store's SQLite
     /// file, or `None` for in-memory stores.
     pub fn resolver_snapshot_sidecar_path(&self) -> Option<PathBuf> {
         self.db_path
             .as_deref()
             .and_then(resolver_snapshot_sidecar_path)
+    }
+
+    /// Path to the indexed `resolver-state.sqlite` sidecar beside this store's
+    /// SQLite file, or `None` for in-memory stores.
+    pub fn resolver_state_sidecar_path(&self) -> Option<PathBuf> {
+        self.db_path
+            .as_deref()
+            .and_then(super::resolver_store::resolver_state_sidecar_path)
     }
 }
 
@@ -138,17 +146,6 @@ const DELTA_ZSTD_LEVEL: i32 = 1;
 
 #[cfg(feature = "parse")]
 const BUCKET_QUERY_CHUNK_SIZE: usize = 500;
-
-/// Compact per-edit metadata recorded in `delta_resolver_patches` when a narrow
-/// delta build skips rewriting `delta_resolution_meta.resolver_snapshot_blob`.
-#[derive(Debug, Clone)]
-pub struct DeltaResolverPatchPersist {
-    /// Changed file paths for this incremental edit.
-    pub changed_paths: Vec<String>,
-    /// Content hashes of each changed file *before* this edit, used to load
-    /// prior extractions during patch replay.
-    pub prior_hashes: BTreeMap<String, u64>,
-}
 
 #[cfg(feature = "parse")]
 const DELTA_STREAM_BATCH_FILES: usize = 256;
@@ -264,12 +261,6 @@ const DEPS_DICT_BLOB_MAGIC: [u8; 4] = *b"DMDP";
 const SEAM_WITH_DEPS_DICT_MAGIC: [u8; 8] = *b"DMSD0001";
 
 #[cfg(feature = "parse")]
-const RESOLVER_SIDECAR_TEMP_PREFIX: &str = "resolver-snapshot.bin.zst.tmp.";
-
-#[cfg(feature = "parse")]
-static RESOLVER_SIDECAR_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(feature = "parse")]
 static DELTA_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Allocate a unique temporary file path inside `std::env::temp_dir()`.
@@ -284,7 +275,7 @@ pub(crate) fn unique_temp_path(prefix: &str, suffix: &str) -> PathBuf {
 /// (including non-main-arena pages from short-lived streaming reader threads)
 /// back to the OS at Stage 4 sub-phase boundaries.
 #[cfg(all(feature = "parse", target_os = "linux", target_env = "gnu"))]
-pub(crate) fn release_freed_heap_pages() {
+pub fn release_freed_heap_pages() {
     extern "C" {
         fn malloc_trim(pad: usize) -> i32;
     }
@@ -294,7 +285,7 @@ pub(crate) fn release_freed_heap_pages() {
 }
 
 #[cfg(all(feature = "parse", not(all(target_os = "linux", target_env = "gnu"))))]
-pub(crate) fn release_freed_heap_pages() {}
+pub fn release_freed_heap_pages() {}
 
 /// RAII temporary file in `std::env::temp_dir()` holding a pre-encoded blob
 /// (such as the compressed `resolver_snapshot_blob`) so large buffers do not
@@ -307,11 +298,6 @@ pub struct TempBlobFile {
 }
 
 impl TempBlobFile {
-    #[cfg(feature = "parse")]
-    pub(crate) fn from_path(path: PathBuf) -> Self {
-        Self { path }
-    }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -439,17 +425,24 @@ impl Drop for StreamedDeltaFileState {
 /// Stage 3/4.
 #[derive(Debug, Clone)]
 pub struct DeltaGenerationPersist {
-    /// Zstd-compressed [`Resolver::write_snapshot`] bytes persisted to the
-    /// local `resolver-snapshot.bin.zst` sidecar (never stored in SQLite).
-    /// `Some(blob)` on full builds and compaction builds (updates the sidecar
-    /// and clears `delta_resolver_patches`). `None` on narrow delta builds that
-    /// append a `resolver_patch` without rewriting the sidecar.
-    pub resolver_snapshot_blob: Option<Vec<u8>>,
-    /// Compact resolver patch to append to `delta_resolver_patches` when
-    /// `resolver_snapshot_blob` is `None`.
-    pub resolver_patch: Option<DeltaResolverPatchPersist>,
-    /// Zstd-compressed bincode bytes of `SeamIndexState`.
-    pub seam_state_blob: Vec<u8>,
+    /// Optional pre-written temporary `resolver-state.sqlite` sidecar for cold
+    /// builds so `Resolver` can be dropped before Stage 3/4.
+    pub resolver_state_file: Option<std::sync::Arc<super::resolver_store::TempResolverStateFile>>,
+    /// Optional pre-exported sharded resolver state for cold builds when the
+    /// caller did not pass a pre-written `resolver_state_file`.
+    #[cfg(feature = "parse")]
+    pub resolver_exported_shards: Option<ResolverExportedShards>,
+    /// Bounded incremental resolver shard patch to apply in-place to
+    /// `resolver-state.sqlite` on narrow delta builds (`None` on cold builds or
+    /// when the resolver was unmutated).
+    #[cfg(feature = "parse")]
+    pub resolver_delta_patch: Option<ResolverDeltaPatch>,
+    /// Per-file seam entries to upsert (`Some(entry)`) or remove (`None`) in
+    /// `delta_seam_file_state`. On cold builds (`full_replace_file_state == true`)
+    /// this covers every file with seam declarations/sites; on delta builds it
+    /// covers only changed/deleted files.
+    #[cfg(feature = "parse")]
+    pub seam_file_entries: BTreeMap<String, Option<FileSeamEntry>>,
     /// JSON-serialized [`ReuseBudgetReceipt`] describing the active limits.
     pub limits_json: String,
     /// JSON-serialized [`ResolutionBudgetUsage`].
@@ -459,10 +452,10 @@ pub struct DeltaGenerationPersist {
     /// every resolved file; on delta builds this covers only the
     /// changed/invalidated files.
     pub affected_file_deps: BTreeMap<String, Vec<u64>>,
-    /// When `true`, replace all rows in `delta_file_state` and
-    /// `delta_bucket_deps` (cold/full build).
-    /// When `false`, update only rows in `affected_file_deps` and delete rows
-    /// in `deleted_paths`.
+    /// When `true`, replace all rows in `delta_file_state`,
+    /// `delta_bucket_deps`, and `delta_seam_file_state` (cold/full build).
+    /// When `false`, update only rows in `affected_file_deps` /
+    /// `seam_file_entries` and delete rows in `deleted_paths`.
     pub full_replace_file_state: bool,
 }
 
@@ -477,17 +470,8 @@ struct DeltaLimitsRecord {
     usage: ResolutionBudgetUsage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolver_snapshot_sha256: Option<String>,
-}
-
-#[cfg(feature = "parse")]
-fn encode_hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolver_state_token: Option<String>,
 }
 
 #[cfg(feature = "parse")]
@@ -497,297 +481,6 @@ pub(crate) fn encode_raw_deps_blob(deps: &[u64]) -> Vec<u8> {
         out.extend_from_slice(&bucket.to_le_bytes());
     }
     out
-}
-
-#[cfg(feature = "parse")]
-fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-#[cfg(feature = "parse")]
-fn sha256_bytes_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    encode_hex_lower(&digest)
-}
-
-#[cfg(feature = "parse")]
-fn sha256_regular_file_hex(path: &Path) -> Result<String, String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| {
-        format!(
-            "resolver snapshot sidecar missing or unreadable at {}: {e}",
-            path.display()
-        )
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(format!(
-            "resolver snapshot sidecar at {} is not a regular file",
-            path.display()
-        ));
-    }
-    let file = std::fs::File::open(path).map_err(|e| {
-        format!(
-            "failed to open resolver snapshot sidecar {}: {e}",
-            path.display()
-        )
-    })?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| {
-            format!(
-                "failed to read resolver snapshot sidecar {}: {e}",
-                path.display()
-            )
-        })?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(encode_hex_lower(&hasher.finalize()))
-}
-
-#[cfg(feature = "parse")]
-struct HashingReader<R> {
-    inner: R,
-    hasher: Sha256,
-}
-
-#[cfg(feature = "parse")]
-impl<R: Read> HashingReader<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            hasher: Sha256::new(),
-        }
-    }
-
-    fn drain_and_finalize_hex(mut self) -> std::io::Result<String> {
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = self.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-        }
-        Ok(encode_hex_lower(&self.hasher.finalize()))
-    }
-}
-
-#[cfg(feature = "parse")]
-impl<R: Read> Read for HashingReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        if n > 0 {
-            self.hasher.update(&buf[..n]);
-        }
-        Ok(n)
-    }
-}
-
-/// Remove orphaned `resolver-snapshot.bin.zst.tmp.<pid>.<seq>` files in `dir`
-/// whose owning process is no longer alive.
-#[cfg(feature = "parse")]
-fn sweep_orphaned_resolver_sidecar_temps(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let own = std::process::id();
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(rest) = file_name
-            .to_str()
-            .and_then(|n| n.strip_prefix(RESOLVER_SIDECAR_TEMP_PREFIX))
-        else {
-            continue;
-        };
-        let pid_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let Ok(pid) = rest[..pid_digits].parse::<u32>() else {
-            continue;
-        };
-        if pid == own || crate::seed::process_is_alive(pid) {
-            continue;
-        }
-        let path = entry.path();
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            if !meta.is_dir() {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
-    }
-}
-
-/// RAII-guarded staged resolver snapshot sidecar file. Removes the temporary
-/// file on drop unless [`Self::commit`] atomically renames it into place.
-#[cfg(feature = "parse")]
-pub(super) struct StagedResolverSidecar {
-    temp_path: Option<PathBuf>,
-    final_path: PathBuf,
-    sha256_hex: String,
-}
-
-#[cfg(feature = "parse")]
-impl StagedResolverSidecar {
-    pub(super) fn stage(final_path: PathBuf, bytes: &[u8]) -> Result<Self, String> {
-        let parent = final_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "create resolver snapshot sidecar directory {}: {e}",
-                parent.display()
-            )
-        })?;
-        sweep_orphaned_resolver_sidecar_temps(parent);
-
-        let sha256_hex = sha256_bytes_hex(bytes);
-        let pid = std::process::id();
-        let seq = RESOLVER_SIDECAR_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let temp_path = parent.join(format!("{RESOLVER_SIDECAR_TEMP_PREFIX}{pid}.{seq}"));
-
-        // Guard cleans up `temp_path` on any write/flush/rename failure or unwind.
-        let staged = Self {
-            temp_path: Some(temp_path.clone()),
-            final_path,
-            sha256_hex,
-        };
-
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-            .map_err(|e| {
-                format!(
-                    "create temporary resolver snapshot sidecar {}: {e}",
-                    temp_path.display()
-                )
-            })?;
-        file.write_all(bytes).map_err(|e| {
-            format!(
-                "write temporary resolver snapshot sidecar {}: {e}",
-                temp_path.display()
-            )
-        })?;
-        file.flush().map_err(|e| {
-            format!(
-                "flush temporary resolver snapshot sidecar {}: {e}",
-                temp_path.display()
-            )
-        })?;
-        drop(file);
-
-        Ok(staged)
-    }
-
-    /// Stream-copy and SHA-256 hash a pre-compressed resolver snapshot from a
-    /// temporary file into a staged sidecar file beside `devmap.sqlite` without
-    /// loading the full ~58 MiB blob into heap memory.
-    pub(super) fn stage_from_file(final_path: PathBuf, src_path: &Path) -> Result<Self, String> {
-        let parent = final_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "create resolver snapshot sidecar directory {}: {e}",
-                parent.display()
-            )
-        })?;
-        sweep_orphaned_resolver_sidecar_temps(parent);
-
-        let pid = std::process::id();
-        let seq = RESOLVER_SIDECAR_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let temp_path = parent.join(format!("{RESOLVER_SIDECAR_TEMP_PREFIX}{pid}.{seq}"));
-
-        // Guard cleans up `temp_path` on any read/write/flush/rename failure or unwind.
-        let mut staged = Self {
-            temp_path: Some(temp_path.clone()),
-            final_path,
-            sha256_hex: String::new(),
-        };
-
-        let mut src = BufReader::with_capacity(
-            64 * 1024,
-            std::fs::File::open(src_path).map_err(|e| {
-                format!(
-                    "open temporary resolver snapshot source {}: {e}",
-                    src_path.display()
-                )
-            })?,
-        );
-        let mut dst = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-            .map_err(|e| {
-                format!(
-                    "create temporary resolver snapshot sidecar {}: {e}",
-                    temp_path.display()
-                )
-            })?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = src.read(&mut buf).map_err(|e| {
-                format!(
-                    "read temporary resolver snapshot source {}: {e}",
-                    src_path.display()
-                )
-            })?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            dst.write_all(&buf[..n]).map_err(|e| {
-                format!(
-                    "write temporary resolver snapshot sidecar {}: {e}",
-                    temp_path.display()
-                )
-            })?;
-        }
-        dst.flush().map_err(|e| {
-            format!(
-                "flush temporary resolver snapshot sidecar {}: {e}",
-                temp_path.display()
-            )
-        })?;
-        drop(dst);
-        staged.sha256_hex = encode_hex_lower(&hasher.finalize());
-
-        Ok(staged)
-    }
-
-    pub(super) fn sha256_hex(&self) -> &str {
-        &self.sha256_hex
-    }
-
-    pub(super) fn commit(mut self) -> Result<(), String> {
-        let Some(temp_path) = self.temp_path.as_ref() else {
-            return Ok(());
-        };
-        std::fs::rename(temp_path, &self.final_path).map_err(|e| {
-            format!(
-                "atomically rename resolver snapshot sidecar {} -> {}: {e}",
-                temp_path.display(),
-                self.final_path.display()
-            )
-        })?;
-        self.temp_path = None;
-        Ok(())
-    }
-}
-
-#[cfg(feature = "parse")]
-impl Drop for StagedResolverSidecar {
-    fn drop(&mut self) {
-        if let Some(path) = self.temp_path.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
 }
 
 #[cfg(feature = "parse")]
@@ -1232,63 +925,6 @@ fn decode_zst_bincode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T,
         .map_err(|e| format!("bincode decode failed: {e}"))
 }
 
-/// Compress a [`Resolver`] snapshot into a checksummed zstd byte buffer
-/// suitable for writing to `resolver-snapshot.bin.zst`.
-#[cfg(feature = "parse")]
-pub fn encode_resolver_snapshot_zst(resolver: &Resolver) -> Result<Vec<u8>, String> {
-    let mut encoder = zstd::stream::Encoder::new(Vec::new(), DELTA_ZSTD_LEVEL)
-        .map_err(|e| format!("zstd encoder init failed: {e}"))?;
-    encoder
-        .include_checksum(true)
-        .map_err(|e| format!("zstd checksum enable failed: {e}"))?;
-    resolver.write_snapshot(&mut encoder)?;
-    encoder
-        .finish()
-        .map_err(|e| format!("zstd encoder finish failed: {e}"))
-}
-
-/// Stream-compress a [`Resolver`] snapshot directly into a checksummed zstd
-/// temporary file in `std::env::temp_dir()` so the ~58 MiB compressed blob does
-/// not remain resident in heap memory across Stage 3/4.
-#[cfg(feature = "parse")]
-pub fn encode_resolver_snapshot_zst_to_temp_file(
-    resolver: &Resolver,
-) -> Result<TempBlobFile, String> {
-    use std::io::Write;
-    let path = unique_temp_path("devmap-resolver-snapshot", "bin.zst.tmp");
-    let write_res = (|| -> Result<(), String> {
-        let file = std::fs::File::create(&path)
-            .map_err(|e| format!("create resolver snapshot temp {}: {e}", path.display()))?;
-        let buf = std::io::BufWriter::with_capacity(64 * 1024, file);
-        let mut encoder = zstd::stream::Encoder::new(buf, DELTA_ZSTD_LEVEL)
-            .map_err(|e| format!("zstd encoder init failed: {e}"))?;
-        encoder
-            .include_checksum(true)
-            .map_err(|e| format!("zstd checksum enable failed: {e}"))?;
-        resolver.write_snapshot(&mut encoder)?;
-        let mut buf = encoder
-            .finish()
-            .map_err(|e| format!("zstd encoder finish failed: {e}"))?;
-        buf.flush()
-            .map_err(|e| format!("flush resolver snapshot temp {}: {e}", path.display()))?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&path);
-        return Err(err);
-    }
-    Ok(TempBlobFile::from_path(path))
-}
-
-/// Compress a `SeamIndexState` into a checksummed zstd byte buffer for
-/// `delta_resolution_meta.seam_state_blob`.
-#[cfg(feature = "parse")]
-pub fn encode_seam_state_zst(
-    seam_state: &devmap_resolve::resolver::SeamIndexState,
-) -> Result<Vec<u8>, String> {
-    encode_zst_bincode(seam_state)
-}
-
 /// Serialize active [`ResolutionLimits`] to JSON matching [`ReuseBudgetReceipt`].
 #[cfg(feature = "parse")]
 pub fn serialize_delta_limits_json(limits: &ResolutionLimits) -> Result<String, String> {
@@ -1310,12 +946,13 @@ pub fn serialize_delta_usage_json(usage: ResolutionBudgetUsage) -> Result<String
 }
 
 #[cfg(feature = "parse")]
-fn attach_resolver_snapshot_sha256(limits_json: &str, sha256_hex: &str) -> Result<String, String> {
+fn attach_resolver_state_token(limits_json: &str, token: &str) -> Result<String, String> {
     let mut record: DeltaLimitsRecord = serde_json::from_str(limits_json)
         .map_err(|e| format!("parse delta limits_json failed: {e}"))?;
-    record.resolver_snapshot_sha256 = Some(sha256_hex.to_string());
+    record.resolver_snapshot_sha256 = None;
+    record.resolver_state_token = Some(token.to_string());
     serde_json::to_string(&record)
-        .map_err(|e| format!("serialize delta limits_json with sidecar digest failed: {e}"))
+        .map_err(|e| format!("serialize delta limits_json with resolver state token failed: {e}"))
 }
 
 #[cfg(feature = "parse")]
@@ -1351,69 +988,75 @@ impl Store {
             && Self::relation_is_table(conn, "delta_bucket_deps")?
             && Self::relation_is_table(conn, "delta_resolver_patches")?
             && Self::relation_is_table(conn, "delta_patch_meta")?
-            && Self::relation_is_table(conn, "delta_patch_prior_payloads")?)
+            && Self::relation_is_table(conn, "delta_patch_prior_payloads")?
+            && Self::relation_is_table(conn, "delta_seam_file_state")?)
     }
 
-    /// Stage a local `resolver-snapshot.bin.zst` sidecar beside this store's
-    /// SQLite file when `delta_state` or `resolver_snapshot_file` carries a
-    /// non-empty snapshot.
-    pub(super) fn stage_delta_resolver_sidecar(
+    /// Resolve or stage a temporary `resolver-state.sqlite` sidecar for cold
+    /// builds when `sidecars.resolver_state_file` or
+    /// `delta.resolver_exported_shards` is provided.
+    pub(super) fn prepare_cold_resolver_state(
         &self,
         delta_state: Option<&DeltaGenerationPersist>,
-        resolver_snapshot_file: Option<&TempBlobFile>,
-    ) -> Result<Option<StagedResolverSidecar>, String> {
+        resolver_state_file: Option<&std::sync::Arc<TempResolverStateFile>>,
+    ) -> Result<Option<std::sync::Arc<TempResolverStateFile>>, String> {
         let Some(delta) = delta_state else {
             return Ok(None);
         };
-        let Some(sidecar_path) = self.resolver_snapshot_sidecar_path() else {
-            return Ok(None);
-        };
-        if let Some(temp_file) = resolver_snapshot_file {
-            let meta = std::fs::metadata(temp_file.path()).map_err(|e| {
-                format!(
-                    "stat temporary resolver snapshot {}: {e}",
-                    temp_file.path().display()
-                )
-            })?;
-            if meta.len() == 0 {
-                return Ok(None);
-            }
-            return StagedResolverSidecar::stage_from_file(sidecar_path, temp_file.path())
-                .map(Some);
-        }
-        let Some(blob) = delta.resolver_snapshot_blob.as_deref() else {
-            return Ok(None);
-        };
-        if blob.is_empty() {
+        if self.resolver_state_sidecar_path().is_none() {
             return Ok(None);
         }
-        StagedResolverSidecar::stage(sidecar_path, blob).map(Some)
+        if let Some(temp_file) = resolver_state_file.or(delta.resolver_state_file.as_ref()) {
+            return Ok(Some(std::sync::Arc::clone(temp_file)));
+        }
+        if let Some(exported) = delta.resolver_exported_shards.as_ref() {
+            let temp =
+                write_exported_shards_to_temp_file(exported.clone(), self.db_path.as_deref())?;
+            return Ok(Some(std::sync::Arc::new(temp)));
+        }
+        Ok(None)
     }
 
-    /// Best-effort removal of any stale local `resolver-snapshot.bin.zst`
-    /// sidecar when a generation commits without delta reuse metadata.
+    /// Best-effort removal of any stale `resolver-state.sqlite` (and legacy
+    /// `resolver-snapshot.bin.zst`) sidecar when a generation commits without
+    /// delta reuse metadata.
     pub(super) fn remove_delta_resolver_sidecar_if_present(&self) {
+        if let Some(db_path) = self.db_path.as_deref() {
+            remove_resolver_state_sidecar_files(db_path);
+        }
         if let Some(path) = self.resolver_snapshot_sidecar_path() {
             let _ = std::fs::remove_file(path);
         }
     }
 
+    /// Atomically move a freshly staged cold `resolver-state.sqlite` sidecar
+    /// into place after `devmap.sqlite` commits, and sweep any legacy
+    /// `resolver-snapshot.bin.zst` file.
+    pub(super) fn commit_cold_resolver_state(
+        &self,
+        temp_file: &TempResolverStateFile,
+    ) -> Result<(), String> {
+        let Some(final_path) = self.resolver_state_sidecar_path() else {
+            return Ok(());
+        };
+        commit_temp_resolver_state_file(temp_file, &final_path)?;
+        if let Some(legacy) = self.resolver_snapshot_sidecar_path() {
+            let _ = std::fs::remove_file(legacy);
+        }
+        Ok(())
+    }
+
     /// Persist or clear SQLite delta reuse metadata inside the active
-    /// generation commit transaction.
+    /// generation commit transaction, and stamp/patch `resolver-state.sqlite`.
     #[allow(clippy::too_many_arguments)]
-    ///
-    /// `delta_resolution_meta.resolver_snapshot_blob` always stores an empty
-    /// blob (`x''`); the snapshot payload lives in the local
-    /// `resolver-snapshot.bin.zst` sidecar bound via its SHA-256 digest in
-    /// `limits_json`.
     pub(super) fn persist_delta_state_in_tx<R: ResolutionView + Sync>(
         tx: &Transaction<'_>,
         gen_id: u32,
         path_ids: &mut HashMap<String, u32>,
         resolution: &R,
         delta_state: Option<&DeltaGenerationPersist>,
-        resolver_snapshot_sha256: Option<&str>,
-        resolver_snapshot_file: Option<&TempBlobFile>,
+        db_path: Option<&Path>,
+        cold_resolver_state: Option<&TempResolverStateFile>,
         streamed_file_state: Option<&StreamedDeltaFileState>,
         deleted_paths: &[String],
     ) -> rusqlite::Result<()> {
@@ -1421,6 +1064,7 @@ impl Store {
             tx.execute_batch(crate::schema::DELTA_REUSE_TABLES)?;
         }
 
+        let sidecar_path = db_path.and_then(resolver_state_sidecar_path);
         let Some(delta) = delta_state else {
             tx.execute("DELETE FROM delta_resolution_meta", [])?;
             tx.execute("DELETE FROM delta_file_state", [])?;
@@ -1428,19 +1072,19 @@ impl Store {
             tx.execute("DELETE FROM delta_resolver_patches", [])?;
             tx.execute("DELETE FROM delta_patch_meta", [])?;
             tx.execute("DELETE FROM delta_patch_prior_payloads", [])?;
+            tx.execute("DELETE FROM delta_seam_file_state", [])?;
             return Ok(());
         };
-        let has_resolver_snapshot =
-            resolver_snapshot_file.is_some() || delta.resolver_snapshot_blob.is_some();
-        if has_resolver_snapshot && resolver_snapshot_sha256.is_none() {
+        let Some(sidecar_path) = sidecar_path else {
             tx.execute("DELETE FROM delta_resolution_meta", [])?;
             tx.execute("DELETE FROM delta_file_state", [])?;
             tx.execute("DELETE FROM delta_bucket_deps", [])?;
             tx.execute("DELETE FROM delta_resolver_patches", [])?;
             tx.execute("DELETE FROM delta_patch_meta", [])?;
             tx.execute("DELETE FROM delta_patch_prior_payloads", [])?;
+            tx.execute("DELETE FROM delta_seam_file_state", [])?;
             return Ok(());
-        }
+        };
 
         let (deps_dict, deps_dict_lookup) = if delta.full_replace_file_state {
             build_deps_dictionary(&delta.affected_file_deps)
@@ -1463,8 +1107,6 @@ impl Store {
                 .collect();
             (dict, lookup)
         };
-        let packed_seam_blob =
-            pack_seam_and_deps_dict(&delta.seam_state_blob, &deps_dict).map_err(refusal)?;
 
         let wired_to_edges: Vec<WireResolvedEdge<'_>> = resolution
             .edges_iter()
@@ -1474,15 +1116,15 @@ impl Store {
         let wired_to_blob = encode_zst_bincode(&wired_to_edges).map_err(refusal)?;
         drop(wired_to_edges);
 
-        if has_resolver_snapshot {
-            let snapshot_sha256 = resolver_snapshot_sha256
-                .ok_or_else(|| refusal("missing resolver_snapshot_sha256 for staged sidecar"))?;
-            let limits_json_with_digest =
-                attach_resolver_snapshot_sha256(&delta.limits_json, snapshot_sha256)
+        if let Some(temp_file) = cold_resolver_state {
+            // Cold/full build: bind `delta_resolution_meta` to the staged
+            // `resolver-state.sqlite` token and pack only the `deps_dict`
+            // (with an empty seam slice) into `seam_state_blob`.
+            let packed_deps_dict_only =
+                pack_seam_and_deps_dict(&[], &deps_dict).map_err(refusal)?;
+            let limits_json_with_token =
+                attach_resolver_state_token(&delta.limits_json, temp_file.token())
                     .map_err(refusal)?;
-            // Full build or compaction: update the singleton base metadata with
-            // empty SQLite blob (bytes live in the digest-bound sidecar) and
-            // clear any accumulated resolver patch rows.
             tx.execute(
                 "INSERT INTO delta_resolution_meta (
                     singleton,
@@ -1514,9 +1156,9 @@ impl Store {
                     RESOLUTION_REUSE_EPOCH,
                     devmap_extract::cache::ANALYZER_VERSION,
                     i64::from(devmap_resolve::resolver::bincodec::BINCODEC_FORMAT_VERSION),
-                    limits_json_with_digest.as_str(),
+                    limits_json_with_token.as_str(),
                     delta.usage_json.as_str(),
-                    packed_seam_blob.as_slice(),
+                    packed_deps_dict_only.as_slice(),
                     &[][..],
                     wired_to_blob.as_slice(),
                 ],
@@ -1524,98 +1166,129 @@ impl Store {
             tx.execute("DELETE FROM delta_resolver_patches", [])?;
             tx.execute("DELETE FROM delta_patch_meta", [])?;
             tx.execute("DELETE FROM delta_patch_prior_payloads", [])?;
-        } else if let Some(patch) = &delta.resolver_patch {
-            // Narrow delta edit: leave `delta_resolution_meta` and the sidecar
-            // untouched, appending a compact patch row instead.
-            let changed_paths_json = serde_json::to_string(&patch.changed_paths).map_err(|e| {
-                refusal(format!(
-                    "serialize delta_resolver_patches changed_paths: {e}"
-                ))
+            stamp_temp_resolver_state_generation(temp_file, gen_id).map_err(refusal)?;
+        } else {
+            // Incremental delta build: rotate the sidecar token, apply the
+            // bounded `ResolverDeltaPatch` directly to `resolver-state.sqlite`,
+            // and update `delta_resolution_meta` in place without touching
+            // `seam_state_blob`.
+            let existing_limits_json: String = tx
+                .query_row(
+                    "SELECT limits_json FROM delta_resolution_meta WHERE singleton = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| {
+                    refusal(format!(
+                        "cannot apply delta resolver patch without existing delta_resolution_meta: {e}"
+                    ))
+                })?;
+            let existing_record =
+                parse_delta_limits_record(&existing_limits_json).map_err(refusal)?;
+            let expected_token = existing_record.resolver_state_token.ok_or_else(|| {
+                refusal("existing delta_resolution_meta missing resolver_state_token")
             })?;
-            let prior_hashes_json = serde_json::to_string(&patch.prior_hashes).map_err(|e| {
-                refusal(format!(
-                    "serialize delta_resolver_patches prior_hashes: {e}"
-                ))
-            })?;
-            tx.execute(
-                "INSERT INTO delta_resolver_patches
-                    (generation_id, changed_paths_json, prior_hashes_json)
-                 VALUES (?1, ?2, ?3)",
-                params![i64::from(gen_id), changed_paths_json, prior_hashes_json],
-            )?;
-            tx.execute(
-                "INSERT INTO delta_patch_meta (
-                    singleton,
-                    generation_id,
-                    usage_json,
-                    seam_state_blob,
-                    wired_to_edges_blob
-                 ) VALUES (1, ?1, ?2, ?3, ?4)
-                 ON CONFLICT(singleton) DO UPDATE SET
-                    generation_id = excluded.generation_id,
-                    usage_json = excluded.usage_json,
-                    seam_state_blob = excluded.seam_state_blob,
-                    wired_to_edges_blob = excluded.wired_to_edges_blob",
+            let new_token = if delta.resolver_delta_patch.is_some() {
+                generate_resolver_state_token()
+            } else {
+                expected_token.clone()
+            };
+            let new_limits_json =
+                attach_resolver_state_token(&delta.limits_json, &new_token).map_err(refusal)?;
+
+            apply_indexed_resolver_patch(
+                &sidecar_path,
+                &expected_token,
+                &new_token,
+                gen_id,
+                delta.resolver_delta_patch.as_ref(),
+            )
+            .map_err(refusal)?;
+
+            let updated = tx.execute(
+                "UPDATE delta_resolution_meta SET
+                    generation_id = ?1,
+                    extraction_schema_version = ?2,
+                    resolution_reuse_epoch = ?3,
+                    analyzer_version = ?4,
+                    codec_version = ?5,
+                    limits_json = ?6,
+                    usage_json = ?7,
+                    wired_to_edges_blob = ?8
+                  WHERE singleton = 1",
                 params![
                     i64::from(gen_id),
+                    devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
+                    RESOLUTION_REUSE_EPOCH,
+                    devmap_extract::cache::ANALYZER_VERSION,
+                    i64::from(devmap_resolve::resolver::bincodec::BINCODEC_FORMAT_VERSION),
+                    new_limits_json.as_str(),
                     delta.usage_json.as_str(),
-                    packed_seam_blob.as_slice(),
                     wired_to_blob.as_slice(),
                 ],
             )?;
-        } else {
-            // Unmutated resolver (PR #903): preserve the existing sidecar,
-            // `resolver_snapshot_blob`, and `limits_json` (which carries the
-            // sidecar digest), updating only the generation metadata, seam
-            // state, and wired_to edges.
-            let patch_count: i64 =
-                tx.query_row("SELECT COUNT(*) FROM delta_resolver_patches", [], |row| {
-                    row.get(0)
-                })?;
-            if patch_count > 0 {
-                tx.execute(
-                    "INSERT INTO delta_patch_meta
-                        (singleton, generation_id, usage_json, seam_state_blob, wired_to_edges_blob)
-                     VALUES (1, ?1, ?2, ?3, ?4)
-                     ON CONFLICT(singleton) DO UPDATE SET
-                        generation_id = excluded.generation_id,
-                        usage_json = excluded.usage_json,
-                        seam_state_blob = excluded.seam_state_blob,
-                        wired_to_edges_blob = excluded.wired_to_edges_blob",
-                    params![
-                        i64::from(gen_id),
-                        delta.usage_json.as_str(),
-                        packed_seam_blob.as_slice(),
-                        wired_to_blob.as_slice(),
-                    ],
-                )?;
-            } else {
-                let updated = tx.execute(
-                    "UPDATE delta_resolution_meta SET
-                        generation_id = ?1,
-                        extraction_schema_version = ?2,
-                        resolution_reuse_epoch = ?3,
-                        analyzer_version = ?4,
-                        codec_version = ?5,
-                        usage_json = ?6,
-                        seam_state_blob = ?7,
-                        wired_to_edges_blob = ?8
-                      WHERE singleton = 1",
-                    params![
-                        i64::from(gen_id),
-                        devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
-                        RESOLUTION_REUSE_EPOCH,
-                        devmap_extract::cache::ANALYZER_VERSION,
-                        i64::from(devmap_resolve::resolver::bincodec::BINCODEC_FORMAT_VERSION),
-                        delta.usage_json.as_str(),
-                        packed_seam_blob.as_slice(),
-                        wired_to_blob.as_slice(),
-                    ],
-                )?;
-                if updated != 1 {
-                    return Err(refusal(
-                        "cannot preserve resolver_snapshot_blob when delta_resolution_meta row is absent",
-                    ));
+            if updated != 1 {
+                return Err(refusal(
+                    "delta_resolution_meta singleton row missing during delta update",
+                ));
+            }
+            tx.execute("DELETE FROM delta_resolver_patches", [])?;
+            tx.execute("DELETE FROM delta_patch_meta", [])?;
+            tx.execute("DELETE FROM delta_patch_prior_payloads", [])?;
+        }
+
+        // Persist per-file seam state into `delta_seam_file_state`.
+        if delta.full_replace_file_state {
+            tx.execute("DELETE FROM delta_seam_file_state", [])?;
+        } else if !deleted_paths.is_empty() {
+            let mut del_seam_stmt = tx.prepare(
+                "DELETE FROM delta_seam_file_state
+                  WHERE file_id = (SELECT id FROM paths WHERE path = ?1)",
+            )?;
+            for path in deleted_paths {
+                del_seam_stmt.execute(params![path])?;
+            }
+        }
+        if !delta.seam_file_entries.is_empty() {
+            let entries: Vec<(&String, &Option<FileSeamEntry>)> =
+                delta.seam_file_entries.iter().collect();
+            type EncodedSeamRow<'a> = (&'a str, Option<Vec<u8>>);
+            let encoded_seams: Result<Vec<EncodedSeamRow<'_>>, String> = entries
+                .par_iter()
+                .map(|&(path, opt_entry)| {
+                    let blob = match opt_entry {
+                        Some(entry) => Some(encode_zst_bincode(entry)?),
+                        None => None,
+                    };
+                    Ok((path.as_str(), blob))
+                })
+                .collect();
+            let encoded_seams = encoded_seams.map_err(refusal)?;
+            let mut upsert_seam = tx.prepare(
+                "INSERT INTO delta_seam_file_state (file_id, seam_blob)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(file_id) DO UPDATE SET seam_blob = excluded.seam_blob",
+            )?;
+            let mut delete_seam =
+                tx.prepare("DELETE FROM delta_seam_file_state WHERE file_id = ?1")?;
+            for (path, opt_blob) in encoded_seams {
+                match opt_blob {
+                    Some(blob) => {
+                        let file_id = Self::ensure_path_id_cached(tx, path_ids, path)?;
+                        upsert_seam.execute(params![file_id, blob.as_slice()])?;
+                    }
+                    None => {
+                        if let Some(&file_id) = path_ids.get(path) {
+                            delete_seam.execute(params![file_id])?;
+                        } else if let Some(file_id) = tx
+                            .query_row("SELECT id FROM paths WHERE path = ?1", params![path], |r| {
+                                r.get::<_, u32>(0)
+                            })
+                            .optional()?
+                        {
+                            delete_seam.execute(params![file_id])?;
+                        }
+                    }
                 }
             }
         }
@@ -1936,10 +1609,10 @@ impl Store {
         }
 
         let sidecar_path = self
-            .resolver_snapshot_sidecar_path()
-            .ok_or_else(|| "in-memory store has no resolver snapshot sidecar".to_string())?;
+            .resolver_state_sidecar_path()
+            .ok_or_else(|| "in-memory store has no resolver state sidecar".to_string())?;
 
-        let expected_sha256: String = {
+        let (expected_token, expected_gen): (String, u32) = {
             let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
             let Some((snapshot, latest_gen)) =
                 Self::latest_snapshot(&conn).map_err(|e| e.to_string())?
@@ -1950,11 +1623,14 @@ impl Store {
                 return Err("delta reuse tables absent (pre-migration store)".to_string());
             }
 
-            let row: Option<(i64, String, String, String, i64, String, i64)> = snapshot
+            type DeltaMetaRow = (i64, String, String, String, i64, String, i64, Vec<u8>, i64);
+            let row: Option<DeltaMetaRow> = snapshot
                 .query_row(
                     "SELECT generation_id, extraction_schema_version, resolution_reuse_epoch,
                             analyzer_version, codec_version, limits_json,
-                            length(resolver_snapshot_blob)
+                            length(resolver_snapshot_blob),
+                            substr(seam_state_blob, 1, 16),
+                            length(seam_state_blob)
                        FROM delta_resolution_meta
                       WHERE singleton = 1",
                     [],
@@ -1967,69 +1643,32 @@ impl Store {
                             row.get(4)?,
                             row.get(5)?,
                             row.get(6)?,
+                            row.get(7)?,
+                            row.get(8)?,
                         ))
                     },
                 )
                 .optional()
                 .map_err(|e| e.to_string())?;
 
-            let Some((base_gen_id, ext_ver, epoch, analyzer_ver, codec_ver, limits_json, blob_len)) =
-                row
+            let Some((
+                base_gen_id,
+                ext_ver,
+                epoch,
+                analyzer_ver,
+                codec_ver,
+                limits_json,
+                blob_len,
+                seam_prefix,
+                seam_total_len,
+            )) = row
             else {
                 return Err("no persisted SQLite delta metadata for latest generation".to_string());
             };
 
-            // Reconcile base snapshot generation against any pending
-            // `delta_resolver_patches` + `delta_patch_meta`.
-            let (patch_count, min_patch_gen, max_patch_gen): (i64, Option<i64>, Option<i64>) =
-                snapshot
-                    .query_row(
-                        "SELECT COUNT(*), MIN(generation_id), MAX(generation_id)
-                       FROM delta_resolver_patches",
-                        [],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    )
-                    .map_err(|e| e.to_string())?;
-            let patch_meta_gen: Option<i64> = snapshot
-                .query_row(
-                    "SELECT generation_id FROM delta_patch_meta WHERE singleton = 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
-
-            let effective_gen = if patch_count > 0 {
-                let Some(meta_gen) = patch_meta_gen else {
-                    return Err(
-                        "delta_resolver_patches present without matching delta_patch_meta"
-                            .to_string(),
-                    );
-                };
-                let Some(min_g) = min_patch_gen else {
-                    return Err("delta_resolver_patches missing generation_id".to_string());
-                };
-                let Some(max_g) = max_patch_gen else {
-                    return Err("delta_resolver_patches missing generation_id".to_string());
-                };
-                if min_g <= base_gen_id || max_g > meta_gen {
-                    return Err(format!(
-                        "delta_resolver_patches generation range ({min_g}..={max_g}) inconsistent with base ({base_gen_id}) and patch meta ({meta_gen})"
-                    ));
-                }
-                meta_gen
-            } else {
-                if patch_meta_gen.is_some() {
-                    return Err(
-                        "delta_patch_meta present with zero delta_resolver_patches".to_string()
-                    );
-                }
-                base_gen_id
-            };
-
-            if effective_gen != i64::from(latest_gen) {
+            if base_gen_id != i64::from(latest_gen) {
                 return Err(format!(
-                    "delta metadata bound to generation {effective_gen}, expected {latest_gen}"
+                    "delta metadata bound to generation {base_gen_id}, expected {latest_gen}"
                 ));
             }
             if ext_ver != devmap_extract::cache::EXTRACTION_SCHEMA_VERSION {
@@ -2060,15 +1699,44 @@ impl Store {
                     "delta_resolution_meta.resolver_snapshot_blob must be empty (found {blob_len} bytes)"
                 ));
             }
+            if seam_prefix.starts_with(&SEAM_WITH_DEPS_DICT_MAGIC) {
+                let total_len = usize::try_from(seam_total_len).unwrap_or(0);
+                if seam_prefix.len() < 16 || total_len < 16 {
+                    return Err("truncated seam_state_blob header".to_string());
+                }
+                let seam_len = u32::from_le_bytes(seam_prefix[8..12].try_into().unwrap()) as usize;
+                if seam_len == 0 {
+                    let dict_len =
+                        u32::from_le_bytes(seam_prefix[12..16].try_into().unwrap()) as usize;
+                    let expected_len = dict_len
+                        .checked_mul(8)
+                        .and_then(|b| b.checked_add(16))
+                        .ok_or_else(|| "deps dictionary length overflow".to_string())?;
+                    if total_len != expected_len {
+                        return Err(format!(
+                            "corrupt seam_state_blob deps dictionary length: expected {expected_len} bytes, found {total_len}"
+                        ));
+                    }
+                } else {
+                    let full_seam_blob: Vec<u8> = snapshot
+                        .query_row(
+                            "SELECT seam_state_blob FROM delta_resolution_meta WHERE singleton = 1",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let _ = unpack_seam_and_deps_dict(&full_seam_blob)?;
+                }
+            }
             let record = parse_delta_limits_record(&limits_json)?;
             if !limits_match_record(&record, limits) {
                 return Err("resolution limits changed since last full resolve".to_string());
             }
-            let expected_sha256 = record.resolver_snapshot_sha256.ok_or_else(|| {
-                "delta metadata missing resolver_snapshot_sha256 sidecar digest".to_string()
+            let expected_token = record.resolver_state_token.ok_or_else(|| {
+                "delta metadata missing resolver_state_token (legacy snapshot format)".to_string()
             })?;
-            if !is_valid_sha256_hex(&expected_sha256) {
-                return Err("delta metadata resolver_snapshot_sha256 is malformed".to_string());
+            if expected_token.is_empty() {
+                return Err("delta metadata resolver_state_token is empty".to_string());
             }
             let delta_rows: i64 = snapshot
                 .query_row("SELECT COUNT(*) FROM delta_file_state", [], |row| {
@@ -2087,9 +1755,6 @@ impl Store {
                     "delta_file_state row count ({delta_rows}) disagrees with generation {latest_gen} file count ({gen_files})"
                 ));
             }
-            // Pre-migration stores opened by a newer writer gain an empty
-            // `delta_bucket_deps` table while `delta_file_state` still holds prior
-            // rows. Detect that in O(1) and fall back cleanly to a full build.
             let has_deps_blobs: bool = snapshot
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM delta_file_state WHERE length(deps_blob) > 0)",
@@ -2114,7 +1779,15 @@ impl Store {
                     );
                 }
             }
-            if Self::relation_is_table(&snapshot, "digest_rows").map_err(|e| e.to_string())? {
+            if Self::relation_is_table(&snapshot, "digest_rows").map_err(|e| e.to_string())?
+                && !Self::fts_watermark_matches(
+                    &snapshot,
+                    self.db_path.as_deref(),
+                    latest_gen,
+                    false,
+                )
+                .unwrap_or(false)
+            {
                 let (digest_edges, digest_unresolved): (i64, i64) = snapshot
                     .query_row(
                         "SELECT COALESCE(SUM(edge_rows), 0), COALESCE(SUM(unresolved_rows), 0)
@@ -2149,115 +1822,32 @@ impl Store {
                     ));
                 }
             }
-            expected_sha256
+            (expected_token, latest_gen)
         };
 
-        let actual_sha256 = sha256_regular_file_hex(&sidecar_path)?;
-        if actual_sha256 != expected_sha256 {
-            return Err(format!(
-                "resolver snapshot sidecar SHA-256 mismatch at {}: expected {expected_sha256}, got {actual_sha256}",
-                sidecar_path.display()
-            ));
-        }
+        verify_indexed_resolver_sidecar(&sidecar_path, &expected_token, expected_gen)?;
         Ok(())
     }
 
-    /// Load a cached extraction for `(path, content_hash)` from `file_payloads`
-    /// / `extraction_cache`, falling back to `delta_patch_prior_payloads` if
-    /// the prior generation was already pruned.
-    fn load_patch_prior_extraction(
-        &self,
-        path: &str,
-        content_hash: u64,
-    ) -> Result<Option<Extraction>, String> {
-        let language = detect_language(Path::new(path));
-        let key = CacheKey::for_content_hash(language, content_hash);
-        if let Some(ext) = self
-            .try_get_cached_extraction_for_path(path, &key)
-            .map_err(|e| format!("read cached prior extraction for {path}: {e}"))?
-            .filter(|ext| ext.file_path == path)
-        {
-            return Ok(Some(ext));
-        }
-        let archived: Option<crate::payload_codec::StoredDocument> = {
-            let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
-            if !Self::relation_is_table(&conn, "delta_patch_prior_payloads")
-                .map_err(|e| e.to_string())?
-            {
-                return Ok(None);
-            }
-            let what = format!("delta_patch_prior_payloads({path}, {content_hash:#018x})");
-            conn.query_row(
-                "SELECT extraction_blob
-                   FROM delta_patch_prior_payloads
-                  WHERE path = ?1 AND content_hash = ?2",
-                params![path, content_hash as i64],
-                |row| crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, &what),
-            )
-            .optional()
-            .map_err(|e| format!("read archived prior extraction for {path}: {e}"))?
-        };
-        let Some(doc) = archived else {
-            return Ok(None);
-        };
-        let json = doc
-            .into_json(&format!("delta_patch_prior_payloads({path})"))
-            .map_err(|e| format!("decompress archived prior extraction for {path}: {e}"))?;
-        let ext: Extraction = serde_json::from_str(&json)
-            .map_err(|e| format!("parse archived prior extraction for {path}: {e}"))?;
-        Ok((ext.file_path == path).then_some(ext))
-    }
-
-    /// Load the latest generation's extraction for `path` directly from
-    /// `file_rows JOIN file_payloads`.
-    fn load_latest_extraction_for_path(&self, path: &str) -> Result<Option<Extraction>, String> {
-        let doc: Option<crate::payload_codec::StoredDocument> = {
-            let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
-            let what = format!("latest file_payloads({path})");
-            conn.query_row(
-                "SELECT fp.extraction_json
-                   FROM file_rows fr
-                   JOIN paths p ON p.id = fr.file_id
-                   JOIN file_payloads fp ON fp.payload_id = fr.payload_id
-                  WHERE p.path = ?1 AND fr.valid_to IS NULL",
-                params![path],
-                |row| crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, &what),
-            )
-            .optional()
-            .map_err(|e| format!("read latest extraction for {path}: {e}"))?
-        };
-        let Some(doc) = doc else {
-            return Ok(None);
-        };
-        let json = doc
-            .into_json(&format!("latest file_payloads({path})"))
-            .map_err(|e| format!("decompress latest extraction for {path}: {e}"))?;
-        let ext: Extraction = serde_json::from_str(&json)
-            .map_err(|e| format!("parse latest extraction for {path}: {e}"))?;
-        Ok((ext.file_path == path).then_some(ext))
-    }
-
-    /// Load and digest-verify the persisted [`Resolver`] snapshot from the
-    /// local `resolver-snapshot.bin.zst` sidecar bound to
-    /// `delta_resolution_meta`, replaying any pending rows from
-    /// `delta_resolver_patches` via [`Resolver::update_extractions_delta`].
+    /// Open a lazily loaded [`Resolver`] backed by the indexed
+    /// `resolver-state.sqlite` sidecar bound to `delta_resolution_meta`.
     pub fn load_delta_resolver(
         &self,
         manifests: &devmap_extract::ProjectManifests,
     ) -> Result<Resolver, String> {
         let sidecar_path = self
-            .resolver_snapshot_sidecar_path()
-            .ok_or_else(|| "in-memory store has no resolver snapshot sidecar".to_string())?;
+            .resolver_state_sidecar_path()
+            .ok_or_else(|| "in-memory store has no resolver state sidecar".to_string())?;
 
-        let (expected_sha256, raw_patches): (String, Vec<(String, String)>) = {
+        let (expected_token, expected_gen): (String, u32) = {
             let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
-            let (limits_json, blob_len): (String, i64) = conn
+            let (gen_id, limits_json, blob_len): (i64, String, i64) = conn
                 .query_row(
-                    "SELECT limits_json, length(resolver_snapshot_blob)
+                    "SELECT generation_id, limits_json, length(resolver_snapshot_blob)
                        FROM delta_resolution_meta
                       WHERE singleton = 1",
                     [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .map_err(|e| format!("read delta resolver metadata from SQLite: {e}"))?;
             if blob_len != 0 {
@@ -2266,188 +1856,107 @@ impl Store {
                 ));
             }
             let record = parse_delta_limits_record(&limits_json)?;
-            let digest = record.resolver_snapshot_sha256.ok_or_else(|| {
-                "delta metadata missing resolver_snapshot_sha256 sidecar digest".to_string()
-            })?;
-            if !is_valid_sha256_hex(&digest) {
-                return Err("delta metadata resolver_snapshot_sha256 is malformed".to_string());
-            }
-            let patches = if Self::relation_is_table(&conn, "delta_resolver_patches")
-                .map_err(|e| e.to_string())?
-            {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT changed_paths_json, prior_hashes_json
-                           FROM delta_resolver_patches
-                          ORDER BY patch_seq ASC",
-                    )
-                    .map_err(|e| format!("prepare delta_resolver_patches query: {e}"))?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                    })
-                    .map_err(|e| format!("query delta_resolver_patches: {e}"))?;
-                let mut out = Vec::new();
-                for row in rows {
-                    out.push(row.map_err(|e| e.to_string())?);
-                }
-                out
-            } else {
-                Vec::new()
-            };
-            (digest, patches)
+            let token = record
+                .resolver_state_token
+                .ok_or_else(|| "delta metadata missing resolver_state_token".to_string())?;
+            let gen_u32 = u32::try_from(gen_id)
+                .map_err(|_| format!("invalid delta generation_id {gen_id}"))?;
+            (token, gen_u32)
         };
 
-        let meta = std::fs::symlink_metadata(&sidecar_path).map_err(|e| {
-            format!(
-                "resolver snapshot sidecar missing or unreadable at {}: {e}",
-                sidecar_path.display()
-            )
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!(
-                "resolver snapshot sidecar at {} is not a regular file",
-                sidecar_path.display()
-            ));
-        }
-
-        let file = std::fs::File::open(&sidecar_path).map_err(|e| {
-            format!(
-                "open resolver snapshot sidecar {}: {e}",
-                sidecar_path.display()
-            )
-        })?;
-        let mut hashing = HashingReader::new(BufReader::with_capacity(64 * 1024, file));
-        let mut resolver = {
-            let decoder = zstd::stream::Decoder::new(&mut hashing)
-                .map_err(|e| format!("zstd decoder init for delta resolver: {e}"))?;
-            Resolver::read_snapshot(decoder, manifests)?
-        };
-        let actual_sha256 = hashing.drain_and_finalize_hex().map_err(|e| {
-            format!(
-                "finalize SHA-256 for resolver snapshot sidecar {}: {e}",
-                sidecar_path.display()
-            )
-        })?;
-        if actual_sha256 != expected_sha256 {
-            return Err(format!(
-                "resolver snapshot sidecar SHA-256 mismatch at {}: expected {expected_sha256}, got {actual_sha256}",
-                sidecar_path.display()
-            ));
-        }
-
-        if raw_patches.is_empty() {
-            return Ok(resolver);
-        }
-
-        // Collapse pending patches into `(earliest_prior_hash, latest_extraction)`
-        // per touched path so repeated edits to the same file replay in one
-        // `update_extractions_delta` call.
-        let mut earliest_prior_hashes: BTreeMap<String, u64> = BTreeMap::new();
-        let mut touched_paths: BTreeSet<String> = BTreeSet::new();
-        for (changed_json, prior_json) in raw_patches {
-            let changed_paths: Vec<String> = serde_json::from_str(&changed_json)
-                .map_err(|e| format!("decode delta_resolver_patches.changed_paths_json: {e}"))?;
-            let prior_hashes: BTreeMap<String, u64> = serde_json::from_str(&prior_json)
-                .map_err(|e| format!("decode delta_resolver_patches.prior_hashes_json: {e}"))?;
-            for path in changed_paths {
-                let Some(&prior_hash) = prior_hashes.get(&path) else {
-                    return Err(format!(
-                        "delta_resolver_patches row missing prior hash for {path}"
-                    ));
-                };
-                earliest_prior_hashes
-                    .entry(path.clone())
-                    .or_insert(prior_hash);
-                touched_paths.insert(path);
-            }
-        }
-
-        let mut changed_extractions = Vec::with_capacity(touched_paths.len());
-        let mut prior_extractions = Vec::with_capacity(touched_paths.len());
-        for path in touched_paths {
-            let prior_hash = earliest_prior_hashes[&path];
-            let Some(prior_ext) = self.load_patch_prior_extraction(&path, prior_hash)? else {
-                return Err(format!(
-                    "missing cached prior extraction for patch replay of {path}"
-                ));
-            };
-            let Some(current_ext) = self.load_latest_extraction_for_path(&path)? else {
-                return Err(format!(
-                    "missing latest extraction for patch replay of {path}"
-                ));
-            };
-            if prior_ext.content_hash == current_ext.content_hash {
-                continue;
-            }
-            prior_extractions.push(prior_ext);
-            changed_extractions.push(current_ext);
-        }
-
-        if !changed_extractions.is_empty() {
-            match resolver.update_extractions_delta(&changed_extractions, &prior_extractions, &[]) {
-                DeltaIndexOutcome::Applied { .. } => {}
-                DeltaIndexOutcome::FallbackRequired(reason) => {
-                    return Err(format!(
-                        "delta_resolver_patches replay requires full rebuild: {reason}"
-                    ));
-                }
-            }
-        }
-
-        Ok(resolver)
+        open_lazy_resolver(&sidecar_path, &expected_token, expected_gen, manifests)
     }
 
-    /// Load lightweight [`ResolutionMetaSnapshot`] (`seam_state`, `usage`) and
-    /// resolve invalidated file paths for `mutated_buckets` via targeted
+    /// Load lightweight [`ResolutionMetaSnapshot`] (`seam_state`, `usage`) from
+    /// per-file `delta_seam_file_state` rows and resolve invalidated file paths
+    /// Returns `true` if any path in `paths` currently has a persisted row in
+    /// `delta_seam_file_state`.
+    pub fn has_any_seam_state_for_paths(&self, paths: &BTreeSet<String>) -> Result<bool, String> {
+        if paths.is_empty() {
+            return Ok(false);
+        }
+        let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
+        if !Self::relation_is_table(&conn, "delta_seam_file_state").map_err(|e| e.to_string())? {
+            return Ok(false);
+        }
+        let path_vec: Vec<&str> = paths.iter().map(String::as_str).collect();
+        for chunk in path_vec.chunks(BUCKET_QUERY_CHUNK_SIZE) {
+            let placeholders = (1..=chunk.len())
+                .map(|idx| format!("?{idx}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT 1
+                   FROM delta_seam_file_state s
+                   JOIN paths p ON p.id = s.file_id
+                  WHERE p.path IN ({placeholders})
+                  LIMIT 1"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| format!("prepare delta_seam_file_state existence check: {e}"))?;
+            let found: Option<i64> = stmt
+                .query_row(params_from_iter(chunk.iter()), |row| row.get(0))
+                .optional()
+                .map_err(|e| format!("query delta_seam_file_state existence check: {e}"))?;
+            if found.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Load [`ResolutionMetaSnapshot`] (seam state and budget usage) from
+    /// SQLite's `delta_resolution_meta` and `delta_seam_file_state` tables,
+    /// and compute the invalidated file set for `mutated_buckets` via targeted
     /// indexed queries against `delta_bucket_deps`, without scanning
-    /// `delta_file_state.deps_blob`.
+    /// `delta_file_state.deps_blob` or decoding any monolithic `seam_state_blob`.
     pub fn load_delta_resolution_meta(
         &self,
         mutated_buckets: &BTreeSet<u64>,
         changed_or_deleted: &BTreeSet<String>,
     ) -> Result<(ResolutionMetaSnapshot, Vec<String>), String> {
-        let (seam_blob, base_seam_blob, usage_json, invalidated_paths): (
-            Vec<u8>,
-            Option<Vec<u8>>,
-            String,
-            Vec<String>,
-        ) = {
-            let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
-            let patch_meta: Option<(Vec<u8>, String)> =
-                if Self::relation_is_table(&conn, "delta_patch_meta").map_err(|e| e.to_string())? {
-                    conn.query_row(
-                    "SELECT seam_state_blob, usage_json FROM delta_patch_meta WHERE singleton = 1",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| format!("read delta_patch_meta from SQLite: {e}"))?
-                } else {
-                    None
-                };
+        self.load_delta_resolution_meta_opts(mutated_buckets, changed_or_deleted, true)
+    }
 
-            let (seam_blob, base_seam_blob, usage_json) = if let Some((p_seam, p_usage)) =
-                patch_meta
-            {
-                let base_seam: Vec<u8> = conn
-                    .query_row(
-                        "SELECT seam_state_blob FROM delta_resolution_meta WHERE singleton = 1",
-                        [],
-                        |row| row.get(0),
+    /// Variant of [`Self::load_delta_resolution_meta`] that skips reading and
+    /// decoding `delta_seam_file_state` when `load_seams` is `false`.
+    pub fn load_delta_resolution_meta_opts(
+        &self,
+        mutated_buckets: &BTreeSet<u64>,
+        changed_or_deleted: &BTreeSet<String>,
+        load_seams: bool,
+    ) -> Result<(ResolutionMetaSnapshot, Vec<String>), String> {
+        type RawSeamRows = Vec<(String, Vec<u8>)>;
+        let (usage_json, raw_seam_blobs, invalidated_paths): (String, RawSeamRows, Vec<String>) = {
+            let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
+            let usage_json: String = conn
+                .query_row(
+                    "SELECT usage_json FROM delta_resolution_meta WHERE singleton = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("read delta resolution meta from SQLite: {e}"))?;
+
+            let mut raw_seams = Vec::new();
+            if load_seams {
+                let mut seam_stmt = conn
+                    .prepare(
+                        "SELECT p.path, s.seam_blob
+                           FROM delta_seam_file_state s
+                           JOIN paths p ON p.id = s.file_id
+                          ORDER BY p.path",
                     )
-                    .map_err(|e| format!("read base seam_state_blob from SQLite: {e}"))?;
-                (p_seam, Some(base_seam), p_usage)
-            } else {
-                let (b_seam, b_usage): (Vec<u8>, String) = conn
-                    .query_row(
-                        "SELECT seam_state_blob, usage_json FROM delta_resolution_meta WHERE singleton = 1",
-                        [],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .map_err(|e| format!("read delta resolution meta from SQLite: {e}"))?;
-                (b_seam, None, b_usage)
-            };
+                    .map_err(|e| format!("prepare delta_seam_file_state query: {e}"))?;
+                let seam_rows = seam_stmt
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    })
+                    .map_err(|e| format!("query delta_seam_file_state: {e}"))?;
+                for row in seam_rows {
+                    raw_seams.push(row.map_err(|e| e.to_string())?);
+                }
+            }
 
             let mut invalidated = BTreeSet::new();
             if !mutated_buckets.is_empty() {
@@ -2484,20 +1993,17 @@ impl Store {
                     }
                 }
             }
-            (
-                seam_blob,
-                base_seam_blob,
-                usage_json,
-                invalidated.into_iter().collect(),
-            )
+            (usage_json, raw_seams, invalidated.into_iter().collect())
         };
 
-        if let Some(base_seam) = base_seam_blob {
-            let (base_slice, _) = unpack_seam_and_deps_dict(&base_seam)?;
-            let _: devmap_resolve::resolver::SeamIndexState = decode_zst_bincode(base_slice)?;
+        let decoded_entries: Result<Vec<(String, FileSeamEntry)>, String> = raw_seam_blobs
+            .into_par_iter()
+            .map(|(path, blob)| Ok((path, decode_zst_bincode::<FileSeamEntry>(&blob)?)))
+            .collect();
+        let mut seam_state = SeamIndexState::default();
+        for (path, entry) in decoded_entries? {
+            seam_state.insert_file_entry(&path, entry);
         }
-        let (seam_slice, _deps_dict) = unpack_seam_and_deps_dict(&seam_blob)?;
-        let seam_state: devmap_resolve::resolver::SeamIndexState = decode_zst_bincode(seam_slice)?;
         let usage: ResolutionBudgetUsage = serde_json::from_str(&usage_json)
             .map_err(|e| format!("decode delta usage_json: {e}"))?;
         Ok((
@@ -2892,6 +2398,13 @@ impl Store {
             unsigned_symbols,
         };
         Ok((projected, coverage))
+    }
+
+    /// Release as much non-essential SQLite page cache memory as possible.
+    pub fn shrink_memory(&self) {
+        if let Ok(conn) = lock_conn(&self.conn) {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
     }
 
     /// Count how many per-file rows currently exist in `delta_file_state` (for

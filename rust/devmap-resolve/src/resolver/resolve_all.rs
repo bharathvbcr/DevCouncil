@@ -1501,6 +1501,28 @@ impl Resolver {
         meta: &mut ResolutionMetaSnapshot,
         limits: ResolutionLimits,
     ) -> Result<DeltaResolutionPatch, ResolutionLimitError> {
+        self.compute_delta_resolution_patch_with_seams(
+            changed_extractions,
+            invalidated_extractions,
+            deleted_paths,
+            meta,
+            limits,
+            true,
+        )
+    }
+
+    /// Variant of [`Self::compute_delta_resolution_patch`] that skips
+    /// cross-language seam re-resolution when `resolve_seams` is `false`
+    /// (caller reuses the prior generation's `WiredTo` edges directly).
+    pub fn compute_delta_resolution_patch_with_seams(
+        &self,
+        changed_extractions: &[Extraction],
+        invalidated_extractions: &[Extraction],
+        deleted_paths: &[String],
+        meta: &mut ResolutionMetaSnapshot,
+        limits: ResolutionLimits,
+        resolve_seams: bool,
+    ) -> Result<DeltaResolutionPatch, ResolutionLimitError> {
         let global_candidates = Mutex::new(GlobalCandidateCache {
             degrade: false,
             ..Default::default()
@@ -1617,9 +1639,11 @@ impl Resolver {
             }
         }
 
-        meta.seam_state
-            .apply_delta(changed_extractions, deleted_paths);
-        new_edges.extend(self.resolve_cross_language_seams_from_state(&meta.seam_state));
+        if resolve_seams {
+            meta.seam_state
+                .apply_delta(changed_extractions, deleted_paths);
+            new_edges.extend(self.resolve_cross_language_seams_from_state(&meta.seam_state));
+        }
 
         sort_edges(&mut new_edges);
         new_edges.dedup_by(|left, right| edges_equal(left, right));
@@ -1629,7 +1653,11 @@ impl Resolver {
             removed_or_target,
             new_edges,
             new_unresolved,
-            receiver_types: self.receiver_types.as_untracked().clone(),
+            receiver_types: if self.is_lazy() {
+                BTreeMap::new()
+            } else {
+                self.receiver_types.as_untracked().clone()
+            },
             reexport_chains: self.reexport_chains.as_untracked().clone(),
             usage: delta_budget,
         })

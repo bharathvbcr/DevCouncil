@@ -4297,19 +4297,13 @@ impl Resolver {
         };
 
         self.declared_types
-            .range(prefix.clone()..)
-            .take_while(|(k, _)| k.starts_with(&prefix))
-            .any(|(k, _)| matches_sibling(k))
+            .any_key_with_colon_prefix(file, &prefix, matches_sibling)
             || self
                 .scoped_receiver_types
-                .range(prefix.clone()..)
-                .take_while(|(k, _)| k.starts_with(&prefix))
-                .any(|(k, _)| matches_sibling(k))
+                .any_key_with_colon_prefix(file, &prefix, matches_sibling)
             || self
                 .field_initializers
-                .range(prefix.clone()..)
-                .take_while(|(k, _)| k.starts_with(&prefix))
-                .any(|(k, _)| matches_sibling(k))
+                .any_key_with_colon_prefix(file, &prefix, matches_sibling)
     }
 
     /// In Swift, SwiftUI `@Environment(Type.self) private var field` declares an environment property.

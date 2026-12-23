@@ -253,7 +253,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         })?;
         let m = seed::stage_seed_healing_wal(&source_store, &staged)
             .with_context(|| format!("cannot seed from {}", source_store.display()))?;
-        seed_resolver_snapshot(&source_store, &staged);
+        seed_resolver_state(&source_store, &staged);
         seed::rebind_staged(&staged, &root)?;
         let staged_store = Store::open(&staged)
             .with_context(|| "the seeded store cannot be opened by this devmap".to_string())?;
@@ -609,7 +609,7 @@ impl Plan {
     fn stage_into(&self, staged: &Path) -> anyhow::Result<SeedMethod> {
         let method = seed::stage_seed(&self.source_store, staged)
             .with_context(|| format!("cannot copy {}", self.source_store.display()))?;
-        seed_resolver_snapshot(&self.source_store, staged);
+        seed_resolver_state(&self.source_store, staged);
         seed::rebind_staged(staged, &self.root)?;
         Store::open(staged)
             .with_context(|| "the seed store cannot be opened by this devmap".to_string())?;
@@ -639,19 +639,42 @@ fn seed_resolution_reuse_dirs(source_root: &Path, target_root: &Path) {
     }
 }
 
-/// Clone the donor's resolver snapshot beside the staged store, so the first
-/// edit after a seed resolves only what it affects. Best-effort: the store
-/// names the snapshot by digest, so one the donor replaced during the copy is
-/// ignored, and that build resolves every file.
-fn seed_resolver_snapshot(source_store: &Path, staged_db: &Path) {
+/// Clone the donor's `resolver-state.sqlite` beside the staged store, so the
+/// first edit after a seed resolves only what it affects. Best-effort: the
+/// store names the state by token and generation, so one of another
+/// generation is dropped at placement, and that build resolves every file.
+///
+/// The donor's writer lock is not held, and a build patches the file in
+/// place, so a copy is kept only when the donor's file had no rollback journal
+/// and the same size and modification time before and after it was read.
+fn seed_resolver_state(source_store: &Path, staged_db: &Path) {
     let (Some(source), Some(target)) = (
-        devmap_store::resolver_snapshot_sidecar_path(source_store),
-        devmap_store::resolver_snapshot_sidecar_path(staged_db),
+        devmap_store::resolver_state_sidecar_path(source_store),
+        devmap_store::resolver_state_sidecar_path(staged_db),
     ) else {
         return;
     };
-    if seed::remove_file_if_present(&target).is_ok() && source.is_file() {
-        let _ = seed::clone_or_copy(&source, &target);
+    devmap_store::remove_resolver_state_sidecar_files(staged_db);
+    if let Some(legacy) = devmap_store::resolver_snapshot_sidecar_path(staged_db) {
+        let _ = seed::remove_file_if_present(&legacy);
+    }
+    let settled = |path: &Path| -> Option<(u64, std::time::SystemTime)> {
+        if ["-journal", "-wal"]
+            .iter()
+            .any(|suffix| seed::sidecar(path, suffix).exists())
+        {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        meta.is_file()
+            .then(|| meta.modified().ok().map(|at| (meta.len(), at)))?
+    };
+    let Some(before) = settled(&source) else {
+        return;
+    };
+    let copied = seed::clone_or_copy(&source, &target).is_ok();
+    if !copied || settled(&source) != Some(before) {
+        devmap_store::remove_resolver_state_sidecar_files(staged_db);
     }
 }
 
@@ -690,13 +713,14 @@ fn place_staged(staged_db: &Path, final_db: &Path) -> anyhow::Result<()> {
     for suffix in seed::SQLITE_SIDECARS {
         seed::remove_file_if_present(&seed::sidecar(final_db, suffix))?;
     }
-    // The staged store shares its directory, so its resolver snapshot is
-    // already at the final path. One the store does not name by digest was left
-    // by another store.
-    if !devmap_store::store_names_its_resolver_snapshot(staged_db) {
-        if let Some(resolver_sidecar) = devmap_store::resolver_snapshot_sidecar_path(final_db) {
-            seed::remove_file_if_present(&resolver_sidecar)?;
-        }
+    // The staged store shares its directory, so its resolver state is already
+    // at the final path. One the store does not name by token and generation
+    // was left by another store. The legacy snapshot file is never read.
+    if !devmap_store::store_names_its_resolver_state(staged_db) {
+        devmap_store::remove_resolver_state_sidecar_files(final_db);
+    }
+    if let Some(legacy) = devmap_store::resolver_snapshot_sidecar_path(final_db) {
+        seed::remove_file_if_present(&legacy)?;
     }
     let mut placed: Vec<PathBuf> = Vec::new();
     for suffix in seed::STORE_SIDECARS {
@@ -777,9 +801,13 @@ mod tests {
         for suffix in seed::STORE_SIDECARS {
             std::fs::write(seed::sidecar(&final_db, suffix), b"orphan").unwrap();
         }
-        let orphan_resolver_sidecar =
-            devmap_store::resolver_snapshot_sidecar_path(&final_db).unwrap();
-        std::fs::write(&orphan_resolver_sidecar, b"orphan resolver snapshot").unwrap();
+        let orphan_resolver_sidecars = [
+            devmap_store::resolver_state_sidecar_path(&final_db).unwrap(),
+            devmap_store::resolver_snapshot_sidecar_path(&final_db).unwrap(),
+        ];
+        for orphan in &orphan_resolver_sidecars {
+            std::fs::write(orphan, b"orphan resolver state").unwrap();
+        }
 
         place_staged(&staged, &final_db).unwrap();
 
@@ -790,10 +818,13 @@ mod tests {
                 "the orphan {suffix} survived placement"
             );
         }
-        assert!(
-            !orphan_resolver_sidecar.exists(),
-            "orphan resolver-snapshot.bin.zst must be swept on worktree seed placement"
-        );
+        for orphan in &orphan_resolver_sidecars {
+            assert!(
+                !orphan.exists(),
+                "orphan {} must be swept on worktree seed placement",
+                orphan.display()
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

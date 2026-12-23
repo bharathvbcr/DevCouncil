@@ -28,9 +28,9 @@ const (
 	SnapshotManifestFileName = "manifest.json"
 
 	// SnapshotResolverSidecarFileName is the resolver state an incremental
-	// build starts from. devmap.sqlite names it by digest, so without it the
-	// first build over a restored snapshot resolves every file.
-	SnapshotResolverSidecarFileName = "resolver-snapshot.bin.zst"
+	// build starts from. devmap.sqlite names it by token and generation, so
+	// without it the first build over a restored snapshot resolves every file.
+	SnapshotResolverSidecarFileName = "resolver-state.sqlite"
 )
 
 var (

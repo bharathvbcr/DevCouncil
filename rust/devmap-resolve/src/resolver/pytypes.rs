@@ -912,12 +912,7 @@ impl Resolver {
             return true;
         }
         let all_key = format!("{module}::__all__");
-        let lowest = (module.clone(), all_key.clone(), String::new());
-        let has_all = self
-            .scope_locals
-            .range(lowest..)
-            .next()
-            .is_some_and(|(path, scope, _)| *path == module && *scope == all_key);
+        let has_all = self.scope_locals.any_in_file_scope(&module, &all_key);
         if has_all {
             return self
                 .scope_locals

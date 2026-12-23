@@ -1,6 +1,7 @@
 use super::*;
 use devmap_extract::model::rust_mod_declaration_name;
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Pass2Universe {
     pub(super) python_packages: BTreeSet<String>,
     pub(super) rust_crates: BTreeSet<String>,
@@ -48,6 +49,8 @@ impl Resolver {
         // candidates and duplicate bindings when a caller reuses the object
         // for a rebuild.
         self.file_surface_digests.clear();
+        self.table_meta.clear();
+        self.lazy_runtime = None;
         self.symbol_index.clear();
         self.file_symbols.clear();
         self.selector_symbols.clear();

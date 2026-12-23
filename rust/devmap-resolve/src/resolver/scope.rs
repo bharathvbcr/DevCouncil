@@ -630,10 +630,7 @@ impl Resolver {
     }
 
     pub(super) fn type_declares_any_method(&self, family: LangFamily, type_name: &str) -> bool {
-        self.type_methods
-            .range((family, type_name.to_string(), String::new())..)
-            .next()
-            .is_some_and(|((f, t, _), _)| *f == family && t == type_name)
+        self.type_methods.any_in_type_group(family, type_name)
     }
 
     pub(super) fn type_has_method(
