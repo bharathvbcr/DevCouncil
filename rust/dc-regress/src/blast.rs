@@ -1100,41 +1100,6 @@ fn place_file<G: CodeGraph>(
     }
 }
 
-/// Whether `path` is a strictly non-code documentation, changelog, license, or
-/// VCS/editor metadata file whose unindexed edits cannot break executable code
-/// semantics when real code symbols were already seeded.
-fn is_non_code_metadata_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let file_name = lower.rsplit('/').next().unwrap_or(lower.as_str());
-    if matches!(
-        file_name,
-        ".gitignore" | ".gitattributes" | ".editorconfig" | ".clang-format" | "codeowners"
-    ) {
-        return true;
-    }
-    // The whole name must match, with at most a documentation extension:
-    // `changes.rs`, `notice.ts` and `requirements.txt` are not prose. MDX can
-    // hold code, and version files choose the toolchain.
-    let (stem, is_prose) = match file_name.rsplit_once('.') {
-        None => (file_name, false),
-        Some((stem, "md" | "markdown" | "rst" | "adoc")) => (stem, true),
-        Some((stem, "txt")) => (stem, false),
-        Some(_) => return false,
-    };
-    is_prose
-        || matches!(
-            stem,
-            "license"
-                | "licence"
-                | "copying"
-                | "notice"
-                | "changelog"
-                | "changes"
-                | "authors"
-                | "contributors"
-        )
-}
-
 /// Whether an unattributed range is benign and should not flip `complete` to
 /// `false` via [`Unavailable::ChangeUnattributed`].
 fn is_benign_unattributed(entry: &UnattributedChange, has_seeds: bool) -> bool {
@@ -1147,7 +1112,6 @@ fn is_benign_unattributed(entry: &UnattributedChange, has_seeds: bool) -> bool {
             non_symbol_kind: Some(NonSymbolKind::Import),
             ..
         } => has_seeds,
-        UnattributedReason::FileNotIndexed => has_seeds && is_non_code_metadata_path(&entry.path),
         _ => false,
     }
 }
@@ -2391,41 +2355,19 @@ mod tests {
         assert_eq!(classify_outside_symbol_range(src, "python", 1, 7, 7), None);
     }
 
+    /// The Go gate recomputes this rule and never waives an unindexed file, so
+    /// not even prose may be benign here.
     #[test]
-    fn non_code_metadata_files_are_benign_when_seeded_but_unindexed_source_files_stay_unattributed()
-    {
-        let changelog = UnattributedChange {
-            path: "CHANGELOG.md".into(),
-            start_line: 1,
-            end_line: 5,
-            reason: UnattributedReason::FileNotIndexed,
-        };
-        assert!(is_benign_unattributed(&changelog, true));
-        assert!(!is_benign_unattributed(&changelog, false));
-
-        for path in ["LICENSE", "docs/NOTICE.txt", "guide.rst", ".gitignore"] {
-            assert!(is_non_code_metadata_path(path), "{path}");
+    fn an_unindexed_file_is_never_benign() {
+        for path in ["CHANGELOG.md", "README.md", "src/errors.ts"] {
+            let change = UnattributedChange {
+                path: path.into(),
+                start_line: 1,
+                end_line: 5,
+                reason: UnattributedReason::FileNotIndexed,
+            };
+            assert!(!is_benign_unattributed(&change, true), "{path}");
+            assert!(!is_benign_unattributed(&change, false), "{path}");
         }
-        for path in [
-            "src/changes.rs",
-            "notice.ts",
-            "license-check.py",
-            "requirements.txt",
-            "CMakeLists.txt",
-            "docs/page.mdx",
-            ".nvmrc",
-            ".python-version",
-            "Makefile",
-        ] {
-            assert!(!is_non_code_metadata_path(path), "{path}");
-        }
-
-        let unindexed_source = UnattributedChange {
-            path: "packages/zod/src/v4/core/errors.ts".into(),
-            start_line: 1,
-            end_line: 10,
-            reason: UnattributedReason::FileNotIndexed,
-        };
-        assert!(!is_benign_unattributed(&unindexed_source, true));
     }
 }
