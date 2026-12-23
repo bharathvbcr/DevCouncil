@@ -14,7 +14,11 @@ import (
 	"unicode"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
+
+// maxHostTreeOutput bounds what one listing of a tree may print.
+const maxHostTreeOutput = 64 << 20
 
 // This file is the one reading of an enterprise's or a task's forbidden list for
 // the paths of a host command. Each path is asked about under every name it has
@@ -83,14 +87,19 @@ func (g FileGate) evaluateHostTree(path HostPath, task *dc.Task, taskID string) 
 	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(pair string) bool {
 		return strings.HasPrefix(pair, "GIT_")
 	}), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
-	out, err := cmd.Output()
+	proc.ConfigureGroup(cmd)
+	listed := &proc.CappedBuffer{Limit: maxHostTreeOutput}
+	cmd.Stdout = listed
+	err, timedOut := proc.RunBounded(ctx, cmd.Run)
 	switch {
-	case ctx.Err() != nil:
+	case timedOut || ctx.Err() != nil:
 		return unchecked("it took longer than " + hostRequestTimeout.String())
 	case err != nil:
 		return unchecked("git could not list them")
+	case listed.Overflowed():
+		return unchecked("there are too many")
 	}
-	for name := range strings.SplitSeq(strings.TrimSuffix(string(out), "\x00"), "\x00") {
+	for name := range strings.SplitSeq(strings.TrimSuffix(listed.String(), "\x00"), "\x00") {
 		if name == "" {
 			continue
 		}
