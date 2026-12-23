@@ -343,7 +343,7 @@ func readerBehindWrapper(words []shellWord, at int) (reader, judgedFrom int) {
 			return at, at
 		}
 	}
-	for start < len(words) && commandWrappers[wrapperName(words[start].text)] {
+	for start < len(words) && !words[start].quotedHead && commandWrappers[wrapperName(words[start].text)] {
 		next := -1
 		for j := start + 1; j < len(words); j++ {
 			name := wrapperName(words[j].text)

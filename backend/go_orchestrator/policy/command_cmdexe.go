@@ -293,6 +293,13 @@ func cmdProgramAt(words []shellWord, spans []shellWordSpan) int {
 	if at := cmdBehindWrapper(words, spans, peel.at, runsCmd, 0); at >= 0 {
 		return at
 	}
+	// Behind a wrapper with a quoted name any cmd word counts: what cmd.exe and
+	// sh make of the quotes differs.
+	if peel.quoted >= 0 {
+		if at := cmdWordFrom(words, peel.quoted+1, runsCmd); at >= 0 {
+			return at
+		}
+	}
 	for i, w := range words {
 		if cmdExecWords[w.text] {
 			if at := cmdBehindWrapper(words, spans, i+1, runsCmd, 0); at >= 0 {

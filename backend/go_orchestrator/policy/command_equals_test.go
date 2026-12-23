@@ -148,6 +148,67 @@ func TestAPrefixOfZshLeavesTheCommandItsJudgement(t *testing.T) {
 	}
 }
 
+// A line may be run by a shell that knows no `noglob`, and then the word is a
+// program nobody knows. Seeing the command behind a prefix or a quoted wrapper
+// must not lift a refusal such a program gets.
+func TestSeeingThroughAWordNeverWeakensARefusal(t *testing.T) {
+	gate := CommandGate{HardRules: true, Root: t.TempDir()}
+	weight := func(d Decision) int {
+		switch {
+		case d.Action != Deny:
+			return 0
+		case d.Severity != Hard:
+			return 1
+		case IsUnreadableRule(d.Rule):
+			return 2
+		}
+		return 3
+	}
+	seenThrough := []string{"noglob", "nocorrect", "-", "repeat", `"noglob"`, `\noglob`, "'-'"}
+	for wrapper := range commandWrappers {
+		if strings.HasPrefix(wrapper, "-") {
+			continue // an option of find, and no program
+		}
+		seenThrough = append(seenThrough, `"`+wrapper+`"`, "'"+wrapper+"'", `\`+wrapper, `"/usr/bin/`+wrapper+`"`)
+	}
+	lifted := 0
+	for _, word := range seenThrough {
+		for _, rest := range []string{
+			"cat /etc/shadow", "ls .env", "echo .env", "cp a /etc/x", "tee /etc/hosts", "5 cat /etc/shadow", "cat a.go",
+			"-x ls .env", "git push origin main", "rm -rf /", "eval ls", `"env" cp a /etc/x`, "noglob ls .env", "cmd /C del x",
+		} {
+			for _, place := range []string{"%s", "true; %s", "(%s)", "FOO=1 %s", "time %s", "echo \"$(%s)\"", "if true; then %s; fi", "X=1; %s | cat"} {
+				line := strings.Replace(place, "%s", word+" "+rest, 1)
+				unknown := strings.Replace(place, "%s", "zz "+rest, 1)
+				got, want := gate.EvaluateCommand(line, nil), gate.EvaluateCommand(unknown, nil)
+				if weight(got) < weight(want) {
+					t.Errorf("%q: %s %s, but %q: %s %s", line, got.Severity, got.Rule, unknown, want.Severity, want.Rule)
+				}
+				if plain := strings.Replace(place, "%s", rest, 1); weight(gate.EvaluateCommand(plain, nil)) < weight(want) {
+					lifted++
+				}
+				if strings.Contains(got.Reason+got.Target, unpeeledMark) {
+					t.Errorf("%q: the mark is in the answer: %+v", line, got)
+				}
+			}
+		}
+	}
+	if lifted == 0 {
+		t.Error("no line here is refused only as an unknown program, so nothing was tried")
+	}
+	set, err := RedirectWrites(`"timeout" cmd /C del x`)
+	if err != nil || !set.Opaque {
+		t.Errorf("what cmd.exe writes behind a quoted wrapper is not read: %+v, %v", set, err)
+	}
+	// The dash of env is its option, and an operand is only an operand.
+	for _, line := range []string{"env - ls", "env -i - ls", "/usr/bin/env - A=1 ls", "exec - ls a", "cat -", "ls 'env' noglob", "bash x.sh -"} {
+		plain := gate.EvaluateCommand(line, nil)
+		if _, asPrograms, _ := lineReadings(line); plain.Severity == Hard {
+			t.Errorf("%q: %+v, with the readings %q", line, plain, asPrograms)
+		}
+	}
+}
+
 // Quoting the name of a wrapper changes nothing about what it runs.
 func TestAQuotedWrapperIsTheWrapper(t *testing.T) {
 	gate := CommandGate{HardRules: true, Root: t.TempDir()}
@@ -286,7 +347,7 @@ func TestEverydayLinesKeepTheirAnswer(t *testing.T) {
 	if d := gate.EvaluateCommand("=git status", nil); refusesForWhatItDoes(d) {
 		t.Errorf("=git status: %+v", d)
 	}
-	if got, truncated := lineReadings("=git status"); truncated || !reflect.DeepEqual(got, []string{"git status", "=git status"}) {
+	if got, _, truncated := lineReadings("=git status"); truncated || !reflect.DeepEqual(got, []string{"git status", "=git status"}) {
 		t.Errorf("the readings of =git status are %q", got)
 	}
 }
@@ -323,7 +384,7 @@ func TestZshRunsWhatIsRead(t *testing.T) {
 		if (missing == nil) != tt.runs {
 			t.Errorf("%q ran tgt: %v, want %v (%s)", tt.line, missing == nil, tt.runs, out)
 		}
-		readings, _ := lineReadings(tt.line)
+		readings, _, _ := lineReadings(tt.line)
 		read := slices.ContainsFunc(readings, func(reading string) bool {
 			for _, clause := range SplitCommandChain(reading) {
 				words := shellWords(clause)

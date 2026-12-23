@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 )
 
 // lineReadings returns the lines a gate judges in place of command: every
@@ -16,18 +18,132 @@ import (
 // readings that name the program come first: of two refusals of one weight the
 // one that says what is run is reported. With truncated set, some readings of
 // the variables are missing and the line as written is among those returned.
-func lineReadings(command string) (readings []string, truncated bool) {
+//
+// The readings in asPrograms (unpeeled) are judged as well, after the others.
+func lineReadings(command string) (readings, asPrograms []string, truncated bool) {
 	readings, truncated = expandBindings(command)
 	if truncated {
 		readings = append([]string{command}, readings...)
 	}
+	asPrograms = unpeeled(readings)
 	var named []string
 	for _, reading := range readings {
 		if other := withProgramsNamed(reading); !slices.Contains(readings, other) && !slices.Contains(named, other) {
 			named = append(named, other)
 		}
 	}
-	return append(named, readings...), truncated
+	return append(named, readings...), asPrograms, truncated
+}
+
+// unpeeledMark is put at the end of a word that a reading takes as the program itself and not
+// as something that runs the word behind it: with it, the word is the name of a
+// program nobody knows. A private-use character, so that no name anyone writes
+// holds it; it never leaves this package.
+const unpeeledMark = "\uE000"
+
+// unpeeled returns those of readings that hold a prefix of zsh (zshPrefix) or a
+// wrapper with a quoted name, with each of them marked as the program itself.
+//
+// Bash has no `noglob`, and what the word behind it means there is unknown. An
+// unknown program is refused operands that a known one may have, so a line is
+// judged this way too, and seeing through the word can only add to a refusal.
+// Only a hard refusal of such a reading counts: what is allowed was always
+// decided on the line as it is written.
+func unpeeled(readings []string) []string {
+	var marked []string
+	for _, reading := range readings {
+		if other := markUnpeeled(reading); other != reading {
+			marked = append(marked, other)
+		}
+	}
+	return marked
+}
+
+func markUnpeeled(line string) string {
+	var b strings.Builder
+	begins, done := true, 0
+	for i, r := range line {
+		if begins {
+			size := unpeeledWord(line[i:])
+			switch {
+			case size == 0:
+			case withoutQuotes.Replace(line[i:i+size]) != "-":
+				b.WriteString(line[done:i+size] + unpeeledMark)
+				done = i + size
+			case !afterItsWrapper(line[:i]):
+				// In front, or the word would be read as an option.
+				b.WriteString(line[done:i] + unpeeledMark)
+				done = i
+			}
+		}
+		begins = unicode.IsSpace(r) || strings.ContainsRune(wordBreaks, r) || r == '\'' || r == '"'
+	}
+	return b.String() + line[done:]
+}
+
+// wordBreaks are the characters, beside white space, a word ends at.
+const wordBreaks = ";&|(){}<>`"
+
+var withoutQuotes = strings.NewReplacer(`\`, "", "'", "", `"`, "")
+
+// unpeeledWord returns the length of the word text begins with when that is a
+// prefix of zsh, quoted or not, or a wrapper whose name begins inside quotes,
+// and 0 otherwise.
+func unpeeledWord(text string) int {
+	if end := strings.IndexFunc(text, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(wordBreaks, r)
+	}); end >= 0 {
+		text = text[:end]
+	}
+	if text == "" {
+		return 0
+	}
+	name := withoutQuotes.Replace(text)
+	switch head := text[:1]; head {
+	case "'", `"`:
+		// An odd quote opens a longer text, whose first word this is not.
+		if strings.Count(text, head)%2 != 0 {
+			return 0
+		}
+	case `\`:
+	default:
+		if name == "nocorrect" || name == "repeat" {
+			return len(text)
+		}
+		if name != "noglob" && name != "-" {
+			return 0
+		}
+	}
+	if name == "noglob" || name == "-" || commandWrappers[wrapperName(name)] {
+		return len(text)
+	}
+	return 0
+}
+
+// afterItsWrapper reports whether text ends in a wrapper that takes a `-` as an
+// option, and in options of it: `env - ls` runs ls without the environment.
+func afterItsWrapper(text string) bool {
+	if at := strings.LastIndexAny(text, wordBreaks+"\n"); at >= 0 {
+		text = text[at+1:]
+	}
+	words := strings.Fields(text)
+	for i := len(words) - 1; i >= 0; i-- {
+		if wrapperSpecs[wrapperName(withoutQuotes.Replace(words[i]))].assigns {
+			return true
+		}
+		if !strings.HasPrefix(words[i], "-") && !isAssignmentWord(words[i]) {
+			return false
+		}
+	}
+	return false
+}
+
+// evaluateUnpeeled judges a reading of unpeeled: a hard refusal, or nothing.
+func (g CommandGate) evaluateUnpeeled(reading string, task *dc.Task) (Decision, bool) {
+	d := g.evaluate(reading, task, 0)
+	d.Reason = strings.ReplaceAll(d.Reason, unpeeledMark, "")
+	d.Target = strings.ReplaceAll(d.Target, unpeeledMark, "")
+	return d, d.Action == Deny && d.Severity == Hard
 }
 
 // zshPrefix returns how many words the prefix at words[i] takes, or 0 when none

@@ -207,7 +207,22 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 	// Each reading of the line (lineReadings) is judged in full, and the most
 	// important refusal among them is the answer, ranked exactly as evaluate
 	// ranks clauses.
-	readings, truncated := lineReadings(command)
+	readings, asPrograms, truncated := lineReadings(command)
+	judge := func(decisions []Decision) []Decision {
+		for _, reading := range readings {
+			d := g.evaluate(reading, task, 0)
+			decisions = append(decisions, d)
+			if refusesForWhatItDoes(d) {
+				return decisions
+			}
+		}
+		for _, reading := range asPrograms {
+			if d, hard := g.evaluateUnpeeled(reading, task); hard {
+				decisions = append(decisions, d)
+			}
+		}
+		return decisions
+	}
 	if truncated {
 		// A reading past the caps was never judged, so the line is refused
 		// rather than judged on the readings that fit. That refusal is about
@@ -220,27 +235,12 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 				fmt.Sprint(maxBindingValues)+" values per name and "+fmt.Sprint(maxBindingVariants)+
 				" combinations), so some of what it would run was not examined. Split it into smaller loops or name the files.",
 			command, taskID))
-		decisions := []Decision{truncation}
-		for _, reading := range readings {
-			d := g.evaluate(reading, task, 0)
-			decisions = append(decisions, d)
-			if refusesForWhatItDoes(d) {
-				break
-			}
-		}
-		d, _ := mostImportant(decisions)
+		d, _ := mostImportant(judge([]Decision{truncation}))
 		return d
 	}
-	if len(readings) == 1 {
-		return g.evaluate(readings[0], task, 0)
-	}
-	decisions := make([]Decision, 0, len(readings))
-	for _, reading := range readings {
-		d := g.evaluate(reading, task, 0)
-		decisions = append(decisions, d)
-		if refusesForWhatItDoes(d) {
-			break
-		}
+	decisions := judge(nil)
+	if len(decisions) == 1 {
+		return decisions[0]
 	}
 	if d, refused := mostImportant(decisions); refused {
 		return d

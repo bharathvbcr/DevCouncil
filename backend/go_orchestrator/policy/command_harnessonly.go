@@ -115,6 +115,9 @@ var wrapperSpecs = map[string]wrapperSpec{
 
 // commandPeel is what stepping through a clause's wrappers found.
 type commandPeel struct {
+	// quoted is the index of the first wrapper stepped over whose name begins
+	// inside quotes, or -1.
+	quoted int
 	// at is the index of the command word, or -1. With unknown set it is the
 	// best guess readerBehindWrapper-style: the first later word naming a
 	// program a rung knows (over-refusing is safe, skipping is not).
@@ -272,7 +275,7 @@ afterOptions:
 // with their own options are stepped over, and what the options mean is
 // reported.
 func peelCommand(words []shellWord) commandPeel {
-	p := commandPeel{at: -1}
+	p := commandPeel{at: -1, quoted: -1}
 	wrapped := false
 	for i := 0; i < len(words); i++ {
 		word := words[i]
@@ -306,6 +309,9 @@ func peelCommand(words []shellWord) commandPeel {
 					p.at = guessCommandWord(words, i+1)
 				}
 				return p
+			}
+			if word.quotedHead && p.quoted < 0 {
+				p.quoted = i
 			}
 			i = next - 1
 			wrapped = true
