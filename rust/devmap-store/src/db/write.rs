@@ -191,6 +191,7 @@ fn live_edge_tuple(
 
 /// Insert one literal site, resolving its owner through `symbols`.
 #[cfg(feature = "parse")]
+#[allow(clippy::too_many_arguments)]
 fn insert_literal_site(
     tx: &Connection,
     symbol_ids: &mut super::symbols::SymbolIds,
@@ -853,6 +854,7 @@ impl Store {
     }
 
     #[cfg(feature = "parse")]
+    #[allow(clippy::too_many_arguments)]
     fn write_payload_rows(
         tx: &Connection,
         payload_id: i64,
@@ -5309,11 +5311,11 @@ impl Store {
                             .push_ranked(
                                 sf,
                                 tf,
-                                &source_symbol,
-                                &target_symbol,
-                                &kind_label,
+                                source_symbol,
+                                target_symbol,
+                                kind_label,
                                 confidence,
-                                res_label.as_deref(),
+                                res_label,
                             )
                             .map_err(|err| refusal(err.to_string()))?;
                     }
