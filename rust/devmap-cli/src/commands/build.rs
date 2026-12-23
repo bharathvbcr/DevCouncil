@@ -2566,9 +2566,10 @@ fn run_build(
         Some(progress.timed("persist:vacuum", || store.vacuum_if_needed())?)
     } else {
         if !skip_delta_maintenance {
-            // The vacuum would have folded the WAL back into the main file.
-            // Without it the prune's frames would be the next opener's to read.
-            if let Err(error) = progress.timed("persist:checkpoint", || store.checkpoint_wal()) {
+            // What is left of the vacuum when there is nothing to reclaim: it
+            // begins by folding the WAL back into the main file. Without that
+            // the prune's frames would be the next opener's to read.
+            if let Err(error) = progress.timed("persist:vacuum", || store.checkpoint_wal()) {
                 progress.display.diagnostic(format_args!(
                     "reclaim: could not checkpoint after the prune: {error}"
                 ));

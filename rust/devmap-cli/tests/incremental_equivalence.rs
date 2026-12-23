@@ -5780,16 +5780,10 @@ fn the_scan_stat_cache_never_hides_an_edit() {
     let src = root.join("src");
     write_fixture(&src, 4);
     let edited = src.join("mod_1.py");
-    // Old enough that the timestamps are outside the ambiguous window, so the
-    // edits below are told apart by metadata and not by being re-read anyway.
-    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    for entry in std::fs::read_dir(&src).unwrap() {
-        let file = std::fs::File::options()
-            .write(true)
-            .open(entry.unwrap().path())
-            .unwrap();
-        file.set_modified(old).unwrap();
-    }
+    // Past the window in which a timestamp is too young to be trusted, so the
+    // edits below are told apart by metadata and not by being read anyway.
+    std::thread::sleep(std::time::Duration::from_millis(2_200));
+    let written = std::fs::metadata(&edited).unwrap().modified().unwrap();
     let before = std::fs::read_to_string(&edited).unwrap();
     build_json(&root);
     let mut stats = db_path(&root).into_os_string();
@@ -5804,7 +5798,7 @@ fn the_scan_stat_cache_never_hides_an_edit() {
         .write(true)
         .open(&edited)
         .unwrap()
-        .set_modified(old)
+        .set_modified(written)
         .unwrap();
     let out = build_json(&root);
     assert_eq!(out["files_resolved"].as_u64(), Some(1), "{out}");
