@@ -283,13 +283,14 @@ func StartupNoAuthGitEnv() []string {
 }
 
 // RunHardenedGit executes git in dir with hooks, fsmonitor, file:// protocol,
-// and submodule recursion disabled.
+// submodule recursion, and symlinks disabled.
 func RunHardenedGit(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	hardened := append([]string{
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.fsmonitor=false",
 		"-c", "protocol.file.allow=never",
 		"-c", "submodule.recurse=false",
+		"-c", "core.symlinks=false",
 	}, args...)
 	return runGitWithArgs(ctx, dir, env, hardened, args[0])
 }
@@ -300,6 +301,7 @@ func runLocalMirrorGit(ctx context.Context, dir string, env []string, args ...st
 		"-c", "core.fsmonitor=false",
 		"-c", "protocol.file.allow=always",
 		"-c", "submodule.recurse=false",
+		"-c", "core.symlinks=false",
 	}, args...)
 	return runGitWithArgs(ctx, dir, env, hardened, args[0])
 }

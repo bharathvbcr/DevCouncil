@@ -4649,6 +4649,31 @@ fn load_graph_health_from_store(
     };
     let rust_meta = meta.get("devmap_rust").and_then(Value::as_object);
 
+    // A build without `--manifest` advances the store and leaves this file
+    // behind, so the file's own generation has to match the store's. Any
+    // mismatch counts, since a rebuilt store restarts numbering. The oversized
+    // export stub records the id directly under `meta`.
+    let generation_id = rust_meta
+        .and_then(|m| m.get("generation_id"))
+        .or_else(|| meta.get("generation_id"))
+        .and_then(Value::as_i64);
+    let latest_generation = store.latest_generation_id()?.map(i64::from);
+    let (stale, stale_reason) = if generation_id.is_some() && generation_id == latest_generation {
+        (stale, stale_reason)
+    } else {
+        let name = |id: Option<i64>| id.map_or_else(|| "unknown".to_string(), |id| id.to_string());
+        let mismatch = format!(
+            "code_graph.json is from generation {}; the store is at generation {} — run `devmap build --manifest` to refresh graph_health",
+            name(generation_id),
+            name(latest_generation)
+        );
+        let reason = match stale_reason {
+            Some(stacked_reason) => format!("{stacked_reason}; {mismatch}"),
+            None => mismatch,
+        };
+        (true, Some(reason))
+    };
+
     let god_nodes = meta
         .get("god_nodes")
         .and_then(Value::as_array)
@@ -4747,9 +4772,6 @@ fn load_graph_health_from_store(
             "hotspots were not computed in this code_graph.json".to_string();
     }
 
-    let generation_id = rust_meta
-        .and_then(|m| m.get("generation_id"))
-        .and_then(Value::as_i64);
     let analysis_status = rust_meta
         .and_then(|m| m.get("analysis_status"))
         .and_then(Value::as_str)

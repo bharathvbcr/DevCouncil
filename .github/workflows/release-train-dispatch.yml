@@ -111,7 +111,7 @@ jobs:
             repo="$INPUT_REPO"
             tag="$INPUT_TAG"
           fi
-          if git diff --quiet -- protocols/release-train/v1.json README.md docs/ backend/contracts/; then
+          if git diff --quiet -- protocols/release-train/v1.json packages/shared-contracts/ README.md docs/ backend/contracts/; then
             echo "Manifest and generated docs already match ${repo}@${tag}."
             exit 0
           fi
@@ -119,7 +119,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$branch"
-          git add protocols/release-train/v1.json README.md docs/ backend/contracts/
+          git add protocols/release-train/v1.json packages/shared-contracts/ README.md docs/ backend/contracts/
           git commit -s -m "chore(release-train): promote verified ${repo} ${tag}"
           auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git -c "http.https://github.com/.extraheader=${auth_header}" push origin "HEAD:refs/heads/${branch}"
