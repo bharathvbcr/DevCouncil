@@ -38,10 +38,33 @@ use super::snapshot::{DeltaIndexOutcome, FileSurfaceDigest};
 use super::{LangFamily, Resolver};
 
 /// Languages whose per-file indexing is supported by `update_extractions_delta`.
+///
+/// The second list is the data, markup and script languages that contribute
+/// nothing to the index beyond the tables every file writes (symbols,
+/// selectors, members, scope locals, import bindings), all of which the update
+/// removes and re-inserts, and the heritage, exports and parse loss the surface
+/// hash covers. It names languages, not families: a language nobody has checked
+/// lands in `Generic` too, and has to be read against `index_file_pass1` and
+/// `index_file_pass2` before it is added. Not here, because a corpus-wide table
+/// is built from their facts and this update does not maintain it: Java, Kotlin
+/// and Scala (`jvm_*`), Swift, the C family, C#, PHP and Ruby.
 fn is_delta_supported_language(language: &str) -> bool {
     matches!(
         LangFamily::from_lang(language),
         LangFamily::JsTs | LangFamily::Rust | LangFamily::Python | LangFamily::Go
+    ) || matches!(
+        language,
+        "markdown"
+            | "json"
+            | "yaml"
+            | "toml"
+            | "config"
+            | "css"
+            | "shell"
+            | "sql"
+            | "hcl"
+            | "protobuf"
+            | "powershell"
     )
 }
 
@@ -250,6 +273,14 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
     }
 
     h.finish_non_zero()
+}
+
+/// Whether `next` declares a different set of symbol names than `prior`.
+fn declares_other_names(prior: &Extraction, next: &Extraction) -> bool {
+    let names = |ext: &Extraction| -> BTreeSet<String> {
+        ext.symbols.iter().map(|sym| sym.name.clone()).collect()
+    };
+    names(prior) != names(next)
 }
 
 /// Hash the exported symbol names of `ext` (used to detect if a file that is
@@ -751,10 +782,15 @@ impl Resolver {
         {
             return true;
         }
-        // Conservative check for JS/TS `export * from ...`: if any barrel file
-        // has `star_export_files` and this is a JS/TS file, changing its
-        // exported names could alter `reexport_chains`.
-        !self.star_export_files.as_untracked().is_empty()
+        // JS/TS `export * from ...`: the barrel publishes this file's names, so
+        // changing them alters `reexport_chains`. The export graph holds the
+        // resolved targets; a star whose specifier named no indexed file
+        // publishes nothing, and no edit can make it name one while the file
+        // set and the manifests stand.
+        self.ts_export_graph
+            .as_untracked()
+            .values()
+            .any(|node| node.wildcard_reexports.iter().any(|t| t == file_path))
     }
 
     /// Apply a file-scoped delta update to this already-indexed [`Resolver`].
@@ -869,15 +905,19 @@ impl Resolver {
                 ));
             }
             let new_exported_hash = compute_exported_names_hash(ext);
-            if new_exported_hash != old_digest.exported_names_hash {
-                if self.is_glob_reexport_target(&ext.file_path) {
-                    return DeltaIndexOutcome::FallbackRequired(format!(
-                        "glob re-export target mutated: {}",
-                        ext.file_path
-                    ));
-                }
-                surface_digests_changed = true;
+            let exports_changed = new_exported_hash != old_digest.exported_names_hash;
+            // A star re-export is expanded over every name its target declares,
+            // not only the exported ones (`use super::*` sees private names),
+            // and a delta does not expand it again.
+            if (exports_changed || declares_other_names(prior_ext, ext))
+                && self.is_glob_reexport_target(&ext.file_path)
+            {
+                return DeltaIndexOutcome::FallbackRequired(format!(
+                    "glob re-export target mutated: {}",
+                    ext.file_path
+                ));
             }
+            surface_digests_changed |= exports_changed;
             new_hashes.push((new_global_hash, new_exported_hash));
             prior_exts.push(prior_ext);
         }

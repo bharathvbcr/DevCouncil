@@ -5715,6 +5715,61 @@ fn an_incremental_build_keeps_every_contract_node() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// An edit to a document, a configuration file or a script applies in place
+/// like an edit to source: only that file is resolved, and the store matches a
+/// cold build. Such a file used to force the whole repository through the
+/// resolver because its language was not on the delta path's list.
+#[test]
+fn an_edit_to_a_document_or_configuration_file_stays_on_the_delta_path() {
+    let root = scratch("delta-data-languages");
+    write_fixture(&root.join("src"), 6);
+    let files: [(&str, &str, &str); 8] = [
+        (
+            "README.md",
+            "# Title\n\nSee [guide](docs/guide.md).\n",
+            "\n## Added\n\n`leaf_1` and [src](src/mod_1.py)\n",
+        ),
+        ("docs/guide.md", "# Guide\n\nText.\n", "\nMore.\n"),
+        ("data/table.json", "{\"alpha\": 1}\n", "\n"),
+        ("deploy.yaml", "name: demo\n", "added: leaf_1\n"),
+        (
+            "settings.toml",
+            "[demo]\nname = \"demo\"\n",
+            "extra = \"leaf_2\"\n",
+        ),
+        (
+            "schema.sql",
+            "CREATE TABLE a (id INTEGER);\n",
+            "CREATE TABLE b (id INTEGER);\n",
+        ),
+        ("site.css", ".a { color: red; }\n", ".b { color: blue; }\n"),
+        (
+            "run.sh",
+            "#!/bin/sh\nstart() { echo hi; }\nstart\n",
+            "stop() { start; }\nstop\n",
+        ),
+    ];
+    for (path, text, _) in &files {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    let cold = build_json(&root);
+    assert_eq!(cold["delta_index_used"].as_bool(), Some(false));
+    for (path, text, added) in &files {
+        std::fs::write(root.join(path), format!("{text}{added}")).unwrap();
+        let out = build_json(&root);
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(true),
+            "{path}: {out}"
+        );
+        assert_eq!(out["files_resolved"].as_u64(), Some(1), "{path}: {out}");
+    }
+    assert_full_build_and_query_parity_with_cold(&root, "delta-data-languages");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The stat cache beside the store saves reading a file whose metadata did not
 /// move, and never hides an edit: not one that keeps the size, not one that
 /// also puts the modification time back, and not when the cache is damaged.
