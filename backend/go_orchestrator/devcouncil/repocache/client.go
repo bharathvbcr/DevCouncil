@@ -73,6 +73,21 @@ func parseErrorCode(body []byte) string {
 	return ""
 }
 
+// noRedirectClient returns a copy of c, or a default client when c is nil, that
+// never follows a redirect. A followed 307 or 308 would send the signed request,
+// with the lease or install token in its body, to an address nobody configured.
+// c itself is left as the caller built it.
+func noRedirectClient(c *http.Client) *http.Client {
+	guarded := http.Client{Timeout: 2 * time.Minute}
+	if c != nil {
+		guarded = *c
+	}
+	guarded.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &guarded
+}
+
 // HTTPClient is the HMAC-authenticated ingress client used by `devcouncil-app`
 // to refresh warm bare mirrors in the sandboxed repo-cache service and obtain
 // single-job checkout lease tokens for `manvi-review-worker`.
@@ -123,11 +138,7 @@ func (c *HTTPClient) SyncAndLease(ctx context.Context, req SyncAndLeaseRequest) 
 	httpReq.Header.Set(HeaderTimestamp, ts)
 	httpReq.Header.Set(HeaderSignature, sig)
 
-	client := c.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 2 * time.Minute}
-	}
-	resp, err := client.Do(httpReq)
+	resp, err := noRedirectClient(c.HTTPClient).Do(httpReq)
 	if err != nil {
 		return SyncAndLeaseResponse{}, fmt.Errorf("repo-cache sync-and-lease request: %w", err)
 	}
@@ -153,6 +164,11 @@ func (c *HTTPClient) SyncAndLease(ctx context.Context, req SyncAndLeaseRequest) 
 // WorkerClient is the HMAC-authenticated worker client used by
 // `manvi-review-worker` to redeem checkout lease tokens from
 // `devcouncil-repocache` for read-only checkout archives.
+//
+// A worker host holds WorkerSecret only. The lease and ingress secrets mint
+// leases and refresh mirrors, so they never belong here. A lease token is not
+// single-use: whoever holds it and WorkerSecret can redeem it again until it
+// expires (MaxCheckoutLeaseTTL), so keep it out of logs and out of the checkout.
 type WorkerClient struct {
 	BaseURL       string
 	RedeemPath    string
@@ -208,16 +224,7 @@ func (c *WorkerClient) RedeemCheckout(ctx context.Context, req RedeemCheckoutReq
 	httpReq.Header.Set(HeaderTimestamp, ts)
 	httpReq.Header.Set(HeaderSignature, sig)
 
-	client := c.HTTPClient
-	if client == nil {
-		client = &http.Client{
-			Timeout: 2 * time.Minute,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
-	}
-	resp, err := client.Do(httpReq)
+	resp, err := noRedirectClient(c.HTTPClient).Do(httpReq)
 	if err != nil {
 		return ExtractResult{}, fmt.Errorf("repo-cache redeem request: %w", err)
 	}

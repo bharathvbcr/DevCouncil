@@ -22,6 +22,10 @@ const (
 	// DefaultMaxArchiveFiles bounds the total number of tar entries processed
 	// while extracting a redeemed checkout archive.
 	DefaultMaxArchiveFiles = 100_000
+
+	// maxTrailingBytes bounds what may follow the end-of-archive marker. Tar
+	// writers pad the last record (10 KiB for git archive).
+	maxTrailingBytes = 1 << 20
 )
 
 // ExtractLimits bounds resource usage when extracting an untrusted or redeemed
@@ -199,8 +203,14 @@ func ExtractCheckoutArchive(r io.Reader, destDir string, limits ExtractLimits) (
 		}
 	}
 
-	if err := gz.Close(); err != nil {
+	// The tar reader stops at its end marker. gzip checks the CRC and length
+	// only when the stream is read to its end, so read the padding too.
+	trailing, err := io.Copy(io.Discard, io.LimitReader(gz, maxTrailingBytes+1))
+	if err != nil {
 		return ExtractResult{}, fmt.Errorf("verify gzip stream trailer: %w", err)
+	}
+	if trailing > maxTrailingBytes {
+		return ExtractResult{}, fmt.Errorf("more than %d bytes follow after the archive", maxTrailingBytes)
 	}
 	return result, nil
 }
