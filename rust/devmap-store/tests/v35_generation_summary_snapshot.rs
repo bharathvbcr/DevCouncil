@@ -89,7 +89,7 @@ fn run_pipeline(
 
 #[test]
 fn summary_snapshot_persists_and_matches_live_sqlite_ledger() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 46);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 47);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
 
     let dir = tmp_dir("parity");

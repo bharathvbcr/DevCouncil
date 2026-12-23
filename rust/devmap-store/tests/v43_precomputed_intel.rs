@@ -83,7 +83,7 @@ fn run_pipeline(
 
 #[test]
 fn v43_schema_populates_precomputed_intel_tables_and_preserves_v30_floor() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 46);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 47);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
 
     let dir = tmp_dir("populate");
@@ -107,7 +107,7 @@ fn v43_schema_populates_precomputed_intel_tables_and_preserves_v30_floor() {
     let user_ver: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_ver, 46);
+    assert_eq!(user_ver, 47);
 
     let reader_floor: i32 = conn
         .query_row(
@@ -252,7 +252,7 @@ fn v42_store_migrates_cleanly_to_v43() {
     // Simulate a v43 store by dropping the v45 `ask_body_fts` table and the four v44 tables, then stamping user_version = 43.
     {
         let conn = Connection::open(&db).unwrap();
-        conn.execute_batch(v45_shape::REDUCE_V46_TO_V45).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
         conn.execute_batch(
             "DROP TABLE IF EXISTS ask_body_fts;
              DROP TABLE generation_intel_meta;
@@ -269,7 +269,7 @@ fn v42_store_migrates_cleanly_to_v43() {
     let user_ver: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_ver, 46);
+    assert_eq!(user_ver, 47);
     for table in [
         "generation_intel_meta",
         "generation_god_nodes",

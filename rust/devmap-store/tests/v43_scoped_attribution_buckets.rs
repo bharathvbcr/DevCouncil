@@ -77,9 +77,9 @@ fn manifest(package_id: &str, root_dir: &str, declared_deps: &[&str]) -> Package
 
 #[test]
 fn schema_version_and_reader_floor_stay_v30_compatible() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 46);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 47);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
-    assert_eq!(SCHEMA_READER_FLOORS.last(), Some(&(46, 30)));
+    assert_eq!(SCHEMA_READER_FLOORS.last(), Some(&(47, 30)));
 
     let dir = tmp_dir("compat");
     let db = dir.join("devmap.sqlite");

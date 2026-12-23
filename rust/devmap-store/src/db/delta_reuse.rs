@@ -1146,7 +1146,7 @@ fn decode_raw_le_u64s(bytes: &[u8]) -> Result<Vec<u64>, String> {
 }
 
 /// The buckets one file reads. A literal is a [`dep_fingerprint`] (the whole
-/// bucket id in a blob from before v46); a dictionary entry is the bucket id.
+/// bucket id in a blob from before v47); a dictionary entry is the bucket id.
 #[cfg(feature = "parse")]
 fn decode_deps_blob(bytes: &[u8], dict: &[u64]) -> Result<Vec<u64>, String> {
     if bytes.is_empty() {
@@ -2863,7 +2863,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dependencies_round_trip_by_fingerprint_and_a_blob_from_before_v46_still_reads() {
+    fn dependencies_round_trip_by_fingerprint_and_a_blob_from_before_v47_still_reads() {
         // High bits set, so a decoder that compared whole ids would miss them.
         let deps: Vec<u64> = (1..2000u64)
             .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))

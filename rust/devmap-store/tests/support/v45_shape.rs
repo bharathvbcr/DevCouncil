@@ -1,7 +1,7 @@
-//! The schema-45 names of the relations v46 turned into views, for tests that
+//! The schema-45 names of the relations v47 turned into views, for tests that
 //! plant rows under them or reduce a store to v45.
 
-/// Lets the connection it runs on `INSERT` into the v46 compat views.
+/// Lets the connection it runs on `INSERT` into the v47 compat views.
 ///
 /// `TEMP` triggers belong to the connection and never reach the store file,
 /// which would refuse them (`Store::reject_triggers`).
@@ -57,10 +57,10 @@ BEGIN
 END;
 ";
 
-/// Undo `Store::migrate_to_v46`: the v45 tables back under their own names,
+/// Undo `Store::migrate_to_v47`: the v45 tables back under their own names,
 /// with the rows and ids the views report.
 #[allow(dead_code)]
-pub const REDUCE_V46_TO_V45: &str = "
+pub const REDUCE_V47_TO_V45: &str = "
 CREATE TABLE unresolved_texts_v45 (
     id   INTEGER PRIMARY KEY AUTOINCREMENT,
     text TEXT NOT NULL UNIQUE

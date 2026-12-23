@@ -440,6 +440,8 @@ impl UnsupportedSchema {
             crate::RecoveryAction::upgrade_devmap(found, expected)
         } else if (1..=PYTHON_INDEX_SCHEMA_VERSION).contains(&found) {
             crate::RecoveryAction::replace_legacy_python_store(found)
+        } else if SKIPPED_SCHEMA_VERSIONS.contains(&found) {
+            crate::RecoveryAction::replace_unreleased_store(found)
         } else {
             crate::RecoveryAction::migrate_store(found, expected)
         };
@@ -532,7 +534,7 @@ fn validate_head_sha(head_sha: &str) -> Result<()> {
 }
 
 use crate::coverage::{CoverageGaps, DiscoveryRefusal};
-use crate::schema::{CURRENT_SCHEMA_VERSION, PYTHON_INDEX_SCHEMA_VERSION};
+use crate::schema::{CURRENT_SCHEMA_VERSION, PYTHON_INDEX_SCHEMA_VERSION, SKIPPED_SCHEMA_VERSIONS};
 
 /// Failed drain attempts after which a pending path stops being retried.
 ///
@@ -3722,7 +3724,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     // built the pool with the wrong columns would pass the gate and fail at the
     // first write.
     ("unresolved_texts", &["id", "text"]),
-    // v46's base tables, for the same reason.
+    // v47's base tables, for the same reason.
     ("symbol_texts", &["id", "text"]),
     ("symbol_text_sweep", &["singleton", "swept_at"]),
     ("ledger_text_shapes", &["id", "head", "mid", "tail"]),

@@ -1,4 +1,4 @@
-//! The text dictionaries the row tables name by id since schema v46.
+//! The text dictionaries the row tables name by id since schema v47.
 //!
 //! `symbol_texts` holds every qualified name, callee, receiver and edge
 //! endpoint once. `ledger_texts` holds each unresolved-call reason as the ids
@@ -145,7 +145,7 @@ pub(super) struct Dictionary {
 pub(super) const SYMBOL_TEXTS: Dictionary = Dictionary {
     table: "symbol_texts",
     drop_indexes: "DROP INDEX IF EXISTS idx_symbol_texts_text;",
-    create_indexes: crate::schema::V46_SYMBOL_TEXTS,
+    create_indexes: crate::schema::V47_SYMBOL_TEXTS,
 };
 
 /// `literal_rows` is only written through this dictionary, so its value index
@@ -156,7 +156,7 @@ pub(super) const LITERAL_VALUES: Dictionary = Dictionary {
     drop_indexes: "DROP INDEX IF EXISTS idx_literal_values_text;
                    DROP INDEX IF EXISTS idx_payload_literals_value;
                    DROP INDEX IF EXISTS idx_literal_rows_owner;",
-    create_indexes: crate::schema::V46_LITERAL_INDEXES,
+    create_indexes: crate::schema::V47_LITERAL_INDEXES,
 };
 
 /// The ids of one text dictionary for one write.
@@ -528,7 +528,7 @@ pub(super) fn intern_ledger_texts(
     Ok(ids)
 }
 
-/// Copy the v45 ledger into the v46 tables, keeping every row and text id.
+/// Copy the v45 ledger into the v47 tables, keeping every row and text id.
 pub(super) fn backfill_ledger(conn: &Connection) -> Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO symbol_texts (text)
@@ -946,10 +946,10 @@ mod tests {
     fn store_with_symbols(count: i64) -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         for batch in [
-            crate::schema::V46_SYMBOL_TEXTS,
-            crate::schema::V46_LEDGER_TABLES,
-            crate::schema::V46_PAYLOAD_TABLES,
-            crate::schema::V46_EDGE_TABLES,
+            crate::schema::V47_SYMBOL_TEXTS,
+            crate::schema::V47_LEDGER_TABLES,
+            crate::schema::V47_PAYLOAD_TABLES,
+            crate::schema::V47_EDGE_TABLES,
         ] {
             conn.execute_batch(batch).unwrap();
         }
@@ -1059,7 +1059,7 @@ mod tests {
     #[test]
     fn an_id_found_by_address_is_the_id_of_the_text() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(crate::schema::V46_SYMBOL_TEXTS).unwrap();
+        conn.execute_batch(crate::schema::V47_SYMBOL_TEXTS).unwrap();
         let mut texts: Vec<String> = (0..500).map(|n| format!("pkg::name_{}", n % 200)).collect();
         texts.push(String::new());
         let joined = String::from("abab");

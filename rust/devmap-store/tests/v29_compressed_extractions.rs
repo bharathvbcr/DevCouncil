@@ -212,7 +212,7 @@ fn reduce_to_v28(db: &Path) {
         )
         .unwrap();
     }
-    conn.execute_batch(v45_shape::REDUCE_V46_TO_V45).unwrap();
+    conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
     conn.execute_batch(
         "DROP TABLE IF EXISTS generation_package_deps;
          DROP TABLE IF EXISTS generation_package_members;
@@ -235,7 +235,7 @@ fn reduce_to_v28(db: &Path) {
 #[test]
 fn a_new_store_holds_every_extraction_as_a_frame_with_its_entry_wiring() {
     let (dir, db) = written_store("frames");
-    assert_eq!(CURRENT_SCHEMA_VERSION, 46);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 47);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
     assert_eq!(
         one::<i64>(&db, "PRAGMA user_version"),

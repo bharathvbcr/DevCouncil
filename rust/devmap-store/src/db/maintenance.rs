@@ -652,7 +652,7 @@ impl Store {
         }
         // The declared layout, not the stored one: a store whose index was too
         // damaged to rebuild when it migrated still has the old one.
-        let definition = crate::schema::V46_NODES_FTS;
+        let definition = crate::schema::V47_NODES_FTS;
 
         let is_corrupt = |error: &rusqlite::Error| {
             error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt)

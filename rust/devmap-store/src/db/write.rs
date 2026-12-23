@@ -3849,7 +3849,7 @@ impl Store {
                     }
                     close_ledger_rows(&tx, &close_rows, gen_id)?;
                     if rebuild_ledger_indexes {
-                        tx.execute_batch(crate::schema::V46_LEDGER_INDEXES)?;
+                        tx.execute_batch(crate::schema::V47_LEDGER_INDEXES)?;
                     }
                     unresolved_changed = !close_rows.is_empty() || inserted > 0;
                 } else {
@@ -4226,7 +4226,7 @@ impl Store {
                             });
                         insert_ledger_rows(tx, &mut symbols, rows, gen_id)?;
                         if rebuild_ledger_indexes {
-                            tx.execute_batch(crate::schema::V46_LEDGER_INDEXES)?;
+                            tx.execute_batch(crate::schema::V47_LEDGER_INDEXES)?;
                         }
                         Ok(())
                     };
@@ -7021,7 +7021,7 @@ fn insert_ledger_rows<'a>(
 
 /// Drop the ledger's secondary indexes for a write into an empty table, which
 /// recreates them with one sort each after its inserts
-/// ([`crate::schema::V46_LEDGER_INDEXES`]).
+/// ([`crate::schema::V47_LEDGER_INDEXES`]).
 #[cfg(feature = "parse")]
 fn drop_ledger_indexes(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute_batch(

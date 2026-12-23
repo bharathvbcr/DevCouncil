@@ -2233,7 +2233,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
 );
 "#;
 
-/// v46: rows name symbols, reasons and paths by id.
+/// v47: rows name symbols, reasons and paths by id.
 ///
 /// Measured on a cold DevCouncil store at v45 (3,538 files, 631 MiB): the
 /// ledger and its indexes were 169 MiB, of which 46 MiB was one partial index
@@ -2247,8 +2247,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
 /// still drives from an index and `COUNT(*)` still omits the join.
 ///
 /// The tables and the swap of each piece are separate batches because the rung
-/// copies rows between them (`Store::migrate_to_v46`).
-pub const V46_SYMBOL_TEXTS: &str = r#"
+/// copies rows between them (`Store::migrate_to_v47`).
+pub const V47_SYMBOL_TEXTS: &str = r#"
 CREATE TABLE IF NOT EXISTS symbol_texts (
     id   INTEGER PRIMARY KEY,
     text TEXT NOT NULL
@@ -2263,7 +2263,7 @@ CREATE TABLE IF NOT EXISTS symbol_text_sweep (
 "#;
 
 /// The unresolved-call ledger by id.
-pub const V46_LEDGER_TABLES: &str = r#"
+pub const V47_LEDGER_TABLES: &str = r#"
 -- A ledger text is `head || symbol || mid || path || tail`. A text that quotes
 -- no symbol and path is a shape of its own: whole in `head`, with ids 0.
 CREATE TABLE IF NOT EXISTS ledger_text_shapes (
@@ -2298,7 +2298,7 @@ CREATE TABLE IF NOT EXISTS ledger_rows (
 
 /// The ledger's secondary indexes, under the names v18, v24 and v31 gave them.
 /// A cold write drops them and runs this again after its inserts.
-pub const V46_LEDGER_INDEXES: &str = r#"
+pub const V47_LEDGER_INDEXES: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_unresolved_rows_callee ON ledger_rows(callee_id);
 CREATE INDEX IF NOT EXISTS idx_unresolved_rows_live_source ON ledger_rows(source_file_id);
 CREATE INDEX IF NOT EXISTS idx_unresolved_rows_source_symbol
@@ -2307,8 +2307,8 @@ CREATE INDEX IF NOT EXISTS idx_unresolved_rows_closed
     ON ledger_rows(valid_to) WHERE valid_to IS NOT NULL;
 "#;
 
-/// Replace the v22 ledger tables with views of the v46 ones.
-pub const V46_LEDGER_SWAP: &str = r#"
+/// Replace the v22 ledger tables with views of the v47 ones.
+pub const V47_LEDGER_SWAP: &str = r#"
 DROP VIEW IF EXISTS generation_unresolved;
 DROP TABLE unresolved_rows;
 DROP TABLE unresolved_texts;
@@ -2362,7 +2362,7 @@ SELECT g.id             AS generation_id,
 /// than sharing `symbol_texts`, so removing literals from a store
 /// (`strip_staged_literals`, `scrub_secret_values`) is emptying one dictionary
 /// that holds nothing else.
-pub const V46_PAYLOAD_TABLES: &str = r#"
+pub const V47_PAYLOAD_TABLES: &str = r#"
 CREATE TABLE IF NOT EXISTS literal_values (
     id   INTEGER PRIMARY KEY,
     text TEXT NOT NULL
@@ -2394,8 +2394,8 @@ CREATE TABLE IF NOT EXISTS clone_block_rows (
 ) WITHOUT ROWID;
 "#;
 
-/// Copy the v45 literals and clone blocks into [`V46_PAYLOAD_TABLES`].
-pub const V46_PAYLOAD_BACKFILL: &str = r#"
+/// Copy the v45 literals and clone blocks into [`V47_PAYLOAD_TABLES`].
+pub const V47_PAYLOAD_BACKFILL: &str = r#"
 INSERT INTO literal_values (text) SELECT DISTINCT value FROM payload_literals ORDER BY value;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_literal_values_text ON literal_values(text);
 INSERT OR IGNORE INTO symbol_texts (text)
@@ -2422,7 +2422,7 @@ SELECT b.payload_id, b.ord_in_file, q.id, n.id, b.block_kind, b.span_start, b.sp
 
 /// The literal indexes. A write into an empty table drops them and runs this
 /// after its inserts.
-pub const V46_LITERAL_INDEXES: &str = r#"
+pub const V47_LITERAL_INDEXES: &str = r#"
 CREATE UNIQUE INDEX IF NOT EXISTS idx_literal_values_text ON literal_values(text);
 CREATE INDEX IF NOT EXISTS idx_payload_literals_value ON literal_rows(value_id);
 -- For readers up to schema 45, which ask `payload_literals` for one symbol at a
@@ -2432,7 +2432,7 @@ CREATE INDEX IF NOT EXISTS idx_literal_rows_owner ON literal_rows(owner_id);
 "#;
 
 /// Replace the v28 literal table and the v37 clone-block table with views.
-pub const V46_PAYLOAD_SWAP: &str = r#"
+pub const V47_PAYLOAD_SWAP: &str = r#"
 DROP VIEW IF EXISTS generation_literals;
 DROP TABLE payload_literals;
 DROP TABLE payload_clone_blocks;
@@ -2482,7 +2482,7 @@ SELECT g.id          AS generation_id,
 
 /// Resolved edges by id. `confidence` and `resolution` stay plain columns: the
 /// two partial indexes that answer "is any live edge mislabelled" test them.
-pub const V46_EDGE_TABLES: &str = r#"
+pub const V47_EDGE_TABLES: &str = r#"
 CREATE TABLE IF NOT EXISTS edge_facts (
     edge_id         INTEGER PRIMARY KEY,
     source_file_id  INTEGER NOT NULL REFERENCES paths(id),
@@ -2499,8 +2499,8 @@ CREATE TABLE IF NOT EXISTS edge_facts (
 );
 "#;
 
-/// Copy the v45 edges into [`V46_EDGE_TABLES`], keeping their ids.
-pub const V46_EDGE_BACKFILL: &str = r#"
+/// Copy the v45 edges into [`V47_EDGE_TABLES`], keeping their ids.
+pub const V47_EDGE_BACKFILL: &str = r#"
 INSERT OR IGNORE INTO symbol_texts (text)
 SELECT source_symbol FROM edge_rows UNION SELECT target_symbol FROM edge_rows ORDER BY 1;
 INSERT INTO edge_facts
@@ -2515,7 +2515,7 @@ SELECT e.edge_id, e.source_file_id, e.target_file_id, s.id, t.id, e.edge_kind, e
 "#;
 
 /// Replace the v18 edge table with a view, and index the table behind it.
-pub const V46_EDGE_SWAP: &str = r#"
+pub const V47_EDGE_SWAP: &str = r#"
 DROP VIEW IF EXISTS generation_edges;
 DROP TABLE edge_rows;
 
@@ -2583,7 +2583,7 @@ CREATE INDEX IF NOT EXISTS idx_edge_rows_missing_resolution
 /// stored a second time to be read by nothing. `contentless_delete` keeps
 /// `DELETE` by rowid, which is how a payload's rows leave. `ask_fts` and
 /// `ask_body_fts` are read by column and keep theirs.
-pub const V46_NODES_FTS: &str = r#"
+pub const V47_NODES_FTS: &str = r#"
 DROP TABLE IF EXISTS nodes_fts;
 CREATE VIRTUAL TABLE nodes_fts USING fts5(
     name, qualified_name, path, content='', contentless_delete=1, tokenize='unicode61'
@@ -2593,18 +2593,25 @@ CREATE VIRTUAL TABLE nodes_fts USING fts5(
 /// The version check behind every query's freshness note reads three short
 /// columns per file. In the table each sits on a page with that file's
 /// document; here they are together.
-pub const V46_PAYLOAD_VERSION_INDEX: &str = r#"
+pub const V47_PAYLOAD_VERSION_INDEX: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_file_payloads_version
     ON file_payloads(payload_id, language, grammar_version, analyzer_version);
 "#;
 
-/// Relations earlier batches create as tables and index, and that v46 turned
+/// Relations earlier batches create as tables and index, and that v47 turned
 /// into views. Their old `CREATE INDEX` text is still in those batches; it is
 /// neither demanded by the index gate nor replayed against the view. Each name
 /// is declared again on the table that replaced it.
-pub const RELATIONS_MOVED_BY_V46: &[&str] = &["unresolved_rows", "payload_literals", "edge_rows"];
+pub const RELATIONS_MOVED_BY_V47: &[&str] = &["unresolved_rows", "payload_literals", "edge_rows"];
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 46;
+pub const CURRENT_SCHEMA_VERSION: i32 = 47;
+
+/// Numbers below [`CURRENT_SCHEMA_VERSION`] that no release wrote.
+///
+/// 46 was stamped by two unreleased layouts that differ (pull request 936, and
+/// this one before it became 47). Nothing in the number says which one a store
+/// has, so such a store is neither read nor migrated.
+pub const SKIPPED_SCHEMA_VERSIONS: &[i32] = &[46];
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2663,7 +2670,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (43, 30),
     (44, 30),
     (45, 30),
-    (46, 30),
+    (47, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2879,18 +2886,18 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V43_TO_V44,
     // v45 adds `ask_body_fts` for bounded symbol body-token BM25 seeding.
     MIGRATION_V44_TO_V45,
-    // v46 replaces the row tables' text with ids (see `Store::migrate_to_v46`).
-    V46_SYMBOL_TEXTS,
-    V46_LEDGER_TABLES,
-    V46_LEDGER_SWAP,
-    V46_LEDGER_INDEXES,
-    V46_PAYLOAD_TABLES,
-    V46_PAYLOAD_SWAP,
-    V46_LITERAL_INDEXES,
-    V46_EDGE_TABLES,
-    V46_EDGE_SWAP,
-    V46_NODES_FTS,
-    V46_PAYLOAD_VERSION_INDEX,
+    // v47 replaces the row tables' text with ids (see `Store::migrate_to_v47`).
+    V47_SYMBOL_TEXTS,
+    V47_LEDGER_TABLES,
+    V47_LEDGER_SWAP,
+    V47_LEDGER_INDEXES,
+    V47_PAYLOAD_TABLES,
+    V47_PAYLOAD_SWAP,
+    V47_LITERAL_INDEXES,
+    V47_EDGE_TABLES,
+    V47_EDGE_SWAP,
+    V47_NODES_FTS,
+    V47_PAYLOAD_VERSION_INDEX,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
@@ -2952,7 +2959,7 @@ fn without_sql_comments(sql: &str) -> String {
 /// scanned is the text executed, in this crate, and
 /// `the_index_gate_reads_every_index_the_schema_creates` pins the parse against
 /// a store SQLite actually built.
-/// `batch` without its `CREATE INDEX` statements on relations v46 turned into
+/// `batch` without its `CREATE INDEX` statements on relations v47 turned into
 /// views, for a rung re-run over a store that already has them.
 pub fn without_indexes_on_views(batch: &str) -> String {
     let sql = without_sql_comments(batch);
@@ -2963,7 +2970,7 @@ pub fn without_indexes_on_views(batch: &str) -> String {
             .trim_prefix("CREATE ")
             .trim_prefix("UNIQUE ");
         if !(body.starts_with("INDEX ")
-            && RELATIONS_MOVED_BY_V46.contains(&indexed_relation_of(body)))
+            && RELATIONS_MOVED_BY_V47.contains(&indexed_relation_of(body)))
         {
             kept.push_str(statement);
         }
@@ -3018,7 +3025,7 @@ pub fn declared_index_statements() -> Vec<String> {
             };
             let statement = format!("CREATE {};", chunk[..end].trim());
             if INDEXES_REMOVED_BY_V28.contains(&index_name_of(body))
-                || RELATIONS_MOVED_BY_V46.contains(&indexed_relation_of(body))
+                || RELATIONS_MOVED_BY_V47.contains(&indexed_relation_of(body))
             {
                 continue;
             }

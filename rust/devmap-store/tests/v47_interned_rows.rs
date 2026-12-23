@@ -1,4 +1,4 @@
-//! Schema 46: rows name their text by id, and the v45 relation names are views.
+//! Schema 47: rows name their text by id, and the v45 relation names are views.
 
 #[path = "support/v45_shape.rs"]
 mod v45_shape;
@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn scratch(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("devmap-v46-{label}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("devmap-v47-{label}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -100,7 +100,7 @@ fn a_v45_store_migrates_in_place_and_answers_as_it_did() {
     let fresh = moved_rows(&db);
     {
         let conn = Connection::open(&db).unwrap();
-        conn.execute_batch(v45_shape::REDUCE_V46_TO_V45).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
         for table in [
             "edge_rows",
             "unresolved_rows",
@@ -165,7 +165,7 @@ fn the_symbol_index_loses_its_text_and_a_damaged_one_waits_for_repair() {
         }
         {
             let conn = Connection::open(&db).unwrap();
-            conn.execute_batch(v45_shape::REDUCE_V46_TO_V45).unwrap();
+            conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
             assert!(index_keeps_its_own_text(&conn), "the v45 layout");
             if damaged {
                 let (root, page): (i64, i64) = conn

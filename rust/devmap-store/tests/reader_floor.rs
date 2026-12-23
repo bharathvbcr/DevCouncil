@@ -10,6 +10,7 @@
 
 use devmap_store::{
     Store, CURRENT_SCHEMA_VERSION, MIN_READER_SCHEMA_VERSION, SCHEMA_READER_FLOORS,
+    SKIPPED_SCHEMA_VERSIONS,
 };
 use rusqlite::Connection;
 use std::fs;
@@ -208,16 +209,52 @@ fn a_newer_store_with_no_floor_is_refused_exactly_as_before() {
 
 #[test]
 fn an_older_store_is_refused_whatever_its_floor_says() {
-    let older = CURRENT_SCHEMA_VERSION - 1;
-    let temp = store_stamped(older, Some(3));
-    let err = match Store::open_read_only(temp.db()) {
-        Ok(_) => panic!("a reader cannot migrate an older store"),
-        Err(err) => err,
-    };
-    assert_eq!(
-        Store::unsupported_schema_versions(&err),
-        Some((older, CURRENT_SCHEMA_VERSION))
-    );
+    for older in [45, CURRENT_SCHEMA_VERSION - 1] {
+        let temp = store_stamped(older, Some(3));
+        let err = match Store::open_read_only(temp.db()) {
+            Ok(_) => panic!("a reader cannot migrate an older store"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            Store::unsupported_schema_versions(&err),
+            Some((older, CURRENT_SCHEMA_VERSION))
+        );
+    }
+}
+
+/// 46 names two unreleased layouts. Neither a reader nor a writer may guess which
+/// one it has, and the advice must not be a build that refuses the same way.
+#[test]
+fn a_store_at_a_number_no_release_wrote_is_neither_read_nor_migrated() {
+    assert_eq!(SKIPPED_SCHEMA_VERSIONS, &[46]);
+    for &skipped in SKIPPED_SCHEMA_VERSIONS {
+        assert!(skipped < CURRENT_SCHEMA_VERSION);
+        assert!(!Store::schema_is_migratable(skipped));
+        assert!(SCHEMA_READER_FLOORS
+            .iter()
+            .all(|(schema, _)| *schema != skipped));
+        for floor in [None, Some(3), Some(i64::from(MIN_READER_SCHEMA_VERSION))] {
+            let temp = store_stamped(skipped, floor);
+            let before = fs::read(temp.db()).unwrap();
+            for opened in [Store::open(temp.db()), Store::open_read_only(temp.db())] {
+                let error = opened.err().expect("the store must be refused");
+                assert_eq!(
+                    Store::unsupported_schema_versions(&error),
+                    Some((skipped, CURRENT_SCHEMA_VERSION))
+                );
+                let message = error.to_string();
+                assert!(message.contains("cannot be migrated"), "{message}");
+                assert!(message.contains("move the store file"), "{message}");
+            }
+            assert_eq!(
+                fs::read(temp.db()).unwrap(),
+                before,
+                "a refusal must not write"
+            );
+        }
+    }
+    // The schema before it still has a rung.
+    assert!(Store::schema_is_migratable(45));
 }
 
 /// A damaged floor is a refusal, never a missing one: "missing" means exact

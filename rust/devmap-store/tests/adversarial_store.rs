@@ -694,7 +694,7 @@ fn the_extraction_cache_fallback_uses_an_index_rather_than_scanning() {
     fs::copy(&db_path, &legacy).unwrap();
     {
         let conn = rusqlite::Connection::open(&legacy).unwrap();
-        conn.execute_batch(v45_shape::REDUCE_V46_TO_V45).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
         conn.execute_batch("DROP INDEX IF EXISTS idx_generation_files_cache_identity")
             .unwrap();
         conn.execute("PRAGMA user_version = 12", []).unwrap();

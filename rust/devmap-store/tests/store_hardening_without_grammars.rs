@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use devmap_store::{Store, CURRENT_SCHEMA_VERSION};
+use devmap_store::{Store, CURRENT_SCHEMA_VERSION, SKIPPED_SCHEMA_VERSIONS};
 
 #[path = "support/v27_shape.rs"]
 mod v27_shape;
@@ -902,7 +902,7 @@ fn a_v16_store_migrates_to_the_payload_split_and_keeps_its_rows() {
             .unwrap();
         }
         // Put the flat v27 tables back, then collapse to the pre-split shape.
-        conn.execute_batch(v45_shape::REDUCE_V46_TO_V45).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V39_TO_V38).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V34_TO_V33).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V33_TO_V32).unwrap();
@@ -1001,6 +1001,10 @@ fn every_migration_step_is_re_entrant_from_every_version() {
     let mut checked = 0;
 
     for stamped in MIN_MIGRATABLE..=CURRENT_SCHEMA_VERSION {
+        // Refused, not migrated: `reader_floor.rs` holds that.
+        if SKIPPED_SCHEMA_VERSIONS.contains(&stamped) {
+            continue;
+        }
         let db_path = dir.join(format!("stamped-{stamped}.sqlite"));
         {
             // A store at the current shape, then backdated. Every step from
@@ -1049,7 +1053,7 @@ fn every_migration_step_is_re_entrant_from_every_version() {
 
     assert_eq!(
         checked,
-        CURRENT_SCHEMA_VERSION - MIN_MIGRATABLE + 1,
+        CURRENT_SCHEMA_VERSION - MIN_MIGRATABLE + 1 - SKIPPED_SCHEMA_VERSIONS.len() as i32,
         "the sweep must cover every version, not a subset"
     );
     let _ = fs::remove_dir_all(&dir);

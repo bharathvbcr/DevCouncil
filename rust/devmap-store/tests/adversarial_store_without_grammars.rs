@@ -124,7 +124,7 @@ fn concurrent_openers_of_a_mid_chain_store_converge_on_one_schema() {
         let store = Store::open(&db_path).unwrap();
         drop(store);
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(v45_shape::REDUCE_V46_TO_V45).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
         conn.execute("PRAGMA user_version = 7", []).unwrap();
     }
 

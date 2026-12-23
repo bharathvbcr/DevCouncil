@@ -60,7 +60,7 @@ use crate::db::refusal;
 ///
 /// Level 1 is as small as level 3 on this data and the cheapest to write. The
 /// next ratio gain, level 9's two points, costs six times the write for a store
-/// whose biggest column is already 11x smaller. Measured again at schema 46 on
+/// whose biggest column is already 11x smaller. Measured again at schema 47 on
 /// 588 of 3,550 documents: level 8 takes 7.9 G instructions to level 1's 2.1 G
 /// for 14% less, and levels 2 to 4 are no smaller than level 1.
 pub(crate) const ZSTD_LEVEL: i32 = 1;
