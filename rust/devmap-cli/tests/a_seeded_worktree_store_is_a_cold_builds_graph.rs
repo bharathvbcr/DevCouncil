@@ -287,7 +287,10 @@ fn a_seeded_store_builds_its_first_edit_from_the_donors_resolver_state() {
     fx.build_main();
     let (main, lane, cold) = (fx.at("main"), fx.at("lane"), fx.at("cold"));
     let state = |root: &Path| root.join(".devmap/codeintel/resolver-state.sqlite");
-    assert!(state(&main).is_file(), "the donor build wrote no resolver state");
+    assert!(
+        state(&main).is_file(),
+        "the donor build wrote no resolver state"
+    );
     let token = |root: &Path| -> (String, i64) {
         Connection::open(state(root))
             .unwrap()

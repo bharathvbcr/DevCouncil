@@ -751,14 +751,12 @@ impl Resolver {
         // against the whole of `file_symbols` as a walk of its keys would be.
         self.file_symbols.record_whole_table_read();
         let count_named = |basename: &str, exact: &str, nested: &str| {
-            self.py_files_by_name
-                .get(basename)
-                .map_or(0, |paths| {
-                    paths
-                        .iter()
-                        .filter(|path| *path == exact || path.ends_with(nested))
-                        .count()
-                })
+            self.py_files_by_name.get(basename).map_or(0, |paths| {
+                paths
+                    .iter()
+                    .filter(|path| *path == exact || path.ends_with(nested))
+                    .count()
+            })
         };
         let module_basename = module.rsplit('/').next().unwrap_or(&module);
         let namesakes = count_named(module_basename, &module, &nested_module)

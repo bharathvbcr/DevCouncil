@@ -1082,10 +1082,7 @@ fn all_delta_edge_loaders_read_the_latest_wired_to_edges() {
                         seam_file_entries: BTreeMap::new(),
                         limits_json: serialize_delta_limits_json(&limits).unwrap(),
                         usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
-                        affected_file_deps: BTreeMap::from([(
-                            "src/a.py".to_string(),
-                            vec![11u64],
-                        )]),
+                        affected_file_deps: BTreeMap::from([("src/a.py".to_string(), vec![11u64])]),
                         full_replace_file_state: false,
                     }),
                     ..Default::default()

@@ -414,7 +414,10 @@ fn unchanged_buckets_are_shared_and_outlive_the_generation_that_wrote_them() {
     let first = save(&calling, &[]);
     let runs = count(RUNS);
     let written = read_by(first);
-    assert!(runs > 0 && written > 0, "fixture precondition: there are buckets");
+    assert!(
+        runs > 0 && written > 0,
+        "fixture precondition: there are buckets"
+    );
     let mut latest = first;
     for _ in 0..=GENERATION_RETENTION {
         latest = save(&calling, &["src/caller.py"]);

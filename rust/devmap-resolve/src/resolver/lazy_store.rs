@@ -176,10 +176,16 @@ impl FileResolverShard {
             ("import_bindings", self.import_bindings.len()),
             ("cstyle_included_files", self.cstyle_included_files.len()),
             ("external_imports", self.external_imports.len()),
-            ("unindexed_local_imports", self.unindexed_local_imports.len()),
+            (
+                "unindexed_local_imports",
+                self.unindexed_local_imports.len(),
+            ),
             ("external_module_roots", self.external_module_roots.len()),
             ("local_module_roots", self.local_module_roots.len()),
-            ("rust_cargo_external_roots", self.rust_cargo_external_roots.len()),
+            (
+                "rust_cargo_external_roots",
+                self.rust_cargo_external_roots.len(),
+            ),
             ("python_import_binds", self.python_import_binds.len()),
             ("py_facts_extracted", self.py_facts_extracted.len()),
             ("js_objects", self.js_objects.len()),
@@ -216,8 +222,14 @@ impl FileResolverShard {
             ("python_bases", self.python_bases.len()),
             ("python_decorated", self.python_decorated.len()),
             ("python_class_enclosers", self.python_class_enclosers.len()),
-            ("python_scoped_import_bindings", self.python_scoped_import_bindings.len()),
-            ("python_ambiguous_scoped_imports", self.python_ambiguous_scoped_imports.len()),
+            (
+                "python_scoped_import_bindings",
+                self.python_scoped_import_bindings.len(),
+            ),
+            (
+                "python_ambiguous_scoped_imports",
+                self.python_ambiguous_scoped_imports.len(),
+            ),
             ("py_local_rebindings", self.py_local_rebindings.len()),
             ("py_multi_bound_locals", self.py_multi_bound_locals.len()),
             ("py_callable_params", self.py_callable_params.len()),
@@ -228,10 +240,16 @@ impl FileResolverShard {
             ("py_fixture_functions", self.py_fixture_functions.len()),
             ("py_parametrized_params", self.py_parametrized_params.len()),
             ("kotlin_fn_facts", self.kotlin_fn_facts.len()),
-            ("kotlin_binding_type_args", self.kotlin_binding_type_args.len()),
+            (
+                "kotlin_binding_type_args",
+                self.kotlin_binding_type_args.len(),
+            ),
             ("cpp_template_fn_facts", self.cpp_template_fn_facts.len()),
             ("cpp_binding_type_args", self.cpp_binding_type_args.len()),
-            ("swift_unassigned_type_mentions", self.swift_unassigned_type_mentions.len()),
+            (
+                "swift_unassigned_type_mentions",
+                self.swift_unassigned_type_mentions.len(),
+            ),
         ]
     }
 }
@@ -369,7 +387,9 @@ impl FileShardCache {
     pub(super) fn load_from_store(&self, file: &str) -> Result<Option<FileResolverShard>, String> {
         let Some(bytes) = self.store.load_file_shard(file)? else {
             if self.contains_known_file(file) {
-                return Err(format!("resolver state has no shard for indexed file {file}"));
+                return Err(format!(
+                    "resolver state has no shard for indexed file {file}"
+                ));
             }
             return Ok(None);
         };
@@ -1198,69 +1218,201 @@ impl Resolver {
     fn file_table_lens(&self) -> [(&'static str, usize); 64] {
         [
             ("file_symbols", self.file_symbols.as_untracked().len()),
-            ("path_module_bindings", self.path_module_bindings.as_untracked().len()),
+            (
+                "path_module_bindings",
+                self.path_module_bindings.as_untracked().len(),
+            ),
             ("py_search_dirs", self.py_search_dirs.as_untracked().len()),
             ("rust_site_scope", self.rust_site_scope.as_untracked().len()),
-            ("rust_impl_row_files", self.rust_impl_row_files.as_untracked().len()),
+            (
+                "rust_impl_row_files",
+                self.rust_impl_row_files.as_untracked().len(),
+            ),
             ("import_bindings", self.import_bindings.as_untracked().len()),
-            ("cstyle_included_files", self.cstyle_included_files.as_untracked().len()),
-            ("external_imports", self.external_imports.as_untracked().len()),
-            ("unindexed_local_imports", self.unindexed_local_imports.as_untracked().len()),
-            ("external_module_roots", self.external_module_roots.as_untracked().len()),
-            ("local_module_roots", self.local_module_roots.as_untracked().len()),
-            ("rust_cargo_external_roots", self.rust_cargo_external_roots.as_untracked().len()),
-            ("python_import_binds", self.python_import_binds.as_untracked().len()),
-            ("py_facts_extracted", self.py_facts_extracted.as_untracked().len()),
+            (
+                "cstyle_included_files",
+                self.cstyle_included_files.as_untracked().len(),
+            ),
+            (
+                "external_imports",
+                self.external_imports.as_untracked().len(),
+            ),
+            (
+                "unindexed_local_imports",
+                self.unindexed_local_imports.as_untracked().len(),
+            ),
+            (
+                "external_module_roots",
+                self.external_module_roots.as_untracked().len(),
+            ),
+            (
+                "local_module_roots",
+                self.local_module_roots.as_untracked().len(),
+            ),
+            (
+                "rust_cargo_external_roots",
+                self.rust_cargo_external_roots.as_untracked().len(),
+            ),
+            (
+                "python_import_binds",
+                self.python_import_binds.as_untracked().len(),
+            ),
+            (
+                "py_facts_extracted",
+                self.py_facts_extracted.as_untracked().len(),
+            ),
             ("js_objects", self.js_objects.as_untracked().len()),
-            ("go_package_by_file", self.go_package_by_file.as_untracked().len()),
-            ("swift_module_by_file", self.swift_module_by_file.as_untracked().len()),
-            ("jvm_package_by_file", self.jvm_package_by_file.as_untracked().len()),
-            ("rust_crate_of_file", self.rust_crate_of_file.as_untracked().len()),
-            ("rust_inline_modules", self.rust_inline_modules.as_untracked().len()),
+            (
+                "go_package_by_file",
+                self.go_package_by_file.as_untracked().len(),
+            ),
+            (
+                "swift_module_by_file",
+                self.swift_module_by_file.as_untracked().len(),
+            ),
+            (
+                "jvm_package_by_file",
+                self.jvm_package_by_file.as_untracked().len(),
+            ),
+            (
+                "rust_crate_of_file",
+                self.rust_crate_of_file.as_untracked().len(),
+            ),
+            (
+                "rust_inline_modules",
+                self.rust_inline_modules.as_untracked().len(),
+            ),
             ("inert_values", self.inert_values.as_untracked().len()),
             ("receiver_types", self.receiver_types.as_untracked().len()),
-            ("scoped_receiver_types", self.scoped_receiver_types.as_untracked().len()),
-            ("poisoned_receiver_keys", self.poisoned_receiver_keys.as_untracked().len()),
+            (
+                "scoped_receiver_types",
+                self.scoped_receiver_types.as_untracked().len(),
+            ),
+            (
+                "poisoned_receiver_keys",
+                self.poisoned_receiver_keys.as_untracked().len(),
+            ),
             ("declared_types", self.declared_types.as_untracked().len()),
-            ("field_initializers", self.field_initializers.as_untracked().len()),
+            (
+                "field_initializers",
+                self.field_initializers.as_untracked().len(),
+            ),
             ("rust_signatures", self.rust_signatures.as_untracked().len()),
-            ("unexported_symbols", self.unexported_symbols.as_untracked().len()),
-            ("shared_identities", self.shared_identities.as_untracked().len()),
+            (
+                "unexported_symbols",
+                self.unexported_symbols.as_untracked().len(),
+            ),
+            (
+                "shared_identities",
+                self.shared_identities.as_untracked().len(),
+            ),
             ("return_types", self.return_types.as_untracked().len()),
             ("qualified_names", self.qualified_names.as_untracked().len()),
             ("symbol_parents", self.symbol_parents.as_untracked().len()),
             ("scope_children", self.scope_children.as_untracked().len()),
             ("scope_locals", self.scope_locals.as_untracked().len()),
-            ("uppercase_local_names", self.uppercase_local_names.as_untracked().len()),
+            (
+                "uppercase_local_names",
+                self.uppercase_local_names.as_untracked().len(),
+            ),
             ("value_imports", self.value_imports.as_untracked().len()),
-            ("module_value_types", self.module_value_types.as_untracked().len()),
-            ("module_value_members", self.module_value_members.as_untracked().len()),
-            ("module_value_factories", self.module_value_factories.as_untracked().len()),
-            ("rust_import_targets", self.rust_import_targets.as_untracked().len()),
+            (
+                "module_value_types",
+                self.module_value_types.as_untracked().len(),
+            ),
+            (
+                "module_value_members",
+                self.module_value_members.as_untracked().len(),
+            ),
+            (
+                "module_value_factories",
+                self.module_value_factories.as_untracked().len(),
+            ),
+            (
+                "rust_import_targets",
+                self.rust_import_targets.as_untracked().len(),
+            ),
             ("rust_cfg_bodies", self.rust_cfg_bodies.as_untracked().len()),
-            ("rust_method_impls", self.rust_method_impls.as_untracked().len()),
-            ("rust_local_bindings", self.rust_local_bindings.as_untracked().len()),
-            ("svelte_store_bindings", self.svelte_store_bindings.as_untracked().len()),
-            ("svelte_store_factories", self.svelte_store_factories.as_untracked().len()),
+            (
+                "rust_method_impls",
+                self.rust_method_impls.as_untracked().len(),
+            ),
+            (
+                "rust_local_bindings",
+                self.rust_local_bindings.as_untracked().len(),
+            ),
+            (
+                "svelte_store_bindings",
+                self.svelte_store_bindings.as_untracked().len(),
+            ),
+            (
+                "svelte_store_factories",
+                self.svelte_store_factories.as_untracked().len(),
+            ),
             ("python_bases", self.python_bases.as_untracked().len()),
-            ("python_decorated", self.python_decorated.as_untracked().len()),
-            ("python_class_enclosers", self.python_class_enclosers.as_untracked().len()),
-            ("python_scoped_import_bindings", self.python_scoped_import_bindings.as_untracked().len()),
-            ("python_ambiguous_scoped_imports", self.python_ambiguous_scoped_imports.as_untracked().len()),
-            ("py_local_rebindings", self.py_local_rebindings.as_untracked().len()),
-            ("py_multi_bound_locals", self.py_multi_bound_locals.as_untracked().len()),
-            ("py_callable_params", self.py_callable_params.as_untracked().len()),
+            (
+                "python_decorated",
+                self.python_decorated.as_untracked().len(),
+            ),
+            (
+                "python_class_enclosers",
+                self.python_class_enclosers.as_untracked().len(),
+            ),
+            (
+                "python_scoped_import_bindings",
+                self.python_scoped_import_bindings.as_untracked().len(),
+            ),
+            (
+                "python_ambiguous_scoped_imports",
+                self.python_ambiguous_scoped_imports.as_untracked().len(),
+            ),
+            (
+                "py_local_rebindings",
+                self.py_local_rebindings.as_untracked().len(),
+            ),
+            (
+                "py_multi_bound_locals",
+                self.py_multi_bound_locals.as_untracked().len(),
+            ),
+            (
+                "py_callable_params",
+                self.py_callable_params.as_untracked().len(),
+            ),
             ("py_attr_assigns", self.py_attr_assigns.as_untracked().len()),
-            ("py_tuple_unpacks", self.py_tuple_unpacks.as_untracked().len()),
-            ("py_return_shapes", self.py_return_shapes.as_untracked().len()),
+            (
+                "py_tuple_unpacks",
+                self.py_tuple_unpacks.as_untracked().len(),
+            ),
+            (
+                "py_return_shapes",
+                self.py_return_shapes.as_untracked().len(),
+            ),
             ("py_fixtures", self.py_fixtures.as_untracked().len()),
-            ("py_fixture_functions", self.py_fixture_functions.as_untracked().len()),
-            ("py_parametrized_params", self.py_parametrized_params.as_untracked().len()),
+            (
+                "py_fixture_functions",
+                self.py_fixture_functions.as_untracked().len(),
+            ),
+            (
+                "py_parametrized_params",
+                self.py_parametrized_params.as_untracked().len(),
+            ),
             ("kotlin_fn_facts", self.kotlin_fn_facts.as_untracked().len()),
-            ("kotlin_binding_type_args", self.kotlin_binding_type_args.as_untracked().len()),
-            ("cpp_template_fn_facts", self.cpp_template_fn_facts.as_untracked().len()),
-            ("cpp_binding_type_args", self.cpp_binding_type_args.as_untracked().len()),
-            ("swift_unassigned_type_mentions", self.swift_unassigned_type_mentions.as_untracked().len()),
+            (
+                "kotlin_binding_type_args",
+                self.kotlin_binding_type_args.as_untracked().len(),
+            ),
+            (
+                "cpp_template_fn_facts",
+                self.cpp_template_fn_facts.as_untracked().len(),
+            ),
+            (
+                "cpp_binding_type_args",
+                self.cpp_binding_type_args.as_untracked().len(),
+            ),
+            (
+                "swift_unassigned_type_mentions",
+                self.swift_unassigned_type_mentions.as_untracked().len(),
+            ),
         ]
     }
 
