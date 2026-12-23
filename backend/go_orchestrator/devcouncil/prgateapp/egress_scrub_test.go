@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
@@ -651,4 +652,47 @@ func TestScrubbingGitHubClientCreatePullRequestReviewFailClosedAndDropsMutatedPa
 			t.Fatalf("inner CreatePullRequestReview must not be called on scrubber error, got %d calls", len(inner.reviewCalls))
 		}
 	})
+}
+
+// forwardedReviewBody sends body through ScrubbingGitHubClient and returns what
+// the inner client got.
+func forwardedReviewBody(t *testing.T, body string) string {
+	t.Helper()
+	inner := &fakeGitHub{}
+	client := &ScrubbingGitHubClient{Inner: inner}
+	if _, err := client.CreatePullRequestReview(context.Background(), "tok", "acme", "widget", 42, PullRequestReviewRequest{
+		CommitID: testHeadSHA, Body: body,
+	}); err != nil {
+		t.Fatalf("CreatePullRequestReview: %v", err)
+	}
+	return inner.reviewCalls[0].Body
+}
+
+// TestPullRequestReviewBodyIsClampedAfterScrubbing puts a token across the cut:
+// clamping first would leave a fragment that no redaction rule matches. The two
+// paddings make sure one cut falls inside a two-byte rune.
+func TestPullRequestReviewBodyIsClampedAfterScrubbing(t *testing.T) {
+	ghpTok := "ghp_" + "1234567890abcdefghij1234567890abcdef"
+	for _, pad := range []int{MaxCheckRunSummaryBytes - 25, MaxCheckRunSummaryBytes - 26} {
+		body := strings.Repeat("a", pad) + " " + ghpTok + " " + strings.Repeat("\u00e9", 5000)
+		straddling := forwardedReviewBody(t, body)
+		if strings.Contains(straddling, "ghp_") {
+			t.Errorf("pad %d: a token fragment survived the cut: %q", pad, straddling[len(straddling)-60:])
+		}
+
+		body = strings.Repeat("a", pad-100) + strings.Repeat("\u00e9", 5000)
+		for name, got := range map[string]string{"token": straddling, "runes": forwardedReviewBody(t, body)} {
+			if len(got) > MaxCheckRunSummaryBytes || len(got) < MaxCheckRunSummaryBytes-1 {
+				t.Errorf("pad %d, %s: %d bytes, want the %d-byte cap filled", pad, name, len(got), MaxCheckRunSummaryBytes)
+			}
+			if !utf8.ValidString(got) || !strings.HasSuffix(got, "_(truncated)_") {
+				t.Errorf("pad %d, %s: bad ending %q", pad, name, got[len(got)-30:])
+			}
+		}
+	}
+
+	exact := strings.Repeat("a", MaxCheckRunSummaryBytes)
+	if got := forwardedReviewBody(t, exact); got != exact {
+		t.Errorf("a body of exactly the cap was changed to %d bytes", len(got))
+	}
 }
