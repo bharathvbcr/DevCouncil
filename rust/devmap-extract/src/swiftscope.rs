@@ -2786,7 +2786,17 @@ fn normalize_within(
         }
         "array_type" => {
             let mut cursor = node.walk();
-            let element = node.named_children(&mut cursor).find_map(normalize)?;
+            let elements: Vec<Node> = node.named_children(&mut cursor).collect();
+            // `[Command.Type]` is still an array, whose methods are found on it;
+            // `_` is no type name, so its elements stay untyped. Only a written
+            // name says that: a nested array past the cap was not read.
+            let element = elements
+                .iter()
+                .find_map(|child| normalize(*child))
+                .or_else(|| {
+                    let named = elements.iter().any(|child| child.kind() == "user_type");
+                    (named && depth < TYPE_NESTING_MAX_DEPTH).then(|| "_".to_string())
+                })?;
             Some(format!("[{element}]"))
         }
         _ => None,
