@@ -3993,17 +3993,7 @@ impl Resolver {
         let (Some((home, _)), None) = (declared.next(), declared.next()) else {
             return false;
         };
-        let module = written_on
-            .strip_prefix(written_file)
-            .and_then(|rest| rest.strip_prefix("::"))
-            .unwrap_or(written_on)
-            .rsplit_once("::")
-            .map_or("", |(module, _)| module);
-        let Some(scope_id) = self
-            .rust_site_scope
-            .get(written_file)
-            .and_then(|scope| scope.module_scope_for_path_str(module))
-        else {
+        let Some(scope_id) = self.rust_module_scope_of(written_file, written_on) else {
             return false;
         };
         self.rust_type_origin(written_file, scope_id, nominal)
@@ -4025,8 +4015,10 @@ impl Resolver {
     /// `type_name`, `file`'s crate declares exactly one, and `file` does
     /// not have the other in scope at `site_pos`. A member of a third crate (an
     /// extension trait) stays. Whether the receiver's type was spelled by path
-    /// is the caller's to ask ([`Self::rust_receiver_type_may_be_foreign`]).
-    pub(super) fn rust_member_is_a_namesakes(
+    /// ([`Self::rust_receiver_type_may_be_foreign`]), or written in another
+    /// file where the name is the other crate's
+    /// ([`Self::rust_receiver_type_is_written_as`]), is the caller's to ask.
+    fn rust_member_is_a_namesakes(
         &self,
         file: &str,
         type_name: &str,
@@ -4053,6 +4045,171 @@ impl Resolver {
                     .one()
                     .is_none_or(|(origin, _)| in_crate(&origin))
             })
+    }
+
+    /// Whether a member in `target_file`, found under the bare name
+    /// `type_name`, is refused for `receiver` because it belongs to another
+    /// crate's type of that name ([`Self::rust_member_is_a_namesakes`]) and
+    /// nothing says the receiver is that other type: neither a path the
+    /// calling file spells ([`Self::rust_receiver_type_may_be_foreign`]) nor
+    /// the scope of the declaration that typed the receiver
+    /// ([`Self::rust_receiver_type_is_written_as`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rust_refuses_a_namesakes_member(
+        &self,
+        ext: &Extraction,
+        scope: Option<&str>,
+        receiver: &str,
+        binding: Option<&devmap_extract::model::LocalBinding>,
+        type_name: &str,
+        target_file: &str,
+        site_pos: usize,
+    ) -> bool {
+        self.rust_member_is_a_namesakes(&ext.file_path, type_name, target_file, site_pos)
+            && !Self::rust_receiver_type_may_be_foreign(ext, scope, receiver, binding, type_name)
+            && !self.rust_receiver_type_is_written_as(
+                ext,
+                scope,
+                receiver,
+                binding,
+                type_name,
+                target_file,
+            )
+    }
+
+    /// Whether the declaration that supplied `receiver`'s type writes
+    /// `type_name` as the type `target_file`'s crate declares.
+    ///
+    /// A receiver read through a field (`h.engine`) or made by a method
+    /// (`h.engine()`) has the type that field or that return type names, and
+    /// the name is one in the scope of the file that wrote it. When that file
+    /// imports the other crate's `Engine`, or spells it by path, the receiver
+    /// is the other crate's although the calling file never says so, and
+    /// [`Self::rust_member_is_a_namesakes`], which reads the calling file's
+    /// scope, must not refuse its members.
+    ///
+    /// `false` when the writing declaration cannot be found, or names this
+    /// crate's type: the refusal then stands.
+    fn rust_receiver_type_is_written_as(
+        &self,
+        ext: &Extraction,
+        scope: Option<&str>,
+        receiver: &str,
+        binding: Option<&devmap_extract::model::LocalBinding>,
+        type_name: &str,
+        target_file: &str,
+    ) -> bool {
+        self.rust_receiver_type_origin_file(ext, scope, receiver, binding, type_name)
+            .is_some_and(|origin| self.rust_same_crate_as(target_file)(&origin))
+    }
+
+    /// The file declaring the `type_name` that the field or method supplying
+    /// `receiver`'s type names, read in the scope that wrote it.
+    fn rust_receiver_type_origin_file(
+        &self,
+        ext: &Extraction,
+        scope: Option<&str>,
+        receiver: &str,
+        binding: Option<&devmap_extract::model::LocalBinding>,
+        type_name: &str,
+    ) -> Option<String> {
+        let file = ext.file_path.as_str();
+        if receiver.contains("::") {
+            return None;
+        }
+        // The last hop names a field or a method of the type before it. A
+        // method call's receiver arrives with or without its `()`.
+        let (prefix, member) = Self::split_last_member(receiver)?;
+        let member = member.strip_suffix("()").unwrap_or(member);
+        if !Self::is_plain_ident(member) && !Self::is_rust_tuple_index(member) {
+            return None;
+        }
+        let owner = if Self::receiver_is_self(prefix) {
+            scope
+                .and_then(|s| self.declaring_type_of(file, s))?
+                .to_string()
+        } else {
+            let prefix_binding = binding.filter(|b| b.name == prefix);
+            self.receiver_type_for(file, scope, prefix, prefix_binding)
+                .or_else(|| self.resolve_chained_receiver_type(file, scope, prefix, None))?
+        };
+        let owner_file = if self
+            .rust_nominal_declarations(&owner)
+            .any(|(path, _)| path == file)
+        {
+            file.to_string()
+        } else {
+            self.rust_struct_elsewhere(file, &owner)?.0
+        };
+        let mut owners = self
+            .rust_nominal_declarations(&owner)
+            .filter(|(path, _)| *path == owner_file);
+        let (Some((_, identity)), None) = (owners.next(), owners.next()) else {
+            return None;
+        };
+        // The type as written: its qualifier when it has one, and the
+        // declaration whose module scope reads it.
+        let (qualifier, written_file, written_on) =
+            if self.field_type_on(&owner_file, &owner, member).as_deref() == Some(type_name) {
+                let slot_owner = format!("{owner_file}::{owner}");
+                (
+                    self.declared_receiver_slot(&owner_file, &slot_owner, member, None, "@mod")
+                        .map(str::to_string),
+                    owner_file,
+                    identity.to_string(),
+                )
+            } else {
+                let hits = self.type_methods.get(&(
+                    LangFamily::Rust,
+                    owner.clone(),
+                    member.to_string(),
+                ))?;
+                // The impl may sit in another file of the owner's crate.
+                let in_owner_crate = self.rust_same_crate_as(&owner_file);
+                let mut of_owner = hits.iter().filter(|(path, _)| in_owner_crate(path));
+                let (Some((callee_file, callee)), None) = (of_owner.next(), of_owner.next()) else {
+                    return None;
+                };
+                let written = self
+                    .return_types
+                    .get(&(callee_file.clone(), callee.clone()))?;
+                let mut paths = written
+                    .split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == ':'))
+                    .filter(|path| path.rsplit("::").next() == Some(type_name));
+                let (Some(path), None) = (paths.next(), paths.next()) else {
+                    return None;
+                };
+                (
+                    path.rsplit_once("::").map(|(module, _)| module.to_string()),
+                    callee_file.clone(),
+                    callee.clone(),
+                )
+            };
+        let scope_id = self.rust_module_scope_of(&written_file, &written_on)?;
+        let outcome = match qualifier {
+            Some(module) => self.rust_resolve_type_path_origin(
+                &written_file,
+                0,
+                scope_id,
+                &format!("{module}::{type_name}"),
+            ),
+            None => self.rust_type_origin(&written_file, scope_id, type_name),
+        };
+        outcome.one().map(|(origin, _)| origin)
+    }
+
+    /// The module scope of `written_file` that holds the declaration
+    /// `written_on`.
+    fn rust_module_scope_of(&self, written_file: &str, written_on: &str) -> Option<usize> {
+        let module = written_on
+            .strip_prefix(written_file)
+            .and_then(|rest| rest.strip_prefix("::"))
+            .unwrap_or(written_on)
+            .rsplit_once("::")
+            .map_or("", |(module, _)| module);
+        self.rust_site_scope
+            .get(written_file)
+            .and_then(|scope| scope.module_scope_for_path_str(module))
     }
 
     /// The file declaring the Rust struct `owner` when it is not `file`: the

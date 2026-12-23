@@ -430,3 +430,86 @@ pub fn constructed() {
         );
     }
 }
+
+/// A field, or an accessor's return, typed by beta's `Engine` in the file that
+/// declares the struct: imported there, or spelled by path there. A caller in
+/// another file of alpha neither imports beta's `Engine` nor spells it, and the
+/// name is still beta's, because the file that wrote it says so. Alpha's own
+/// `Engine` does not make the method only beta's declares unanswerable.
+#[test]
+fn a_field_the_owner_file_types_by_the_other_crates_type_keeps_its_edges() {
+    let user = (
+        "crates/alpha/src/user.rs",
+        "\
+use crate::holder::Holder;
+pub fn by_field(h: &Holder) {
+    h.engine.beta_tick();
+}
+pub fn by_accessor(h: &Holder) {
+    h.engine().beta_tick();
+}
+pub fn by_method(h: &Holder) {
+    h.motor().beta_tick();
+}
+",
+    );
+    for holder in [
+        "\
+use beta::engine::Engine;
+pub struct Holder {
+    pub engine: Engine,
+}
+impl Holder {
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+    pub fn motor(&self) -> &Engine {
+        &self.engine
+    }
+}
+",
+        "\
+pub struct Holder {
+    pub engine: beta::engine::Engine,
+}
+impl Holder {
+    pub fn engine(&self) -> &beta::engine::Engine {
+        &self.engine
+    }
+    pub fn motor(&self) -> &beta::engine::Engine {
+        &self.engine
+    }
+}
+",
+    ] {
+        for decoy in [false, true] {
+            let mut files = vec![
+                (
+                    "crates/alpha/src/lib.rs",
+                    "pub mod engine;\npub mod holder;\npub mod user;\npub mod decoy;\n",
+                ),
+                ("crates/alpha/src/engine.rs", ALPHA_ENGINE),
+                ("crates/alpha/src/holder.rs", holder),
+                user,
+                BETA_LIB,
+                ("crates/beta/src/engine.rs", BETA_ENGINE),
+            ];
+            if decoy {
+                files.push(DECOY);
+            }
+            let calls = calls(&files);
+            for from in ["by_field", "by_accessor", "by_method"] {
+                let ticks: Vec<String> =
+                    targets(&calls, &format!("crates/alpha/src/user.rs::{from}"))
+                        .into_iter()
+                        .filter(|target| target.ends_with("_tick"))
+                        .collect();
+                assert_eq!(
+                    ticks,
+                    ["crates/beta/src/engine.rs::Engine.beta_tick"],
+                    "{from}, decoy {decoy}, holder {holder}: {calls:?}"
+                );
+            }
+        }
+    }
+}

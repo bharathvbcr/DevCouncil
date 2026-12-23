@@ -2487,18 +2487,14 @@ impl Resolver {
                     .flatten()
                     .filter(|(file, _)| {
                         family != LangFamily::Rust
-                            || !self.rust_member_is_a_namesakes(
-                                &ext.file_path,
-                                &class_type,
-                                file,
-                                call.span.start_byte,
-                            )
-                            || Self::rust_receiver_type_may_be_foreign(
+                            || !self.rust_refuses_a_namesakes_member(
                                 ext,
                                 call.caller_symbol.as_deref(),
                                 recv,
                                 site_binding,
                                 &class_type,
+                                file,
+                                call.span.start_byte,
                             )
                     });
                     // Failing that, the one a Rust blanket impl

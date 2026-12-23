@@ -1001,9 +1001,8 @@ impl Resolver {
                 .collect();
             let first_file = &visible.first()?.0;
             if visible.iter().all(|(path, _)| path == first_file)
-                && self.rust_member_is_a_namesakes(&ext.file_path, class_type, first_file, site_pos)
-                && !Self::rust_receiver_type_may_be_foreign(
-                    ext, scope, receiver, binding, class_type,
+                && self.rust_refuses_a_namesakes_member(
+                    ext, scope, receiver, binding, class_type, first_file, site_pos,
                 )
             {
                 return None;
