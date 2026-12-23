@@ -5002,6 +5002,24 @@ impl StackedStore {
         Ok(Some(built))
     }
 
+    /// The analysis status of what this lane answers from.
+    ///
+    /// With no delta changes that is the base generation's own. On a dirty lane
+    /// it is the status recomputed over the merged base and delta extractions,
+    /// the one [`Self::dead_page`] reports, so a parse gap in a dirty file
+    /// shows and a base gap the lane repaired does not linger.
+    pub fn merged_analysis_disclosure(
+        &self,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Option<devmap_analyze::model::AnalysisDisclosure>> {
+        if !self.has_delta_changes() {
+            return Ok(self.base.latest_analysis_disclosure()?);
+        }
+        Ok(self
+            .recompute_dead_analysis(cancel)?
+            .and_then(|cached| cached.analysis.clone()))
+    }
+
     pub fn dead_page(
         &self,
         limit: usize,
@@ -14991,6 +15009,136 @@ mod tests {
             stacked_report.groups.items.len(),
             cold_report.groups.items.len()
         );
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    const API_IMPACT_SERVER: &str = "const express = require('express');\nconst app = express();\nfunction listItems(req, res) {\n  res.json({ items: [] });\n}\napp.get('/api/items', listItems);\n";
+
+    /// An unclosed type literal: the file parses with an error region.
+    #[cfg(all(feature = "parse", unix))]
+    const API_IMPACT_PARSE_GAP: &str = "type R<T> = { a: T;\nexport function AuthProvider() { return null; }\nexport function useAuth() { return 1; }\n";
+
+    #[cfg(all(feature = "parse", unix))]
+    fn lane_api_impact(lane: &Path) -> serde_json::Value {
+        let stacked = StackedStore::open(lane).unwrap();
+        let graph = crate::graph_core_for_stacked(&stacked).unwrap();
+        crate::api_routes::api_impact_from_stacked(
+            stacked.worktree_root(),
+            &stacked,
+            &graph,
+            &crate::api_routes::ScanBudget::default(),
+            "/api/items",
+        )
+    }
+
+    /// A lane bands a route nothing calls on its own coverage, not only the
+    /// base's: a dirty file with a parse gap, or an edit the delta has not
+    /// ingested, withholds `none_observed`; a cleanly parsed dirty file does not.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn api_impact_on_a_lane_bands_on_the_lanes_own_parse_gaps_and_unsynced_edits() {
+        let (root, _anchor, lane) = lane_over(
+            "api-impact-lane-gap",
+            &[
+                ("server.js", API_IMPACT_SERVER),
+                ("client.js", "function render() { return 1; }\n"),
+            ],
+        );
+
+        let clean = lane_api_impact(&lane);
+        assert_eq!(clean["found"], true, "{clean}");
+        assert_eq!(clean["risk"], "none_observed", "{clean}");
+
+        // On disk, not in the delta: the graph is behind the tree.
+        fs::write(
+            lane.join("extra.ts"),
+            "export function extra() { return 2; }\n",
+        )
+        .unwrap();
+        let unsynced = lane_api_impact(&lane);
+        assert_eq!(unsynced["risk"], "unknown", "{unsynced}");
+        assert!(
+            unsynced["risk_reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("1 edited file(s) are not in the stacked delta yet")),
+            "{unsynced}"
+        );
+
+        // Synced and cleanly parsed: the scan and the corpus are both complete.
+        a3_sync(&lane);
+        let synced = lane_api_impact(&lane);
+        assert_eq!(synced["risk"], "none_observed", "{synced}");
+
+        fs::write(lane.join("Auth.tsx"), API_IMPACT_PARSE_GAP).unwrap();
+        a3_sync(&lane);
+        let gapped = lane_api_impact(&lane);
+        assert_eq!(gapped["scan"]["complete"], true, "{gapped}");
+        assert_eq!(gapped["risk"], "unknown", "{gapped}");
+        assert!(
+            gapped["risk_reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("the analysis is partial")),
+            "{gapped}"
+        );
+        assert!(
+            gapped["walk_incomplete"]
+                .as_str()
+                .is_some_and(|r| r.contains("the analysis is partial")),
+            "{gapped}"
+        );
+        assert!(
+            gapped["honesty"]["caveats"]
+                .as_array()
+                .is_some_and(|caveats| caveats.iter().any(|c| c["category"] == "parse_failure")),
+            "{gapped}"
+        );
+
+        // Repaired in the lane: the gap does not linger.
+        fs::write(
+            lane.join("Auth.tsx"),
+            "export function useAuth() { return 1; }\n",
+        )
+        .unwrap();
+        a3_sync(&lane);
+        let repaired = lane_api_impact(&lane);
+        assert_eq!(repaired["risk"], "none_observed", "{repaired}");
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A lane over a partially analysed base carries the base's caveat, with
+    /// and without a delta of its own.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn api_impact_on_a_lane_over_a_partial_base_is_unknown() {
+        let (root, _anchor, lane) = lane_over(
+            "api-impact-partial-base",
+            &[
+                ("server.js", API_IMPACT_SERVER),
+                ("Auth.tsx", API_IMPACT_PARSE_GAP),
+            ],
+        );
+        let assert_partial = |impact: &serde_json::Value| {
+            assert_eq!(impact["risk"], "unknown", "{impact}");
+            assert!(
+                impact["risk_reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("the analysis is partial")),
+                "{impact}"
+            );
+            assert!(impact["walk_incomplete"].is_string(), "{impact}");
+        };
+        assert_partial(&lane_api_impact(&lane));
+
+        fs::write(
+            lane.join("extra.ts"),
+            "export function extra() { return 2; }\n",
+        )
+        .unwrap();
+        a3_sync(&lane);
+        assert_partial(&lane_api_impact(&lane));
+
         let _ = remove_readonly_tree(&root);
     }
 

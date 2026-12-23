@@ -1300,16 +1300,23 @@ fn close_route_names(mapped: &Value, target: &str) -> Vec<String> {
 
 /// What one route change reaches: its callers, its shape, and a risk band.
 pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str) -> Value {
-    api_impact_with_analysis(root, graph, budget, target, None)
+    api_impact_with_analysis(root, graph, budget, target, None, None)
 }
 
 /// [`api_impact`] over a stacked worktree's merged graph.
 ///
-/// The graph value carries no analysis status, so the base generation's is
-/// read here: a partial, timed-out or unreadable analysis is stamped on the
-/// answer and keeps a zero-consumer route from reading `none_observed`, the
-/// same as [`api_impact_from_store`]. An unreadable status degrades to the
-/// caveat; it never fails the answer.
+/// The graph value carries no analysis status, so the lane's is read here: the
+/// base generation's on a lane with no delta, and the coverage recomputed over
+/// the merged base and delta extractions on a dirty one, the same status
+/// `dead` reports there. A partial, timed-out or unreadable analysis is
+/// stamped on the answer and keeps a zero-consumer route from reading
+/// `none_observed`, the same as [`api_impact_from_store`]. An unreadable
+/// status degrades to the caveat; it never fails the answer.
+///
+/// Edits the delta has not ingested are not in the graph at all, so they
+/// withhold `none_observed` too. They are named in `risk_reason` only: the
+/// lane's own `walk_incomplete`, attached by every lane exit, already
+/// discloses them.
 pub fn api_impact_from_stacked(
     root: &Path,
     stacked: &crate::StackedStore,
@@ -1318,20 +1325,40 @@ pub fn api_impact_from_stacked(
     target: &str,
 ) -> Value {
     let analysis = stacked
-        .base_store()
-        .latest_analysis_disclosure()
+        .merged_analysis_disclosure(&budget.cancel)
         .ok()
         .flatten();
     let caveat = crate::honesty::analysis_status_caveat(analysis.as_ref());
-    api_impact_with_analysis(root, graph, budget, target, caveat.as_ref())
+    let unsynced = match stacked.unsynced_paths() {
+        Ok(paths) if paths.is_empty() => None,
+        Ok(paths) => Some(format!(
+            "{} edited file(s) are not in the stacked delta yet",
+            paths.len()
+        )),
+        Err(err) => Some(format!(
+            "cannot tell whether the stacked delta is current ({err})"
+        )),
+    };
+    api_impact_with_analysis(
+        root,
+        graph,
+        budget,
+        target,
+        caveat.as_ref(),
+        unsynced.as_deref(),
+    )
 }
 
+/// `lane_gap` is a reason the graph itself is behind the tree (a stacked
+/// lane's unsynced edits). It bands risk like `analysis_caveat` does, and is
+/// not stamped: its owner discloses it.
 fn api_impact_with_analysis(
     root: &Path,
     graph: &Value,
     budget: &ScanBudget,
     target: &str,
     analysis_caveat: Option<&crate::honesty::HonestyCaveat>,
+    lane_gap: Option<&str>,
 ) -> Value {
     let (rows, _) = routes_from_graph(graph);
     if !rows.iter().any(|row| route_row_matches_filter(row, target)) {
@@ -1355,7 +1382,11 @@ fn api_impact_with_analysis(
     }
     // One tree scan, not the Python's four.
     let mapped = route_map(root, graph, budget);
-    let mut out = api_impact_over(&mapped, target, analysis_caveat);
+    let corpus_incomplete = devmap_analyze::combine_reasons(
+        analysis_caveat.map(|caveat| caveat.message().to_string()),
+        lane_gap.map(str::to_string),
+    );
+    let mut out = api_impact_over(&mapped, target, corpus_incomplete.as_deref());
     // `route_map` over a bare graph cannot know the analysis status, so its
     // envelope does not carry this caveat yet.
     if let Some(caveat) = analysis_caveat {
@@ -1383,14 +1414,11 @@ fn push_caveat_onto_json(target: &mut Value, caveat: &crate::honesty::HonestyCav
     }
 }
 
-/// `analysis_caveat` is the corpus-analysis caveat of the generation `mapped`
-/// was built from (partial, timed out, or unreadable), or `None` when the
-/// analysis was clean or the caller has no store to ask.
-fn api_impact_over(
-    mapped: &Value,
-    target: &str,
-    analysis_caveat: Option<&crate::honesty::HonestyCaveat>,
-) -> Value {
+/// `corpus_incomplete` is why the corpus `mapped` was built from cannot
+/// support an absence claim (its analysis was partial, timed out or
+/// unreadable, or a lane's edits are not in it), or `None` when it can or the
+/// caller has no store to ask.
+fn api_impact_over(mapped: &Value, target: &str, corpus_incomplete: Option<&str>) -> Value {
     let matched: Vec<&Value> = mapped["routes"]
         .as_array()
         .into_iter()
@@ -1437,7 +1465,7 @@ fn api_impact_over(
             consumers.len(),
             mismatches.len(),
             scan_complete,
-            analysis_caveat.map(crate::honesty::HonestyCaveat::message),
+            corpus_incomplete,
         )
     };
 
@@ -2054,7 +2082,13 @@ pub fn api_impact_from_store(
         propagate_honesty_from_mapped(&mapped, &mut miss);
         return Ok(miss);
     }
-    Ok(api_impact_over(&mapped, target, analysis_caveat.as_ref()))
+    Ok(api_impact_over(
+        &mapped,
+        target,
+        analysis_caveat
+            .as_ref()
+            .map(crate::honesty::HonestyCaveat::message),
+    ))
 }
 
 /// Risk, and why.
@@ -2967,7 +3001,8 @@ async function load() {
         );
         let budget = ScanBudget::default();
 
-        let impact = api_impact_with_analysis(&root, &g, &budget, "/api/quiet", Some(&caveat));
+        let impact =
+            api_impact_with_analysis(&root, &g, &budget, "/api/quiet", Some(&caveat), None);
         assert_eq!(impact["scan"]["complete"], true, "{impact}");
         assert_eq!(impact["risk"], "unknown", "{impact}");
         assert!(impact["risk_reason"]
@@ -2987,14 +3022,35 @@ async function load() {
             "{impact}"
         );
 
-        let miss = api_impact_with_analysis(&root, &g, &budget, "/api/nope", Some(&caveat));
+        let miss = api_impact_with_analysis(&root, &g, &budget, "/api/nope", Some(&caveat), None);
         assert_eq!(miss["found"], json!(false));
         assert!(miss["walk_incomplete"].is_string(), "{miss}");
 
         // Without a caveat the answer is what `api_impact` always gave.
         assert_eq!(
-            api_impact_with_analysis(&root, &g, &budget, "/api/quiet", None),
+            api_impact_with_analysis(&root, &g, &budget, "/api/quiet", None, None),
             api_impact(&root, &g, &budget, "/api/quiet")
+        );
+        // A gap in the graph itself bands the same way and is left to its
+        // owner to disclose.
+        let behind = api_impact_with_analysis(
+            &root,
+            &g,
+            &budget,
+            "/api/quiet",
+            None,
+            Some("1 edited file(s) are not in the stacked delta yet"),
+        );
+        assert_eq!(behind["risk"], "unknown", "{behind}");
+        assert!(behind["risk_reason"]
+            .as_str()
+            .unwrap()
+            .contains("not in the stacked delta yet"));
+        assert!(
+            behind["honesty"]["caveats"]
+                .as_array()
+                .is_none_or(|caveats| caveats.iter().all(|c| c["category"] != "parse_failure")),
+            "{behind}"
         );
         std::fs::remove_dir_all(&root).ok();
     }

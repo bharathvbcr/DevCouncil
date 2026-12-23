@@ -756,7 +756,9 @@ not — never a band that reads as "safe to change", because absence from an
 unfinished, pattern-based search is not evidence of no caller. It is also
 `unknown` when the scan finished but the generation's analysis was partial,
 timed out or unreadable: the routes and handlers come from that generation, and
-`risk_reason` names which. `scope` says what
+`risk_reason` names which. In a stacked lane that analysis is the one recomputed
+over the base plus the lane's synced edits, and edits the delta has not ingested
+yet make the band `unknown` as well. `scope` says what
 `complete` covers: the files the graph names, not the whole working tree.
 
 `middleware` is read where a producer exists — Express (`X.use(...)` registered
