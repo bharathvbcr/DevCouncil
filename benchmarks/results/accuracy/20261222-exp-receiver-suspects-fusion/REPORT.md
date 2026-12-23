@@ -135,5 +135,6 @@ python3 benchmarks/accuracy/run_accuracy.py \
   --cases-dir benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion \
   --repeats 3 \
   --include-experimental-arms \
+  --skip-lsp \
   --out /tmp/accuracy-repro
 ```

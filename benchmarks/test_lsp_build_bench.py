@@ -4,6 +4,7 @@ from pathlib import Path
 
 from benchmarks.lsp_build_bench import (
     EdgeRecord,
+    TruthRow,
     aggregate_results,
     parse_edges_tsv,
     render_markdown_report,
@@ -55,6 +56,30 @@ class LspBuildBenchTest(unittest.TestCase):
         self.assertEqual(bad["false_positives"], 1)
         self.assertEqual(bad["lsp_false_positives"], 1)
         self.assertLess(bad["lsp_precision"], 1.0)
+
+    def test_precision_counts_only_high_forbidden_edges(self) -> None:
+        def row(row_id: str, target: str, kind: str) -> TruthRow:
+            return TruthRow(
+                "rust", row_id, "C1", "a.rs::caller", ((target,),), kind, "must", (), ""
+            )
+
+        rows = [
+            row("r1", "b.rs::good", "edge"),
+            row("r2", "b.rs::bad", "forbid_any_tier"),
+        ]
+        good = EdgeRecord("a.rs::caller", "b.rs::good", "Calls", 0.95, "ImportScoped")
+        low = EdgeRecord("a.rs::caller", "b.rs::bad", "Calls", 0.5, "UniqueGlobal")
+        high = EdgeRecord("a.rs::caller", "b.rs::bad", "Calls", 0.9, "UniqueGlobal")
+
+        scored = score_edges_against_truth(rows, [good, low])
+        self.assertEqual(scored["precision"], 1.0)
+        self.assertEqual(scored["false_positives"], 0)
+        self.assertEqual(scored["lower_tier_violations"], 1)
+
+        scored = score_edges_against_truth(rows, [good, high])
+        self.assertEqual(scored["precision"], 0.5)
+        self.assertEqual(scored["false_positives"], 1)
+        self.assertEqual(scored["lower_tier_violations"], 0)
 
     def test_aggregate_and_render_markdown(self) -> None:
         fixture = {

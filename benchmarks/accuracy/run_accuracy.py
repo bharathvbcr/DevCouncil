@@ -1410,6 +1410,9 @@ def render_report(summary: dict) -> str:
     for tool, info in sorted(prov["binaries"].items()):
         lines.append(f"| `{tool}` | `{info['path']}` | `{info['sha256']}` |")
 
+    lsp_skipped = any(
+        lsp_not_run(m) for m in (*blast["overall"].values(), *susp["overall"].values())
+    )
     lines.extend([
         "",
         "### Reproducing",
@@ -1422,6 +1425,7 @@ def render_report(summary: dict) -> str:
         f"  --cases-dir benchmarks/results/accuracy/{summary['run_id']} \\",
         f"  --repeats {prov['repeats']} \\",
         *(["  --include-experimental-arms \\"] if prov.get("experimental_arms") else []),
+        *(["  --skip-lsp \\"] if lsp_skipped else []),
         "  --out /tmp/accuracy-repro",
         "```",
         "",

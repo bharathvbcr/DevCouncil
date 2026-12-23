@@ -47,7 +47,9 @@ The figures below were measured at commit
 `358514d789faedd13f6ea7d72ad0cf983a9bea1c`; resolver and fixture changes made
 after it are not reflected. The results record edge counts, not which edges were
 wrong, so attributing the `rust` false positives to macro/cfg-gated probe sites
-cannot be checked from `summary.json` alone:
+cannot be checked from `summary.json` alone. That run also counted forbidden
+edges below HIGH confidence against precision; the script no longer does, so a
+new run may report a higher figure for either arm:
 
 | Metric | Tree-sitter baseline | `devmap build --lsp` | Delta / Notes |
 |---|---:|---:|---|
