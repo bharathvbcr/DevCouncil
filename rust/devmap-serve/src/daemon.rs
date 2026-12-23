@@ -3807,8 +3807,10 @@ impl Daemon {
                                 if self.freshness_walk_blocked() {
                                     cache_push_due = Some(now + self.cache_push_debounce);
                                 } else {
-                                    cache_push_due = None;
+                                    // Without a relay it stays due: the store may settle
+                                    // before the client that configures one attaches.
                                     if let Some(creds) = state.cache_sync.credentials() {
+                                        cache_push_due = None;
                                         let latest_gen = self
                                             .store
                                             .status("daemon")
@@ -4234,16 +4236,17 @@ fn endpoint_artifacts(ipc_path: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 /// Paths this daemon itself writes and renames — its IPC endpoint, endpoint
-/// lock, `<db>.artifacts.json` stamp, and `<db>.csr` graph sidecar plus their
-/// atomic temp-file siblings.
+/// lock, `<db>.artifacts.json` stamp, `<db>.csr` graph sidecar, and
+/// `<db>.fts-watermark` search-index token plus their atomic temp-file siblings.
 ///
-/// Filtered both before `WatchBacklog` (so writing `<db>.artifacts.json` or
-/// `<db>.csr` inside the watched root does not hold the debounce window busy or
-/// trigger a self-feeding drain loop) and in the watcher callback.
+/// Filtered both before `WatchBacklog` (so writing one of them inside the
+/// watched root does not hold the debounce window busy or trigger a
+/// self-feeding drain loop) and in the watcher callback.
 struct DaemonOwnArtifacts {
     exact: Vec<std::path::PathBuf>,
     stamp_tmp_prefix: Option<String>,
     csr_tmp_prefix: Option<String>,
+    fts_watermark_tmp_prefix: Option<String>,
 }
 
 impl DaemonOwnArtifacts {
@@ -4251,6 +4254,7 @@ impl DaemonOwnArtifacts {
         let mut exact = endpoint_artifacts(ipc_path);
         let mut stamp_tmp_prefix = None;
         let mut csr_tmp_prefix = None;
+        let mut fts_watermark_tmp_prefix = None;
         let normalise_sidecar = |sidecar: &std::path::Path| -> Option<std::path::PathBuf> {
             let parent = sidecar.parent()?;
             let name = sidecar.file_name()?;
@@ -4280,11 +4284,19 @@ impl DaemonOwnArtifacts {
                 }
                 exact.push(path);
             }
+            let watermark = devmap_store::seed::sidecar(db_path, ".fts-watermark");
+            if let Some(path) = normalise_sidecar(&watermark) {
+                if let Some(text) = path.to_str() {
+                    fts_watermark_tmp_prefix = Some(format!("{text}.tmp."));
+                }
+                exact.push(path);
+            }
         }
         Self {
             exact,
             stamp_tmp_prefix,
             csr_tmp_prefix,
+            fts_watermark_tmp_prefix,
         }
     }
 
@@ -4300,6 +4312,17 @@ impl DaemonOwnArtifacts {
             path.to_str()
                 .is_some_and(|text| text.starts_with(prefix) && text.ends_with(".tmp"))
         }) {
+            return true;
+        }
+        if self
+            .fts_watermark_tmp_prefix
+            .as_deref()
+            .is_some_and(|prefix| {
+                path.to_str()
+                    .and_then(|text| text.strip_prefix(prefix))
+                    .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            })
+        {
             return true;
         }
         self.csr_tmp_prefix.as_deref().is_some_and(|prefix| {
@@ -7711,6 +7734,10 @@ mod tests {
         assert!(own.matches(&canonical_dir.join("devmap.sqlite.artifacts.json.1234.1.tmp")));
         assert!(own.matches(&canonical_dir.join("devmap.sqlite.csr")));
         assert!(own.matches(&canonical_dir.join(".devmap.sqlite.csr.tmp-1234-0")));
+        assert!(own.matches(&canonical_dir.join("devmap.sqlite.fts-watermark")));
+        assert!(own.matches(&canonical_dir.join("devmap.sqlite.fts-watermark.tmp.1234")));
+        assert!(!own.matches(&canonical_dir.join("devmap.sqlite.fts-watermark.tmp.1234.py")));
+        assert!(!own.matches(&canonical_dir.join("devmap.sqlite.fts-watermark.tmp.")));
         assert!(!own.matches(&canonical_dir.join("devmap.sqlite.csr.py")));
         assert!(!own.matches(&canonical_dir.join("devmap.sqlite.csr_sources/lib.rs")));
         assert!(!own.matches(&canonical_dir.join("lib.rs")));

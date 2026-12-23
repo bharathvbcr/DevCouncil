@@ -482,7 +482,12 @@ impl Store {
         if !header_and_wal_match {
             return Ok(false);
         }
-        if snap.wal_len == 0 && snap.is_wal_format {
+        if snap.wal_len != 0 {
+            // The token says that the writer saw this position come true.
+            return Ok(read_watermark_sidecar(db_path)
+                .is_some_and(|(side_token, ..)| side_token == stored_token));
+        }
+        if snap.is_wal_format {
             // In WAL mode, SQLite does not increment `file_change_counter` on
             // ordinary data-page updates followed by a clean close checkpoint.
             // Require the companion `.fts-watermark` metadata token to match
@@ -497,19 +502,15 @@ impl Store {
                 && side_sec == snap.main_mtime_sec
                 && side_nsec == snap.main_mtime_nsec);
         }
-        if snap.wal_len == 0 && !snap.is_wal_format {
-            // Rollback journal mode increments `file_change_counter` on every
-            // SQLite write. If a companion sidecar is present, require it to
-            // agree as well; if absent (e.g. a sealed immutable 0444 snapshot),
-            // the header counters suffice.
-            if let Some((side_token, side_len, side_sec, side_nsec)) =
-                read_watermark_sidecar(db_path)
-            {
-                return Ok(side_token == stored_token
-                    && side_len == snap.main_len
-                    && side_sec == snap.main_mtime_sec
-                    && side_nsec == snap.main_mtime_nsec);
-            }
+        // Rollback journal mode increments `file_change_counter` on every
+        // SQLite write. If a companion sidecar is present, require it to
+        // agree as well; if absent (e.g. a sealed immutable 0444 snapshot),
+        // the header counters suffice.
+        if let Some((side_token, side_len, side_sec, side_nsec)) = read_watermark_sidecar(db_path) {
+            return Ok(side_token == stored_token
+                && side_len == snap.main_len
+                && side_sec == snap.main_mtime_sec
+                && side_nsec == snap.main_mtime_nsec);
         }
         Ok(true)
     }
@@ -529,6 +530,31 @@ impl Store {
         if conn.is_readonly(rusqlite::MAIN_DB)? {
             return Ok(());
         }
+        let confirmed = Self::write_fts_watermark(conn, db_path, generation_id, whole_verified);
+        if !matches!(confirmed, Ok(true)) {
+            // The row holds a prediction that did not come true, and a later
+            // write could reach it. If this fails too, or the process dies
+            // first, a WAL store's row stays but is refused: nothing wrote its
+            // token to the sidecar. A rollback-journal store may lack the
+            // sidecar, but there the prediction is only ever too low, and the
+            // counter it names only rises.
+            let _ = conn.execute("DELETE FROM fts_integrity_watermark", []);
+        }
+        confirmed.map(|_| ())
+    }
+
+    /// Write the row and check that it describes the store it is now part of.
+    /// `Ok(true)` only when it does; the sidecar is written only then.
+    ///
+    /// Writing the row moves the position it has to name, so the position is
+    /// predicted. The prediction is too high when the log holds a commit that
+    /// SQLite never published, left by a writer that was killed.
+    fn write_fts_watermark(
+        conn: &rusqlite::Connection,
+        db_path: &Path,
+        generation_id: u32,
+        whole_verified: bool,
+    ) -> rusqlite::Result<bool> {
         if !Self::relation_is_table(conn, "fts_integrity_watermark")? {
             conn.execute_batch(crate::schema::FTS_INTEGRITY_WATERMARK_TABLE)?;
         }
@@ -581,7 +607,7 @@ impl Store {
             let mut checkpoint_busy = false;
             for _attempt in 0..2 {
                 let Some(before) = StoreFileWalSnapshot::read(conn, db_path, None) else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 upsert(
                     before.file_change_counter,
@@ -600,14 +626,14 @@ impl Store {
                     break;
                 }
                 let Some(after) = StoreFileWalSnapshot::read(conn, db_path, None) else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 if after.wal_len == 0
                     && after.file_change_counter == before.file_change_counter
                     && after.db_page_count == before.db_page_count
                 {
                     write_watermark_sidecar(db_path, token, &after);
-                    return Ok(());
+                    return Ok(true);
                 }
             }
             if checkpoint_busy {
@@ -661,29 +687,30 @@ impl Store {
                         && after.wal_mx_frame == pred_mx
                         && after.wal_len == pred_len
                     {
-                        break;
+                        write_watermark_sidecar(db_path, token, &after);
+                        return Ok(true);
                     }
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
 
         // Rollback journal mode: each commit increments `file_change_counter` by 1.
         for _attempt in 0..2 {
             let Some(before) = StoreFileWalSnapshot::read(conn, db_path, None) else {
-                return Ok(());
+                return Ok(false);
             };
             let pred_cc = before.file_change_counter.wrapping_add(1);
             upsert(pred_cc, before.db_page_count, 0, 0, 0, 0, 0)?;
             let Some(after) = StoreFileWalSnapshot::read(conn, db_path, None) else {
-                return Ok(());
+                return Ok(false);
             };
             if after.file_change_counter == pred_cc && after.db_page_count == before.db_page_count {
                 write_watermark_sidecar(db_path, token, &after);
-                return Ok(());
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
     /// SQLite's targeted check of one table: its b-tree, cells and overflow.
     fn table_damage(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<Option<String>> {

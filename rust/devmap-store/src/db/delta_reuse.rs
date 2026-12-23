@@ -80,8 +80,8 @@ use sha2::{Digest, Sha256};
 pub const DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD: usize = 16;
 
 /// Local-only resolver snapshot sidecar stored beside `devmap.sqlite` (e.g.
-/// `.devcouncil/codeintel/resolver-snapshot.bin.zst`). Excluded from worktree
-/// seeds and remote cache archives.
+/// `.devcouncil/codeintel/resolver-snapshot.bin.zst`). Cloned into worktree
+/// seeds, which check it by digest, and excluded from remote cache archives.
 pub const RESOLVER_SNAPSHOT_SIDECAR_NAME: &str = "resolver-snapshot.bin.zst";
 
 /// Resolve the local resolver snapshot sidecar path for a store at `db_path`.
@@ -96,6 +96,31 @@ pub fn resolver_snapshot_sidecar_path(db_path: &Path) -> Option<PathBuf> {
         parent
     };
     Some(parent.join(RESOLVER_SNAPSHOT_SIDECAR_NAME))
+}
+
+/// Whether the resolver snapshot beside the store file at `db_path` is the one
+/// that store names by digest. For a store no other process has open, such as
+/// one staged for a seed; a store that cannot be read names none.
+#[cfg(feature = "parse")]
+pub fn store_names_its_resolver_snapshot(db_path: &Path) -> bool {
+    let Some(sidecar) = resolver_snapshot_sidecar_path(db_path) else {
+        return false;
+    };
+    let recorded = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|conn| {
+        conn.query_row(
+            "SELECT limits_json FROM delta_resolution_meta WHERE singleton = 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+    })
+    .ok()
+    .and_then(|limits| parse_delta_limits_record(&limits).ok())
+    .and_then(|record| record.resolver_snapshot_sha256);
+    recorded.is_some_and(|sha256| sha256_regular_file_hex(&sidecar).is_ok_and(|now| now == sha256))
 }
 
 impl Store {

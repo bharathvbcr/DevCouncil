@@ -232,7 +232,10 @@ fn direct_cypher_matches_legacy_on_nodes_edges_routes_and_refusals() {
                 legacy.get("source_freshness").is_some(),
                 "legacy cypher must emit source_freshness for query: {q}"
             );
+            // Only the store has an index state to report.
+            assert_eq!(direct["index_state"], "ready", "{q}");
             if let Some(m) = direct.as_object_mut() {
+                m.remove("index_state");
                 m.remove("source_freshness");
                 m.remove("honesty");
                 m.remove("walk_incomplete");

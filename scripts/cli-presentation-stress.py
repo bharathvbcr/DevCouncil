@@ -251,6 +251,8 @@ def main():
             ["literals", "needle"], ["doc-drift"], ["arch-check"], ["version"], ["logs"],
             ["architecture"], ["bloat"], ["intel"],
             ["diff-check", "--since", "HEAD"], ["breaking-check", "--base", "HEAD"],
+            ["diff-fingerprint", "--base", "HEAD", "--head", "HEAD"],
+            ["signatures", "--path", "example.py"],
             # Offline forms only: `cache push`/`pull` need a relay and a token.
             ["cache", "status"],
             ["federate", "status", "--workspace", str(federate_manifest)],

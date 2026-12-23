@@ -49,7 +49,7 @@ fn plan(conn: &Connection, sql: &str) -> Vec<String> {
 /// primary key, v39 the three package boundary tables, keyed the same way,
 /// v41 (#417) the per-generation summary snapshot, v43 the scoped attribution
 /// buckets table, and v44 the four precomputed graph-intelligence summary
-/// tables.
+/// tables. The analysis meta row is keyed by `generation_id` too.
 const PRUNED_PER_GENERATION: [&str; 18] = [
     "generation_analysis_meta",
     "generation_coverage_gaps",

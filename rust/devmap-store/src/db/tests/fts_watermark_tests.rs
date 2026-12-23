@@ -581,3 +581,95 @@ fn the_last_commit_read_from_the_wal_is_the_one_sqlite_reports() {
         assert!(agree("a restarted log with old frames behind it") < committed);
     }
 }
+
+/// A connection to the store at `db_path`, and a reader that keeps the WAL from
+/// being checkpointed: a watermark written now has to name a WAL position.
+fn store_with_a_blocked_checkpoint(db_path: &Path) -> (Connection, Connection) {
+    let writer = Connection::open(db_path).unwrap();
+    writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE later(n); INSERT INTO later VALUES (0)",
+        )
+        .unwrap();
+    let reader = Connection::open(db_path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT n FROM later", [], |row| row.get(0))
+        .unwrap();
+    writer.execute("UPDATE later SET n = 1", []).unwrap();
+    (writer, reader)
+}
+
+/// The last frame SQLite has published.
+fn published_frame(conn: &Connection) -> i64 {
+    conn.query_row("PRAGMA wal_checkpoint(NOOP)", [], |row| row.get(1))
+        .unwrap()
+}
+
+/// Append a transaction of `frames` frames the way a writer killed between
+/// writing its commit frame and publishing it leaves one: this log's salts, and
+/// a commit mark on the last frame.
+fn leave_an_unpublished_commit(conn: &Connection, db_path: &Path, frames: u64) {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let page_size: u64 = conn
+        .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
+        .unwrap() as u64;
+    let end = published_frame(conn) as u64;
+    let mut wal = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(crate::seed::sidecar(db_path, "-wal"))
+        .unwrap();
+    let mut log_header = [0u8; 32];
+    wal.read_exact(&mut log_header).unwrap();
+    for frame in 0..frames {
+        let mut bytes = vec![0u8; 24 + page_size as usize];
+        bytes[3] = 1;
+        bytes[7] = u8::from(frame + 1 == frames);
+        bytes[8..16].copy_from_slice(&log_header[16..24]);
+        wal.seek(SeekFrom::Start(32 + (end + frame) * (24 + page_size)))
+            .unwrap();
+        wal.write_all(&bytes).unwrap();
+    }
+}
+
+/// The prediction is then too high. Left in the store, it is met by a later
+/// write, and an index changed by that write would pass as verified.
+#[test]
+fn a_position_that_was_never_confirmed_is_not_met_by_a_later_write() {
+    let dir = TestTempDir::new("fts_wm_unpublished");
+    let (_repo, db_path, gen_id) = build_sample_store(dir.path());
+    let (writer, _reader) = store_with_a_blocked_checkpoint(&db_path);
+    leave_an_unpublished_commit(&writer, &db_path, 3);
+    Store::record_fts_watermark(&writer, Some(&db_path), gen_id, true).unwrap();
+    let recorded_at = published_frame(&writer);
+    for n in 2..10 {
+        writer.execute("UPDATE later SET n = ?1", [n]).unwrap();
+        assert!(
+            !Store::fts_watermark_matches(&writer, Some(&db_path), gen_id, true).unwrap(),
+            "recorded at frame {recorded_at}, and frame {} passes as verified",
+            published_frame(&writer)
+        );
+    }
+    assert!(
+        published_frame(&writer) >= recorded_at + 8,
+        "every write must move the log, or this test looks past the position"
+    );
+}
+
+/// A writer killed before it could confirm its row, or to clear it, leaves the
+/// row without its token in the sidecar.
+#[test]
+fn a_position_without_its_confirmation_is_refused() {
+    let dir = TestTempDir::new("fts_wm_unconfirmed");
+    let (_repo, db_path, gen_id) = build_sample_store(dir.path());
+    let (writer, _reader) = store_with_a_blocked_checkpoint(&db_path);
+    Store::record_fts_watermark(&writer, Some(&db_path), gen_id, true).unwrap();
+    let matches = || Store::fts_watermark_matches(&writer, Some(&db_path), gen_id, true).unwrap();
+    assert!(published_frame(&writer) > 0, "control: the WAL is in use");
+    assert!(matches(), "control: a confirmed position is accepted");
+    std::fs::remove_file(crate::seed::sidecar(&db_path, ".fts-watermark")).unwrap();
+    assert!(!matches());
+}

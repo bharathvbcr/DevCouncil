@@ -834,20 +834,7 @@ where
     }
 
     cancel.check()?;
-    let mut result = Map::new();
-    result.insert("ok".into(), json!(true));
-    result.insert("shown".into(), json!(rows.len()));
-    result.insert("total".into(), json!(total));
-    result.insert("truncated".into(), json!(rows.len() < total));
-    result.insert("limit_requested".into(), json!(pattern.limit_requested));
-    result.insert("limit_applied".into(), json!(limit));
-    result.insert(
-        "limit_capped".into(),
-        json!(limit != pattern.limit_requested),
-    );
-    result.insert("relationships".into(), json!(pattern.relationships));
-    result.insert("rows".into(), json!(rows));
-    Ok(Value::Object(result))
+    Ok(format_cypher_result(&pattern, limit, rows, total))
 }
 
 fn relationship_label_to_persisted_edge_kind(label: &str) -> Option<&'static str> {

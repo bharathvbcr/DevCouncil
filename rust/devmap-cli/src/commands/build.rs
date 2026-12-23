@@ -212,19 +212,6 @@ impl ResolutionView for BuildResolution {
     }
 }
 
-fn count_clone_symbols(ext: &devmap_extract::Extraction) -> (usize, usize) {
-    let mut signed = 0usize;
-    let mut unsigned = 0usize;
-    for sym in &ext.symbols {
-        if sym.body_signature.is_some() {
-            signed += 1;
-        } else {
-            unsigned += 1;
-        }
-    }
-    (signed, unsigned)
-}
-
 const STAGE_EXTRACT_BATCH_FILES: usize = 256;
 
 /// What `build` says about a damaged store: where it is, what was found, that
@@ -503,7 +490,10 @@ fn run_build(
         if *full {
             store.search_index_damage_deep()
         } else {
-            store.search_index_fast_probe()
+            // Not the fast probe, which reads one index page and one symbol:
+            // the watermark already spares an index nothing has touched since
+            // it was last checked.
+            store.search_index_damage()
         }
     })? {
         return Err(damaged_store_refusal(&active_db, damage));
@@ -1113,26 +1103,26 @@ fn run_build(
                                                     let delta_persist = if delta_resolver
                                                         .can_snapshot()
                                                     {
-                                                        let snapshot_or_patch =
-                                                            if !resolver_mutated {
-                                                                Ok((None, None))
-                                                            } else if should_compact_resolver {
-                                                                encode_resolver_snapshot_zst(
-                                                                    &delta_resolver,
-                                                                )
-                                                                .map(|blob| (Some(blob), None))
-                                                            } else {
-                                                                Ok((
-                                                                    None,
-                                                                    Some(DeltaResolverPatchPersist {
-                                                                        changed_paths: changed_paths
+                                                        let snapshot_or_patch = if !resolver_mutated
+                                                        {
+                                                            Ok((None, None))
+                                                        } else if should_compact_resolver {
+                                                            encode_resolver_snapshot_zst(
+                                                                &delta_resolver,
+                                                            )
+                                                            .map(|blob| (Some(blob), None))
+                                                        } else {
+                                                            Ok((
+                                                                None,
+                                                                Some(DeltaResolverPatchPersist {
+                                                                    changed_paths: changed_paths
+                                                                        .clone(),
+                                                                    prior_hashes:
+                                                                        previous_changed_hashes
                                                                             .clone(),
-                                                                        prior_hashes:
-                                                                            previous_changed_hashes
-                                                                                .clone(),
-                                                                    }),
-                                                                ))
-                                                            };
+                                                                }),
+                                                            ))
+                                                        };
                                                         match (
                                                             snapshot_or_patch,
                                                             encode_seam_state_zst(
@@ -2723,7 +2713,9 @@ fn run_build(
             ),
             format!(
                 "  Resolved {files_resolved} of {}",
-                progress::count(extractions.len(), "file")
+                // Not `extractions`, which a narrowed build fills with only the
+                // files it read.
+                progress::count(analysis.total_files, "file")
             ),
         ];
         if extraction_snapshot.failed > 0 {

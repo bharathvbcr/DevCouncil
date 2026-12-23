@@ -114,10 +114,11 @@ const RELATIONS: &[&str] = &[
     "unresolved",
     "digests",
     "gaps",
+    "architecture",
     "dead",
     "history",
     "commit",
-    // Not a relation: the residual, `total - the thirteen spans above`. Pinned in
+    // Not a relation: the residual, `total - the fourteen spans above`. Pinned in
     // the same list because it is reported in the same list, and because a
     // build that stopped computing it would otherwise look identical to one
     // whose spans genuinely covered the whole write.
