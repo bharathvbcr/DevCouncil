@@ -22,7 +22,7 @@ use crate::stacked::{collect_target_dirty_nodes, run_git_checked, verify_store_m
 use anyhow::Result;
 use devmap_store::{CsrGraphReader, Store};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -531,18 +531,24 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
             ));
         }
         let commit_target_count = resolved_commits.iter().filter(|c| c.is_some()).count();
-        let commit_pairs = if commit_target_count >= 2 {
-            let verified_common_base =
-                verify_common_base_commits(repo_root, &resolved_commits, &base_sha, deadline);
-            filter_merge_tree_candidate_pairs(
-                &precollected,
-                &resolved_commits,
-                &base_sha,
-                verified_common_base.as_ref(),
-            )
-        } else {
-            Vec::new()
-        };
+        // Every pair of commit targets goes to git. Two targets that touch
+        // no common path can still conflict (a directory renamed on one side
+        // and a file added to it on the other, for one), so no pair is
+        // judged mergeable from its path lists.
+        let mut commit_pairs: Vec<(usize, usize, &str, &str)> = Vec::new();
+        if commit_target_count >= 2 {
+            for (i, commit_a) in resolved_commits.iter().enumerate() {
+                let Some(sha_a) = commit_a.as_deref() else {
+                    continue;
+                };
+                for (j, commit_b) in resolved_commits.iter().enumerate().skip(i + 1) {
+                    let Some(sha_b) = commit_b.as_deref() else {
+                        continue;
+                    };
+                    commit_pairs.push((i, j, sha_a, sha_b));
+                }
+            }
+        }
         if !commit_pairs.is_empty() {
             match run_native_git_merge_tree_with_program(
                 merge_tree_git_program,
@@ -603,257 +609,6 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
 
 const MERGE_TREE_STDOUT_CAP: usize = 8 * 1024 * 1024;
 const MERGE_TREE_STDERR_CAP: usize = 64 * 1024;
-const MAX_REV_LIST_COMMITS: usize = 4_096;
-const REV_LIST_STDOUT_CAP: usize = 2 * 1024 * 1024;
-
-/// Verifies in one batched `git rev-list --parents` call which distinct commit
-/// SHAs descend exclusively from `base_sha` without sharing any intermediate
-/// commit with another distinct target commit.
-///
-/// Fails closed (`None`) on budget expiry, git failure, stdout truncation, or
-/// hitting `MAX_REV_LIST_COMMITS`, causing callers to retain all pairs.
-fn verify_common_base_commits(
-    repo_root: &Path,
-    resolved_commits: &[Option<String>],
-    base_sha: &str,
-    deadline: Instant,
-) -> Option<HashSet<String>> {
-    if !is_valid_commit_hex(base_sha) {
-        return None;
-    }
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return None;
-    }
-
-    let mut unique_heads: Vec<&str> = Vec::new();
-    let mut head_seen: HashSet<&str> = HashSet::new();
-    for sha in resolved_commits.iter().flatten() {
-        if sha != base_sha && is_valid_commit_hex(sha) && head_seen.insert(sha.as_str()) {
-            unique_heads.push(sha.as_str());
-        }
-    }
-
-    let mut verified: HashSet<String> = HashSet::new();
-    verified.insert(base_sha.to_string());
-    if unique_heads.is_empty() {
-        return Some(verified);
-    }
-
-    let mut stdin = String::with_capacity((unique_heads.len() + 1) * 44);
-    for head in &unique_heads {
-        stdin.push_str(head);
-        stdin.push('\n');
-    }
-    stdin.push('^');
-    stdin.push_str(base_sha);
-    stdin.push('\n');
-
-    let max_count_arg = format!("--max-count={MAX_REV_LIST_COMMITS}");
-    let mut cmd = devmap_extract::subprocess::git(
-        repo_root,
-        ["rev-list", "--parents", max_count_arg.as_str(), "--stdin"],
-    )
-    .ok()?;
-    let captured = devmap_extract::subprocess::run_bounded_with_stdin(
-        &mut cmd,
-        stdin.as_bytes(),
-        devmap_extract::subprocess::Bounds {
-            deadline: remaining,
-            stdout_cap: REV_LIST_STDOUT_CAP,
-            stderr_cap: MERGE_TREE_STDERR_CAP,
-        },
-    )
-    .ok()?;
-    if !captured.status.success() || captured.stdout_truncated {
-        return None;
-    }
-
-    let text = String::from_utf8(captured.stdout).ok()?;
-    let mut parents_map: HashMap<&str, Vec<&str>> = HashMap::new();
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(commit) = parts.next() else {
-            continue;
-        };
-        let parents: Vec<&str> = parts.collect();
-        parents_map.insert(commit, parents);
-    }
-    if parents_map.len() >= MAX_REV_LIST_COMMITS {
-        return None;
-    }
-
-    let mut ancestors_by_head: Vec<(&str, HashSet<&str>)> = Vec::new();
-    let mut commit_visit_count: HashMap<&str, usize> = HashMap::new();
-
-    for &head in &unique_heads {
-        if !parents_map.contains_key(head) {
-            // Either an ancestor of `base_sha` or unreachable: cannot prove common base.
-            continue;
-        }
-        let mut stack = vec![head];
-        let mut visited: HashSet<&str> = HashSet::new();
-        let mut clean = true;
-        while let Some(commit) = stack.pop() {
-            if !visited.insert(commit) {
-                continue;
-            }
-            let Some(parents) = parents_map.get(commit) else {
-                clean = false;
-                break;
-            };
-            if parents.is_empty() {
-                // Reached a root commit without passing through `base_sha`.
-                clean = false;
-                break;
-            }
-            for &parent in parents {
-                if parent == base_sha {
-                    continue;
-                }
-                if parents_map.contains_key(parent) {
-                    stack.push(parent);
-                } else {
-                    // Parent lies outside `^base_sha` (rebased / different base).
-                    clean = false;
-                    break;
-                }
-            }
-            if !clean {
-                break;
-            }
-        }
-        if clean {
-            for &commit in &visited {
-                *commit_visit_count.entry(commit).or_insert(0) += 1;
-            }
-            ancestors_by_head.push((head, visited));
-        }
-    }
-
-    for (head, ancestors) in ancestors_by_head {
-        // Every commit between `head` and `base_sha` must belong exclusively to
-        // this distinct target commit; any shared commit indicates a stacked
-        // relationship or shared branch history.
-        if ancestors
-            .iter()
-            .all(|commit| commit_visit_count.get(commit).copied() == Some(1))
-        {
-            verified.insert(head.to_string());
-        }
-    }
-
-    Some(verified)
-}
-
-/// Fail-closed path-disjoint candidate-pair pre-filter for `git merge-tree --stdin`.
-///
-/// Skips a commit pair `(i, j)` only when:
-/// - `verified_common_base_commits` is `Some(verified)` and both targets' commits
-///   are in `verified` with `merge_base == Some(base_sha)`;
-/// - neither target has `truncated == true`; and
-/// - neither exact `touched_files` nor file-versus-parent-directory (D/F)
-///   prefixes overlap.
-///
-/// All other commit-resolvable pairs are retained conservatively.
-fn filter_merge_tree_candidate_pairs<'a>(
-    precollected: &[PrecollectedMergeTarget],
-    resolved_commits: &'a [Option<String>],
-    base_sha: &str,
-    verified_common_base_commits: Option<&HashSet<String>>,
-) -> Vec<(usize, usize, &'a str, &'a str)> {
-    let all_commit_pairs = || -> Vec<(usize, usize, &'a str, &'a str)> {
-        let mut pairs = Vec::new();
-        for (i, commit_a) in resolved_commits.iter().enumerate() {
-            let Some(sha_a) = commit_a.as_deref() else {
-                continue;
-            };
-            for (j, commit_b) in resolved_commits.iter().enumerate().skip(i + 1) {
-                let Some(sha_b) = commit_b.as_deref() else {
-                    continue;
-                };
-                pairs.push((i, j, sha_a, sha_b));
-            }
-        }
-        pairs
-    };
-
-    let Some(verified) = verified_common_base_commits else {
-        return all_commit_pairs();
-    };
-
-    let mut unfilterable: Vec<usize> = Vec::new();
-    let mut file_to_targets: HashMap<&str, Vec<usize>> = HashMap::new();
-    let mut ancestor_dir_to_targets: HashMap<&str, Vec<usize>> = HashMap::new();
-
-    for (idx, commit_opt) in resolved_commits.iter().enumerate() {
-        let Some(sha) = commit_opt.as_deref() else {
-            continue;
-        };
-        let target = &precollected[idx];
-        if target.truncated
-            || target.merge_base.as_deref() != Some(base_sha)
-            || !verified.contains(sha)
-        {
-            unfilterable.push(idx);
-            continue;
-        }
-        for path in &target.touched_files {
-            file_to_targets.entry(path.as_str()).or_default().push(idx);
-            let mut prefix = path.as_str();
-            while let Some((parent, _)) = prefix.rsplit_once('/') {
-                let list = ancestor_dir_to_targets.entry(parent).or_default();
-                if list.last().copied() != Some(idx) {
-                    list.push(idx);
-                }
-                prefix = parent;
-            }
-        }
-    }
-
-    let mut retained: BTreeSet<(usize, usize)> = BTreeSet::new();
-    let mut emit = |i: usize, j: usize| {
-        if i == j {
-            return;
-        }
-        let pair = if i < j { (i, j) } else { (j, i) };
-        if resolved_commits[pair.0].is_some() && resolved_commits[pair.1].is_some() {
-            retained.insert(pair);
-        }
-    };
-
-    // Unfilterable targets conservatively pair with every other commit-resolvable target.
-    for &u in &unfilterable {
-        for v in 0..resolved_commits.len() {
-            emit(u, v);
-        }
-    }
-
-    // Exact path overlaps and file-versus-parent-directory (D/F) prefix collisions.
-    for (path, file_targets) in &file_to_targets {
-        for (pos, &i) in file_targets.iter().enumerate() {
-            for &j in &file_targets[pos + 1..] {
-                emit(i, j);
-            }
-        }
-        if let Some(dir_targets) = ancestor_dir_to_targets.get(path) {
-            for &i in file_targets {
-                for &j in dir_targets {
-                    emit(i, j);
-                }
-            }
-        }
-    }
-
-    retained
-        .into_iter()
-        .filter_map(|(i, j)| {
-            let sha_a = resolved_commits[i].as_deref()?;
-            let sha_b = resolved_commits[j].as_deref()?;
-            Some((i, j, sha_a, sha_b))
-        })
-        .collect()
-}
 
 fn is_valid_commit_hex(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
@@ -2771,14 +2526,14 @@ pub fn beta() -> i32 {
         let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/lib.rs"]);
 
         run_git_ok(&repo, &["checkout", "-b", "br-a"]);
-        std::fs::write(repo.join("src/shared.txt"), "a\n").unwrap();
-        run_git_ok(&repo, &["add", "src/shared.txt"]);
+        std::fs::write(repo.join("src/a.txt"), "a\n").unwrap();
+        run_git_ok(&repo, &["add", "src/a.txt"]);
         run_git_ok(&repo, &["commit", "-m", "a"]);
 
         run_git_ok(&repo, &["checkout", &base_sha]);
         run_git_ok(&repo, &["checkout", "-b", "br-b"]);
-        std::fs::write(repo.join("src/shared.txt"), "b\n").unwrap();
-        run_git_ok(&repo, &["add", "src/shared.txt"]);
+        std::fs::write(repo.join("src/b.txt"), "b\n").unwrap();
+        run_git_ok(&repo, &["add", "src/b.txt"]);
         run_git_ok(&repo, &["commit", "-m", "b"]);
         run_git_ok(&repo, &["checkout", "main"]);
 
@@ -3729,137 +3484,32 @@ pub fn handle(v: i32) -> i32 {
         );
     }
 
-    #[test]
-    fn filter_merge_tree_candidate_pairs_excludes_disjoint_and_retains_overlaps_df_stacked_and_truncated(
-    ) {
-        let base_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let sha_disj_a = "1111111111111111111111111111111111111111";
-        let sha_disj_b = "2222222222222222222222222222222222222222";
-        let sha_overlap = "3333333333333333333333333333333333333333";
-        let sha_df_file = "4444444444444444444444444444444444444444";
-        let sha_df_dir = "5555555555555555555555555555555555555555";
-        let sha_stacked = "6666666666666666666666666666666666666666";
-        let sha_trunc = "7777777777777777777777777777777777777777";
-
-        let mut t_trunc = make_target("trunc", &[], &["src/trunc.rs"], &[], 0);
-        t_trunc.truncated = true;
-
-        let precollected = vec![
-            make_target("disj_a", &[], &["src/a.rs"], &[], 0), // 0
-            make_target("disj_b", &[], &["src/b.rs"], &[], 0), // 1
-            make_target("overlap", &[], &["src/a.rs"], &[], 0), // 2 (exact overlap with 0)
-            make_target("df_file", &[], &["pkg/node"], &[], 0), // 3 (D/F with 4)
-            make_target("df_dir", &[], &["pkg/node/sub/x.rs"], &[], 0), // 4 (D/F with 3)
-            make_target("stacked", &[], &["src/stack.rs"], &[], 0), // 5 (unverified commit)
-            t_trunc,                                           // 6 (truncated)
-        ];
-        let resolved: Vec<Option<String>> = vec![
-            Some(sha_disj_a.to_string()),
-            Some(sha_disj_b.to_string()),
-            Some(sha_overlap.to_string()),
-            Some(sha_df_file.to_string()),
-            Some(sha_df_dir.to_string()),
-            Some(sha_stacked.to_string()),
-            Some(sha_trunc.to_string()),
-        ];
-
-        // Verified set omits `sha_stacked` (representing a stacked/unverified branch).
-        let verified: HashSet<String> = [
-            base_sha,
-            sha_disj_a,
-            sha_disj_b,
-            sha_overlap,
-            sha_df_file,
-            sha_df_dir,
-            sha_trunc,
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-
-        let pairs: BTreeSet<(usize, usize)> =
-            filter_merge_tree_candidate_pairs(&precollected, &resolved, base_sha, Some(&verified))
-                .into_iter()
-                .map(|(i, j, _, _)| (i, j))
-                .collect();
-
-        // Provably disjoint pairs sharing the verified common base are excluded.
-        assert!(!pairs.contains(&(0, 1)), "disj_a vs disj_b must be skipped");
-        assert!(
-            !pairs.contains(&(1, 2)),
-            "disj_b vs overlap must be skipped"
-        );
-        assert!(
-            !pairs.contains(&(0, 3)),
-            "disj_a vs df_file must be skipped"
-        );
-        assert!(!pairs.contains(&(0, 4)), "disj_a vs df_dir must be skipped");
-        assert!(
-            !pairs.contains(&(1, 3)),
-            "disj_b vs df_file must be skipped"
-        );
-        assert!(!pairs.contains(&(1, 4)), "disj_b vs df_dir must be skipped");
-
-        // Exact path overlap and D/F prefix collision are retained.
-        assert!(
-            pairs.contains(&(0, 2)),
-            "exact path overlap (0, 2) must be retained"
-        );
-        assert!(
-            pairs.contains(&(3, 4)),
-            "D/F prefix collision (3, 4) must be retained"
-        );
-
-        // Stacked (unverified) target 5 and truncated target 6 pair conservatively with everyone.
-        for other in 0..7 {
-            if other != 5 {
-                let p = (other.min(5), other.max(5));
-                assert!(
-                    pairs.contains(&p),
-                    "stacked target pair {p:?} must be retained"
-                );
-            }
-            if other != 6 {
-                let p = (other.min(6), other.max(6));
-                assert!(
-                    pairs.contains(&p),
-                    "truncated target pair {p:?} must be retained"
-                );
-            }
-        }
-
-        // When verification fails (None), all N*(N-1)/2 pairs are retained fail-closed.
-        let all_pairs = filter_merge_tree_candidate_pairs(&precollected, &resolved, base_sha, None);
-        assert_eq!(all_pairs.len(), 7 * 6 / 2);
-    }
-
     #[cfg(all(feature = "parse", unix))]
     #[test]
-    fn plan_merge_queue_prefilter_excludes_disjoint_pairs_and_retains_overlap_df_and_stacked_in_stdin(
-    ) {
+    fn plan_merge_queue_sends_every_commit_pair_to_merge_tree_stdin() {
         use std::os::unix::fs::PermissionsExt;
 
-        let repo = scratch_path("prefilter-stdin-integration");
+        let repo = scratch_path("all-pairs-stdin");
         std::fs::create_dir_all(repo.join("src")).unwrap();
         std::fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 0 }\n").unwrap();
         std::fs::write(repo.join("src/shared.txt"), "base\n").unwrap();
+        std::fs::write(repo.join("src/disj_1.txt"), "base\n").unwrap();
+        std::fs::write(repo.join("src/disj_2.txt"), "base\n").unwrap();
         run_git_ok(&repo, &["init", "-b", "main"]);
         run_git_ok(&repo, &["add", "."]);
         run_git_ok(&repo, &["commit", "-m", "base"]);
         let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/lib.rs"]);
 
-        // Two disjoint branches on common base.
+        // Two branches on the common base, each editing its own tracked file.
         run_git_ok(&repo, &["checkout", "-b", "br-disj-1"]);
         std::fs::write(repo.join("src/disj_1.txt"), "one\n").unwrap();
-        run_git_ok(&repo, &["add", "src/disj_1.txt"]);
-        run_git_ok(&repo, &["commit", "-m", "disj-1"]);
+        run_git_ok(&repo, &["commit", "-am", "disj-1"]);
         let sha_disj_1 = run_git_ok(&repo, &["rev-parse", "HEAD"]);
 
         run_git_ok(&repo, &["checkout", &base_sha]);
         run_git_ok(&repo, &["checkout", "-b", "br-disj-2"]);
         std::fs::write(repo.join("src/disj_2.txt"), "two\n").unwrap();
-        run_git_ok(&repo, &["add", "src/disj_2.txt"]);
-        run_git_ok(&repo, &["commit", "-m", "disj-2"]);
+        run_git_ok(&repo, &["commit", "-am", "disj-2"]);
         let sha_disj_2 = run_git_ok(&repo, &["rev-parse", "HEAD"]);
 
         // Two branches with exact path overlap.
@@ -3908,7 +3558,7 @@ pub fn handle(v: i32) -> i32 {
         run_git_ok(&repo, &["checkout", "main"]);
 
         // Wrapper around real git that records stdin passed to `merge-tree --stdin`.
-        let hook_dir = scratch_path("prefilter-git-recorder");
+        let hook_dir = scratch_path("all-pairs-git-recorder");
         std::fs::create_dir_all(&hook_dir).unwrap();
         let recorded_stdin = hook_dir.join("merge_tree_stdin.txt");
         let wrapper = hook_dir.join("git-record");
@@ -3961,42 +3611,147 @@ pub fn handle(v: i32) -> i32 {
                 Some(if a <= b { (a, b) } else { (b, a) })
             })
             .collect();
-        let has_pair = |a: &str, b: &str| {
-            let key = if a <= b {
-                (a.to_string(), b.to_string())
-            } else {
-                (b.to_string(), a.to_string())
-            };
-            sent_pairs.contains(&key)
-        };
+        // Every pair is sent, whatever the two branches touch: separate
+        // files, the same file, a file and a directory of one name, or one
+        // branch stacked on the other.
+        let shas = [
+            &sha_disj_1,
+            &sha_disj_2,
+            &sha_ov_1,
+            &sha_ov_2,
+            &sha_df_file,
+            &sha_df_dir,
+            &sha_stack_p,
+            &sha_stack_c,
+        ];
+        let mut expected: BTreeSet<(String, String)> = BTreeSet::new();
+        for (i, a) in shas.iter().enumerate() {
+            for b in &shas[i + 1..] {
+                expected.insert(if a <= b {
+                    ((*a).clone(), (*b).clone())
+                } else {
+                    ((*b).clone(), (*a).clone())
+                });
+            }
+        }
+        assert_eq!(expected.len(), 8 * 7 / 2);
+        assert_eq!(sent_pairs, expected);
+    }
 
-        // Provably path-disjoint pairs on the verified common base are excluded from stdin.
+    /// Asserts that `report` holds a `git merge-tree` conflict between `a` and
+    /// `b` naming `path`, and keeps the two out of one batch.
+    #[cfg(feature = "parse")]
+    fn assert_merge_tree_conflict(report: &MergeQueuePlanReport, a: &str, b: &str, path: &str) {
+        assert_eq!(report.status, "conflicts", "report={report:?}");
+        assert!(report.verified, "report={report:?}");
+        assert_eq!(report.has_conflicts, Some(true));
+        let edge = report
+            .conflict_matrix
+            .iter()
+            .find(|e| (e.target_a == a && e.target_b == b) || (e.target_a == b && e.target_b == a))
+            .unwrap_or_else(|| panic!("expected a {a}<->{b} edge: {:?}", report.conflict_matrix));
+        assert!(edge.git_merge_tree_conflict, "edge={edge:?}");
         assert!(
-            !has_pair(&sha_disj_1, &sha_disj_2),
-            "disjoint pair (br-disj-1, br-disj-2) must be excluded from merge-tree --stdin: {sent_pairs:?}"
+            edge.merge_tree_paths.iter().any(|p| p == path),
+            "expected {path} in {:?}",
+            edge.merge_tree_paths
         );
-        assert!(
-            !has_pair(&sha_disj_1, &sha_ov_1),
-            "disjoint pair (br-disj-1, br-ov-1) must be excluded from merge-tree --stdin: {sent_pairs:?}"
-        );
-        assert!(
-            !has_pair(&sha_disj_1, &sha_df_file),
-            "disjoint pair (br-disj-1, br-df-file) must be excluded from merge-tree --stdin: {sent_pairs:?}"
-        );
+        for batch in &report.compatible_batches {
+            assert!(
+                !(batch.targets.iter().any(|t| t == a) && batch.targets.iter().any(|t| t == b)),
+                "conflicting targets must not share a batch: {:?}",
+                report.compatible_batches
+            );
+        }
+    }
 
-        // Exact overlap, D/F collision, and stacked branches are retained.
-        assert!(
-            has_pair(&sha_ov_1, &sha_ov_2),
-            "exact overlap pair (br-ov-1, br-ov-2) must be sent to merge-tree --stdin"
-        );
-        assert!(
-            has_pair(&sha_df_file, &sha_df_dir),
-            "D/F collision pair (br-df-file, br-df-dir) must be sent to merge-tree --stdin"
-        );
-        assert!(
-            has_pair(&sha_stack_p, &sha_stack_c),
-            "stacked pair (br-stack-p, br-stack-c) must be sent to merge-tree --stdin"
-        );
+    /// One branch renames a directory and the other adds a file to it. No path
+    /// is shared, and git reports a file-location conflict.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn plan_merge_queue_reports_directory_rename_conflict_between_path_disjoint_branches() {
+        let repo = scratch_path("merge-tree-directory-rename");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("old")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 0 }\n").unwrap();
+        for name in ["f1.py", "f2.py", "f3.py"] {
+            std::fs::write(repo.join("old").join(name), format!("# {name}\nx = 1\n")).unwrap();
+        }
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/lib.rs"]);
+
+        run_git_ok(&repo, &["checkout", "-b", "br-a"]);
+        run_git_ok(&repo, &["mv", "old", "new"]);
+        run_git_ok(&repo, &["commit", "-m", "rename the directory"]);
+
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "br-b"]);
+        std::fs::write(repo.join("old/added.py"), "y = 2\n").unwrap();
+        run_git_ok(&repo, &["add", "old/added.py"]);
+        run_git_ok(&repo, &["commit", "-m", "add a file to the directory"]);
+        run_git_ok(&repo, &["checkout", "main"]);
+
+        let store = Store::open(&db_path).expect("open store");
+        let report = plan_merge_queue(
+            &repo,
+            &store,
+            &["br-a".to_string(), "br-b".to_string()],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                ..Default::default()
+            },
+        )
+        .expect("plan_merge_queue");
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_merge_tree_conflict(&report, "br-a", "br-b", "new/added.py");
+    }
+
+    /// Both branches edit one tracked file under `.gitpulse/`, a path the
+    /// planner's own delta leaves out, next to edits of unrelated files.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn plan_merge_queue_reports_conflict_in_a_tracked_file_the_delta_leaves_out() {
+        let repo = scratch_path("merge-tree-state-dir-file");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join(".gitpulse")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 0 }\n").unwrap();
+        std::fs::write(repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo.join("src/b.rs"), "pub fn b() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo.join(".gitpulse/config.toml"), "mode = \"base\"\n").unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "-f", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/lib.rs"]);
+
+        run_git_ok(&repo, &["checkout", "-b", "br-a"]);
+        std::fs::write(repo.join("src/a.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
+        std::fs::write(repo.join(".gitpulse/config.toml"), "mode = \"a\"\n").unwrap();
+        run_git_ok(&repo, &["commit", "-am", "a"]);
+
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "br-b"]);
+        std::fs::write(repo.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        std::fs::write(repo.join(".gitpulse/config.toml"), "mode = \"b\"\n").unwrap();
+        run_git_ok(&repo, &["commit", "-am", "b"]);
+        run_git_ok(&repo, &["checkout", "main"]);
+
+        let store = Store::open(&db_path).expect("open store");
+        let report = plan_merge_queue(
+            &repo,
+            &store,
+            &["br-a".to_string(), "br-b".to_string()],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                ..Default::default()
+            },
+        )
+        .expect("plan_merge_queue");
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_merge_tree_conflict(&report, "br-a", "br-b", ".gitpulse/config.toml");
     }
 
     fn assert_plan_verification(report: &MergeQueuePlanReport, expected_parsed_status: &str) {
