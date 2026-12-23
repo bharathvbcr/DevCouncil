@@ -215,6 +215,12 @@ class PeerAdapterPlugin(ABC):
         """Return the direct CLI callers command, or None if unsupported or multi-step."""
         return None
 
+    def impact_command(
+        self, ctx: PeerContext, symbol: str, *, depth: int = 3
+    ) -> CommandSpec | None:
+        """Return the transitive blast-radius/impact CLI command (defaults to callers_command)."""
+        return self.callers_command(ctx, symbol)
+
     def server_command(self, ctx: PeerContext) -> CommandSpec | None:
         """Return the stdio MCP server command, or None if mcp_server=False."""
         return None
@@ -240,6 +246,13 @@ class PeerAdapterPlugin(ABC):
     def callers(self, ctx: PeerContext, symbol: str) -> list[str] | None:
         """Convenience returning callers argv (for direct-command callers)."""
         spec = self.callers_command(ctx, symbol)
+        return spec.argv if spec is not None else None
+
+    def impact(
+        self, ctx: PeerContext, symbol: str, *, depth: int = 3
+    ) -> list[str] | None:
+        """Convenience returning transitive blast-radius/impact argv."""
+        spec = self.impact_command(ctx, symbol, depth=depth)
         return spec.argv if spec is not None else None
 
     def server(self, ctx: PeerContext) -> list[str] | None:
