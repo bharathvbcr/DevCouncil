@@ -1945,11 +1945,12 @@ fn run_build(
             } else {
                 "language-server pass (opt-in)"
             });
-            let (edges_reused, sites_reused) = if hybrid_enrich {
-                (0usize, 0usize)
+            // The hybrid pass asks afresh for every file, so nothing is
+            // re-applied from the cache and the reused share it reports is zero.
+            let applied = if hybrid_enrich {
+                devmap_store::reuse_cache::LspReuseApplied::default()
             } else {
-                let applied = apply_reused_lsp_blobs(&mut resolution, &reused_lsp_files);
-                (applied.edges_reused, applied.sites_reused)
+                apply_reused_lsp_blobs(&mut resolution, &reused_lsp_files)
             };
             let skip_files: std::collections::BTreeSet<String> = if hybrid_enrich {
                 std::collections::BTreeSet::new()
@@ -2006,8 +2007,8 @@ fn run_build(
                 )
             })?;
             let mut report = lsp_outcome.report;
-            report.edges_added += edges_reused;
-            report.sites_resolved += sites_reused;
+            report.edges_added += applied.edges_reused;
+            report.sites_resolved += applied.sites_reused;
             lsp_file_enrichments = lsp_outcome.file_enrichments;
             for line in report.status_lines() {
                 progress.display.diagnostic(format_args!("{line}"));
