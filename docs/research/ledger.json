@@ -71,6 +71,29 @@
       "hypothesis_summary": "Gating selective offline SCIP index ingestion and receiver-prioritized bounded LSP enrichment behind DEVMAP_EXP_HYBRID_ENRICH=1 during devmap build raises 4-language devmap impact recall above 75% (precision >= 20%) and DevCouncil SCIP caller oracle F1 above graphify CLI (0.687) with <= 3 unverified cells while keeping query median wall < 0.500s.",
       "owning_loop": "devmap-resolve",
       "study_path": "docs/research/hybrid-enrich.md"
+    },
+    {
+      "study_id": "suspects-fusion",
+      "repository": "DevCouncil",
+      "flag_name": "DEVMAP_EXP_SUSPECTS_FUSION",
+      "flag_kind": "env",
+      "status": "active",
+      "hypothesis_summary": "Replacing hard SymptomAmbiguous zero-candidate refusals with bounded multi-target cone union (capped at 32) and fusing static cone rank with symptom-file git blame recency via deterministic integer RRF beats the git blame recency baseline on Hit@5 and MRR across the 8-repository external corpus.",
+      "owning_loop": "dc-regress",
+      "study_path": "docs/research/suspects-fusion.md"
+    },
+    {
+      "study_id": "impact-resolver",
+      "repository": "DevCouncil",
+      "flag_name": "DEVMAP_EXP_IMPACT_RESOLVER",
+      "flag_kind": "env",
+      "status": "drop",
+      "hypothesis_summary": "Extending tree-sitter receiver inference (chained builder calls, imported module/barrel attributes, same-file class/struct receivers) together with ranked namesake promotion and a configurable walk depth ceiling raises devmap impact micro recall to >=80% without regressing precision below rg.",
+      "owning_loop": "devmap-resolve",
+      "study_path": "docs/research/impact-resolver.md",
+      "aliases": [
+        "DEVMAP_EXP_IMPACT_MAX_DEPTH"
+      ]
     }
   ]
 }
