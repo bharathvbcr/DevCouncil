@@ -1284,7 +1284,23 @@ fn collect_hook_commands(value: &serde_json::Value, out: &mut Vec<String>) {
 /// Split a shell command string into words for the host platform's quoting
 /// rules; see [`shell_words_with`].
 fn shell_words(command: &str) -> Vec<String> {
-    shell_words_with(command, cfg!(windows))
+    host_shell_words(command, cfg!(windows))
+}
+
+/// [`shell_words`] with the platform named. A command that launches a POSIX
+/// shell (`bash -lc "\"…\" hook"`) escapes with backslashes on every platform.
+fn host_shell_words(command: &str, windows: bool) -> Vec<String> {
+    let words = shell_words_with(command, windows);
+    if windows && words.first().is_some_and(|word| is_posix_shell(word)) {
+        return shell_words_with(command, false);
+    }
+    words
+}
+
+fn is_posix_shell(word: &str) -> bool {
+    Path::new(word)
+        .file_name()
+        .is_some_and(|name| matches!(name.to_str(), Some("sh" | "bash" | "zsh" | "dash" | "ksh")))
 }
 
 /// Split a shell command string into words: single quotes are literal, and
@@ -1417,15 +1433,15 @@ fn expand_launch_words(words: &[String], depth: u8) -> Vec<String> {
         return out;
     }
     for (i, word) in words.iter().enumerate() {
-        let shell = Path::new(word).file_name().is_some_and(|name| {
-            matches!(name.to_str(), Some("sh" | "bash" | "zsh" | "dash" | "ksh"))
-        });
-        if !shell {
+        if !is_posix_shell(word) {
             continue;
         }
         if let Some(flag) = words[i + 1..].iter().position(|w| is_command_flag(w)) {
             if let Some(payload) = words.get(i + 1 + flag + 1) {
-                out.extend(expand_launch_words(&shell_words(payload), depth + 1));
+                out.extend(expand_launch_words(
+                    &shell_words_with(payload, false),
+                    depth + 1,
+                ));
             }
         }
     }
@@ -3222,6 +3238,10 @@ mod tests {
                 [path, "hook", "session-start"]
             );
         }
+        assert_eq!(
+            host_shell_words(r#"bash -lc "\"C:/tools/devmap.exe\" hook x""#, true),
+            vec!["bash", "-lc", "\"C:/tools/devmap.exe\" hook x"]
+        );
         assert_eq!(
             shell_words_with(r"C:\tools\devmap.exe hook x", true),
             [r"C:\tools\devmap.exe", "hook", "x"]
