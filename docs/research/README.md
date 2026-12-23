@@ -37,6 +37,6 @@ Every `docs/research/<topic>.md` file must include these headings:
 | `lappi-verify-advisory` | `DEVCOUNCIL_LAPPI_ASK` | `env` | `grandfathered` | `devcouncil-verify` | [lappi-verify-advisory.md](lappi-verify-advisory.md) |
 | `context-pack` | `DEVMAP_EXP_CONTEXT_PACK` | `env` | `iterate` | `devmap-query` | [context-pack.md](context-pack.md) |
 | `change-risk-scoring` | `DEVMAP_EXP_CHANGE_RISK` | `env` | `drop` | `devmap-query` | [change-risk-scoring.md](change-risk-scoring.md) |
-| `semantic-conflict-prediction` | `DEVMAP_EXP_SEMANTIC_CONFLICT` | `env` | `active` | `devmap-query` | [semantic-conflict-prediction.md](semantic-conflict-prediction.md) |
+| `semantic-conflict-prediction` | `DEVMAP_EXP_SEMANTIC_CONFLICT` | `env` | `drop` | `devmap-query` | [semantic-conflict-prediction.md](semantic-conflict-prediction.md) |
 | `suspects-fusion` | `DEVMAP_EXP_SUSPECTS_FUSION` | `env` | `active` | `dc-regress` | [suspects-fusion.md](suspects-fusion.md) |
 | `impact-resolver` | `DEVMAP_EXP_IMPACT_RESOLVER` | `env` | `drop` | `devmap-resolve` | [impact-resolver.md](impact-resolver.md) |
