@@ -9682,7 +9682,9 @@ pub(crate) fn collect_target_dirty_nodes(
             Some(on_base)
         };
         #[cfg(feature = "parse")]
-        let span_rows = respanned.as_deref().unwrap_or(&rows);
+        let span_rows = respanned
+            .as_ref()
+            .map_or(&rows[..], |on_base| &on_base.placed[..]);
         #[cfg(not(feature = "parse"))]
         let span_rows = {
             if !base_is_indexed_content {
@@ -9752,6 +9754,30 @@ pub(crate) fn collect_target_dirty_nodes(
         let hunks = crate::overlay::parse_old_side_ranges(diff_text);
         if hunks.is_empty() {
             continue;
+        }
+
+        // A hunk on a merge-base symbol the index has no namesake for (the
+        // indexed commit renamed, moved or deleted it) has no row to land on.
+        // Dropping it would report two lanes that edit the same function as
+        // clean, so the file is marked whole instead.
+        #[cfg(feature = "parse")]
+        if let Some(on_base) = respanned.as_ref().filter(|r| !r.unplaced.is_empty()) {
+            let on_unplaced = crate::overlay::resolve_hunk_touched_symbols_detailed(
+                base_source,
+                &on_base.unplaced,
+                &hunks,
+            );
+            if !on_unplaced.matched.is_empty() {
+                insert_file_wide_nodes(
+                    lookup,
+                    &rel_path,
+                    &rows,
+                    &mut dirty,
+                    &mut declaration_changed,
+                    &mut node_symbols,
+                );
+                continue;
+            }
         }
 
         let hunk_res =
@@ -21000,6 +21026,147 @@ pub fn beta(y: i32) -> i32 {
             "expected QueryCancelled, got: {err:#}"
         );
         assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 7);
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// Both lanes edit `alpha` on a merge base older than the index, and the
+    /// indexed commit no longer declares `alpha` in that file: it renamed the
+    /// function in one file and moved it to another file in the second. The
+    /// merge-base text places `alpha`, but no stored row carries that name, so
+    /// the hunks have nothing to land on. The file is marked whole rather than
+    /// the two lanes being reported clean.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn semantic_conflicts_base_symbol_gone_from_the_index_marks_the_file_whole() {
+        let root = temp_repo_dir("sem-stale-base-renamed");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let old_src = "\
+pub fn alpha() -> i32 {
+    let a = 1;
+    let b = 2;
+    a + b
+}
+
+pub fn beta() -> i32 {
+    let y = 2;
+    y + 2
+}
+";
+        let moved_tail = "\
+pub fn beta() -> i32 {
+    let y = 2;
+    y + 2
+}
+";
+        let moved_alpha = "\
+pub fn alpha() -> i32 {
+    let a = 1;
+    let b = 2;
+    a + b
+}
+";
+        fs::write(anchor.join("src/renamed.rs"), old_src).unwrap();
+        fs::write(anchor.join("src/moved.rs"), old_src).unwrap();
+        // A control: nothing is renamed here, and the lanes edit different
+        // functions, so the file must stay precise.
+        fs::write(anchor.join("src/steady.rs"), old_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "c1"]);
+        let c1 = git_head(&anchor);
+
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        for rel in ["src/renamed.rs", "src/moved.rs", "src/steady.rs"] {
+            fs::write(
+                anchor.join(rel),
+                old_src.replace("let a = 1;", "let a = 10;"),
+            )
+            .unwrap();
+        }
+        run_git_ok(&anchor, &["commit", "-am", "edit alpha a"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        for rel in ["src/renamed.rs", "src/moved.rs"] {
+            fs::write(
+                anchor.join(rel),
+                old_src.replace("let b = 2;", "let b = 20;"),
+            )
+            .unwrap();
+        }
+        fs::write(
+            anchor.join("src/steady.rs"),
+            old_src.replace("let y = 2;", "let y = 20;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit alpha b"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        // C2: `alpha` is renamed in renamed.rs and moved out of moved.rs. A
+        // leading comment makes steady.rs other bytes than the fork point's.
+        fs::write(
+            anchor.join("src/renamed.rs"),
+            old_src.replace("fn alpha", "fn alpha_renamed"),
+        )
+        .unwrap();
+        fs::write(anchor.join("src/moved.rs"), moved_tail).unwrap();
+        fs::write(anchor.join("src/moved_to.rs"), moved_alpha).unwrap();
+        fs::write(
+            anchor.join("src/steady.rs"),
+            format!("// reviewed\n{old_src}"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "c2"]);
+        index_tree(
+            &anchor,
+            &[
+                "src/moved.rs",
+                "src/moved_to.rs",
+                "src/renamed.rs",
+                "src/steady.rs",
+            ],
+        );
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let report =
+            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
+                .unwrap();
+
+        assert!(report.csr_graph_available);
+        assert_eq!(
+            report.merge_base_a.as_deref(),
+            Some(c1.as_str()),
+            "premise: the lanes' merge base is older than the indexed commit: {report:?}"
+        );
+        let direct_in = |file: &str| -> BTreeSet<&str> {
+            report
+                .direct_symbols
+                .iter()
+                .filter(|s| s.file_path == file)
+                .map(|s| {
+                    s.qualified_name
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&s.qualified_name)
+                })
+                .collect()
+        };
+        let renamed = direct_in("src/renamed.rs");
+        assert!(
+            renamed.contains("alpha_renamed"),
+            "both lanes edit the function the index knows as alpha_renamed: {report:?}"
+        );
+        assert!(
+            !direct_in("src/moved.rs").is_empty(),
+            "both lanes edit a function the index moved out of moved.rs: {report:?}"
+        );
+        assert_eq!(
+            direct_in("src/steady.rs"),
+            BTreeSet::new(),
+            "disjoint edits in a file whose symbols all kept their names stay disjoint: {report:?}"
+        );
 
         let _ = remove_readonly_tree(&root);
     }
