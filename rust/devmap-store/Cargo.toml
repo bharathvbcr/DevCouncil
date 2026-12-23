@@ -255,6 +255,11 @@ required-features = ["parse"]
 name = "v43_scoped_attribution_buckets"
 required-features = ["parse"]
 
+# v47: the symbol dictionary and the templated unresolved ledger.
+[[test]]
+name = "v47_symbols_and_ledger_templates"
+required-features = ["parse"]
+
 [[test]]
 name = "streaming_sidecar_parity"
 required-features = ["parse"]
