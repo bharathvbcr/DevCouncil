@@ -748,7 +748,6 @@ func (s *Server) processJob(job prGateJob) {
 	var intent *AutoFixIntent
 	if !shortCircuited && job.eventType == "pull_request" && prGateReq.Conclusion == "failure" {
 		built := BuildAutoFixIntent(job, prGateReq, runReport, time.Now())
-		prGateReq.Output.Summary = AppendAutoFixIntentSummary(prGateReq.Output.Summary, built)
 		intent = &built
 	}
 
@@ -756,9 +755,11 @@ func (s *Server) processJob(job prGateJob) {
 	// false (default), map Manvi review comments into scrubbed CheckRunAnnotation
 	// entries capped at MaxCheckRunAnnotations (50) and report any omitted count
 	// honestly in the Check Run summary without requiring pull_requests: write.
-	if !s.cfg.EnableInlineReviewComments && len(reviewComments) > 0 {
-		appendReviewCommentAnnotations(&prGateReq, reviewComments)
+	var annotated []PRReviewComment
+	if !s.cfg.EnableInlineReviewComments {
+		annotated = reviewComments
 	}
+	attachReviewAndIntent(&prGateReq, annotated, intent)
 
 	publishPRGateFinal(prGateReq)
 	publishAuxiliaryCheckRun(verifyReq)
@@ -1405,10 +1406,20 @@ func buildCheckAnnotations(scrubbed prgate.ScrubbedReport) []CheckRunAnnotation 
 	return out
 }
 
+// attachReviewAndIntent adds the review annotations and the auto-fix intent, each
+// optional, to the PR Gate Check Run. The intent comes last: it shortens the
+// summary to fit itself, and text added after it would push its end past the cap.
+func attachReviewAndIntent(req *CheckRunRequest, comments []PRReviewComment, intent *AutoFixIntent) {
+	appendReviewCommentAnnotations(req, comments)
+	if intent != nil {
+		req.Output.Summary = AppendAutoFixIntentSummary(req.Output.Summary, *intent)
+	}
+}
+
 // appendReviewCommentAnnotations maps Manvi PR review comments into Phase 1
-// Check Run annotations capped at MaxCheckRunAnnotations (50) and appends an
-// honest omission notice to the Check Run summary whenever comments exceed the
-// remaining annotation budget.
+// Check Run annotations capped at MaxCheckRunAnnotations (50) and puts an
+// honest omission notice at the start of the Check Run summary whenever comments
+// exceed the remaining annotation budget. An oversized summary loses its end.
 func appendReviewCommentAnnotations(req *CheckRunRequest, comments []PRReviewComment) {
 	if req == nil || len(comments) == 0 {
 		return
@@ -1452,8 +1463,8 @@ func appendReviewCommentAnnotations(req *CheckRunRequest, comments []PRReviewCom
 		})
 	}
 	if omitted > 0 {
-		notice := fmt.Sprintf("\n\n_Note: %d additional Manvi inline review comment(s) were omitted from Check Run annotations due to the %d-annotation limit or invalid paths._", omitted, MaxCheckRunAnnotations)
-		req.Output.Summary += notice
+		notice := fmt.Sprintf("_Note: %d additional Manvi inline review comment(s) were omitted from Check Run annotations due to the %d-annotation limit or invalid paths._\n\n", omitted, MaxCheckRunAnnotations)
+		req.Output.Summary = notice + req.Output.Summary
 	}
 }
 
@@ -1495,7 +1506,8 @@ func buildPullRequestReviewRequest(headSHA, summary string, comments []PRReviewC
 		reviewBody = "Manvi automated pull request review."
 	}
 	if omitted > 0 {
-		reviewBody += fmt.Sprintf("\n\n_Note: %d additional review comment(s) were omitted due to limits or invalid paths._", omitted)
+		// First, because an oversized body loses its end.
+		reviewBody = fmt.Sprintf("_Note: %d additional review comment(s) were omitted due to limits or invalid paths._\n\n", omitted) + reviewBody
 	}
 	return PullRequestReviewRequest{
 		CommitID: headSHA,

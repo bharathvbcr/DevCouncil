@@ -1252,7 +1252,8 @@ func boundPRGateReviewRequest(req prgate.PullRequestReviewRequest) (prgate.PullR
 		summary = "Manvi automated pull request review."
 	}
 	if omitted > 0 {
-		summary += fmt.Sprintf("\n\n_Note: %d additional review comment(s) were omitted due to limits or invalid paths._", omitted)
+		// First, because an oversized body loses its end.
+		summary = fmt.Sprintf("_Note: %d additional review comment(s) were omitted due to limits or invalid paths._\n\n", omitted) + summary
 	}
 	return prgate.PullRequestReviewRequest{
 		CommitID: req.CommitID,

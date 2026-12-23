@@ -1199,6 +1199,51 @@ func TestServerStagedInlineReviewPublishingPhase1AndPhase2(t *testing.T) {
 	})
 }
 
+// TestOmissionNotesSurviveTheSummaryClamp has more comments than are published
+// and text at the summary cap, which is cut at its end. A failing gate also
+// carries the auto-fix intent, which must stay parseable. It stays below the
+// server because scrubbing this much text takes over 30 seconds with -race.
+func TestOmissionNotesSurviveTheSummaryClamp(t *testing.T) {
+	comments := make([]PRReviewComment, MaxCheckRunAnnotations+30)
+	for i := range comments {
+		comments[i] = PRReviewComment{Path: "pkg/service.go", Line: i + 1, Severity: "high", Body: "Inline review finding"}
+	}
+	long := strings.Repeat("summary ", 70_000/8)
+	check := func(t *testing.T, got, note string) {
+		t.Helper()
+		if len(got) > MaxCheckRunSummaryBytes || !strings.Contains(got, "_(truncated)_") {
+			t.Fatalf("text was not clamped: %d bytes", len(got))
+		}
+		if !strings.Contains(got, note) {
+			t.Errorf("the omission note was cut off; text starts %q", got[:100])
+		}
+	}
+
+	const checkRunNote = "30 additional Manvi inline review comment(s) were omitted"
+	t.Run("passing check run", func(t *testing.T) {
+		req := CheckRunRequest{Output: CheckRunOutput{Summary: enforceMaxSummaryBytes(long)}}
+		attachReviewAndIntent(&req, comments, nil)
+		check(t, enforceMaxSummaryBytes(req.Output.Summary), checkRunNote)
+	})
+	t.Run("failing check run", func(t *testing.T) {
+		intent := BuildAutoFixIntent(prGateJob{owner: "acme", repoName: "widget"}, CheckRunRequest{Conclusion: "failure"}, nil, time.Now())
+		req := CheckRunRequest{Output: CheckRunOutput{Summary: enforceMaxSummaryBytes(long)}}
+		attachReviewAndIntent(&req, comments, &intent)
+		got := enforceMaxSummaryBytes(req.Output.Summary)
+		check(t, got, checkRunNote)
+		if _, found, err := ParseAutoFixIntentBlock(got); err != nil || !found {
+			t.Errorf("auto-fix intent: found=%v err=%v", found, err)
+		}
+	})
+	t.Run("native review body", func(t *testing.T) {
+		req, ok := buildPullRequestReviewRequest(testHeadSHA, long, comments)
+		if !ok {
+			t.Fatal("expected ok=true")
+		}
+		check(t, enforceMaxSummaryBytes(req.Body), "30 additional review comment(s) were omitted")
+	})
+}
+
 func makeMergeGroupPayload(t *testing.T, action string, private bool, visibility string) []byte {
 	t.Helper()
 	b, err := json.Marshal(MergeGroupEvent{
