@@ -4870,3 +4870,173 @@ fn scoped_stage2_stage3_decodes_only_affected_rows_and_matches_cold() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A crate with a macro that only forwards to `println!`, a caller that passes
+/// it `stringify!`, and a glob chain through a file whose one item macro is
+/// `thread_local!`. `#![no_std]` and `#![no_implicit_prelude]` in the root
+/// decide both: whether the macro is inert, and whether the `thread_local!`
+/// file publishes through the glob.
+fn write_prelude_crate(root: &std::path::Path, root_attrs: &str) {
+    let src = root.join("src");
+    std::fs::create_dir_all(src.join("p")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        format!(
+            "{root_attrs}macro_rules! say {{\n    ($($t:tt)*) => {{ println!($($t)*) }};\n}}\n\
+             mod elsewhere;\nmod p;\nmod tl;\nmod user;\n\n\
+             pub fn entry() -> u32 {{\n    user::f() + u32::from(p::user())\n}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("tl.rs"),
+        "use std::cell::Cell;\n\nthread_local! {\n    static COUNTER: Cell<u32> = Cell::new(0);\n}\n\n\
+         pub fn helper() -> u32 {\n    COUNTER.with(|c| c.get())\n}\n\n\
+         pub fn other_helper() -> u32 {\n    2\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("user.rs"),
+        "use crate::tl::*;\n\npub fn f() -> u32 {\n    helper() + g()\n}\n\n\
+         fn g() -> u32 {\n    say!(\"x {}\", stringify!(y));\n    local() + other_helper()\n}\n\n\
+         fn local() -> u32 {\n    3\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("elsewhere.rs"),
+        "pub fn from_a() -> u8 {\n    7\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("p.rs"),
+        "mod a;\nmod user;\npub(crate) use self::a::*;\npub(crate) use self::user::*;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("p/a.rs"),
+        "use std::cell::Cell;\nthread_local! {\n    static DEPTH: Cell<u8> = const { Cell::new(0) };\n}\n\
+         pub(crate) fn from_a() -> u8 {\n    DEPTH.with(|d| d.get())\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("p/user.rs"),
+        "use super::*;\npub(crate) fn user() -> u8 {\n    from_a()\n}\n",
+    )
+    .unwrap();
+}
+
+/// `#![no_std]` and `#![no_implicit_prelude]` are one line in the crate root
+/// and change what a bare `stringify!` or `thread_local!` means in every other
+/// file of the crate. An incremental build that re-resolves only the root keeps
+/// the edges the old prelude allowed, or lacks the ones the new prelude allows.
+#[test]
+fn an_edit_of_the_crate_prelude_attributes_reaches_every_file_of_the_crate() {
+    let inert = "src/user.rs::g>src/user.rs::local:Calls";
+    let chained = "src/p/user.rs::user>src/p/a.rs::from_a:Calls";
+    let has =
+        |root: &std::path::Path, edge: &str| graph(root).iter().any(|row| row.starts_with(edge));
+    for (label, attr) in [
+        ("no-std", "#![no_std]\n"),
+        ("no-prelude", "#![no_implicit_prelude]\n"),
+        (
+            "cfg-no-std",
+            "#![cfg_attr(not(feature = \"std\"), no_std)]\n",
+        ),
+    ] {
+        // Gaining the attribute.
+        let root = scratch(&format!("prelude-gain-{label}"));
+        write_prelude_crate(&root, "");
+        build(&root);
+        assert!(
+            has(&root, inert),
+            "{label}: the inert macro leaves `g` readable: {:?}",
+            graph(&root)
+        );
+        assert!(
+            has(&root, chained),
+            "{label}: the glob chain binds: {:?}",
+            graph(&root)
+        );
+        write_prelude_crate(&root, attr);
+        let out = build_json(&root);
+        assert_ne!(
+            out["unchanged"].as_bool(),
+            Some(true),
+            "{label}: the root changed: {out}"
+        );
+        assert!(
+            !has(&root, chained),
+            "{label}: no std prelude, no `thread_local!`: {:?}",
+            graph(&root)
+        );
+        assert_matches_cold(&root);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Losing it.
+        let root = scratch(&format!("prelude-lose-{label}"));
+        write_prelude_crate(&root, attr);
+        build(&root);
+        assert!(!has(&root, chained), "{label}: {:?}", graph(&root));
+        write_prelude_crate(&root, "");
+        build(&root);
+        assert!(has(&root, inert), "{label}: {:?}", graph(&root));
+        assert!(has(&root, chained), "{label}: {:?}", graph(&root));
+        assert_matches_cold(&root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// A `thread_local!` publishes its statics through a glob only from the file
+/// root. Moving one there from an inline module changes no name the file
+/// records, and still puts a namesake in front of every reader of the glob.
+#[test]
+fn a_thread_local_moved_to_the_file_root_reaches_the_readers_of_its_glob() {
+    let nested = "use std::cell::Cell;\nmod inner {\n    use std::cell::Cell;\n    thread_local! {\n        \
+                  pub(crate) static LIMIT: Cell<u8> = const { Cell::new(0) };\n    }\n}\n\
+                  pub(crate) fn from_a() -> u8 {\n    1\n}\n";
+    let at_root = "use std::cell::Cell;\nthread_local! {\n    \
+                   pub(crate) static LIMIT: Cell<u8> = const { Cell::new(0) };\n}\n\
+                   mod inner {\n    use std::cell::Cell;\n}\n\
+                   pub(crate) fn from_a() -> u8 {\n    1\n}\n";
+    let limit = "src/p/user.rs::user>src/p/b.rs::LIMIT:References";
+    let has = |root: &std::path::Path| graph(root).iter().any(|row| row.starts_with(limit));
+    let root = scratch("thread-local-root");
+    write_prelude_crate(&root, "");
+    let p = root.join("src/p");
+    std::fs::write(
+        root.join("src/p.rs"),
+        "mod a;\nmod b;\nmod user;\npub(crate) use self::a::*;\npub(crate) use self::b::*;\n\
+         pub(crate) use self::user::*;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("b.rs"),
+        "pub(crate) const LIMIT: u8 = 3;\npub(crate) fn from_b() -> u8 {\n    2\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("user.rs"),
+        "use super::*;\npub(crate) fn user() -> u8 {\n    from_a() + from_b() + LIMIT\n}\n",
+    )
+    .unwrap();
+    std::fs::write(p.join("a.rs"), nested).unwrap();
+    build(&root);
+    assert!(has(&root), "`LIMIT` is `b`'s alone: {:?}", graph(&root));
+
+    std::fs::write(p.join("a.rs"), at_root).unwrap();
+    build(&root);
+    assert!(!has(&root), "`a` now holds a namesake: {:?}", graph(&root));
+    assert_matches_cold(&root);
+
+    std::fs::write(p.join("a.rs"), nested).unwrap();
+    build(&root);
+    assert!(has(&root), "and no longer does: {:?}", graph(&root));
+    assert_matches_cold(&root);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
