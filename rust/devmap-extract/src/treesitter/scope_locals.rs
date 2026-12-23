@@ -819,8 +819,8 @@ pub(super) fn collect_site_bindings<'tree>(
 ) -> Vec<LocalBinding> {
     let fixtures = python_fixture_names(root, source, imports);
     let mut declared_types = binding_declared_types(references);
-    if lang == "java" {
-        drop_conflicting_java_types(&mut declared_types, references);
+    if matches!(lang, "java" | "csharp") {
+        drop_conflicting_block_types(&mut declared_types, references);
     }
     let mut initializers = binding_initializers(references, calls);
     collapse_initializers_to_statements(root, &mut initializers);
@@ -1831,16 +1831,16 @@ fn java_constructor(lang: &str, node: Node) -> bool {
     lang == "java" && node.kind() == "constructor_declaration"
 }
 
-/// Withdraw every Java binding written with two different types.
+/// Withdraw every Java or C# binding written with two different types.
 ///
 /// `binding_declared_types` keeps the first type a `(callable, name)` pair is
-/// declared with, which is right when a name is declared once. Java reuses a
-/// name freely across sibling blocks (`for (A item : a) {…}` then
-/// `for (B item : b) {…}`), and the first would then type every use of the
-/// second: a deterministic edge to a method of the wrong class. A name with
-/// conflicting declarations has no single type at a use site this pass cannot
-/// place, so it has none.
-fn drop_conflicting_java_types(
+/// declared with, which is right when a name is declared once. Java and C#
+/// reuse a name freely across sibling blocks (`for (A item : a) {…}` then
+/// `for (B item : b) {…}`; `{ A x = …; }` then `{ B x = …; }`), and the first
+/// would then type every use of the second: a deterministic edge to a method of
+/// the wrong class. A name with conflicting declarations has no single type at
+/// a use site this pass cannot place, so it has none.
+fn drop_conflicting_block_types(
     declared_types: &mut HashMap<(Option<String>, String), String>,
     references: &[ExtractedReference],
 ) {
