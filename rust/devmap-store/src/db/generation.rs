@@ -3009,17 +3009,16 @@ generation {latest}; run `devmap status` to re-verify",
         if let Some(error) = stopped() {
             return Err(error);
         }
-        let scan = match (cancel, max_source_bytes) {
-            (Some(flag), Some(limit)) => devmap_extract::scan_tree_hashes_and_manifests_bounded(
-                Path::new(&root),
-                flag,
-                limit,
-            ),
-            (Some(flag), None) => {
-                devmap_extract::scan_tree_hashes_and_manifests_cancellable(Path::new(&root), flag)
-            }
-            (None, _) => devmap_extract::scan_tree_hashes_and_manifests(Path::new(&root)),
-        };
+        // Shared by every store of this process: the daemon answers from a pool
+        // of handles, and they all describe one tree. A bound without a flag
+        // was never applied, and still is not.
+        static HASHES: devmap_extract::SourceHashMemo = devmap_extract::SourceHashMemo::new();
+        let scan = devmap_extract::scan_tree_hashes_and_manifests_remembered(
+            Path::new(&root),
+            cancel,
+            max_source_bytes.filter(|_| cancel.is_some()),
+            &HASHES,
+        );
         let (scanned, manifests) = match scan {
             Ok(combined) => (combined.hashes, combined.manifests),
             // A walk the caller stopped is not a walk that found a problem:
