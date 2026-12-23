@@ -23,12 +23,17 @@ const (
 	minRelativePathsGitMinor = 48
 )
 
-// worktreeRepairTimeout bounds one repair of a relocated worktree.
-var worktreeRepairTimeout = 10 * time.Second
+// worktreeRepairTimeout bounds one repair of a relocated worktree, and
+// gitVersionTimeout the question which git it is.
+var (
+	worktreeRepairTimeout = 10 * time.Second
+	gitVersionTimeout     = 5 * time.Second
+)
 
 var (
-	gitRelativePathsOnce sync.Once
-	gitRelativePathsOK   bool
+	gitRelativePathsMu    sync.Mutex
+	gitRelativePathsKnown bool
+	gitRelativePathsOK    bool
 )
 
 func parseGitVersion(line string) (major, minor, patch int, ok bool) {
@@ -68,22 +73,26 @@ func versionSupportsRelativeWorktreePaths(major, minor int) bool {
 	return major > minRelativePathsGitMajor || (major == minRelativePathsGitMajor && minor >= minRelativePathsGitMinor)
 }
 
+// gitSupportsRelativeWorktreePaths asks git for its version once. No answer
+// means no, for this call only: the next one asks again.
 func gitSupportsRelativeWorktreePaths() bool {
-	gitRelativePathsOnce.Do(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "git", "--version")
-		proc.ConfigureGroup(cmd)
-		out := &proc.CappedBuffer{Limit: maxGitMetadataBytes}
-		cmd.Stdout = out
-		if err, timedOut := proc.RunBounded(ctx, cmd.Run); err != nil || timedOut || out.Overflowed() {
-			return
-		}
-		maj, min, _, ok := parseGitVersion(out.String())
-		if ok && versionSupportsRelativeWorktreePaths(maj, min) {
-			gitRelativePathsOK = true
-		}
-	})
+	gitRelativePathsMu.Lock()
+	defer gitRelativePathsMu.Unlock()
+	if gitRelativePathsKnown {
+		return gitRelativePathsOK
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), gitVersionTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "--version")
+	proc.ConfigureGroup(cmd)
+	out := &proc.CappedBuffer{Limit: maxGitMetadataBytes}
+	cmd.Stdout = out
+	if err, timedOut := proc.RunBounded(ctx, cmd.Run); err != nil || timedOut || out.Overflowed() {
+		return false
+	}
+	maj, min, _, ok := parseGitVersion(out.String())
+	gitRelativePathsKnown = ok
+	gitRelativePathsOK = ok && versionSupportsRelativeWorktreePaths(maj, min)
 	return gitRelativePathsOK
 }
 

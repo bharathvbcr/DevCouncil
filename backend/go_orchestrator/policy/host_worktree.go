@@ -28,6 +28,7 @@ const (
 	repairTakes        = "A repair rewrites every worktree this repository has a record of, and one of those folders is now another worktree: "
 	repairUnread       = "A repair rewrites every worktree this repository has a record of, and the `.git` file of one of those folders could not be read: "
 	repairUnclaimed    = "A repair rewrites every worktree this repository has a record of, and the `.git` file of one of those folders leads to a repository that is not there any more, which may be somebody else's: "
+	repairTurnsMain    = "This repository has a record of a worktree with the name of its own git directory, and a repair from here would turn the main checkout into that worktree. Repair the worktree by its path."
 	repairStale        = "The `.git` file of this folder leads to a repository that is not there any more, and nothing shows that it was this one."
 )
 
@@ -84,12 +85,40 @@ func (r *hostRequest) repairRefusal(path string) string {
 	return ""
 }
 
+// rootRepairRefusal is why a repair without a path is not run in the root, or
+// "": git then repairs the folder it runs in as well. A linked worktree is judged
+// as if it were named. The main checkout of a submodule, or of a repository made
+// with --separate-git-dir, has a `.git` file too, and git takes the record with
+// the name that file ends in for it.
+func (r *hostRequest) rootRepairRefusal() string {
+	records, ok := r.worktreeRecords()
+	if !ok {
+		return recordsUnread
+	}
+	info, err := os.Lstat(filepath.Join(r.root, ".git"))
+	switch {
+	case isMissingPathErr(err):
+		return "" // a bare repository
+	case err != nil:
+		return recordsUnread
+	case info.IsDir():
+		return ""
+	}
+	target, ok := gitFileTarget(r.root)
+	if !ok || !sameFile(target, filepath.Dir(records)) {
+		return r.repairRefusal(r.root)
+	}
+	if _, err := os.Lstat(filepath.Join(records, filepath.Base(target))); !isMissingPathErr(err) {
+		return repairTurnsMain
+	}
+	return ""
+}
+
 // evaluateRecordedWorktrees asks about the worktrees a repair rewrites without
 // being given them. One whose `.git` file is in order is left alone, one that is
 // not there is skipped, and one without the file gets it back. A file that leads
 // anywhere else is somebody's, or was: nothing on disk tells a repository that
-// was moved from another one that was. With no path git also repairs the folder
-// it runs in, so a root that is a linked worktree is asked about like one named.
+// was moved from another one that was.
 func (g FileGate) evaluateRecordedWorktrees(path HostPath, task *dc.Task, taskID string) Decision {
 	refuse := func(reason string) Decision {
 		return g.noteHardRules(deny(RuleRestrictedPath, reason, path.Path, taskID))
@@ -97,11 +126,6 @@ func (g FileGate) evaluateRecordedWorktrees(path HostPath, task *dc.Task, taskID
 	records, ok := path.request.worktreeRecords()
 	if !ok {
 		return refuse(recordsUnread)
-	}
-	if info, err := os.Lstat(filepath.Join(path.request.root, ".git")); err == nil && !info.IsDir() {
-		if why := path.request.repairRefusal(path.request.root); why != "" {
-			return refuse(why)
-		}
 	}
 	entries, err := os.ReadDir(records)
 	if err != nil && !isMissingPathErr(err) {

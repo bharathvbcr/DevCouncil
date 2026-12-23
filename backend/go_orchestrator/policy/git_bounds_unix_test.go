@@ -199,3 +199,28 @@ func relocatedWorktree(t *testing.T) (repo, worktree string) {
 	}
 	return filepath.Join(after, "repo"), filepath.Join(after, "side")
 }
+
+// A machine too busy to say which git it has may say so later.
+func TestOnlyAnAnswerAboutTheVersionIsKept(t *testing.T) {
+	known, supported, timeout := gitRelativePathsKnown, gitRelativePathsOK, gitVersionTimeout
+	t.Cleanup(func() {
+		gitRelativePathsKnown, gitRelativePathsOK, gitVersionTimeout = known, supported, timeout
+	})
+	gitRelativePathsKnown, gitRelativePathsOK, gitVersionTimeout = false, false, time.Second
+	path := os.Getenv("PATH")
+	standInGit(t, "exec sleep 60")
+	if gitSupportsRelativeWorktreePaths() {
+		t.Error("no answer was taken for a yes")
+	}
+	t.Setenv("PATH", path)
+	gitVersionTimeout = timeout
+	standInGit(t, "echo git version 2.48.0")
+	if !gitSupportsRelativeWorktreePaths() {
+		t.Error("the answer that did not come was kept")
+	}
+	t.Setenv("PATH", path)
+	standInGit(t, "echo git version 2.30.0")
+	if !gitSupportsRelativeWorktreePaths() {
+		t.Error("the answer was not kept")
+	}
+}

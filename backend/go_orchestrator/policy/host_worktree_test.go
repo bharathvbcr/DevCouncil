@@ -267,6 +267,45 @@ func TestARepairNamesOnlyThisRepositorysWorktrees(t *testing.T) {
 	allowedHost(t, r.main, repair(r.linked))
 }
 
+// The main checkout of a submodule, or of a repository whose git directory is
+// elsewhere, has a `.git` file like a linked worktree.
+func TestAMainCheckoutWithAGitFileMayRunARepair(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	separate, super := filepath.Join(base, "separate"), filepath.Join(base, "super")
+	gitIn(t, base, "init", "-q", "--separate-git-dir", filepath.Join(base, "store"), separate)
+	gitIn(t, separate, "commit", "-q", "--allow-empty", "-m", "one")
+	gitIn(t, base, "init", "-q", super)
+	gitIn(t, super, "-c", "protocol.file.allow=always", "submodule", "add", "-q", separate, "sub")
+	for main, name := range map[string]string{separate: "store", filepath.Join(super, "sub"): "sub"} {
+		lane := filepath.Join(base, "lanes", filepath.Base(main), "lane")
+		gitIn(t, main, "worktree", "add", "-q", "--detach", lane)
+		allowedHost(t, main, repair())
+		allowedHost(t, main, repair(lane))
+		allowedHost(t, lane, repair())
+		refusedHard(t, main, repair(main))
+
+		// Git goes by the last name in the `.git` file, so it would take this
+		// record for the main checkout's own.
+		namesake := filepath.Join(base, "lanes", filepath.Base(main), name)
+		gitIn(t, main, "worktree", "add", "-q", "--detach", namesake)
+		refusedBecause(t, main, repair(), repairTurnsMain)
+		allowedHost(t, main, repair(namesake))
+		allowedHost(t, namesake, repair())
+
+		file := filepath.Join(main, ".git")
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, file, "gitdir: "+filepath.Join(base, "nowhere")+"\n")
+		refusedHard(t, main, repair())
+		mustWrite(t, file, string(raw))
+	}
+}
+
 // The other repository was moved, so its worktree, where one of ours was, leads
 // nowhere. It is still somebody's.
 func TestARepairTakesNoWorktreeOfARepositoryThatMoved(t *testing.T) {

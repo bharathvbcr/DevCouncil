@@ -176,6 +176,9 @@ const (
 	HostPathMoveTarget
 	// HostPathRepairedWorktree is a worktree's folder whose record is repaired.
 	HostPathRepairedWorktree
+	// HostPathRepairRoot is the folder a repair without a path runs in, which
+	// git repairs then.
+	HostPathRepairRoot
 	// HostPathRecordedWorktrees is the repository itself, for the worktrees a
 	// repair rewrites without being given them.
 	HostPathRecordedWorktrees
@@ -228,6 +231,9 @@ func (g CommandGate) EvaluateHostCommand(command string, argv []string, task *dc
 		paths = append(paths, HostPath{Path: argv[len(argv)-1], Op: dc.OpWrite, Role: HostPathTree})
 	}
 	if shape == worktreeRepairShape {
+		if len(paths) == 0 {
+			paths = append(paths, HostPath{Path: g.Root, Op: dc.OpWrite, Role: HostPathRepairRoot})
+		}
 		paths = append(paths, HostPath{Path: g.Root, Op: dc.OpWrite, Role: HostPathRecordedWorktrees})
 	}
 	// Every path is judged, and a hard refusal outranks a soft one that came
