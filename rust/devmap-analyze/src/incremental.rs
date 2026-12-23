@@ -1339,7 +1339,19 @@ pub fn analyze_incremental_view<R: ResolutionView>(
                 .is_some_and(|f| component_files.contains(f))
         })
     });
-    if !component_clusters.clusters.is_empty() || prev_component_had_cluster {
+    // A file can become or stop being wholly dead with no cluster on either side.
+    let prev_component_unreachable = input
+        .prev_analysis
+        .dead_clusters
+        .unreachable_files
+        .iter()
+        .filter(|path| component_files.contains(*path));
+    let unreachable_changed = !component_clusters
+        .unreachable_files
+        .iter()
+        .eq(prev_component_unreachable);
+    if !component_clusters.clusters.is_empty() || prev_component_had_cluster || unreachable_changed
+    {
         return fallback_full(
             &input,
             precomputed_clone_coverage,
@@ -1936,6 +1948,54 @@ mod tests {
             serde_json::to_string(&outcome.summary).unwrap(),
             serde_json::to_string(&full).unwrap(),
         );
+    }
+
+    /// A file made only of dead functions is listed with no cluster to show for
+    /// it, so the list has to be compared, not only the clusters.
+    #[test]
+    fn an_edit_that_kills_or_revives_a_whole_file_updates_the_unreachable_files() {
+        let live = "def go():\n    return 1\n\n\ngo()\n";
+        let dead = "def go():\n    return 1\n\n\n1234\n";
+        let other = extract_file(
+            "src/b.py",
+            "def alive():\n    return 2\n\ndef caller():\n    return alive()\n",
+        );
+        for (name, was, now) in [("killed", live, dead), ("revived", dead, live)] {
+            let e1 = vec![extract_file("src/a.py", was), other.clone()];
+            let r1 = resolve(&e1);
+            let a1 = crate::analyze_with_packages(&e1, &r1, DiscoveryCoverage::none(), None);
+            let e2 = vec![extract_file("src/a.py", now), other.clone()];
+            let r2 = resolve(&e2);
+            let full = crate::analyze_with_packages(&e2, &r2, DiscoveryCoverage::none(), None);
+            assert!(
+                a1.dead_clusters.clusters.is_empty() && full.dead_clusters.clusters.is_empty(),
+                "{name}: the fixture must have no cluster on either side"
+            );
+            assert_ne!(
+                a1.dead_clusters.unreachable_files, full.dead_clusters.unreachable_files,
+                "{name}: the fixture must change which files are wholly dead"
+            );
+            let outcome = analyze_incremental(IncrementalAnalysisInput {
+                prev_extractions: &e1,
+                prev_resolution: &r1,
+                prev_analysis: &a1,
+                new_extractions: &e2,
+                new_resolution: &r2,
+                discovery: DiscoveryCoverage::none(),
+                packages: None,
+                affected_files: &BTreeSet::from(["src/a.py".to_string()]),
+                deleted_files: &BTreeSet::new(),
+                full: false,
+                manifest_changed: false,
+            });
+            assert_eq!(
+                serde_json::to_string(&outcome.summary).unwrap(),
+                serde_json::to_string(&full).unwrap(),
+                "{name}: incremental={} fallback={:?}",
+                outcome.incremental,
+                outcome.fallback_reason
+            );
+        }
     }
 
     #[test]
