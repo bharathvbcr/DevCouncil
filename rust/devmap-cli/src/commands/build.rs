@@ -376,6 +376,8 @@ fn run_build(
     // success.
     let path = &cli.root_hint();
     let progress = progress.expect("main supplies a build reporter");
+    let hybrid_enrich = devmap_resolve::scip::hybrid_enrich_enabled();
+    let effective_lsp = *lsp || hybrid_enrich;
 
     // Route eligible incremental (and daemon-hosted full) builds through a
     // live, schema-compatible `devmap serve` daemon so consecutive builds
@@ -389,7 +391,7 @@ fn run_build(
         && !*guides
         && !*adopt_guides
         && !*force
-        && !*lsp
+        && !effective_lsp
         && seed_from.is_none()
         && affected_flag.is_none()
         && deleted.is_none()
@@ -750,7 +752,7 @@ fn run_build(
         Err(_) => false,
     };
     if !*full
-        && !*lsp
+        && !effective_lsp
         && generation_root_matches
         && !previous.is_empty()
         && previous.len() == scanned_hashes.hashes.len()
@@ -977,7 +979,10 @@ fn run_build(
 
     let mut delta_output: Option<DeltaFastPathOutput> = None;
 
-    if !*full && !*lsp && !env_disabled_rung && check_delta_state_eligible(&store, &limits).is_ok()
+    if !*full
+        && !effective_lsp
+        && !env_disabled_rung
+        && check_delta_state_eligible(&store, &limits).is_ok()
     {
         let (scanned_change, current_hashes, previous_changed_hashes, deleted_paths) = progress
             .timed("affected:changes", || {
@@ -1300,6 +1305,7 @@ fn run_build(
         disabled_rung,
         budget_gaps,
         resolution_budget_json,
+        scip_report,
         lsp_report,
         lsp_file_enrichments,
         delta_narrowed_paths,
@@ -1354,13 +1360,14 @@ fn run_build(
             budget_gaps,
             resolution_budget_json,
             None,
+            None,
             std::collections::BTreeMap::new(),
             delta.narrowed_paths,
             true,
             delta_persist,
             delta.resolver_snapshot_rewritten,
         )
-    } else if !*lsp {
+    } else if !effective_lsp {
         // Streaming SQLite-staged + corpus-interned build path (cold `--full`,
         // initial builds, and non-LSP fallback rebuilds). Processes source
         // files in bounded 256-file batches so neither the full source corpus,
@@ -1660,6 +1667,7 @@ fn run_build(
             budget_gaps,
             resolution_budget_json,
             None,
+            None,
             std::collections::BTreeMap::new(),
             Vec::new(),
             all_blobs_match_binding,
@@ -1738,7 +1746,7 @@ fn run_build(
             );
         }
         let devmap_extract::ScannedTree { sources, .. } = scanned;
-        let lsp_sources = if *lsp {
+        let lsp_sources = if effective_lsp {
             Some(sources)
         } else {
             drop(sources);
@@ -1779,7 +1787,7 @@ fn run_build(
             &extractions,
             change_state.as_ref(),
             *full,
-            *lsp,
+            effective_lsp,
             disabled_rung,
             &limits,
         )?;
@@ -1797,15 +1805,16 @@ fn run_build(
         let mut reused_any = !reused_files.is_empty();
         // Capture prior reuse-blob digests only when `--lsp` is active so
         // standard builds write zero legacy `.json.zst` sidecars.
-        let prior_reuse_digests = if *lsp && !disabled_rung {
+        let prior_reuse_digests = if effective_lsp && !disabled_rung {
             let digests = read_prior_reuse_digests(path);
             let _ = unbind_reuse_cache(path);
             digests
         } else {
             std::collections::BTreeMap::new()
         };
-        let mut chunk_sink = DiskResolutionChunkSink::new(path, *lsp && !disabled_rung, *lsp)
-            .map_err(|err| anyhow::anyhow!("stage 2 sidecar stream init failed: {err}"))?;
+        let mut chunk_sink =
+            DiskResolutionChunkSink::new(path, effective_lsp && !disabled_rung, effective_lsp)
+                .map_err(|err| anyhow::anyhow!("stage 2 sidecar stream init failed: {err}"))?;
         let mut summary = resolver
             .resolve_all_streaming_with_limits_reusing(
                 &extractions,
@@ -1927,13 +1936,26 @@ fn run_build(
                 })
             })
             .collect();
+        let mut scip_report = None;
         let mut lsp_report = None;
         let mut lsp_file_enrichments = std::collections::BTreeMap::new();
-        if *lsp {
-            progress.display.detail("language-server pass (opt-in)");
-            let applied = apply_reused_lsp_blobs(&mut resolution, &reused_lsp_files);
-            let skip_files: std::collections::BTreeSet<String> =
-                reused_lsp_files.keys().cloned().collect();
+        if effective_lsp {
+            progress.display.detail(if hybrid_enrich && !*lsp {
+                "selective hybrid enrichment pass (DEVMAP_EXP_HYBRID_ENRICH=1)"
+            } else {
+                "language-server pass (opt-in)"
+            });
+            let (edges_reused, sites_reused) = if hybrid_enrich {
+                (0usize, 0usize)
+            } else {
+                let applied = apply_reused_lsp_blobs(&mut resolution, &reused_lsp_files);
+                (applied.edges_reused, applied.sites_reused)
+            };
+            let skip_files: std::collections::BTreeSet<String> = if hybrid_enrich {
+                std::collections::BTreeSet::new()
+            } else {
+                reused_lsp_files.keys().cloned().collect()
+            };
             drop(reused_lsp_files);
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let sources_vec = lsp_sources.expect("--lsp retained the scanned sources");
@@ -1951,6 +1973,25 @@ fn run_build(
             if let Some(max_files) = lsp_max_files {
                 lsp_config.file_budget = *max_files;
             }
+            if hybrid_enrich {
+                let scip_config = devmap_resolve::scip::ScipEnrichmentConfig {
+                    index_paths: devmap_resolve::scip::discover_scip_index_paths(path),
+                    pass_budget: lsp_config.pass_budget,
+                    ..devmap_resolve::scip::ScipEnrichmentConfig::default()
+                };
+                let scip_out = progress.timed("resolve:scip", || {
+                    Ok::<_, anyhow::Error>(devmap_resolve::scip::enrich_with_scip_indexes(
+                        &extractions,
+                        &sources,
+                        &mut resolution,
+                        &scip_config,
+                    ))
+                })?;
+                scip_report = Some(scip_out);
+                if !*lsp {
+                    lsp_config.selective_hybrid = true;
+                }
+            }
             let lsp_outcome = progress.timed("resolve:lsp", || {
                 Ok::<_, anyhow::Error>(
                     devmap_resolve::lsp::enrich_with_language_servers_with_reuse(
@@ -1965,8 +2006,8 @@ fn run_build(
                 )
             })?;
             let mut report = lsp_outcome.report;
-            report.edges_added += applied.edges_reused;
-            report.sites_resolved += applied.sites_reused;
+            report.edges_added += edges_reused;
+            report.sites_resolved += sites_reused;
             lsp_file_enrichments = lsp_outcome.file_enrichments;
             for line in report.status_lines() {
                 progress.display.diagnostic(format_args!("{line}"));
@@ -1996,6 +2037,7 @@ fn run_build(
             disabled_rung,
             budget_gaps,
             resolution_budget_json,
+            scip_report,
             lsp_report,
             lsp_file_enrichments,
             Vec::new(),
@@ -2097,7 +2139,7 @@ fn run_build(
     };
     let (mut analysis, architecture) = if delta_index_used
         && !*full
-        && !*lsp
+        && !effective_lsp
         && resolver_degraded_reason.is_none()
         && budget_gaps.is_empty()
     {
@@ -2281,7 +2323,7 @@ fn run_build(
     let narrowed_affected_len = narrowed_affected.len();
     let trust_affected_resolution_scope = !*full
         && !full_resolve
-        && !*lsp
+        && !effective_lsp
         && explicit_affected.is_empty()
         && !narrowed_affected.is_empty()
         && all_blobs_match_binding;
@@ -2313,7 +2355,7 @@ fn run_build(
         architecture: Some(architecture),
         precomputed_intel: None,
         verify_every_row: *verify_rows,
-        delta_state: if !disabled_rung && !*lsp && budget_gaps.is_empty() {
+        delta_state: if !disabled_rung && !effective_lsp && budget_gaps.is_empty() {
             delta_persist
         } else {
             None
@@ -2399,7 +2441,7 @@ fn run_build(
                 "resolution reuse: could not unbind reuse cache during degraded build: {error}"
             ));
         }
-    } else if *lsp {
+    } else if effective_lsp {
         if let Err(error) = progress.timed("persist:reuse_cache", || {
             persist_resolution_reuse_prewritten(
                 path,
@@ -2671,6 +2713,9 @@ fn run_build(
         // reader can tell "none failed" from "this build did not say".
         // Absent on the unchanged early return, which extracts nothing.
         result["parse_failed_files"] = parse_failed_files;
+        if let Some(scip) = &scip_report {
+            result["scip"] = serde_json::json!(scip);
+        }
         if let Some(stats) = store.last_persist_stats() {
             let extraction_json_decodes =
                 store.latest_extraction_for_path_calls() + store.latest_extractions_rows_decoded();
