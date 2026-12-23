@@ -1,4 +1,5 @@
-//! `Node::kind` and `Node::child_by_field_name` without their per-call scans.
+//! `Node::kind`, `Node::child_by_field_name` and `Node::parent` without their
+//! per-call scans.
 //!
 //! tree-sitter answers both from static grammar tables, and its Rust binding
 //! re-derives the answer every time: `kind()` measures the C string and
@@ -6,7 +7,8 @@
 //! the grammar's field names one by one. The extractor asks both tens of
 //! millions of times per build, always about the same few hundred strings.
 //!
-//! [`NodeExt`] answers from two small per-thread tables instead. Its methods
+//! [`NodeExt`] answers from two small per-thread tables instead, and `parent()`
+//! from the file's parent index. Its methods
 //! carry the binding's own names and take `self` by value, so in a module that
 //! imports the trait, `node.kind()` on a `Node` resolves here: a by-value
 //! receiver is tried before the inherent `&self` method. On a `&Node` the
@@ -57,6 +59,13 @@ pub(crate) trait NodeExt<'tree>: Copy {
     /// `'static` because the table is keyed by the name's address, which only
     /// a string that is never freed keeps for itself.
     fn child_by_field_name(self, name: &'static str) -> Option<Node<'tree>>;
+
+    /// `Node::parent()`, read from the file's parent index while the tree is
+    /// being extracted. The binding descends from the root on every call, so a
+    /// climb in a large file costs its depth times its width without this. An
+    /// ancestor walk that may run long still belongs to `bounded_parent`, which
+    /// also watches the deadline.
+    fn parent(self) -> Option<Node<'tree>>;
 }
 
 impl<'tree> NodeExt<'tree> for Node<'tree> {
@@ -81,6 +90,11 @@ impl<'tree> NodeExt<'tree> for Node<'tree> {
                 }
             }
         })
+    }
+
+    #[inline]
+    fn parent(self) -> Option<Node<'tree>> {
+        crate::parent_index::parent(self).unwrap_or_else(|| Node::parent(&self))
     }
 
     #[inline]

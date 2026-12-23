@@ -13,6 +13,8 @@ use crate::model::{
     EmbeddedAssetSite, ExtractedSymbol, GoBinaryHint, HttpClientCallSite, ProcessInvocationSite,
     SymbolKind,
 };
+#[cfg(feature = "parse")]
+use crate::node_fast::NodeExt;
 
 /// Path parameters in every syntax supported frameworks spell them.
 fn param_re() -> &'static Regex {

@@ -251,6 +251,7 @@ pub struct GoFacts {
 #[cfg(feature = "parse")]
 mod build {
     use super::*;
+    use crate::node_fast::NodeExt;
     use tree_sitter::Node;
 
     /// Deepest expression or type nesting recorded; deeper becomes `Unknown`.

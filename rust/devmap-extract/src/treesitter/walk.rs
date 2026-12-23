@@ -767,71 +767,126 @@ pub(crate) fn enclosing_callable_qualified(
     source: &str,
     file_symbol_name: &str,
 ) -> Option<String> {
-    let mut scope_node = node;
-    let mut ancestor = bounded_parent(node);
-    let mut names = Vec::new();
-    let mut base = None;
-    let mut since_check = 0;
-    while let Some(parent) = ancestor {
-        since_check += 1;
-        if walk_overran() || (since_check >= PARENT_CHECK_STRIDE && walk_deadline_passed()) {
+    let mut ancestor = bounded_parent(node)?;
+    // Python defaults are evaluated by the enclosing scope, before the
+    // function's parameters exist. Calls in the body keep the callable. Only
+    // the climb that starts at a call skips anything, and only until it reaches
+    // a callable, so everything past this loop is the same for every node under
+    // one ancestor and is remembered per ancestor.
+    if node.kind() == "call" {
+        loop {
+            if walk_overran() {
+                return None;
+            }
+            let evaluated_outside = ancestor.kind() == "function_definition"
+                && ancestor.child_by_field_name("name").is_some()
+                && field_contains(ancestor, "parameters", node);
+            if !evaluated_outside && scope_at(ancestor, source, file_symbol_name)?.names_callable {
+                break;
+            }
+            ancestor = bounded_parent(ancestor)?;
+        }
+    }
+    scope_at(ancestor, source, file_symbol_name)?
+        .qualified
+        .map(|name| name.to_string())
+}
+
+/// What one ancestor adds to the name of the callable inside it.
+enum ScopeStep {
+    /// Nothing: it is not a callable, or not one that has a name.
+    Nothing,
+    /// A callable named inside whatever callable holds it.
+    Nested(String),
+    /// A callable whose whole qualified name is known here, because a type or
+    /// object owns it.
+    Owned(String),
+}
+
+/// The callable at or above `start`, as the climb through its ancestors names
+/// it. `None` only when the file's deadline stopped the climb; such an answer
+/// is never remembered, and the file is refused.
+fn scope_at(
+    start: Node,
+    source: &str,
+    file_symbol_name: &str,
+) -> Option<crate::parent_index::Scope> {
+    use crate::parent_index::{remember_scope, scope, Scope};
+    let mut climbed = Vec::new();
+    let mut found = None;
+    let mut current = Some(start);
+    while let Some(ancestor) = current {
+        if walk_overran()
+            || (climbed.len() % PARENT_CHECK_STRIDE as usize == PARENT_CHECK_STRIDE as usize - 1
+                && walk_deadline_passed())
+        {
             return None;
         }
-        if since_check >= PARENT_CHECK_STRIDE {
-            since_check = 0;
+        if let Some(known) = scope(ancestor, source, file_symbol_name) {
+            found = Some(known);
+            break;
         }
-        // Python defaults are evaluated by the enclosing scope, before the
-        // function's parameters exist. Calls in the body keep the callable.
-        if parent.kind() == "function_definition"
-            && scope_node.kind() == "call"
-            && parent.child_by_field_name("name").is_some()
-            && field_contains(parent, "parameters", scope_node)
-        {
-            ancestor = bounded_parent(parent);
-            continue;
+        let step = scope_step(ancestor, source, file_symbol_name);
+        let owned = matches!(step, ScopeStep::Owned(_));
+        climbed.push((ancestor, step));
+        if owned {
+            break;
         }
-        // Use the symbol emitter's canonical `Declaration` for C-family
-        // callables so namespace, owner, and Objective-C `-`/`+` prefix match
-        // `extract_node` by construction.
-        if is_c_family_callable(parent) {
-            if let Some(declaration) = c_family_declaration(parent, source) {
-                base = Some(declaration.qualified(file_symbol_name));
-                break;
-            }
-        }
-        if let Some(name) = callable_binding_name(parent, source) {
-            // Go receivers live on the declaration itself. Other method
-            // owners are found through the same type lookup used by symbols.
-            let owner = (parent.kind() == "method_declaration")
-                .then(|| go_receiver(parent, source).map(|(_, type_name)| type_name))
-                .flatten()
-                .or_else(|| enclosing_type_name(parent, source));
-            if let Some(type_name) = owner {
-                base = Some(format!("{file_symbol_name}::{type_name}.{name}"));
-                break;
-            }
-            // A member of a module-level object literal is qualified by the
-            // object, as a class member is by its class.
-            if let Some(object) = js_object_member_owner(parent) {
-                if let Some(object_name) = get_child_text(object, "name", source) {
-                    base = Some(format!("{file_symbol_name}::{object_name}.{name}"));
-                    break;
-                }
-            }
-            names.push(name);
-            // This is the starting node the former recursive scope lookup
-            // would receive, including its Python-default evaluation rules.
-            scope_node = parent;
-        }
-        ancestor = bounded_parent(parent);
+        current = bounded_parent(ancestor);
     }
-    let mut qualified = match base {
-        Some(base) => base,
-        None => format!("{file_symbol_name}::{}", names.pop()?),
+    if walk_overran() {
+        return None;
+    }
+    for (ancestor, step) in climbed.into_iter().rev() {
+        let outer = found.take().and_then(|scope: Scope| scope.qualified);
+        let (names_callable, qualified) = match step {
+            ScopeStep::Nothing => (false, outer),
+            ScopeStep::Owned(name) => (true, Some(name.into())),
+            ScopeStep::Nested(name) => (
+                true,
+                Some(match outer {
+                    Some(outer) => format!("{outer}.{name}").into(),
+                    None => format!("{file_symbol_name}::{name}").into(),
+                }),
+            ),
+        };
+        let scope = Scope {
+            names_callable,
+            qualified,
+        };
+        remember_scope(ancestor, source, file_symbol_name, scope.clone());
+        found = Some(scope);
+    }
+    found
+}
+
+fn scope_step(ancestor: Node, source: &str, file_symbol_name: &str) -> ScopeStep {
+    // Use the symbol emitter's canonical `Declaration` for C-family
+    // callables so namespace, owner, and Objective-C `-`/`+` prefix match
+    // `extract_node` by construction.
+    if is_c_family_callable(ancestor) {
+        if let Some(declaration) = c_family_declaration(ancestor, source) {
+            return ScopeStep::Owned(declaration.qualified(file_symbol_name));
+        }
+    }
+    let Some(name) = callable_binding_name(ancestor, source) else {
+        return ScopeStep::Nothing;
     };
-    for name in names.iter().rev() {
-        qualified.push('.');
-        qualified.push_str(name);
+    // Go receivers live on the declaration itself. Other method
+    // owners are found through the same type lookup used by symbols.
+    let owner = (ancestor.kind() == "method_declaration")
+        .then(|| go_receiver(ancestor, source).map(|(_, type_name)| type_name))
+        .flatten()
+        .or_else(|| enclosing_type_name(ancestor, source));
+    if let Some(type_name) = owner {
+        return ScopeStep::Owned(format!("{file_symbol_name}::{type_name}.{name}"));
     }
-    Some(qualified)
+    // A member of a module-level object literal is qualified by the
+    // object, as a class member is by its class.
+    if let Some(object) = js_object_member_owner(ancestor) {
+        if let Some(object_name) = get_child_text(object, "name", source) {
+            return ScopeStep::Owned(format!("{file_symbol_name}::{object_name}.{name}"));
+        }
+    }
+    ScopeStep::Nested(name)
 }

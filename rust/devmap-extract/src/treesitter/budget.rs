@@ -166,7 +166,7 @@ pub(crate) fn bounded_parent(node: Node<'_>) -> Option<Node<'_>> {
     crate::parent_index::parent(node).unwrap_or_else(|| {
         #[cfg(test)]
         NATIVE_PARENT_READS.with(|count| count.set(count.get() + 1));
-        node.parent()
+        Node::parent(&node)
     })
 }
 
@@ -190,7 +190,7 @@ pub(super) const PARENT_CHECK_STRIDE: u32 = 64;
 /// counter sat at 1 — a stride is not a bound if one step is unbounded. This
 /// flag is how a helper that stopped early tells the walk to stop too, and it
 /// is a plain `Cell` read so the loop can consult it on every node.
-pub(super) fn walk_overran() -> bool {
+pub(crate) fn walk_overran() -> bool {
     WALK_OVERRAN.with(|slot| slot.get())
 }
 
