@@ -274,14 +274,6 @@ JSON
 	if err := os.WriteFile(fakeManvi, []byte(manviScript), 0o755); err != nil {
 		t.Fatalf("write fake manvi: %v", err)
 	}
-	// The action refuses to run without a dcredact in its binary directory.
-	redactor, err := os.ReadFile(makeFakeDCRedactForPRGate(t))
-	if err != nil {
-		t.Fatalf("read fake dcredact: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(binDir, "dcredact"), redactor, 0o755); err != nil {
-		t.Fatalf("write fake dcredact: %v", err)
-	}
 
 	baseSHA := strings.Repeat("a", 40)
 	headSHA := strings.Repeat("b", 40)
