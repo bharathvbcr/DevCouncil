@@ -1,0 +1,22 @@
+{
+  "run_date": "2026-12-23",
+  "host": "Linux x64 (4 cores, 16 GB RAM)",
+  "binaries_before": {
+    "devmap": {
+      "path": "/tmp/claude-0/s/341012249741/scratchpad/laneB-work/devmap-b5",
+      "version": "devmap 0.2.5 (store schema 47, code graph schema 2, extract schema 150, stack lease format 3, resolution reuse epoch 41, build e45f68a19289)",
+      "sha256": "74de21405d3e65ba209d2e2cab9b87a107053f73da860a21558d8d6705ffdc70",
+      "size_bytes": 111155752,
+      "mtime": "2026-12-23T16:35:36.496997+00:00"
+    }
+  },
+  "binaries_after": {
+    "devmap": {
+      "path": "/tmp/claude-0/s/341012249741/scratchpad/laneB-work/devmap-b5",
+      "version": "devmap 0.2.5 (store schema 47, code graph schema 2, extract schema 150, stack lease format 3, resolution reuse epoch 41, build e45f68a19289)",
+      "sha256": "74de21405d3e65ba209d2e2cab9b87a107053f73da860a21558d8d6705ffdc70",
+      "size_bytes": 111155752,
+      "mtime": "2026-12-23T16:35:36.496997+00:00"
+    }
+  }
+}
