@@ -9,6 +9,8 @@ import (
 	"go/parser"
 	"go/scanner"
 	"go/token"
+	"hash"
+	"io"
 	"os/exec"
 	"sort"
 	"strings"
@@ -412,14 +414,14 @@ func goType1DuplicatePRs(ctx context.Context, repoDir string, env []string, head
 // gitShowBlob returns the bytes of relPath at rev, and whether it exists there.
 func gitShowBlob(ctx context.Context, repoDir string, env []string, rev, relPath string) ([]byte, bool, error) {
 	spec := rev + ":" + relPath
-	if _, err := runHardenedGitBytes(ctx, repoDir, env, nil, "cat-file", "-e", spec); err != nil {
+	if _, err := runHardenedGitBytes(ctx, repoDir, env, maxGitOutputBytes, "cat-file", "-e", spec); err != nil {
 		// Distinguish an absent path from other git errors by checking the revision.
-		if _, revErr := runHardenedGitBytes(ctx, repoDir, env, nil, "rev-parse", "--verify", rev+"^{commit}"); revErr != nil {
+		if _, revErr := runHardenedGitBytes(ctx, repoDir, env, maxGitOutputBytes, "rev-parse", "--verify", rev+"^{commit}"); revErr != nil {
 			return nil, false, revErr
 		}
 		return nil, false, nil
 	}
-	blob, err := runHardenedGitBytes(ctx, repoDir, env, nil, "show", spec)
+	blob, err := runHardenedGitBytes(ctx, repoDir, env, maxGitOutputBytes, "show", spec)
 	if err != nil {
 		return nil, false, err
 	}
@@ -455,7 +457,7 @@ func canonicalGoType1AST(filename string, src []byte) ([]byte, bool) {
 }
 
 func gitMergeBase(ctx context.Context, repoDir string, env []string, revA, revB string) (string, error) {
-	outBytes, err := runHardenedGitBytes(ctx, repoDir, env, nil, "merge-base", revA, revB)
+	outBytes, err := runHardenedGitBytes(ctx, repoDir, env, maxGitOutputBytes, "merge-base", revA, revB)
 	if err != nil {
 		return "", err
 	}
@@ -466,19 +468,29 @@ func gitMergeBase(ctx context.Context, repoDir string, env []string, revA, revB 
 	return mb, nil
 }
 
+// computeGitPatchID returns the `git patch-id --stable` of the diff between two
+// commits, or "" when they do not differ. The diff is piped, not buffered.
 func computeGitPatchID(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) (string, error) {
-	diffBytes, err := runHardenedGitBytes(ctx, repoDir, env, nil, "diff", "--no-ext-diff", "--no-textconv", "--binary", baseSHA, headSHA)
-	if err != nil {
-		return "", err
+	pr, pw := io.Pipe()
+	diffDone := make(chan error, 1)
+	go func() {
+		err := streamGitDiff(ctx, repoDir, env, pw, baseSHA, headSHA)
+		// A failed diff fails patch-id's stdin rather than ending it early.
+		_ = pw.CloseWithError(err)
+		diffDone <- err
+	}()
+	stdout := &proc.CappedBuffer{Limit: 4096}
+	patchErr := streamHardenedGit(ctx, repoDir, env, pr, stdout, "patch-id", "--stable")
+	// Unblock the diff if patch-id stopped reading before its end.
+	_ = pr.Close()
+	diffErr := <-diffDone
+	if patchErr != nil {
+		return "", patchErr
 	}
-	if len(bytes.TrimSpace(diffBytes)) == 0 {
-		return "", nil
+	if diffErr != nil {
+		return "", diffErr
 	}
-	outBytes, err := runHardenedGitBytes(ctx, repoDir, env, diffBytes, "patch-id", "--stable")
-	if err != nil {
-		return "", err
-	}
-	fields := strings.Fields(string(outBytes))
+	fields := strings.Fields(stdout.String())
 	if len(fields) == 0 {
 		return "", nil
 	}
@@ -491,19 +503,30 @@ func computeGitPatchID(ctx context.Context, repoDir string, env []string, baseSH
 // for Stage 1 duplicate PR detection), any whitespace, indentation, or hunk
 // change produces a distinct digest for verdict cache keying.
 func computeExactDiffDigest(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) (string, error) {
-	diffBytes, err := runHardenedGitBytes(ctx, repoDir, env, nil, "diff", "--no-ext-diff", "--no-textconv", "--binary", baseSHA, headSHA)
-	if err != nil {
+	digest := &countingHash{Hash: sha256.New()}
+	if err := streamGitDiff(ctx, repoDir, env, digest, baseSHA, headSHA); err != nil {
 		return "", err
 	}
-	if len(diffBytes) == 0 {
+	if digest.n == 0 {
 		return "", nil
 	}
-	sum := sha256.Sum256(diffBytes)
-	return hex.EncodeToString(sum[:]), nil
+	return hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+// countingHash is a hash that knows whether anything was written to it.
+type countingHash struct {
+	hash.Hash
+	n int64
+}
+
+func (h *countingHash) Write(p []byte) (int, error) {
+	n, err := h.Hash.Write(p)
+	h.n += int64(n)
+	return n, err
 }
 
 func gitDiffChangedPaths(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) ([]string, error) {
-	outBytes, err := runHardenedGitBytes(ctx, repoDir, env, nil, "diff", "--name-only", "-z", "--no-renames", baseSHA, headSHA)
+	outBytes, err := runHardenedGitBytes(ctx, repoDir, env, maxGitOutputBytes, "diff", "--name-only", "-z", "--no-renames", baseSHA, headSHA)
 	if err != nil {
 		return nil, err
 	}
@@ -524,7 +547,7 @@ func gitDiffChangedPaths(ctx context.Context, repoDir string, env []string, base
 // gitDiffChangedPathsStrict lists changed paths between baseSHA and headSHA and
 // fails closed with an error if any path is rejected by gitrev.CheckRepoPath.
 func gitDiffChangedPathsStrict(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) ([]string, error) {
-	outBytes, err := runHardenedGitBytes(ctx, repoDir, env, nil, "diff", "--name-only", "-z", "--no-renames", baseSHA, headSHA)
+	outBytes, err := runHardenedGitBytes(ctx, repoDir, env, maxGitOutputBytes, "diff", "--name-only", "-z", "--no-renames", baseSHA, headSHA)
 	if err != nil {
 		return nil, err
 	}
@@ -553,7 +576,29 @@ func parseMergeTreeConflictPaths(stdout string) []string {
 	return gitrev.ParseMergeTreeConflictPaths(stdout)
 }
 
-func runHardenedGitBytes(ctx context.Context, repoDir string, env []string, stdin []byte, args ...string) ([]byte, error) {
+// maxGitOutputBytes bounds what one git command may buffer in memory. The
+// buffered commands print a commit, a path list or one blob, and GitHub refuses
+// blobs over 100 MiB, so no legitimate pull request reaches it. Diffs, which add
+// up every file of an untrusted commit, are streamed instead.
+const maxGitOutputBytes = 100 << 20
+
+// runHardenedGitBytes runs one hardened git command and returns its stdout. More
+// than limit bytes is an error, never a truncated result.
+func runHardenedGitBytes(ctx context.Context, repoDir string, env []string, limit int, args ...string) ([]byte, error) {
+	stdout := &proc.CappedBuffer{Limit: limit}
+	if err := streamHardenedGit(ctx, repoDir, env, nil, stdout, args...); err != nil {
+		return nil, err
+	}
+	if stdout.Overflowed() {
+		return nil, fmt.Errorf("git %s printed more than %d bytes", args[0], limit)
+	}
+	return stdout.Bytes(), nil
+}
+
+// streamHardenedGit runs one hardened git command between stdin and stdout. On
+// error, stdout may have received part of the output, and a command abandoned at
+// the deadline may still be writing to it.
+func streamHardenedGit(ctx context.Context, repoDir string, env []string, stdin io.Reader, stdout io.Writer, args ...string) error {
 	hardened := append([]string{
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.fsmonitor=false",
@@ -566,20 +611,21 @@ func runHardenedGitBytes(ctx context.Context, repoDir string, env []string, stdi
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = repoDir
 	cmd.Env = env
-	if stdin != nil {
-		cmd.Stdin = bytes.NewReader(stdin)
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stdin = stdin
+	cmd.Stdout = stdout
 	err, timedOut := proc.RunBounded(ctx, cmd.Run)
 	if timedOut {
-		return nil, fmt.Errorf("git %s timed out", args[0])
+		return fmt.Errorf("git %s did not finish within the run's deadline", args[0])
 	}
 	if err != nil {
-		return nil, fmt.Errorf("git %s failed: %w", args[0], err)
+		return fmt.Errorf("git %s failed: %w", args[0], err)
 	}
-	return stdout.Bytes(), nil
+	return nil
+}
+
+// streamGitDiff writes the hardened binary diff between two commits to w.
+func streamGitDiff(ctx context.Context, repoDir string, env []string, w io.Writer, baseSHA, headSHA string) error {
+	return streamHardenedGit(ctx, repoDir, env, nil, w, "diff", "--no-ext-diff", "--no-textconv", "--binary", baseSHA, headSHA)
 }
 
 // buildDedupCheckRun renders a privacy-safe, fail-closed `devcouncil/pr-dedup` Check Run.

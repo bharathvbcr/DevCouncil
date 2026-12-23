@@ -1,7 +1,6 @@
 package prgateapp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -214,29 +213,13 @@ func (c *ephemeralCheckout) cleanup() {
 	}
 }
 
+// runHardenedGit runs one hardened git command and returns its trimmed stdout.
 func runHardenedGit(ctx context.Context, dir string, env []string, args ...string) (string, error) {
-	hardened := append([]string{
-		"-c", "core.hooksPath=/dev/null",
-		"-c", "core.fsmonitor=false",
-		"-c", "protocol.file.allow=never",
-		"-c", "submodule.recurse=false",
-	}, args...)
-	cmd := exec.CommandContext(ctx, "git", hardened...)
-	proc.ConfigureGroup(cmd)
-	cmd.WaitDelay = subprocessWaitDelay
-	cmd.Dir = dir
-	cmd.Env = env
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err, timedOut := proc.RunBounded(ctx, cmd.Run)
-	if timedOut {
-		return "", fmt.Errorf("git %s did not finish within the run's deadline", args[0])
-	}
+	out, err := runHardenedGitBytes(ctx, dir, env, maxGitOutputBytes, args...)
 	if err != nil {
-		return "", fmt.Errorf("git %s failed: %w", args[0], err)
+		return "", err
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	return strings.TrimSpace(string(out)), nil
 }
 
 func (r *CLIRunner) prepareCheckout(runCtx context.Context, req RunRequest) (*ephemeralCheckout, error) {
