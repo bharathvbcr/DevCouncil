@@ -1484,8 +1484,10 @@ fn check_store_holds_key(store: &Store, key: &BaseKey, what: &str) -> Result<()>
 ///
 /// What is and is not verified about the base's sha256 (read from the code, not
 /// assumed): it is computed at publish (`publish_base_snapshot`), re-checked
-/// when a cache entry is reused (`verify_base_dir`) and again on the lane's own
-/// clone at admission (`admit_shared_blob`), before the lease is written.
+/// when a cache entry is reused (`verify_base_dir`), and then recorded, not
+/// recomputed, at admission (`admit_shared_blob`): admission holds the blob to
+/// its key (generation, HEAD, root, epoch), so bytes changed after publish under
+/// the same key are not noticed there.
 /// After that the lane's file is held to the lease only by its stat tuple
 /// (`check_identity`), at open and at `materialize_seeded_store`, which
 /// re-hashes the CSR sidecar (`verify_csr_content`) but not the base. Ruling
@@ -11102,7 +11104,7 @@ mod tests {
         fs::copy(store_path(&other), imp_dir.join("base.sqlite")).unwrap();
         set_file_readonly(&imp_dir.join("base.sqlite")).unwrap();
         // Same CSR as the donor's, so the impostor differs only in its graph and
-        // admission reaches the sha and key checks rather than a missing file.
+        // admission reaches the key check rather than a missing file.
         fs::copy(entry.join(BASE_CSR), imp_dir.join(BASE_CSR)).unwrap();
         set_file_readonly(&imp_dir.join(BASE_CSR)).unwrap();
         let mut forged = manifest.clone();
@@ -11113,7 +11115,9 @@ mod tests {
         )
         .unwrap();
         set_dir_mode(&imp_dir, 0o555).unwrap();
-        // The swap lands after publish returned `entry` and before admission.
+        // The swap lands after publish returned `entry` and before admission. What
+        // refuses it is the key, not the sha: admission does not hash the bytes, so
+        // an impostor with the donor's own key would pass here.
         assert!(a2_swap(&entry, &imp_dir));
         // Held to the key publish computed (the entry's own manifest is never
         // read), the impostor's graph is refused.

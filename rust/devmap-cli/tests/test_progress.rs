@@ -1482,10 +1482,11 @@ fn the_persist_write_phase_reports_what_each_relation_cost() {
             "unresolved",
             "digests",
             "gaps",
+            "architecture",
             "dead",
             "history",
             "commit",
-            // The residual: `persist:write` minus the thirteen spans above.
+            // The residual: `persist:write` minus the fourteen spans above.
             // Reported alongside them rather than left implicit, because the
             // ten covered 84% of a cold write and the missing 16% — the
             // `AnalysisSummary` serialization, third-largest thing the write
