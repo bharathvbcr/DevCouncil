@@ -508,7 +508,8 @@ mod tests {
     #[test]
     fn verify_handshake_fails_closed_when_store_path_is_null_or_mismatched() {
         let dir = std::env::temp_dir().join(format!(
-            "devmap-hs-storepath-{}-{}",
+            // Short: a socket path under macOS's temporary directory has 104 bytes.
+            "dm-hs-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

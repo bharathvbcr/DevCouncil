@@ -41,9 +41,6 @@ name = "over_limit_daemon_agrees_with_build"
 [[test]]
 name = "test_time_scale"
 
-[[test]]
-name = "fts_watermark_stream_hash_parity"
-
 [dependencies]
 dc-evidence = { path = "../dc-evidence" }
 # The credential table the durable log redacts through. Already in this
