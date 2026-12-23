@@ -5,7 +5,7 @@
 
 use devmap_extract::extract_file;
 use devmap_extract::model::{EdgeKind, Extraction};
-use devmap_resolve::model::{ResolutionResult, ResolvedEdge};
+use devmap_resolve::model::{ResolutionResult, ResolvedEdge, UnresolvedClass};
 use devmap_resolve::Resolver;
 
 fn resolve(files: &[(&str, &str)]) -> ResolutionResult {
@@ -365,4 +365,56 @@ fn swift_unique_global_guards_block_unrelated_type_method_and_unimported_module(
         "unimported module function must abstain: {:?}",
         uses(&r2, "callWithoutImport")
     );
+}
+
+// --------------------------------------- an SDK type and a namesake elsewhere
+
+/// How each reference to `name` in `file` that bound to nothing is classed.
+fn classes(result: &ResolutionResult, file: &str, name: &str) -> Vec<UnresolvedClass> {
+    result
+        .unresolved
+        .iter()
+        .filter(|row| row.source_file == file && row.callee_name == name)
+        .map(|row| row.class.clone())
+        .collect()
+}
+
+#[test]
+fn an_sdk_type_is_external_unless_the_file_can_name_a_repository_namesake() {
+    const SCREEN: &str =
+        "import SwiftUI\nstruct Screen: View {\n var body: some View { Text(\"x\") }\n}\n";
+    const NAMESAKES: &str = "struct Kit {}\nstruct Outer { protocol View {} }\n";
+    let app = "app/Sources/App/Screen.swift";
+    let sdk = UnresolvedClass::External {
+        module: "SwiftUI".to_string(),
+    };
+
+    let elsewhere = resolve(&[
+        (app, SCREEN),
+        ("kit/Sources/Kit/View.swift", "protocol View {}\n"),
+    ]);
+    let found = classes(&elsewhere, app, "View");
+    assert!(!found.is_empty(), "{:?}", elsewhere.unresolved);
+    assert!(found.iter().all(|class| *class == sdk), "{found:?}");
+
+    // The same namesake in the file's own module, or in one it imports, is a
+    // reason not to answer for the SDK.
+    let imported = format!("import Kit\n{SCREEN}");
+    for (what, files) in [
+        (
+            "own module",
+            [(app, SCREEN), ("app/Sources/App/View.swift", NAMESAKES)],
+        ),
+        (
+            "imported",
+            [
+                (app, imported.as_str()),
+                ("kit/Sources/Kit/View.swift", NAMESAKES),
+            ],
+        ),
+    ] {
+        let result = resolve(&files);
+        let found = classes(&result, app, "View");
+        assert!(!found.contains(&sdk), "{what}: {found:?}");
+    }
 }

@@ -1761,12 +1761,49 @@ const MAX_DECODE_PASSES: usize = 2;
 ///   unit (such as `%2D` -> `-` or `\u005f` -> `_`) whose bytes all map back to
 ///   the full original span `src_start..src_end`.
 /// - When `is_piece` is true, this segment opens a joined quoted-literal piece.
+///
+/// A line of tiny joined literals keeps one of these per literal, so the two
+/// flags share a word with `src_end` instead of padding the struct by another.
 struct ShadowSegment {
     dst_start: usize,
     src_start: usize,
-    src_end: usize,
-    identity: bool,
-    is_piece: bool,
+    /// `src_end << 2 | identity << 1 | is_piece`. An offset into a `str` is at
+    /// most `isize::MAX`; the constructor checks the one bit that leaves over.
+    src_end_and_flags: usize,
+}
+
+impl ShadowSegment {
+    const IS_PIECE: usize = 1;
+    const IDENTITY: usize = 2;
+    const FLAGS: usize = Self::IS_PIECE | Self::IDENTITY;
+
+    fn new(dst_start: usize, src: std::ops::Range<usize>, identity: bool, is_piece: bool) -> Self {
+        assert!(src.end <= usize::MAX >> 2, "line too long to map");
+        Self {
+            dst_start,
+            src_start: src.start,
+            src_end_and_flags: (src.end << 2)
+                | (usize::from(identity) * Self::IDENTITY)
+                | (usize::from(is_piece) * Self::IS_PIECE),
+        }
+    }
+
+    fn src_end(&self) -> usize {
+        self.src_end_and_flags >> 2
+    }
+
+    fn set_src_end(&mut self, src_end: usize) {
+        assert!(src_end <= usize::MAX >> 2, "line too long to map");
+        self.src_end_and_flags = (src_end << 2) | (self.src_end_and_flags & Self::FLAGS);
+    }
+
+    fn identity(&self) -> bool {
+        self.src_end_and_flags & Self::IDENTITY != 0
+    }
+
+    fn is_piece(&self) -> bool {
+        self.src_end_and_flags & Self::IS_PIECE != 0
+    }
 }
 
 /// A single linear transformation step from `src` to `dst` with exact `O(log S)`
@@ -1794,7 +1831,7 @@ impl ShadowStep {
             .partition_point(|s| s.dst_start <= p)
             .checked_sub(1)?;
         let seg = &self.segments[idx];
-        if seg.identity {
+        if seg.identity() {
             let orig = seg.src_start + (p - seg.dst_start);
             if orig < self.src_len {
                 Some(orig..orig + 1)
@@ -1802,7 +1839,7 @@ impl ShadowStep {
                 None
             }
         } else {
-            Some(seg.src_start..seg.src_end)
+            Some(seg.src_start..seg.src_end())
         }
     }
 
@@ -1821,14 +1858,16 @@ impl ShadowStep {
         if range.start > range.end || range.end > self.src_len {
             return None;
         }
-        let first_idx = self.segments.partition_point(|s| s.src_end <= range.start);
+        let first_idx = self
+            .segments
+            .partition_point(|s| s.src_end() <= range.start);
         if first_idx >= self.segments.len() {
             return Some(self.dst_len..self.dst_len);
         }
         let first = &self.segments[first_idx];
         let dst_lo = if range.start <= first.src_start {
             first.dst_start
-        } else if first.identity {
+        } else if first.identity() {
             first.dst_start + (range.start - first.src_start)
         } else {
             first.dst_start
@@ -1839,9 +1878,9 @@ impl ShadowStep {
             .checked_sub(1)?;
         let last = &self.segments[last_idx];
         let last_dst_end = self.seg_dst_end(last_idx);
-        let dst_hi = if range.end >= last.src_end {
+        let dst_hi = if range.end >= last.src_end() {
             last_dst_end
-        } else if last.identity {
+        } else if last.identity() {
             last.dst_start + (range.end - last.src_start)
         } else {
             last_dst_end
@@ -1855,7 +1894,7 @@ impl ShadowStep {
             .segments
             .partition_point(|s| s.dst_start <= p)
             .checked_sub(1)?;
-        if !self.segments[idx].is_piece {
+        if !self.segments[idx].is_piece() {
             return None;
         }
         let end = self.seg_dst_end(idx);
@@ -1890,7 +1929,7 @@ impl ShadowStep {
         while let Some(seg) = self.segments.get(k)
             && seg.dst_start == p
         {
-            if seg.is_piece {
+            if seg.is_piece() {
                 return true;
             }
             k += 1;
@@ -1913,7 +1952,7 @@ impl ShadowStep {
                 break;
             }
             let seg_end = self.seg_dst_end(idx);
-            if !seg.identity && seg_end > range.start {
+            if !seg.identity() && seg_end > range.start {
                 return true;
             }
         }
@@ -2048,33 +2087,31 @@ fn push_identity_segment(
 ) {
     if src_start >= src_end {
         if is_piece {
-            segments.push(ShadowSegment {
+            segments.push(ShadowSegment::new(
                 dst_start,
-                src_start,
-                src_end,
-                identity: true,
-                is_piece: true,
-            });
+                src_start..src_end,
+                true,
+                true,
+            ));
         }
         return;
     }
     if !is_piece
         && let Some(last) = segments.last_mut()
-        && last.identity
-        && !last.is_piece
-        && last.src_end == src_start
-        && last.dst_start + (last.src_end - last.src_start) == dst_start
+        && last.identity()
+        && !last.is_piece()
+        && last.src_end() == src_start
+        && last.dst_start + (last.src_end() - last.src_start) == dst_start
     {
-        last.src_end = src_end;
+        last.set_src_end(src_end);
         return;
     }
-    segments.push(ShadowSegment {
+    segments.push(ShadowSegment::new(
         dst_start,
-        src_start,
-        src_end,
-        identity: true,
+        src_start..src_end,
+        true,
         is_piece,
-    });
+    ));
 }
 
 /// Same-line quoted literal joining as a [`ShadowStep`].
@@ -2294,13 +2331,7 @@ fn decode_escapes_step(src: &str) -> Option<(String, ShadowStep)> {
             }
             let dst_start = dst.len();
             dst.push(ch);
-            segments.push(ShadowSegment {
-                dst_start,
-                src_start: i,
-                src_end: i + consumed,
-                identity: false,
-                is_piece: false,
-            });
+            segments.push(ShadowSegment::new(dst_start, i..i + consumed, false, false));
             i += consumed;
             plain_start = i;
         } else {

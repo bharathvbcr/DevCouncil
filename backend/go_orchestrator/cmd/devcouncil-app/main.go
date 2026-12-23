@@ -32,33 +32,33 @@ import (
 )
 
 type appConfig struct {
-	listenAddr             string
-	appID                  string
-	privateKeyFile         string
-	githubAPIBase          string
-	relayURL               string
-	repoCacheURL           string
-	enableManviReview      bool
-	relayReviewPath        string
-	reviewCallbackURL      string
-	reviewSignersFile      string
-	reviewSliceBudget      int
-	devcouncilBin          string
-	devmapBin              string
-	dcverifyBin            string
-	dcredactBin            string
-	buildIndex             bool
-	gateTimeout            time.Duration
-	workers                int
-	queueCapacity          int
-	rateLimitPerMinute     int
-	cacheDir               string
-	maxCachedRepos         int
-	cacheMaxBytes          int64
-	snapshotCacheDir       string
-	snapshotCacheMaxBytes  int64
-	verdictCacheMaxEntries int
-	verdictCacheTTL        time.Duration
+	listenAddr                 string
+	appID                      string
+	privateKeyFile             string
+	githubAPIBase              string
+	relayURL                   string
+	repoCacheURL               string
+	enableManviReview          bool
+	relayReviewPath            string
+	reviewCallbackURL          string
+	reviewSignersFile          string
+	reviewSliceBudget          int
+	devcouncilBin              string
+	devmapBin                  string
+	dcverifyBin                string
+	dcredactBin                string
+	buildIndex                 bool
+	gateTimeout                time.Duration
+	workers                    int
+	queueCapacity              int
+	rateLimitPerMinute         int
+	cacheDir                   string
+	maxCachedRepos             int
+	cacheMaxBytes              int64
+	snapshotCacheDir           string
+	snapshotCacheMaxBytes      int64
+	verdictCacheMaxEntries     int
+	verdictCacheTTL            time.Duration
 	enableInlineReviewComments bool
 }
 
@@ -209,22 +209,22 @@ func buildServerAndCacheFromEnv(cfg appConfig) (*prgateapp.Server, *prgateapp.Re
 	}
 
 	return prgateapp.NewServer(prgateapp.ServerConfig{
-		WebhookSecret:        webhookSecret,
-		GitHub:               ghClient,
-		Entitlements:         entChecker,
-		Runner:               runner,
-		ReviewDispatcher:     reviewDispatcher,
-		RepoCache:            repoCacheClient,
-		ReviewCallbackSecret: reviewCallbackSecret,
-		ReviewCallbackURL:    strings.TrimSpace(cfg.reviewCallbackURL),
-		ReviewSigners:        reviewSigners,
-		ReviewSliceBudget:    cfg.reviewSliceBudget,
-		Scrubber:             scrubber,
-		Verdicts:             verdictCache,
-		WorkerCount:          cfg.workers,
-		QueueCapacity:        cfg.queueCapacity,
-		JobTimeout:           cfg.gateTimeout,
-		RateLimitPerMinute:   cfg.rateLimitPerMinute,
+		WebhookSecret:              webhookSecret,
+		GitHub:                     ghClient,
+		Entitlements:               entChecker,
+		Runner:                     runner,
+		ReviewDispatcher:           reviewDispatcher,
+		RepoCache:                  repoCacheClient,
+		ReviewCallbackSecret:       reviewCallbackSecret,
+		ReviewCallbackURL:          strings.TrimSpace(cfg.reviewCallbackURL),
+		ReviewSigners:              reviewSigners,
+		ReviewSliceBudget:          cfg.reviewSliceBudget,
+		Scrubber:                   scrubber,
+		Verdicts:                   verdictCache,
+		WorkerCount:                cfg.workers,
+		QueueCapacity:              cfg.queueCapacity,
+		JobTimeout:                 cfg.gateTimeout,
+		RateLimitPerMinute:         cfg.rateLimitPerMinute,
 		EnableInlineReviewComments: cfg.enableInlineReviewComments,
 	}), repoCache, nil
 }

@@ -811,8 +811,12 @@ echo '{}'
 
 	// Project the degraded StructuralReport from VerifyTask into a dc-evidence
 	// bundle's final observation and verify via real `dcverify evidence-check`
-	// that `rust/dc-evidence` returns Verdict::Incomplete.
-	evDir := t.TempDir()
+	// that `rust/dc-evidence` returns Verdict::Incomplete. macOS's temporary
+	// directory is behind a symlink, which dcverify refuses.
+	evDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	contractBytes := []byte(`{
   "schema_version": 1,
   "id": "verify-structural-diagnostics",

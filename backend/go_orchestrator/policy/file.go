@@ -230,16 +230,8 @@ func (g FileGate) EvaluateFileChange(path string, task *dc.Task, op dc.Operation
 		return d
 	}
 
-	if len(g.OrgForbiddenChanges) > 0 {
-		orgForbidden := forbiddenEntries(g.OrgForbiddenChanges)
-		if mt.anyFold(orgForbidden, normalized) {
-			return g.noteHardRules(deny(RuleOrgForbiddenChange, "Path is listed in enterprise policy forbidden_changes.", normalized, taskID))
-		}
-		if entry, aliased := forbiddenAlias(g.Root, normalized, orgForbidden); aliased {
-			return g.noteHardRules(deny(RuleOrgForbiddenChange,
-				"Path is another name for `"+entry+"`, which is listed in enterprise policy forbidden_changes.",
-				normalized, taskID))
-		}
+	if d, listed := g.orgForbidden(mt, normalized, taskID); listed {
+		return d
 	}
 
 	if task == nil {
@@ -247,21 +239,8 @@ func (g FileGate) EvaluateFileChange(path string, task *dc.Task, op dc.Operation
 		return g.noteHardRules(d)
 	}
 
-	// Folded like the secret and restricted rungs above: ".ENV and .env are
-	// one file" on the case-insensitive filesystems this harness ships on,
-	// and a prohibition the planner wrote is voided by a case change unless
-	// the match folds too. (The planned-file match below stays
-	// case-sensitive on purpose: its failure direction is denial, which is
-	// safe, and folding it would let a differently-cased path claim another
-	// entry's authorisation.)
-	forbidden := forbiddenEntries(task.ForbiddenChanges)
-	if mt.anyFold(forbidden, normalized) {
-		return g.noteHardRules(deny(RuleForbiddenChange, "Path is listed in forbidden_changes.", normalized, task.ID))
-	}
-	if entry, aliased := forbiddenAlias(g.Root, normalized, forbidden); aliased {
-		return g.noteHardRules(deny(RuleForbiddenChange,
-			"Path is another name for `"+entry+"`, which is listed in forbidden_changes.",
-			normalized, task.ID))
+	if d, listed := g.taskForbidden(mt, normalized, task); listed {
+		return d
 	}
 
 	planned, widened := plannedFileFor(mt, normalized, task)
@@ -311,6 +290,45 @@ func (g FileGate) EvaluateFileChange(path string, task *dc.Task, op dc.Operation
 		return g.noteHardRules(d)
 	}
 	return g.noteHardRules(allow("File change is allowed.", normalized, task.ID))
+}
+
+// What a refusal calls the list that made it.
+const (
+	orgForbiddenList  = "enterprise policy forbidden_changes"
+	taskForbiddenList = "forbidden_changes"
+)
+
+// orgForbidden is the refusal the enterprise list has for normalized, if any.
+func (g FileGate) orgForbidden(mt matching, normalized, taskID string) (Decision, bool) {
+	return g.listedForbidden(mt, g.OrgForbiddenChanges, RuleOrgForbiddenChange,
+		orgForbiddenList, normalized, taskID)
+}
+
+// taskForbidden is the refusal the task's own list has for normalized, if any.
+func (g FileGate) taskForbidden(mt matching, normalized string, task *dc.Task) (Decision, bool) {
+	return g.listedForbidden(mt, task.ForbiddenChanges, RuleForbiddenChange,
+		taskForbiddenList, normalized, task.ID)
+}
+
+// listedForbidden matches folded, like the secret and restricted rungs: ".ENV
+// and .env are one file" on the case-insensitive filesystems this harness ships
+// on, and a prohibition somebody wrote is voided by a case change unless the
+// match folds too. (The planned-file match stays case-sensitive on purpose: its
+// failure direction is denial, which is safe, and folding it would let a
+// differently-cased path claim another entry's authorisation.)
+func (g FileGate) listedForbidden(mt matching, list []string, rule RuleID, where, normalized, taskID string) (Decision, bool) {
+	if len(list) == 0 {
+		return Decision{}, false
+	}
+	forbidden := forbiddenEntries(list)
+	if mt.anyFold(forbidden, normalized) {
+		return g.noteHardRules(deny(rule, "Path is listed in "+where+".", normalized, taskID)), true
+	}
+	if entry, aliased := forbiddenAlias(g.Root, normalized, forbidden); aliased {
+		return g.noteHardRules(deny(rule,
+			"Path is another name for `"+entry+"`, which is listed in "+where+".", normalized, taskID)), true
+	}
+	return Decision{}, false
 }
 
 // preTaskDecision is every rung of the ladder that runs before the task is
@@ -1309,14 +1327,11 @@ func resolveExisting(p string) (string, bool) {
 		// has already been peeled.
 		fi, lerr := os.Lstat(cur)
 		if lerr == nil && safefile.IsReparsePoint(fi) {
-			target, rerr := os.Readlink(cur)
-			if rerr != nil {
+			target, asWritten, ok := linkTarget(cur)
+			if !ok || !asWritten {
 				return "", false
 			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(cur), target)
-			}
-			cur = filepath.Clean(target)
+			cur = target
 			continue
 		}
 		// Only peel a component that is confirmed missing (ENOENT/ENOTDIR).

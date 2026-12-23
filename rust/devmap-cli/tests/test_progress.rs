@@ -1482,10 +1482,11 @@ fn the_persist_write_phase_reports_what_each_relation_cost() {
             "unresolved",
             "digests",
             "gaps",
+            "architecture",
             "dead",
             "history",
             "commit",
-            // The residual: `persist:write` minus the thirteen spans above.
+            // The residual: `persist:write` minus the fourteen spans above.
             // Reported alongside them rather than left implicit, because the
             // ten covered 84% of a cold write and the missing 16% — the
             // `AnalysisSummary` serialization, third-largest thing the write
@@ -1516,8 +1517,9 @@ fn the_persist_write_phase_reports_what_each_relation_cost() {
 
     // The same rule one level up. The stage that holds `persist:write` named
     // the write, the prunes and the vacuum, but not the resolution-reuse cache
-    // written between them: 168 MB of JSON on a 1,297-file repository, which
-    // reached `--json` only as a second "persisting" took beyond its parts.
+    // then written between them, which reached `--json` only as a second
+    // "persisting" took beyond its parts. That cache is now written by `--lsp`
+    // builds alone; this one keeps its reuse state inside `persist:write`.
     let holder = stages
         .iter()
         .find(|stage| {
@@ -1536,7 +1538,6 @@ fn the_persist_write_phase_reports_what_each_relation_cost() {
         persist_parts,
         vec![
             "persist:write",
-            "persist:reuse_cache",
             "persist:prune_generations",
             "persist:prune_extractions",
             "persist:vacuum",
