@@ -43,10 +43,59 @@ test("verifyReleaseAssets fails closed when devmap-cli-installer.sh is missing",
           { name: "devmap-cli-installer.ps1" },
           { name: "release-compat.json" },
           { name: "SHA256SUMS" },
+          { name: "waylode-sidecar-manifest.json" },
         ],
       }),
     /fail-closed:.*devmap-cli-installer\.sh/,
   );
+});
+
+test("verifyReleaseAssets fails closed when waylode-sidecar-manifest.json is missing from DevCouncil or Manvi", () => {
+  const train = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "protocols/release-train/v1.json"), "utf8"),
+  );
+  assert.throws(
+    () =>
+      verifyReleaseAssets(train, "DevCouncil", "v0.2.5", {
+        tag_name: "v0.2.5",
+        draft: false,
+        assets: [
+          { name: "devmap-cli-installer.sh" },
+          { name: "devmap-cli-installer.ps1" },
+          { name: "release-compat.json" },
+          { name: "SHA256SUMS" },
+        ],
+      }),
+    /fail-closed:.*waylode-sidecar-manifest\.json/,
+  );
+  assert.throws(
+    () =>
+      verifyReleaseAssets(train, "Manvi", "v0.1.0", {
+        tag_name: "v0.1.0",
+        draft: false,
+        assets: [
+          { name: "manvi-v0.1.0-darwin-arm64" },
+          { name: "manvi-v0.1.0-linux-amd64" },
+          { name: "manvi-desktop-v0.1.0-darwin-arm64" },
+          { name: "PROVENANCE.json" },
+          { name: "SHA256SUMS" },
+        ],
+      }),
+    /fail-closed:.*waylode-sidecar-manifest\.json/,
+  );
+  // Also verify required_schemas are aligned to top-level schemas (dc_store_schema=12, workbench_schema=20).
+  for (const name of ["DevCouncil", "Manvi", "GitPulse", "Jarvis"]) {
+    assert.equal(
+      train.repositories[name].required_schemas.dc_store_schema,
+      train.schemas.dc_store_schema,
+      `${name}.required_schemas.dc_store_schema must match top-level schemas`,
+    );
+    assert.equal(
+      train.repositories[name].required_schemas.workbench_schema,
+      train.schemas.workbench_schema,
+      `${name}.required_schemas.workbench_schema must match top-level schemas`,
+    );
+  }
 });
 
 test("verifyReleaseAssets fails closed when cross-platform GitPulse installers are missing", () => {
@@ -87,6 +136,7 @@ test("dispatchReleaseTrain refuses draft releases and leaves manifest untouched"
               { name: "devmap-cli-installer.ps1" },
               { name: "release-compat.json" },
               { name: "SHA256SUMS" },
+              { name: "waylode-sidecar-manifest.json" },
             ],
           },
         }),
@@ -117,6 +167,7 @@ test("dispatchReleaseTrain verifies assets, updates manifest, and dispatches in 
           { name: "devmap-cli-installer.ps1" },
           { name: "release-compat.json" },
           { name: "SHA256SUMS" },
+          { name: "waylode-sidecar-manifest.json" },
         ],
       },
     });
@@ -178,6 +229,7 @@ test("dispatchReleaseTrain fails closed when shared-contracts manifest is tamper
               { name: "devmap-cli-installer.ps1" },
               { name: "release-compat.json" },
               { name: "SHA256SUMS" },
+              { name: "waylode-sidecar-manifest.json" },
             ],
           },
         }),
