@@ -41,6 +41,7 @@
 //!   error have no body to reach; see `langdecl::solidity` for the whole
 //!   reasoning.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};

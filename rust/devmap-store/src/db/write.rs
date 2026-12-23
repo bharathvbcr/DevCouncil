@@ -3133,7 +3133,7 @@ impl Store {
             if !full_rewrite {
                 let mut stmt = tx.prepare(
                     "SELECT gap, path, reason FROM generation_coverage_gaps
-                     WHERE generation_id = ?1 AND gap NOT IN (?2, ?3, ?4, ?5)",
+                     WHERE generation_id = ?1 AND gap NOT IN (?2, ?3, ?4, ?5, ?6)",
                 )?;
                 let rows = stmt.query_map(
                     params![
@@ -3142,7 +3142,9 @@ impl Store {
                         crate::coverage::GAP_OVER_LIMIT,
                         // Re-derived from this write's own resolution below.
                         crate::coverage::GAP_RESOLUTION_BUDGET,
-                        crate::coverage::GAP_EXCLUDED_BY_POLICY
+                        crate::coverage::GAP_EXCLUDED_BY_POLICY,
+                        // Whole from the caller's manifest pass, or absent.
+                        crate::coverage::GAP_UNINDEXED_MANIFEST
                     ],
                     |row| {
                         Ok((
@@ -3243,6 +3245,15 @@ impl Store {
         for row in opts.over_limit.iter().flatten() {
             gap_rows.push((
                 crate::coverage::GAP_OVER_LIMIT.to_string(),
+                row.path.clone(),
+                row.reason.clone(),
+            ));
+        }
+        // Never carried forward: a writer that did not read the manifests
+        // cannot vouch for what they held.
+        for row in opts.unindexed_manifests.iter().flatten() {
+            gap_rows.push((
+                crate::coverage::GAP_UNINDEXED_MANIFEST.to_string(),
                 row.path.clone(),
                 row.reason.clone(),
             ));

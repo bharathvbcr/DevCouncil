@@ -14,6 +14,7 @@ use crate::model::{
     ExtractedCall, ExtractedReference, ReceiverChain, ReceiverChainStep, ReceiverChainStepKind,
     ReferenceKind,
 };
+use crate::node_fast::NodeExt;
 use crate::treesitter::get_node_text;
 use tree_sitter::Node;
 

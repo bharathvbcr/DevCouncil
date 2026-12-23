@@ -302,7 +302,7 @@ pub(super) fn js_receiver_kind(function_node: Node) -> Option<ReceiverKind> {
 /// The receiver named by `field` on `node`, as an identity.
 pub(super) fn receiver_from_field(
     node: Node,
-    field: &str,
+    field: &'static str,
     source: &str,
     depth: usize,
 ) -> Option<String> {
@@ -531,21 +531,36 @@ thread_local! {
 /// Fail-closed: a token tree that is not a valid argument list (a declarative
 /// macro body, a pattern-matching macro) yields nothing rather than a guess.
 /// Spans point at the macro invocation, which is where the call textually is.
-pub(super) fn rust_macro_calls(
-    node: Node,
-    source: &str,
-    file_symbol_name: &str,
-) -> Vec<(String, Option<String>)> {
-    let _ = file_symbol_name;
+pub(super) fn rust_macro_calls(node: Node, source: &str) -> Vec<(String, Option<String>)> {
+    rust_macro_uses(node, source).calls
+}
+
+/// What a Rust macro's token tree uses, as `(name, receiver)` pairs.
+#[derive(Default)]
+pub(super) struct MacroUses {
+    pub(super) calls: Vec<(String, Option<String>)>,
+    /// `receiver.field` reads: `println!("{}", row.p95)`, `params![event.id]`,
+    /// `json!({ "system": turn.system })`.
+    ///
+    /// `rust_macro_member_name` refuses the loose `.ident` tokens of a macro
+    /// tree, because without its receiver a field name bound to a free function
+    /// beside it. Read with the receiver, the resolver can look it up on a type.
+    pub(super) field_reads: Vec<(String, String)>,
+}
+
+/// [`rust_macro_calls`] and the field reads beside them, from one parse of each
+/// body.
+pub(super) fn rust_macro_uses(node: Node, source: &str) -> MacroUses {
+    let mut found = MacroUses::default();
     let mut token_cursor = node.walk();
     let Some(tokens) = node
         .named_children(&mut token_cursor)
         .find(|child| child.kind() == "token_tree")
     else {
-        return Vec::new();
+        return found;
     };
     let Some(inner) = macro_token_body(&get_node_text(tokens, source)) else {
-        return Vec::new();
+        return found;
     };
 
     // Macros nest — `assert_eq!(a, format!("{}", b.c()))` hides a call two
@@ -555,18 +570,295 @@ pub(super) fn rust_macro_calls(
     // running away.
     const MAX_MACRO_DEPTH: usize = 4;
     let mut pending = vec![(inner, 0usize)];
-    let mut found = Vec::new();
     while let Some((body, depth)) = pending.pop() {
         if depth > MAX_MACRO_DEPTH {
             continue;
         }
-        let (calls, nested) = probe_macro_body(&body);
-        found.extend(calls);
+        let nested = probe_macro_uses(&body, &mut found);
         pending.extend(nested.into_iter().map(|body| (body, depth + 1)));
     }
-    found.sort();
-    found.dedup();
+    found.calls.sort();
+    found.calls.dedup();
+    found.field_reads.sort();
+    found.field_reads.dedup();
     found
+}
+
+/// `recv.field` reads in a token tree the grammar could not parse as an
+/// argument list, such as `json!({ "p95": row.p95 })`.
+///
+/// Fail-closed like [`scan_rust_token_tree_calls`]: a chain counts only when
+/// every link back to its root is a plain name, so `f(x).a.b`, `x.0.a` and
+/// `m::X.a` yield nothing rather than a read rooted at the wrong name.
+fn scan_rust_token_tree_field_reads(source: &str) -> Vec<(String, String)> {
+    const KEYWORDS: &[&str] = &[
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+        "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
+        "mut", "pub", "ref", "return", "static", "struct", "super", "trait", "true", "type",
+        "unsafe", "use", "where", "while",
+    ];
+    /// What stands before the current token.
+    enum Before {
+        /// Nothing a member can hang off.
+        Nothing,
+        /// A chain of plain names from its root.
+        Chain(String),
+        /// `Chain` and a dot.
+        ChainDot(String),
+        /// A dot or a path separator whose owner is not a plain chain.
+        OpaqueDot,
+    }
+    let bytes = source.as_bytes();
+    let is_ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut at = 0usize;
+    let mut before = Before::Nothing;
+    let mut found = Vec::new();
+    while at < bytes.len() {
+        let byte = bytes[at];
+        let next = bytes.get(at + 1).copied();
+        match byte {
+            _ if byte.is_ascii_whitespace() => at += 1,
+            b'/' if next == Some(b'/') => {
+                at += bytes[at..]
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .unwrap_or(bytes.len() - at);
+            }
+            b'/' if next == Some(b'*') => {
+                at = source[at + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |end| at + 2 + end + 2);
+            }
+            b'"' => {
+                before = Before::Nothing;
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+                at += 1;
+            }
+            b'\'' => {
+                before = Before::Nothing;
+                let literal = source[at + 1..].chars().next().map_or(0, char::len_utf8);
+                if next == Some(b'\\') {
+                    at += 3;
+                    while at < bytes.len() && bytes[at] != b'\'' {
+                        at += 1;
+                    }
+                    at += 1;
+                } else if literal > 0 && bytes.get(at + 1 + literal) == Some(&b'\'') {
+                    at += literal + 2;
+                } else {
+                    // A lifetime.
+                    at += 1;
+                    while at < bytes.len() && is_ident(bytes[at]) {
+                        at += 1;
+                    }
+                }
+            }
+            b'.' if next == Some(b'.') => {
+                before = Before::Nothing;
+                at += 2;
+            }
+            b'.' => {
+                before = match before {
+                    Before::Chain(chain) => Before::ChainDot(chain),
+                    _ => Before::OpaqueDot,
+                };
+                at += 1;
+            }
+            b':' if next == Some(b':') => {
+                before = Before::OpaqueDot;
+                at += 2;
+            }
+            _ if byte.is_ascii_alphabetic() || byte == b'_' => {
+                let start = at;
+                while at < bytes.len() && is_ident(bytes[at]) {
+                    at += 1;
+                }
+                let ident = &source[start..at];
+                if matches!(ident, "r" | "br" | "cr") {
+                    let hashes = bytes[at..].iter().take_while(|byte| **byte == b'#').count();
+                    if bytes.get(at + hashes) == Some(&b'"') {
+                        let body = at + hashes + 1;
+                        let close = format!("\"{}", "#".repeat(hashes));
+                        at = source[body..]
+                            .find(&close)
+                            .map_or(bytes.len(), |end| body + end + close.len());
+                        before = Before::Nothing;
+                        continue;
+                    }
+                }
+                let rest = source[at..].trim_start();
+                let used = rest.starts_with(['(', '!']) && !rest.starts_with("!=")
+                    || rest.starts_with("::");
+                before = match before {
+                    Before::ChainDot(chain) if !used && !KEYWORDS.contains(&ident) => {
+                        found.push((ident.to_string(), chain.clone()));
+                        Before::Chain(format!("{chain}.{ident}"))
+                    }
+                    Before::Nothing | Before::Chain(_) if !used && !KEYWORDS.contains(&ident) => {
+                        Before::Chain(ident.to_string())
+                    }
+                    _ => Before::Nothing,
+                };
+            }
+            _ => {
+                before = Before::Nothing;
+                at += 1;
+            }
+        }
+    }
+    found
+}
+
+/// Implicit identifier captures (`{NAME}`, `{NAME:?}`, `{:width$}`) inside
+/// string literals of Rust formatting macros (`format!`, `println!`, `write!`,
+/// `panic!`, `tracing::*`, `log::*`, `anyhow!`, `bail!`, etc.).
+pub(super) fn rust_format_string_captures(node: Node, source: &str) -> Vec<String> {
+    const FORMAT_MACROS: &[&str] = &[
+        "format",
+        "format_args",
+        "print",
+        "println",
+        "eprint",
+        "eprintln",
+        "write",
+        "writeln",
+        "panic",
+        "unimplemented",
+        "todo",
+        "unreachable",
+        "assert",
+        "assert_eq",
+        "assert_ne",
+        "debug_assert",
+        "debug_assert_eq",
+        "debug_assert_ne",
+        "trace",
+        "debug",
+        "info",
+        "warn",
+        "error",
+        "event",
+        "span",
+        "bail",
+        "anyhow",
+        "format_err",
+        "eyre",
+        "log",
+    ];
+    let Some(macro_node) = node.child_by_field_name("macro") else {
+        return Vec::new();
+    };
+    let macro_text = get_node_text(macro_node, source);
+    let macro_name = macro_text
+        .rsplit("::")
+        .next()
+        .unwrap_or(macro_text.as_str());
+    if !FORMAT_MACROS.contains(&macro_name) {
+        return Vec::new();
+    }
+    let mut token_cursor = node.walk();
+    let Some(tokens) = node
+        .named_children(&mut token_cursor)
+        .find(|child| child.kind() == "token_tree")
+    else {
+        return Vec::new();
+    };
+
+    let mut captures = Vec::new();
+    let mut stack = vec![tokens];
+    let mut cursor = tokens.walk();
+    while let Some(current) = stack.pop() {
+        match current.kind() {
+            "string_literal" | "raw_string_literal" => {
+                let raw = get_node_text(current, source);
+                extract_rust_format_captures_from_literal(&raw, &mut captures);
+            }
+            _ => push_named_children(current, &mut cursor, &mut stack),
+        }
+    }
+    captures.sort();
+    captures.dedup();
+    captures
+}
+
+fn extract_rust_format_captures_from_literal(literal: &str, out: &mut Vec<String>) {
+    let inner = if let Some(rest) = literal.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        let body = &rest[hashes..];
+        let trimmed = body
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix(&format!("\"{}", "#".repeat(hashes))));
+        trimmed.unwrap_or(literal)
+    } else {
+        literal
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(literal)
+    };
+
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                i += 2;
+                continue;
+            }
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'}' {
+                end += 1;
+            }
+            if end >= bytes.len() {
+                break;
+            }
+            let spec = &inner[start..end];
+            let (head, tail) = match spec.split_once(':') {
+                Some((h, t)) => (h.trim(), Some(t)),
+                None => (spec.trim(), None),
+            };
+            if is_valid_format_capture_ident(head) {
+                out.push(head.to_string());
+            }
+            if let Some(fmt_spec) = tail {
+                let mut rest = fmt_spec;
+                while let Some((before, after)) = rest.split_once('$') {
+                    let ident: String = before
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    if is_valid_format_capture_ident(&ident) {
+                        out.push(ident);
+                    }
+                    rest = after;
+                }
+            }
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn is_valid_format_capture_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    !s.bytes().all(|b| b == b'_')
 }
 
 /// Most implicit calls one file records.
@@ -1144,16 +1436,26 @@ pub(super) fn macro_token_body(raw: &str) -> Option<String> {
             raw.strip_prefix('{')
                 .and_then(|rest| rest.strip_suffix('}'))
         })?;
-    // No parenthesis means no call to recover; skip the parse entirely.
-    (inner.contains('(') && !inner.trim().is_empty()).then(|| inner.to_string())
+    // Without a parenthesis there is no call to recover, and without `.name`
+    // (`0..n` is a range) no field read; skip the parse entirely.
+    let reads_a_member = || {
+        let bytes = inner.as_bytes();
+        bytes.windows(2).enumerate().any(|(at, pair)| {
+            pair[0] == b'.'
+                && (pair[1].is_ascii_alphabetic() || pair[1] == b'_')
+                && !(at > 0 && bytes[at - 1] == b'.')
+        })
+    };
+    (inner.contains('(') || reads_a_member()).then(|| inner.to_string())
 }
 
-/// Parse one macro body and return `(calls, nested macro bodies)`.
+/// Parse one macro body, add what it uses to `found`, and return the nested
+/// macro bodies.
 ///
-/// Returns nothing at all when the body is not a valid argument list — a
+/// Adds nothing at all when the body is not a valid argument list — a
 /// declarative macro definition, a pattern-matching macro. A fabricated call is
 /// worse than a missing one.
-pub(super) fn probe_macro_body(inner: &str) -> (Vec<(String, Option<String>)>, Vec<String>) {
+fn probe_macro_uses(inner: &str, found: &mut MacroUses) -> Vec<String> {
     const PROBE: &str = "__devmap_macro_probe";
     let probe_source = format!("fn {PROBE}() {{ {PROBE}({inner}); }}");
 
@@ -1178,9 +1480,13 @@ pub(super) fn probe_macro_body(inner: &str) -> (Vec<(String, Option<String>)>, V
         // the whole file; the token scan is for a parser that declined, not
         // more unbounded work after the clock ran out.
         if walk_overran() {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
-        return (scan_rust_token_tree_calls(inner), Vec::new());
+        found.calls.extend(scan_rust_token_tree_calls(inner));
+        found
+            .field_reads
+            .extend(scan_rust_token_tree_field_reads(inner));
+        return Vec::new();
     };
     let root = tree.root_node();
     if root.has_error() {
@@ -1188,10 +1494,13 @@ pub(super) fn probe_macro_body(inner: &str) -> (Vec<(String, Option<String>)>, V
         // probe parse fail-closes. Scanning the token text recovers the calls
         // that are ident-shaped and skips comments, strings, and `ident!`
         // macros — nothing is invented from punctuation.
-        return (scan_rust_token_tree_calls(inner), Vec::new());
+        found.calls.extend(scan_rust_token_tree_calls(inner));
+        found
+            .field_reads
+            .extend(scan_rust_token_tree_field_reads(inner));
+        return Vec::new();
     }
 
-    let mut calls = Vec::new();
     let mut nested = Vec::new();
     let mut stack = vec![root];
     let mut cursor = root.walk();
@@ -1201,8 +1510,27 @@ pub(super) fn probe_macro_body(inner: &str) -> (Vec<(String, Option<String>)>, V
                 if let Some(function) = current.child_by_field_name("function") {
                     if let Some((callee, receiver)) = split_call_target(function, &probe_source) {
                         if callee != PROBE {
-                            calls.push((callee, receiver));
+                            found.calls.push((callee, receiver));
                         }
+                    }
+                }
+            }
+            "field_expression" => {
+                let is_callee = current.parent().is_some_and(|parent| {
+                    parent.kind() == "call_expression"
+                        && parent
+                            .child_by_field_name("function")
+                            .is_some_and(|function| function.id() == current.id())
+                });
+                if let (false, Some(value), Some(field)) = (
+                    is_callee,
+                    current.child_by_field_name("value"),
+                    current.child_by_field_name("field"),
+                ) {
+                    let field = get_node_text(field, &probe_source);
+                    let receiver = receiver_identity(value, &probe_source, 0);
+                    if is_user_ident(&field) && !receiver.is_empty() {
+                        found.field_reads.push((field, receiver));
                     }
                 }
             }
@@ -1223,7 +1551,15 @@ pub(super) fn probe_macro_body(inner: &str) -> (Vec<(String, Option<String>)>, V
         }
         push_named_children(current, &mut cursor, &mut stack);
     }
-    (calls, nested)
+    nested
+}
+
+/// The calls and nested bodies of [`probe_macro_uses`].
+#[cfg(test)]
+pub(super) fn probe_macro_body(inner: &str) -> (Vec<(String, Option<String>)>, Vec<String>) {
+    let mut found = MacroUses::default();
+    let nested = probe_macro_uses(inner, &mut found);
+    (found.calls, nested)
 }
 
 /// Recover `ident(` / `recv.ident(` / `Type::ident(` from a token tree the

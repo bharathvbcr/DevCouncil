@@ -1729,6 +1729,7 @@ pub use contracts::{contract_node_edges, contract_node_id, CONTRACT_NODE_PREFIX}
 
 mod value_types;
 
+mod ts_chain_types;
 mod ts_export_graph;
 mod ts_mapping;
 

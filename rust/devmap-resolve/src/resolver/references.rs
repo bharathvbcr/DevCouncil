@@ -1,4 +1,5 @@
 use super::gotypes::GoMemberRef;
+use super::ts_chain_types::TsChainMember;
 use super::*;
 
 impl Resolver {
@@ -202,6 +203,75 @@ impl Resolver {
                 }
             }
             return None;
+        }
+        if family == LangFamily::JsTs {
+            match self.ts_chain_member(
+                &ext.file_path,
+                reference.enclosing_symbol.as_deref(),
+                receiver,
+                binding,
+                name,
+                true,
+            ) {
+                TsChainMember::Found { file, symbol } => {
+                    let receiver_type = self
+                        .declaring_type_of(&file, &symbol)
+                        .unwrap_or(receiver)
+                        .to_string();
+                    return self.reference_edge(
+                        ext,
+                        &file,
+                        &symbol,
+                        reference,
+                        Resolution::ReceiverType {
+                            target_symbol: self.qualified_for(&file, &symbol),
+                            target_file: file.clone(),
+                            receiver_type,
+                        },
+                    );
+                }
+                TsChainMember::OnlyOnNamesake => return None,
+                TsChainMember::NotDecided => {}
+            }
+        }
+        // A Rust struct or enum-variant pattern (`let S { a, .. } = s`,
+        // `E::V { a, .. } => ..`) reads its fields with the written type path as
+        // the receiver, so the owner is spelled, not inferred. A variant's
+        // fields belong to its enum.
+        if let Some(owner) = (family == LangFamily::Rust && binding.is_none())
+            .then(|| {
+                self.rust_written_field_owner(
+                    &ext.file_path,
+                    reference.enclosing_symbol.as_deref(),
+                    receiver,
+                )
+            })
+            .flatten()
+        {
+            if let Some(((target_file, target_symbol), receiver_type)) = self
+                .receiver_field_through_deref(
+                    ext,
+                    family,
+                    reference.enclosing_symbol.as_deref(),
+                    receiver,
+                    None,
+                    &owner,
+                    name,
+                    reference.span.start_byte,
+                )
+            {
+                return self.reference_edge(
+                    ext,
+                    target_file,
+                    target_symbol,
+                    reference,
+                    Resolution::ReceiverType {
+                        target_symbol: self.qualified_for(target_file, target_symbol),
+                        target_file: target_file.clone(),
+                        receiver_type,
+                    },
+                );
+            }
         }
         let receiver_type = self.receiver_type_for(
             &ext.file_path,
@@ -815,6 +885,30 @@ impl Resolver {
             SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Class
         )
         .then_some(enclosing)
+    }
+
+    /// The type a Rust path written as a receiver names the fields of: the enum
+    /// of `Event::Done`, the struct of `Row` or `m::Row`, the impl's own type
+    /// for `Self`. A lower-case name is a value, whose type is not written here.
+    fn rust_written_field_owner(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        receiver: &str,
+    ) -> Option<String> {
+        let is_type = |segment: &str| {
+            segment.starts_with(|first: char| first.is_uppercase()) && Self::is_plain_ident(segment)
+        };
+        let mut segments = receiver.rsplit("::");
+        let last = segments.next().filter(|last| is_type(last))?;
+        let owner = segments
+            .next()
+            .filter(|parent| is_type(parent))
+            .unwrap_or(last);
+        if owner == "Self" {
+            return self.rust_self_type(file, scope).map(str::to_string);
+        }
+        Some(owner.to_string())
     }
 
     /// Whether one of `file`'s own import tables binds `qualifier` — the three

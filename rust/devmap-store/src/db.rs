@@ -2598,6 +2598,13 @@ pub struct GenerationWriteOpts {
     /// measured". `save_generation_with_metadata` refuses a generation whose
     /// rows name different paths than the analysis's `over_limit_files`.
     pub over_limit: Option<Vec<DiscoveryRefusal>>,
+    /// Every manifest read past an ignore rule, with the identity of its
+    /// bytes, stored under `coverage::GAP_UNINDEXED_MANIFEST`.
+    ///
+    /// Whole, like `discovery_refusals`. `None` means this writer did not run
+    /// the manifest pass and stores no row, so the next build that does finds
+    /// the inventory different and resolves again rather than trusting it.
+    pub unindexed_manifests: Option<Vec<DiscoveryRefusal>>,
     /// Every path discovery refused for this generation, with its verdict.
     ///
     /// The whole inventory, not a delta: the generation stores what it could

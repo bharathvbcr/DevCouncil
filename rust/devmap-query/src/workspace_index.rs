@@ -1169,6 +1169,7 @@ fn decode_import_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedFileImpo
                 end_byte: usize::try_from(end_byte).unwrap_or(0),
             },
             path_load: None,
+            test_scoped: false,
         },
     })
 }

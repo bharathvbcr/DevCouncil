@@ -31,6 +31,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::{

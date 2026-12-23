@@ -13,6 +13,9 @@ pub mod deadprobe;
 pub mod probes2;
 pub mod guards;
 pub mod visibility; // C52 restricted visibility
+pub mod dead_tier_probes;
+#[cfg(test)]
+mod dead_tier_probes_tests;
 
 // C18 re-export chains
 pub use shapes::circle::reexported_c18; // plain pub use

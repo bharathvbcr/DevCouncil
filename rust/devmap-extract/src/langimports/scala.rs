@@ -15,6 +15,7 @@
 //! package, and the package-wildcard rung in the resolver is what turns a
 //! package into the files under it, under a bound.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use super::file_import;

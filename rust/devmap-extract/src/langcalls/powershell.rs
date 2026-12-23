@@ -10,6 +10,7 @@
 //! edges are emitted. Dot-sourcing (`. ./helper.ps1`) is handled as an import
 //! in `langimports::powershell`.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};

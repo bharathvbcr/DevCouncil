@@ -19,6 +19,7 @@
 //! an `include` from any other text. That is a real residual gap, stated rather
 //! than papered over with a regex.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use super::file_import;

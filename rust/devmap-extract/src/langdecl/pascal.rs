@@ -30,6 +30,7 @@
 //! this module, and a strict improvement over emitting two nodes that no edge
 //! can tell apart.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::SymbolKind;

@@ -49,6 +49,7 @@
 //! depends on the rest of the corpus can be baked into an extraction.
 
 use crate::model::{ExtractedImport, PathLoad, PathLoadKind, Span};
+use crate::node_fast::NodeExt;
 use crate::treesitter::{enclosing_callable_qualified, walk_deadline_passed};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tree_sitter::Node;
@@ -1564,6 +1565,7 @@ impl<'a, 'tree> Pass<'a, 'tree> {
                 anchor_up,
                 kind: PathLoadKind::SearchDirectory,
             }),
+            test_scoped: false,
         }
     }
 }
@@ -1628,6 +1630,7 @@ fn path_import(
                 PathLoadKind::Module
             },
         }),
+        test_scoped: false,
     }
 }
 

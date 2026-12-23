@@ -12,6 +12,7 @@
 //! carried by the call graph — emitting it as an import would double-count the
 //! same relation under a second edge kind.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use super::{file_import, first_string_literal};

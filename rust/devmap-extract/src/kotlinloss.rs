@@ -40,6 +40,7 @@
 use std::cell::Cell;
 use std::time::Instant;
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::{

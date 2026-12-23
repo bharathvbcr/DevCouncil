@@ -30,6 +30,7 @@
 //! generic identifier walk already puts them — verified on the fixture:
 //! `REF Name name=Deposit encl=Some("Vault.sol::Vault.deposit")`.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::SymbolKind;

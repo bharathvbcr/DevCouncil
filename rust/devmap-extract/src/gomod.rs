@@ -208,6 +208,15 @@ pub struct ProjectManifests {
     /// collected from workspace build manifests (`package.json` scripts and
     /// referenced local bundle scripts). Sorted and deduplicated.
     pub asset_bundles: Vec<AssetBundleMapping>,
+    /// Each `package.json` read past an ignore rule (see
+    /// `read_ignored_members`), with the identity of the bytes read, sorted by
+    /// path.
+    ///
+    /// Discovery never admits these, so no file hash covers them, and the
+    /// package fingerprint holds a member's name and directory but not its
+    /// `main` or `exports`. A build that compares only those would call a
+    /// generation current after the entry point it resolved through moved.
+    pub unindexed_manifests: Vec<(String, u64)>,
 }
 
 /// One workspace executable binary declared by a Cargo manifest or Go `cmd/`
@@ -670,6 +679,7 @@ pub fn is_resolution_input_name(file_name: &str) -> bool {
         || file_name == "Cargo.toml"
         || file_name == "composer.json"
         || file_name == "package.json"
+        || file_name == crate::workspaces::PNPM_WORKSPACE
         || file_name == "pyproject.toml"
         || file_name == "setup.cfg"
         || crate::swifttargets::is_swift_manifest_name(file_name)
@@ -907,6 +917,32 @@ pub(crate) fn visit_manifest_entry(
                         .push((rel_str, DiscoverySkipReason::Unreadable { reason })),
                 }
             }
+            ManifestRead::Absent | ManifestRead::Skipped => {}
+            ManifestRead::Refused(reason) => found
+                .refusals
+                .push((rel_str, DiscoverySkipReason::Unreadable { reason })),
+        }
+        return;
+    }
+    if file_name == crate::workspaces::PNPM_WORKSPACE {
+        let read = read_manifest(root, &rel_str, crate::tsconfig::MAX_CONFIG_BYTES);
+        let mut found = crate::recover_lock(found);
+        found.examined.insert(rel_str.clone());
+        match read {
+            ManifestRead::Read(source) => match crate::workspaces::parse_pnpm_workspace(&source) {
+                // A nameless workspace root: it links members as a
+                // `package.json` with `workspaces` does, and is never one.
+                Ok(patterns) => found.package_manifests.push((
+                    rel_str,
+                    crate::workspaces::PackageManifest {
+                        workspaces: patterns.unwrap_or_default(),
+                        ..Default::default()
+                    },
+                )),
+                Err(reason) => found
+                    .refusals
+                    .push((rel_str, DiscoverySkipReason::Unreadable { reason })),
+            },
             ManifestRead::Absent | ManifestRead::Skipped => {}
             ManifestRead::Refused(reason) => found
                 .refusals
@@ -1228,13 +1264,20 @@ pub(crate) fn finalize_project_manifests(
     rust_crates.sort_by(|left, right| left.dir.cmp(&right.dir));
     resolve_inherited_dependencies(&mut rust_crates, &rust_workspace_dependencies);
     package_manifests.sort_by(|left, right| left.0.cmp(&right.0));
-    // A workspace may list a directory the policy excludes. The walk never
-    // looked there, so "names no package.json" would be a false gap; the
-    // exclusion itself is already in the discovery report.
-    let workspaces =
-        crate::workspaces::link_workspaces_excluding(&package_manifests, |directory| {
-            policy.evaluate_dir(directory).is_some() && root.join(directory).is_dir()
-        });
+    // Neither step below may reach into a directory the policy excludes: the
+    // walk never looked there, and the graph holds none of its sources.
+    let excluded =
+        |directory: &str| policy.evaluate_dir(directory).is_some() && root.join(directory).is_dir();
+    let unindexed_manifests = read_ignored_members(
+        root,
+        excluded,
+        &mut package_manifests,
+        &mut examined,
+        &mut refusals,
+    );
+    // A workspace may list an excluded directory. "Names no package.json" would
+    // be a false gap; the exclusion itself is already in the discovery report.
+    let workspaces = crate::workspaces::link_workspaces_excluding(&package_manifests, excluded);
     refusals.extend(
         workspaces
             .gaps
@@ -1286,7 +1329,72 @@ pub(crate) fn finalize_project_manifests(
         contracts,
         workspace_binaries,
         asset_bundles,
+        unindexed_manifests,
     })
+}
+
+/// Read the `package.json` of each workspace member the walk entered but whose
+/// manifest an ignore rule hid.
+///
+/// A package that generates stub manifests ignores `**/package.json` and
+/// commits its own past the rule (zod does). npm and pnpm resolve members from
+/// the disk and never ask the ignore rules, so the workspace pattern is the
+/// evidence that the file counts. A member directory that is itself ignored, or
+/// that the path policy excludes (`excluded`), stays out: the graph holds none
+/// of its sources. A `**` pattern is not
+/// expanded here, only matched against the manifests already read.
+///
+/// Returns each manifest read this way with the identity of its bytes: no file
+/// hash covers a file discovery never admits, so the caller has to carry it.
+fn read_ignored_members(
+    root: &Path,
+    excluded: impl Fn(&str) -> bool,
+    manifests: &mut Vec<(String, crate::workspaces::PackageManifest)>,
+    examined: &mut BTreeSet<String>,
+    refusals: &mut Vec<(String, DiscoverySkipReason)>,
+) -> Vec<(String, u64)> {
+    let mut read = Vec::new();
+    let mut candidates = BTreeSet::new();
+    for (path, manifest) in manifests.iter() {
+        let base = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        for pattern in &manifest.workspaces {
+            candidates.extend(crate::workspaces::member_dirs(root, base, pattern));
+        }
+    }
+    for dir in candidates {
+        if excluded(&dir) {
+            continue;
+        }
+        let path = join_rel(&dir, "package.json");
+        if examined.contains(&path) || !root.join(&path).is_file() {
+            continue;
+        }
+        let mut refuse = |reason: String| {
+            refusals.push((path.clone(), DiscoverySkipReason::Unreadable { reason }))
+        };
+        match crate::is_gitignored(root, &root.join(&dir), true) {
+            Ok(false) => {}
+            Ok(true) => continue,
+            Err(error) => {
+                refuse(error.to_string());
+                continue;
+            }
+        }
+        match read_manifest(root, &path, crate::tsconfig::MAX_CONFIG_BYTES) {
+            ManifestRead::Read(source) => {
+                read.push((path.clone(), crate::source_identity(&source)));
+                match crate::workspaces::parse_package_json(&source) {
+                    Ok(manifest) => manifests.push((path.clone(), manifest)),
+                    Err(reason) => refuse(reason),
+                }
+            }
+            ManifestRead::Absent | ManifestRead::Skipped => {}
+            ManifestRead::Refused(reason) => refuse(reason),
+        }
+        examined.insert(path);
+    }
+    manifests.sort_by(|left, right| left.0.cmp(&right.0));
+    read
 }
 
 fn join_rel(dir: &str, rel: &str) -> String {
@@ -1726,6 +1834,7 @@ mod tests {
             "Cargo.toml",
             "composer.json",
             "package.json",
+            "pnpm-workspace.yaml",
             "pyproject.toml",
             "setup.cfg",
             "project.yml",

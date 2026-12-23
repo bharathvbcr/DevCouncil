@@ -1002,6 +1002,53 @@ fn assert_matches_cold(root: &std::path::Path) {
     assert_eq!(incremental_analysis, analysis(root));
 }
 
+/// `#[cfg(test)]` on a `mod` declaration decides the scope of another file. An
+/// edit that adds or removes it must reach that file's dead rows, and those of
+/// the modules it declares, though neither changed.
+#[test]
+fn an_edit_of_a_test_only_mod_declaration_reaches_the_files_it_mounts() {
+    let root = scratch("test-mod");
+    write_independent_tree(&root);
+    let krate = root.join("crate/src");
+    std::fs::create_dir_all(krate.join("suite")).unwrap();
+    std::fs::write(
+        root.join("crate/Cargo.toml"),
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let lib = krate.join("lib.rs");
+    let plain = "mod suite;\npub fn entry() -> u32 { 1 }\n";
+    let gated = format!("#[cfg(test)]\n{plain}");
+    std::fs::write(&lib, plain).unwrap();
+    std::fs::write(
+        krate.join("suite/mod.rs"),
+        "mod helpers;\nfn unused_in_suite() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        krate.join("suite/helpers.rs"),
+        "fn unused_in_helpers() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    build(&root);
+    let before = dead(&root);
+    std::fs::write(&lib, &gated).unwrap();
+    build(&root);
+    assert_ne!(before, dead(&root), "the gate must change the dead rows");
+    let gated_rows = dead(&root);
+    assert_matches_cold(&root);
+    std::fs::write(&lib, plain).unwrap();
+    build(&root);
+    assert_ne!(
+        gated_rows,
+        dead(&root),
+        "removing the gate must change them back"
+    );
+    assert_matches_cold(&root);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A one-file edit of an independent module must not re-resolve the other files.
 ///
 /// The cold build and the edit are the same tree the analysis-equivalence
@@ -5897,5 +5944,287 @@ fn the_scan_stat_cache_never_hides_an_edit() {
     let out = build_json(&root);
     assert_eq!(out["files_resolved"].as_u64(), Some(1), "{out}");
     assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A crate with a macro that only forwards to `println!`, a caller that passes
+/// it `stringify!`, and a glob chain through a file whose one item macro is
+/// `thread_local!`. `#![no_std]` and `#![no_implicit_prelude]` in the root
+/// decide both: whether the macro is inert, and whether the `thread_local!`
+/// file publishes through the glob.
+fn write_prelude_crate(root: &std::path::Path, root_attrs: &str) {
+    let src = root.join("src");
+    std::fs::create_dir_all(src.join("p")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        format!(
+            "{root_attrs}macro_rules! say {{\n    ($($t:tt)*) => {{ println!($($t)*) }};\n}}\n\
+             mod elsewhere;\nmod p;\nmod tl;\nmod user;\n\n\
+             pub fn entry() -> u32 {{\n    user::f() + u32::from(p::user())\n}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("tl.rs"),
+        "use std::cell::Cell;\n\nthread_local! {\n    static COUNTER: Cell<u32> = Cell::new(0);\n}\n\n\
+         pub fn helper() -> u32 {\n    COUNTER.with(|c| c.get())\n}\n\n\
+         pub fn other_helper() -> u32 {\n    2\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("user.rs"),
+        "use crate::tl::*;\n\npub fn f() -> u32 {\n    helper() + g()\n}\n\n\
+         fn g() -> u32 {\n    say!(\"x {}\", stringify!(y));\n    local() + other_helper()\n}\n\n\
+         fn local() -> u32 {\n    3\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("elsewhere.rs"),
+        "pub fn from_a() -> u8 {\n    7\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("p.rs"),
+        "mod a;\nmod user;\npub(crate) use self::a::*;\npub(crate) use self::user::*;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("p/a.rs"),
+        "use std::cell::Cell;\nthread_local! {\n    static DEPTH: Cell<u8> = const { Cell::new(0) };\n}\n\
+         pub(crate) fn from_a() -> u8 {\n    DEPTH.with(|d| d.get())\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("p/user.rs"),
+        "use super::*;\npub(crate) fn user() -> u8 {\n    from_a()\n}\n",
+    )
+    .unwrap();
+}
+
+/// `#![no_std]` and `#![no_implicit_prelude]` are one line in the crate root
+/// and change what a bare `stringify!` or `thread_local!` means in every other
+/// file of the crate. An incremental build that re-resolves only the root keeps
+/// the edges the old prelude allowed, or lacks the ones the new prelude allows.
+#[test]
+fn an_edit_of_the_crate_prelude_attributes_reaches_every_file_of_the_crate() {
+    let inert = "src/user.rs::g>src/user.rs::local:Calls";
+    let chained = "src/p/user.rs::user>src/p/a.rs::from_a:Calls";
+    let has =
+        |root: &std::path::Path, edge: &str| graph(root).iter().any(|row| row.starts_with(edge));
+    for (label, attr) in [
+        ("no-std", "#![no_std]\n"),
+        ("no-prelude", "#![no_implicit_prelude]\n"),
+        (
+            "cfg-no-std",
+            "#![cfg_attr(not(feature = \"std\"), no_std)]\n",
+        ),
+    ] {
+        // Gaining the attribute.
+        let root = scratch(&format!("prelude-gain-{label}"));
+        write_prelude_crate(&root, "");
+        build(&root);
+        assert!(
+            has(&root, inert),
+            "{label}: the inert macro leaves `g` readable: {:?}",
+            graph(&root)
+        );
+        assert!(
+            has(&root, chained),
+            "{label}: the glob chain binds: {:?}",
+            graph(&root)
+        );
+        write_prelude_crate(&root, attr);
+        let out = build_json(&root);
+        assert_ne!(
+            out["unchanged"].as_bool(),
+            Some(true),
+            "{label}: the root changed: {out}"
+        );
+        assert!(
+            !has(&root, chained),
+            "{label}: no std prelude, no `thread_local!`: {:?}",
+            graph(&root)
+        );
+        assert_matches_cold(&root);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Losing it.
+        let root = scratch(&format!("prelude-lose-{label}"));
+        write_prelude_crate(&root, attr);
+        build(&root);
+        assert!(!has(&root, chained), "{label}: {:?}", graph(&root));
+        write_prelude_crate(&root, "");
+        build(&root);
+        assert!(has(&root, inert), "{label}: {:?}", graph(&root));
+        assert!(has(&root, chained), "{label}: {:?}", graph(&root));
+        assert_matches_cold(&root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// A `thread_local!` publishes its statics through a glob only from the file
+/// root. Moving one there from an inline module changes no name the file
+/// records, and still puts a namesake in front of every reader of the glob.
+#[test]
+fn a_thread_local_moved_to_the_file_root_reaches_the_readers_of_its_glob() {
+    let nested = "use std::cell::Cell;\nmod inner {\n    use std::cell::Cell;\n    thread_local! {\n        \
+                  pub(crate) static LIMIT: Cell<u8> = const { Cell::new(0) };\n    }\n}\n\
+                  pub(crate) fn from_a() -> u8 {\n    1\n}\n";
+    let at_root = "use std::cell::Cell;\nthread_local! {\n    \
+                   pub(crate) static LIMIT: Cell<u8> = const { Cell::new(0) };\n}\n\
+                   mod inner {\n    use std::cell::Cell;\n}\n\
+                   pub(crate) fn from_a() -> u8 {\n    1\n}\n";
+    let limit = "src/p/user.rs::user>src/p/b.rs::LIMIT:References";
+    let has = |root: &std::path::Path| graph(root).iter().any(|row| row.starts_with(limit));
+    let root = scratch("thread-local-root");
+    write_prelude_crate(&root, "");
+    let p = root.join("src/p");
+    std::fs::write(
+        root.join("src/p.rs"),
+        "mod a;\nmod b;\nmod user;\npub(crate) use self::a::*;\npub(crate) use self::b::*;\n\
+         pub(crate) use self::user::*;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("b.rs"),
+        "pub(crate) const LIMIT: u8 = 3;\npub(crate) fn from_b() -> u8 {\n    2\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("user.rs"),
+        "use super::*;\npub(crate) fn user() -> u8 {\n    from_a() + from_b() + LIMIT\n}\n",
+    )
+    .unwrap();
+    std::fs::write(p.join("a.rs"), nested).unwrap();
+    build(&root);
+    assert!(has(&root), "`LIMIT` is `b`'s alone: {:?}", graph(&root));
+
+    std::fs::write(p.join("a.rs"), at_root).unwrap();
+    build(&root);
+    assert!(!has(&root), "`a` now holds a namesake: {:?}", graph(&root));
+    assert_matches_cold(&root);
+
+    std::fs::write(p.join("a.rs"), nested).unwrap();
+    build(&root);
+    assert!(has(&root), "and no longer does: {:?}", graph(&root));
+    assert_matches_cold(&root);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A workspace whose member `pk/a` has its `package.json` behind an ignore
+/// rule: discovery never admits the file, the manifest pass reads it anyway.
+fn write_ignored_member_workspace(root: &std::path::Path, member_manifest: &str) {
+    std::fs::create_dir_all(root.join("pk/a/src")).unwrap();
+    std::fs::create_dir_all(root.join("pk/b/src")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        "{\"name\":\"root\",\"private\":true,\"workspaces\":[\"pk/*\"]}",
+    )
+    .unwrap();
+    std::fs::write(root.join(".gitignore"), "pk/a/package.json\n").unwrap();
+    std::fs::write(root.join("pk/a/package.json"), member_manifest).unwrap();
+    for file in ["i", "j", "sub_i", "sub_j"] {
+        std::fs::write(
+            root.join(format!("pk/a/src/{file}.ts")),
+            "export function fa() { return 1; }\nexport function fs() { return 2; }\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.join("pk/b/package.json"),
+        "{\"name\":\"@x/b\",\"main\":\"src/i.ts\",\"dependencies\":{\"@x/a\":\"*\"}}",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pk/b/src/i.ts"),
+        "import { fa } from \"@x/a\";\nimport { fs } from \"@x/a/sub\";\n\
+         export function fb() { return fa() + fs(); }\n",
+    )
+    .unwrap();
+    if !root.join(".git").exists() {
+        let init = Command::new("git")
+            .args(["init", "-q", "."])
+            .current_dir(root)
+            .output()
+            .expect("git init");
+        assert!(init.status.success(), "git init failed");
+    }
+}
+
+/// No file hash covers a manifest discovery never admits, and the package
+/// fingerprint holds a member's name and directory, not its entry points. An
+/// edit of `main` or of an `exports` target in such a manifest must still stop
+/// the build from answering "unchanged" over edges bound through the old one.
+#[test]
+fn an_edit_of_an_ignored_member_manifest_is_not_an_unchanged_tree() {
+    let manifest = |main: &str, sub: &str| {
+        format!(
+            "{{\"name\":\"@x/a\",\"exports\":{{\".\":\"./src/{main}.ts\",\"./sub\":\"./src/{sub}.ts\"}}}}"
+        )
+    };
+    let calls = |root: &std::path::Path| -> Vec<String> {
+        graph(root)
+            .into_iter()
+            .filter(|row| row.starts_with("pk/b/src/i.ts::fb>") && row.contains(":Calls:"))
+            .collect()
+    };
+    let root = scratch("ignored-member");
+    write_ignored_member_workspace(&root, &manifest("i", "sub_i"));
+    build(&root);
+    let first = calls(&root);
+    assert!(
+        first.iter().any(|row| row.contains(">pk/a/src/i.ts::fa:"))
+            && first
+                .iter()
+                .any(|row| row.contains(">pk/a/src/sub_i.ts::fs:")),
+        "the ignored member's manifest links its entry points: {first:?}"
+    );
+    let again = build_json(&root);
+    assert_eq!(
+        again["unchanged"].as_bool(),
+        Some(true),
+        "an untouched tree with an ignored member is still unchanged: {again}"
+    );
+
+    // The package entry point.
+    std::fs::write(root.join("pk/a/package.json"), manifest("j", "sub_i")).unwrap();
+    let out = build_json(&root);
+    assert_ne!(
+        out["unchanged"].as_bool(),
+        Some(true),
+        "`main` moved: {out}"
+    );
+    let moved = calls(&root);
+    assert!(
+        moved.iter().any(|row| row.contains(">pk/a/src/j.ts::fa:")),
+        "the call follows the new entry point: {moved:?}"
+    );
+    let settled = build_json(&root);
+    assert_eq!(settled["unchanged"].as_bool(), Some(true), "{settled}");
+    assert_matches_cold(&root);
+
+    // An `exports` subpath target.
+    std::fs::write(root.join("pk/a/package.json"), manifest("j", "sub_j")).unwrap();
+    let out = build_json(&root);
+    assert_ne!(
+        out["unchanged"].as_bool(),
+        Some(true),
+        "a subpath moved: {out}"
+    );
+    let moved = calls(&root);
+    assert!(
+        moved
+            .iter()
+            .any(|row| row.contains(">pk/a/src/sub_j.ts::fs:")),
+        "the call follows the new subpath target: {moved:?}"
+    );
+    assert_matches_cold(&root);
+
     let _ = std::fs::remove_dir_all(&root);
 }

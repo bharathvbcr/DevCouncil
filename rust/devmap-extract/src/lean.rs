@@ -572,6 +572,7 @@ pub fn analyze_lean_tcb(source: &str) -> LeanTcbReport {
                 alias: None,
                 span: to_model_span(imp.span),
                 path_load: None,
+                test_scoped: false,
             })
             .collect(),
         declarations: raw
@@ -727,6 +728,7 @@ pub fn analyze_lean_tcb_with_kernel(
                 alias: None,
                 span: to_model_span(imp.span),
                 path_load: None,
+                test_scoped: false,
             })
             .collect(),
         declarations: raw

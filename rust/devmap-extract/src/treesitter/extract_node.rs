@@ -147,6 +147,26 @@ pub(super) fn extract_node(
                     });
                 }
             }
+            // `self.type: types.ParamType = ..` declares the field's type, as a
+            // class-body annotation does. Recorded as a slot under the written
+            // name; the names inside it are referenced by their own nodes.
+            "assignment" => {
+                if let Some((field, written)) = python_self_field_annotation(node, source) {
+                    references.push(ExtractedReference {
+                        name: written,
+                        kind: ReferenceKind::Type,
+                        span: node_span(node),
+                        enclosing_symbol: enclosing_callable_qualified(
+                            node,
+                            source,
+                            file_symbol_name,
+                        ),
+                        assigned_to: Some(field),
+                        receiver_expr: None,
+                        access_mode: None,
+                    });
+                }
+            }
             "class_definition" => {
                 if let Some(n) = get_child_text(node, "name", source) {
                     symbols.push(ExtractedSymbol {
@@ -198,6 +218,7 @@ pub(super) fn extract_node(
                         alias,
                         span: span.clone(),
                         path_load: None,
+                        test_scoped: false,
                     });
                 }
             }
@@ -224,6 +245,7 @@ pub(super) fn extract_node(
                     alias: wildcard.then(|| "*".to_string()),
                     span,
                     path_load: None,
+                    test_scoped: false,
                 });
             }
             "call" => {
@@ -1019,6 +1041,7 @@ pub(super) fn extract_node(
                         alias,
                         span,
                         path_load: None,
+                        test_scoped: false,
                     });
                 }
             }
@@ -1241,6 +1264,7 @@ pub(super) fn extract_node(
                                             alias,
                                             span: span.clone(),
                                             path_load: None,
+                                            test_scoped: false,
                                         });
                                     }
                                 }
@@ -1423,6 +1447,15 @@ pub(super) fn extract_node(
                                 .map(|reason| (WiringKind::StructuralExempt, reason.to_string()))
                         })
                         .or_else(|| {
+                            rust_item_is_waived_outside_tests(node, source).then(|| {
+                                (
+                                    WiringKind::StructuralExempt,
+                                    "Rust test helper — dead_code allowed outside tests by its author"
+                                        .to_string(),
+                                )
+                            })
+                        })
+                        .or_else(|| {
                             (owner.is_none()
                                 && n == "main"
                                 && crate::wiring::rust_path_declares_main(file_symbol_name))
@@ -1484,18 +1517,48 @@ pub(super) fn extract_node(
                         access_mode: None,
                     });
                 }
-                for (callee_name, receiver_expr) in rust_macro_calls(node, source, file_symbol_name)
-                    .into_iter()
-                    .map(|(callee_name, receiver_expr)| {
-                        // A call written inside a macro argument — which is
-                        // where `assert_eq!(super::helper(1), 2)` puts most of
-                        // a test module's calls — reaches here instead of the
-                        // `call_expression` arm, and needs the same absorption.
-                        // The nesting is read from the macro invocation, whose
-                        // ancestors are the real tree; the re-parsed token tree
-                        // inside it has none.
-                        (callee_name, rust_absorb_inline_super(node, receiver_expr))
-                    })
+                for capture_name in rust_format_string_captures(node, source) {
+                    // `{name}` reads whatever `name` is in scope, and a local
+                    // or a parameter hides an item of that name.
+                    if name_is_shadowed_by_local(node, source, &capture_name, None) {
+                        continue;
+                    }
+                    references.push(ExtractedReference {
+                        name: capture_name,
+                        kind: ReferenceKind::Name,
+                        span: span.clone(),
+                        enclosing_symbol: caller.clone(),
+                        assigned_to: None,
+                        receiver_expr: None,
+                        access_mode: Some(AccessMode::Read),
+                    });
+                }
+                let macro_uses = rust_macro_uses(node, source);
+                for (field_name, receiver_expr) in macro_uses.field_reads {
+                    references.push(ExtractedReference {
+                        name: field_name,
+                        kind: ReferenceKind::Name,
+                        span: span.clone(),
+                        enclosing_symbol: caller.clone(),
+                        assigned_to: None,
+                        receiver_expr: rust_absorb_inline_super(node, Some(receiver_expr)),
+                        access_mode: Some(AccessMode::Read),
+                    });
+                }
+                for (callee_name, receiver_expr) in
+                    macro_uses
+                        .calls
+                        .into_iter()
+                        .map(|(callee_name, receiver_expr)| {
+                            // A call written inside a macro argument — which is
+                            // where `assert_eq!(super::helper(1), 2)` puts most of
+                            // a test module's calls — reaches here instead of the
+                            // `call_expression` arm, and needs the same absorption.
+                            // The nesting is read from the macro invocation, whose
+                            // ancestors are the real tree; the re-parsed token tree
+                            // inside it has none.
+                            (callee_name, rust_absorb_inline_super(node, receiver_expr))
+                        })
                 {
                     references.push(extracted_reference(
                         node,
@@ -1665,6 +1728,36 @@ pub(super) fn extract_node(
             }
             "attribute_item" => {
                 rust_attribute_callback_refs(node, source, file_symbol_name, references);
+            }
+            // `let S { a, .. } = s` and `E::V { a, .. } => ..` read the fields
+            // they name, whatever the value they match is called. The written
+            // path is the receiver: it is the one thing here that says whose
+            // field `a` is.
+            "struct_pattern" => {
+                if let Some(type_path) = get_child_text(node, "type", source) {
+                    let caller = enclosing_callable_qualified(node, source, file_symbol_name);
+                    let receiver_expr = rust_absorb_inline_super(node, Some(type_path));
+                    let mut cursor = node.walk();
+                    for field in node
+                        .named_children(&mut cursor)
+                        .filter(|child| child.kind() == "field_pattern")
+                        .filter_map(|child| child.child_by_field_name("name"))
+                    {
+                        let name = get_node_text(field, source);
+                        if !is_user_ident(&name) {
+                            continue;
+                        }
+                        references.push(ExtractedReference {
+                            name,
+                            kind: ReferenceKind::Name,
+                            span: node_span(field),
+                            enclosing_symbol: caller.clone(),
+                            assigned_to: None,
+                            receiver_expr: receiver_expr.clone(),
+                            access_mode: Some(AccessMode::Read),
+                        });
+                    }
+                }
             }
             "call_expression" => {
                 if let Some(f) = node.child_by_field_name("function") {
@@ -2054,6 +2147,7 @@ pub(super) fn extract_node(
                         alias,
                         span,
                         path_load: None,
+                        test_scoped: false,
                     });
                 }
             }

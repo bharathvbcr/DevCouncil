@@ -14,6 +14,7 @@ use crate::model::{
     ExtractedSymbol, JavaAnonymousSubclass, JavaCtorTypeSpan, JavaFacts, JavaQualifiedType,
     JavaTypeParam, MAX_JAVA_FACTS_PER_FILE,
 };
+use crate::node_fast::NodeExt;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 

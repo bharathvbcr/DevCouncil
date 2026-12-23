@@ -17,6 +17,7 @@ mod entry_names;
 #[cfg(feature = "parse")]
 pub mod embedded;
 pub mod fallback;
+pub mod framework_registry;
 pub mod frameworks;
 pub mod gofacts;
 pub mod gomod;
@@ -75,6 +76,8 @@ pub use dc_proc as subprocess;
 pub use git_metadata::{git_metadata, GitMetadata};
 // Needs the grammars: a notebook's cells are reconstructed and then handed to
 // the real extractor, so this module is only meaningful with `parse` on.
+#[cfg(feature = "parse")]
+mod node_fast;
 #[cfg(feature = "parse")]
 pub mod notebook;
 #[cfg(feature = "parse")]

@@ -29,6 +29,7 @@
 //!   `(callee, receiver)` pair.
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
+use crate::node_fast::NodeExt;
 use crate::treesitter::{get_child_text, node_span, split_call_target};
 use tree_sitter::Node;
 
@@ -118,7 +119,7 @@ fn lua_call_target(target: Node, source: &str) -> Option<(String, Option<String>
 
 fn lua_indexed_target(
     target: Node,
-    name_field: &str,
+    name_field: &'static str,
     source: &str,
 ) -> Option<(String, Option<String>)> {
     let name_node = target.child_by_field_name(name_field)?;

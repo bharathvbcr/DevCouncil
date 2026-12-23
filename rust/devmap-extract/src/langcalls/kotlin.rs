@@ -48,6 +48,7 @@ use crate::model::{
     ReceiverChain, ReceiverChainStep, ReceiverChainStepKind, ReferenceKind, ScopeReceiver,
     SymbolKind, TextRange,
 };
+use crate::node_fast::NodeExt;
 use crate::treesitter::is_anonymous_callable;
 use tree_sitter::Node;
 

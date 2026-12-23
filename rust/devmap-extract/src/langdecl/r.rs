@@ -16,6 +16,7 @@
 //! it would freeze the defect into the parity contract, and the golden is not
 //! one of the five fixtures the parity harness compares.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::SymbolKind;

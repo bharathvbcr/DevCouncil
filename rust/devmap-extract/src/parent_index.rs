@@ -12,7 +12,10 @@ use std::rc::Rc;
 use std::time::Instant;
 use tree_sitter::{ffi, Node};
 
-const MAX_LINKS: usize = 131_072;
+/// Nodes one index covers. A file's source is capped at 1 MiB, and real code
+/// parses to a node for every two or three bytes, so this covers every file the
+/// extractor admits except a file of bare punctuation.
+const MAX_LINKS: usize = 1 << 19;
 const MAX_ACTIVE_TREES: usize = 8;
 
 /// Fast non-cryptographic hasher for tree-sitter `Node::id()` arena pointers
@@ -53,20 +56,51 @@ pub(crate) type NodeIdBuildHasher = BuildHasherDefault<NodeIdHasher>;
 struct Frame {
     owner: Rc<()>,
     tree: *const ffi::TSTree,
-    links: HashMap<usize, Links, NodeIdBuildHasher>,
+    /// The walked nodes in pre-order.
+    nodes: Vec<Links>,
+    /// `Node::id()` to a position in `nodes`.
+    positions: HashMap<usize, u32, NodeIdBuildHasher>,
+    scopes: Option<ScopeMemo>,
 }
 
-/// One node's parent and previous sibling, as the cursor walk saw them.
+/// [`Links`] position meaning "no such node".
+const NONE: u32 = u32::MAX;
+
+/// One node, with its parent and previous sibling as the cursor walk saw them.
 ///
 /// `Node::prev_sibling()` is rebuilt from the parent the same way `parent()`
 /// is from the root, and its cost grows with the sibling run it steps through:
 /// walking back over 12,000 consecutive `//` lines to reach an item's
 /// attributes took 2.4 s, and 6,000 lines 0.6 s. The walk already passes every
 /// sibling in order, so it records the link for free.
+///
+/// The links are positions rather than nodes, and the tree pointer every node
+/// of a frame shares is left out: 32 bytes a node, so indexing the largest
+/// admissible file costs less than an eighth of it did when each link was a
+/// whole `TSNode`.
 #[derive(Clone, Copy)]
 struct Links {
-    parent: Option<ffi::TSNode>,
-    prev_sibling: Option<ffi::TSNode>,
+    context: [u32; 4],
+    id: *const std::ffi::c_void,
+    parent: u32,
+    prev_sibling: u32,
+}
+
+/// What the climb from one ancestor answers for the callable holding it.
+#[derive(Clone)]
+pub(crate) struct Scope {
+    /// The ancestor itself names the callable, rather than one further up.
+    pub(crate) names_callable: bool,
+    /// The qualified name of the innermost callable at or above the ancestor.
+    pub(crate) qualified: Option<Rc<str>>,
+}
+
+/// [`Scope`] per ancestor, for one reading of the frame's tree. Held here so
+/// that it is dropped with the tree its node ids come from.
+struct ScopeMemo {
+    source: *const str,
+    file_symbol_name: String,
+    scopes: HashMap<usize, Scope, NodeIdBuildHasher>,
 }
 
 thread_local! {
@@ -89,48 +123,56 @@ impl<'tree> ParentIndex<'tree> {
         if FRAMES.with(|frames| frames.borrow().len() >= MAX_ACTIVE_TREES) {
             return guard;
         }
-        let mut links = HashMap::with_capacity_and_hasher(
-            root.descendant_count().min(MAX_LINKS),
-            NodeIdBuildHasher::default(),
-        );
-        let mut ancestors = Vec::new();
+        let expected = root.descendant_count().min(MAX_LINKS);
+        let mut nodes: Vec<Links> = Vec::with_capacity(expected);
+        let mut positions =
+            HashMap::with_capacity_and_hasher(expected, NodeIdBuildHasher::default());
+        let mut ancestors: Vec<u32> = Vec::new();
         // The sibling the cursor left to reach the node it is on now.
-        let mut prev_sibling = None;
+        let mut prev_sibling = NONE;
         let mut cursor = root.walk();
         'walk: loop {
-            if links.len() >= MAX_LINKS || (links.len() % 256 == 0 && Instant::now() >= deadline) {
+            if nodes.len() >= MAX_LINKS
+                || (nodes.len().is_multiple_of(256) && Instant::now() >= deadline)
+            {
                 break;
             }
-            let node = cursor.node();
-            links.insert(
-                node.id(),
-                Links {
-                    parent: ancestors.last().copied(),
-                    prev_sibling,
-                },
-            );
+            let raw = cursor.node().into_raw();
+            let mut position = nodes.len() as u32;
+            positions.insert(raw.id as usize, position);
+            nodes.push(Links {
+                context: raw.context,
+                id: raw.id,
+                parent: ancestors.last().copied().unwrap_or(NONE),
+                prev_sibling,
+            });
             if cursor.goto_first_child() {
-                ancestors.push(node.into_raw());
-                prev_sibling = None;
+                ancestors.push(position);
+                prev_sibling = NONE;
                 continue;
             }
             loop {
-                let left = cursor.node();
                 if cursor.goto_next_sibling() {
-                    prev_sibling = Some(left.into_raw());
+                    prev_sibling = position;
                     break;
                 }
                 if !cursor.goto_parent() {
                     break 'walk;
                 }
-                ancestors.pop();
+                // The cursor is on the node whose children just ran out.
+                match ancestors.pop() {
+                    Some(parent) => position = parent,
+                    None => break 'walk,
+                }
             }
         }
         FRAMES.with(|frames| {
             frames.borrow_mut().push(Frame {
                 owner: guard.owner.clone(),
                 tree: root.into_raw().tree,
-                links,
+                nodes,
+                positions,
+                scopes: None,
             })
         });
         guard
@@ -190,30 +232,82 @@ pub(crate) fn prev_named_sibling_of(node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
-fn cached_link(
-    node: Node<'_>,
-    pick: impl Fn(&Links) -> Option<ffi::TSNode>,
-) -> Option<Option<Node<'_>>> {
+fn cached_link(node: Node<'_>, pick: impl Fn(&Links) -> u32) -> Option<Option<Node<'_>>> {
     let tree = node.into_raw().tree;
-    FRAMES.with(|frames| {
-        let frames = frames.borrow();
-        let frame = match frames.last() {
-            Some(top) if top.tree == tree => top,
-            Some(_) => frames.iter().rev().skip(1).find(|f| f.tree == tree)?,
-            None => return None,
-        };
-        let links = frame.links.get(&node.id())?;
-        Some(pick(links).map(|raw| {
+    with_frame(tree, |frame| {
+        let links = &frame.nodes[*frame.positions.get(&node.id())? as usize];
+        // `NONE` is past every position, so it reads back as no node.
+        let linked = frame.nodes.get(pick(links) as usize);
+        Some(linked.map(|linked| {
             // SAFETY: entries come only from live cursor Nodes. A guard
             // borrows their immutable Tree and removes them before that
             // borrow ends. The checked tree identity matches the input
-            // Node, so the returned Node may use the input's lifetime.
-            // No pointer cast, transmute, or fabricated TSNode is used.
-            debug_assert_eq!(raw.tree, tree);
-            debug_assert!(!raw.id.is_null());
-            unsafe { Node::from_raw(raw) }
+            // Node, so the returned Node may use the input's lifetime. The
+            // fields are the ones that Node had: `tree` is the frame's own.
+            debug_assert!(!linked.id.is_null());
+            unsafe {
+                Node::from_raw(ffi::TSNode {
+                    context: linked.context,
+                    id: linked.id,
+                    tree,
+                })
+            }
         }))
     })
+}
+
+/// Run `read` on the innermost live frame of `tree`, if there is one.
+fn with_frame<R>(
+    tree: *const ffi::TSTree,
+    read: impl FnOnce(&mut Frame) -> Option<R>,
+) -> Option<R> {
+    FRAMES.with(|frames| {
+        let mut frames = frames.borrow_mut();
+        let frame = frames.iter_mut().rev().find(|frame| frame.tree == tree)?;
+        read(frame)
+    })
+}
+
+/// The remembered [`Scope`] of `ancestor`, if this tree's frame holds one for
+/// the same source text and file name.
+pub(crate) fn scope(ancestor: Node<'_>, source: &str, file_symbol_name: &str) -> Option<Scope> {
+    with_frame(ancestor.into_raw().tree, |frame| {
+        let memo = frame.scopes.as_ref()?;
+        if !memo.reads(source, file_symbol_name) {
+            return None;
+        }
+        memo.scopes.get(&ancestor.id()).cloned()
+    })
+}
+
+/// Remember `scope` for `ancestor` until its tree is dropped. The first reading
+/// of a tree is the one kept: a caller asking under another file name (the
+/// scope lookups that pass an empty one) is answered by climbing.
+pub(crate) fn remember_scope(
+    ancestor: Node<'_>,
+    source: &str,
+    file_symbol_name: &str,
+    scope: Scope,
+) {
+    with_frame(ancestor.into_raw().tree, |frame| {
+        let memo = frame.scopes.get_or_insert_with(|| ScopeMemo {
+            source: std::ptr::from_ref(source),
+            file_symbol_name: file_symbol_name.to_string(),
+            scopes: HashMap::default(),
+        });
+        if memo.reads(source, file_symbol_name) {
+            memo.scopes.insert(ancestor.id(), scope);
+        }
+        Some(())
+    });
+}
+
+impl ScopeMemo {
+    /// The source is compared by address and length: it is borrowed for as long
+    /// as its tree is being read, so the address is its identity.
+    fn reads(&self, source: &str, file_symbol_name: &str) -> bool {
+        std::ptr::eq(self.source, source) && self.file_symbol_name == file_symbol_name
+    }
 }
 
 #[cfg(test)]
@@ -361,7 +455,7 @@ mod tests {
         let tree = tree(&";".repeat(MAX_LINKS + 128));
         let root = tree.root_node();
         let guard = ParentIndex::new(root, Instant::now() + Duration::from_secs(5));
-        FRAMES.with(|frames| assert_eq!(frames.borrow().last().unwrap().links.len(), MAX_LINKS));
+        FRAMES.with(|frames| assert_eq!(frames.borrow().last().unwrap().nodes.len(), MAX_LINKS));
         let last = root.child((root.child_count() - 1) as u32).unwrap();
         assert!(
             parent(last).is_none(),

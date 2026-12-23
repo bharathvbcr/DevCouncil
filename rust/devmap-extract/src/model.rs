@@ -1008,6 +1008,10 @@ pub const SWIFT_PROPERTY_REQUIREMENT: &str = "property requirement";
 /// synthesis are not flagged as dead.
 pub const RUST_DERIVED_FIELD: &str = "rust derived field";
 /// See [`RUST_DERIVED_FIELD`].
+pub const RUST_REPR_C_FIELD: &str = "rust repr(C) field";
+/// See [`RUST_DERIVED_FIELD`].
+pub const RUST_SERDE_FIELD: &str = "rust serde field";
+/// See [`RUST_DERIVED_FIELD`].
 pub const GO_TAGGED_FIELD: &str = "go tagged field";
 /// See [`RUST_DERIVED_FIELD`].
 pub const GO_EMBEDDED_FIELD: &str = "go embedded field";
@@ -1110,6 +1114,12 @@ pub struct ExtractedImport {
     /// can only be decided where the whole corpus is in hand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_load: Option<PathLoad>,
+    /// A Rust `mod name;` that only a test build compiles: the declaration, or
+    /// a module around it, is under `#[cfg(test)]`. The file it mounts is then a
+    /// test file, which that file's own text does not say. `false` for every
+    /// other import.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub test_scoped: bool,
 }
 
 /// Where a path-loaded Python module's handle lives, and what its path is
@@ -1576,9 +1586,14 @@ pub const JS_LITERAL_SLOT: &str = ".<js_literal>";
 /// and indexed elements resolve to `T`.
 pub const JS_ELEMENT_SLOT: &str = ".<js_element>";
 
+/// The receiver-typing slot a Python `self.<field>: T` files its written type
+/// under: `self.<field>.<py_field_type>`. The names inside `T` have references
+/// of their own.
+pub const PYTHON_FIELD_TYPE_SLOT: &str = ".<py_field_type>";
+
 /// Whether a reference is one of the receiver-typing slots filed for
 /// receiver typing (`RUST_HELD_BY`, `RUST_UPGRADE_SLOT`, `JS_BUILTIN_SLOT`,
-/// `JS_LITERAL_SLOT`, `JS_ELEMENT_SLOT`) rather than a use of a type. Such a
+/// `JS_LITERAL_SLOT`, `JS_ELEMENT_SLOT`, `PYTHON_FIELD_TYPE_SLOT`) rather than a use of a type. Such a
 /// reference is a fact the resolver indexes for typing receivers: a reader
 /// counting uses must skip the slot.
 pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
@@ -1590,6 +1605,7 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
                 || slot.ends_with(JS_BUILTIN_SLOT)
                 || slot.ends_with(JS_LITERAL_SLOT)
                 || slot.ends_with(JS_ELEMENT_SLOT)
+                || slot.ends_with(PYTHON_FIELD_TYPE_SLOT)
         })
 }
 
@@ -2340,6 +2356,29 @@ pub struct RustMacroCall {
     /// all it declares. Empty for every other macro.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declares: Vec<String>,
+    /// `Some` when the invocation's own tokens hold nothing that could declare
+    /// a name whatever the macro does with them (see [`RustInertMacro`]); the
+    /// list is the macros invoked among those tokens. `None` otherwise, and for
+    /// a payload written before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain_arguments: Option<Vec<String>>,
+}
+
+/// A `macro_rules!` definition that cannot declare a name in the scope of its
+/// invocation by itself: none of its tokens is a keyword that opens an item, a
+/// `use`, an `extern crate` or a `let`, and every macro it invokes is written
+/// as a bare name, listed in `invokes`. What such a macro expands to can still
+/// declare a name through the tokens it is handed
+/// ([`RustMacroCall::plain_arguments`]) or through a macro it invokes, so a
+/// reader checks those too.
+///
+/// A name with two definitions in one file is listed only when both qualify,
+/// with the union of what they invoke.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustInertMacro {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invokes: Vec<String>,
 }
 
 /// An attribute macro (anything but a known inert built-in) written on an item
@@ -2393,6 +2432,11 @@ pub struct RustMacroFacts {
     pub facts_version: u32,
     pub calls: Vec<RustMacroCall>,
     pub defined: Vec<String>,
+    /// The definitions among `defined` that declare nothing by themselves.
+    /// Absent from a payload written before it was recorded, which reads as
+    /// "none known": the cautious direction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inert: Vec<RustInertMacro>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attrs: Vec<RustAttrMacro>,
     /// A `#[macro_use]` sits on something this file cannot account for: not an
@@ -4332,6 +4376,7 @@ impl Extraction {
     /// allocations immediately.
     pub fn into_liveness_projection(self) -> Self {
         let is_go = self.language == "go";
+        let is_rust = self.language == "rust";
         let is_c_family = matches!(self.language.as_str(), "c" | "cpp" | "objc" | "cuda");
         let symbols = self
             .symbols
@@ -4348,12 +4393,16 @@ impl Extraction {
             .imports
             .into_iter()
             .map(|mut imp| {
-                imp.raw_import = String::new();
+                // Which files a crate mounts, and as what, is read from the
+                // `mod` declarations.
+                if !(is_rust && rust_mod_declaration_name(&imp.raw_import).is_some()) {
+                    imp.raw_import = String::new();
+                }
                 imp.path_load = None;
                 imp
             })
             .collect();
-        let exports = if is_c_family {
+        let exports = if is_c_family || is_rust {
             self.exports
         } else {
             Vec::new()
@@ -4798,6 +4847,7 @@ mod gate_and_binding_tests {
                 end_byte: 0,
             },
             path_load: None,
+            test_scoped: false,
         };
 
         let import = ExtractedImport {

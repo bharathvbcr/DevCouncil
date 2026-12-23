@@ -13,6 +13,7 @@
 //! `App.swift::Person` and `Main.kt::Runner`, both of which then became
 //! dead-code candidates on no evidence about themselves at all.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::{SymbolKind, WiringKind};

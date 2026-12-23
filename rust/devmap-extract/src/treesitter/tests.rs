@@ -1606,6 +1606,59 @@ fn macro_bodies_unwrap_every_delimiter_and_skip_callless_ones() {
     }
 }
 
+/// A body with a field read and no call is probed too: `row.p95` in
+/// `println!("{}", row.p95)` is the only read some fields have.
+#[test]
+fn a_macro_body_that_only_reads_a_field_is_unwrapped() {
+    assert_eq!(macro_token_body("(row.p95)").as_deref(), Some("row.p95"));
+    assert_eq!(macro_token_body("(1.5, 0..n)"), None, "no member is named");
+}
+
+/// The field reads of a macro body, from the grammar where the body parses and
+/// from its tokens where it does not. A chain with an unknown root yields
+/// nothing: `f(x).a.b` must not read `b` on something called `a`.
+#[test]
+fn macro_field_reads_keep_the_receiver_they_are_written_with() {
+    let reads = |body: &str| -> Vec<(String, String)> {
+        let extraction = extract_treesitter(
+            "src/lib.rs",
+            "rust",
+            &format!("fn f() {{ probe!{body}; }}\n"),
+        );
+        extraction
+            .references
+            .into_iter()
+            .filter(|reference| reference.kind == ReferenceKind::Name)
+            .filter_map(|reference| Some((reference.receiver_expr?, reference.name)))
+            .collect()
+    };
+    let pairs = |expected: &[(&str, &str)]| -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(receiver, name)| (receiver.to_string(), name.to_string()))
+            .collect()
+    };
+    assert_eq!(reads("(row.p95, row.size())"), pairs(&[("row", "p95")]));
+    // `=>` and `"k": v` are not argument lists, so these go through the scan.
+    assert_eq!(
+        reads("({ \"a\": turn.system, \"b\": s.inner.leaf })"),
+        pairs(&[("s", "inner"), ("s.inner", "leaf"), ("turn", "system")])
+    );
+    for unknown_root in [
+        "({ \"a\": f(x).inner.leaf })",
+        "({ \"a\": x[0].inner.leaf })",
+        "({ \"a\": x.0.leaf })",
+        "({ \"a\": x.await.leaf })",
+        "({ \"a\": m::X.leaf })",
+        "({ \"a\": r#\"row.p95\"# })",
+        "({ \"a\": \"row.p95\" /* row.p95 */ })",
+        "({ \"a\": row.p95() })",
+        "({ \"a\": lo..hi.0 })",
+    ] {
+        assert_eq!(reads(unknown_root), pairs(&[]), "{unknown_root}");
+    }
+}
+
 /// Nested macros are followed to a bounded depth, and the bound holds.
 ///
 /// The depth comparison was mutable in every direction and the `depth + 1`

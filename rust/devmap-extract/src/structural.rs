@@ -14,6 +14,7 @@
 use crate::model::{
     FactoryLocalInit, StructuralProperty, StructuralShapeFact, StructuralValueExpr,
 };
+use crate::node_fast::NodeExt;
 use crate::treesitter::{is_module_level, push_named_children, walk_deadline_passed};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use tree_sitter::Node;

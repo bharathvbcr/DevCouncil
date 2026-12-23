@@ -47,6 +47,7 @@
 //! dead-code and containment can see, and calls made *inside* its body are
 //! attributed to it rather than to the file.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::SymbolKind;

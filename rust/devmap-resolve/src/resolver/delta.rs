@@ -187,7 +187,31 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
                 1u8.hash(&mut h);
                 m.facts_version.hash(&mut h);
                 m.defined.fingerprint(&mut h);
+                // `RustFileScope::root_macro_statics`, which globs of the file
+                // read from other files.
+                // Only an invocation at the file root publishes, so one that
+                // moves between the root and an inline module or a block changes
+                // the set without changing a name.
+                for call in m.calls.iter().filter(|call| !call.declares.is_empty()) {
+                    let nested = facts
+                        .scopes
+                        .iter()
+                        .any(|span| span.start <= call.start && call.start < span.end);
+                    nested.hash(&mut h);
+                    call.declares.fingerprint(&mut h);
+                }
+                m.inert.len().hash(&mut h);
+                for inert in &m.inert {
+                    inert.name.fingerprint(&mut h);
+                    inert.invokes.fingerprint(&mut h);
+                }
                 m.macro_use.hash(&mut h);
+                // Crate-wide through `RustCrateMacros`: which prelude macros a
+                // bare name can mean, so whether a crate macro that invokes one
+                // is inert and whether a `thread_local!` file is an opaque glob
+                // publisher - in files this one never names.
+                m.no_std.hash(&mut h);
+                m.no_implicit_prelude.hash(&mut h);
                 m.macro_use_mods.fingerprint(&mut h);
                 m.extern_crates.len().hash(&mut h);
                 for ec in &m.extern_crates {

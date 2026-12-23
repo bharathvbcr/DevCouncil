@@ -418,3 +418,70 @@ fn an_sdk_type_is_external_unless_the_file_can_name_a_repository_namesake() {
         assert!(!found.contains(&sdk), "{what}: {found:?}");
     }
 }
+
+// ------------------------------------------- methods on arrays and type members
+
+const COMMANDS: &str = "protocol Cmd { func one() }\nstruct Name {}\n\
+extension BidirectionalCollection where Element == Cmd.Type {\n func helpNames() -> [Name] { [] }\n func contains(_ n: Name) -> Bool { false }\n}\n\
+extension Array { func twice() {} }\nextension Sequence { func twice() {} }\n";
+
+#[test]
+fn an_array_receiver_reaches_the_one_extension_that_declares_the_method() {
+    let r = resolve(&[
+        ("a.swift", COMMANDS),
+        (
+            "b.swift",
+            "struct Help: Cmd { func one() {} }\nstruct P {\n\
+             func param(_ cs: [Cmd.Type]) { _ = cs.helpNames() }\n\
+             func literal() { _ = [Help.self].helpNames() }\n\
+             func dict(_ cs: [String: Cmd]) { cs.helpNames() }\n\
+             func std(_ cs: [Cmd.Type], _ n: Name) { _ = cs.contains(n) }\n\
+             func two(_ cs: [Cmd]) { cs.twice() }\n\
+             func element(_ cs: [Cmd]) { cs.one() }\n}\n",
+        ),
+    ]);
+    for caller in ["param", "literal"] {
+        let u = uses(&r, caller);
+        assert!(
+            has(&u, "BidirectionalCollection.helpNames"),
+            "{caller}: {u:?}"
+        );
+    }
+    // A dictionary is no array, `contains` is the standard library's, two
+    // extensions declare `twice`, and an array is not its element.
+    for (caller, member) in [
+        ("dict", ".helpNames"),
+        ("std", ".contains"),
+        ("two", ".twice"),
+        ("element", ".one"),
+    ] {
+        let u = uses(&r, caller);
+        assert!(!has(&u, member), "{caller}: {u:?}");
+    }
+}
+
+#[test]
+fn a_static_member_of_another_files_type_types_its_receiver() {
+    let lock = "class Mutex<T> {\n init(_ v: T) {}\n func withLock() {}\n}\nclass Other { func withLock() {} }\n";
+    let shell = "struct Shell {\n static let requesting = Mutex<Int?>(nil)\n static let count: Int = 0\n}\n";
+    let use_ = "struct P {\n func run() { Shell.requesting.withLock() }\n func none() { Shell.count.withLock() }\n}\n";
+    let r = resolve(&[("l.swift", lock), ("s.swift", shell), ("u.swift", use_)]);
+    let u = uses(&r, "run");
+    assert!(
+        has(&u, "Mutex.withLock") && !has(&u, "Other.withLock"),
+        "{u:?}"
+    );
+    assert!(!has(&uses(&r, "none"), ".withLock"));
+
+    // Two `Shell`s: which one is meant is not known.
+    let r = resolve(&[
+        ("l.swift", lock),
+        ("s.swift", shell),
+        (
+            "t.swift",
+            "struct Shell { static let requesting = Other() }\n",
+        ),
+        ("u.swift", use_),
+    ]);
+    assert!(!has(&uses(&r, "run"), ".withLock"));
+}

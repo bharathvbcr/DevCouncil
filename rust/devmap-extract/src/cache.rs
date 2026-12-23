@@ -1279,7 +1279,17 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// payload holds none, so a query asked to apply suppressions would hide
 /// nothing in a file served from the cache, and an older reader does not know
 /// the variant.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "150";
+/// v151 is the accuracy group. A Swift type written inside `[..]`, a tuple or a
+/// function type no longer types its parameter (`cs: [Command.Type]` was a
+/// `Command`, `m: [String: T]` a `String`), an array of an unnamed element is
+/// recorded as `[_]`, and a Python `self.field: T` files the field's written
+/// type as a receiver slot. A Rust macro body, a struct pattern and a format
+/// string's `{NAME}` record the names they read; a `mod` says whether only a
+/// test build compiles it (`test_scoped`); `repr(C)` and serde fields, Java
+/// overrides and helpers waived outside tests carry their exemption; and the
+/// calls in `#define LEAF f(x)` are recorded. A `package.json` or framework
+/// config declares its file-based route roots and local config plugins.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "151";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

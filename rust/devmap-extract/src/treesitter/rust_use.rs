@@ -318,6 +318,9 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
     let mut macros = BTreeSet::new();
     let mut macro_calls: Vec<RustMacroCall> = Vec::new();
     let mut macros_defined = BTreeSet::new();
+    // Per `macro_rules!` name: what its definitions invoke, while every one of
+    // them declares nothing by itself.
+    let mut macro_inertness: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
     let mut attr_macros: Vec<RustAttrMacro> = Vec::new();
     let mut macro_use = false;
     let mut no_std = false;
@@ -390,7 +393,19 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
             // can declare items and `use`s for that block as well. One inside
             // an expression cannot.
             "macro_invocation" => {
-                for (_, receiver_expr) in super::calls::rust_macro_calls(node, source, "") {
+                // Reading a macro's calls parses its body, which the main walk
+                // has done already. The answer only matters for a receiver
+                // that opens with `super`, written inside an inline module.
+                let may_absorb = source
+                    .get(node.byte_range())
+                    .is_some_and(|text| text.contains("super"))
+                    && rust_inline_module_depth(node) > 0;
+                let macro_calls_inside = if may_absorb {
+                    super::calls::rust_macro_calls(node, source)
+                } else {
+                    Vec::new()
+                };
+                for (_, receiver_expr) in macro_calls_inside {
                     let (_, spent) = rust_absorb_inline_super_with_spent(node, receiver_expr);
                     if spent > 0 {
                         absorbed_super_sites.push((node.start_byte(), spent));
@@ -413,6 +428,8 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                             name,
                             start: node.start_byte(),
                             declares,
+                            plain_arguments: rust_macro_invocation_tokens(node)
+                                .and_then(|tokens| rust_tokens_declare_nothing(tokens, source)),
                         });
                     }
                 }
@@ -529,6 +546,14 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
             }
             "macro_definition" => {
                 if let Some(name) = get_child_text(node, "name", source) {
+                    let inert = rust_macro_definition_declares_nothing(node, source);
+                    match (macro_inertness.get_mut(&name), inert) {
+                        (None, inert) => {
+                            macro_inertness.insert(name.clone(), inert);
+                        }
+                        (Some(Some(known)), Some(more)) => known.extend(more),
+                        (Some(known), _) => *known = None,
+                    }
                     macros_defined.insert(name);
                 }
             }
@@ -631,6 +656,15 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                 no_implicit_prelude,
                 calls: macro_calls,
                 defined: macros_defined.into_iter().collect(),
+                inert: macro_inertness
+                    .into_iter()
+                    .filter_map(|(name, invokes)| {
+                        let mut invokes = invokes?;
+                        invokes.sort();
+                        invokes.dedup();
+                        Some(RustInertMacro { name, invokes })
+                    })
+                    .collect(),
                 attrs: attr_macros,
                 macro_use,
                 extern_crates,
@@ -847,6 +881,48 @@ fn rust_item_has_cfg_test_attr(node: Node, source: &str) -> bool {
     false
 }
 
+/// Whether a declaration carries `#[cfg_attr(not(test), allow(dead_code))]` (or
+/// `expect`): the author's statement that only tests call it.
+///
+/// Not a test scope. The item is compiled into every build, so what it calls is
+/// still called from production code.
+pub(super) fn rust_item_is_waived_outside_tests(node: Node, source: &str) -> bool {
+    let mut previous = crate::parent_index::prev_sibling_of(node);
+    while let Some(sibling) = previous {
+        match sibling.kind() {
+            "attribute_item" => {
+                let text = get_node_text(sibling, source);
+                let args = rust_attribute_body(&text)
+                    .strip_prefix("cfg_attr")
+                    .and_then(|rest| rest.trim().strip_prefix('('))
+                    .and_then(|rest| rest.trim_end().strip_suffix(')'))
+                    .map(rust_split_top_level_commas)
+                    .unwrap_or_default();
+                let compact = |part: &str| part.split_whitespace().collect::<String>();
+                let waives = |part: &str| {
+                    let part = compact(part);
+                    ["allow(", "expect("].iter().any(|lint| {
+                        part.strip_prefix(lint)
+                            .and_then(|rest| rest.strip_suffix(')'))
+                            .is_some_and(|lints| lints.split(',').any(|name| name == "dead_code"))
+                    })
+                };
+                if let [predicate, attributes @ ..] = args.as_slice() {
+                    if compact(predicate) == "not(test)"
+                        && attributes.iter().any(|part| waives(part))
+                    {
+                        return true;
+                    }
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        previous = crate::parent_index::prev_sibling_of(sibling);
+    }
+    false
+}
+
 /// Collect byte spans of every Rust item/module gated by `#[cfg(test)]` (or
 /// `#[cfg(all(test, ...))]`), plus whether the entire file has `#![cfg(test)]`.
 ///
@@ -923,6 +999,15 @@ pub(super) fn stamp_test_scopes(
             .wiring
             .iter()
             .any(|w| w.kind == WiringKind::TestFile);
+    // A `mod helpers;` under `#[cfg(test)]` makes a test file of another file,
+    // which says nothing about it itself.
+    for import in &mut extraction.imports {
+        import.test_scoped = (rust_file_is_cfg_test
+            || rust_cfg_test_spans.iter().any(|&(start, end)| {
+                start <= import.span.start_byte && import.span.end_byte <= end
+            }))
+            && crate::model::rust_mod_declaration_name(&import.raw_import).is_some();
+    }
     if is_test_file {
         for sym in &mut extraction.symbols {
             sym.is_test_scoped = true;
@@ -1270,6 +1355,144 @@ fn rust_macro_stands_as_statement(node: Node) -> bool {
     }
 }
 
+/// The token tree of a macro invocation.
+fn rust_macro_invocation_tokens(invocation: Node) -> Option<Node> {
+    let mut cursor = invocation.walk();
+    let tokens = invocation
+        .children(&mut cursor)
+        .find(|child| child.kind() == "token_tree");
+    tokens
+}
+
+/// [`rust_tokens_declare_nothing`] over what a `macro_rules!` definition can
+/// expand to: the right-hand side of each of its rules. A rule the grammar
+/// could not split into its two sides answers `None`.
+fn rust_macro_definition_declares_nothing(definition: Node, source: &str) -> Option<Vec<String>> {
+    let mut invoked: Vec<String> = Vec::new();
+    let mut cursor = definition.walk();
+    let mut rules = 0usize;
+    for child in definition.children(&mut cursor) {
+        if child.is_error() || child.is_missing() {
+            return None;
+        }
+        if child.kind() != "macro_rule" {
+            continue;
+        }
+        rules += 1;
+        let right = child.child_by_field_name("right")?;
+        invoked.extend(rust_tokens_declare_nothing(right, source)?);
+    }
+    if rules == 0 {
+        return None;
+    }
+    Some(invoked)
+}
+
+/// The keywords one of which every declaration of a name in a scope needs: an
+/// item, a `use`, an `extern crate`, a `let`, or a macro definition.
+const RUST_DECLARING_KEYWORDS: &[&str] = &[
+    "fn",
+    "struct",
+    "enum",
+    "union",
+    "trait",
+    "impl",
+    "mod",
+    "use",
+    "type",
+    "const",
+    "static",
+    "extern",
+    "let",
+    "macro",
+    "macro_rules",
+];
+
+/// Whether the tokens under `root` (a `macro_rules!` definition, or the token
+/// tree of an invocation) hold nothing that can declare a name: `Some` with the
+/// macros invoked among them when no token is one of
+/// [`RUST_DECLARING_KEYWORDS`] and every macro invoked is written as a bare
+/// name; `None` otherwise, and when the walk is cut short.
+///
+/// Strings, characters and comments are nodes of their own and are not read.
+/// The name of the `'static` lifetime is not the keyword. A token the grammar
+/// could not place (an error node) answers `None`.
+fn rust_tokens_declare_nothing(root: Node, source: &str) -> Option<Vec<String>> {
+    const MAX_TOKENS: usize = 4096;
+    let mut invoked: Vec<String> = Vec::new();
+    let mut seen = 0usize;
+    // Depth-first, in source order: the last three leaves decide what a `!` is.
+    let mut stack = vec![root];
+    let mut previous: [Option<(&str, &str)>; 2] = [None, None];
+    let mut pending_bang: Option<String> = None;
+    while let Some(node) = stack.pop() {
+        if node.is_error() || node.is_missing() {
+            return None;
+        }
+        let kind = node.kind();
+        if matches!(
+            kind,
+            "string_literal"
+                | "raw_string_literal"
+                | "char_literal"
+                | "line_comment"
+                | "block_comment"
+        ) {
+            pending_bang = None;
+            previous = [previous[1], Some((kind, ""))];
+            continue;
+        }
+        if node.child_count() > 0 {
+            // `name ! ( .. )`: the delimited tree right after the `!`.
+            if matches!(kind, "token_tree" | "token_tree_pattern") {
+                if let Some(name) = pending_bang.take() {
+                    invoked.push(name);
+                }
+            }
+            let mut cursor = node.walk();
+            let children: Vec<Node> = node.children(&mut cursor).collect();
+            stack.extend(children.into_iter().rev());
+            continue;
+        }
+        seen += 1;
+        if seen > MAX_TOKENS {
+            return None;
+        }
+        let text = source.get(node.byte_range())?;
+        // A `!` that was not followed by a delimited tree invoked nothing.
+        let opens_tree = matches!(text, "(" | "[" | "{");
+        if !opens_tree {
+            pending_bang = None;
+        }
+        let after_apostrophe = previous[1].is_some_and(|(_, text)| text == "'");
+        if RUST_DECLARING_KEYWORDS.contains(&text) && !(text == "static" && after_apostrophe) {
+            return None;
+        }
+        if text == "!" {
+            if let Some((prev_kind, prev_text)) = previous[1] {
+                // `$m!(..)` invokes whatever macro the caller names.
+                if prev_kind == "metavariable" {
+                    return None;
+                }
+                if prev_kind == "identifier" {
+                    // A path (`a::b!`, `$crate::b!`) names a macro this reader
+                    // cannot place.
+                    if previous[0].is_some_and(|(_, before)| before.ends_with("::")) {
+                        return None;
+                    }
+                    pending_bang = Some(prev_text.to_string());
+                }
+            }
+        }
+        if !opens_tree {
+            previous = [previous[1], Some((kind, text))];
+        }
+    }
+    invoked.sort();
+    invoked.dedup();
+    Some(invoked)
+}
+
 /// Whether a child of a block is a statement-position macro invocation.
 fn rust_statement_macro(child: Node) -> bool {
     match child.kind() {
@@ -1508,6 +1731,7 @@ pub(super) fn rust_use_imports(
             alias: None,
             span: span.clone(),
             path_load: None,
+            test_scoped: false,
         });
     }
     for (specifier, alias) in whole_module {
@@ -1519,6 +1743,7 @@ pub(super) fn rust_use_imports(
             alias,
             span: span.clone(),
             path_load: None,
+            test_scoped: false,
         });
     }
     Some(())

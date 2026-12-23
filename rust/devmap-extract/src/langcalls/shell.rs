@@ -38,6 +38,7 @@
 //! the argument still reaches the graph as a `Name` reference from the generic
 //! identifier walk.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};

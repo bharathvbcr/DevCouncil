@@ -35,6 +35,7 @@
 //! once per call, from the node that names it — the same rule Lua's `f()()`
 //! already follows.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};

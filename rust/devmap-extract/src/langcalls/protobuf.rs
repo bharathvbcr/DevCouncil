@@ -7,6 +7,7 @@
 //! blocks emit their `message` and `enum` declarations cleanly with no
 //! synthetic call edges.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};

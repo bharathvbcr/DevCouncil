@@ -37,6 +37,7 @@
 //! is not one of these shapes — answers `None`, which leaves the existing facts
 //! to answer exactly as before.
 
+use crate::node_fast::NodeExt;
 use crate::treesitter::{bounded_parent, get_node_text, rust_type_name};
 use std::collections::HashMap;
 use tree_sitter::Node;
@@ -629,6 +630,10 @@ fn index_block<'tree>(
                     .child_by_field_name("type")
                     .map(Binder::Typed)
                     .or_else(|| statement.child_by_field_name("value").map(Binder::Value))
+            } else if let Some(unwrapper) = unwrap_pattern(pattern, &name, source) {
+                statement
+                    .child_by_field_name("value")
+                    .map(|value| Binder::OkPattern(value, unwrapper))
             } else {
                 None
             };

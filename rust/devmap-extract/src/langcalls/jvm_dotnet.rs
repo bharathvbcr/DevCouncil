@@ -30,6 +30,7 @@
 
 use super::scope::{enclosing_emitted_symbol, receiver_from};
 use crate::model::{ExtractedCall, ExtractedReference, ReceiverChain, ReferenceKind};
+use crate::node_fast::NodeExt;
 use crate::treesitter::{get_node_text, node_span, split_call_target};
 use tree_sitter::Node;
 
