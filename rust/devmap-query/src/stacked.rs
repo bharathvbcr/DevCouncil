@@ -4874,6 +4874,39 @@ impl StackedStore {
         Ok(symbols)
     }
 
+    /// What the base build's walk left unread that the lane still has not read.
+    ///
+    /// A sync reads only the files the lane changed; it does not walk the tree
+    /// again. So a path the base's discovery refused, or skipped for size, is
+    /// still a place a caller can hide — unless the overlay now supplies an
+    /// extraction for that path or records it deleted. Those are dropped; the
+    /// rest is charged exactly as the base generation charged it.
+    ///
+    /// A base whose build never measured discovery stays unmeasured
+    /// ([`devmap_analyze::DiscoveryCoverage::none`]): reporting zero refusals
+    /// for a tree nobody walked would claim it was seen in full.
+    fn merged_discovery_coverage(&self) -> Result<devmap_analyze::DiscoveryCoverage> {
+        let measured = self
+            .base
+            .latest_analysis()?
+            .is_some_and(|summary| summary.discovery_refused_files.is_some());
+        if !measured {
+            return Ok(devmap_analyze::DiscoveryCoverage::none());
+        }
+        let mut inventory = self.base.latest_discovery_inventory()?;
+        let resolved_by_overlay = |path: &str| {
+            self.overlay.added_extractions.contains_key(path)
+                || self.overlay.is_file_tombstoned(Path::new(path))
+        };
+        inventory
+            .refusals
+            .retain(|row| !resolved_by_overlay(&row.path));
+        inventory
+            .over_limit
+            .retain(|row| !resolved_by_overlay(&row.path));
+        Ok(inventory.coverage())
+    }
+
     /// Recompute whole-graph liveness and abandoned-cycle clusters over the
     /// merged base + delta extractions, caching the result until the overlay is
     /// rebuilt.
@@ -4907,11 +4940,10 @@ impl StackedStore {
         let resolution = resolver.resolve_all(&extractions)?;
         cancel.check()?;
 
-        let liveness = devmap_analyze::analyze_liveness_with_coverage(
-            &extractions,
-            &resolution,
-            devmap_analyze::DiscoveryCoverage::none(),
-        );
+        let discovery = self.merged_discovery_coverage()?;
+        let discovery_refused = discovery.refused_files();
+        let liveness =
+            devmap_analyze::analyze_liveness_with_coverage(&extractions, &resolution, discovery);
         cancel.check()?;
 
         let mut dead_clusters = devmap_analyze::dead_clusters::dead_clusters_with(
@@ -5007,7 +5039,7 @@ impl StackedStore {
             call_blind: liveness.coverage.call_blind_files,
             over_limit: liveness.coverage.over_limit_files,
             partial_charged: liveness.coverage.partial_parse_files,
-            discovery_refused: None,
+            discovery_refused,
             corpus_wide,
         });
         let rate = devmap_analyze::resolution_rate(&extractions, &resolution);
@@ -14995,6 +15027,149 @@ mod tests {
         );
 
         let _ = remove_readonly_tree(&root);
+    }
+
+    /// A discovery refusal the base build recorded still limits the dirty
+    /// lane's dead-code analysis after an edit to an unrelated file, stops
+    /// being charged once the lane deletes the refused path, and a base that
+    /// never measured discovery is not reported as measured.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn dead_over_a_dirty_lane_keeps_the_base_discovery_refusals() {
+        let ring_v2 = "fn helper() -> i32 { 2 }\npub fn entry() -> i32 { helper() }\n";
+        for measured in [true, false] {
+            let root = temp_repo_dir("dead-keeps-discovery");
+            let anchor = root.join("anchor");
+            fs::create_dir_all(anchor.join("src")).unwrap();
+            let ring = "fn helper() -> i32 { 1 }\npub fn entry() -> i32 { helper() }\n";
+            fs::write(anchor.join("src/ring.rs"), ring).unwrap();
+            fs::write(
+                anchor.join("src/user.rs"),
+                "fn caller() -> i32 { entry() }\n",
+            )
+            .unwrap();
+            // A source path whose bytes live outside the repository: discovery
+            // refuses it, so no extraction ever covers it. The unmeasured base
+            // has no such path: a donor whose stored inventory disagrees with
+            // its tree is refused before a lane exists.
+            if measured {
+                fs::write(root.join("outside.rs"), "fn hidden() -> i32 { 0 }\n").unwrap();
+                std::os::unix::fs::symlink(root.join("outside.rs"), anchor.join("src/escape.rs"))
+                    .unwrap();
+            }
+            commit_all(&anchor);
+
+            // Index as a build that walked the tree and refused one file, or
+            // (unmeasured) as a caller that supplied its own corpus.
+            let scanned = devmap_extract::scan_tree_hashes(&anchor).unwrap();
+            let manifests = devmap_extract::collect_project_manifests(&anchor).unwrap();
+            let inventory = devmap_store::DiscoveryInventory::of(&scanned.report, &manifests);
+            assert_eq!(
+                inventory.refusals.len(),
+                usize::from(measured),
+                "{inventory:?}"
+            );
+            if measured {
+                assert_eq!(inventory.refusals[0].path, "src/escape.rs");
+            }
+            let db_path = store_path(&anchor);
+            fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            {
+                let store = Store::open(&db_path).unwrap();
+                store
+                    .bind_repo_root(&anchor.canonicalize().unwrap())
+                    .unwrap();
+                let exts: Vec<_> = ["src/ring.rs", "src/user.rs"]
+                    .iter()
+                    .map(|rel| {
+                        devmap_extract::extract_file(
+                            rel,
+                            &fs::read_to_string(anchor.join(rel)).unwrap(),
+                        )
+                    })
+                    .collect();
+                let mut resolver = devmap_resolve::Resolver::new();
+                resolver.index_extractions(&exts);
+                let res = resolver.resolve_all(&exts).unwrap();
+                let (analysis, opts) = if measured {
+                    (
+                        devmap_analyze::analyze_with_discovery(&exts, &res, inventory.coverage()),
+                        devmap_store::GenerationWriteOpts {
+                            discovery_refusals: Some(inventory.refusals.clone()),
+                            over_limit: Some(inventory.over_limit.clone()),
+                            ..Default::default()
+                        },
+                    )
+                } else {
+                    (
+                        devmap_analyze::analyze(&exts, &res),
+                        devmap_store::GenerationWriteOpts::default(),
+                    )
+                };
+                store
+                    .save_generation_with_metadata(&exts, &res, &analysis, opts, &git_head(&anchor))
+                    .unwrap();
+                let _ = store.write_latest_csr_sidecar().unwrap();
+                assert_eq!(
+                    store.latest_discovery_inventory().unwrap().refusals.len(),
+                    usize::from(measured)
+                );
+            }
+            let lane = add_lane(&anchor, &root, "lane");
+            provision_stacked_worktree(&anchor, &lane).unwrap();
+
+            fs::write(lane.join("src/ring.rs"), ring_v2).unwrap();
+            a3_sync(&lane);
+
+            let dirty = StackedStore::open(&lane).unwrap();
+            assert!(dirty.has_delta_changes());
+            let coverage = dirty.merged_discovery_coverage().unwrap();
+            let page = dirty
+                .dead_page(10, &crate::Cancel::new())
+                .unwrap()
+                .expect("dirty dead page");
+            let analysis = page.analysis.expect("dirty analysis disclosure");
+            if measured {
+                assert_eq!(coverage.refused_files(), Some(1));
+                assert!(
+                    matches!(
+                        analysis.status,
+                        devmap_analyze::model::AnalysisStatus::Partial { .. }
+                    ),
+                    "the base's discovery refusal must keep the analysis partial: {:?}",
+                    analysis.status
+                );
+                assert_eq!(
+                    analysis.partial_causes.and_then(|c| c.discovery_refused),
+                    Some(1)
+                );
+            } else {
+                assert_eq!(
+                    coverage.refused_files(),
+                    None,
+                    "a base that never walked must not read as measured"
+                );
+                assert_eq!(
+                    analysis.partial_causes.and_then(|c| c.discovery_refused),
+                    None
+                );
+            }
+            drop(dirty);
+
+            // A refused path the lane deletes is no longer a hole in the corpus.
+            if measured {
+                let mut writer = StackedStore::open(&lane).unwrap();
+                writer.record_deleted_file("src/escape.rs").unwrap();
+                assert_eq!(
+                    writer.merged_discovery_coverage().unwrap().refused_files(),
+                    Some(0),
+                    "measured, and nothing left refused"
+                );
+                drop(writer);
+            }
+
+            let _ = remove_readonly_tree(&root);
+        }
     }
 
     #[cfg(all(feature = "parse", unix))]
