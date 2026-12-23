@@ -173,6 +173,14 @@ fn test_s18_busy_truncate_checkpoint_falls_back_to_passive() {
         .save_generation(std::slice::from_ref(&seed), &resolution, &analysis)
         .unwrap();
 
+    // A save empties the WAL when nothing reads it, so a reader holds the frames
+    // of the first generation in place until the one under test is open.
+    let holder = rusqlite::Connection::open(&db).unwrap();
+    holder.execute_batch("BEGIN").unwrap();
+    let _: i64 = holder
+        .query_row("SELECT COUNT(*) FROM generations", [], |row| row.get(0))
+        .unwrap();
+
     let first = extract_file("a.py", "def alpha():\n    return 1\n");
     let mut resolver = Resolver::new();
     resolver.index_extractions(std::slice::from_ref(&first));
@@ -187,6 +195,7 @@ fn test_s18_busy_truncate_checkpoint_falls_back_to_passive() {
     let _: i64 = reader
         .query_row("SELECT COUNT(*) FROM generations", [], |row| row.get(0))
         .unwrap();
+    holder.execute_batch("ROLLBACK").unwrap();
     // The reader's snapshot ends at the last frame the first generation wrote;
     // PASSIVE can backfill no further than that.
     let reader_mark = wal_frames(&db);

@@ -574,6 +574,9 @@ func TestWarmMCPFallsBackCleanlyWhenBinaryLacksMCP(t *testing.T) {
 }
 
 func TestWarmMCPLiveContractMatchesCLI(t *testing.T) {
+	// The client needs tools outside the `core` set, whatever the caller's own
+	// DEVMAP_MCP_TOOLS says.
+	t.Setenv("DEVMAP_MCP_TOOLS", "core")
 	bin := devmapBinary(t)
 	root := fixtureRepo(t)
 

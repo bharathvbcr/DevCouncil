@@ -106,12 +106,10 @@ func TestHostShapes(t *testing.T) {
 		{"ref update", []string{"update-ref", "refs/heads/main", hostOID, hostOID2}},
 		{"ref update", []string{"update-ref", "refs/heads/main"}},
 		{"ref update", []string{"update-ref", "refs/gitpulse/handoff/h1", hostOID}},
-		{"ref update", []string{"update-ref", "--no-deref", "HEAD", hostOID}},
 		{"ref update", []string{"update-ref", "refs/heads/pr/7", hostOID, strings.Repeat("0", 40)}},
 		{"ref delete", []string{"update-ref", "-d", "refs/gitpulse/pr-open/1"}},
 		{"ref delete", []string{"update-ref", "-d", "refs/gitpulse/pr-heads/7-4242-0"}},
 		{"ref transaction", []string{"update-ref", "--stdin"}},
-		{"tree restore", []string{"read-tree", "--reset", "-u", hostOID}},
 		{"tree restore", []string{"read-tree", "--reset", "-u", "refs/gitpulse/turns/k/1"}},
 		{"stash", []string{"stash", "create"}},
 		{"stash", []string{"stash", "push"}},
@@ -147,6 +145,8 @@ func TestHostShapes(t *testing.T) {
 		{"repository tuning", []string{"config", "--local", "core.fsmonitor", "true"}},
 		{"repository tuning", []string{"maintenance", "start"}},
 		{"repository tuning", []string{"commit-graph", "write", "--reachable", "--changed-paths"}},
+		{verifyCheckoutShape, []string{"read-tree", "--reset", "-u", hostOID}},
+		{verifyCheckoutShape, []string{"update-ref", "--no-deref", "HEAD", hostOID}},
 		{"submodule", []string{"submodule", "update", "--init"}},
 		{"submodule", []string{"submodule", "update", "--init", "--recursive", "--", "sub"}},
 		{"submodule", []string{"submodule", "sync", "--", "sub"}},
@@ -160,6 +160,10 @@ func TestHostShapes(t *testing.T) {
 			shape, _, ok := matchHostCommand(argv)
 			if !ok || shape != tt.shape {
 				t.Fatalf("matched %q (%v), want %q", shape, ok, tt.shape)
+			}
+			root := root
+			if tt.shape == verifyCheckoutShape {
+				root = newVerifyRepo(t).checkout
 			}
 			if d, matched := judgeHost(root, argv, hostTask()); !matched || !reachesAllowlist(d) {
 				t.Errorf("matched=%v, decision %+v", matched, d)
@@ -504,7 +508,7 @@ func TestHostCommandPathsKeepTheirRules(t *testing.T) {
 		{"remove a lane's parent", []string{"worktree", "remove", "--force", root + "/.claude/worktrees/a/.."}, nil, RuleRestrictedPath},
 		{"remove by way of a lane", []string{"worktree", "remove", "--force", root + "/.claude/worktrees/a/../../../.git"}, nil, RuleRestrictedPath},
 		{"remove the lanes' folder", []string{"worktree", "remove", "--force", filepath.Join(root, ".claude", "worktrees")}, nil, RuleRestrictedPath},
-		{"remove a lane that links to the repository", []string{"worktree", "remove", "--force", filepath.Join(root, ".claude", "worktrees", "to-repo")}, nil, RuleOutsideRoot},
+		{"remove a lane that links to the repository", []string{"worktree", "remove", "--force", filepath.Join(root, ".claude", "worktrees", "to-repo")}, nil, RuleRestrictedPath},
 		{"remove a lane that links elsewhere", []string{"worktree", "remove", "--force", filepath.Join(root, ".claude", "worktrees", "to-other")}, nil, RuleOutsideRoot},
 		{"lock a lane that links elsewhere", []string{"worktree", "lock", filepath.Join(root, ".claude", "worktrees", "to-other")}, nil, RuleOutsideRoot},
 		{"remove a private key", []string{"rm", "-f", "--", ":(literal)keys/id_rsa"}, nil, RuleSecretPath},
