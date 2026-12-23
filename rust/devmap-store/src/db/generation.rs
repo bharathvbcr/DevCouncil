@@ -1221,7 +1221,11 @@ impl Store {
     /// no external SQLite write has mutated `generations.analysis_json` since the
     /// last verified commit). In-memory stores have no file/WAL watermark to
     /// detect direct SQL mutations and fall back to `generations.analysis_json`.
-    fn analysis_meta_trusted(&self, conn: &rusqlite::Connection, generation: u32) -> Result<bool> {
+    pub(super) fn analysis_meta_trusted(
+        &self,
+        conn: &rusqlite::Connection,
+        generation: u32,
+    ) -> Result<bool> {
         if self.db_path.is_none() {
             return Ok(false);
         }
@@ -1549,6 +1553,36 @@ impl Store {
         )?;
         let rows = stmt
             .query_map(params![payload_id], stored_symbol_from_row)?
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(rows))
+    }
+
+    /// The symbols `generation` holds for `path`, in the order
+    /// [`Self::all_symbols`] lists them. `None` when the store no longer holds
+    /// `generation`; an empty list is a file it does not index or that declares
+    /// nothing.
+    pub fn symbols_for_file_in_generation(
+        &self,
+        generation: u32,
+        path: &str,
+    ) -> Result<Option<Vec<StoredSymbol>>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT n.name, n.qualified_name, n.kind, p.path,
+                    n.span_start, n.span_end, n.is_exported, f.content_hash
+             FROM paths p
+             JOIN file_rows r ON r.file_id = p.id
+              AND r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+             JOIN payload_nodes n ON n.payload_id = r.payload_id
+             JOIN file_payloads f ON f.payload_id = r.payload_id
+             WHERE p.path = ?2
+             ORDER BY r.row_id, n.ord_in_file",
+        )?;
+        let rows = stmt
+            .query_map(params![generation, path], stored_symbol_from_row)?
             .collect::<Result<Vec<_>>>()?;
         Ok(Some(rows))
     }
@@ -3501,7 +3535,7 @@ generation {latest}; run `devmap status` to re-verify",
     ///
     /// Read before the rows a held answer is computed from, so a commit that
     /// lands in between can only make the answer look older than it is.
-    fn connection_stamp(conn: &rusqlite::Connection) -> Result<ConnectionStamp> {
+    pub(super) fn connection_stamp(conn: &rusqlite::Connection) -> Result<ConnectionStamp> {
         Ok(ConnectionStamp {
             data_version: conn.query_row("PRAGMA data_version", [], |row| row.get(0))?,
             changes: conn.total_changes(),
@@ -4276,21 +4310,41 @@ generation {latest}; run `devmap status` to re-verify",
     /// `.metal` file's unread region can only be missing from such a walk if a
     /// reached symbol names one. `None` when the store no longer holds
     /// `generation`, which the caller must treat as "could not check".
+    ///
+    /// Each symbol comes with the file it is declared in, which is where its
+    /// literals are: nothing indexes them by symbol, so a lookup by name alone
+    /// reads every literal in the store. A symbol whose name does not start
+    /// with that file is looked up the slow way rather than missed.
     pub fn writes_identifier_literal_in(
         &self,
         generation: u32,
-        qualified_names: &[&str],
+        symbols: &[(&str, &str)],
     ) -> Result<Option<bool>> {
         let conn = lock_conn(&self.conn)?;
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
-        let mut stmt = snapshot.prepare(&format!(
+        let mut anywhere = snapshot.prepare(&format!(
             "SELECT l.value FROM {} WHERE l.qualified_name = ?2",
             crate::db::LITERAL_SITES
         ))?;
-        for name in qualified_names {
-            let mut rows = stmt.query(params![i64::from(generation), name])?;
+        let mut in_file = snapshot.prepare(
+            "SELECT l.value
+               FROM paths p
+               JOIN file_rows r ON r.file_id = p.id
+                AND r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+               JOIN payload_literals l ON l.payload_id = r.payload_id
+              WHERE p.path = ?3 AND l.qualified_name = ?2",
+        )?;
+        for (name, file) in symbols {
+            let declared_there = name
+                .strip_prefix(file)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"));
+            let mut rows = if declared_there {
+                in_file.query(params![i64::from(generation), name, file])?
+            } else {
+                anywhere.query(params![i64::from(generation), name])?
+            };
             while let Some(row) = rows.next()? {
                 let value: String = row.get(0)?;
                 let mut chars = value.chars();

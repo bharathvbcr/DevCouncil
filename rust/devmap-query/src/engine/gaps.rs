@@ -1146,25 +1146,6 @@ impl StoreQueryEngine<'_> {
             }
         }
         let reached_kernel = reached.iter().any(|(_, file)| is_metal_source(file));
-        // Host code can lose a callee to a `.metal` hole only through a kernel
-        // name it writes as a string; a walk whose host symbols write none
-        // cannot. Past the bound, or with the generation gone, it is assumed.
-        let reached_host = match side {
-            RadiusSide::Callers => false,
-            RadiusSide::Callees | RadiusSide::FileCallees => {
-                let hosts: Vec<&str> = reached
-                    .iter()
-                    .filter(|(_, file)| names_metal_kernels(family_of_path(file)))
-                    .map(|(symbol, _)| symbol.as_str())
-                    .collect();
-                !hosts.is_empty()
-                    && (hosts.len() > MAX_SCOPED_LITERAL_SYMBOLS
-                        || self
-                            .store
-                            .writes_identifier_literal_in(generation, &hosts)?
-                            .unwrap_or(true))
-            }
-        };
         let matters = |path: &str| {
             if reached.iter().any(|(_, file)| file == path) {
                 return true;
@@ -1177,11 +1158,36 @@ impl StoreQueryEngine<'_> {
                 }
                 RadiusSide::Callees | RadiusSide::FileCallees => {
                     families.iter().any(|reached| reached.admits(family))
-                        || (reached_host && is_metal_source(path))
                 }
             }
         };
-        Ok(holes.into_iter().any(matters).then_some(corpus))
+        if holes.iter().copied().any(matters) {
+            return Ok(Some(corpus));
+        }
+        // Host code can lose a callee to a `.metal` hole only through a kernel
+        // name it writes as a string; a walk whose host symbols write none
+        // cannot. Past the bound, or with the generation gone, it is assumed.
+        // Asked last, and only when a `.metal` hole is left to charge: nothing
+        // else turns on the answer, and it reads the stored literals.
+        let reached_host = match side {
+            RadiusSide::Callers => false,
+            RadiusSide::Callees | RadiusSide::FileCallees => {
+                holes.iter().copied().any(is_metal_source) && {
+                    let hosts: Vec<(&str, &str)> = reached
+                        .iter()
+                        .filter(|(_, file)| names_metal_kernels(family_of_path(file)))
+                        .map(|(symbol, file)| (symbol.as_str(), file.as_str()))
+                        .collect();
+                    !hosts.is_empty()
+                        && (hosts.len() > MAX_SCOPED_LITERAL_SYMBOLS
+                            || self
+                                .store
+                                .writes_identifier_literal_in(generation, &hosts)?
+                                .unwrap_or(true))
+                }
+            }
+        };
+        Ok(reached_host.then_some(corpus))
     }
 
     /// Falls back to the repository-wide sentence wherever the specific check
