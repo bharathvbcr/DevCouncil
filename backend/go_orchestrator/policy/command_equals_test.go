@@ -98,6 +98,56 @@ func severer(a, b Decision) bool {
 	return rank(a) > rank(b)
 }
 
+// The words zsh allows before a command leave it the command it is.
+func TestAPrefixOfZshLeavesTheCommandItsJudgement(t *testing.T) {
+	gate := CommandGate{HardRules: true, Root: t.TempDir()}
+	prefixes := []string{
+		"noglob ", "nocorrect ", "- ", "repeat 1 ", "repeat '1' ", "noglob noglob ", "nocorrect noglob - ", "repeat 2 repeat 3 ", "repeat $((1+1)) ", "repeat $(( 1 + 1 )) ",
+		"repeat 1 { ", "repeat 1; do ", "repeat 1 do ", "FOO=1 noglob ", "FOO=1 - ", "nocorrect FOO=1 ", "repeat 1 FOO=1 ",
+		"builtin noglob ", "exec - ", "env - ", "time repeat 1 ", "time noglob ", "! noglob ", "noglob > out ", "true && - ", "echo a; repeat 1 ",
+	}
+	for _, tt := range refusedPrograms {
+		want := gate.EvaluateCommand(tt.program+" "+tt.rest, nil)
+		for _, prefix := range prefixes {
+			if tt.program == "eval" && (strings.Contains(prefix, "time") || strings.HasPrefix(prefix, "e") || strings.ContainsAny(prefix, "!{d")) {
+				continue // behind these a plain eval is not found either
+			}
+			for _, before := range []string{"", "="} {
+				line := prefix + before + tt.program + " " + tt.rest
+				got := gate.EvaluateCommand(line, nil)
+				// Clearing the environment before git is a refusal of its own.
+				if severer(want, got) || refusesForWhatItDoes(want) && got.Rule != want.Rule && prefix != "env - " {
+					t.Errorf("%q: %s %s, want %s %s", line, got.Severity, got.Rule, want.Severity, want.Rule)
+				}
+				plain := gate.EvaluateCommand("echo $("+strings.Repeat("ls; ", strings.Count(prefix, "; ")+strings.Count(prefix, "&& "))+tt.program+" "+tt.rest+")", nil)
+				within := gate.EvaluateCommand("echo $("+line+")", nil)
+				if severer(plain, within) {
+					t.Errorf("%q in a substitution: %s %s, want %s %s", line, within.Severity, within.Rule, plain.Severity, plain.Rule)
+				}
+			}
+		}
+	}
+	for _, prefix := range prefixes {
+		for _, command := range []string{"rm -rf /", "=rm -rf /", "tee /etc/x", "cp a /etc/x", "sed -i s/a/b/ /etc/x"} {
+			set, err := RedirectWrites(prefix + command)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(set.Targets, "/") && !slices.Contains(set.Targets, "/etc/x") {
+				t.Errorf("%q writes %+v", prefix+command, set)
+			}
+		}
+	}
+	// None of them is a prefix where it is an operand.
+	for _, line := range []string{"cat - .gitignore", "tar czf - src", "git commit -F -", "echo repeat 3 times", "grep noglob a.txt", "sort - b",
+		"- the text of a list, which says what dcstore serve and cat are for", "- `x` was there"} {
+		want := gate.evaluate(line, nil, 0)
+		if got := gate.EvaluateCommand(line, nil); !sameAnswer(got, want) || got.Severity == Hard {
+			t.Errorf("%q: %+v", line, got)
+		}
+	}
+}
+
 func TestAValueThatNamesAProgramIsJudgedWhereItIsUsed(t *testing.T) {
 	gate := CommandGate{HardRules: true, Root: t.TempDir()}
 	for _, line := range []string{
@@ -207,7 +257,7 @@ func TestZshRunsWhatIsRead(t *testing.T) {
 	}{
 		{"=tgt", true}, {"FOO=1 =tgt", true}, {"true && =tgt", true}, {"(=tgt)", true}, {": \"$(=tgt)\"", true},
 		{"env =tgt", true}, {"command =tgt", true}, {"nohup =tgt", true}, {"echo x | xargs =tgt", true}, {"=\"tgt\"", true},
-		{"\"\"=tgt", true}, {"$NOPE=tgt", true}, {"$NOPE[1]=tgt", true}, {"X==tgt; $X", true}, {"=$MARKED/tgt", true}, {"env {=tgt,a}", true},
+		{"\"\"=tgt", true}, {"$NOPE=tgt", true}, {"noglob tgt", true}, {"true; - tgt", true}, {"repeat 1 nocorrect =tgt", true}, {"repeat 1 { tgt }", true}, {"$NOPE[1]=tgt", true}, {"X==tgt; $X", true}, {"=$MARKED/tgt", true}, {"env {=tgt,a}", true},
 		{"\"=tgt\"", false}, {"\\=tgt", false}, {"==tgt", false}, {"x=tgt", false}, {"setopt no_equals; =tgt", false},
 	} {
 		if err := os.RemoveAll(mark); err != nil {
@@ -223,6 +273,12 @@ func TestZshRunsWhatIsRead(t *testing.T) {
 		}
 		readings, _ := lineReadings(tt.line)
 		read := slices.ContainsFunc(readings, func(reading string) bool {
+			for _, clause := range SplitCommandChain(reading) {
+				words := shellWords(clause)
+				if at := argumentCommandWord(words); at >= 0 && words[at].text == "tgt" {
+					return true
+				}
+			}
 			return reading != tt.line && strings.Contains(reading, "tgt") && !strings.Contains(strings.ReplaceAll(reading, "X==", ""), "=tgt")
 		})
 		if tt.runs && !read {

@@ -1840,6 +1840,10 @@ func reparsingCommandWord(command string) (string, bool) {
 			}
 			continue
 		}
+		if n := zshPrefix(words, i); n > 0 {
+			i += n - 1
+			continue
+		}
 		// `command eval …` and `builtin eval …` reach the builtin through a
 		// wrapper, so the search continues past them rather than stopping on a
 		// word that is not itself the thing being run.

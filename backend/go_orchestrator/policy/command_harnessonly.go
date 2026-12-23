@@ -268,8 +268,9 @@ afterOptions:
 }
 
 // peelCommand finds the command word of one clause: assignments,
-// redirections, reserved words and the wrappers of wrapperSpecs with their own
-// options are stepped over, and what the options mean is reported.
+// redirections, reserved words, zsh's prefixes and the wrappers of wrapperSpecs
+// with their own options are stepped over, and what the options mean is
+// reported.
 func peelCommand(words []shellWord) commandPeel {
 	p := commandPeel{at: -1}
 	wrapped := false
@@ -287,6 +288,10 @@ func peelCommand(words []shellWord) commandPeel {
 			return p
 		}
 		if isAssignmentWord(word.text) || shellReservedPrefixes[word.text] {
+			continue
+		}
+		if n := zshPrefix(words, i); n > 0 {
+			i += n - 1
 			continue
 		}
 		if operand, isRedirect := redirectionPrefix(word.text); isRedirect {
@@ -367,7 +372,17 @@ func harnessOnlyIn(text string, depth int) string {
 func harnessOnlyInCommand(words []shellWord, depth int) string {
 	commandPosition, wrapped := true, false
 	runner := false
+	prefixed := 0
 	for i, word := range words {
+		if i < prefixed {
+			continue
+		}
+		if commandPosition {
+			if n := zshPrefix(words, i); n > 0 {
+				prefixed = i + n
+				continue
+			}
+		}
 		base := strings.ToLower(path.Base(strings.ReplaceAll(strings.TrimLeft(word.text, "({"), `\`, "/")))
 		// Inside a quoted command line (depth > 0) the binary is looked for in
 		// every position: that text may be code in another language

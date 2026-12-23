@@ -30,6 +30,31 @@ func lineReadings(command string) (readings []string, truncated bool) {
 	return append(named, readings...), truncated
 }
 
+// zshPrefix returns how many words the prefix at words[i] takes, or 0 when none
+// is there: zsh runs the command after `noglob`, `nocorrect` and `-`, and after
+// `repeat` and its count. They have no options, so the word behind them is the
+// command, and what it may do is judged as if it stood alone.
+func zshPrefix(words []shellWord, i int) int {
+	if words[i].quotedHead {
+		return 0
+	}
+	switch words[i].text {
+	case "noglob", "nocorrect", "-":
+		return 1
+	case "repeat":
+		// The count may be written `$(( 1 + 1 ))`, which is several words here.
+		n, open := 2, 0
+		for j := i + 1; j < len(words); j++ {
+			if open += strings.Count(words[j].text, "(") - strings.Count(words[j].text, ")"); open <= 0 {
+				break
+			}
+			n++
+		}
+		return n
+	}
+	return 0
+}
+
 // withProgramsNamed is line without the `=` each of its words begins with:
 // `=git` is git and `=/usr/bin/git` is /usr/bin/git.
 //
