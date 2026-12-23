@@ -926,7 +926,7 @@ impl GenerationSummarySnapshot {
             ));
         }
 
-        let mut compressor = zstd::bulk::Compressor::new(crate::payload_codec::ZSTD_LEVEL)
+        let mut compressor = zstd::bulk::Compressor::new(crate::payload_codec::SNAPSHOT_ZSTD_LEVEL)
             .map_err(|err| format!("zstd compressor init failed: {err}"))?;
         compressor
             .include_checksum(true)
@@ -988,7 +988,7 @@ impl GenerationSummarySnapshot {
 
         raw[8..12].copy_from_slice(&new_gen.to_le_bytes());
 
-        let mut compressor = zstd::bulk::Compressor::new(crate::payload_codec::ZSTD_LEVEL)
+        let mut compressor = zstd::bulk::Compressor::new(crate::payload_codec::SNAPSHOT_ZSTD_LEVEL)
             .map_err(|err| format!("zstd compressor init failed: {err}"))?;
         compressor
             .include_checksum(true)

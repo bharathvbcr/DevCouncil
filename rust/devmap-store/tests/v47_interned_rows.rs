@@ -1,0 +1,612 @@
+//! Schema 47: rows name their text by id, and the v45 relation names are views.
+
+#[path = "support/v45_shape.rs"]
+mod v45_shape;
+
+use devmap_analyze::analyze;
+use devmap_extract::{extract_file, Extraction, SymbolKind};
+use devmap_resolve::Resolver;
+use devmap_store::payload_stage::PayloadStagingDb;
+use devmap_store::reuse_cache::SpilledExtractionPayloads;
+use devmap_store::{GenerationSidecars, GenerationWriteOpts, Store};
+use rusqlite::Connection;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn scratch(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("devmap-v47-{label}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+const APP: &str = "import missing\n\n\ndef caller(items):\n    total = 0\n    \
+for item in items:\n        if item > 3:\n            total += helper(item) + item.weigh()\n        \
+elif item < 0:\n            total -= len(str(item))\n        else:\n            total += 1\n    \
+missing.go()\n    return \"app-literal\", \"shared-literal\", total\n\n\ndef helper(item):\n    \
+return item, \"shared-literal\"\n";
+
+fn extractions(round: usize) -> Vec<Extraction> {
+    vec![
+        extract_file("app.py", APP),
+        extract_file(
+            "lib.py",
+            &format!("from app import helper\n\n\ndef lib_{round}():\n    return helper(\"lib-literal-{round}\")\n"),
+        ),
+    ]
+}
+
+fn commit(store: &Store, extractions: &[Extraction]) {
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(extractions);
+    let resolution = resolver.resolve_all(extractions).unwrap();
+    let analysis = analyze(extractions, &resolution);
+    store
+        .save_generation(extractions, &resolution, &analysis)
+        .unwrap();
+}
+
+fn rows(conn: &Connection, sql: &str) -> Vec<String> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    let columns = stmt.column_count();
+    let rows = stmt
+        .query_map([], |row| {
+            (0..columns)
+                .map(|at| Ok(format!("{:?}", row.get_ref(at)?)))
+                .collect::<Result<Vec<_>, _>>()
+                .map(|cells| cells.join("|"))
+        })
+        .unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+/// Every relation the schema moved, read by its v45 name and columns.
+const MOVED: [&str; 8] = [
+    "SELECT * FROM edge_rows ORDER BY 1",
+    "SELECT * FROM generation_edges ORDER BY 1, 2",
+    "SELECT * FROM unresolved_rows ORDER BY 1",
+    "SELECT * FROM unresolved_texts ORDER BY 1",
+    "SELECT * FROM generation_unresolved ORDER BY 1, 2",
+    "SELECT * FROM payload_literals ORDER BY 1, 3, 4, 5",
+    "SELECT * FROM generation_literals ORDER BY 1, 2, 4, 5, 6",
+    "SELECT * FROM payload_clone_blocks ORDER BY 1, 2",
+];
+
+fn moved_rows(path: &Path) -> Vec<Vec<String>> {
+    let conn = Connection::open(path).unwrap();
+    let read: Vec<Vec<String>> = MOVED.iter().map(|sql| rows(&conn, sql)).collect();
+    for (sql, rows) in MOVED.iter().zip(&read) {
+        assert!(
+            !rows.is_empty(),
+            "the fixture leaves nothing to compare in: {sql}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("Null|Null|Null")),
+            "{sql} reads lost text"
+        );
+    }
+    read
+}
+
+#[test]
+fn a_v45_store_migrates_in_place_and_answers_as_it_did() {
+    let dir = scratch("migrate");
+    let db = dir.join("store.sqlite");
+    {
+        let store = Store::open(&db).unwrap();
+        commit(&store, &extractions(0));
+        commit(&store, &extractions(1));
+    }
+    let fresh = moved_rows(&db);
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
+        for table in [
+            "edge_rows",
+            "unresolved_rows",
+            "payload_literals",
+            "payload_clone_blocks",
+        ] {
+            let kind: String = conn
+                .query_row(
+                    "SELECT type FROM sqlite_master WHERE name = ?1",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(kind, "table", "{table} is a v45 table again");
+        }
+    }
+    assert_eq!(
+        moved_rows(&db),
+        fresh,
+        "the reduction itself must lose nothing"
+    );
+
+    let store = Store::open(&db).unwrap();
+    assert_eq!(moved_rows(&db), fresh);
+    let conn = Connection::open(&db).unwrap();
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["Text([111, 107])"]);
+    assert!(rows(&conn, "PRAGMA foreign_key_check").is_empty());
+
+    // It is a store the writer can go on with, and the next generation is the
+    // one a store that never migrated would hold.
+    commit(&store, &extractions(2));
+    let never_migrated = dir.join("fresh.sqlite");
+    {
+        let store = Store::open(&never_migrated).unwrap();
+        for round in 0..3 {
+            commit(&store, &extractions(round));
+        }
+    }
+    assert_eq!(moved_rows(&db), moved_rows(&never_migrated));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Reasons outlive the rows that named them until a prune. With no row left to
+/// fill the symbol dictionary first, the reasons are what it starts with.
+#[test]
+fn a_v45_store_with_reasons_and_no_rows_migrates_with_its_symbol_index() {
+    let dir = scratch("reasons-only");
+    let db = dir.join("store.sqlite");
+    drop(Store::open(&db).unwrap());
+    let reasons = [
+        "NameNotFound(\"\\\"missing\\\" in app.py family python\")",
+        "NameNotFound(\"\\\"other\\\" in app.py family python\")",
+    ];
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
+        conn.execute("INSERT INTO paths (path) VALUES ('app.py')", [])
+            .unwrap();
+        for reason in reasons {
+            conn.execute("INSERT INTO unresolved_texts (text) VALUES (?1)", [reason])
+                .unwrap();
+        }
+    }
+
+    let _store = Store::open(&db).expect("the store migrates");
+    let conn = Connection::open(&db).unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+    assert_eq!(count("SELECT COUNT(*) FROM symbol_texts"), 2);
+    let kept: Vec<String> = conn
+        .prepare("SELECT text FROM unresolved_texts ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(kept, reasons);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_symbol_texts_text'"),
+        1,
+        "the migration kept the index that makes a symbol one row"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Waylode 0.2.0-beta.2 reads at schema 30 and is admitted by the floor, so
+/// what it sends must be answered. These are its statements for `status` and
+/// for a search, copied from its `db/generation.rs` and `db/query.rs`.
+#[test]
+fn a_schema_30_reader_is_answered_by_the_search_index() {
+    let dir = scratch("reader-30");
+    let db = dir.join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+    commit(&store, &extractions(0));
+    let conn = Connection::open(&db).unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+
+    let symbols = count("SELECT COUNT(*) FROM payload_nodes");
+    assert!(symbols > 0);
+    for shadow in ["nodes_fts_content", "nodes_fts_docsize"] {
+        assert_eq!(count(&format!("SELECT COUNT(*) FROM {shadow}")), symbols);
+    }
+    assert_eq!(
+        count(
+            "SELECT COUNT(*)
+               FROM generations g
+               JOIN file_rows r
+                 ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+               JOIN payload_nodes n ON n.payload_id = r.payload_id
+               JOIN nodes_fts f ON f.rowid = ((n.payload_id << 24) | n.ord_in_file)
+              WHERE g.id = 1"
+        ),
+        symbols
+    );
+    let found: (String, String, String) = conn
+        .query_row(
+            "SELECT name, qualified_name, path
+               FROM nodes_fts
+              WHERE (nodes_fts.rowid >> 24) IN (
+                        SELECT r.payload_id
+                          FROM generations g
+                          JOIN file_rows r
+                            ON g.id >= r.valid_from
+                           AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                         WHERE g.id = 1)
+                AND nodes_fts MATCH '\"lib_0\"'
+              ORDER BY rowid
+              LIMIT 10",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((found.0.as_str(), found.2.as_str()), ("lib_0", "lib.py"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The migration carries the search index across unread, so one that is
+/// damaged neither blocks it nor costs the answers that never touch it.
+#[test]
+fn a_damaged_search_index_migrates_and_can_be_repaired() {
+    let dir = scratch("fts");
+    let db = dir.join("store.sqlite");
+    {
+        let store = Store::open(&db).unwrap();
+        commit(&store, &extractions(0));
+    }
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
+        let (root, page): (i64, i64) = conn
+            .query_row(
+                "SELECT rootpage, (SELECT page_size FROM pragma_page_size)
+                   FROM sqlite_master WHERE name = 'nodes_fts_docsize'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(conn);
+        let (root, page) = (root as u64, page as u64);
+        use std::os::unix::fs::FileExt;
+        let file = fs::OpenOptions::new().write(true).open(&db).unwrap();
+        file.write_all_at(&vec![0xff; page as usize], (root - 1) * page)
+            .unwrap();
+    }
+    let store = Store::open(&db).unwrap();
+    assert!(!moved_rows(&db)[0].is_empty(), "the edges read either way");
+    store.repair_fts().unwrap();
+    let found = store.search_fts("lib_0", 10).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].2, "lib.py");
+    assert!(store.search_fts("no_such_symbol", 10).unwrap().is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn literal_values(path: &Path) -> Vec<String> {
+    let conn = Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT text FROM literal_values ORDER BY text")
+        .unwrap();
+    let texts = stmt.query_map([], |row| row.get(0)).unwrap();
+    texts.collect::<Result<_, _>>().unwrap()
+}
+
+#[test]
+fn a_literal_value_leaves_the_dictionary_with_its_last_row() {
+    let dir = scratch("retire");
+    let db = dir.join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+    commit(&store, &extractions(0));
+    commit(&store, &extractions(1));
+    let held = literal_values(&db);
+    assert!(held.contains(&"lib-literal-0".to_string()), "{held:?}");
+    store.prune_generations_except_latest(1).unwrap();
+    let held = literal_values(&db);
+    assert!(!held.contains(&"lib-literal-0".to_string()), "{held:?}");
+    for kept in ["lib-literal-1", "shared-literal", "app-literal"] {
+        assert!(held.contains(&kept.to_string()), "{kept}: {held:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn literal_search_reads_the_dictionary_as_it_read_the_rows() {
+    let dir = scratch("search");
+    let store = Store::open(dir.join("store.sqlite")).unwrap();
+    commit(&store, &extractions(0));
+    commit(&store, &extractions(1));
+    let search = |query: &str, exact| {
+        let page = store.search_literals(query, exact, 50).unwrap().unwrap();
+        assert_eq!(page.total as usize, page.rows.len());
+        page.rows
+            .into_iter()
+            .map(|row| (row.file_path, row.value, row.symbol_name))
+            .collect::<Vec<_>>()
+    };
+    let row = |path: &str, value: &str, name: &str| {
+        (path.to_string(), value.to_string(), name.to_string())
+    };
+    let shared = [
+        row("app.py", "shared-literal", "caller"),
+        row("app.py", "shared-literal", "helper"),
+    ];
+    assert_eq!(search("shared-literal", true), shared);
+    assert_eq!(search("shared-", false), shared, "prefix");
+    assert_eq!(search("ared-lit", false), shared, "substring");
+    assert_eq!(
+        search("lib-literal", false),
+        [row("lib.py", "lib-literal-1", "lib_1")]
+    );
+    assert!(search("lib-literal", true).is_empty());
+    assert!(
+        search("SHARED-LITERAL", false).is_empty(),
+        "case is significant"
+    );
+    assert!(search("shared%", false).is_empty(), "wildcards are text");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const SECRET: &str = "hunter2-planted-credential";
+
+/// `config/secrets/keys.py` as an extractor older than the withholding rule
+/// left it, beside an ordinary file.
+fn extractions_from_before_the_rule() -> Vec<Extraction> {
+    let path = "config/secrets/keys.py";
+    assert!(devmap_extract::secret::is_secret_path(path));
+    let mut stale = extract_file(path, "def key():\n    return \"placeholder\"\n");
+    assert!(!stale.literals.is_empty());
+    for literal in &mut stale.literals {
+        literal.value = SECRET.to_string();
+    }
+    let mut all = extractions(0);
+    all.push(stale);
+    all
+}
+
+fn assert_absent(path: &Path, needle: &str, when: &str) {
+    for suffix in ["", "-wal", "-journal"] {
+        let mut file = path.as_os_str().to_os_string();
+        file.push(suffix);
+        let Ok(bytes) = fs::read(&file) else { continue };
+        assert!(
+            !bytes
+                .windows(needle.len())
+                .any(|at| at == needle.as_bytes()),
+            "{when}: {} holds `{needle}`",
+            Path::new(&file).display()
+        );
+    }
+}
+
+/// All three ways a payload is written, each handed an extraction that still
+/// carries a secret file's value.
+#[test]
+fn no_payload_writer_puts_a_secret_files_value_on_disk() {
+    let dir = scratch("secret");
+    let all = extractions_from_before_the_rule();
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&all);
+    let resolution = resolver.resolve_all(&all).unwrap();
+    let analysis = analyze(&all, &resolution);
+
+    let owned = dir.join("owned.sqlite");
+    Store::open(&owned)
+        .unwrap()
+        .save_generation(&all, &resolution, &analysis)
+        .unwrap();
+
+    let staged = dir.join("staged.sqlite");
+    let mut stage = PayloadStagingDb::create_in_dir(&dir).unwrap();
+    stage.stage_batch(&all).unwrap();
+    assert_absent(stage.path(), SECRET, "the staging file");
+    let store = Store::open(&staged).unwrap();
+    store
+        .save_generation_staged_with_policy(
+            &all,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+            "0000000000000000000000000000000000000000",
+            None,
+            None,
+            &stage,
+        )
+        .unwrap();
+    drop(store);
+
+    let streamed = dir.join("streamed.sqlite");
+    let spilled =
+        std::sync::Arc::new(SpilledExtractionPayloads::spill_from_extractions(&all).unwrap());
+    let store = Store::open(&streamed).unwrap();
+    store
+        .save_generation_timed_with_policy_and_sidecars(
+            &all,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+            GenerationSidecars {
+                streamed_extraction_payloads: Some(spilled),
+                ..Default::default()
+            },
+            "0000000000000000000000000000000000000000",
+            None,
+            None,
+        )
+        .unwrap();
+    drop(store);
+
+    let expected = literal_values(&owned);
+    assert!(expected.contains(&"<withheld: secret_path>".to_string()));
+    for db in [&owned, &staged, &streamed] {
+        assert_absent(db, SECRET, "the committed store");
+        assert_eq!(literal_values(db), expected, "{}", db.display());
+        assert_eq!(moved_rows(db), moved_rows(&owned), "{}", db.display());
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A value already at rest from before the rule: the next build withholds it in
+/// the dictionary, and does not take the same text from an ordinary file.
+#[test]
+fn the_scrub_empties_the_dictionary_of_a_secret_files_values() {
+    let dir = scratch("scrub");
+    let db = dir.join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+    let all = extractions_from_before_the_rule();
+    commit(&store, &all);
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("INSERT INTO literal_values (text) VALUES (?1)", [SECRET])
+            .unwrap();
+        let planted = conn
+            .execute(
+                "UPDATE literal_rows SET value_id = last_insert_rowid()
+                  WHERE value_id = (SELECT id FROM literal_values WHERE text LIKE '<withheld%')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(planted, 1);
+    }
+    assert!(literal_values(&db).contains(&SECRET.to_string()));
+    commit(&store, &extractions(1));
+    let held = literal_values(&db);
+    assert!(!held.contains(&SECRET.to_string()), "{held:?}");
+    assert!(held.contains(&"shared-literal".to_string()));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stripping_a_snapshot_leaves_no_byte_of_any_literal() {
+    let dir = scratch("strip");
+    let db = dir.join("store.sqlite");
+    // A value no symbol, path or reason repeats, so any hit is the literal.
+    let planted = "zq9-strip-me-7f3a";
+    let mut all = extractions(0);
+    all[0].literals[0].value = planted.to_string();
+    {
+        let store = Store::open(&db).unwrap();
+        commit(&store, &all);
+    }
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let holds = |path: &Path| {
+        fs::read(path)
+            .unwrap()
+            .windows(planted.len())
+            .any(|at| at == planted.as_bytes())
+    };
+    assert!(holds(&db), "the value must be there to strip");
+    devmap_store::seed::strip_staged_literals(&db).unwrap();
+    assert_absent(&db, planted, "the stripped snapshot");
+    assert!(literal_values(&db).is_empty());
+    let conn = Connection::open(&db).unwrap();
+    assert!(rows(&conn, "SELECT * FROM payload_literals").is_empty());
+    assert!(
+        !rows(&conn, "SELECT * FROM edge_rows").is_empty(),
+        "only literals go"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A literal relation the strip does not know the tables of must stop the
+/// export, not pass as already empty.
+#[test]
+fn stripping_refuses_a_literal_relation_it_did_not_empty() {
+    let dir = scratch("strip-unknown");
+    let db = dir.join("store.sqlite");
+    drop(Store::open(&db).unwrap());
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP VIEW generation_literals; DROP VIEW payload_literals;
+             CREATE TABLE elsewhere (value TEXT); INSERT INTO elsewhere VALUES ('kept');
+             CREATE VIEW payload_literals AS SELECT value FROM elsewhere;",
+        )
+        .unwrap();
+    }
+    let error = devmap_store::seed::strip_staged_literals(&db).unwrap_err();
+    assert!(error.to_string().contains("payload_literals"), "{error:#}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// What one symbol writes and whether it is exported, each read for that symbol
+/// alone.
+#[test]
+fn a_symbol_is_looked_up_by_itself() {
+    let store = Store::open_in_memory().unwrap();
+    let files = vec![
+        extract_file(
+            "kernel.rs",
+            "pub fn run() -> &'static str {\n    \"blur_pass\"\n}\n",
+        ),
+        extract_file(
+            "prose.rs",
+            "fn note() -> &'static str {\n    \"not an identifier\"\n}\n",
+        ),
+    ];
+    let function = |at: usize| {
+        files[at]
+            .symbols
+            .iter()
+            .find(|symbol| symbol.kind == SymbolKind::Function)
+            .unwrap()
+    };
+    let name_in = |at: usize| function(at).qualified_name.clone();
+    let (run, note) = (name_in(0), name_in(1));
+    commit(&store, &files);
+    let generation = store.latest_generation_id().unwrap().unwrap();
+    let writes = |names: &[&str]| {
+        store
+            .writes_identifier_literal_in(generation, names)
+            .unwrap()
+    };
+    assert_eq!(writes(&[&run]), Some(true));
+    assert_eq!(writes(&[&note]), Some(false));
+    assert_eq!(writes(&[&note, "nowhere.rs::gone", &run]), Some(true));
+    assert_eq!(
+        store
+            .writes_identifier_literal_in(generation + 1, &[&run])
+            .unwrap(),
+        None
+    );
+
+    let exported = |file: usize, path: &str| {
+        store
+            .symbol_export_status_at_generation(generation, &[(name_in(file), path.to_string())])
+            .unwrap()
+            .unwrap()
+            .get(&name_in(file))
+            .copied()
+    };
+    assert_eq!(exported(0, "kernel.rs"), Some(function(0).is_exported));
+    assert_eq!(exported(1, "prose.rs"), Some(function(1).is_exported));
+    assert_ne!(exported(0, "kernel.rs"), exported(1, "prose.rs"));
+    assert_eq!(exported(0, "prose.rs"), None);
+}
+
+/// A schema-45 reader asks the `payload_literals` view for one symbol's
+/// literals, once per symbol an `explore` reaches. Each must be a seek.
+#[test]
+fn an_older_reader_finds_a_symbols_literals_without_a_scan() {
+    let dir = scratch("old-reader-plan");
+    let db = dir.join("store.sqlite");
+    commit(&Store::open(&db).unwrap(), &extractions(0));
+    let conn = Connection::open(&db).unwrap();
+    let plan = rows(
+        &conn,
+        "EXPLAIN QUERY PLAN
+         SELECT l.value FROM payload_literals l
+           JOIN file_rows r ON r.payload_id = l.payload_id
+           JOIN generations g
+             ON g.id = 1 AND g.id >= r.valid_from
+            AND (r.valid_to IS NULL OR g.id < r.valid_to)
+          WHERE l.qualified_name = 'app.py::helper'",
+    );
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("idx_literal_rows_owner")),
+        "{plan:#?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.contains("SCAN l")),
+        "{plan:#?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

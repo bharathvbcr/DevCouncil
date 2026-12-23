@@ -2444,18 +2444,18 @@ path, or `file::symbol` for both `from` and `to`"
 
         let has_concrete_starts = wanted.iter().any(|(_, _, sf)| !sf.is_empty());
         if has_concrete_starts {
-            let mut sym_names = Vec::new();
+            let mut symbols: Vec<(String, String)> = Vec::new();
             let mut target_files = Vec::new();
             for (_, _, sym_files) in &wanted {
                 for (sym, file) in sym_files {
-                    sym_names.push(sym.clone());
+                    symbols.push((sym.clone(), file.clone()));
                     target_files.push(file.clone());
                 }
             }
             let manifests = self.store.package_manifests_for_generation(generation)?;
             let Some(export_map) = self
                 .store
-                .symbol_export_status_at_generation(generation, &sym_names)?
+                .symbol_export_status_at_generation(generation, &symbols)?
             else {
                 return Ok(NamesakeRead::GenerationGone);
             };

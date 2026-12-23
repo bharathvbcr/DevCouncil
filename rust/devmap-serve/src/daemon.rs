@@ -2514,6 +2514,10 @@ impl Daemon {
         // while this batch was resolving re-enqueued the path with a newer
         // timestamp, and that row survives the acknowledgement.
         self.store.clear_claimed_pending_paths(&succeeded)?;
+        // The drain's last write.
+        if let Err(error) = self.store.renew_fts_watermark() {
+            warn!("search index: could not renew the integrity watermark: {error}");
+        }
         Ok(succeeded.len())
     }
 
@@ -3006,6 +3010,9 @@ impl Daemon {
         }
 
         let _ = self.store.finalize_build_ms(generation_id, build_started);
+        if let Err(error) = self.store.renew_fts_watermark() {
+            warn!("search index: could not renew the integrity watermark: {error}");
+        }
         let persist_seconds = persist_started.elapsed().as_secs_f64();
 
         let dead_candidates = analysis

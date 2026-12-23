@@ -173,7 +173,7 @@ fn a_healthy_store_opened_tolerantly_is_not_degraded() {
 #[test]
 fn damage_outside_the_index_is_not_called_index_damage() {
     let db = indexed_store("literals");
-    damage(&db, "tbl_name = 'payload_literals'");
+    damage(&db, "tbl_name = 'literal_rows'");
 
     let store = Store::open_read_only(&db).expect("the index is whole, so the open succeeds");
     let Err(error) = store.search_literals("literal-value-02000", true, 5) else {

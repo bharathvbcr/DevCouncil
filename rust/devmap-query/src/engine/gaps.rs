@@ -1315,7 +1315,7 @@ impl StoreQueryEngine<'_> {
     ) -> anyhow::Result<ScopedCallerRead> {
         let wanted_names: std::collections::HashSet<&str> =
             keys.iter().map(|(k, _)| k.as_str()).collect();
-        let mut sym_names: Vec<String> = Vec::new();
+        let mut symbols: Vec<(String, String)> = Vec::new();
         let mut target_files: Vec<String> = Vec::new();
         for (node, file) in reached {
             if !node.contains("::") {
@@ -1323,7 +1323,7 @@ impl StoreQueryEngine<'_> {
             }
             if let Some(bare) = bare_callee_name(node) {
                 if wanted_names.contains(bare) {
-                    sym_names.push(node.clone());
+                    symbols.push((node.clone(), file.clone()));
                     target_files.push(file.clone());
                 }
             }
@@ -1331,7 +1331,7 @@ impl StoreQueryEngine<'_> {
         let manifests = self.store.package_manifests_for_generation(generation)?;
         let Some(export_map) = self
             .store
-            .symbol_export_status_at_generation(generation, &sym_names)?
+            .symbol_export_status_at_generation(generation, &symbols)?
         else {
             return Ok(ScopedCallerRead::GenerationGone);
         };
@@ -1553,7 +1553,7 @@ impl StoreQueryEngine<'_> {
         // Probe only the required v43 scoped attribution buckets once for all Callers requests.
         let scoped_callers = if !caller_keys.is_empty() {
             self.cancel.check()?;
-            let mut sym_names: Vec<String> = Vec::new();
+            let mut symbols: Vec<(String, String)> = Vec::new();
             let mut target_files: Vec<String> = Vec::new();
             for ((side, reached), (_, keys, _)) in requests.iter().zip(per_request.iter()) {
                 if *side != RadiusSide::Callers || keys.is_empty() {
@@ -1566,7 +1566,7 @@ impl StoreQueryEngine<'_> {
                         continue;
                     }
                     if bare_callee_name(node).is_some_and(|b| wanted.contains(b)) {
-                        sym_names.push(node.clone());
+                        symbols.push((node.clone(), file.clone()));
                         target_files.push(file.clone());
                     }
                 }
@@ -1574,7 +1574,7 @@ impl StoreQueryEngine<'_> {
             let manifests = self.store.package_manifests_for_generation(generation)?;
             let export_map = self
                 .store
-                .symbol_export_status_at_generation(generation, &sym_names)?;
+                .symbol_export_status_at_generation(generation, &symbols)?;
             let importers = self
                 .store
                 .importing_files_for_targets(generation, &target_files)?;

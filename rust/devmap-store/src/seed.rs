@@ -921,8 +921,8 @@ pub fn verify_staged_integrity(staged: &Path) -> Result<()> {
 /// raw extraction caches from a private staged snapshot before exporting a
 /// plaintext cache archive (C9).
 ///
-/// Runs `PRAGMA secure_delete = ON`, deletes `payload_literals`,
-/// `generation_literals`, `extraction_cache`, and `extraction_cache_v4`, strips
+/// Runs `PRAGMA secure_delete = ON`, deletes the literal rows and their value
+/// dictionary, `extraction_cache`, and `extraction_cache_v4`, strips
 /// `literals` / `source_code` / `diagnostics` / symbol `docstring` & `signature`
 /// from every `file_payloads.extraction_json` document, and then executes
 /// `VACUUM INTO` a brand-new SQLite file so ZERO residual bytes survive in
@@ -941,6 +941,8 @@ pub fn strip_staged_literals(staged: &Path) -> Result<()> {
         conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA secure_delete = ON;")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for table in [
+            "literal_rows",
+            "literal_values",
             "payload_literals",
             "generation_literals",
             "extraction_cache",
@@ -953,6 +955,24 @@ pub fn strip_staged_literals(staged: &Path) -> Result<()> {
             )?;
             if exists > 0 {
                 tx.execute(&format!("DELETE FROM {table}"), [])?;
+            }
+        }
+        // A literal relation whose table this list does not name would pass the
+        // `type = 'table'` test above as a view and keep every value.
+        for relation in ["payload_literals", "generation_literals"] {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)",
+                [relation],
+                |row| row.get(0),
+            )?;
+            if exists
+                && tx.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {relation})"),
+                    [],
+                    |row| row.get(0),
+                )?
+            {
+                bail!("literal scrub left rows in `{relation}`; the archive was not written");
             }
         }
 

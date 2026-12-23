@@ -81,7 +81,12 @@ fn a_reader_cannot_create_or_take_the_writer_lock() {
 
 #[test]
 fn old_future_and_corrupt_stores_are_refused_without_migration() {
-    for version in [0, CURRENT_SCHEMA_VERSION - 1, CURRENT_SCHEMA_VERSION + 1] {
+    for version in [
+        0,
+        45,
+        CURRENT_SCHEMA_VERSION - 1,
+        CURRENT_SCHEMA_VERSION + 1,
+    ] {
         let temp = Scratch::new();
         drop(Store::open(temp.db()).unwrap());
         let conn = rusqlite::Connection::open(temp.db()).unwrap();

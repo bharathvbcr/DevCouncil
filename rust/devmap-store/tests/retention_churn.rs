@@ -1,6 +1,9 @@
 //! Retention must bound interned paths as well as generation payloads.
 //! The old fixed-path growth probe could not observe rename/delete churn.
 
+#[path = "support/v45_shape.rs"]
+mod v45_shape;
+
 use devmap_analyze::analyze;
 use devmap_extract::extract_file;
 use devmap_resolve::Resolver;
@@ -235,6 +238,10 @@ fn edge_only_paths_live_until_their_last_retained_edge_range_ends() {
         .unwrap();
     fixture
         .inspect
+        .execute_batch(v45_shape::PLANT_BY_V45_NAMES)
+        .unwrap();
+    fixture
+        .inspect
         .execute(
             "INSERT INTO edge_rows (source_file_id,target_file_id,source_symbol,target_symbol,
                                edge_kind,confidence,valid_from,valid_to)
@@ -276,20 +283,32 @@ fn edge_only_paths_live_until_their_last_retained_edge_range_ends() {
 fn plant_ledger(inspect: &Connection, rows: usize, texts: usize, paths: usize) {
     inspect
         .execute_batch(&format!(
-            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < {texts})
-             INSERT INTO unresolved_texts (text) SELECT 'planted-text-' || i FROM n;
+            "INSERT INTO symbol_texts (text)
+                 SELECT 'sym';
+             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < 97)
+             INSERT INTO symbol_texts (text) SELECT 'callee_' || i FROM n;
+             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < {texts})
+             INSERT INTO ledger_text_shapes (head, mid, tail)
+                 SELECT 'planted-text-' || i, '', '' FROM n;
+             INSERT INTO ledger_texts (shape_id, symbol_id, file_id)
+                 SELECT id, 0, 0 FROM ledger_text_shapes WHERE head LIKE 'planted-text-%'
+                  ORDER BY id;
              WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < {paths})
              INSERT INTO paths (path) SELECT 'planted/path-' || i || '.py' FROM n;
              WITH RECURSIVE n(k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM n WHERE k + 1 < {rows})
-             INSERT INTO unresolved_rows
-                 (source_file_id, source_symbol, callee_name, reason_id, classification_id,
-                  receiver, valid_from, valid_to)
+             INSERT INTO ledger_rows
+                 (source_file_id, source_id, callee_id, reason_id, classification_id,
+                  receiver_id, valid_from, valid_to)
              SELECT (SELECT id FROM paths
                       WHERE path = 'planted/path-' || ((k % {texts}) * {paths} / {texts}) || '.py'),
-                    'sym', 'callee_' || (k % 97),
-                    (SELECT id FROM unresolved_texts WHERE text = 'planted-text-' || (k % {texts})),
-                    (SELECT id FROM unresolved_texts
-                      WHERE text = 'planted-text-' || ((k + 1) % {texts})),
+                    (SELECT id FROM symbol_texts WHERE text = 'sym'),
+                    (SELECT id FROM symbol_texts WHERE text = 'callee_' || (k % 97)),
+                    (SELECT t.id FROM ledger_text_shapes h JOIN ledger_texts t
+                         ON t.symbol_id = 0 AND t.file_id = 0 AND t.shape_id = h.id
+                      WHERE h.head = 'planted-text-' || (k % {texts}) AND h.mid = '' AND h.tail = ''),
+                    (SELECT t.id FROM ledger_text_shapes h JOIN ledger_texts t
+                         ON t.symbol_id = 0 AND t.file_id = 0 AND t.shape_id = h.id
+                      WHERE h.head = 'planted-text-' || ((k + 1) % {texts}) AND h.mid = '' AND h.tail = ''),
                     NULL, 1,
                     CASE WHEN (k % {texts}) < {texts} / 2 THEN 2 ELSE NULL END
                FROM n;"
@@ -386,13 +405,16 @@ fn a_retirement_that_would_dangle_a_ledger_row_fails_loudly_and_rolls_back() {
     fixture
         .inspect
         .execute_batch(
-            "INSERT INTO unresolved_texts (id, text) VALUES (1000000, 'dangler');
+            "INSERT INTO symbol_texts (id, text) VALUES (1000000, 'dangler');
+             INSERT INTO ledger_text_shapes (id, head, mid, tail) VALUES (1000000, 'd', '', '');
+             INSERT INTO ledger_texts (id, shape_id, symbol_id, file_id)
+                 VALUES (1000000, 1000000, 0, 0);
              CREATE TRIGGER dangle AFTER DELETE ON paths
              BEGIN
-                 INSERT INTO unresolved_rows
-                     (source_file_id, source_symbol, callee_name, reason_id,
-                      classification_id, receiver, valid_from, valid_to)
-                 VALUES (OLD.id, 's', 'c', 1000000, 1000000, NULL, 1, NULL);
+                 INSERT INTO ledger_rows
+                     (source_file_id, source_id, callee_id, reason_id,
+                      classification_id, receiver_id, valid_from, valid_to)
+                 VALUES (OLD.id, 1000000, 1000000, 1000000, 1000000, NULL, 1, NULL);
              END;",
         )
         .unwrap();
@@ -440,10 +462,11 @@ fn issued_predicate(table: &str) -> String {
 /// The predicates before the rewrite: `NOT IN` over a `UNION` of the id columns.
 const UNION_PATHS: &str = "id NOT IN (
     SELECT file_id FROM file_payloads UNION SELECT file_id FROM file_rows
-    UNION SELECT file_id FROM digest_rows UNION SELECT source_file_id FROM edge_rows
-    UNION SELECT target_file_id FROM edge_rows UNION SELECT source_file_id FROM unresolved_rows)";
+    UNION SELECT file_id FROM digest_rows UNION SELECT source_file_id FROM edge_facts
+    UNION SELECT target_file_id FROM edge_facts UNION SELECT source_file_id FROM ledger_rows
+    UNION SELECT file_id FROM ledger_texts)";
 const UNION_TEXTS: &str = "id NOT IN (
-    SELECT reason_id FROM unresolved_rows UNION SELECT classification_id FROM unresolved_rows)";
+    SELECT reason_id FROM ledger_rows UNION SELECT classification_id FROM ledger_rows)";
 
 fn plan_steps(conn: &Connection, sql: &str) -> Vec<String> {
     conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -472,9 +495,9 @@ fn the_pool_retirement_statements_plan_without_a_union_or_a_temp_btree() {
     for (table, union, issued) in [
         ("paths", UNION_PATHS, issued_predicate("paths")),
         (
-            "unresolved_texts",
+            "ledger_texts",
             UNION_TEXTS,
-            issued_predicate("unresolved_texts"),
+            issued_predicate("ledger_texts"),
         ),
     ] {
         let old = plan_steps(
@@ -514,6 +537,7 @@ fn ids(conn: &Connection, table: &str, predicate: &str) -> Vec<i64> {
 fn the_rewritten_anti_joins_select_the_ids_the_union_forms_selected() {
     let fixture = Fixture::new();
     let conn = &fixture.inspect;
+    conn.execute_batch(v45_shape::PLANT_BY_V45_NAMES).unwrap();
     conn.execute_batch(
         "INSERT INTO paths (id, path) VALUES
             (1, 'p/payload.py'), (2, 'p/file_rows.py'), (3, 'p/digest.py'),
@@ -545,13 +569,13 @@ fn the_rewritten_anti_joins_select_the_ids_the_union_forms_selected() {
         [7],
         "only the unreferenced path"
     );
-    let texts = issued_predicate("unresolved_texts");
+    let texts = issued_predicate("ledger_texts");
     assert_eq!(
-        ids(conn, "unresolved_texts", &texts),
-        ids(conn, "unresolved_texts", UNION_TEXTS)
+        ids(conn, "ledger_texts", &texts),
+        ids(conn, "ledger_texts", UNION_TEXTS)
     );
     assert_eq!(
-        ids(conn, "unresolved_texts", &texts),
+        ids(conn, "ledger_texts", &texts),
         [4],
         "only the unreferenced text"
     );
@@ -569,6 +593,10 @@ fn a_prune_that_deletes_no_ledger_row_leaves_the_text_pool_alone() {
     for _ in 0..3 {
         fixture.commit(&[("same.py", "def same(): return 1\n")]);
     }
+    fixture
+        .inspect
+        .execute_batch(v45_shape::PLANT_BY_V45_NAMES)
+        .unwrap();
     fixture
         .inspect
         .execute(

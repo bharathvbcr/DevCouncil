@@ -248,7 +248,7 @@ fn literal_sites_are_not_read_when_no_metal_file_is_unread() {
     );
     let changed = rusqlite::Connection::open(&db)
         .unwrap()
-        .execute("UPDATE payload_literals SET value = x'00'", [])
+        .execute("UPDATE literal_values SET text = CAST(text AS BLOB)", [])
         .unwrap();
     assert!(changed > 0, "the host writes a kernel name");
     let engine = StoreQueryEngine::new(&store);
