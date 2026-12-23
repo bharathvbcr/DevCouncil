@@ -183,7 +183,7 @@ func readWorktreeIdentity(dir string, allowRepair bool) (gitWorktreeIdentity, os
 		if !ok {
 			return gitWorktreeIdentity{}, nil, false
 		}
-		targetRaw, hasPrefix := strings.CutPrefix(raw, "gitdir: ")
+		targetRaw, hasPrefix := gitFilePointer(raw)
 		if !hasPrefix {
 			return gitWorktreeIdentity{}, nil, false
 		}
@@ -422,7 +422,7 @@ func tryRepairRelocatedWorktree(candPath, knownCommonDir string) bool {
 	if !ok {
 		return false
 	}
-	targetRaw, hasPrefix := strings.CutPrefix(raw, "gitdir: ")
+	targetRaw, hasPrefix := gitFilePointer(raw)
 	if !hasPrefix {
 		return false
 	}
@@ -509,6 +509,18 @@ func isRegisteredMember(id gitWorktreeIdentity, dotInfo os.FileInfo) bool {
 		return false
 	}
 	return holder == id.checkout
+}
+
+// gitFilePointer is what raw, the text of a `.git` file, names. A `.git` file that
+// ends in "." or ".." names no worktree; git writes none.
+func gitFilePointer(raw string) (string, bool) {
+	named, ok := strings.CutPrefix(raw, "gitdir: ")
+	if !ok {
+		return "", false
+	}
+	written := strings.TrimRight(normalizeSlashes(strings.TrimRight(named, "\r\n")), "/")
+	last := written[strings.LastIndex(written, "/")+1:]
+	return named, last != "." && last != ".."
 }
 
 func resolveMetadataTarget(base, raw string) (string, bool) {

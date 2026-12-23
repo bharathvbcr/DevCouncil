@@ -3,7 +3,6 @@ package policy
 import (
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
@@ -251,7 +250,7 @@ func gitFileText(dir string) (named string, ok bool) {
 	if !ok {
 		return "", false
 	}
-	return strings.CutPrefix(raw, "gitdir: ")
+	return gitFilePointer(raw)
 }
 
 // sameFile reports whether a and b are there and the same file.

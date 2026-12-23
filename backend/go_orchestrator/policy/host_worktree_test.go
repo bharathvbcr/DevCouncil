@@ -344,6 +344,40 @@ func TestARepairStopsAtAGitFileItCannotRead(t *testing.T) {
 	refusedHard(t, r.main, repair(filepath.Join(base, "nowhere")))
 }
 
+// A `.git` file that ends in dots names no worktree, whether the folder in front
+// of them is there or not, and even where they lead to the worktree's own record.
+func TestAGitFileThatEndsInDotsIsNotFollowed(t *testing.T) {
+	r := newVerifyRepo(t)
+	file := filepath.Join(r.linked, ".git")
+	record := filepath.Join(r.main, ".git", "worktrees", "linked")
+	mustMkdir(t, filepath.Join(record, "inner"))
+	for _, dots := range []string{"/.", "/./", "/inner/..", "/inner/../", "/inner/../.", "/nowhere/..", "/nowhere/..//"} {
+		mustWrite(t, file, "gitdir: "+record+dots+"\n")
+		refusedBecause(t, r.main, repair(), repairUnread)
+		refusedHard(t, r.main, repair(r.linked))
+		if root, ok := SameRegisteredWorktree(r.main, r.linked); ok {
+			t.Errorf("%s: %s is taken for a worktree", dots, root)
+		}
+	}
+	for _, text := range []string{"gitdir: ..\n", "gitdir: .\n", `gitdir: x\..` + "\n"} {
+		mustWrite(t, file, text)
+		refusedBecause(t, r.main, repair(), repairUnread)
+	}
+	// Dots elsewhere, and names that only begin or end with them, are followed.
+	for _, text := range []string{record, "../repo/.git/worktrees/linked"} {
+		mustWrite(t, file, "gitdir: "+text+"\n")
+		allowedHost(t, r.main, repair())
+		if _, ok := SameRegisteredWorktree(r.main, r.linked); !ok {
+			t.Errorf("%s is not followed", text)
+		}
+	}
+	for _, name := range []string{"...", "x..", "..x", "x."} {
+		if _, ok := gitFilePointer("gitdir: /w/" + name + "\n"); !ok {
+			t.Errorf("%s is taken for dots", name)
+		}
+	}
+}
+
 // A repair rewrites every worktree on record, so those are asked about too.
 func TestARepairTakesNoFolderFromAnotherRepository(t *testing.T) {
 	r, stranger := newVerifyRepo(t), newVerifyRepo(t)
