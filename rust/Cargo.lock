@@ -339,6 +339,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dc-lappi"
+version = "0.2.5"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dc-parity"
 version = "0.2.5"
 dependencies = [
