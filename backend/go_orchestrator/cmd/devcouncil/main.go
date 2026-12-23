@@ -26,6 +26,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/mcp"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/skills"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/version"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/durablelog"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
@@ -41,7 +42,7 @@ func main() {
 const ProtocolVersion = 1
 
 func versionJSON() string {
-	return fmt.Sprintf(`{"ok":true,"id":"host","component":"devcouncil","version":%q,"protocol_version":%d}`, Version, ProtocolVersion)
+	return fmt.Sprintf(`{"ok":true,"id":"host","component":"devcouncil","version":%q,"build_id":%q,"protocol_version":%d}`, Version, version.BuildID(), ProtocolVersion)
 }
 
 func isVersionArg(arg string) bool {
@@ -121,7 +122,7 @@ func runVersion(args []string) int {
 			return 0
 		}
 	}
-	console.Println("devcouncil " + Version)
+	console.Println("devcouncil " + Version + " (build " + version.BuildID() + ")")
 	return 0
 }
 
