@@ -25,7 +25,7 @@ use crate::graph_intel::{
     compute_precomputed_intel, god_node_path_and_name, FileCouplingRecord, GodNode,
     PrecomputedGraphIntel,
 };
-use crate::liveness::{analyze_liveness_with_coverage, DiscoveryCoverage};
+use crate::liveness::{analyze_liveness_with_coverage, extraction_coverage, DiscoveryCoverage};
 use crate::model::{AnalysisStatus, AnalysisSummary};
 use crate::resolution_rate::{Permille, ResolutionRate, UnresolvedTaxonomy};
 
@@ -43,7 +43,9 @@ pub enum IncrementalFallbackReason {
     FullRequested,
     /// Project or package manifests changed since the cached generation.
     ManifestChanged,
-    /// Previous or current analysis status / discovery coverage is non-clean.
+    /// The previous status cannot be carried forward (it names a cause no
+    /// file accounts for), discovery coverage is non-clean or changed, or an
+    /// affected file's extraction coverage changed.
     CoverageOrStatusChanged,
     /// Resolution hit a candidate budget gap.
     BudgetGapPresent,
@@ -607,6 +609,61 @@ fn imports_semantically_equal(
         })
 }
 
+/// Whether `prev`'s status can be carried forward by an analysis that looks
+/// at the affected files alone.
+///
+/// `Ok` can. So can a `Partial` whose every cause is a file: one counted in
+/// [`crate::model::PartialCauses`] with `corpus_wide` unset, which is the
+/// sentence [`crate::liveness::ExtractionCoverage::degraded_reason`] words
+/// from per-file counts and nothing else. The scoped path then has to show
+/// only that no affected file moved between those counts
+/// ([`coverage_contribution_changed`]) and that discovery reports what it did.
+///
+/// A cause no file accounts for (community detection that did not converge,
+/// a resolution budget gap, a qualification the build added), a `Timeout`,
+/// and a `Partial` written before the causes were counted are all refused:
+/// nothing the scoped path reads says whether they still hold.
+fn status_is_carried_by_files(prev: &AnalysisSummary) -> bool {
+    match &prev.status {
+        AnalysisStatus::Ok => true,
+        AnalysisStatus::Partial { .. } => prev
+            .partial_causes
+            .as_ref()
+            .is_some_and(|causes| !causes.corpus_wide),
+        AnalysisStatus::Timeout { .. } => false,
+    }
+}
+
+/// Whether any affected file's share of the corpus's extraction coverage
+/// differs between its previous and its new extraction.
+///
+/// [`extraction_coverage`] is a sum over files, one file at a time, and the
+/// status sentence, the per-language confidence caps and the counted causes
+/// are all read from that sum. So when every affected file contributes what
+/// it did before, the sum, and with it the previous status and every cap a
+/// carried dead-code finding was given, is what a full analysis would compute
+/// again. Compared whole rather than field by field, so a count added to
+/// [`crate::liveness::ExtractionCoverage`] later is compared too.
+fn coverage_contribution_changed(
+    prev_extractions: &[Extraction],
+    new_extractions: &[Extraction],
+    affected_files: &BTreeSet<String>,
+) -> bool {
+    let contribution = |extractions: &[Extraction]| -> BTreeMap<String, _> {
+        extractions
+            .iter()
+            .filter(|ext| affected_files.contains(&ext.file_path))
+            .map(|ext| {
+                (
+                    ext.file_path.clone(),
+                    extraction_coverage(std::slice::from_ref(ext)),
+                )
+            })
+            .collect()
+    };
+    contribution(prev_extractions) != contribution(new_extractions)
+}
+
 /// Check whether an affected file's global-exemption or coverage properties
 /// changed compared to its previous extraction.
 fn global_exemption_inputs_changed(
@@ -812,7 +869,7 @@ pub fn try_analyze_incremental_scoped(
     if input.manifest_changed {
         return Err(IncrementalFallbackReason::ManifestChanged);
     }
-    if !matches!(input.prev_analysis.status, AnalysisStatus::Ok)
+    if !status_is_carried_by_files(input.prev_analysis)
         || input.discovery.charged() > 0
         || input.discovery.charged_over_limit().next().is_some()
         || input.discovery.refused_files() != input.prev_analysis.discovery_refused_files
@@ -838,6 +895,13 @@ pub fn try_analyze_incremental_scoped(
             fallback_reason: None,
             communities_changed: false,
         });
+    }
+    if coverage_contribution_changed(
+        input.prev_extractions,
+        input.new_extractions,
+        input.affected_files,
+    ) {
+        return Err(IncrementalFallbackReason::CoverageOrStatusChanged);
     }
 
     let prev_map: HashMap<&str, &Extraction> = input
@@ -1831,6 +1895,176 @@ mod tests {
         let mut r = Resolver::new();
         r.index_extractions(extractions);
         r.resolve_all(extractions).expect("resolve")
+    }
+
+    /// The affected files' share of `resolution`, as the scoped path is handed it.
+    fn slice_of(resolution: &ResolutionResult, affected: &BTreeSet<String>) -> ResolutionResult {
+        ResolutionResult {
+            edges: resolution
+                .edges
+                .iter()
+                .filter(|e| affected.contains(&e.source_file))
+                .cloned()
+                .collect(),
+            receiver_types: BTreeMap::new(),
+            reexport_chains: BTreeMap::new(),
+            unresolved: resolution
+                .unresolved
+                .iter()
+                .filter(|u| affected.contains(&u.source_file))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Three Python files beside one whose parse lost a region outside every
+    /// declaration: a charged partial parse, and so a `Partial` status every
+    /// cause of which is a file.
+    fn partial_corpus(c_py: &str) -> Vec<Extraction> {
+        vec![
+            extract_file(
+                "src/a.py",
+                "def helper():\n    return 1\n\ndef used():\n    return helper()\n",
+            ),
+            extract_file(
+                "src/b.py",
+                "from a import used\n\ndef main():\n    return used()\n",
+            ),
+            extract_file("src/broken.py", BROKEN_PY),
+            extract_file("src/c.py", c_py),
+        ]
+    }
+
+    const BROKEN_PY: &str =
+        "def ok():\n    return 1\n\n\n?? !! ))) (((\n\n\ndef after():\n    return ok()\n";
+
+    fn scoped(
+        prev: &[Extraction],
+        prev_resolution: &ResolutionResult,
+        prev_analysis: &AnalysisSummary,
+        new: &[Extraction],
+        new_resolution: &ResolutionResult,
+        affected: &BTreeSet<String>,
+    ) -> Result<IncrementalAnalysisOutcome, IncrementalFallbackReason> {
+        let only = |extractions: &[Extraction]| -> Vec<Extraction> {
+            extractions
+                .iter()
+                .filter(|e| affected.contains(&e.file_path))
+                .cloned()
+                .collect()
+        };
+        try_analyze_incremental_scoped(ScopedIncrementalAnalysisInput {
+            prev_extractions: &only(prev),
+            prev_resolution: &slice_of(prev_resolution, affected),
+            prev_analysis,
+            new_extractions: &only(new),
+            new_resolution: &slice_of(new_resolution, affected),
+            total_files: new.len(),
+            discovery: DiscoveryCoverage::none(),
+            affected_files: affected,
+            deleted_files: &BTreeSet::new(),
+            full: false,
+            manifest_changed: false,
+        })
+    }
+
+    /// A `Partial` status made only of files that still contribute what they
+    /// did is carried by the scoped path, and the summary it returns is the
+    /// one a full analysis of the edited corpus computes. Before this, every
+    /// one-file build of a repository holding a single such file loaded the
+    /// whole corpus back and analysed all of it.
+    #[test]
+    fn scoped_analysis_carries_a_partial_status_whose_causes_are_files() {
+        let e1 = partial_corpus("def standalone():\n    return 42\n");
+        let r1 = resolve(&e1);
+        let a1 = crate::analyze_with_packages(&e1, &r1, DiscoveryCoverage::none(), None);
+        assert!(
+            matches!(a1.status, AnalysisStatus::Partial { .. }),
+            "the fixture must be Partial: {:?}",
+            a1.status
+        );
+        let causes = a1
+            .partial_causes
+            .clone()
+            .expect("a Partial status counts its causes");
+        assert!(
+            !causes.corpus_wide && causes.partial_charged == 1,
+            "{causes:?}"
+        );
+
+        let e2 = partial_corpus("def standalone():\n    return 42\n# edited\n");
+        let r2 = resolve(&e2);
+        let full = crate::analyze_with_packages(&e2, &r2, DiscoveryCoverage::none(), None);
+        let affected = BTreeSet::from(["src/c.py".to_string()]);
+
+        let outcome = scoped(&e1, &r1, &a1, &e2, &r2, &affected)
+            .expect("a comment appended under a file-made Partial status is scoped");
+        assert!(outcome.incremental);
+        assert_eq!(
+            serde_json::to_string(&outcome.summary).unwrap(),
+            serde_json::to_string(&full).unwrap(),
+            "the scoped summary must equal the full one"
+        );
+    }
+
+    /// The same edit is refused when the previous status names a cause no
+    /// file accounts for, or was written before causes were counted: nothing
+    /// the scoped path reads says whether such a cause still holds.
+    #[test]
+    fn scoped_analysis_refuses_a_partial_status_no_file_accounts_for() {
+        let e1 = partial_corpus("def standalone():\n    return 42\n");
+        let r1 = resolve(&e1);
+        let a1 = crate::analyze_with_packages(&e1, &r1, DiscoveryCoverage::none(), None);
+        let e2 = partial_corpus("def standalone():\n    return 42\n# edited\n");
+        let r2 = resolve(&e2);
+        let affected = BTreeSet::from(["src/c.py".to_string()]);
+
+        let mut qualified = a1.clone();
+        qualified.qualify("a resolver rung was switched off");
+        assert_eq!(
+            scoped(&e1, &r1, &qualified, &e2, &r2, &affected).err(),
+            Some(IncrementalFallbackReason::CoverageOrStatusChanged)
+        );
+
+        let mut uncounted = a1.clone();
+        uncounted.partial_causes = None;
+        assert_eq!(
+            scoped(&e1, &r1, &uncounted, &e2, &r2, &affected).err(),
+            Some(IncrementalFallbackReason::CoverageOrStatusChanged)
+        );
+
+        let mut timed_out = a1;
+        timed_out.status = AnalysisStatus::Timeout {
+            reason: "ran out of time".to_string(),
+        };
+        assert_eq!(
+            scoped(&e1, &r1, &timed_out, &e2, &r2, &affected).err(),
+            Some(IncrementalFallbackReason::CoverageOrStatusChanged)
+        );
+    }
+
+    /// An edit that moves the edited file between coverage classes changes
+    /// the counts the status sentence and the confidence caps are read from,
+    /// so the previous status cannot be carried.
+    #[test]
+    fn scoped_analysis_refuses_an_edit_that_changes_a_files_coverage() {
+        let e1 = partial_corpus("def standalone():\n    return 42\n");
+        let r1 = resolve(&e1);
+        let a1 = crate::analyze_with_packages(&e1, &r1, DiscoveryCoverage::none(), None);
+        // The edited file stops parsing cleanly: one more charged partial parse.
+        let e2 = partial_corpus(BROKEN_PY);
+        assert_ne!(
+            extraction_coverage(&e1[3..]),
+            extraction_coverage(&e2[3..]),
+            "the edit must change the file's coverage: {:?}",
+            e2[3].parse_outcome
+        );
+        let r2 = resolve(&e2);
+        let affected = BTreeSet::from(["src/c.py".to_string()]);
+        assert_eq!(
+            scoped(&e1, &r1, &a1, &e2, &r2, &affected).err(),
+            Some(IncrementalFallbackReason::CoverageOrStatusChanged)
+        );
     }
 
     #[test]
