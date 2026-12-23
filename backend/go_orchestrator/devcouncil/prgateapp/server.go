@@ -40,27 +40,27 @@ type RepoCacheCheckoutLeaser interface {
 
 // ServerConfig configures the hosted DevCouncil PR Gate GitHub App server.
 type ServerConfig struct {
-	WebhookSecret        string
-	GitHub               GitHubClient
-	Entitlements         EntitlementChecker
-	Runner               Runner
-	Notifier             RelayNotifier
-	ReviewDispatcher     ReviewDispatcher
-	RepoCache            RepoCacheCheckoutLeaser
-	ReviewCallbackSecret string
-	ReviewCallbackURL    string
-	ReviewSigners        dc.ReviewSigners
-	ReviewSliceBudget    int
-	Scrubber             *redact.Scrubber
-	Deliveries           *DeliveryCache
-	Verdicts             *VerdictCache
-	ToolVersion          string
-	RateLimiter          *KeyedRateLimiter
-	WorkerCount          int
-	QueueCapacity        int
-	JobTimeout           time.Duration
-	RateLimitPerMinute   int
-	Now                  func() time.Time
+	WebhookSecret              string
+	GitHub                     GitHubClient
+	Entitlements               EntitlementChecker
+	Runner                     Runner
+	Notifier                   RelayNotifier
+	ReviewDispatcher           ReviewDispatcher
+	RepoCache                  RepoCacheCheckoutLeaser
+	ReviewCallbackSecret       string
+	ReviewCallbackURL          string
+	ReviewSigners              dc.ReviewSigners
+	ReviewSliceBudget          int
+	Scrubber                   *redact.Scrubber
+	Deliveries                 *DeliveryCache
+	Verdicts                   *VerdictCache
+	ToolVersion                string
+	RateLimiter                *KeyedRateLimiter
+	WorkerCount                int
+	QueueCapacity              int
+	JobTimeout                 time.Duration
+	RateLimitPerMinute         int
+	Now                        func() time.Time
 	EnableInlineReviewComments bool
 }
 

@@ -75,6 +75,23 @@ describe("DevCouncil check-pin-parity", () => {
     }
   });
 
+  it("accepts the .0 language floor only with the manifest's exact toolchain", () => {
+    for (const [directives, ok] of [
+      ["go 1.27.0\n\ntoolchain go1.27.5\n", true],
+      ["go 1.27.0\n\ntoolchain go1.27.4\n", false],
+      ["go 1.27.0\n", false],
+      ["go 1.26.0\n\ntoolchain go1.27.5\n", false],
+    ]) {
+      const dir = makeFixture({ goMod: `module example.com/dc\n\n${directives}` });
+      try {
+        const res = checkDevCouncilParity({ root: dir });
+        assert.equal(res.ok, ok, `${directives}${res.errors.join("\n")}`);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
   it("fails when go version diverges from release-train.json", () => {
     const dir = makeFixture({ goMod: "module example.com/dc\n\ngo 1.27.4\n\ntoolchain go1.27.4\n" });
     try {

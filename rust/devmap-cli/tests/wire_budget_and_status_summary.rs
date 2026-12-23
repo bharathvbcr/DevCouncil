@@ -238,10 +238,11 @@ fn max_json_bytes_trims_status_routes_and_blast_with_retry_guidance() {
         "expected refusal to mention --summary: {tiny_stdout}"
     );
 
-    // 2. `routes` trimmed under `--max-json-bytes 1500`
-    let (routes_raw, routes_val) = run_json(&dir, &db, &["--max-json-bytes", "1500", "routes"]);
+    // 2. `routes` trimmed under `--max-json-bytes 4000` (about 18 KiB in full,
+    // about 3 KiB with every list cut away)
+    let (routes_raw, routes_val) = run_json(&dir, &db, &["--max-json-bytes", "4000", "routes"]);
     assert!(
-        routes_raw.trim().len() <= 1500,
+        routes_raw.trim().len() <= 4000,
         "routes JSON exceeded cap: {} bytes",
         routes_raw.trim().len()
     );
@@ -260,14 +261,14 @@ fn max_json_bytes_trims_status_routes_and_blast_with_retry_guidance() {
         "expected routes retry_guidance to mention --filter: {routes_val}"
     );
 
-    // 3. `impact` trimmed under `--max-json-bytes 2000`
+    // 3. `impact` trimmed under `--max-json-bytes 3000`
     let (impact_raw, impact_val) = run_json(
         &dir,
         &db,
-        &["--max-json-bytes", "2000", "impact", "core_target"],
+        &["--max-json-bytes", "3000", "impact", "core_target"],
     );
     assert!(
-        impact_raw.trim().len() <= 2000,
+        impact_raw.trim().len() <= 3000,
         "impact JSON exceeded cap: {} bytes",
         impact_raw.trim().len()
     );

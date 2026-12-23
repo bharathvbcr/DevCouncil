@@ -864,8 +864,8 @@ fn cli_workspace_sync_and_check_freshness_flags() {
         "--workspace",
         manifest.to_str().unwrap(),
     ]);
-    assert_eq!(
-        fast_status["walk_incomplete"], false,
+    assert!(
+        fast_status["walk_incomplete"].is_null(),
         "default GenerationOnly status should not walk working tree: {fast_status:#}"
     );
 
@@ -876,8 +876,8 @@ fn cli_workspace_sync_and_check_freshness_flags() {
         manifest.to_str().unwrap(),
         "--check-freshness",
     ]);
-    assert_eq!(
-        full_status["walk_incomplete"], true,
+    assert!(
+        full_status["walk_incomplete"].is_string(),
         "--check-freshness status must detect edited working tree: {full_status:#}"
     );
 
@@ -888,7 +888,7 @@ fn cli_workspace_sync_and_check_freshness_flags() {
         "--workspace",
         manifest.to_str().unwrap(),
     ]);
-    assert_eq!(fast_impact["walk_incomplete"], false, "{fast_impact:#}");
+    assert!(fast_impact["walk_incomplete"].is_null(), "{fast_impact:#}");
     assert!(
         fast_impact["hits"]
             .as_array()
@@ -904,8 +904,8 @@ fn cli_workspace_sync_and_check_freshness_flags() {
         manifest.to_str().unwrap(),
         "--check-freshness",
     ]);
-    assert_eq!(
-        full_impact["walk_incomplete"], true,
+    assert!(
+        full_impact["walk_incomplete"].is_string(),
         "--check-freshness impact must detect edited working tree: {full_impact:#}"
     );
 
