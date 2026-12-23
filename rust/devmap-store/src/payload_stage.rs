@@ -163,7 +163,7 @@ fn prepare_staged_file(ord: usize, extraction: &Extraction) -> Result<PreparedSt
     let scanned_route_sites = extraction
         .source_code
         .as_deref()
-        .map(devmap_extract::route_sites::scan_source);
+        .map(|text| devmap_extract::route_sites::scan_file(&extraction.file_path, text));
     let route_sites_bytes = scanned_route_sites
         .as_ref()
         .map(|s| i64::try_from(s.source_bytes).unwrap_or(i64::MAX));

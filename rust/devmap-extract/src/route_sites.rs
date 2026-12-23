@@ -78,6 +78,43 @@ pub struct ScannedRouteSites {
     pub rows: Vec<ScannedRouteSiteRow>,
 }
 
+/// [`scan_source`] for the file at `path`, with each URL as the index may
+/// keep or show it.
+///
+/// A URL is a string literal the file writes and can carry a credential
+/// (`?password=`, `user:pass@host`), so it follows the literal rule of
+/// [`crate::secret::literal_value_for`]: the withheld marker in a secret file,
+/// the credential shape redacted elsewhere. Everything that stores or prints a
+/// scanned site goes through here; `scan_source` alone sees the text as
+/// written.
+pub fn scan_file(path: &str, text: &str) -> ScannedRouteSites {
+    let mut scanned = scan_source(text);
+    for row in &mut scanned.rows {
+        withhold_site_url(path, &mut row.url);
+    }
+    scanned
+}
+
+/// Replaces `url` with what [`crate::secret::literal_value_for`] keeps of it
+/// for `path`. An empty URL is the unreadable-shape marker row, not a value.
+pub fn withhold_site_url(path: &str, url: &mut String) {
+    if url.is_empty() {
+        return;
+    }
+    if let std::borrow::Cow::Owned(kept) = crate::secret::literal_value_for(path, url) {
+        *url = kept;
+    } else if crate::secret::is_secret_path(path) {
+        *url = crate::secret::WITHHELD_LITERAL_VALUE.to_string();
+    }
+}
+
+/// Whether a site's URL is the marker a secret file's values are stored as.
+/// The marker is not a path: its `<...>` form normalizes to a wildcard
+/// segment, which would match any one-segment route.
+pub fn site_url_is_withheld(url: &str) -> bool {
+    url == crate::secret::WITHHELD_LITERAL_VALUE
+}
+
 /// Scan `text` for HTTP client call sites (`fetch`, `axios`, `requests`,
 /// `httpx`, and HTTP client wrappers) and unreadable dynamic-URL call sites.
 pub fn scan_source(text: &str) -> ScannedRouteSites {
@@ -299,4 +336,60 @@ fn consumer_keys(window: &[&str], response_var: &str) -> Vec<String> {
         }
     }
     keys.into_iter().collect()
+}
+
+#[cfg(test)]
+mod withheld_url_tests {
+    use super::*;
+    use crate::secret::WITHHELD_LITERAL_VALUE;
+
+    /// Assembled at run time, and shaped unlike a placeholder, so the
+    /// credential-shape rule sees a value.
+    fn password() -> String {
+        ["q7", "Rw", "zK", "39", "vL", "tB", "x4", "Hn"].concat()
+    }
+
+    /// A scanned site's URL follows the literal rule: withheld in a secret
+    /// file, credential shape redacted elsewhere, untouched otherwise. The
+    /// unreadable-shape marker row keeps its empty URL.
+    #[test]
+    fn scan_file_withholds_credentials_in_site_urls() {
+        let password = password();
+        let query = ["pass", "word=", &password].concat();
+        let source = format!(
+            "export async function load(u) {{\n  const res = await fetch('/api/items?{query}');\n  await fetch(u);\n  return res;\n}}\n"
+        );
+        let raw = scan_source(&source);
+        assert!(
+            raw.rows.iter().any(|row| row.url.contains(&password)),
+            "premise: the scan reads the URL as written: {raw:?}"
+        );
+
+        let secret = scan_file("secrets/client.ts", &source);
+        assert_eq!(secret.rows.len(), raw.rows.len());
+        assert_eq!(secret.source_bytes, raw.source_bytes);
+        for row in &secret.rows {
+            if row.unreadable_count > 0 {
+                assert_eq!(row.url, "", "{row:?}");
+            } else {
+                assert_eq!(row.url, WITHHELD_LITERAL_VALUE, "{row:?}");
+                assert!(site_url_is_withheld(&row.url));
+            }
+        }
+
+        let ordinary = scan_file("src/client.ts", &source);
+        let urls: Vec<&str> = ordinary
+            .rows
+            .iter()
+            .filter(|row| !row.url.is_empty())
+            .map(|row| row.url.as_str())
+            .collect();
+        assert_eq!(urls.len(), 1, "{ordinary:?}");
+        assert!(!urls[0].contains(&password), "{urls:?}");
+        assert!(urls[0].starts_with("/api/items?"), "{urls:?}");
+        assert!(!site_url_is_withheld(urls[0]));
+
+        let plain = "fetch('/api/items?page=2');\n";
+        assert_eq!(scan_file("src/client.ts", plain), scan_source(plain));
+    }
 }

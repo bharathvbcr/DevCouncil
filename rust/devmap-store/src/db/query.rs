@@ -6485,10 +6485,15 @@ impl Store {
             if seen.is_multiple_of(256) && stop() {
                 return Ok(None);
             }
+            // A row written before site URLs followed the literal rule, and
+            // not yet rewritten, answers as a fresh one does.
+            let path: String = row.get(0)?;
+            let mut url: String = row.get(2)?;
+            devmap_extract::route_sites::withhold_site_url(&path, &mut url);
             rows.push(super::StoredRouteSite {
-                path: row.get(0)?,
+                path,
                 line: usize::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0),
-                url: row.get(2)?,
+                url,
                 verb: row.get(3)?,
                 response_var: row.get(4)?,
                 keys_json: row.get(5)?,

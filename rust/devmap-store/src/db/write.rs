@@ -292,7 +292,7 @@ pub(crate) fn serialize_payload(extraction: &Extraction) -> Result<PayloadJson> 
     let route_sites = extraction
         .source_code
         .as_deref()
-        .map(devmap_extract::route_sites::scan_source);
+        .map(|text| devmap_extract::route_sites::scan_file(&extraction.file_path, text));
     let mut payload = PayloadJson::new(parse_outcome, engine, &extraction_json, entry_wiring)?;
     payload.route_sites = route_sites;
     Ok(payload)
@@ -600,8 +600,25 @@ impl Store {
     ///
     /// Inserted then deleted rather than updated in place: `value` is in the
     /// key, and two values at one site collapse to one marker row.
+    ///
+    /// SQLite leaves a rewritten or deleted cell's old bytes in the page's
+    /// free space, so the scrub runs with `secure_delete` on: the value it
+    /// replaces is zeroed, not just unlinked. The connection's own setting is
+    /// put back afterwards.
     #[cfg(feature = "parse")]
     fn scrub_secret_values(tx: &Connection) -> Result<()> {
+        let previous: i64 = tx.query_row("PRAGMA secure_delete", [], |row| row.get(0))?;
+        tx.query_row("PRAGMA secure_delete = ON", [], |row| row.get::<_, i64>(0))?;
+        let scrubbed = Self::scrub_secret_values_zeroing(tx);
+        // 0 is off, 1 on, 2 the "fast" mode: all three are accepted back.
+        tx.query_row(&format!("PRAGMA secure_delete = {previous}"), [], |row| {
+            row.get::<_, i64>(0)
+        })?;
+        scrubbed
+    }
+
+    #[cfg(feature = "parse")]
+    fn scrub_secret_values_zeroing(tx: &Connection) -> Result<()> {
         use devmap_extract::secret::{
             is_secret_path, withhold_secret_values_json, WITHHELD_LITERAL_VALUE,
         };
@@ -641,6 +658,17 @@ impl Store {
             "UPDATE file_payloads SET extraction_json = ?2, entry_wiring_json = ?3
               WHERE payload_id = ?1",
         )?;
+        // A scanned client call site's URL is a literal too, kept in its own
+        // table. The empty URL is the unreadable-shape marker row.
+        let mut withhold_site_urls = if Self::relation_is_table(tx, "payload_route_sites")? {
+            Some(tx.prepare(
+                "UPDATE payload_route_sites SET url = ?2
+                  WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
+                    AND url <> '' AND url <> ?2",
+            )?)
+        } else {
+            None
+        };
         let has_ask_body_fts = Self::has_ask_body_fts(tx)?;
         let mut drop_body_fts = if has_ask_body_fts {
             Some(tx.prepare("DELETE FROM ask_body_fts WHERE rowid >= ?1 AND rowid < ?2")?)
@@ -650,6 +678,9 @@ impl Store {
         for (id, path) in secret_ids {
             withhold.execute(params![id, WITHHELD_LITERAL_VALUE])?;
             drop_values.execute(params![id, WITHHELD_LITERAL_VALUE])?;
+            if let Some(ref mut stmt) = withhold_site_urls {
+                stmt.execute(params![id, WITHHELD_LITERAL_VALUE])?;
+            }
             let rows = payloads
                 .query_map(params![id], |row| {
                     let payload_id: i64 = row.get(0)?;

@@ -489,7 +489,7 @@ fn scan_sites_for_files(
         };
         report.files_read += 1;
         report.source_bytes_read += text.len() as u64;
-        let scanned = devmap_extract::route_sites::scan_source(&text);
+        let scanned = devmap_extract::route_sites::scan_file(rel, &text);
         for row in scanned.rows {
             if row.unreadable_count > 0 && row.url.is_empty() {
                 report.sites_unreadable_shape += row.unreadable_count;
@@ -922,6 +922,7 @@ pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
         }
         let consumers: Vec<Value> = sites
             .iter()
+            .filter(|site| !devmap_extract::route_sites::site_url_is_withheld(&site.url))
             .filter(|site| paths_match(&row.path, &site.url))
             .filter(|site| verbs_compatible(&row.verb, &site.verb))
             .map(Site::to_json)
@@ -1971,6 +1972,7 @@ fn route_map_with_analysis_from_store(
         }
         let consumers: Vec<Value> = sites
             .iter()
+            .filter(|site| !devmap_extract::route_sites::site_url_is_withheld(&site.url))
             .filter(|site| paths_match(&row.path, &site.url))
             .filter(|site| verbs_compatible(&row.verb, &site.verb))
             .map(Site::to_json)
