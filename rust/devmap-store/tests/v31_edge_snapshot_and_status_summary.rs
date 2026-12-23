@@ -307,15 +307,15 @@ fn retention_pruning_removes_superseded_snapshots_and_summaries() {
 }
 
 #[test]
-fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
+fn v32_store_migrates_cleanly_to_v33_and_records_the_current_reader_floor() {
     assert_eq!(CURRENT_SCHEMA_VERSION, 47);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 47);
     assert!(Store::schema_is_migratable(30));
     assert!(Store::schema_is_migratable(32));
 
     let (dir, _repo, db) = build_fixture("v32-compat");
-    // A fresh v33 store stamps min_reader_schema = 30 so v30 read-only readers
-    // (such as embedding readers) can still open it without re-vendoring.
+    // A fresh store stamps the floor of the schema that wrote it. v33 itself
+    // kept 30; v47 raised it, because its full-text indexes hold no text.
     {
         let conn = Connection::open(&db).unwrap();
         let floor: i32 = conn
@@ -323,7 +323,7 @@ fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(floor, 30);
+        assert_eq!(floor, 47);
 
         conn.execute_batch(
             "DROP TABLE generation_scoped_attribution_buckets;

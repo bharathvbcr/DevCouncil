@@ -701,19 +701,19 @@ impl Store {
         };
 
         let mut conn = lock_conn(&self.conn)?;
-        let definition: String = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nodes_fts'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| {
-                refusal(
-                    "this store has no `nodes_fts` table to repair; it is not a current \
+        // Whether the store has an index is read from the store; what the index
+        // looks like is the current schema's to say, settings included.
+        let definition_of = |conn: &Connection, index: &str| -> Result<Option<&'static str>> {
+            Ok(Self::relation_is_table(conn, index)?
+                .then(|| crate::schema::full_text_index_sql(index))
+                .flatten())
+        };
+        let definition: &'static str = definition_of(&conn, "nodes_fts")?.ok_or_else(|| {
+            refusal(
+                "this store has no `nodes_fts` table to repair; it is not a current \
                      DevMap store — run `devmap build`",
-                )
-            })?;
+            )
+        })?;
 
         let is_corrupt = |error: &rusqlite::Error| {
             error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt)
@@ -730,20 +730,8 @@ impl Store {
         // `ask_fts` (schema v32) and `ask_body_fts` (schema v45) are rebuilt
         // alongside `nodes_fts` when the schema has them, in place and in the
         // clean clone alike.
-        let ask_definition: Option<String> = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ask_fts'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let ask_body_definition: Option<String> = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ask_body_fts'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let ask_definition = definition_of(&conn, "ask_fts")?;
+        let ask_body_definition = definition_of(&conn, "ask_body_fts")?;
 
         let in_place = (|| -> Result<InPlaceOutcome> {
             let tx = conn.transaction()?;
@@ -754,7 +742,7 @@ impl Store {
                     Err(error)
                 };
             }
-            if let Err(error) = tx.execute_batch(&definition) {
+            if let Err(error) = tx.execute_batch(definition) {
                 return if is_corrupt(&error) {
                     Ok(InPlaceOutcome::NeedsCleanClone(error))
                 } else {
@@ -771,7 +759,7 @@ impl Store {
                     Err(error)
                 };
             }
-            if let Some(ask_def) = ask_definition.as_deref() {
+            if let Some(ask_def) = ask_definition {
                 let rebuilt = tx
                     .execute_batch("DROP TABLE ask_fts")
                     .and_then(|()| tx.execute_batch(ask_def))
@@ -784,7 +772,7 @@ impl Store {
                     };
                 }
             }
-            if let Some(ask_body_def) = ask_body_definition.as_deref() {
+            if let Some(ask_body_def) = ask_body_definition {
                 let rebuilt = tx
                     .execute_batch("DROP TABLE ask_body_fts")
                     .and_then(|()| tx.execute_batch(ask_body_def))
@@ -819,9 +807,9 @@ impl Store {
             self.repair_fts_by_clean_clone(
                 &mut conn,
                 db_path,
-                &definition,
-                ask_definition.as_deref(),
-                ask_body_definition.as_deref(),
+                definition,
+                ask_definition,
+                ask_body_definition,
             )?;
         }
 
@@ -1571,15 +1559,19 @@ impl Store {
         // FTS5 deletes only tombstone their postings; without a merge the freed
         // space stays inside the index and the prune reclaims nothing there.
         //
-        // Only when this prune removed full-text rows. Until v28 every prune
-        // removed a whole generation's worth, so the merge was unconditional --
-        // and it is a rewrite of every segment, which is not a cost to pay for a
-        // prune that deleted nothing from the index. A one-file edit retires one
-        // payload's rows, and the rows it adds are a small new segment the
-        // index merges on its own schedule.
+        // Only when this prune removed full-text rows, and then a bounded
+        // `merge` and not `optimize`. `optimize` rewrites every segment, 23 MiB
+        // on DevCouncil, and a one-file edit retires one payload's rows; the
+        // merge picks up segments that have accumulated and, in an index that
+        // counts its deletions (`contentless_delete`), one with a tenth or more
+        // of its rows deleted, and leaves the rest where it is.
         if fts_rows_removed > 0 {
-            tx.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('optimize')", [])?;
-            tx.execute("INSERT INTO ask_fts(ask_fts) VALUES('optimize')", [])?;
+            for index in ["nodes_fts", "ask_fts", "ask_body_fts"] {
+                tx.execute(
+                    &format!("INSERT INTO {index}({index}, rank) VALUES('merge', 500)"),
+                    [],
+                )?;
+            }
         }
 
         tx.commit()?;

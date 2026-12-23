@@ -20,7 +20,7 @@ use crate::schema::{
     MIGRATION_V47_GENERATION_COPIES, MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES,
     MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9,
     MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE, SEED_REBIND_TABLE,
-    VALIDITY_RANGE_TABLES,
+    V47_FULL_TEXT_INDEXES, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -663,7 +663,47 @@ impl Store {
         }
         Self::compact_ledger_reasons(conn)?;
         Self::move_edges_and_literals_onto_symbols(conn)?;
-        Self::share_generation_copies(conn)
+        Self::share_generation_copies(conn)?;
+        Self::drop_full_text_copies(conn)
+    }
+
+    /// The fourth part of the v47 rung ([`V47_FULL_TEXT_INDEXES`]): the three
+    /// full-text indexes without their copies of the text.
+    ///
+    /// Guarded on the shape and counted on both sides like the parts before it:
+    /// a symbol missing from an index is one that search reports as absent.
+    fn drop_full_text_copies(conn: &Connection) -> Result<()> {
+        for (index, columns, create) in V47_FULL_TEXT_INDEXES {
+            // Only an index that keeps its text has a `_content` table.
+            if !Self::relation_exists(conn, &format!("{index}_content"))? {
+                continue;
+            }
+            let count = |relation: &str| -> Result<i64> {
+                conn.query_row(&format!("SELECT COUNT(*) FROM {relation}"), [], |row| {
+                    row.get(0)
+                })
+            };
+            let before = count(index)?;
+            if before == 0 {
+                conn.execute_batch(&format!("DROP TABLE {index}; {create}"))?;
+                continue;
+            }
+            conn.execute_batch(&format!(
+                "ALTER TABLE {index} RENAME TO {index}_moving;
+                 {create}
+                 INSERT INTO {index} (rowid, {columns})
+                 SELECT rowid, {columns} FROM {index}_moving ORDER BY rowid;
+                 DROP TABLE {index}_moving;"
+            ))?;
+            let after = count(index)?;
+            if before != after {
+                return Err(refusal(format!(
+                    "moving the full-text index {index} off its copy of the text lost rows: \
+                     {before} before, {after} after; the store has been left unmigrated"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The third part of the v47 rung ([`MIGRATION_V47_GENERATION_COPIES`]):

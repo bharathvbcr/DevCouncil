@@ -26,7 +26,7 @@ use devmap_resolve::model::{
 #[cfg(feature = "parse")]
 use rusqlite::OptionalExtension;
 #[cfg(feature = "parse")]
-use rusqlite::{params, params_from_iter, Connection, Result, ToSql};
+use rusqlite::{params, params_from_iter, Connection, Result};
 #[cfg(feature = "parse")]
 use std::collections::BTreeMap;
 #[cfg(feature = "parse")]
@@ -34,53 +34,61 @@ use std::path::Path;
 #[cfg(feature = "parse")]
 use std::sync::{mpsc, Mutex, PoisonError};
 
+/// Adds one symbol to the three full-text indexes.
+///
+/// One row per statement, on purpose. FTS5 collects postings in memory and
+/// writes them as a segment, and a segment is also written whenever SQLite
+/// opens a savepoint; a multi-row `INSERT` inside a transaction opens one per
+/// statement. Fifty rows at a time therefore wrote a segment per fifty rows and
+/// then merged them: 1.27 s against 0.56 s for DevCouncil's 69,828 bodies.
+///
+/// `body` is `None` for a file whose text must not be indexed (a secret path);
+/// it then has no row in `ask_body_fts` at all.
 #[cfg(feature = "parse")]
-const FTS_CHUNK_SIZE: usize = 50;
+struct FullTextWriter<'c> {
+    nodes: rusqlite::CachedStatement<'c>,
+    ask: rusqlite::CachedStatement<'c>,
+    ask_body: rusqlite::CachedStatement<'c>,
+}
 
 #[cfg(feature = "parse")]
-const FTS_50_SQL: &str = concat!(
-    "INSERT INTO nodes_fts (rowid, name, qualified_name, path) VALUES ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?)"
-);
+impl<'c> FullTextWriter<'c> {
+    fn new(conn: &'c Connection) -> Result<Self> {
+        Ok(Self {
+            nodes: conn.prepare_cached(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, path) VALUES (?1, ?2, ?3, ?4)",
+            )?,
+            ask: conn.prepare_cached(
+                "INSERT INTO ask_fts (rowid, name, qualified_name, docstring)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?,
+            ask_body: conn
+                .prepare_cached("INSERT INTO ask_body_fts (rowid, body) VALUES (?1, ?2)")?,
+        })
+    }
 
-#[cfg(feature = "parse")]
-const ASK_FTS_50_SQL: &str = concat!(
-    "INSERT INTO ask_fts (rowid, name, qualified_name, docstring) VALUES ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
-    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?)"
-);
-
-#[cfg(feature = "parse")]
-const ASK_BODY_FTS_50_SQL: &str = concat!(
-    "INSERT INTO ask_body_fts (rowid, body) VALUES ",
-    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
-    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
-    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
-    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
-    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
-    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
-    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
-    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
-    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
-    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?)"
-);
+    #[allow(clippy::too_many_arguments)]
+    fn insert(
+        &mut self,
+        rowid: i64,
+        name: &str,
+        qualified_name: &str,
+        path: &str,
+        ask_name: &str,
+        ask_qualified_name: &str,
+        ask_docstring: &str,
+        body: Option<&str>,
+    ) -> Result<()> {
+        self.nodes
+            .execute(params![rowid, name, qualified_name, path])?;
+        self.ask
+            .execute(params![rowid, ask_name, ask_qualified_name, ask_docstring])?;
+        if let Some(body) = body {
+            self.ask_body.execute(params![rowid, body])?;
+        }
+        Ok(())
+    }
+}
 
 #[cfg(feature = "parse")]
 const LITERAL_INSERT_SQL: &str = "INSERT OR IGNORE INTO literal_sites
@@ -865,6 +873,7 @@ impl Store {
         } else {
             None
         };
+        let mut body_rows_dropped = 0;
         for (id, path) in secret_ids {
             withhold.execute(params![id, WITHHELD_LITERAL_VALUE])?;
             drop_values.execute(params![id, WITHHELD_LITERAL_VALUE])?;
@@ -879,7 +888,7 @@ impl Store {
                 if let Some(ref mut stmt) = drop_body_fts {
                     let low = payload_id << crate::schema::NODE_ORD_BITS;
                     let high = low + i64::from(crate::schema::MAX_NODES_PER_PAYLOAD);
-                    stmt.execute(params![low, high])?;
+                    body_rows_dropped += stmt.execute(params![low, high])?;
                 }
                 let mut payload: serde_json::Value =
                     serde_json::from_str(&json).map_err(|error| {
@@ -900,6 +909,14 @@ impl Store {
                     ])?;
                 }
             }
+        }
+        if body_rows_dropped > 0 {
+            // A deleted row's words stay in the index's segments until those
+            // are merged, and these are words that must not stay.
+            tx.execute(
+                "INSERT INTO ask_body_fts(ask_body_fts) VALUES('optimize')",
+                [],
+            )?;
         }
         Ok(())
     }
@@ -1025,10 +1042,7 @@ impl Store {
                     buf
                 })
             };
-        let mut fts_chunk: Vec<(i64, &str, &str)> = Vec::with_capacity(FTS_CHUNK_SIZE);
-        let mut ask_fts_chunk: Vec<(i64, String, String, String)> =
-            Vec::with_capacity(FTS_CHUNK_SIZE);
-        let mut ask_body_fts_chunk: Vec<(i64, String)> = Vec::with_capacity(FTS_CHUNK_SIZE);
+        let mut full_text = FullTextWriter::new(tx)?;
         let source_code = spilled
             .map(|s| s.source_code.as_deref())
             .unwrap_or(extraction.source_code.as_deref());
@@ -1070,7 +1084,6 @@ impl Store {
                     sketch_blob,
                 ])?;
             }
-            fts_chunk.push((fts_rowid, sym.name.as_str(), sym.qualified_name.as_str()));
             let ask_name = crate::ask_fts::tokenize_for_fts(&sym.name, None);
             let ask_qname = crate::ask_fts::tokenize_for_fts(&sym.qualified_name, None);
             let ask_doc = sym
@@ -1083,88 +1096,38 @@ impl Store {
                     )
                 })
                 .unwrap_or_default();
-            ask_fts_chunk.push((fts_rowid, ask_name, ask_qname, ask_doc));
-            if !is_secret_file {
-                let ask_body = if sym.kind == devmap_extract::model::SymbolKind::File
-                    && has_non_file_symbols
-                {
-                    String::new()
-                } else {
-                    source_code
-                        .map(|src| {
-                            crate::ask_fts::extract_symbol_body_tokens(
-                                src,
-                                sym.span.start_byte,
-                                sym.span.end_byte,
-                            )
-                        })
-                        .unwrap_or_default()
-                };
-                ask_body_fts_chunk.push((fts_rowid, ask_body));
-            }
-            if fts_chunk.len() == FTS_CHUNK_SIZE {
-                let _charge = charge(&mut spent.fts);
-                let mut params_vec: Vec<&dyn ToSql> = Vec::with_capacity(FTS_CHUNK_SIZE * 4);
-                for item in &fts_chunk {
-                    params_vec.push(&item.0);
-                    params_vec.push(&item.1);
-                    params_vec.push(&item.2);
-                    params_vec.push(&extraction.file_path);
-                }
-                tx.prepare_cached(FTS_50_SQL)?
-                    .execute(params_from_iter(params_vec.iter()))?;
-                fts_chunk.clear();
-
-                let mut ask_params: Vec<&dyn ToSql> = Vec::with_capacity(FTS_CHUNK_SIZE * 4);
-                for item in &ask_fts_chunk {
-                    ask_params.push(&item.0);
-                    ask_params.push(&item.1);
-                    ask_params.push(&item.2);
-                    ask_params.push(&item.3);
-                }
-                tx.prepare_cached(ASK_FTS_50_SQL)?
-                    .execute(params_from_iter(ask_params.iter()))?;
-                ask_fts_chunk.clear();
-
-                if ask_body_fts_chunk.len() == FTS_CHUNK_SIZE {
-                    let mut ask_body_params: Vec<&dyn ToSql> =
-                        Vec::with_capacity(FTS_CHUNK_SIZE * 2);
-                    for item in &ask_body_fts_chunk {
-                        ask_body_params.push(&item.0);
-                        ask_body_params.push(&item.1);
-                    }
-                    tx.prepare_cached(ASK_BODY_FTS_50_SQL)?
-                        .execute(params_from_iter(ask_body_params.iter()))?;
-                    ask_body_fts_chunk.clear();
-                }
-            }
-        }
-        if !fts_chunk.is_empty() {
+            let ask_body = if is_secret_file {
+                None
+            } else {
+                Some(
+                    if sym.kind == devmap_extract::model::SymbolKind::File && has_non_file_symbols {
+                        String::new()
+                    } else {
+                        source_code
+                            .map(|src| {
+                                crate::ask_fts::extract_symbol_body_tokens(
+                                    src,
+                                    sym.span.start_byte,
+                                    sym.span.end_byte,
+                                )
+                            })
+                            .unwrap_or_default()
+                    },
+                )
+            };
             let _charge = charge(&mut spent.fts);
-            let mut single_stmt = tx.prepare_cached(
-                "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
-                 VALUES (?1, ?2, ?3, ?4)",
+            full_text.insert(
+                fts_rowid,
+                &sym.name,
+                &sym.qualified_name,
+                &extraction.file_path,
+                &ask_name,
+                &ask_qname,
+                &ask_doc,
+                ask_body.as_deref(),
             )?;
-            for (rowid, name, qname) in fts_chunk.drain(..) {
-                single_stmt.execute(params![rowid, name, qname, extraction.file_path])?;
-            }
-            let mut single_ask_stmt = tx.prepare_cached(
-                "INSERT INTO ask_fts (rowid, name, qualified_name, docstring)
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for (rowid, name, qname, doc) in ask_fts_chunk.drain(..) {
-                single_ask_stmt.execute(params![rowid, name, qname, doc])?;
-            }
-            if !ask_body_fts_chunk.is_empty() {
-                let mut single_ask_body_stmt = tx.prepare_cached(
-                    "INSERT INTO ask_body_fts (rowid, body)
-                     VALUES (?1, ?2)",
-                )?;
-                for (rowid, body) in ask_body_fts_chunk.drain(..) {
-                    single_ask_body_stmt.execute(params![rowid, body])?;
-                }
-            }
         }
+        drop(full_text);
         if !clone_blocks_slice.is_empty() {
             let _charge = charge(&mut spent.nodes);
             let mut kinds = super::symbols::TextPool::load(tx, "clone_block_kinds")?;
@@ -6432,10 +6395,7 @@ impl Store {
                 ))
             })?;
 
-            let mut fts_chunk: Vec<(i64, String, String)> = Vec::with_capacity(FTS_CHUNK_SIZE);
-            let mut ask_fts_chunk: Vec<(i64, String, String, String)> =
-                Vec::with_capacity(FTS_CHUNK_SIZE);
-            let mut ask_body_fts_chunk: Vec<(i64, String)> = Vec::with_capacity(FTS_CHUNK_SIZE);
+            let mut full_text = FullTextWriter::new(tx)?;
 
             let mut payload_rows = payloads_stmt.query([])?;
             while let Some(row) = payload_rows.next()? {
@@ -6580,9 +6540,6 @@ impl Store {
                 }
 
                 if write_children {
-                    fts_chunk.clear();
-                    ask_fts_chunk.clear();
-                    ask_body_fts_chunk.clear();
                     while let Some((
                         ord_in_file,
                         name,
@@ -6626,75 +6583,17 @@ impl Store {
                                 body_sketch,
                             ])?;
                         }
-                        fts_chunk.push((fts_rowid, name, qualified_name));
-                        ask_fts_chunk.push((fts_rowid, ask_name, ask_qname, ask_doc));
-                        if let Some(body) = ask_body {
-                            ask_body_fts_chunk.push((fts_rowid, body));
-                        }
-                        if fts_chunk.len() == FTS_CHUNK_SIZE {
-                            let _charge = charge(&mut spent.fts);
-                            let mut params_vec: Vec<&dyn ToSql> =
-                                Vec::with_capacity(FTS_CHUNK_SIZE * 4);
-                            for item in &fts_chunk {
-                                params_vec.push(&item.0);
-                                params_vec.push(&item.1);
-                                params_vec.push(&item.2);
-                                params_vec.push(&file_path);
-                            }
-                            tx.prepare_cached(FTS_50_SQL)?
-                                .execute(params_from_iter(params_vec.iter()))?;
-                            fts_chunk.clear();
-
-                            let mut ask_params: Vec<&dyn ToSql> =
-                                Vec::with_capacity(FTS_CHUNK_SIZE * 4);
-                            for item in &ask_fts_chunk {
-                                ask_params.push(&item.0);
-                                ask_params.push(&item.1);
-                                ask_params.push(&item.2);
-                                ask_params.push(&item.3);
-                            }
-                            tx.prepare_cached(ASK_FTS_50_SQL)?
-                                .execute(params_from_iter(ask_params.iter()))?;
-                            ask_fts_chunk.clear();
-
-                            if ask_body_fts_chunk.len() == FTS_CHUNK_SIZE {
-                                let mut ask_body_params: Vec<&dyn ToSql> =
-                                    Vec::with_capacity(FTS_CHUNK_SIZE * 2);
-                                for item in &ask_body_fts_chunk {
-                                    ask_body_params.push(&item.0);
-                                    ask_body_params.push(&item.1);
-                                }
-                                tx.prepare_cached(ASK_BODY_FTS_50_SQL)?
-                                    .execute(params_from_iter(ask_body_params.iter()))?;
-                                ask_body_fts_chunk.clear();
-                            }
-                        }
-                    }
-                    if !fts_chunk.is_empty() {
                         let _charge = charge(&mut spent.fts);
-                        let mut single_stmt = tx.prepare_cached(
-                            "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
-                             VALUES (?1, ?2, ?3, ?4)",
+                        full_text.insert(
+                            fts_rowid,
+                            &name,
+                            &qualified_name,
+                            &file_path,
+                            &ask_name,
+                            &ask_qname,
+                            &ask_doc,
+                            ask_body.as_deref(),
                         )?;
-                        for (rowid, name, qname) in fts_chunk.drain(..) {
-                            single_stmt.execute(params![rowid, name, qname, file_path])?;
-                        }
-                        let mut single_ask_stmt = tx.prepare_cached(
-                            "INSERT INTO ask_fts (rowid, name, qualified_name, docstring)
-                             VALUES (?1, ?2, ?3, ?4)",
-                        )?;
-                        for (rowid, name, qname, doc) in ask_fts_chunk.drain(..) {
-                            single_ask_stmt.execute(params![rowid, name, qname, doc])?;
-                        }
-                        if !ask_body_fts_chunk.is_empty() {
-                            let mut single_ask_body_stmt = tx.prepare_cached(
-                                "INSERT INTO ask_body_fts (rowid, body)
-                                 VALUES (?1, ?2)",
-                            )?;
-                            for (rowid, body) in ask_body_fts_chunk.drain(..) {
-                                single_ask_body_stmt.execute(params![rowid, body])?;
-                            }
-                        }
                     }
 
                     {

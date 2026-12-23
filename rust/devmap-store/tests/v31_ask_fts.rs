@@ -2,7 +2,7 @@
 //! numbered v31 on its branch, renumbered after v31 went to the `unresolved_rows`
 //! indexes):
 //! - v31 -> v32 migration backfills camelCase names, qualified names, and docstrings
-//! - `MIN_READER_SCHEMA_VERSION` stays at 30 so v30 read-only readers remain compatible
+//! - the migrated store records the current reader floor over the one it carried
 //! - `strip_staged_literals` clears all docstring tokens from `ask_fts` (including raw bytes)
 //! - `ask_fts` damage triggers `full_text_damage` degraded open and `repair_fts` restores it
 //! - `MAX_ASK_FTS_DOCSTRING_TOKENS` bounds stored docstring tokens per symbol
@@ -60,7 +60,7 @@ fn write_sample_store(db: &Path, docstring: &str) {
 }
 
 #[test]
-fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
+fn v31_to_v32_migration_backfills_ask_fts_and_records_the_current_reader_floor() {
     let dir = temp_dir("migrate");
     let db = dir.join("devmap.sqlite");
     write_sample_store(&db, "evicts stale LLMCache entries after timeout");
@@ -79,7 +79,7 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
     // Re-opening as writer runs migrate_to_v32 (backfilling ask_fts) and every rung through migrate_to_v45.
     let store = Store::open(&db).unwrap();
     assert_eq!(CURRENT_SCHEMA_VERSION, 47);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 47);
 
     let conn = rusqlite::Connection::open(&db).unwrap();
     let version: i32 = conn
@@ -91,7 +91,10 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
         })
         .unwrap();
     assert_eq!(version, CURRENT_SCHEMA_VERSION);
-    assert_eq!(floor, 30, "v30 read-only readers must still be admitted");
+    assert_eq!(
+        floor, MIN_READER_SCHEMA_VERSION,
+        "the floor the v31 store carried must not outlive its migration"
+    );
 
     // Querying by camelCase-split docstring terms ("llm", "cache", "timeout")
     // and symbol name terms ("http", "response") must find parseHTTPResponse.
@@ -307,14 +310,17 @@ fn docstring_tokens_in_ask_fts_are_bounded() {
     write_sample_store(&db, &huge_doc);
 
     let conn = rusqlite::Connection::open(&db).unwrap();
-    let stored_doc: String = conn
+    // The index holds the words and not the docstring they came from.
+    conn.execute_batch("CREATE VIRTUAL TABLE temp.words USING fts5vocab(main, ask_fts, instance)")
+        .unwrap();
+    let count: i64 = conn
         .query_row(
-            "SELECT docstring FROM ask_fts WHERE name LIKE '%http%'",
+            "SELECT COUNT(*) FROM temp.words WHERE col = 'docstring'",
             [],
             |row| row.get(0),
         )
         .unwrap();
-    let count = stored_doc.split_whitespace().count();
+    let count = usize::try_from(count).unwrap();
     assert_eq!(
         count, MAX_ASK_FTS_DOCSTRING_TOKENS,
         "docstring tokens must be bounded at MAX_ASK_FTS_DOCSTRING_TOKENS"

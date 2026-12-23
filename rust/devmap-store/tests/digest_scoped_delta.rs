@@ -1327,7 +1327,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
     // (precomputed graph-intelligence summary tables), and v45 (body-token
     // FTS) each raised the store schema; the reader floor stays at v30.
     assert_eq!(version, 47);
-    assert_eq!(floor, 30);
+    assert_eq!(floor, 47);
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -7528,8 +7528,8 @@ path, or `file::symbol` for both `from` and `to`"
         let total_matches = page.total_matches;
 
         // Compute `coverage_note` on the BM25 head before graph re-ranking,
-        // using FTS5 term-presence probes (`page.present_terms`) and the
-        // pre-tokenized columns already returned for the top candidates.
+        // using FTS5 term-presence probes (`page.present_terms`) and the words
+        // the page says the top candidates hold.
         let coverage_note = if probe_terms.is_empty() {
             None
         } else {
@@ -7544,16 +7544,12 @@ path, or `file::symbol` for both `from` and `to`"
                 .map(|cand| {
                     let mut doc_terms: std::collections::HashSet<&str> =
                         std::collections::HashSet::new();
-                    for col in [
-                        &cand.name_tokens,
-                        &cand.qualified_name_tokens,
-                        &cand.docstring_tokens,
-                        &cand.body_tokens,
-                    ] {
+                    for col in [&cand.name_tokens, &cand.qualified_name_tokens] {
                         for tok in col.split_whitespace() {
                             doc_terms.insert(tok);
                         }
                     }
+                    doc_terms.extend(cand.text_terms.iter().map(String::as_str));
                     present
                         .iter()
                         .filter(|term| doc_terms.contains(term.as_str()))

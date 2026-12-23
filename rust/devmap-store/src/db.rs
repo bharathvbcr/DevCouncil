@@ -12,6 +12,7 @@ use rusqlite::types::ToSql;
 use rusqlite::{params_from_iter, Connection, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod ask_postings;
 mod breaking_cache;
 mod delta_reuse;
 #[cfg(feature = "parse")]
@@ -3202,6 +3203,7 @@ pub struct AskFtsOptions<'a> {
     pub names_only: bool,
     /// When `true` (stacked worktree delta merging), populates `doc_freqs` and
     /// `avg_doc_len` so delta candidates can be scored on the same BM25 scale.
+    /// When `false` the page's `avg_doc_len` is only a default.
     pub need_bm25_stats: bool,
 }
 
@@ -3231,14 +3233,15 @@ pub struct AskFtsCandidate {
     pub symbol: StoredSymbol,
     /// Positive lexical relevance score (higher is better).
     pub score: f32,
-    /// Pre-tokenized `name` terms from `ask_fts`.
+    /// The words of `name`, as `ask_fts` indexes them.
     pub name_tokens: String,
-    /// Pre-tokenized `qualified_name` terms from `ask_fts`.
+    /// The words of `qualified_name`, as `ask_fts` indexes them.
     pub qualified_name_tokens: String,
-    /// Pre-tokenized `docstring` terms from `ask_fts`.
-    pub docstring_tokens: String,
-    /// Pre-tokenized bounded symbol `body` terms from `ask_body_fts`.
-    pub body_tokens: String,
+    /// The `coverage_probe_terms` found in the symbol's docstring or body.
+    ///
+    /// Which of the words asked about are there, and not the text: the indexes
+    /// have stored none since schema 47. Empty in names-only mode.
+    pub text_terms: BTreeSet<String>,
 }
 
 /// Candidate page and corpus-level term presence returned by `ask_fts`.

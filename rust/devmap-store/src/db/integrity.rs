@@ -654,35 +654,34 @@ impl Store {
         )
     }
 
-    /// The exact five FTS5 shadow tables backing `nodes_fts`.
+    /// The exact four FTS5 shadow tables backing `nodes_fts`. There is no
+    /// `nodes_fts_content`: since schema 47 the index stores no text
+    /// (`V47_FULL_TEXT_INDEXES`), and neither do the two below.
     ///
     /// Shared by integrity probing and clean-clone repair so neither can drift
     /// or accidentally match the `nodes_fts_map` view/table.
-    pub(super) const FTS_SHADOW_TABLES: [&str; 5] = [
+    pub(super) const FTS_SHADOW_TABLES: [&str; 4] = [
         "nodes_fts_data",
         "nodes_fts_idx",
-        "nodes_fts_content",
         "nodes_fts_docsize",
         "nodes_fts_config",
     ];
 
-    /// The five FTS5 shadow tables backing `ask_fts` (schema v32), the BM25
+    /// The four FTS5 shadow tables backing `ask_fts` (schema v32), the BM25
     /// seeding index. Checked and rebuilt alongside `nodes_fts` when present.
-    pub(super) const ASK_FTS_SHADOW_TABLES: [&str; 5] = [
+    pub(super) const ASK_FTS_SHADOW_TABLES: [&str; 4] = [
         "ask_fts_data",
         "ask_fts_idx",
-        "ask_fts_content",
         "ask_fts_docsize",
         "ask_fts_config",
     ];
 
-    /// The five FTS5 shadow tables backing `ask_body_fts` (schema v45), the
+    /// The four FTS5 shadow tables backing `ask_body_fts` (schema v45), the
     /// bounded symbol body-token BM25 seeding index. Checked and rebuilt
     /// alongside `nodes_fts` and `ask_fts` when present.
-    pub(super) const ASK_BODY_FTS_SHADOW_TABLES: [&str; 5] = [
+    pub(super) const ASK_BODY_FTS_SHADOW_TABLES: [&str; 4] = [
         "ask_body_fts_data",
         "ask_body_fts_idx",
-        "ask_body_fts_content",
         "ask_body_fts_docsize",
         "ask_body_fts_config",
     ];
@@ -713,7 +712,7 @@ impl Store {
             .is_some())
     }
 
-    /// Deep, read-only integrity check of `nodes_fts` and all five shadow tables,
+    /// Deep, read-only integrity check of `nodes_fts` and its shadow tables,
     /// and of `ask_fts` and its shadow tables when the schema has them.
     ///
     /// Returns `Ok(None)` when healthy, `Ok(Some(detail))` when FTS5 corruption

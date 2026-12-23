@@ -4694,6 +4694,7 @@ impl StackedStore {
                 };
 
                 // Record any coverage probe terms present in delta symbols.
+                let mut text_terms: BTreeSet<String> = BTreeSet::new();
                 if !coverage_probe_terms.is_empty() {
                     let mut term_set: HashSet<&str> = HashSet::new();
                     for col in [
@@ -4709,6 +4710,9 @@ impl StackedStore {
                     for probe in coverage_probe_terms {
                         if term_set.contains(probe.as_str()) {
                             page.present_terms.insert(probe.clone());
+                            if !names_only {
+                                text_terms.insert(probe.clone());
+                            }
                         }
                     }
                 }
@@ -4740,8 +4744,7 @@ impl StackedStore {
                         score,
                         name_tokens,
                         qualified_name_tokens,
-                        docstring_tokens,
-                        body_tokens,
+                        text_terms,
                     });
                 }
             }

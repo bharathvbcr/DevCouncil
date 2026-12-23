@@ -181,7 +181,7 @@ fn build_fixture_repo(label: &str) -> (TempDirGuard, PathBuf, Vec<(&'static str,
 
 #[test]
 fn non_reflink_direct_staging_bounds_disk_to_2x_preserves_format2_isolation_and_query_parity() {
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 47);
     assert_eq!(STACK_FORMAT_VERSION, 3);
 
     let (guard, main, _files) = build_fixture_repo("parity");

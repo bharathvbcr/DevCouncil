@@ -2411,21 +2411,21 @@ pub fn batch_without_indexes_on(batch: &str, relations: &[&str]) -> String {
 /// because the template has to be the one the writer would produce or the
 /// next build would not recognise its own rows; a fresh store has none.
 ///
-/// # Why older readers are not refused
+/// # What an older reader would still find
 ///
 /// Every relation and column a v30..v45 reader selects is still there under
 /// the same name and holds the same values: `unresolved_rows` through the
 /// view, `generation_unresolved.reason` through the expansion the store
 /// itself carries, and the four index names the index gate demands. No reader
 /// selects a reason out of `unresolved_texts` directly; only the view does.
-/// So `MIN_READER_SCHEMA_VERSION` stays 30.
+/// So this part of v47 would leave the reader floor at 30 on its own.
 ///
-/// The floor is not the last word, though. A reader that has
+/// The version as a whole does not. A reader that has
 /// `Store::reject_redefined_views` compares each view it declares with its own
 /// text, and v47 has to restate `generation_unresolved` and
-/// `generation_edges`, so such a v45 reader admits the version and then
-/// refuses the store by the view's name. Only a reader from before that check
-/// gets the compatibility described here.
+/// `generation_edges`, so a v45 reader would refuse the store as one whose
+/// views somebody edited; and [`MIGRATION_V47_FULL_TEXT`] takes away text that
+/// older readers select. The floor is 47, which refuses them by version.
 pub const MIGRATION_V46_TO_V47: &str = r#"
 CREATE TABLE IF NOT EXISTS symbols (
     id   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2548,7 +2548,7 @@ CREATE INDEX IF NOT EXISTS idx_unresolved_rows_source_symbol
 /// touches `symbols` not at all — and the planner has one table to order, so
 /// rows come back in the order they did when the names were columns.
 ///
-/// # Why older readers are not refused
+/// # What an older reader would still find
 ///
 /// As for the ledger: every relation, column and index name a v30..v46 reader
 /// uses is still there and answers with the same values.
@@ -2750,7 +2750,7 @@ CREATE INDEX IF NOT EXISTS idx_payload_literals_value
 ///   distinct block kinds over 106,107 rows. `clone_block_sites` names both by
 ///   id. The old name stays as a view. The sketches (13.6 MB) stay a column of
 ///   their row: one compressed blob per payload is about 12 MiB smaller again,
-///   but no view can decompress it, so it would raise the reader floor.
+///   but no view can decompress it.
 ///
 /// Converting the attribution rows and dropping the superseded dead lists out
 /// of `generations.analysis_json` is Rust (`Store::migrate_to_v47`).
@@ -2901,6 +2901,81 @@ SELECT b.payload_id      AS payload_id,
   FROM clone_block_sites b;
 "#;
 
+/// v47, fourth part: the three full-text indexes stop storing the text they
+/// index.
+///
+/// An FTS5 table keeps a copy of every column it indexes unless it is told not
+/// to. All three hold text that is somewhere else already: `nodes_fts` repeats
+/// `payload_nodes` and `paths`, `ask_fts` holds the same names split into words
+/// (`ask_fts::tokenize_for_fts` derives them again), and `ask_body_fts` holds
+/// the words of source files. On DevCouncil the copies were 48.3 MiB.
+///
+/// * `content=''` drops the copy. The rowid is the only thing such a table
+///   returns, and every reader already joins it to `payload_nodes`.
+/// * `contentless_delete=1` keeps `DELETE ... WHERE rowid` working, which the
+///   prune, the secret scrub and a payload rewrite use. It subtracts the
+///   deleted rows from the row count and column totals `bm25()` divides by, so
+///   a store that deleted its way here ranks like one built here.
+/// * `ask_fts` and `ask_body_fts` go from `detail=column` to the default
+///   `detail=full`. `bm25()` needs to know how often a word occurs in a row;
+///   with `detail=column` FTS5 finds out by tokenizing the stored text of every
+///   match again, which is both the slow part of `devmap ask` and impossible
+///   without the text. The positions cost less than the text did: 41.2 to
+///   13.7 MiB for `ask_body_fts`.
+/// * `hashsize` is how much of the index is collected in memory before it is
+///   written out as a segment. The default of 1 MiB writes a cold build's
+///   bodies as seventeen segments and merges them; 16 MiB writes one. It is a
+///   setting stored in the index, so it needs no code at the write.
+///
+/// What is lost is `rebuild` and reading the indexed text back. Repair already
+/// rebuilds all three from `payload_nodes`, the extractions and the source
+/// files.
+///
+/// The rows are copied out of the old indexes and not derived again: the source
+/// files may have changed since the generation they describe.
+///
+/// `(index, columns, statements that create it)`. A list and not one batch,
+/// because each index is moved on its own: a store re-stamped to an earlier
+/// version and walked up again gets a `nodes_fts` with text from the v28 rung
+/// while its `ask_fts` has none left to copy.
+pub const V47_FULL_TEXT_INDEXES: &[(&str, &str, &str)] = &[
+    (
+        "nodes_fts",
+        "name, qualified_name, path",
+        "CREATE VIRTUAL TABLE nodes_fts USING fts5(
+             name, qualified_name, path, tokenize='unicode61',
+             content='', contentless_delete=1
+         );
+         INSERT INTO nodes_fts(nodes_fts, rank) VALUES ('hashsize', 16777216);",
+    ),
+    (
+        "ask_fts",
+        "name, qualified_name, docstring",
+        "CREATE VIRTUAL TABLE ask_fts USING fts5(
+             name, qualified_name, docstring, tokenize='unicode61',
+             content='', contentless_delete=1
+         );
+         INSERT INTO ask_fts(ask_fts, rank) VALUES ('hashsize', 16777216);",
+    ),
+    (
+        "ask_body_fts",
+        "body",
+        "CREATE VIRTUAL TABLE ask_body_fts USING fts5(
+             body, tokenize='unicode61',
+             content='', contentless_delete=1
+         );
+         INSERT INTO ask_body_fts(ask_body_fts, rank) VALUES ('hashsize', 16777216);",
+    ),
+];
+
+/// The statements that create the full-text index `name`, empty.
+pub(crate) fn full_text_index_sql(name: &str) -> Option<&'static str> {
+    V47_FULL_TEXT_INDEXES
+        .iter()
+        .find(|(index, _, _)| *index == name)
+        .map(|(_, _, create)| *create)
+}
+
 pub const CURRENT_SCHEMA_VERSION: i32 = 47;
 
 /// The oldest reader schema that can read a store this binary writes.
@@ -2929,11 +3004,13 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 47;
 ///   joining it by `rowid & 4294967295` would resolve a payload's symbols to
 ///   the wrong rows and answer without an error. v29 is this as well: it
 ///   changes the storage class of `file_payloads.extraction_json` from `TEXT`
-///   to a compressed `BLOB`, which no earlier binary can decode.
+///   to a compressed `BLOB`, which no earlier binary can decode. v47 is this
+///   too: its full-text indexes no longer return the text a v30..v46 reader
+///   selects from them ([`MIGRATION_V47_FULL_TEXT`]).
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 47;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
@@ -2961,7 +3038,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (44, 30),
     (45, 30),
     (46, 30),
-    (47, 30),
+    (47, 47),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].

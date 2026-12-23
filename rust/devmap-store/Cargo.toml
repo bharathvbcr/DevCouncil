@@ -270,6 +270,11 @@ required-features = ["parse"]
 name = "v47_generation_copies"
 required-features = ["parse"]
 
+# v47: the full-text indexes without a copy of the text.
+[[test]]
+name = "v47_full_text"
+required-features = ["parse"]
+
 [[test]]
 name = "streaming_sidecar_parity"
 required-features = ["parse"]
