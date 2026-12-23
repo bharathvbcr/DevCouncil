@@ -428,7 +428,7 @@ impl Store {
     /// every other row on that count, and refuses without it.
     pub fn digests_account_for_live_rows(&self) -> Result<bool> {
         let conn = super::lock_conn(&self.conn)?;
-        Ok(conn.query_row(
+        conn.query_row(
             "SELECT edges = (SELECT COUNT(*) FROM edge_rows)
                           - (SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NOT NULL)
                 AND unresolved = (SELECT COUNT(*) FROM unresolved_rows)
@@ -438,7 +438,7 @@ impl Store {
                        FROM digest_rows WHERE valid_to IS NULL)",
             [],
             |row| row.get(0),
-        )?)
+        )
     }
 
     /// Number of `delta_file_state` rows decoded on this handle.
