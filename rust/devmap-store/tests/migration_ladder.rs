@@ -189,6 +189,26 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // MIGRATION_V45_TO_V46: scoped attribution buckets stored once per set.
+        // Materialise the view back into the per-generation table it replaced.
+        46 => {
+            "CREATE TABLE attribution_buckets_v45 (
+                 generation_id  INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+                 scope_kind     TEXT NOT NULL CHECK (scope_kind IN ('file', 'package', 'lang')),
+                 scope_id       TEXT NOT NULL,
+                 callee_name    TEXT NOT NULL,
+                 sites_json     TEXT NOT NULL,
+                 overflow_count INTEGER NOT NULL CHECK (overflow_count >= 0),
+                 PRIMARY KEY (generation_id, scope_kind, scope_id, callee_name)
+             ) WITHOUT ROWID;
+             INSERT INTO attribution_buckets_v45
+                 SELECT * FROM generation_scoped_attribution_buckets;
+             DROP VIEW generation_scoped_attribution_buckets;
+             DROP TABLE generation_attribution_sets;
+             DROP TABLE attribution_bucket_rows;
+             ALTER TABLE attribution_buckets_v45
+                 RENAME TO generation_scoped_attribution_buckets;"
+        }
         // MIGRATION_V44_TO_V45: `ask_body_fts` virtual table.
         45 => "DROP TABLE IF EXISTS ask_body_fts;",
         // MIGRATION_V43_TO_V44: precomputed graph-intelligence summary tables.

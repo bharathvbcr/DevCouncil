@@ -2094,7 +2094,7 @@ impl Store {
             let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
                 return Ok(None);
             };
-            if !Self::relation_is_table(&snapshot, "generation_scoped_attribution_buckets")? {
+            if !Self::relation_is_table(&snapshot, "generation_attribution_sets")? {
                 return Ok(None);
             }
             let mut stmt = snapshot.prepare(
@@ -2170,7 +2170,7 @@ impl Store {
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
-        if !Self::relation_is_table(&snapshot, "generation_scoped_attribution_buckets")? {
+        if !Self::relation_is_table(&snapshot, "generation_attribution_sets")? {
             return Ok(None);
         }
         let has_rows: bool = snapshot.query_row(

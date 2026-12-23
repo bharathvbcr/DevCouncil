@@ -16,9 +16,9 @@ use crate::schema::{
     MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40,
     MIGRATION_V39_TO_V40_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41,
     MIGRATION_V41_TO_V42, MIGRATION_V42_TO_V43, MIGRATION_V43_TO_V44, MIGRATION_V44_TO_V45,
-    MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
-    MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
-    READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    MIGRATION_V45_TO_V46, MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6,
+    MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10,
+    MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -572,6 +572,22 @@ impl Store {
         conn.execute_batch(MIGRATION_V44_TO_V45)?;
         Self::backfill_ask_fts(conn)?;
         Self::backfill_ask_body_fts(conn)?;
+        Ok(())
+    }
+
+    /// The v46 rung: store each distinct set of scoped attribution buckets once
+    /// ([`MIGRATION_V45_TO_V46`]).
+    ///
+    /// Guarded on the shape, not on the stamp, for the reason the v22 rung is:
+    /// of two processes racing one mid-chain store up the ladder, the second
+    /// arrives after the first has already replaced the table this reads.
+    fn migrate_to_v46(conn: &Connection) -> Result<()> {
+        if Self::relation_is_table(conn, "generation_scoped_attribution_buckets")? {
+            conn.execute_batch(MIGRATION_V45_TO_V46)?;
+            // The dropped table held a full copy for each generation, which
+            // the next few builds would otherwise carry as free pages.
+            Self::release_free_pages(conn)?;
+        }
         Ok(())
     }
 
@@ -1300,6 +1316,7 @@ impl Store {
             Self::migrate_to_v43(tx)?;
             Self::migrate_to_v44(tx)?;
             Self::migrate_to_v45(tx)?;
+            Self::migrate_to_v46(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1803,6 +1820,11 @@ impl Store {
             Self::migrate_to_v45(conn)?;
             conn.execute("PRAGMA user_version = 45", [])?;
             version = 45;
+        }
+        if version == 45 {
+            Self::migrate_to_v46(conn)?;
+            conn.execute("PRAGMA user_version = 46", [])?;
+            version = 46;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

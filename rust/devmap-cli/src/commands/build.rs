@@ -2494,10 +2494,16 @@ fn run_build(
     // below `DELTA_PRUNE_HIGH_WATER`, defer pruning and vacuum (unless
     // freelist already exceeds threshold) so 1-file edits skip unnecessary
     // maintenance passes while keeping total store size strictly bounded.
-    let skip_delta_maintenance = delta_index_used
+    let narrow_delta = delta_index_used
         && narrowed_affected_len > 0
-        && narrowed_affected_len * 2 < analysis.total_files
-        && store.generation_count()? <= devmap_store::DELTA_PRUNE_HIGH_WATER;
+        && narrowed_affected_len * 2 < analysis.total_files;
+    let skip_delta_maintenance =
+        narrow_delta && store.generation_count()? <= devmap_store::DELTA_PRUNE_HIGH_WATER;
+    // On a narrow delta build the vacuum is decided on the pages the committed
+    // generation did not need, before the prune frees the previous one's: those
+    // are what the next build writes into, and moving them out of the file and
+    // back in on every build cost more than the prune itself.
+    let vacuum_due = !narrow_delta || store.freelist_needs_vacuum_without_checkpoint()?;
     if !skip_delta_maintenance {
         progress.timed("persist:prune_generations", || {
             let pinned_owned = devmap_store::resolve_base_branch_head_shas(path);
@@ -2535,9 +2541,18 @@ fn run_build(
             retired.len()
         ));
     }
-    let vacuum = if !skip_delta_maintenance || store.freelist_needs_vacuum_without_checkpoint()? {
+    let vacuum = if vacuum_due {
         Some(progress.timed("persist:vacuum", || store.vacuum_if_needed())?)
     } else {
+        if !skip_delta_maintenance {
+            // The vacuum would have folded the WAL back into the main file.
+            // Without it the prune's frames would be the next opener's to read.
+            if let Err(error) = progress.timed("persist:checkpoint", || store.checkpoint_wal()) {
+                progress.display.diagnostic(format_args!(
+                    "reclaim: could not checkpoint after the prune: {error}"
+                ));
+            }
+        }
         None
     };
     // The history row was written inside the save transaction, before the
@@ -2572,7 +2587,7 @@ fn run_build(
         }
     } else {
         progress.note(format_args!(
-            "reclaim: deferred on narrow delta build (under retention and freelist thresholds)"
+            "reclaim: deferred on narrow delta build (free pages under the threshold)"
         ));
     }
 

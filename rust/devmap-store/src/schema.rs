@@ -2233,7 +2233,61 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
 );
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 45;
+/// v46: scoped attribution buckets are stored once per distinct set.
+///
+/// `generation_scoped_attribution_buckets` held a full copy for every
+/// generation, and a build whose unresolved calls did not change copied the
+/// previous one whole: 45,616 rows and 30 MiB on this repository, to record
+/// that nothing changed. `attribution_bucket_rows` holds a set under the id of
+/// the generation that wrote it, `generation_attribution_sets` says which set a
+/// generation reads, and carrying a set forward is one row.
+///
+/// The old name stays as a view with the old columns. A v43..v45 reader asks
+/// `sqlite_master` for a *table* of that name before it reads one, so on a v46
+/// store it takes its documented fallback and `MIN_READER_SCHEMA_VERSION` stays
+/// 30.
+///
+/// `set_id` declares no foreign key: a set outlives the generation it is named
+/// after for as long as a retained generation still reads it.
+pub const MIGRATION_V45_TO_V46: &str = r#"
+CREATE TABLE IF NOT EXISTS attribution_bucket_rows (
+    set_id         INTEGER NOT NULL,
+    scope_kind     TEXT NOT NULL CHECK (scope_kind IN ('file', 'package', 'lang')),
+    scope_id       TEXT NOT NULL,
+    callee_name    TEXT NOT NULL,
+    sites_json     TEXT NOT NULL,
+    overflow_count INTEGER NOT NULL CHECK (overflow_count >= 0),
+    PRIMARY KEY (set_id, scope_kind, scope_id, callee_name)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_attribution_sets (
+    generation_id INTEGER PRIMARY KEY REFERENCES generations(id) ON DELETE CASCADE,
+    set_id        INTEGER NOT NULL
+);
+
+INSERT INTO attribution_bucket_rows
+       (set_id, scope_kind, scope_id, callee_name, sites_json, overflow_count)
+SELECT generation_id, scope_kind, scope_id, callee_name, sites_json, overflow_count
+  FROM generation_scoped_attribution_buckets;
+
+INSERT INTO generation_attribution_sets (generation_id, set_id)
+SELECT DISTINCT generation_id, generation_id
+  FROM generation_scoped_attribution_buckets;
+
+DROP TABLE generation_scoped_attribution_buckets;
+
+CREATE VIEW generation_scoped_attribution_buckets AS
+SELECT g.generation_id  AS generation_id,
+       r.scope_kind     AS scope_kind,
+       r.scope_id       AS scope_id,
+       r.callee_name    AS callee_name,
+       r.sites_json     AS sites_json,
+       r.overflow_count AS overflow_count
+  FROM generation_attribution_sets g
+  JOIN attribution_bucket_rows r ON r.set_id = g.set_id;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 46;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2292,6 +2346,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (43, 30),
     (44, 30),
     (45, 30),
+    (46, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2518,6 +2573,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V43_TO_V44,
     // v45 adds `ask_body_fts` for bounded symbol body-token BM25 seeding.
     MIGRATION_V44_TO_V45,
+    // v46 stores each distinct set of scoped attribution buckets once.
+    MIGRATION_V45_TO_V46,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

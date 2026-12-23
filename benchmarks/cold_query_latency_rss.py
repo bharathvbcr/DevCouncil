@@ -115,7 +115,7 @@ def inspect_store(db: Path) -> dict:
         ).fetchone()[0]
         attr_rows = 0
         has_attr = conn.execute(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='generation_scoped_attribution_buckets'"
+            "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table', 'view') AND name='generation_scoped_attribution_buckets'"
         ).fetchone()[0]
         if has_attr:
             attr_rows = conn.execute(

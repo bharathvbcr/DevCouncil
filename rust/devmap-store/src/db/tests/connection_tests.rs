@@ -1119,7 +1119,7 @@ fn incremental_generation_commit_keeps_wal_unchanged() {
 fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchanged() {
     use devmap_analyze::{AnalysisSummary, DeadSymbolReport, TestReachability};
 
-    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 45);
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 46);
     assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
 
     let store = Store::open_in_memory().expect("store");
@@ -1199,7 +1199,7 @@ fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchan
 #[cfg(feature = "parse")]
 #[test]
 fn v44_migrates_to_v45_backfills_ask_body_fts_and_preserves_min_reader_30() {
-    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 45);
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 46);
     assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
 
     let dir = std::env::temp_dir().join(format!(
@@ -1253,7 +1253,7 @@ fn v44_migrates_to_v45_backfills_ask_body_fts_and_preserves_min_reader_30() {
         let uv: i32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(uv, 45);
+        assert_eq!(uv, crate::schema::CURRENT_SCHEMA_VERSION);
         let floor: i32 = conn
             .query_row(
                 "SELECT min_reader_schema FROM reader_compat WHERE singleton = 1",

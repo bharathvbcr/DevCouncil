@@ -264,8 +264,11 @@ impl Store {
     /// against [`Self::should_vacuum_with_page_size`] without running a WAL
     /// checkpoint.
     ///
-    /// Used on narrow delta builds that skipped pruning to avoid paying a
-    /// full WAL checkpoint when no pages were freed.
+    /// A narrow delta build asks this right after its generation commits and
+    /// before the prune. The pages the prune is about to free are the ones the
+    /// next generation's rows are written into, so reclaiming them only makes
+    /// the next build allocate them again; what is free *before* the prune is
+    /// what a whole generation was just written without needing.
     pub fn freelist_needs_vacuum_without_checkpoint(&self) -> Result<bool> {
         let conn = lock_conn(&self.conn)?;
         let freelist_count: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
@@ -1242,8 +1245,17 @@ impl Store {
         }
 
         let mut pruned_count = 0;
+        let mut attribution_sets = std::collections::BTreeSet::new();
 
         for &old_gen in &to_prune {
+            attribution_sets.extend(
+                tx.query_row(
+                    "SELECT set_id FROM generation_attribution_sets WHERE generation_id = ?1",
+                    params![old_gen],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?,
+            );
             tx.execute(
                 "DELETE FROM generation_coverage_gaps WHERE generation_id = ?1",
                 params![old_gen],
@@ -1261,7 +1273,7 @@ impl Store {
                 params![old_gen],
             )?;
             tx.execute(
-                "DELETE FROM generation_scoped_attribution_buckets WHERE generation_id = ?1",
+                "DELETE FROM generation_attribution_sets WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute(
@@ -1318,6 +1330,20 @@ impl Store {
             )?;
             tx.execute("DELETE FROM generations WHERE id = ?1", params![old_gen])?;
             pruned_count += 1;
+        }
+
+        // Since v46 a set of scoped attribution buckets is shared by every
+        // generation that carried it forward, so it goes when the last of them
+        // does. Only a set a pruned generation named can have become
+        // unreferenced here.
+        for set_id in attribution_sets {
+            tx.execute(
+                "DELETE FROM attribution_bucket_rows
+                  WHERE set_id = ?1
+                    AND NOT EXISTS (SELECT 1 FROM generation_attribution_sets
+                                     WHERE set_id = ?1)",
+                params![set_id],
+            )?;
         }
 
         // Since v28 a file's membership and its digests are ranges, like the
@@ -1462,7 +1488,13 @@ impl Store {
         // prune that deleted nothing from the index. A one-file edit retires one
         // payload's rows, and the rows it adds are a small new segment the
         // index merges on its own schedule.
-        if fts_rows_removed > 0 {
+        //
+        // A one-file edit does remove rows, though: the edited file's previous
+        // payload. `optimize` rewrites the whole index whatever the number is,
+        // so it waits until the removed rows are a share of the index worth
+        // rewriting it for, with a periodic pass so that a long run of small
+        // edits cannot hold its tombstones for ever.
+        if fts_rows_removed > 0 && Self::full_text_merge_is_due(&tx, fts_rows_removed)? {
             tx.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('optimize')", [])?;
             tx.execute("INSERT INTO ask_fts(ask_fts) VALUES('optimize')", [])?;
         }
@@ -1471,6 +1503,37 @@ impl Store {
         conn.restore()?;
         Ok(pruned_count)
     }
+
+    /// Whether a prune that removed `rows_removed` full-text rows should rewrite
+    /// the full-text indexes, rather than leave the tombstones to FTS5's own
+    /// incremental merges.
+    ///
+    /// True for a removal of at least one row in [`Self::FTS_OPTIMIZE_SHARE`] of
+    /// the latest generation's symbols, for every
+    /// [`Self::FTS_OPTIMIZE_EVERY`]th generation, and whenever the latest
+    /// generation records no symbol count to compare against.
+    fn full_text_merge_is_due(conn: &Connection, rows_removed: usize) -> Result<bool> {
+        let latest: Option<(i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT g.id, (SELECT s.node_count FROM generation_status_summary s
+                                WHERE s.generation_id = g.id)
+                   FROM generations g ORDER BY g.id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((generation, Some(symbols))) = latest else {
+            return Ok(true);
+        };
+        let removed = i64::try_from(rows_removed).unwrap_or(i64::MAX);
+        Ok(generation % Self::FTS_OPTIMIZE_EVERY == 0
+            || removed.saturating_mul(Self::FTS_OPTIMIZE_SHARE) >= symbols)
+    }
+
+    /// See [`Self::full_text_merge_is_due`]: one twentieth of the index.
+    const FTS_OPTIMIZE_SHARE: i64 = 20;
+    /// See [`Self::full_text_merge_is_due`].
+    const FTS_OPTIMIZE_EVERY: i64 = 32;
 
     /// Drop cached extractions no retained generation can still use (SC7).
     ///

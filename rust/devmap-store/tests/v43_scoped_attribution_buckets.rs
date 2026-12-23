@@ -77,9 +77,9 @@ fn manifest(package_id: &str, root_dir: &str, declared_deps: &[&str]) -> Package
 
 #[test]
 fn schema_version_and_reader_floor_stay_v30_compatible() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 45);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 46);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
-    assert_eq!(SCHEMA_READER_FLOORS.last(), Some(&(45, 30)));
+    assert_eq!(SCHEMA_READER_FLOORS.last(), Some(&(46, 30)));
 
     let dir = tmp_dir("compat");
     let db = dir.join("devmap.sqlite");
@@ -340,4 +340,93 @@ fn incremental_generation_and_delta_store_buckets_stay_accurate() {
     delta.remove_clean_file("packages/alpha/caller.py").unwrap();
     let after_remove = delta.load_scoped_attribution_buckets().unwrap();
     assert!(after_remove.is_empty());
+}
+
+/// Since v46 a build that leaves the attribution inputs alone names the set
+/// the previous generation reads instead of copying it, and the set lives until
+/// the last generation that names it is pruned.
+#[test]
+fn an_unchanged_bucket_set_is_shared_and_outlives_the_generation_that_wrote_it() {
+    let dir = tmp_dir("shared-set");
+    let db = dir.join("devmap.sqlite");
+    let store = Store::open(&db).unwrap();
+    let core = "class A:\n    def ping(self):\n        return 1\nclass B:\n    def ping(self):\n        return 2\n";
+    let calling = [
+        ("src/core.py", core),
+        ("src/caller.py", "def call_it(x):\n    return x.ping()\n"),
+    ];
+    let silent = [
+        ("src/core.py", core),
+        ("src/caller.py", "def call_it(x):\n    return 0\n"),
+    ];
+    let save = |files: &[(&str, &str)], affected: &[&str]| {
+        let (extractions, resolution, analysis) = run_pipeline(files);
+        let opts = GenerationWriteOpts {
+            affected_paths: affected.iter().map(|path| path.to_string()).collect(),
+            architecture: Some(devmap_store::derive_generation_architecture(
+                0,
+                &extractions,
+                &resolution,
+                &analysis,
+            )),
+            ..Default::default()
+        };
+        store
+            .save_generation_with_opts(&extractions, &resolution, &analysis, opts)
+            .unwrap()
+    };
+    let conn = Connection::open(&db).unwrap();
+    let set_of = |generation: u32| -> i64 {
+        conn.query_row(
+            "SELECT set_id FROM generation_attribution_sets WHERE generation_id = ?1",
+            [generation],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let rows_in = |sql: &str, id: i64| -> i64 { conn.query_row(sql, [id], |r| r.get(0)).unwrap() };
+    const SET: &str = "SELECT COUNT(*) FROM attribution_bucket_rows WHERE set_id = ?1";
+    const READ: &str =
+        "SELECT COUNT(*) FROM generation_scoped_attribution_buckets WHERE generation_id = ?1";
+
+    let first = save(&calling, &[]);
+    let written = rows_in(SET, i64::from(first));
+    assert!(written > 0, "fixture precondition: there are buckets");
+    let mut latest = first;
+    for _ in 0..=GENERATION_RETENTION {
+        latest = save(&calling, &["src/caller.py"]);
+        assert_eq!(set_of(latest), i64::from(first), "carried by reference");
+    }
+    assert_eq!(
+        rows_in(
+            "SELECT COUNT(*) FROM attribution_bucket_rows WHERE ?1 > 0",
+            1
+        ),
+        written,
+        "one copy however many generations read it"
+    );
+
+    // The generation that wrote the set goes; the ones reading it do not.
+    store
+        .prune_generations_except_latest(GENERATION_RETENTION)
+        .unwrap();
+    assert_eq!(rows_in(READ, i64::from(first)), 0);
+    assert_eq!(rows_in(READ, i64::from(latest)), written);
+    assert!(store
+        .scoped_attribution_index(latest)
+        .unwrap()
+        .is_some_and(|index| index
+            .get(AttributionScopeKind::Lang, "python", "ping")
+            .is_some()));
+
+    // An edit that changes the buckets writes a set of its own, and the old one
+    // is reclaimed with its last reader.
+    for _ in 0..GENERATION_RETENTION {
+        latest = save(&silent, &["src/caller.py"]);
+        assert_ne!(set_of(latest), i64::from(first));
+    }
+    store
+        .prune_generations_except_latest(GENERATION_RETENTION)
+        .unwrap();
+    assert_eq!(rows_in(SET, i64::from(first)), 0);
 }

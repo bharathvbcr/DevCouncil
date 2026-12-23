@@ -19,7 +19,8 @@ mod resolver_store;
 pub(crate) use delta_reuse::{encode_raw_deps_blob, encode_zst_bincode, unique_temp_path};
 #[cfg(feature = "parse")]
 pub use delta_reuse::{
-    release_freed_heap_pages, serialize_delta_limits_json, serialize_delta_usage_json, store_names_its_resolver_state,
+    release_freed_heap_pages, serialize_delta_limits_json, serialize_delta_usage_json,
+    store_names_its_resolver_state,
 };
 pub use delta_reuse::{
     resolver_snapshot_sidecar_path, DeltaGenerationPersist, StreamedDeltaFileState, TempBlobFile,
@@ -3764,6 +3765,20 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "overflow_count",
         ],
     ),
+    // v46's backing tables, listed for the reason v17's and v18's are: the
+    // relation above is a view over them.
+    (
+        "attribution_bucket_rows",
+        &[
+            "set_id",
+            "scope_kind",
+            "scope_id",
+            "callee_name",
+            "sites_json",
+            "overflow_count",
+        ],
+    ),
+    ("generation_attribution_sets", &["generation_id", "set_id"]),
     (
         "generation_intel_meta",
         &[

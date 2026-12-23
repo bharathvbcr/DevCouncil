@@ -346,9 +346,10 @@ fn keyed_scoped_attribution_matches_legacy_index_and_avoids_full_table_scan() {
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute(
-            "UPDATE generation_scoped_attribution_buckets
+            "UPDATE attribution_bucket_rows
                 SET sites_json = '{not-valid-json'
-              WHERE generation_id = ?1
+              WHERE set_id = (SELECT set_id FROM generation_attribution_sets
+                               WHERE generation_id = ?1)
                 AND scope_kind = 'package'
                 AND scope_id = 'pkg_b'
                 AND callee_name = 'render'",

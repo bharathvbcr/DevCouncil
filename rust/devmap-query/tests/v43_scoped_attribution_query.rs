@@ -252,7 +252,7 @@ fn missing_v43_buckets_fall_back_to_unattributed_sites_naming() {
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute(
-            "DELETE FROM generation_scoped_attribution_buckets WHERE generation_id = ?1",
+            "DELETE FROM generation_attribution_sets WHERE generation_id = ?1",
             [g],
         )
         .unwrap();

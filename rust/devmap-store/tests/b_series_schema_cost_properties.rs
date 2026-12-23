@@ -48,7 +48,7 @@ fn plan(conn: &Connection, sql: &str) -> Vec<String> {
 /// normalized architecture tables, each with `generation_id` leading its
 /// primary key, v39 the three package boundary tables, keyed the same way,
 /// v41 (#417) the per-generation summary snapshot, v43 the scoped attribution
-/// buckets table, and v44 the four precomputed graph-intelligence summary
+/// buckets (since v46 one row naming the set a generation reads), and v44 the four precomputed graph-intelligence summary
 /// tables. The analysis meta row is keyed by `generation_id` too.
 const PRUNED_PER_GENERATION: [&str; 18] = [
     "generation_analysis_meta",
@@ -56,7 +56,7 @@ const PRUNED_PER_GENERATION: [&str; 18] = [
     "generation_dead_symbols",
     "generation_edge_snapshots",
     "generation_summary_snapshots",
-    "generation_scoped_attribution_buckets",
+    "generation_attribution_sets",
     "generation_intel_meta",
     "generation_god_nodes",
     "generation_import_cycles",

@@ -168,7 +168,7 @@ fn normalize_volatile(v: &mut serde_json::Value) {
 
 #[test]
 fn streaming_sidecars_and_early_shedding_match_in_memory_and_leave_no_orphans() {
-    assert_eq!(devmap_store::CURRENT_SCHEMA_VERSION, 45);
+    assert_eq!(devmap_store::CURRENT_SCHEMA_VERSION, 46);
     assert_eq!(devmap_store::MIN_READER_SCHEMA_VERSION, 30);
 
     let dir = TestTempDir::new("stream_sidecars_parity");

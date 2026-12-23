@@ -5401,10 +5401,10 @@ impl Store {
                             )
                         {
                             tx.execute(
-                                "INSERT OR REPLACE INTO generation_scoped_attribution_buckets
-                                 (generation_id, scope_kind, scope_id, callee_name, sites_json, overflow_count)
-                                 SELECT ?1, scope_kind, scope_id, callee_name, sites_json, overflow_count
-                                   FROM generation_scoped_attribution_buckets
+                                "INSERT OR REPLACE INTO generation_attribution_sets
+                                 (generation_id, set_id)
+                                 SELECT ?1, set_id
+                                   FROM generation_attribution_sets
                                   WHERE generation_id = ?2",
                                 params![gen_id, prev],
                             )?;
@@ -5430,6 +5430,12 @@ impl Store {
             let mut live_file_inputs_opt: Option<Vec<crate::summary_snapshot::SummaryFileInput>> =
                 None;
             if !carried_summary_snapshot {
+                // This generation's buckets are a set of its own, written below.
+                tx.execute(
+                    "INSERT OR REPLACE INTO generation_attribution_sets (generation_id, set_id)
+                     VALUES (?1, ?1)",
+                    params![gen_id],
+                )?;
                 let (live_file_inputs, live_symbol_names) = if extractions_cover_all {
                     let mut files = Vec::with_capacity(member_files.len());
                     let mut sym_names = std::collections::BTreeSet::new();
@@ -5603,8 +5609,8 @@ impl Store {
                             live_symbol_names.clone(),
                         );
                     let mut insert_bucket = tx.prepare(
-                        "INSERT OR REPLACE INTO generation_scoped_attribution_buckets
-                         (generation_id, scope_kind, scope_id, callee_name, sites_json, overflow_count)
+                        "INSERT OR REPLACE INTO attribution_bucket_rows
+                         (set_id, scope_kind, scope_id, callee_name, sites_json, overflow_count)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     )?;
                     let mut sql_err: Option<rusqlite::Error> = None;
@@ -5700,8 +5706,8 @@ impl Store {
                     };
                     if !scoped_buckets.is_empty() {
                         let mut insert_bucket = tx.prepare(
-                            "INSERT OR REPLACE INTO generation_scoped_attribution_buckets
-                             (generation_id, scope_kind, scope_id, callee_name, sites_json, overflow_count)
+                            "INSERT OR REPLACE INTO attribution_bucket_rows
+                             (set_id, scope_kind, scope_id, callee_name, sites_json, overflow_count)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                         )?;
                         for (key, bucket) in &scoped_buckets {
