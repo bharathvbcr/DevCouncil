@@ -1840,6 +1840,14 @@ fn java_constructor(lang: &str, node: Node) -> bool {
 /// would then type every use of the second: a deterministic edge to a method of
 /// the wrong class. A name with conflicting declarations has no single type at
 /// a use site this pass cannot place, so it has none.
+///
+/// Overloads are the same case, by decision. They share one qualified name, so
+/// a parameter two overloads name alike with different types
+/// (`Handle(OrderCreated evt)`, `Handle(OrderShipped evt)`) is one key with two
+/// types, and the first would type the second overload's uses as well. The name
+/// is withdrawn in both: the first overload's receiver-typed calls on it are
+/// given up along with the second's mistyped ones, until bindings are keyed by
+/// the declaration rather than by its name.
 fn drop_conflicting_block_types(
     declared_types: &mut HashMap<(Option<String>, String), String>,
     references: &[ExtractedReference],
