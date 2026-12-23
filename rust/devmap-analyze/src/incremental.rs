@@ -30,7 +30,9 @@ use crate::graph_intel::{
 };
 use crate::liveness::{analyze_liveness_with_coverage, is_namesake_veto_row, DiscoveryCoverage};
 use crate::model::{AnalysisStatus, AnalysisSummary};
-use crate::resolution_rate::{Permille, ResolutionRate, UnresolvedTaxonomy};
+use crate::resolution_rate::{
+    fanout_site, FanoutSite, Permille, ResolutionRate, UnresolvedTaxonomy,
+};
 
 /// Maximum fraction of workspace files that may be affected before incremental
 /// analysis falls back to full recomputation.
@@ -286,7 +288,7 @@ fn file_rate_contrib<R: ResolutionView>(
         .collect();
 
     let mut out = FileRateContrib::default();
-    let mut seen_fanouts: HashSet<*const Resolution> = HashSet::new();
+    let mut seen_fanouts: HashSet<FanoutSite<'_>> = HashSet::new();
 
     for edge in resolution.edges_iter() {
         if !target_files.contains(edge.source_file) || !is_attribution(edge.edge_kind) {
@@ -296,16 +298,9 @@ fn file_rate_contrib<R: ResolutionView>(
             if matches!(*res, Resolution::Unresolved { .. }) {
                 continue;
             }
-            if matches!(
-                *res,
-                Resolution::AmbiguousGlobal { .. }
-                    | Resolution::LanguageServerDispatch { .. }
-                    | Resolution::ScipDispatch { .. }
-                    | Resolution::Dispatch { .. }
-            ) && !seen_fanouts.insert(res as *const Resolution)
-            {
-                continue;
-            }
+        }
+        if fanout_site(&edge).is_some_and(|site| !seen_fanouts.insert(site)) {
+            continue;
         }
         out.resolved_sites += 1;
         if is_vendored_path(edge.source_file) {
