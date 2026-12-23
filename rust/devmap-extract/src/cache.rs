@@ -1269,7 +1269,11 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 148: a Swift type written inside `[..]`, a tuple or a function type no longer
 /// types its parameter (`cs: [Command.Type]` was a `Command`, `m: [String: T]` a
 /// `String`), an array of an unnamed element is recorded as `[_]`, and a Python
-/// `self.field: T` files the field's written type as a receiver slot.
+/// `self.field: T` files the field's written type as a receiver slot. Expo Router,
+/// Next.js, SvelteKit and Nuxt manifests and configs also emit their route roots
+/// (`ConfigEntryPoint` with a `framework-route-root:` target) and local config
+/// plugins (`DynamicImport`); a v147 payload has neither, so route files stay
+/// listed as unwired.
 pub const EXTRACTION_SCHEMA_VERSION: &str = "148";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
