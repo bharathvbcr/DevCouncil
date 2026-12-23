@@ -254,7 +254,10 @@ both configured, every `pull_request` gate that concludes `failure` POSTs an
 HMAC-signed auto-fix intent to the relay's `/v1/pr-gate/autofix-intent`. There is
 no separate opt-in: a deployment that configured the relay for entitlements sends
 it too. Merge-group runs and runs short-circuited by deduplication send nothing,
-and neither does an app missing the URL or the secret. The body holds the owner,
+and neither does an app missing the URL or the secret. A gate that fails for an
+infrastructure reason (clone refused, timeout, a tool that could not run) sends
+an intent too, with no findings and `blocking_findings` 0; a receiver should not
+start a fix from one. The body holds the owner,
 repository, PR number, head ref, base and head SHAs, conclusion, and up to 20
 blocking or hard-safety findings (path, line, gap type, severity, message). It is
 scrubbed fail-closed before it is signed; an intent that cannot be scrubbed is
