@@ -252,7 +252,11 @@ fn a_query_allocates_for_its_answer_not_for_the_whole_generation() {
     // one. The relative half is kept as a no-regression floor: composing may
     // not cost *more* than issuing the same queries separately, which is what
     // a composition that re-read per sub-query would do.
-    let (store, targets) = chain_store(2_000);
+    //
+    // An answer costs a fixed number of allocations whatever the generation
+    // holds, so the generation is large enough that half its edges is well above
+    // the sixteen separate answers below (about 215 allocations each).
+    let (store, targets) = chain_store(4_000);
     let engine = StoreQueryEngine::new(&store);
     let request = |target: &String, depth: usize| Request {
         query: target.clone(),
