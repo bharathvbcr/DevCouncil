@@ -68,7 +68,9 @@ func writeEchoDCRedact(t *testing.T) string {
 		t.Fatal(err)
 	}
 	bin := filepath.Join(t.TempDir(), "dcredact")
-	script := fmt.Sprintf("#!/bin/sh\n%s=1 exec '%s' -test.run='^TestEchoDCRedactHelper$'\n", echoDCRedactEnv, self)
+	// A race-built binary sleeps for a second at exit unless told not to, and
+	// one job scrubs enough strings for that to outlast waitIdle.
+	script := fmt.Sprintf("#!/bin/sh\nGORACE=\"$GORACE atexit_sleep_ms=0\" %s=1 exec '%s' -test.run='^TestEchoDCRedactHelper$'\n", echoDCRedactEnv, self)
 	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
