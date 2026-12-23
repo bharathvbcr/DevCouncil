@@ -44,6 +44,7 @@ mod a_v94_python_extraction_is_not_served_after_the_bump;
 mod a_v96_swift_extraction_is_not_served_after_the_bump;
 mod a_v97_extraction_is_not_served_after_the_bump;
 mod a_v98_extraction_is_not_served_after_the_bump;
+mod a_waived_finding_is_hidden_only_when_asked;
 #[cfg(unix)]
 mod a_workspace_registry_is_trusted_only_when_untracked;
 mod agents_install;
@@ -183,6 +184,7 @@ mod the_workspace_registry_stays_with_the_repository;
 mod tsconfig_path_mapping;
 mod unchanged_skip;
 mod unify_cli_footers_and_daemon_routing;
+mod userprofile_home_fallback;
 mod walk_incomplete_text_output;
 mod wire_budget_and_status_summary;
 mod worktree_stress_support;

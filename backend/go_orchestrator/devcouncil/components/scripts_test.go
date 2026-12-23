@@ -130,15 +130,10 @@ func TestBootstrapExitsWithTheHostsStatus(t *testing.T) {
 	}
 }
 
-func TestBootstrapWithoutGoSaysSoAndNamesTheCargoRoute(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("posix bootstrap")
-	}
-	root := repoRoot(t)
-	// An empty PATH: `command -v go` is a shell builtin and must fail before
-	// the script needs any external tool.
-	cmd := exec.Command("/bin/sh", filepath.Join(root, "scripts", "install.sh"), "devmap")
-	cmd.Env = []string{"PATH=" + t.TempDir()}
+// noGoOutput runs a bootstrap that must fail for want of Go and returns what
+// it printed.
+func noGoOutput(t *testing.T, cmd *exec.Cmd) string {
+	t.Helper()
 	out, err := cmd.CombinedOutput()
 	exit, ok := err.(*exec.ExitError)
 	if !ok || exit.ExitCode() != 1 {
@@ -147,10 +142,241 @@ func TestBootstrapWithoutGoSaysSoAndNamesTheCargoRoute(t *testing.T) {
 	if !strings.Contains(string(out), "go is required") || !strings.Contains(string(out), "cargo install --git") {
 		t.Fatalf("output:\n%s", out)
 	}
-	// The route it names is pinned to this checkout's release, never the
-	// default branch.
-	if want := "--tag v" + version.Version + " "; !strings.Contains(string(out), want) {
+	return string(out)
+}
+
+// noGoShell is scripts/install.sh of the checkout at root under an empty PATH:
+// `command -v go` is a shell builtin and must fail before the script needs any
+// external tool.
+func noGoShell(t *testing.T, root string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command("/bin/sh", filepath.Join(root, "scripts", "install.sh"), "devmap")
+	cmd.Env = []string{"PATH=" + t.TempDir()}
+	return cmd
+}
+
+// noGoPowerShell is scripts/install.ps1 of the checkout at root with git on
+// PATH and Go absent.
+func noGoPowerShell(t *testing.T, root string) *exec.Cmd {
+	t.Helper()
+	var shell string
+	for _, name := range []string{"powershell", "pwsh"} {
+		if path, err := exec.LookPath(name); err == nil {
+			shell = path
+			break
+		}
+	}
+	if shell == "" {
+		t.Skip("no PowerShell")
+	}
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("no git")
+	}
+	bin := filepath.Dir(git)
+	if runtime.GOOS == "windows" {
+		if _, err := os.Stat(filepath.Join(bin, "go.exe")); err == nil {
+			t.Skip("git and go share a directory")
+		}
+	} else {
+		bin = t.TempDir()
+		if err := os.Symlink(git, filepath.Join(bin, "git")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := []string{"-NoProfile", "-NonInteractive"}
+	if runtime.GOOS == "windows" {
+		args = append(args, "-ExecutionPolicy", "Bypass")
+	}
+	cmd := exec.Command(shell, append(args, "-File", filepath.Join(root, "scripts", "install.ps1"))...)
+	cmd.Env = append(os.Environ(), "PATH="+bin)
+	return cmd
+}
+
+func gitIn(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{
+		"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+		"-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false",
+	}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// bootstrapTree writes a tree holding both bootstraps and a version.go that
+// says 9.8.7.
+func bootstrapTree(t *testing.T, dir string) {
+	t.Helper()
+	files := map[string][]byte{
+		"backend/go_orchestrator/devcouncil/version/version.go": []byte("package version\n\nconst Version = \"9.8.7\"\n"),
+	}
+	for _, name := range []string{"scripts/install.sh", "scripts/install.ps1"} {
+		raw, err := os.ReadFile(filepath.Join(repoRoot(t), filepath.FromSlash(name)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[name] = raw
+	}
+	for name, raw := range files {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func bootstrapClone(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "clone")
+	bootstrapTree(t, dir)
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "checkout", "-q", "-b", "topic/x")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-q", "-m", "one")
+	return dir
+}
+
+func TestBootstrapWithoutGoSaysSoAndNamesTheCargoRoute(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix bootstrap")
+	}
+	root := repoRoot(t)
+	if _, err := os.Stat(filepath.Join(root, ".git")); err != nil {
+		t.Skip("not a git checkout")
+	}
+	out := noGoOutput(t, noGoShell(t, root))
+	// The route it names is pinned to this checkout's release when this clone
+	// has that tag and to its commit when not, never the default branch.
+	want := "--rev " + gitIn(t, root, "rev-parse", "HEAD") + " "
+	tag := "v" + version.Version
+	if gitIn(t, root, "tag", "--list", tag) != "" {
+		want = "--tag " + tag + " "
+	}
+	if !strings.Contains(out, want) {
 		t.Fatalf("the cargo route is not pinned (%q):\n%s", want, out)
+	}
+}
+
+// version.go is raised before the release is tagged, so between releases its
+// tag, and the installer that release would carry, do not exist. The routes
+// printed without Go must be ones that can work.
+func TestBootstrapWithoutGoNamesOnlyATagThisCloneHas(t *testing.T) {
+	const tagged, commit, unpinned = "tag", "commit", "unpinned"
+	worktree := func(t *testing.T, clone string) string {
+		dir := filepath.Join(t.TempDir(), "linked")
+		gitIn(t, clone, "worktree", "add", "-q", "-b", "topic/y", dir)
+		return dir
+	}
+	cases := []struct {
+		name  string
+		setup func(t *testing.T) string
+		want  string
+	}{
+		{"untagged", bootstrapClone, commit},
+		{"another tag only", func(t *testing.T) string {
+			dir := bootstrapClone(t)
+			gitIn(t, dir, "tag", "v9.8.70")
+			gitIn(t, dir, "tag", "v9.8.6")
+			gitIn(t, dir, "pack-refs", "--all")
+			return dir
+		}, commit},
+		{"untagged, detached", func(t *testing.T) string {
+			dir := bootstrapClone(t)
+			gitIn(t, dir, "checkout", "-q", "--detach")
+			return dir
+		}, commit},
+		{"untagged linked worktree", func(t *testing.T) string {
+			return worktree(t, bootstrapClone(t))
+		}, commit},
+		{"untagged linked worktree, packed", func(t *testing.T) string {
+			clone := bootstrapClone(t)
+			dir := worktree(t, clone)
+			gitIn(t, clone, "pack-refs", "--all")
+			return dir
+		}, commit},
+		{"tagged", func(t *testing.T) string {
+			dir := bootstrapClone(t)
+			gitIn(t, dir, "tag", "v9.8.7")
+			return dir
+		}, tagged},
+		{"tagged, annotated and packed", func(t *testing.T) string {
+			dir := bootstrapClone(t)
+			gitIn(t, dir, "tag", "-a", "-m", "release", "v9.8.7")
+			gitIn(t, dir, "pack-refs", "--all")
+			return dir
+		}, tagged},
+		{"tagged linked worktree", func(t *testing.T) string {
+			clone := bootstrapClone(t)
+			gitIn(t, clone, "tag", "v9.8.7")
+			return worktree(t, clone)
+		}, tagged},
+		{"source archive", func(t *testing.T) string {
+			dir := t.TempDir()
+			bootstrapTree(t, dir)
+			return dir
+		}, unpinned},
+		{"source archive inside another repository", func(t *testing.T) string {
+			outer := bootstrapClone(t)
+			gitIn(t, outer, "tag", "v9.8.7")
+			dir := filepath.Join(outer, "vendor", "devcouncil")
+			bootstrapTree(t, dir)
+			return dir
+		}, unpinned},
+		{"no commit yet", func(t *testing.T) string {
+			dir := t.TempDir()
+			bootstrapTree(t, dir)
+			gitIn(t, dir, "init", "-q")
+			return dir
+		}, unpinned},
+	}
+	scripts := []struct {
+		name, installer string
+		command         func(*testing.T, string) *exec.Cmd
+	}{
+		{"sh", "devmap-cli-installer.sh", noGoShell},
+		{"ps1", "devmap-cli-installer.ps1", noGoPowerShell},
+	}
+	for _, script := range scripts {
+		for _, tc := range cases {
+			t.Run(script.name+"/"+tc.name, func(t *testing.T) {
+				if script.name == "sh" && runtime.GOOS == "windows" {
+					t.Skip("posix bootstrap")
+				}
+				root := tc.setup(t)
+				out := noGoOutput(t, script.command(t, root))
+				var want, reject []string
+				switch tc.want {
+				case tagged:
+					want = []string{"--tag v9.8.7 ", "/releases/download/v9.8.7/" + script.installer}
+					reject = []string{"--rev", "releases/latest"}
+				case commit:
+					want = []string{"--rev " + gitIn(t, root, "rev-parse", "HEAD") + " "}
+					reject = []string{"--tag", "/releases/", "v9.8.7"}
+				case unpinned:
+					want = []string{"--tag vX.Y.Z ", "/DevCouncil/tags"}
+					reject = []string{"--rev", "/releases/", "v9.8.7"}
+				}
+				for _, s := range want {
+					if !strings.Contains(out, s) {
+						t.Errorf("missing %q", s)
+					}
+				}
+				for _, s := range reject {
+					if strings.Contains(out, s) {
+						t.Errorf("must not say %q", s)
+					}
+				}
+				if t.Failed() {
+					t.Logf("output:\n%s", out)
+				}
+			})
+		}
 	}
 }
 

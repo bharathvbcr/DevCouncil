@@ -1265,7 +1265,21 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// host-global property paths from call results, classify regex/array literals,
 /// and resolve DOM-typed local bindings and property chains without matching by
 /// `callee_name` alone. A v146 payload omits those optional fields.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "147";
+/// v148 visits Rust `union_item` nodes, so a `union` emits a `Struct` symbol
+/// and its `Field` symbols have a parent that exists. A v147 Rust payload holds
+/// the fields alone.
+/// v149 classifies destructuring targets and loop targets that name an existing
+/// variable as writes and Rust `&mut` borrows as read-writes, and emits the
+/// targets that had no reference: `({ a } = obj)`, `for (x of xs)`,
+/// `for i = range xs`. A v148 payload records the first group as reads and lacks
+/// the second.
+/// v150 adds `WiringKind::Suppress`: an inline suppression directive (a comment
+/// starting `devmap:` then `allow(<kind>, reason="...")`) is recorded as a
+/// wiring annotation on the declaration it sits above, or on the file. A v149
+/// payload holds none, so a query asked to apply suppressions would hide
+/// nothing in a file served from the cache, and an older reader does not know
+/// the variant.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "150";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

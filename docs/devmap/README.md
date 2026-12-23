@@ -697,6 +697,12 @@ status, and a relationship name the graph cannot emit would return zero rows
 that read as "nothing matches" rather than "that name cannot match". Refusals
 exit non-zero, so a script can tell "not run" from "matched nothing".
 
+A relationship row carries the edge's `confidence` (`extracted`, `inferred` or
+`ambiguous`), its `resolution_kind` (the evidence tier the confidence rests on)
+and its `resolution_source` (`stored`, or `reconstructed` when the generation
+predates the column and the tier is a labelled guess). Text output prints the
+confidence after each edge: `a  -[calls]->  b  [extracted]`.
+
 ### Dependence and taint
 
 ```bash
@@ -747,7 +753,12 @@ The scan is bounded (`--max-files`, `--max-file-bytes`) and reports itself:
 a `complete` flag. **This is what the risk band is built on.** A route with no
 caller found is `none_observed` when the scan finished and `unknown` when it did
 not — never a band that reads as "safe to change", because absence from an
-unfinished, pattern-based search is not evidence of no caller. `scope` says what
+unfinished, pattern-based search is not evidence of no caller. It is also
+`unknown` when the scan finished but the generation's analysis was partial,
+timed out or unreadable: the routes and handlers come from that generation, and
+`risk_reason` names which. In a stacked lane that analysis is the one recomputed
+over the base plus the lane's synced edits, and edits the delta has not ingested
+yet make the band `unknown` as well. `scope` says what
 `complete` covers: the files the graph names, not the whole working tree.
 
 `middleware` is read where a producer exists — Express (`X.use(...)` registered
@@ -982,6 +993,59 @@ imports.
   recorded reason (`exempt`, broken down by token in `by_reason`). A short or
   empty list over a corpus whose symbols are mostly exported is not a clean
   bill of health, and `excluded` is how to tell the two apart.
+
+### Waiving a finding
+
+A finding that is known and accepted can be waived where it lives, with a
+reason:
+
+```python
+# devmap: allow(dead, reason="called by the plugin host")
+def on_load(): ...
+```
+
+The comment has to open with `devmap:`; the kinds are `dead`, `unwired`,
+`clone` and `bloat`; `reason` is required and `expires="YYYY-MM-DD"` is
+optional. It attaches to the next declaration: only comments, attributes and
+decorators (multi-line ones included) may stand between the two, and a blank
+line detaches it. A block comment that shares its line with a declaration
+(`/* devmap: allow(..) */ function f() {}`) names that declaration, never the
+one below. A detached directive waives the whole file when it sits in the
+comment block that opens the file, so a file-wide waiver is followed by a blank
+line; `unwired` is always about the file. A directive with other code directly
+below it (an import, a macro call, a statement) is attached to nothing and is
+ignored, in the header too: it is never widened to the file. In a notebook the
+header is the first code cell's. A directive inside a string, a template or a
+heredoc is not a comment and is not read. Rules that cannot sit beside the code
+go in `.devmap/suppressions.toml`:
+
+```toml
+[[suppressions]]
+kind = "clone"                 # dead | unwired | clone | bloat
+path = "src/generated"         # a file, or a directory prefix
+symbol = "render"              # optional; not for unwired
+signature = "#00c0ffee00c0ffee" # optional; a clone group's signature
+reason = "generated twice on purpose"
+expires = "2027-01-01"         # optional
+```
+
+**Nothing is hidden unless the query asks.** `devmap dead`, `clones`, `bloat`
+and `diagnostics` (and their MCP tools) report every finding by default, and
+their default JSON carries no trace of suppression — a waiver is written by the
+change under review, so anything that blocks on these reports runs them as
+they are. `--apply-suppressions` (MCP: `apply_suppressions`) hides the waived
+findings and adds a `suppressions` object saying how many, by kind;
+`--include-suppressed` lists them with their reasons; `--suppressions <PATH>`
+reads another allowlist; `--audit-suppressions` reports the waivers that have
+expired, and — only when the query examined the whole population — the ones
+that match nothing. A narrowed, capped or filtered query says so in
+`unmatched_not_evaluated` instead of calling a rule stale. A finding that
+several waivers cover is reported under the first and counts as a match for
+each of them. A listed `reason` is cut at 240 characters. An expired waiver
+hides nothing. A waiver is never a liveness claim: it does not keep a symbol's
+callees alive, and `dead_clusters` and `unreachable_files` are not filtered.
+The MCP `devmap_diagnostics` check `graph_health` reads the graph artifact, has
+nothing to waive, and refuses these options.
 
 Two CLI views stay CLI-only, by decision rather than omission: `devmap pdg`
 reads one Python file from disk rather than the index, and its sinks are a

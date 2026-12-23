@@ -224,6 +224,54 @@ pub fn parse_context_pack_paths(v: &Value) -> Vec<String> {
     out
 }
 
+/// The query goes last, after `--`: a commit subject may itself start with `--`.
+fn ask_rank_command(bin: &Path, db: &Path, query: &str, budget: u32, evidence: bool) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.args(["--no-daemon", "--no-freshness-walk", "--json", "--db"])
+        .arg(db)
+        .arg("ask")
+        .args(["--budget", &budget.to_string()]);
+    if evidence {
+        cmd.arg("--evidence");
+    }
+    cmd.arg("--").arg(query);
+    cmd
+}
+
+/// The query goes last, after `--`, for the same reason as [`ask_rank_command`].
+#[allow(clippy::too_many_arguments)]
+fn context_pack_command(
+    bin: &Path,
+    db: &Path,
+    query: &str,
+    budget: u32,
+    max_hops: u32,
+    max_nodes: usize,
+    focal_count: usize,
+    min_confidence: f32,
+) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env("DEVMAP_EXP_CONTEXT_PACK", "1")
+        .args(["--no-daemon", "--no-freshness-walk", "--json", "--db"])
+        .arg(db)
+        .arg("context-pack")
+        .args([
+            "--budget",
+            &budget.to_string(),
+            "--max-hops",
+            &max_hops.to_string(),
+            "--max-nodes",
+            &max_nodes.to_string(),
+            "--focal-count",
+            &focal_count.to_string(),
+            "--min-confidence",
+            &format!("{min_confidence}"),
+            "--",
+        ])
+        .arg(query);
+    cmd
+}
+
 /// Run `devmap ask` (or `devmap ask --evidence`) for one query and return ranked file paths.
 pub fn devmap_ask_rank(
     bin: &Path,
@@ -234,15 +282,7 @@ pub fn devmap_ask_rank(
     telemetry: &mut RunTelemetry,
 ) -> Result<Vec<String>, String> {
     let started = std::time::Instant::now();
-    let mut cmd = Command::new(bin);
-    cmd.args(["--no-daemon", "--no-freshness-walk", "--json", "--db"])
-        .arg(db)
-        .arg("ask")
-        .arg(query)
-        .args(["--budget", &budget.to_string()]);
-    if evidence {
-        cmd.arg("--evidence");
-    }
+    let mut cmd = ask_rank_command(bin, db, query, budget, evidence);
     let out = cmd
         .output()
         .map_err(|e| format!("{}: {e}", bin.display()))?;
@@ -275,26 +315,18 @@ pub fn devmap_context_pack_rank(
     telemetry: &mut RunTelemetry,
 ) -> Result<Vec<String>, String> {
     let started = std::time::Instant::now();
-    let out = Command::new(bin)
-        .env("DEVMAP_EXP_CONTEXT_PACK", "1")
-        .args(["--no-daemon", "--no-freshness-walk", "--json", "--db"])
-        .arg(db)
-        .arg("context-pack")
-        .arg(query)
-        .args([
-            "--budget",
-            &budget.to_string(),
-            "--max-hops",
-            &max_hops.to_string(),
-            "--max-nodes",
-            &max_nodes.to_string(),
-            "--focal-count",
-            &focal_count.to_string(),
-            "--min-confidence",
-            &format!("{min_confidence}"),
-        ])
-        .output()
-        .map_err(|e| format!("{}: {e}", bin.display()))?;
+    let out = context_pack_command(
+        bin,
+        db,
+        query,
+        budget,
+        max_hops,
+        max_nodes,
+        focal_count,
+        min_confidence,
+    )
+    .output()
+    .map_err(|e| format!("{}: {e}", bin.display()))?;
     telemetry
         .latencies_ms
         .push(started.elapsed().as_secs_f64() * 1000.0);
@@ -389,6 +421,21 @@ pub fn devmap_ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_query_starting_with_dashes_is_passed_after_the_option_terminator() {
+        let (bin, db) = (Path::new("devmap"), Path::new("devmap.sqlite"));
+        let query = "--evidence is ignored by the daemon";
+        for cmd in [
+            ask_rank_command(bin, db, query, 4000, false),
+            ask_rank_command(bin, db, query, 4000, true),
+            context_pack_command(bin, db, query, 4000, 2, 64, 5, 1.0),
+        ] {
+            let args: Vec<_> = cmd.get_args().collect();
+            assert_eq!(args[args.len() - 2..], ["--", query], "{args:?}");
+            assert!(args.contains(&std::ffi::OsStr::new("--budget")), "{args:?}");
+        }
+    }
 
     #[test]
     fn parse_devmap_ask_and_context_pack_dedup_in_rank_order() {

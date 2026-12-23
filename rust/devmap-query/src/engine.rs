@@ -3,11 +3,12 @@ use devmap_extract::model::*;
 use devmap_resolve::model::*;
 use devmap_store::{GenerationEdges, Store, StoredEdge, StoredSymbol};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::cancel::Cancel;
 use crate::model::*;
+use crate::suppressions::{SuppressionMatcher, SuppressionOptions, SuppressionSummary};
 
 // The engine's helpers, by area. Each item keeps the path it had when it was
 // defined in this file: public ones are re-exported below, and private ones are
@@ -346,6 +347,27 @@ impl<'a> StoreQueryEngine<'a> {
         } else {
             Ok(self.store.latest_extraction_for_path(path)?)
         }
+    }
+
+    /// Apply an `access_modes` filter to stored edges, reading each edge's mode
+    /// from its source file's extraction. The third value discloses a spent
+    /// file budget. See [`crate::access::hydrate_and_narrow`].
+    fn narrow_by_access(
+        &self,
+        edges: Vec<ResolvedEdge>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
+    ) -> anyhow::Result<(
+        Vec<ResolvedEdge>,
+        Option<crate::access::AccessAccounting>,
+        Option<String>,
+    )> {
+        crate::access::hydrate_and_narrow(
+            edges,
+            access_modes,
+            crate::access::DEFAULT_HYDRATION_FILE_BUDGET,
+            &self.cancel,
+            |path| self.latest_extraction_for_path(path),
+        )
     }
 
     fn generation_edges_with_id(
@@ -917,7 +939,8 @@ impl<'a> StoreQueryEngine<'a> {
                 .into_iter()
                 .map(stored_edge_to_resolved)
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            let (edges, mut access_accounting) = crate::access::narrow(edges, access_modes);
+            let (edges, mut access_accounting, hydration_note) =
+                self.narrow_by_access(edges, access_modes)?;
             let outbound_before_rung = edges.len();
             let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
             edges.sort_by(dependency_order);
@@ -951,7 +974,7 @@ impl<'a> StoreQueryEngine<'a> {
                 .as_ref()
                 .and_then(crate::access::unrecorded_reason);
             if let Some(accounting) = access_accounting.as_mut() {
-                accounting.truncated = response.truncated || coverage_gap.is_some();
+                accounting.truncated |= response.truncated || coverage_gap.is_some();
             }
             response.access_accounting = access_accounting;
             // Composed, not assigned: `budget_take` may already have set a reason
@@ -959,7 +982,7 @@ impl<'a> StoreQueryEngine<'a> {
             // every qualification the answer holds, not the last one written.
             response.walk_incomplete = devmap_analyze::combine_reasons(
                 devmap_analyze::combine_reasons(response.walk_incomplete.take(), coverage_gap),
-                unrecorded_note,
+                devmap_analyze::combine_reasons(unrecorded_note, hydration_note),
             );
             Ok(response)
         })
@@ -1057,7 +1080,8 @@ impl<'a> StoreQueryEngine<'a> {
             self.cancel.check_every(checked)?;
             edges.push(stored_edge_to_resolved(index.stored_edge(id))?);
         }
-        let (edges, mut access_accounting) = crate::access::narrow(edges, access_modes);
+        let (edges, mut access_accounting, hydration_note) =
+            self.narrow_by_access(edges, access_modes)?;
         let outbound_before_rung = edges.len();
         let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
         edges.sort_by(dependency_order);
@@ -1125,7 +1149,7 @@ impl<'a> StoreQueryEngine<'a> {
             .as_ref()
             .and_then(crate::access::unrecorded_reason);
         if let Some(accounting) = access_accounting.as_mut() {
-            accounting.truncated =
+            accounting.truncated |=
                 response.truncated || coverage_gap.is_some() || call_blind.reason().is_some();
         }
         response.access_accounting = access_accounting;
@@ -1139,7 +1163,7 @@ impl<'a> StoreQueryEngine<'a> {
         if let Some(caveat) = call_blind.honesty_caveat() {
             response.add_honesty_caveat(caveat);
         }
-        if let Some(note) = unrecorded_note {
+        for note in unrecorded_note.into_iter().chain(hydration_note) {
             response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
                 crate::honesty::HonestyCategory::CoverageGap,
                 None,
@@ -3172,9 +3196,12 @@ path, or `file::symbol` for both `from` and `to`"
             },
         );
         self.cancel.check()?;
-        let (mut traversed, mut access_accounting) =
-            indexed_traversed_edges(index, &walk, min_confidence, access_modes, &self.cancel)?;
+        let mut traversed = indexed_traversed_edges(index, &walk, min_confidence, &self.cancel)?;
         sort_traversed_edges_by_hop_depth(&mut traversed, &walk.node_depths, reverse);
+        // After the sort, so that a walk over more files than the hydration
+        // budget holds reads the nearest ones.
+        let (traversed, mut access_accounting, hydration_note) =
+            self.narrow_by_access(traversed, access_modes)?;
         let node_depths = compute_node_depths(&start, &traversed, reverse);
         // Before the budget, deliberately: a floor applied to the packed slice
         // would report a distribution of whatever happened to fit, and would
@@ -3239,7 +3266,7 @@ path, or `file::symbol` for both `from` and `to`"
                 honesty.push(caveat);
             }
         }
-        if let Some(note) = unrecorded_note {
+        for note in unrecorded_note.into_iter().chain(hydration_note) {
             honesty.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, note);
         }
         let incomplete = honesty.legacy_walk_incomplete();
@@ -3280,7 +3307,7 @@ path, or `file::symbol` for both `from` and `to`"
         let mut response = budget_take(stratified, req.token_budget, |_| EDGE_TOKENS);
         response.rungs = Some(rungs);
         if let Some(accounting) = access_accounting.as_mut() {
-            accounting.truncated = response.truncated || walk_stop_reason.is_some();
+            accounting.truncated |= response.truncated || walk_stop_reason.is_some();
         }
         response.access_accounting = access_accounting;
         // Two independent qualifications, composed rather than ranked.
@@ -4271,259 +4298,506 @@ path, or `file::symbol` for both `from` and `to`"
 
     /// [`Self::dead_symbols_filtered`] extended with `--since <REV>` touched-file
     /// scoping and `--delta` baseline generation comparison.
+    ///
+    /// Every finding, whatever the repository says about suppressing it: see
+    /// [`Self::dead_symbols_suppressed`] for the query that honours waivers.
     pub fn dead_symbols_with_options(
         &self,
         token_budget: u32,
         options: &DeadQueryOptions<'_>,
     ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
+        self.dead_symbols_suppressed(token_budget, options, &SuppressionOptions::default())
+    }
+
+    /// [`Self::dead_symbols_with_options`], hiding the rows and unwired-file
+    /// candidates an inline directive or an allowlist rule waives when
+    /// `suppress` asks for that. With the default `suppress` this is that
+    /// query exactly: nothing is read and nothing is hidden.
+    ///
+    /// Suppression runs before the budget, over every row the query matched,
+    /// so a page is filled from what is left and `total` counts what is left:
+    /// `total` plus the summary's hidden `dead` count is the population the
+    /// unsuppressed query reports. Filtering the budgeted page instead would
+    /// return short pages whose `total` still counted hidden rows.
+    ///
+    /// Not filtered: `dead_clusters` and `unreachable_files`, which are
+    /// findings about groups and are waived by no directive.
+    pub fn dead_symbols_suppressed(
+        &self,
+        token_budget: u32,
+        options: &DeadQueryOptions<'_>,
+        suppress: &SuppressionOptions<'_>,
+    ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
         self.exit(|| {
-            devmap_store::checked_min_confidence(options.min_confidence)?;
-            if options.delta && options.since.is_none() {
-                return Err(anyhow::Error::new(InvalidParameter {
-                    message: "--delta requires --since <REV> to select a base revision".to_string(),
-                }));
+            self.dead_symbols_suppressed_within(
+                token_budget,
+                options,
+                suppress,
+                DEAD_SUPPRESSION_SCAN_CAP,
+            )
+        })
+    }
+
+    /// The body of [`Self::dead_symbols_suppressed`], reading at most
+    /// `scan_cap` rows to check against suppressions. The answer is not yet
+    /// stamped with the store's verdict; the public method does that.
+    pub(crate) fn dead_symbols_suppressed_within(
+        &self,
+        token_budget: u32,
+        options: &DeadQueryOptions<'_>,
+        suppress: &SuppressionOptions<'_>,
+        scan_cap: usize,
+    ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
+        devmap_store::checked_min_confidence(options.min_confidence)?;
+        if options.delta && options.since.is_none() {
+            return Err(anyhow::Error::new(InvalidParameter {
+                message: "--delta requires --since <REV> to select a base revision".to_string(),
+            }));
+        }
+        let view = self.view();
+        let repo_root = view.latest_repo_root().ok().flatten();
+        let head_generation_id = view.latest_generation_id()?;
+        let Some(head_gen) = head_generation_id else {
+            return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                reason: "no persisted generation is available".to_string(),
+            }));
+        };
+        // Read before the rows: an allowlist that cannot be used is the
+        // caller's error, and no query should run to find that out.
+        let allowlist = self.requested_allowlist(suppress, repo_root.as_deref())?;
+
+        let mut explicit_paths: Vec<String> = Vec::new();
+        let mut languages: Vec<String> = Vec::new();
+        let mut kinds: Vec<String> = Vec::new();
+        if let Some(f) = options.filter {
+            for raw in f.paths() {
+                let rel = crate::scope::relative_to_root(raw, repo_root.as_deref())?;
+                if !explicit_paths.contains(&rel) {
+                    explicit_paths.push(rel);
+                }
             }
-            let view = self.view();
-            let repo_root = view.latest_repo_root().ok().flatten();
-            let head_generation_id = view.latest_generation_id()?;
-            let Some(head_gen) = head_generation_id else {
-                return Ok(unavailable_response(ResolutionAvailability::Unavailable {
-                    reason: "no persisted generation is available".to_string(),
-                }));
+            languages = f.languages().to_vec();
+            kinds = f.kinds().to_vec();
+        }
+
+        let mut delta_basis: Option<crate::model::DeltaBasis> = None;
+        let mut effective_paths = explicit_paths.clone();
+        let mut empty_touched_scope = false;
+
+        if let Some(since) = options.since {
+            let mode = if options.delta {
+                crate::model::DeltaMode::Delta
+            } else {
+                crate::model::DeltaMode::Touched
             };
-
-            let mut explicit_paths: Vec<String> = Vec::new();
-            let mut languages: Vec<String> = Vec::new();
-            let mut kinds: Vec<String> = Vec::new();
-            if let Some(f) = options.filter {
-                for raw in f.paths() {
-                    let rel = crate::scope::relative_to_root(raw, repo_root.as_deref())?;
-                    if !explicit_paths.contains(&rel) {
-                        explicit_paths.push(rel);
-                    }
-                }
-                languages = f.languages().to_vec();
-                kinds = f.kinds().to_vec();
-            }
-
-            let mut delta_basis: Option<crate::model::DeltaBasis> = None;
-            let mut effective_paths = explicit_paths.clone();
-            let mut empty_touched_scope = false;
-
-            if let Some(since) = options.since {
-                let mode = if options.delta {
-                    crate::model::DeltaMode::Delta
-                } else {
-                    crate::model::DeltaMode::Touched
-                };
-                let mut basis = crate::delta::resolve_delta_basis(
-                    self.store,
-                    repo_root.as_deref().map(std::path::Path::new),
-                    since,
-                    mode,
-                    Some(head_gen),
-                )?;
-                if let Some(reason) = basis.delta_incomplete.clone() {
-                    let mut resp = budget_take(Vec::new(), token_budget, |_| DEAD_SYMBOL_TOKENS);
-                    resp.walk_incomplete = Some(reason);
-                    resp.delta_basis = Some(basis);
-                    return Ok(resp);
-                }
-                if mode == crate::model::DeltaMode::Touched {
-                    let base_sha = basis.base_sha.as_deref().unwrap_or("");
-                    let head_sha = if self.stacked.is_some_and(|s| s.has_delta_changes()) {
-                        None
-                    } else {
-                        self.store.latest_generation_head_sha().ok().flatten()
-                    };
-                    let root_path = repo_root
-                        .as_deref()
-                        .map(std::path::Path::new)
-                        .expect("repo_root checked by resolve_delta_basis");
-                    let mut changed =
-                        match crate::delta::git_changed_files(root_path, base_sha, head_sha.as_deref()) {
-                            Ok(files) => files,
-                            Err(reason) => {
-                                basis.delta_incomplete = Some(reason.clone());
-                                let mut resp =
-                                    budget_take(Vec::new(), token_budget, |_| DEAD_SYMBOL_TOKENS);
-                                resp.walk_incomplete = Some(reason);
-                                resp.delta_basis = Some(basis);
-                                return Ok(resp);
-                            }
-                        };
-                    if !explicit_paths.is_empty() {
-                        changed.retain(|p| {
-                            explicit_paths
-                                .iter()
-                                .any(|prefix| devmap_analyze::path_is_under(p, prefix))
-                        });
-                    }
-                    if changed.is_empty() {
-                        empty_touched_scope = true;
-                    } else {
-                        effective_paths = changed;
-                    }
-                }
-                delta_basis = Some(basis);
-            }
-
-            if empty_touched_scope {
+            let mut basis = crate::delta::resolve_delta_basis(
+                self.store,
+                repo_root.as_deref().map(std::path::Path::new),
+                since,
+                mode,
+                Some(head_gen),
+            )?;
+            if let Some(reason) = basis.delta_incomplete.clone() {
                 let mut resp = budget_take(Vec::new(), token_budget, |_| DEAD_SYMBOL_TOKENS);
-                resp.excluded = Some(devmap_analyze::ExcludedPopulation::default());
-                resp.dead_clusters = Some(Vec::new());
-                resp.unreachable_files = Some(Vec::new());
-                resp.unreachable_files_detailed = Some(Vec::new());
-                resp.unwired_candidates = Some(Vec::new());
-                resp.unwired_candidates_detailed = Some(Vec::new());
-                resp.delta_basis = delta_basis;
+                resp.walk_incomplete = Some(reason);
+                resp.delta_basis = Some(basis);
+                resp.suppressions = nothing_examined(suppress);
                 return Ok(resp);
             }
-
-            let dead_filter = if effective_paths.is_empty()
-                && languages.is_empty()
-                && kinds.is_empty()
-                && options.min_confidence == 0.0
-            {
-                None
-            } else {
-                Some(devmap_store::DeadFilter {
-                    paths: effective_paths,
-                    languages,
-                    kinds,
-                    min_confidence: options.min_confidence,
-                })
-            };
-
-            let is_delta = delta_basis
-                .as_ref()
-                .is_some_and(|b| b.mode == crate::model::DeltaMode::Delta);
-            let limit = if is_delta {
-                usize::MAX
-            } else {
-                (token_budget / DEAD_SYMBOL_TOKENS) as usize + 1
-            };
-            self.cancel.check()?;
-            let page = view.dead_page_filtered(limit, dead_filter.as_ref(), &self.cancel)?;
-            let Some(page) = page else {
-                return Ok(unavailable_response(ResolutionAvailability::Unavailable {
-                    reason: "no persisted generation is available".to_string(),
-                }));
-            };
-
-            let mut rows = page.rows;
-            let mut total_non_exempt = page.total_non_exempt;
-            let mut dead_clusters = page.dead_clusters;
-            let mut unwired = page.unwired;
-
-            if is_delta {
-                let base_gen = delta_basis
-                    .as_ref()
-                    .and_then(|b| b.base_generation_id)
-                    .expect("delta mode checked base_generation_id");
-                self.cancel.check()?;
-                let Some(base_page) = self.store.dead_page_filtered_for_generation(
-                    base_gen,
-                    usize::MAX,
-                    dead_filter.as_ref(),
-                )? else {
-                    let reason = format!(
-                        "base generation {base_gen} was pruned before delta comparison completed; \
-                         rebuild the base revision or omit `--delta`"
-                    );
-                    if let Some(ref mut basis) = delta_basis {
-                        basis.delta_incomplete = Some(reason.clone());
-                    }
-                    let mut resp = budget_take(Vec::new(), token_budget, |_| DEAD_SYMBOL_TOKENS);
-                    resp.walk_incomplete = Some(reason);
-                    resp.delta_basis = delta_basis;
-                    return Ok(resp);
+            if mode == crate::model::DeltaMode::Touched {
+                let base_sha = basis.base_sha.as_deref().unwrap_or("");
+                let head_sha = if self.stacked.is_some_and(|s| s.has_delta_changes()) {
+                    None
+                } else {
+                    self.store.latest_generation_head_sha().ok().flatten()
                 };
-                rows = crate::delta::diff_dead_rows(rows, &base_page.rows);
-                total_non_exempt = rows.len();
-                if let (Some(ref mut head_scan), Some(base_scan)) =
-                    (&mut dead_clusters, base_page.dead_clusters)
-                {
-                    if !head_scan.refused_oversized_graph && !base_scan.refused_oversized_graph {
-                        head_scan.clusters = crate::delta::diff_dead_clusters(
-                            std::mem::take(&mut head_scan.clusters),
-                            &base_scan.clusters,
-                        );
-                        let base_unreach_set: std::collections::HashSet<&str> = base_scan
-                            .unreachable_files
+                let root_path = repo_root
+                    .as_deref()
+                    .map(std::path::Path::new)
+                    .expect("repo_root checked by resolve_delta_basis");
+                let mut changed =
+                    match crate::delta::git_changed_files(root_path, base_sha, head_sha.as_deref())
+                    {
+                        Ok(files) => files,
+                        Err(reason) => {
+                            basis.delta_incomplete = Some(reason.clone());
+                            let mut resp =
+                                budget_take(Vec::new(), token_budget, |_| DEAD_SYMBOL_TOKENS);
+                            resp.walk_incomplete = Some(reason);
+                            resp.delta_basis = Some(basis);
+                            resp.suppressions = nothing_examined(suppress);
+                            return Ok(resp);
+                        }
+                    };
+                if !explicit_paths.is_empty() {
+                    changed.retain(|p| {
+                        explicit_paths
+                            .iter()
+                            .any(|prefix| devmap_analyze::path_is_under(p, prefix))
+                    });
+                }
+                if changed.is_empty() {
+                    empty_touched_scope = true;
+                } else {
+                    effective_paths = changed;
+                }
+            }
+            delta_basis = Some(basis);
+        }
+
+        if empty_touched_scope {
+            let mut resp = budget_take(Vec::new(), token_budget, |_| DEAD_SYMBOL_TOKENS);
+            resp.excluded = Some(devmap_analyze::ExcludedPopulation::default());
+            resp.dead_clusters = Some(Vec::new());
+            resp.unreachable_files = Some(Vec::new());
+            resp.unreachable_files_detailed = Some(Vec::new());
+            resp.unwired_candidates = Some(Vec::new());
+            resp.unwired_candidates_detailed = Some(Vec::new());
+            resp.delta_basis = delta_basis;
+            resp.suppressions = nothing_examined(suppress);
+            return Ok(resp);
+        }
+
+        let dead_filter = if effective_paths.is_empty()
+            && languages.is_empty()
+            && kinds.is_empty()
+            && options.min_confidence == 0.0
+        {
+            None
+        } else {
+            Some(devmap_store::DeadFilter {
+                paths: effective_paths,
+                languages,
+                kinds,
+                min_confidence: options.min_confidence,
+            })
+        };
+
+        let is_delta = delta_basis
+            .as_ref()
+            .is_some_and(|b| b.mode == crate::model::DeltaMode::Delta);
+        // One page of rows is all the budget can show. A query that
+        // suppresses reads the population instead, because the rows it
+        // hides have to be replaced by the rows that follow them.
+        let page_rows = (token_budget / DEAD_SYMBOL_TOKENS) as usize + 1;
+        let limit = if is_delta {
+            usize::MAX
+        } else if allowlist.is_some() {
+            scan_cap.max(page_rows)
+        } else {
+            page_rows
+        };
+        self.cancel.check()?;
+        let page = view.dead_page_filtered(limit, dead_filter.as_ref(), &self.cancel)?;
+        let Some(page) = page else {
+            return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                reason: "no persisted generation is available".to_string(),
+            }));
+        };
+
+        let mut rows = page.rows;
+        let mut total_non_exempt = page.total_non_exempt;
+        let mut dead_clusters = page.dead_clusters;
+        let mut unwired = page.unwired;
+
+        if is_delta {
+            let base_gen = delta_basis
+                .as_ref()
+                .and_then(|b| b.base_generation_id)
+                .expect("delta mode checked base_generation_id");
+            self.cancel.check()?;
+            let Some(base_page) = self.store.dead_page_filtered_for_generation(
+                base_gen,
+                usize::MAX,
+                dead_filter.as_ref(),
+            )?
+            else {
+                let reason = format!(
+                    "base generation {base_gen} was pruned before delta comparison completed; \
+                     rebuild the base revision or omit `--delta`"
+                );
+                if let Some(ref mut basis) = delta_basis {
+                    basis.delta_incomplete = Some(reason.clone());
+                }
+                let mut resp = budget_take(Vec::new(), token_budget, |_| DEAD_SYMBOL_TOKENS);
+                resp.walk_incomplete = Some(reason);
+                resp.delta_basis = delta_basis;
+                resp.suppressions = nothing_examined(suppress);
+                return Ok(resp);
+            };
+            rows = crate::delta::diff_dead_rows(rows, &base_page.rows);
+            total_non_exempt = rows.len();
+            if let (Some(ref mut head_scan), Some(base_scan)) =
+                (&mut dead_clusters, base_page.dead_clusters)
+            {
+                if !head_scan.refused_oversized_graph && !base_scan.refused_oversized_graph {
+                    head_scan.clusters = crate::delta::diff_dead_clusters(
+                        std::mem::take(&mut head_scan.clusters),
+                        &base_scan.clusters,
+                    );
+                    let base_unreach_set: std::collections::HashSet<&str> = base_scan
+                        .unreachable_files
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    let mut head_unreach_detailed = head_scan.resolved_unreachable_files();
+                    head_unreach_detailed
+                        .retain(|entry| !base_unreach_set.contains(entry.path.as_str()));
+                    head_scan.unreachable_files = head_unreach_detailed
+                        .iter()
+                        .map(|entry| entry.path.clone())
+                        .collect();
+                    head_scan.unreachable_files_detailed = head_unreach_detailed;
+                }
+            }
+            if let (Some(ref mut head_unwired), Some(base_unwired)) =
+                (&mut unwired, base_page.unwired)
+            {
+                let base_set: std::collections::HashSet<&str> =
+                    base_unwired.paths.iter().map(String::as_str).collect();
+                let mut head_detailed = head_unwired.resolved_candidates();
+                head_detailed.retain(|c| !base_set.contains(c.path.as_str()));
+                head_unwired.paths = head_detailed.iter().map(|c| c.path.clone()).collect();
+                head_unwired.candidates = head_detailed;
+            }
+        }
+
+        let unwired_dropped = self.stacked.and_then(|s| s.unwired_dropped_reason());
+        let mut suppressions = None;
+        if let Some(allowlist) = allowlist {
+            // Rows past the scan cap were not read, so nothing can be
+            // said about them: they stay counted as findings.
+            let unread_rows = if rows.len() >= limit {
+                total_non_exempt.saturating_sub(rows.len())
+            } else {
+                0
+            };
+            let unwired_paths: Vec<String> = match (&unwired, &unwired_dropped) {
+                (Some(scan), None) => scan
+                    .resolved_candidates()
+                    .into_iter()
+                    .map(|candidate| candidate.path)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let files = (!suppress.audit_suppressions).then(|| {
+                distinct_paths(
+                    rows.iter()
+                        .map(|row| row.file_path.as_str())
+                        .chain(unwired_paths.iter().map(String::as_str)),
+                )
+            });
+            // The page names the generation its rows are from, and the
+            // directives are read from that one.
+            suppressions = Some(
+                match self.suppression_matcher(allowlist, page.generation, files, false)? {
+                    Err(not_applied) => SuppressionSummary::not_applied(not_applied),
+                    Ok(mut matcher) => {
+                        rows.retain(|row| !matcher.check_dead(row));
+                        total_non_exempt = rows.len() + unread_rows;
+                        let rows_read = rows.len() + matcher.suppressed_of(SuppressionKind::Dead);
+                        let hidden_files: HashSet<&str> = unwired_paths
                             .iter()
                             .map(String::as_str)
+                            .filter(|path| matcher.check_unwired(path))
                             .collect();
-                        let mut head_unreach_detailed = head_scan.resolved_unreachable_files();
-                        head_unreach_detailed
-                            .retain(|entry| !base_unreach_set.contains(entry.path.as_str()));
-                        head_scan.unreachable_files = head_unreach_detailed
-                            .iter()
-                            .map(|entry| entry.path.clone())
-                            .collect();
-                        head_scan.unreachable_files_detailed = head_unreach_detailed;
+                        if let Some(scan) = unwired.as_mut().filter(|_| !hidden_files.is_empty()) {
+                            scan.retain_paths(|path| !hidden_files.contains(path));
+                        }
+                        let incomplete = (unread_rows > 0).then(|| {
+                            format!(
+                                "only the first {} of {} dead rows were checked against \
+                                 suppressions; the other {unread_rows} are counted as \
+                                 findings, so `suppressed_count` is a lower bound and `total` \
+                                 an upper bound. Narrow the query with a path to check them",
+                                rows_read,
+                                rows_read + unread_rows,
+                            )
+                        });
+                        let unmatched_not_evaluated =
+                            if dead_filter.is_some() || options.since.is_some() {
+                                Some(
+                                    "this query was narrowed (by path, language, kind, confidence \
+                                 or --since), so a suppression that matched nothing here may \
+                                 match a finding outside it; run the audit with no filter"
+                                        .to_string(),
+                                )
+                            } else if unread_rows > 0 {
+                                Some(
+                                    "the dead rows exceeded the suppression scan cap, so a \
+                                 suppression that matched nothing here may match an unread row"
+                                        .to_string(),
+                                )
+                            } else if unwired.is_none() || unwired_dropped.is_some() {
+                                Some(
+                                    "the unwired-file scan is not available for this answer, so \
+                                 an `unwired` suppression could not be matched; run `devmap \
+                                 build` and audit again"
+                                        .to_string(),
+                                )
+                            } else {
+                                None
+                            };
+                        matcher.summary(
+                            suppress,
+                            &[SuppressionKind::Dead, SuppressionKind::Unwired],
+                            unmatched_not_evaluated,
+                            incomplete,
+                        )
                     }
-                }
-                if let (Some(ref mut head_unwired), Some(base_unwired)) =
-                    (&mut unwired, base_page.unwired)
-                {
-                    let base_set: std::collections::HashSet<&str> =
-                        base_unwired.paths.iter().map(String::as_str).collect();
-                    let mut head_detailed = head_unwired.resolved_candidates();
-                    head_detailed.retain(|c| !base_set.contains(c.path.as_str()));
-                    head_unwired.paths = head_detailed.iter().map(|c| c.path.clone()).collect();
-                    head_unwired.candidates = head_detailed;
-                }
+                },
+            );
+            if !is_delta {
+                // What the budget cannot show needs no evidence line.
+                rows.truncate(page_rows);
             }
+        }
 
-            self.locate_dead_evidence(&mut rows)?;
-            let mut response = budget_take(rows, token_budget, |_| DEAD_SYMBOL_TOKENS);
-            response.excluded = Some(page.excluded);
-            response.total = u32::try_from(total_non_exempt)
-                .unwrap_or(u32::MAX)
-                .max(response.shown);
-            response.hidden = response.total.saturating_sub(response.shown);
-            response.truncated = response.hidden > 0;
-            response.walk_incomplete = analysis_coverage_gap(page.analysis.as_ref());
-            self.note_failed_parses(&mut response)?;
-            if let Some(scan) = dead_clusters {
-                if scan.refused_oversized_graph {
-                    response.dead_clusters_incomplete = Some(format!(
-                        "the call graph exceeded {} distinct symbols, so no \
-                     component scan ran for this generation",
-                        devmap_analyze::dead_clusters::DEAD_CLUSTER_MAX_NODES
-                    ));
-                } else {
-                    response.dead_clusters_truncated = scan.truncated_clusters;
-                    let unreachable_detailed = scan.resolved_unreachable_files();
-                    response.dead_clusters = Some(scan.clusters);
-                    response.unreachable_files = Some(scan.unreachable_files);
-                    response.unreachable_files_detailed = Some(unreachable_detailed);
-                }
+        self.locate_dead_evidence(&mut rows)?;
+        let mut response = budget_take(rows, token_budget, |_| DEAD_SYMBOL_TOKENS);
+        response.suppressions = suppressions;
+        response.excluded = Some(page.excluded);
+        response.total = u32::try_from(total_non_exempt)
+            .unwrap_or(u32::MAX)
+            .max(response.shown);
+        response.hidden = response.total.saturating_sub(response.shown);
+        response.truncated = response.hidden > 0;
+        response.walk_incomplete = analysis_coverage_gap(page.analysis.as_ref());
+        self.note_failed_parses(&mut response)?;
+        if let Some(scan) = dead_clusters {
+            if scan.refused_oversized_graph {
+                response.dead_clusters_incomplete = Some(format!(
+                    "the call graph exceeded {} distinct symbols, so no \
+                 component scan ran for this generation",
+                    devmap_analyze::dead_clusters::DEAD_CLUSTER_MAX_NODES
+                ));
             } else {
-                response.dead_clusters_incomplete = Some(
-                    "component scan was not recorded for this generation; run `devmap build` to compute it"
-                        .to_string(),
-                );
+                response.dead_clusters_truncated = scan.truncated_clusters;
+                let unreachable_detailed = scan.resolved_unreachable_files();
+                response.dead_clusters = Some(scan.clusters);
+                response.unreachable_files = Some(scan.unreachable_files);
+                response.unreachable_files_detailed = Some(unreachable_detailed);
             }
-            let unwired_dropped = self.stacked.and_then(|s| s.unwired_dropped_reason());
-            if let Some(reason) = unwired_dropped {
-                response.unwired_incomplete = Some(reason);
-            } else if let Some(scan) = unwired {
-                let detailed = scan.resolved_candidates();
-                let paths: Vec<String> = detailed.iter().map(|c| c.path.clone()).collect();
-                response.unwired_excluded = Some(scan.excluded());
-                response.unwired_candidates = Some(paths);
-                response.unwired_candidates_detailed = Some(detailed);
-            } else {
-                response.unwired_incomplete = Some(
-                    "unwired scan was not recorded for this generation; run `devmap build` to compute it"
-                        .to_string(),
-                );
+        } else {
+            response.dead_clusters_incomplete = Some(
+                "component scan was not recorded for this generation; run `devmap build` to compute it"
+                    .to_string(),
+            );
+        }
+        if let Some(reason) = unwired_dropped {
+            response.unwired_incomplete = Some(reason);
+        } else if let Some(scan) = unwired {
+            let detailed = scan.resolved_candidates();
+            let paths: Vec<String> = detailed.iter().map(|c| c.path.clone()).collect();
+            response.unwired_excluded = Some(scan.excluded());
+            response.unwired_candidates = Some(paths);
+            response.unwired_candidates_detailed = Some(detailed);
+        } else {
+            response.unwired_incomplete = Some(
+                "unwired scan was not recorded for this generation; run `devmap build` to compute it"
+                    .to_string(),
+            );
+        }
+        response.delta_basis = delta_basis;
+        Ok(response)
+    }
+
+    /// The allowlist of a query that asked for suppression, or `None` for one
+    /// that did not: a query that did not ask reads nothing.
+    fn requested_allowlist(
+        &self,
+        suppress: &SuppressionOptions<'_>,
+        repo_root: Option<&str>,
+    ) -> anyhow::Result<Option<crate::suppressions::AllowlistConfig>> {
+        if !suppress.is_enabled() {
+            return Ok(None);
+        }
+        self.cancel.check()?;
+        crate::suppressions::load_allowlist(repo_root, suppress.suppressions_path).map(Some)
+    }
+
+    /// The matcher for findings read from `generation`: `allowlist` and the
+    /// inline directives that generation holds for `files` (every file with
+    /// `None`), read through the view so a stacked worktree's own text counts.
+    ///
+    /// `Err(reason)` when the directives cannot be paired with the findings:
+    /// the generation was pruned, or, for findings read from "the latest"
+    /// (`findings_from_latest`), the latest is no longer `generation`. The
+    /// caller then hides nothing and reports the reason. A waiver is honoured
+    /// against the code it was written above or not at all.
+    fn suppression_matcher(
+        &self,
+        allowlist: crate::suppressions::AllowlistConfig,
+        generation: u32,
+        files: Option<Vec<String>>,
+        findings_from_latest: bool,
+    ) -> anyhow::Result<Result<SuppressionMatcher, String>> {
+        self.cancel.check()?;
+        let view = self.view();
+        let Some(inline) = view.inline_suppressions(generation, files.as_deref(), &self.cancel)?
+        else {
+            return Ok(Err(format!(
+                "generation {generation} left the index while this query ran, so its suppression \
+                 directives could not be read; nothing was hidden. Run the query again"
+            )));
+        };
+        if findings_from_latest {
+            let latest = view.latest_generation_id()?;
+            if latest != Some(generation) {
+                return Ok(Err(format!(
+                    "the index moved from generation {generation} to {latest:?} while this query \
+                     ran, so its findings and its suppression directives may be from different \
+                     generations; nothing was hidden. Run the query again"
+                )));
             }
-            response.delta_basis = delta_basis;
-            Ok(response)
-        })
+        }
+        Ok(Ok(SuppressionMatcher::new(inline, allowlist)))
+    }
+
+    /// Hide the unwired-file candidates of `scan` that `suppress` waives.
+    /// `None`, and an untouched scan, for a caller that did not ask.
+    ///
+    /// Never audits: the `dead` section of the same report examines the same
+    /// candidates and owns the `unwired` audit.
+    fn suppress_unwired_scan(
+        &self,
+        scan: &mut devmap_analyze::UnwiredScan,
+        generation: u32,
+        suppress: &SuppressionOptions<'_>,
+        repo_root: Option<&str>,
+    ) -> anyhow::Result<Option<SuppressionSummary>> {
+        let Some(allowlist) = self.requested_allowlist(suppress, repo_root)? else {
+            return Ok(None);
+        };
+        let paths: Vec<String> = scan
+            .resolved_candidates()
+            .into_iter()
+            .map(|candidate| candidate.path)
+            .collect();
+        let files = distinct_paths(paths.iter().map(String::as_str));
+        let mut matcher =
+            match self.suppression_matcher(allowlist, generation, Some(files), true)? {
+                Ok(matcher) => matcher,
+                Err(not_applied) => return Ok(Some(SuppressionSummary::not_applied(not_applied))),
+            };
+        let hidden: HashSet<&str> = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|path| matcher.check_unwired(path))
+            .collect();
+        if !hidden.is_empty() {
+            scan.retain_paths(|path| !hidden.contains(path));
+        }
+        let no_audit = SuppressionOptions {
+            audit_suppressions: false,
+            ..*suppress
+        };
+        Ok(Some(matcher.summary(
+            &no_audit,
+            &[SuppressionKind::Unwired],
+            None,
+            None,
+        )))
     }
 
     /// Turn each unconfirmed row's first-site byte into a line, so a reader
@@ -4635,10 +4909,29 @@ path, or `file::symbol` for both `from` and `to`"
     /// Query duplicate and near-duplicate code groups with test-file filtering,
     /// cross-file filtering, Type-3 similarity floor, and symbol/block
     /// granularity controls.
+    ///
+    /// Every group, whatever the repository says about suppressing it: see
+    /// [`Self::clones_suppressed`] for the query that honours waivers.
     pub fn clones_with_options(
         &self,
         token_budget: u32,
         options: &CloneQueryOptions<'_>,
+    ) -> anyhow::Result<CloneReport> {
+        self.clones_suppressed(token_budget, options, &SuppressionOptions::default())
+    }
+
+    /// [`Self::clones_with_options`], hiding the groups an inline directive on
+    /// a member or an allowlist rule waives when `suppress` asks for that.
+    /// With the default `suppress` this is that query exactly.
+    ///
+    /// Like every other narrowing of this report, suppression runs before the
+    /// budget: `groups.total` counts the groups left, and the page is filled
+    /// from them.
+    pub fn clones_suppressed(
+        &self,
+        token_budget: u32,
+        options: &CloneQueryOptions<'_>,
+        suppress: &SuppressionOptions<'_>,
     ) -> anyhow::Result<CloneReport> {
         self.exit(|| {
             if !options.min_similarity.is_finite()
@@ -4681,12 +4974,14 @@ path, or `file::symbol` for both `from` and `to`"
                     lsh_candidates_affected: 0,
                     lsh_incomplete: false,
                     delta_basis: None,
+                    suppressions: nothing_examined(suppress),
                 });
             };
             let repo_root = self
                 .stacked
                 .map(|s| s.worktree_root().to_string_lossy().into_owned())
                 .or_else(|| self.latest_repo_root().ok().flatten());
+            let allowlist = self.requested_allowlist(suppress, repo_root.as_deref())?;
 
             // Both the candidate read and the grouping cover every signed symbol of
             // the generation before the budget cuts anything.
@@ -4782,6 +5077,7 @@ path, or `file::symbol` for both `from` and `to`"
                         lsh_candidates_affected: 0,
                         lsh_incomplete: false,
                         delta_basis: Some(basis),
+                        suppressions: nothing_examined(suppress),
                     });
                 }
                 if mode == crate::model::DeltaMode::Touched {
@@ -4824,6 +5120,7 @@ path, or `file::symbol` for both `from` and `to`"
                                     lsh_candidates_affected: 0,
                                     lsh_incomplete: false,
                                     delta_basis: Some(basis),
+                                    suppressions: nothing_examined(suppress),
                                 });
                             }
                         };
@@ -4857,6 +5154,7 @@ path, or `file::symbol` for both `from` and `to`"
                     lsh_candidates_affected: 0,
                     lsh_incomplete: false,
                     delta_basis,
+                    suppressions: nothing_examined(suppress),
                 });
             }
 
@@ -4928,6 +5226,7 @@ path, or `file::symbol` for both `from` and `to`"
                         lsh_candidates_affected: summary.lsh_candidates_affected,
                         lsh_incomplete: summary.lsh_incomplete,
                         delta_basis,
+                        suppressions: nothing_examined(suppress),
                     });
                 };
                 if matches!(
@@ -4962,6 +5261,59 @@ path, or `file::symbol` for both `from` and `to`"
                 matching = crate::delta::diff_clone_groups(matching, &base_summary.groups);
             }
 
+            let mut suppressions = None;
+            if let Some(allowlist) = allowlist {
+                let files = (!suppress.audit_suppressions).then(|| {
+                    distinct_paths(
+                        matching
+                            .iter()
+                            .flat_map(|group| group.members.iter())
+                            .map(|member| member.file_path.as_str()),
+                    )
+                });
+                // The candidates were read from the latest generation, which
+                // was `head_gen` when this query started.
+                suppressions = Some(
+                    match self.suppression_matcher(allowlist, head_gen, files, true)? {
+                        Err(not_applied) => SuppressionSummary::not_applied(not_applied),
+                        Ok(mut matcher) => {
+                            // A directive on a member the group does not list
+                            // cannot be seen to match it.
+                            let every_member_listed =
+                                matching.iter().all(|group| group.members_omitted == 0);
+                            matching.retain(|group| !matcher.check_clone(group));
+                            let whole_population = every_member_listed
+                                && options.include_tests
+                                && options.granularity == devmap_analyze::CloneGranularity::All
+                                && options.kind.is_none()
+                                && options.min_nodes == 0
+                                && options.under.is_none()
+                                && options.paths.is_empty()
+                                && !options.cross_file_only
+                                && options.min_confidence == 0.0
+                                && options.since.is_none()
+                                && options.min_similarity
+                                    == CloneQueryOptions::default().min_similarity
+                                && !summary.lsh_incomplete;
+                            let unmatched_not_evaluated = (!whole_population).then(|| {
+                                "this query did not group every clone (it leaves out tests or \
+                                 blocks, is narrowed by a filter or --since, skipped an \
+                                 oversized bucket, or lists a large group's members only in \
+                                 part), so a suppression that matched nothing here may match a \
+                                 group or a member outside it; audit with tests included, \
+                                 granularity `all` and no other filter"
+                                    .to_string()
+                            });
+                            matcher.summary(
+                                suppress,
+                                &[SuppressionKind::Clone],
+                                unmatched_not_evaluated,
+                                None,
+                            )
+                        }
+                    },
+                );
+            }
             let mut groups = budget_take(matching, token_budget, clone_group_tokens);
             let mut envelope = crate::honesty::HonestyEnvelope::with_freshness(
                 crate::model::SourceFreshness::default(),
@@ -4991,6 +5343,7 @@ path, or `file::symbol` for both `from` and `to`"
                 lsh_candidates_affected: summary.lsh_candidates_affected,
                 lsh_incomplete: summary.lsh_incomplete,
                 delta_basis,
+                suppressions,
             })
         })
     }
@@ -5011,6 +5364,29 @@ path, or `file::symbol` for both `from` and `to`"
         under: Option<&str>,
         include_tests: bool,
     ) -> anyhow::Result<BloatReport> {
+        self.bloat_suppressed(
+            token_budget,
+            min_nodes,
+            min_bytes,
+            under,
+            include_tests,
+            &SuppressionOptions::default(),
+        )
+    }
+
+    /// [`Self::bloat`], hiding the oversized symbols and god files an inline
+    /// directive or an allowlist rule waives when `suppress` asks for that.
+    /// With the default `suppress` this is that query exactly. Suppression
+    /// runs before the budget, so both lists' `total` count what is left.
+    pub fn bloat_suppressed(
+        &self,
+        token_budget: u32,
+        min_nodes: Option<u32>,
+        min_bytes: Option<usize>,
+        under: Option<&str>,
+        include_tests: bool,
+        suppress: &SuppressionOptions<'_>,
+    ) -> anyhow::Result<BloatReport> {
         self.exit(|| {
             if min_nodes == Some(0) {
                 return Err(anyhow::Error::new(InvalidParameter {
@@ -5023,7 +5399,7 @@ path, or `file::symbol` for both `from` and `to`"
                 }));
             }
             let view = self.view();
-            if view.latest_generation_id()?.is_none() {
+            let Some(head_gen) = view.latest_generation_id()? else {
                 let reason = "no persisted generation is available";
                 let oversized_symbols = unavailable_response(ResolutionAvailability::Unavailable {
                     reason: reason.to_string(),
@@ -5049,12 +5425,14 @@ path, or `file::symbol` for both `from` and `to`"
                     churn_computed: false,
                     churn_unavailable_reason: reason.to_string(),
                     churn_truncated: false,
+                    suppressions: nothing_examined(suppress),
                 });
-            }
-            self.cancel.check()?;
-            let (mut records, unrecognized) = view.latest_symbol_sizes()?;
+            };
             self.cancel.check()?;
             let repo_root = view.latest_repo_root()?;
+            let allowlist = self.requested_allowlist(suppress, repo_root.as_deref())?;
+            let (mut records, unrecognized) = view.latest_symbol_sizes()?;
+            self.cancel.check()?;
             let scoped_unrecognized = match under {
                 None => unrecognized,
                 Some(raw) => {
@@ -5120,7 +5498,7 @@ path, or `file::symbol` for both `from` and `to`"
             if let Some(bytes) = min_bytes {
                 thresholds.min_symbol_bytes = bytes;
             }
-            let summary = devmap_analyze::analyze_bloat_with_context(
+            let mut summary = devmap_analyze::analyze_bloat_with_context(
                 &records,
                 scoped_unrecognized,
                 &thresholds,
@@ -5128,6 +5506,52 @@ path, or `file::symbol` for both `from` and `to`"
                 &churn,
                 devmap_analyze::BloatOptions { include_tests },
             );
+
+            let mut suppressions = None;
+            if let Some(allowlist) = allowlist {
+                let files = (!suppress.audit_suppressions).then(|| {
+                    distinct_paths(
+                        summary
+                            .oversized_symbols
+                            .iter()
+                            .map(|symbol| symbol.file_path.as_str())
+                            .chain(summary.god_files.iter().map(|file| file.file_path.as_str())),
+                    )
+                });
+                // The sizes were read from the latest generation, which was
+                // `head_gen` when this query started.
+                suppressions = Some(
+                    match self.suppression_matcher(allowlist, head_gen, files, true)? {
+                        Err(not_applied) => SuppressionSummary::not_applied(not_applied),
+                        Ok(mut matcher) => {
+                            summary
+                                .oversized_symbols
+                                .retain(|symbol| !matcher.check_oversized_symbol(symbol));
+                            summary
+                                .god_files
+                                .retain(|file| !matcher.check_god_file(file));
+                            let whole_population = include_tests
+                                && min_nodes.is_none()
+                                && min_bytes.is_none()
+                                && under.is_none();
+                            let unmatched_not_evaluated = (!whole_population).then(|| {
+                                "this query did not measure every file at the default \
+                                 thresholds (it leaves out tests, or is narrowed by a path or a \
+                                 threshold), so a suppression that matched nothing here may \
+                                 match a finding outside it; audit with tests included and no \
+                                 other filter"
+                                    .to_string()
+                            });
+                            matcher.summary(
+                                suppress,
+                                &[SuppressionKind::Bloat],
+                                unmatched_not_evaluated,
+                                None,
+                            )
+                        }
+                    },
+                );
+            }
 
             let (symbol_budget, file_budget) = if summary.god_files.is_empty() {
                 (token_budget, 1)
@@ -5169,6 +5593,7 @@ path, or `file::symbol` for both `from` and `to`"
                 churn_computed: summary.churn_computed,
                 churn_unavailable_reason: summary.churn_unavailable_reason,
                 churn_truncated: summary.churn_truncated,
+                suppressions,
             })
         })
     }
@@ -5537,10 +5962,26 @@ path, or `file::symbol` for both `from` and `to`"
 
     /// Unified diagnostics envelope with full SQL-filtered dead-symbol options,
     /// multi-path clone filtering, and `--since` / `--delta` baseline diffing.
+    ///
+    /// Every finding, whatever the repository says about suppressing it: see
+    /// [`Self::diagnostics_suppressed`] for the query that honours waivers.
     pub fn diagnostics_with_options(
         &self,
         token_budget: u32,
         options: &DiagnosticsOptions<'_>,
+    ) -> anyhow::Result<DiagnosticsReport> {
+        self.diagnostics_suppressed(token_budget, options, &SuppressionOptions::default())
+    }
+
+    /// [`Self::diagnostics_with_options`] with the `dead`, `unwired` and
+    /// `clones` sections each hiding what `suppress` asks them to and each
+    /// reporting its own summary. `graph_intel` is not a suppressible finding.
+    /// With the default `suppress` this is that query exactly.
+    pub fn diagnostics_suppressed(
+        &self,
+        token_budget: u32,
+        options: &DiagnosticsOptions<'_>,
+        suppress: &SuppressionOptions<'_>,
     ) -> anyhow::Result<DiagnosticsReport> {
         self.exit(|| {
             self.cancel.check()?;
@@ -5582,6 +6023,7 @@ path, or `file::symbol` for both `from` and `to`"
                         lsh_candidates_affected: 0,
                         lsh_incomplete: false,
                         delta_basis: None,
+                        suppressions: None,
                     },
                     graph_intel: DiagnosticsGraphIntel {
                         hotspots_computed: false,
@@ -5616,7 +6058,7 @@ path, or `file::symbol` for both `from` and `to`"
                 options.languages,
                 options.kinds,
             )?;
-            let mut dead = self.dead_symbols_with_options(
+            let mut dead = self.dead_symbols_suppressed(
                 dead_budget,
                 &DeadQueryOptions {
                     filter: name_filter.as_ref(),
@@ -5624,6 +6066,7 @@ path, or `file::symbol` for both `from` and `to`"
                     since: options.since,
                     delta: options.delta,
                 },
+                suppress,
             )?;
             dead.source_freshness = freshness.clone();
             if let Some(ref mut clusters) = dead.dead_clusters {
@@ -5641,7 +6084,7 @@ path, or `file::symbol` for both `from` and `to`"
             // 2. Clones (multi-path + optional baseline delta, keeping every
             // member of matching groups so duplicate locations remain visible).
             self.cancel.check()?;
-            let mut clones = self.clones_with_options(
+            let mut clones = self.clones_suppressed(
                 clone_budget,
                 &CloneQueryOptions {
                     kind: options.clone_kind,
@@ -5656,6 +6099,7 @@ path, or `file::symbol` for both `from` and `to`"
                     since: options.since,
                     delta: options.delta,
                 },
+                suppress,
             )?;
             clones.groups.source_freshness = freshness.clone();
 
@@ -5689,15 +6133,22 @@ path, or `file::symbol` for both `from` and `to`"
                 None
             };
 
-            let (mut unwired, mut graph_intel) = if let Some(unwired_scan) =
+            let (mut unwired, mut graph_intel) = if let Some(mut unwired_scan) =
                 precomputed_unwired_and_meta
             {
                 let persisted = view.persisted_store();
-                let unwired = build_unwired_report(
+                let unwired_suppressions = self.suppress_unwired_scan(
+                    &mut unwired_scan,
+                    gen_before,
+                    suppress,
+                    repo_root.as_deref(),
+                )?;
+                let mut unwired = build_unwired_report(
                     unwired_scan,
                     in_scope,
                     crate::manifest::UNWIRED_CANDIDATE_CAP,
                 );
+                unwired.suppressions = unwired_suppressions;
 
                 self.cancel.check()?;
                 let (top_gods, god_nodes_total) = persisted.precomputed_god_nodes(
@@ -5780,12 +6231,19 @@ path, or `file::symbol` for both `from` and `to`"
                 }
                 self.cancel.check()?;
 
-                let unwired_scan = devmap_analyze::unwired_candidates(&extractions, &edges);
-                let unwired = build_unwired_report(
+                let mut unwired_scan = devmap_analyze::unwired_candidates(&extractions, &edges);
+                let unwired_suppressions = self.suppress_unwired_scan(
+                    &mut unwired_scan,
+                    gen_before,
+                    suppress,
+                    repo_root.as_deref(),
+                )?;
+                let mut unwired = build_unwired_report(
                     unwired_scan,
                     in_scope,
                     crate::manifest::UNWIRED_CANDIDATE_CAP,
                 );
+                unwired.suppressions = unwired_suppressions;
 
                 let known_files: std::collections::BTreeSet<&str> = extractions
                     .iter()
@@ -7614,6 +8072,7 @@ path, or `file::symbol` for both `from` and `to`"
                 recovery: None,
                 access_accounting: None,
                 delta_basis: None,
+                suppressions: None,
             };
 
             // `Skipped` is here for the same reason `Failed` is, and the reason is
@@ -8114,7 +8573,34 @@ fn build_unwired_report(
         excluded_not_code: unwired_scan.excluded_not_code,
         excluded_exempt: unwired_scan.excluded_exempt,
         incomplete_reason: None,
+        suppressions: None,
     }
+}
+
+/// The most dead rows a query reads to check against suppressions.
+///
+/// A suppressing query reads the population, not a page, so that hidden rows
+/// are replaced and counted. This bounds that read; past it the answer says
+/// its counts are bounds ([`SuppressionSummary::incomplete`]).
+const DEAD_SUPPRESSION_SCAN_CAP: usize = 100_000;
+
+/// The summary of an answer that returned before any finding was examined,
+/// for a caller that asked for suppression; `None` for one that did not.
+fn nothing_examined(suppress: &SuppressionOptions<'_>) -> Option<SuppressionSummary> {
+    suppress.is_enabled().then(|| {
+        SuppressionSummary::not_applied(
+            "this answer examined no finding, so there was nothing to suppress".to_string(),
+        )
+    })
+}
+
+/// The distinct paths of `paths`, sorted.
+fn distinct_paths<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<String> {
+    paths
+        .collect::<BTreeSet<&str>>()
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 /// Normalize a list of repository-relative (or repo-contained absolute) scope
@@ -9065,6 +9551,10 @@ mod charged_scope_pairing;
 #[cfg(test)]
 #[path = "engine/tests/radius_key_bounds.rs"]
 mod radius_key_bounds;
+
+#[cfg(all(test, feature = "parse"))]
+#[path = "engine/tests/suppression_pairing.rs"]
+mod suppression_pairing;
 
 #[cfg(all(test, feature = "parse"))]
 #[path = "engine/tests/tests.rs"]

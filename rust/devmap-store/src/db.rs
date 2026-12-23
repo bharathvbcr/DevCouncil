@@ -1848,6 +1848,18 @@ pub struct CallersPage {
     pub total_unfiltered: usize,
 }
 
+/// What [`Store::inline_suppressions_for_generation`] read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineSuppressionRead {
+    /// The directives of the generation asked for.
+    Read(Vec<devmap_extract::model::InlineSuppression>),
+    /// The generation is not in this store: pruned, or never written. Not an
+    /// empty list, which would say its files carry no directive.
+    GenerationGone,
+    /// The caller's `stop` returned `true` before the read finished.
+    Stopped,
+}
+
 /// The dead-symbol rows and the analysis that qualifies them, from one
 /// generation.
 ///
@@ -2511,11 +2523,23 @@ pub struct CypherNodeRow {
 }
 
 /// Lightweight edge projection returned by SQLite-pushed Cypher queries.
+///
+/// One row stands for every stored edge sharing `(a.id, b.id, relationship
+/// label, confidence)`. When those edges disagree on their evidence tier the
+/// row carries the smallest `(resolution_kind, resolution_source)` pair, the
+/// same survivor `code_graph::graph_core` keeps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CypherEdgeRow {
     pub a: CypherNodeRow,
     pub rel_edge_kind: String,
     pub b: CypherNodeRow,
+    /// `extracted`, `inferred` or `ambiguous`.
+    pub confidence: &'static str,
+    /// The evidence tier the confidence rests on (`ResolutionKind::label`).
+    pub resolution_kind: &'static str,
+    /// `stored` when the tier was read from the row, `reconstructed` when the
+    /// row predates the column and the tier is a labelled guess.
+    pub resolution_source: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

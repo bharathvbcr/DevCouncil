@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 // fakeRunner answers git by the exact command line, and fails any other.
@@ -143,6 +146,31 @@ func TestDependentsAreTheTransitiveReverseClosureOverEveryEdgeKind(t *testing.T)
 	for name, deps := range want {
 		if got := strings.Join(ws.Dependents[name], " "); got != deps {
 			t.Errorf("dependents of %s = %q, want %q", name, got, deps)
+		}
+	}
+}
+
+func TestGatherAsksTheBlastForTheRequestedDepth(t *testing.T) {
+	testsupport.RequireShellFakes(t)
+	h, b := sha("a"), sha("b")
+	run := fakeRunner{
+		"git rev-parse --verify --quiet HEAD^{commit}":      h,
+		"git rev-parse --verify --quiet " + b + "^{commit}": b,
+	}
+	for depth, want := range map[int]string{0: "blast --since " + b, 8: "blast --since " + b + " --depth 8"} {
+		dir := t.TempDir()
+		argv, bin := filepath.Join(dir, "argv"), filepath.Join(dir, "devmap")
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\necho \"$*\" >> '"+argv+"'\necho '{}'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gather(context.Background(), run, Options{Repo: dir, Devmap: bin, Base: b, RustDir: "rust", GoDir: "go", Timeout: time.Minute, BlastDepth: depth},
+			func(string) ([]byte, error) { return nil, os.ErrNotExist })
+		got, err := os.ReadFile(argv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if call := string(got); !strings.Contains(call, want) || strings.Contains(call, "--depth") != (depth > 0) {
+			t.Errorf("depth %d: devmap was run as %q, want %q", depth, call, want)
 		}
 	}
 }

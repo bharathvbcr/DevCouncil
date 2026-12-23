@@ -8,13 +8,24 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // maxBlastBytes bounds a blast document read from a file or a pipe. The
 // subprocess path is already capped by Client.invoke; this is the same bound
 // for callers that hand DecodeBlast bytes they read themselves.
 const maxBlastBytes = defaultMaxOutput
+
+// MaxBlastDepth is the deepest walk devmap accepts (MAX_TRAVERSAL_DEPTH in
+// rust/devmap-query). The producer refuses a larger --depth rather than
+// clamping it, and so does BlastWithDepth.
+const MaxBlastDepth = 64
+
+// maxBlastReasonRunes bounds a producer's reason in a one-line message. The
+// whole text stays in BlastUnavailable.Raw.
+const maxBlastReasonRunes = 200
 
 // Blast is `devmap blast --since <rev> --json`: what a change affects.
 //
@@ -37,6 +48,11 @@ type Blast struct {
 	Seeds []BlastSeed
 	// Impacted is the inbound walk's reach, distance 1 being a direct caller.
 	Impacted []BlastImpact
+	// Files and Modules roll the changed and reached symbols up per file and
+	// per directory. They only describe the answer, so a document without them
+	// still decodes, and nil means the producer did not say.
+	Files   []BlastFile
+	Modules []BlastModule
 	// Tests are paths only. A path may be a file under tests/ or a source file
 	// that holds #[cfg(test)] code; it does not name test symbols.
 	Tests []BlastTest
@@ -74,7 +90,49 @@ type BlastSeed struct {
 	QualifiedName string `json:"qualified_name"`
 	StartLine     int    `json:"start_line"`
 	EndLine       int    `json:"end_line"`
+	// ChangedLines is how many of the change's lines fell inside the symbol,
+	// and DeletionOnly is true when all of them came from a deletion boundary.
+	// Both are zero when the producer omits them.
+	ChangedLines int  `json:"changed_lines"`
+	DeletionOnly bool `json:"deletion_only"`
 }
+
+// BlastFile is one file the change touched or the walk reached.
+type BlastFile struct {
+	Path            string `json:"path"`
+	Symbols         int    `json:"symbols"`
+	NearestDistance int    `json:"nearest_distance"`
+	Changed         bool   `json:"changed"`
+}
+
+// BlastModule is one directory the change touched or the walk reached. Path is
+// "." for files at the repository root.
+type BlastModule struct {
+	Path            string `json:"path"`
+	Files           int    `json:"files"`
+	Symbols         int    `json:"symbols"`
+	NearestDistance int    `json:"nearest_distance"`
+	Changed         bool   `json:"changed"`
+	// TestSignal is one of the BlastTestSignal constants. DecodeBlast turns a
+	// missing or unrecognized value into BlastTestSignalUnavailable, so it is
+	// never read as "tested" or as "no tests".
+	TestSignal string `json:"test_signal"`
+}
+
+// The producer's test_signal values: whether the tests that reach a module
+// moved with the change.
+const (
+	// BlastTestSignalChanged: a reached test file is in the diff.
+	BlastTestSignalChanged = "changed"
+	// BlastTestSignalStale: tests are reached and none of them changed.
+	BlastTestSignalStale = "stale"
+	// BlastTestSignalNone: no test file was reached.
+	BlastTestSignalNone = "none"
+	// BlastTestSignalNA: nothing behavioral changed, so tests were not asked about.
+	BlastTestSignalNA = "na"
+	// BlastTestSignalUnavailable: the test walk could not answer.
+	BlastTestSignalUnavailable = "unavailable"
+)
 
 // BlastImpact is one symbol the walk reached.
 type BlastImpact struct {
@@ -127,7 +185,54 @@ type BlastUnavailable struct {
 	// Lines and Ranges are set for change_unattributed.
 	Lines  *uint64
 	Ranges *int
+	// Found is set for affected_tests_incomplete: the tests the walk had found.
+	Found *int
+	// Reason is the producer's own sentence for why the answer is partial, as
+	// it was sent. It is "" when the producer gave none, or gave something that
+	// is not a string. It explains a limit and never decides one: print it
+	// through BlastReasonText.
+	Reason string
 	Raw    json.RawMessage
+}
+
+// BlastReasonText renders a producer's reason for a one-line message: invalid
+// UTF-8, control and other unprintable characters become spaces, runs of space
+// collapse, and the text is cut at maxBlastReasonRunes. A reason quotes symbol
+// names and paths from the tree under test, so it is not trusted to be short,
+// single-line or free of escape sequences.
+func BlastReasonText(reason string) string {
+	clean := strings.Map(func(r rune) rune {
+		if r == unicode.ReplacementChar || !unicode.IsPrint(r) {
+			return ' '
+		}
+		return r
+	}, reason)
+	text := []rune(strings.Join(strings.Fields(clean), " "))
+	if len(text) > maxBlastReasonRunes {
+		return string(text[:maxBlastReasonRunes]) + "..."
+	}
+	return string(text)
+}
+
+// DecodeBlastDetail reads the two optional fields that only explain a limit.
+// They are read apart from the rest, and leniently: a producer that spells one
+// of them differently in a new kind of limit loses the explanation, not the
+// limit.
+func DecodeBlastDetail(entry json.RawMessage) (reason string, found *int) {
+	var w struct {
+		Reason json.RawMessage `json:"reason"`
+		Found  json.RawMessage `json:"found"`
+	}
+	if json.Unmarshal(entry, &w) != nil {
+		return "", nil
+	}
+	if json.Unmarshal(w.Reason, &reason) != nil {
+		reason = ""
+	}
+	if json.Unmarshal(w.Found, &found) != nil {
+		found = nil
+	}
+	return reason, found
 }
 
 // DecodeBlast reads a blast document and refuses one that lacks the
@@ -160,7 +265,9 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 			QualifiedName string          `json:"qualified_name"`
 			Confidence    json.RawMessage `json:"confidence"`
 		} `json:"impacted"`
-		Tests        *[]BlastTest `json:"tests"`
+		Files        []BlastFile   `json:"files"`
+		Modules      []BlastModule `json:"modules"`
+		Tests        *[]BlastTest  `json:"tests"`
 		Unattributed *[]struct {
 			Path   string `json:"path"`
 			Reason *struct {
@@ -200,6 +307,8 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 		Complete:    *w.Complete,
 		Seeds:       *w.Seeds,
 		Impacted:    make([]BlastImpact, 0, len(*w.Impacted)),
+		Files:       w.Files,
+		Modules:     w.Modules,
 		Tests:       *w.Tests,
 		WalkCaveats: w.WalkCaveats,
 	}
@@ -239,8 +348,29 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 		b.ChangedFiles = append(b.ChangedFiles, BlastChangedFile{Path: f.Path, Status: f.Status.Kind, RenamedFrom: f.RenamedFrom})
 	}
 	for i, s := range b.Seeds {
-		if err := checkRepoPath(s.FilePath); err != nil || s.QualifiedName == "" {
+		if err := checkRepoPath(s.FilePath); err != nil || s.QualifiedName == "" || s.ChangedLines < 0 {
 			return nil, fmt.Errorf("devmap blast seeds[%d] is not an identified symbol: %+v", i, s)
+		}
+	}
+	for i, f := range b.Files {
+		if err := checkRepoPath(f.Path); err != nil || f.Symbols < 0 || f.NearestDistance < 0 {
+			return nil, fmt.Errorf("devmap blast files[%d] is not a usable file roll-up: %+v", i, f)
+		}
+	}
+	for i := range b.Modules {
+		m := &b.Modules[i]
+		if m.Path != "." {
+			if err := checkRepoPath(m.Path); err != nil {
+				return nil, fmt.Errorf("devmap blast modules[%d]: %w", i, err)
+			}
+		}
+		if m.Files < 0 || m.Symbols < 0 || m.NearestDistance < 0 {
+			return nil, fmt.Errorf("devmap blast modules[%d] is not a usable module roll-up: %+v", i, *m)
+		}
+		switch m.TestSignal {
+		case BlastTestSignalChanged, BlastTestSignalStale, BlastTestSignalNone, BlastTestSignalNA:
+		default:
+			m.TestSignal = BlastTestSignalUnavailable
 		}
 	}
 	for i, t := range b.Tests {
@@ -280,8 +410,10 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 		if err := json.Unmarshal(entry, &u); err != nil || u.Kind == "" {
 			return nil, fmt.Errorf("devmap blast unavailable[%d] carries no kind: %s", i, entry)
 		}
+		reason, found := DecodeBlastDetail(entry)
 		b.Unavailable = append(b.Unavailable, BlastUnavailable{
-			Kind: u.Kind, Depth: u.Depth, Reached: u.Reached, Lines: u.Lines, Ranges: u.Ranges, Raw: entry,
+			Kind: u.Kind, Depth: u.Depth, Reached: u.Reached, Lines: u.Lines, Ranges: u.Ranges,
+			Found: found, Reason: reason, Raw: entry,
 		})
 	}
 	return b, nil
@@ -337,17 +469,33 @@ func (b *Blast) Head() string {
 	return ""
 }
 
-// Blast runs `devmap blast --since <since>` against the client's repository.
+// Blast runs `devmap blast --since <since>` against the client's repository,
+// at devmap's own default depth.
+func (c *Client) Blast(ctx context.Context, since string) (*Blast, error) {
+	return c.BlastWithDepth(ctx, since, 0)
+}
+
+// BlastWithDepth is Blast with the inbound walk bounded at depth hops. Zero
+// leaves the bound to devmap, whose flag it then omits; anything outside
+// 0..MaxBlastDepth is refused, not clamped, because a clamped walk answers a
+// question the caller did not ask.
 //
 // The revision is attached with `=` and refused when it could be read as a
 // flag, because it arrives from CI context and a value of `-x` would otherwise
 // be parsed by clap as an option and answer for a different question.
-func (c *Client) Blast(ctx context.Context, since string) (*Blast, error) {
+func (c *Client) BlastWithDepth(ctx context.Context, since string, depth int) (*Blast, error) {
 	if since == "" || strings.HasPrefix(since, "-") || strings.ContainsAny(since, "\x00\r\n") {
 		return nil, fmt.Errorf("blast --since needs a revision, got %q", since)
 	}
+	if depth < 0 || depth > MaxBlastDepth {
+		return nil, fmt.Errorf("blast --depth must be in 0..%d, got %d", MaxBlastDepth, depth)
+	}
+	args := []string{"blast", "--since", since}
+	if depth > 0 {
+		args = append(args, "--depth", strconv.Itoa(depth))
+	}
 	var raw json.RawMessage
-	if _, err := c.decode(ctx, &raw, c.Timeout, "blast", "--since", since); err != nil {
+	if _, err := c.decode(ctx, &raw, c.Timeout, args...); err != nil {
 		return nil, err
 	}
 	return DecodeBlast(raw)

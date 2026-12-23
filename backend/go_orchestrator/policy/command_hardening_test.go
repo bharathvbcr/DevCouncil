@@ -605,6 +605,18 @@ func TestStructuredGitPushAndResetSafety(t *testing.T) {
 		{"reset_hard_refs_remotes_origin_main", `git reset --hard refs/remotes/origin/main`, RuleCommandProtectedReset},
 		{"reset_redirect_q_hard_refs_heads_main", `git reset 2>/dev/null -q --hard refs/heads/main`, RuleCommandProtectedReset},
 		{"reset_global_opt_q_hard_main", `git -C . reset -q --hard main`, RuleCommandProtectedReset},
+
+		// Force flags beside dry-run, behind a global option, or quoted whole.
+		{"push_clustered_fn", `git push -fn origin main`, RuleCommandForcePush},
+		{"push_global_opt_clustered_uf", `git --no-pager push -uf origin main`, RuleCommandForcePush},
+		{"push_wholly_quoted_clustered_uf", `git push "-uf" origin main`, RuleCommandForcePush},
+		{"push_dry_run_force_if_includes", `git push --dry-run --force-if-includes origin main`, RuleCommandForcePush},
+		{"push_dry_run_force_with_lease_empty_expect", `git push --dry-run --force-with-lease=main: origin main`, RuleCommandForcePush},
+
+		// Full ref names for protected branches.
+		{"reset_hard_refs_heads_master", `git reset --hard refs/heads/master`, RuleCommandProtectedReset},
+		{"reset_hard_refs_remotes_upstream_master", `git reset --hard refs/remotes/upstream/master`, RuleCommandProtectedReset},
+		{"reset_q_hard_dashdash_refs_heads_main", `git reset -q --hard -- refs/heads/main`, RuleCommandProtectedReset},
 	}
 
 	for _, tc := range denied {
@@ -642,6 +654,11 @@ func TestStructuredGitPushAndResetSafety(t *testing.T) {
 		{"reset_hard_feature", `git reset --hard feature`},
 		{"reset_hard_feature_branch", `git reset --hard feature-branch`},
 		{"reset_hard_main_feature", `git reset --hard main-feature`},
+		{"push_dry_run_clustered_uv", `git push --dry-run -uv origin feat`},
+		{"push_dry_run_branch_with_inner_plus", `git push --dry-run origin feat+1`},
+		{"reset_hard_head_tilde", `git reset --hard HEAD~1`},
+		{"reset_q_hard_slash_branch", `git reset -q --hard feat/my-branch`},
+		{"reset_hard_dashdash_branch_ending_main", `git reset --hard -- feat/main`},
 	}
 
 	for _, tc := range allowed {

@@ -1,0 +1,230 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://devcouncil.dev/protocols/release-compat/v1.schema.json",
+  "title": "DevCouncil Release Compatibility Manifest v1",
+  "description": "Machine-readable compatibility manifest published with every DevCouncil GitHub Release. Embeds protocols/schema-versions/v1.json and the schema numbers protocols/release-train/v1.json requires, alongside release identity, installer assets, companion analysis binaries, and per-target archive SHA-256 digests so downstream consumers (Waylode, Manvi, and installer scripts) can verify schema compatibility and archive integrity.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "tag",
+    "version",
+    "commit",
+    "generated_at",
+    "schemas",
+    "required_schemas",
+    "installers",
+    "archives",
+    "companion_binaries"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Manifest format version."
+    },
+    "tag": {
+      "type": "string",
+      "pattern": "^v(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$",
+      "description": "Git release tag (e.g. v0.2.6)."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$",
+      "description": "Product SemVer version without leading 'v' (e.g. 0.2.6)."
+    },
+    "commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Full 40-character lowercase Git commit SHA tagged for this release."
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC RFC 3339 timestamp when this manifest was generated."
+    },
+    "schemas": {
+      "type": "object",
+      "description": "Embedded copy of protocols/schema-versions/v1.json for this release.",
+      "required": [
+        "devmap_store",
+        "devmap_formats",
+        "dc_store",
+        "dc_verify",
+        "dc_evidence",
+        "dc_grep"
+      ],
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "devmap_store": {
+          "type": "object",
+          "required": ["current_schema_version", "min_reader_schema_version"],
+          "properties": {
+            "current_schema_version": { "type": "integer", "minimum": 1 },
+            "min_reader_schema_version": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "devmap_formats": {
+          "type": "object",
+          "required": [
+            "extraction_schema_version",
+            "code_graph_schema_version",
+            "resolution_reuse_epoch",
+            "stack_lease_format",
+            "host_contract_version"
+          ],
+          "properties": {
+            "extraction_schema_version": { "type": "string", "minLength": 1 },
+            "code_graph_schema_version": { "type": "integer", "minimum": 1 },
+            "resolution_reuse_epoch": { "type": "string", "minLength": 1 },
+            "stack_lease_format": { "type": "integer", "minimum": 1 },
+            "host_contract_version": { "type": "integer", "minimum": 1 },
+            "csr_graph_version": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "dc_store": {
+          "type": "object",
+          "required": ["schema_version", "workbench_schema"],
+          "properties": {
+            "schema_version": { "type": "integer", "minimum": 1 },
+            "workbench_schema": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "dc_verify": {
+          "type": "object",
+          "required": ["schema_version", "evidence_schema_version", "schema_path"],
+          "properties": {
+            "schema_version": { "type": "integer", "minimum": 1 },
+            "evidence_schema_version": { "type": "integer", "minimum": 1 },
+            "schema_path": { "type": "string", "minLength": 1 }
+          }
+        },
+        "dc_evidence": {
+          "type": "object",
+          "required": ["schema_version"],
+          "properties": {
+            "schema_version": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "dc_grep": {
+          "type": "object",
+          "required": [
+            "schema_version",
+            "cache_schema",
+            "lexical_schema",
+            "lexical_store_schema",
+            "lexical_encoded_schema"
+          ],
+          "properties": {
+            "schema_version": { "type": "integer", "minimum": 1 },
+            "cache_schema": { "type": "integer", "minimum": 1 },
+            "lexical_schema": { "type": "integer", "minimum": 1 },
+            "lexical_store_schema": { "type": "integer", "minimum": 1 },
+            "lexical_encoded_schema": { "type": "integer", "minimum": 1 }
+          }
+        }
+      }
+    },
+    "required_schemas": {
+      "type": "object",
+      "description": "The DevCouncil schema numbers under the names protocols/release-train/v1.json uses in required_schemas, so a consumer compares them key by key.",
+      "required": [
+        "devmap_store_current",
+        "min_reader_schema_version",
+        "extraction_schema_version",
+        "dc_store_schema",
+        "workbench_schema",
+        "host_contract_version",
+        "dc_verify_schema"
+      ],
+      "properties": {
+        "devmap_store_current": { "type": "integer", "minimum": 1 },
+        "min_reader_schema_version": { "type": "integer", "minimum": 1 },
+        "extraction_schema_version": { "type": "string", "minLength": 1 },
+        "dc_store_schema": { "type": "integer", "minimum": 1 },
+        "workbench_schema": { "type": "integer", "minimum": 1 },
+        "host_contract_version": { "type": "integer", "minimum": 1 },
+        "dc_verify_schema": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "installers": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/installer_asset"
+      },
+      "description": "Installer script assets published with this release and their SHA-256 digests."
+    },
+    "archives": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/archive_asset"
+      },
+      "description": "Platform binary archives published with this release and their SHA-256 digests."
+    },
+    "companion_binaries": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "uniqueItems": true,
+      "description": "Companion binaries shipped in the standalone bundles beside devmap and devcouncil (dcstore, dcverify, dcgrep, dcredact, dc-compat)."
+    }
+  },
+  "$defs": {
+    "sha256_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "installer_asset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "sha256"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256_hex"
+        }
+      }
+    },
+    "archive_asset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "target", "format", "binaries", "sha256"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Rust target triple the archive was built for (e.g. aarch64-apple-darwin)."
+        },
+        "format": {
+          "type": "string",
+          "enum": ["tar.xz", "tar.gz", "zip"]
+        },
+        "binaries": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256_hex"
+        }
+      }
+    }
+  }
+}

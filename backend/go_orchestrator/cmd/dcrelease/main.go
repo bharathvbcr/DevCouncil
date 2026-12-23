@@ -12,6 +12,12 @@
 // tag, if it already exists, names HEAD (see release.TagNamesHead). ci:local
 // passes it before a push.
 //
+// --generate-compat PATH writes release-compat.json for --tag from the
+// checkout and the assets in --artifacts, then checks what it wrote. --compat
+// PATH checks an existing one; a release-compat.json at the top of --artifacts
+// is checked without the flag. Either way the manifest must name the release
+// commit: --commit SHA, or HEAD. Both paths follow the --artifacts rules above.
+//
 // Exit codes: 0 identity holds · 1 mismatch · 2 the check could not run.
 // Only a built binary carries all three: `go run` reports any non-zero exit
 // as 1 (printing "exit status 2"). The workflows only need pass/fail and use
@@ -24,21 +30,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/release"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
-const usage = "Usage: go -C backend/go_orchestrator run ./cmd/dcrelease [--tag vX.Y.Z [--tag-at-head]] [--artifacts DIR] [--root DIR]"
+const usage = "Usage: go -C backend/go_orchestrator run ./cmd/dcrelease [--tag vX.Y.Z [--tag-at-head]] [--artifacts DIR [--compat PATH | --generate-compat PATH] [--commit SHA]] [--root DIR]"
 
 type args struct {
-	tag, artifacts, root string
-	tagAtHead, help      bool
+	tag, artifacts, root           string
+	compat, generateCompat, commit string
+	tagAtHead, help                bool
 }
 
 func parseArgs(argv []string) (args, error) {
@@ -59,6 +68,12 @@ func parseArgs(argv []string) (args, error) {
 			out.tag, err = value(&i, arg)
 		case "--artifacts":
 			out.artifacts, err = value(&i, arg)
+		case "--compat":
+			out.compat, err = value(&i, arg)
+		case "--generate-compat":
+			out.generateCompat, err = value(&i, arg)
+		case "--commit":
+			out.commit, err = value(&i, arg)
 		case "--root":
 			out.root, err = value(&i, arg)
 		case "--tag-at-head":
@@ -73,6 +88,31 @@ func parseArgs(argv []string) (args, error) {
 	if out.tagAtHead && out.tag == "" {
 		return args{}, errors.New("--tag-at-head needs --tag")
 	}
+	// A manifest is mostly digests. Without the assets there is nothing to hold
+	// them to, and an OK would claim a check that did not run.
+	for _, f := range []struct{ name, value string }{
+		{"--compat", out.compat}, {"--generate-compat", out.generateCompat}, {"--commit", out.commit},
+	} {
+		if f.value != "" && out.artifacts == "" {
+			return args{}, fmt.Errorf("%s needs --artifacts", f.name)
+		}
+	}
+	if out.commit != "" && !release.IsCommitSHA(out.commit) {
+		return args{}, fmt.Errorf("--commit must be a 40-character lowercase hex SHA, got %q", out.commit)
+	}
+	if out.generateCompat != "" {
+		if out.tag == "" {
+			return args{}, errors.New("--generate-compat needs --tag")
+		}
+		if out.compat != "" {
+			return args{}, errors.New("--compat and --generate-compat cannot be combined; a generated manifest is always checked")
+		}
+		// The asset is downloaded by name, and this also keeps a mistyped path
+		// from overwriting a source file.
+		if filepath.Base(out.generateCompat) != release.CompatManifestName {
+			return args{}, fmt.Errorf("--generate-compat must name a file called %s, got %q", release.CompatManifestName, out.generateCompat)
+		}
+	}
 	// `go -C` has already moved the working directory into the module, so a
 	// relative root names a directory the caller did not mean.
 	if out.root != "" && !filepath.IsAbs(out.root) {
@@ -81,36 +121,36 @@ func parseArgs(argv []string) (args, error) {
 	return out, nil
 }
 
-// errArtifactsOutside is the containment refusal for --artifacts. It is a
-// failed check (exit 1), not a usage error: the flag parsed, and the path
-// it names is not in this checkout.
-var errArtifactsOutside = errors.New("--artifacts is outside the checkout")
+// errOutside is the containment refusal for a path flag. It is a failed check
+// (exit 1), not a usage error: the flag parsed, and the path it names is not
+// in this checkout.
+var errOutside = errors.New("is outside the checkout")
 
-// artifactsWithinCheckout resolves artifacts against root. An empty value
+// withinCheckout resolves the path given to flag against root. An empty value
 // stays empty. A relative path is joined to the checkout. Root and candidate
 // are then resolved through symlinks (as far as they exist) and compared, so
 // a link inside the checkout that points out, a dangling link (its target's
 // directory part is resolved, its missing tail is kept), and a root that is
 // itself a link are all judged by where they really lead. A missing
 // path that resolves inside is not a containment failure.
-func artifactsWithinCheckout(root, artifacts string) (string, error) {
-	if artifacts == "" {
+func withinCheckout(root, flag, path string) (string, error) {
+	if path == "" {
 		return "", nil
 	}
-	candidate := filepath.Clean(artifacts)
+	candidate := filepath.Clean(path)
 	if !filepath.IsAbs(candidate) {
 		candidate = filepath.Join(root, candidate)
 	}
 	rootResolved, err := resolveExisting(root)
 	if err != nil {
-		return "", fmt.Errorf("--artifacts: %w", err)
+		return "", fmt.Errorf("%s: %w", flag, err)
 	}
 	resolved, err := resolveExisting(candidate)
 	if err != nil {
-		return "", fmt.Errorf("--artifacts: %w", err)
+		return "", fmt.Errorf("%s: %w", flag, err)
 	}
 	if !pathInside(rootResolved, resolved) {
-		return "", errArtifactsOutside
+		return "", fmt.Errorf("%s %w", flag, errOutside)
 	}
 	return candidate, nil
 }
@@ -241,14 +281,25 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
-	artifacts, err := artifactsWithinCheckout(root, a.artifacts)
-	if err != nil {
-		if errors.Is(err, errArtifactsOutside) {
-			fmt.Fprintf(stderr, "FAIL: %s\n", errArtifactsOutside)
-			return 1
+	var artifacts, compat, generateCompat string
+	for _, p := range []struct {
+		flag, value string
+		out         *string
+	}{
+		{"--artifacts", a.artifacts, &artifacts},
+		{"--compat", a.compat, &compat},
+		{"--generate-compat", a.generateCompat, &generateCompat},
+	} {
+		resolved, err := withinCheckout(root, p.flag, p.value)
+		if err != nil {
+			if errors.Is(err, errOutside) {
+				fmt.Fprintf(stderr, "FAIL: %v\n", err)
+				return 1
+			}
+			fmt.Fprintf(stderr, "dcrelease: %v\n", err)
+			return 2
 		}
-		fmt.Fprintf(stderr, "dcrelease: %v\n", err)
-		return 2
+		*p.out = resolved
 	}
 	if a.tagAtHead {
 		head, err := revParse(root, "HEAD")
@@ -269,12 +320,53 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stdout, "OK: %s would publish the notes at HEAD\n", a.tag)
 	}
-	result := release.Inspect(release.DefaultSources(root), release.Options{Tag: a.tag, ArtifactsDir: artifacts})
+	if compat == "" && generateCompat == "" && artifacts != "" {
+		candidate := filepath.Join(artifacts, release.CompatManifestName)
+		if _, err := os.Lstat(candidate); err == nil {
+			compat = candidate
+		} else if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			fmt.Fprintf(stderr, "dcrelease: %v\n", err)
+			return 2
+		}
+	}
+	commit := a.commit
+	if commit == "" && (compat != "" || generateCompat != "") {
+		commit, err = revParse(root, "HEAD")
+		if err == nil && commit == "" {
+			err = errors.New("could not resolve HEAD")
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "dcrelease: %v; pass --commit\n", err)
+			return 2
+		}
+	}
+	src := release.DefaultSources(root)
+	opts := release.Options{Tag: a.tag, ArtifactsDir: artifacts, CompatPath: compat, Commit: commit}
+	result := release.Inspect(src, opts)
+	if generateCompat != "" && len(result.Errors) == 0 {
+		// Written only once everything else holds, so a refused release leaves
+		// no manifest behind, then read back through the same check a later
+		// run makes.
+		manifest, err := release.GenerateCompatManifest(src, a.tag, commit, artifacts)
+		if err != nil {
+			fmt.Fprintf(stderr, "FAIL: %v\n", err)
+			return 1
+		}
+		if err := release.WriteCompatManifest(generateCompat, manifest); err != nil {
+			fmt.Fprintf(stderr, "dcrelease: %v\n", err)
+			return 2
+		}
+		opts.CompatPath = generateCompat
+		result = release.Inspect(src, opts)
+	}
 	if len(result.Errors) > 0 {
 		for _, e := range result.Errors {
 			fmt.Fprintf(stderr, "FAIL: %s\n", e)
 		}
 		return 1
+	}
+	if generateCompat != "" {
+		fmt.Fprintf(stdout, "OK: wrote %s for %s at %s\n", generateCompat, a.tag, commit)
 	}
 	fmt.Fprintf(stdout, "OK: product version %s is consistent\n", result.Version)
 	return 0

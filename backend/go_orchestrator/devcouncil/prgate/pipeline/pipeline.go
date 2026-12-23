@@ -77,6 +77,10 @@ type Options struct {
 	FullSuiteVerifiedSHA string
 	CheckCollisions      bool
 
+	// SARIFInputs lists external SARIF 2.1.0 report files to ingest. They are
+	// reports about Root and must not come from its tree.
+	SARIFInputs []string
+
 	// PrecomputedRange, when non-nil, supplies an already-validated
 	// verify.RangeResult (e.g. from CLI `--precomputed-verify-json`) so Run
 	// skips CollectRangeState and dcverify while still running DevMap analysis
@@ -423,6 +427,7 @@ func Run(ctx context.Context, opts Options) Result {
 		StrictUnattributed:   opts.StrictUnattributed,
 		FullSuiteVerifiedSHA: opts.FullSuiteVerifiedSHA,
 		Collisions:           collisions,
+		SARIFInputs:          prgate.LoadSARIFInputs(opts.Root, opts.SARIFInputs),
 	}
 	if opts.ExtraEval != nil {
 		opts.ExtraEval(runCtx, git, mergeBaseSHA, headSHA, rangeGitErr, &evalIn)

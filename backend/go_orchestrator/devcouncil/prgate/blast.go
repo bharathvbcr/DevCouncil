@@ -1,8 +1,10 @@
 package prgate
 
 import (
+	"cmp"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -139,6 +141,23 @@ func QualifyBlastWithPolicyAndMap(blast *devmap.Blast, blastErr error, headSHA s
 			return q
 		}
 	}
+	for _, f := range blast.Files {
+		if err := gitrev.CheckRepoPath(f.Path); err != nil {
+			q.Error = true
+			q.ErrorCode = BlastErrInvalidPath
+			return q
+		}
+	}
+	for _, mod := range blast.Modules {
+		if mod.Path == "." {
+			continue
+		}
+		if err := gitrev.CheckRepoPath(mod.Path); err != nil {
+			q.Error = true
+			q.ErrorCode = BlastErrInvalidPath
+			return q
+		}
+	}
 	for _, t := range blast.Tests {
 		if err := gitrev.CheckRepoPath(t.Path); err != nil {
 			q.Error = true
@@ -180,14 +199,7 @@ func QualifyBlastWithPolicyAndMap(blast *devmap.Blast, blastErr error, headSHA s
 
 	q.AffectedSubsystems, q.AffectedLayers = summarizeBlastSubsystems(blast, m)
 
-	seenTests := make(map[string]struct{}, len(blast.Tests))
-	for _, t := range blast.Tests {
-		if _, dup := seenTests[t.Path]; !dup {
-			seenTests[t.Path] = struct{}{}
-			q.AffectedTests = append(q.AffectedTests, t.Path)
-		}
-	}
-	sort.Strings(q.AffectedTests)
+	addBlastDetails(&q, blast)
 
 	for _, sig := range cls.Signals {
 		switch sig.Kind {
@@ -332,6 +344,83 @@ func QualifyBlastWithPolicyAndMap(blast *devmap.Blast, blastErr error, headSHA s
 	q.Degraded = sortDegradedItems(q.Degraded)
 	q.Notices = sortNoticeItems(q.Notices)
 	return q
+}
+
+// addBlastDetails fills the path-only lists behind the blast counts: affected
+// test files, impacted modules and impacted files. Secret-spelled paths are
+// withheld before sorting, so neither a name nor its place in the order gets
+// out, and each withheld entry still counts once.
+func addBlastDetails(q *BlastQualification, blast *devmap.Blast) {
+	nearest := make(map[string]int, len(blast.Tests))
+	for _, t := range blast.Tests {
+		if d, seen := nearest[t.Path]; !seen || t.Distance < d {
+			nearest[t.Path] = t.Distance
+		}
+	}
+	for p, d := range nearest {
+		p = redactSecretPath(p)
+		q.AffectedTests = append(q.AffectedTests, p)
+		q.AffectedTestDetails = append(q.AffectedTestDetails, BlastTestItem{Path: p, Distance: d})
+	}
+	sort.Strings(q.AffectedTests)
+	slices.SortFunc(q.AffectedTestDetails, func(a, b BlastTestItem) int {
+		return cmp.Or(cmp.Compare(a.Distance, b.Distance), cmp.Compare(a.Path, b.Path))
+	})
+	q.AffectedTestDetails = capBlastDetails(q.AffectedTestDetails)
+
+	q.ImpactedModulesCount = len(blast.Modules)
+	for _, mod := range blast.Modules {
+		if q.ModuleTestSignals == nil {
+			q.ModuleTestSignals = map[string]int{}
+		}
+		q.ModuleTestSignals[mod.TestSignal]++
+		q.ImpactedModules = append(q.ImpactedModules, BlastModuleItem{
+			Path:            redactSecretDir(mod.Path),
+			Files:           mod.Files,
+			Symbols:         mod.Symbols,
+			NearestDistance: mod.NearestDistance,
+			Changed:         mod.Changed,
+			TestSignal:      mod.TestSignal,
+		})
+	}
+	// Withheld entries can share a path, so the counts settle their order.
+	slices.SortStableFunc(q.ImpactedModules, func(a, b BlastModuleItem) int {
+		return cmp.Or(cmp.Compare(a.NearestDistance, b.NearestDistance), cmp.Compare(a.Path, b.Path),
+			cmp.Compare(b.Symbols, a.Symbols), cmp.Compare(b.Files, a.Files))
+	})
+	q.ImpactedModules = capBlastDetails(q.ImpactedModules)
+
+	q.ImpactedFilesCount = len(blast.Files)
+	for _, f := range blast.Files {
+		q.ImpactedFiles = append(q.ImpactedFiles, BlastFileItem{
+			Path:            redactSecretPath(f.Path),
+			Symbols:         f.Symbols,
+			NearestDistance: f.NearestDistance,
+			Changed:         f.Changed,
+		})
+	}
+	slices.SortStableFunc(q.ImpactedFiles, func(a, b BlastFileItem) int {
+		return cmp.Or(cmp.Compare(a.NearestDistance, b.NearestDistance), cmp.Compare(a.Path, b.Path),
+			cmp.Compare(b.Symbols, a.Symbols))
+	})
+	q.ImpactedFiles = capBlastDetails(q.ImpactedFiles)
+}
+
+func capBlastDetails[T any](items []T) []T {
+	if len(items) > MaxBlastDetailItems {
+		return slices.Clone(items[:MaxBlastDetailItems])
+	}
+	return items
+}
+
+// redactSecretDir withholds a directory that is itself secret-spelled or whose
+// every child would be: a `secrets/**` rule matches the files, not the
+// directory name on its own.
+func redactSecretDir(dir string) string {
+	if dir != "." && (policy.SecretPathSpelling(dir) || policy.SecretPathSpelling(dir+"/x")) {
+		return policy.WithheldSecretPath
+	}
+	return dir
 }
 
 func summarizeBlastSubsystems(blast *devmap.Blast, m *repomap.Map) ([]SubsystemBlast, []string) {

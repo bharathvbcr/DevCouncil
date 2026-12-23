@@ -761,6 +761,21 @@ fn cut_list(
                         .map_or(0, Vec::len);
                     update_generic_counts(parent, reads_len + writes_len, dropped);
                 }
+            } else if parent.get("unused_exports").is_some_and(Value::is_array)
+                && parent.get("active_exports").is_some_and(Value::is_array)
+            {
+                // `devmap_workspace_dead`: `shown` is the sum of both export lists.
+                if key == "unused_exports" || key == "active_exports" {
+                    let unused_len = parent
+                        .get("unused_exports")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    let active_len = parent
+                        .get("active_exports")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    update_generic_counts(parent, unused_len + active_len, dropped);
+                }
             } else {
                 let array_count = parent.values().filter(|value| value.is_array()).count();
                 if array_count <= 1 || matches!(key.as_str(), "items" | "subsystems") {
@@ -1256,6 +1271,46 @@ mod tests {
         assert_eq!(structured_writers["hidden"].as_u64().unwrap(), 50 - kept);
         assert_eq!(structured_writers["truncated"], true);
         assert!(structured_writers[TRUNCATION_KEY].is_object());
+    }
+
+    #[test]
+    fn workspace_dead_trimming_recomputes_summed_shown() {
+        let payload = json!({
+            "unused_exports": rows(30, 600),
+            "active_exports": rows(40, 600),
+            "unavailable": [],
+            "shown": 70,
+            "total": 90,
+            "truncated": false,
+        });
+        let structured = fit_json(None, payload, 15_000).unwrap();
+        let unused = structured["unused_exports"].as_array().unwrap().len() as u64;
+        let active = structured["active_exports"].as_array().unwrap().len() as u64;
+        assert!(
+            (1..30).contains(&unused) && (1..40).contains(&active),
+            "expected both export lists to be partly trimmed: {unused} + {active}"
+        );
+        assert_eq!(structured["shown"].as_u64().unwrap(), unused + active);
+        assert_eq!(structured["total"].as_u64().unwrap(), 90);
+        assert_eq!(structured["truncated"], true);
+    }
+
+    #[test]
+    fn workspace_dead_trimming_non_owner_array_preserves_shown() {
+        let payload = json!({
+            "unused_exports": rows(2, 50),
+            "active_exports": rows(3, 50),
+            "unavailable": rows(60, 800),
+            "shown": 5,
+            "total": 5,
+            "truncated": false,
+        });
+        let structured = fit_json(None, payload, 20_000).unwrap();
+        assert!(structured["unavailable"].as_array().unwrap().len() < 60);
+        assert_eq!(structured["unused_exports"].as_array().unwrap().len(), 2);
+        assert_eq!(structured["active_exports"].as_array().unwrap().len(), 3);
+        assert_eq!(structured["shown"].as_u64().unwrap(), 5);
+        assert_eq!(structured["total"].as_u64().unwrap(), 5);
     }
 
     #[test]

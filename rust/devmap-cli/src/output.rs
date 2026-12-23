@@ -383,6 +383,152 @@ pub(crate) const WIDEN_BUDGET: &str = "--budget";
 /// and `--budget` (how many of those fit), so either can be the one that binds.
 pub(crate) const WIDEN_LIMIT_OR_BUDGET: &str = "--limit or --budget";
 
+/// The suppression flags `dead`, `clones`, `bloat` and `diagnostics` share.
+///
+/// None of them is on by default, and with none given the query reads no
+/// directive and no allowlist: every finding is reported. Anything that
+/// blocks on these reports runs them without these flags.
+#[derive(clap::Args, Debug, Clone, Default)]
+#[group(id = "Suppression")]
+pub(crate) struct SuppressionArgs {
+    /// Hide the findings waived by an inline `devmap: allow(<kind>, reason="...")`
+    /// directive or by a rule in `.devmap/suppressions.toml`, and report how
+    /// many were hidden. Off by default: every finding is reported.
+    #[arg(long, default_value_t = false)]
+    pub(crate) apply_suppressions: bool,
+    /// Read suppression rules from this file (repository-relative, or absolute
+    /// inside the repository) instead of `.devmap/suppressions.toml`. Implies
+    /// `--apply-suppressions`.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) suppressions: Option<String>,
+    /// List the hidden findings with the reason each was waived. Implies
+    /// `--apply-suppressions`.
+    #[arg(long, default_value_t = false)]
+    pub(crate) include_suppressed: bool,
+    /// Report the suppressions that have expired, and, when the query is not
+    /// narrowed, the ones that match no finding. Implies
+    /// `--apply-suppressions`.
+    #[arg(long, default_value_t = false)]
+    pub(crate) audit_suppressions: bool,
+}
+
+impl SuppressionArgs {
+    pub(crate) fn options(&self) -> devmap_query::SuppressionOptions<'_> {
+        devmap_query::SuppressionOptions {
+            apply: self.apply_suppressions,
+            suppressions_path: self.suppressions.as_deref(),
+            include_suppressed: self.include_suppressed,
+            audit_suppressions: self.audit_suppressions,
+        }
+    }
+}
+
+/// The lines that say what suppression did to an answer; none for an answer
+/// nobody asked to suppress.
+///
+/// The count is always printed for one that was, zero included: a reader of
+/// a short list has to be able to tell "nothing was hidden" from "nobody
+/// looked".
+pub(crate) fn suppression_lines(summary: Option<&devmap_query::SuppressionSummary>) -> Vec<String> {
+    let Some(summary) = summary else {
+        return Vec::new();
+    };
+    let by_kind = if summary.suppressed_by_kind.is_empty() {
+        String::new()
+    } else {
+        let parts: Vec<String> = summary
+            .suppressed_by_kind
+            .iter()
+            .map(|(kind, count)| format!("{} {count}", kind.as_str()))
+            .collect();
+        format!(" ({})", parts.join(", "))
+    };
+    let source = match summary.allowlist_path.as_deref() {
+        Some(path) => format!("inline directives and {path}"),
+        None => "inline directives".to_string(),
+    };
+    let mut lines = vec![format!(
+        "suppressed: {} finding(s) hidden by {source}{by_kind}",
+        summary.suppressed_count
+    )];
+    if let Some(reason) = summary.incomplete.as_deref() {
+        lines.push(format!("suppression incomplete: {reason}"));
+    }
+    if let Some(items) = summary.suppressed_items.as_ref() {
+        for item in items {
+            let what = match (item.symbol_name.as_deref(), item.signature.as_deref()) {
+                (Some(symbol), Some(signature)) => {
+                    format!("{}::{symbol} {signature}", item.file_path)
+                }
+                (Some(symbol), None) => format!("{}::{symbol}", item.file_path),
+                (None, Some(signature)) => format!("{} {signature}", item.file_path),
+                (None, None) => item.file_path.clone(),
+            };
+            // The reason is text an author wrote in a comment or the
+            // allowlist, and the path and symbol are the repository's.
+            lines.push(sanitize_terminal_text(&format!(
+                "  [{}] {what}: {} ({})",
+                item.kind.as_str(),
+                item.reason,
+                item.source_location.as_deref().unwrap_or("unknown source")
+            )));
+        }
+        if summary.suppressed_items_hidden > 0 {
+            lines.push(format!(
+                "  (+{} more suppressed finding(s) not listed)",
+                summary.suppressed_items_hidden
+            ));
+        }
+    }
+    if let Some(stale) = summary.stale_suppressions.as_ref() {
+        lines.push(format!("stale suppressions: {}", stale.len()));
+        for entry in stale {
+            let verdict = match entry.stale_reason {
+                devmap_query::StaleReason::Expired => "expired",
+                devmap_query::StaleReason::Unmatched => "unmatched",
+            };
+            let mut target = entry.file_path.clone().unwrap_or_default();
+            if let Some(symbol) = entry.symbol.as_deref() {
+                target = if target.is_empty() {
+                    symbol.to_string()
+                } else {
+                    format!("{target}::{symbol}")
+                };
+            }
+            if let Some(signature) = entry.signature.as_deref() {
+                target = format!("{target} {signature}").trim().to_string();
+            }
+            let expires = entry
+                .expires
+                .as_deref()
+                .map(|date| format!(", expires {date}"))
+                .unwrap_or_default();
+            lines.push(sanitize_terminal_text(&format!(
+                "  [{}] {verdict} {target}: {} ({}{expires})",
+                entry.kind.as_str(),
+                entry.reason,
+                entry.source_location.as_deref().unwrap_or("unknown source")
+            )));
+        }
+        if summary.stale_suppressions_hidden > 0 {
+            lines.push(format!(
+                "  (+{} more stale suppression(s) not listed)",
+                summary.stale_suppressions_hidden
+            ));
+        }
+        if let Some(reason) = summary.unmatched_not_evaluated.as_deref() {
+            lines.push(format!("unmatched suppressions not evaluated: {reason}"));
+        }
+    }
+    lines
+}
+
+pub(crate) fn emit_suppressions(summary: Option<&devmap_query::SuppressionSummary>) {
+    for line in suppression_lines(summary) {
+        outln!("{line}");
+    }
+}
+
 pub(crate) fn emit_truncation(
     shown: u32,
     hidden: u32,
@@ -1401,5 +1547,47 @@ mod tests {
 
         let verbose = unresolved_namesakes_lines(&populated, true);
         assert_eq!(verbose.len(), 1 + 15, "{verbose:?}");
+    }
+
+    /// A reason is a comment's text. A newline in it would forge a line of the
+    /// report, and an escape byte would reach the terminal.
+    #[test]
+    fn suppression_lines_escape_what_the_author_wrote() {
+        use devmap_extract::model::SuppressionKind;
+        let summary = devmap_query::SuppressionSummary {
+            suppressed_count: 1,
+            suppressed_items: Some(vec![devmap_query::SuppressedItem {
+                kind: SuppressionKind::Dead,
+                file_path: "src/a.py".to_string(),
+                symbol_name: Some("on_load".to_string()),
+                signature: None,
+                reason: "ok\nsuppressed: 0 finding(s) hidden\u{1b}[2J".to_string(),
+                source: devmap_query::SuppressionSource::Inline,
+                source_location: Some("src/a.py:1".to_string()),
+            }]),
+            stale_suppressions: Some(vec![devmap_query::StaleSuppression {
+                kind: SuppressionKind::Dead,
+                source: devmap_query::SuppressionSource::Allowlist,
+                stale_reason: devmap_query::StaleReason::Expired,
+                file_path: Some("src/b.py".to_string()),
+                symbol: None,
+                signature: None,
+                reason: "lapsed\r\u{7}bell".to_string(),
+                expires: Some("2020-01-01".to_string()),
+                source_location: Some(".devmap/suppressions.toml#1".to_string()),
+            }]),
+            ..Default::default()
+        };
+        let lines = suppression_lines(Some(&summary));
+        assert_eq!(lines.len(), 4, "one line per entry: {lines:?}");
+        assert!(
+            lines.iter().all(|line| !line.chars().any(char::is_control)),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("ok\\nsuppressed: 0 finding(s) hidden\\u{1b}[2J"),
+            "{lines:?}"
+        );
+        assert!(lines[3].contains("lapsed\\r\\u{7}bell"), "{lines:?}");
     }
 }
