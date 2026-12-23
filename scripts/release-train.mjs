@@ -29,6 +29,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { isLanguageFloor, parseGoModDirectives } from "./check-pin-parity.mjs";
+
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_MANIFEST = path.join(DEFAULT_ROOT, "release-train.json");
 const SHA40_RE = /^[0-9a-f]{40}$/;
@@ -189,12 +191,17 @@ export async function mintScopedGitHubAppToken({
 
 /**
  * Update go.mod text with target `go`, `toolchain`, and module pseudo-versions.
+ * A module on the target release's `.0` language floor keeps it, and only its
+ * toolchain moves.
  * @param {string} text
  * @param {{ goVersion?: string, goToolchain?: string, modulePins?: Record<string, string> }} opts
  * @returns {string}
  */
 export function updateGoModText(text, { goVersion, goToolchain, modulePins = {} }) {
   let out = text;
+  if (goVersion && goToolchain && isLanguageFloor(parseGoModDirectives(text), goVersion)) {
+    goVersion = goVersion.replace(/\.\d+$/, ".0");
+  }
   if (goVersion) {
     if (/^go\s+\S+/m.test(out)) {
       out = out.replace(/^go\s+\S+/m, `go ${goVersion}`);

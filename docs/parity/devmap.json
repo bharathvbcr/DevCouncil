@@ -155,12 +155,12 @@
       "tool_id": "devmap",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "63.7-87.4 ms search (med 68.4 ms) on DevCouncil-fixture (schema 45, CLI)",
+      "summary": "56.8 ms CLI symbol search median on devcouncil_scripts (schema 45; min 55.4, max 58.4 ms, 6 samples)",
       "pinned_version": "0.2.5",
       "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "devmap",
@@ -187,7 +187,7 @@
       "tool_id": "devmap",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Single native devmap binary; 52 MiB cold peak RSS on DevCouncil-fixture (schema 45)",
+      "summary": "Single native devmap binary; 52 MiB cold peak RSS on an 846-file fixture (schema 45), rising with repository size",
       "pinned_version": "0.2.5",
       "verified_date": "2026-12-21",
       "source_type": "reproduced_run",

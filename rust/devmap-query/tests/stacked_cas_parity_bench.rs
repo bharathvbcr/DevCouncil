@@ -242,7 +242,7 @@ fn three_stacked_worktrees_share_one_cas_blob_with_zero_lane_copies_and_query_pa
     );
 
     // 2. Exact query parity across all query surfaces against the standalone donor store.
-    let standalone_store = Store::open_read_only(&store_path(&donor)).unwrap();
+    let standalone_store = Store::open_read_only(store_path(&donor)).unwrap();
     let standalone_engine = StoreQueryEngine::new(&standalone_store);
     let standalone_search: Vec<String> = standalone_engine
         .search(req("run_query", 1))

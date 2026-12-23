@@ -23,10 +23,14 @@ const (
 	// for cached read-only standalone BaseSHA devmap.sqlite snapshots.
 	DefaultSnapshotCacheMaxBytes int64 = 2 << 30
 
-	SnapshotStoreFileName           = "devmap.sqlite"
+	SnapshotStoreFileName    = "devmap.sqlite"
+	SnapshotArchiveFileName  = "snapshot.tar.gz"
+	SnapshotManifestFileName = "manifest.json"
+
+	// SnapshotResolverSidecarFileName is the resolver state an incremental
+	// build starts from. devmap.sqlite names it by digest, so without it the
+	// first build over a restored snapshot resolves every file.
 	SnapshotResolverSidecarFileName = "resolver-snapshot.bin.zst"
-	SnapshotArchiveFileName         = "snapshot.tar.gz"
-	SnapshotManifestFileName        = "manifest.json"
 
 	snapshotKeyHashVersion        = "snapshot-v2"
 	snapshotManifestFormatVersion = 2

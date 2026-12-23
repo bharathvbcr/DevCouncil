@@ -570,3 +570,43 @@ fn per_file_caps_exclude_by_default_and_index_when_raised() {
     assert_eq!(Repo::paths(&dense_rank), vec!["src/dense.rs"]);
     assert!(!dense_rank["fallback_used"].as_bool().unwrap_or(false));
 }
+
+/// DevMap ranks from inside the process that has the store open, and opening and
+/// closing a store's files drops that process's SQLite locks. No ignore rule may
+/// put the state directory back into the walk.
+#[test]
+fn an_ignore_file_cannot_admit_the_devmap_state_directory() {
+    for (file, rules) in [
+        (".gitignore", "*\n!*.*\n!*/\n"),
+        (".gitignore", "!.devmap/\n"),
+        (".ignore", "!.*\n"),
+    ] {
+        let repo = Repo::new("devmap-state");
+        fs::create_dir_all(repo.0.join(".git")).expect("fixture git directory");
+        repo.write(file, rules);
+        repo.write("src/a.rs", "zebrafinch\n");
+        repo.write(".devmap/codeintel/devmap.sqlite", "zebrafinch\n");
+        repo.write(".devmap/codeintel/devmap.sqlite-shm", "zebrafinch\n");
+        let paths = live_paths(&repo, "zebrafinch");
+        assert_eq!(paths, ["src/a.rs"], "{file}: {rules:?}");
+    }
+}
+
+/// The paths a ranking without an index returns, in order.
+fn live_paths(repo: &Repo, query: &str) -> Vec<String> {
+    let mut paths: Vec<String> = ranked_search(&RankedRequest {
+        root: repo.0.clone(),
+        query: query.into(),
+        path: String::new(),
+        max_results: 20,
+        fallback_max_files: 0,
+        fallback_max_duration_ms: 0,
+    })
+    .expect("live ranking")
+    .files
+    .into_iter()
+    .map(|file| file.path)
+    .collect();
+    paths.sort();
+    paths
+}

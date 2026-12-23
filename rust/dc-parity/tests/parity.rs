@@ -194,8 +194,14 @@ fn live_probes_with_fake_binaries_and_vendor_check_mismatches() {
         ..Default::default()
     };
 
-    let report = run_parity(&opts);
-    assert!(report.ok, "expected parity ok, got: {:?}", report.rows);
+    let mut report = run_parity(&opts);
+    // No option names the legacy server: it is looked up on PATH, so this row
+    // describes the machine running the test.
+    report
+        .rows
+        .retain(|row| !row.reader.starts_with("gitpulse-mcp (PATH"));
+    let (ok, _) = summarize(&report.rows);
+    assert!(ok, "expected parity ok, got: {:?}", report.rows);
     for expected_reader in [
         "DevCouncil protocols/schema-versions/v1.json",
         "devmap (PATH)",

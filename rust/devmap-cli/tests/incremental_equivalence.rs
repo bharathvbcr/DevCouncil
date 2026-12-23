@@ -3548,7 +3548,7 @@ fn default_daemon_rejects_ipc_build_and_cli_falls_back_locally() {
     use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
-    let base = scratch("default-daemon-ipc-build-disabled");
+    let base = scratch("no-ipc-build");
     let root = base.join("repo");
     let src = root.join("src");
     std::fs::create_dir_all(&src).unwrap();
@@ -4438,7 +4438,14 @@ fn non_lsp_builds_do_not_emit_legacy_json_zst_reuse_blobs() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A 1-file delta edit must NOT rewrite `delta_resolution_meta.resolver_snapshot_blob`,
+/// The resolver snapshot a build keeps beside `db`, named by digest in
+/// `delta_resolution_meta`.
+fn resolver_snapshot_bytes(db: &std::path::Path) -> Vec<u8> {
+    let path = devmap_store::resolver_snapshot_sidecar_path(db).unwrap();
+    std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+/// A 1-file delta edit must NOT rewrite the resolver snapshot,
 /// must populate `delta_bucket_deps` and `delta_resolver_patches`, must replay
 /// patches accurately across consecutive edits, must compact cleanly back to
 /// zero patch rows at `DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD`, and must match
@@ -4454,15 +4461,17 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
     let cold_gen = cold["generation_id"].as_u64().unwrap() as i64;
 
     let db = db_path(&root);
-    let (base_meta_gen, base_snapshot_blob, base_bucket_rows): (i64, Vec<u8>, i64) = {
+    let (base_meta_gen, base_snapshot, base_bucket_rows): (i64, Vec<u8>, i64) = {
         let conn = rusqlite::Connection::open(&db).unwrap();
-        let (g, blob): (i64, Vec<u8>) = conn
+        let g: i64 = conn
             .query_row(
-                "SELECT generation_id, resolver_snapshot_blob FROM delta_resolution_meta WHERE singleton = 1",
+                "SELECT generation_id FROM delta_resolution_meta WHERE singleton = 1",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .unwrap();
+        let snapshot = resolver_snapshot_bytes(&db);
+        assert!(!snapshot.is_empty());
         let patches: i64 = conn
             .query_row("SELECT COUNT(*) FROM delta_resolver_patches", [], |r| {
                 r.get(0)
@@ -4476,19 +4485,21 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
             buckets > 0,
             "cold build must populate delta_bucket_deps inverted index"
         );
-        (g, blob, buckets)
+        (g, snapshot, buckets)
     };
     assert_eq!(base_meta_gen, cold_gen);
 
     // Edit 1..(threshold - 1): each 1-file edit appends a patch row and leaves
-    // `delta_resolution_meta` (and its `resolver_snapshot_blob`) untouched.
+    // `delta_resolution_meta` and the resolver snapshot untouched. Every edit
+    // declares a new name: one that changes nothing the resolver indexes
+    // records no patch.
     let threshold = devmap_store::DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD;
     for step in 1..threshold {
         let idx = 19 - (step % 5);
         std::fs::write(
             src.join(format!("mod_{idx}.py")),
             format!(
-                "def leaf_{idx}():\n    return {val}\n\n\ndef caller_{idx}():\n    return leaf_{idx}() + {step}\n",
+                "def leaf_{idx}():\n    return {val}\n\n\ndef caller_{idx}():\n    return leaf_{idx}() + {step}\n\n\ndef added_at_{step}():\n    return {step}\n",
                 val = idx + step * 100
             ),
         )
@@ -4506,11 +4517,11 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
         );
 
         let conn = rusqlite::Connection::open(&db).unwrap();
-        let (meta_gen, blob): (i64, Vec<u8>) = conn
+        let meta_gen: i64 = conn
             .query_row(
-                "SELECT generation_id, resolver_snapshot_blob FROM delta_resolution_meta WHERE singleton = 1",
+                "SELECT generation_id FROM delta_resolution_meta WHERE singleton = 1",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .unwrap();
         assert_eq!(
@@ -4518,8 +4529,9 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
             "step {step} must not update delta_resolution_meta before compaction"
         );
         assert_eq!(
-            blob, base_snapshot_blob,
-            "step {step} must not rewrite delta_resolution_meta.resolver_snapshot_blob"
+            resolver_snapshot_bytes(&db),
+            base_snapshot,
+            "step {step} must not rewrite the resolver snapshot"
         );
         let patch_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM delta_resolver_patches", [], |r| {
@@ -4544,7 +4556,7 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
     // new generation and clear `delta_resolver_patches` back to 0 rows.
     std::fs::write(
         src.join("mod_19.py"),
-        "def leaf_19():\n    return 99999\n\n\ndef caller_19():\n    return leaf_19() + 16\n",
+        "def leaf_19():\n    return 99999\n\n\ndef caller_19():\n    return leaf_19() + 16\n\n\ndef added_last():\n    return 16\n",
     )
     .unwrap();
     let compacted = build_json(&root);
@@ -4644,7 +4656,6 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
     let _ = std::fs::remove_dir_all(&root);
 }
 
-
 /// A 1-file body-only delta build must keep Stage 2 and Stage 3 scoped to
 /// affected files: it decodes only the affected `delta_file_state` and
 /// `file_payloads.extraction_json` rows, skips re-encoding and rewriting
@@ -4691,19 +4702,10 @@ fn scoped_stage2_stage3_decodes_only_affected_rows_and_matches_cold() {
     assert_eq!(cold["delta_index_used"].as_bool(), Some(false));
     assert_eq!(cold["files_indexed"].as_u64(), Some(16));
 
-    // Snapshot the persisted resolver_snapshot_blob bytes after the cold build.
+    // The persisted resolver snapshot after the cold build.
     let db_path = db_path(&root);
-    let read_resolver_blob = |db: &std::path::Path| -> Vec<u8> {
-        let conn = rusqlite::Connection::open(db).unwrap();
-        conn.query_row(
-            "SELECT resolver_snapshot_blob FROM delta_resolution_meta WHERE singleton = 1",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap()
-    };
-    let blob_before = read_resolver_blob(&db_path);
-    assert!(!blob_before.is_empty());
+    let snapshot_before = resolver_snapshot_bytes(&db_path);
+    assert!(!snapshot_before.is_empty());
 
     // 1. Comment/non-structural edit to a single file (the steady-state `inc2`
     //    pattern): must stay strictly scoped in Stage 2, Stage 3, and Stage 4,
@@ -4755,10 +4757,10 @@ fn scoped_stage2_stage3_decodes_only_affected_rows_and_matches_cold() {
         Some(false),
         "edit with no resolver mutations must skip re-encoding resolver_snapshot_blob: {inc_body}"
     );
-    let blob_after_body = read_resolver_blob(&db_path);
     assert_eq!(
-        blob_after_body, blob_before,
-        "resolver_snapshot_blob bytes must be preserved untouched when resolver did not mutate"
+        resolver_snapshot_bytes(&db_path),
+        snapshot_before,
+        "the resolver snapshot must be preserved untouched when the resolver did not mutate"
     );
     assert_full_build_and_query_parity_with_cold(&root, "scoped-stage2-stage3-comment-edit");
 
@@ -4787,8 +4789,8 @@ fn scoped_stage2_stage3_decodes_only_affected_rows_and_matches_cold() {
     assert_full_build_and_query_parity_with_cold(&root, "scoped-stage2-stage3-body-span-edit");
 
     // 3. Delta-index-mutating edit (adds a private helper and calls it):
-    //    stays on the delta resolver index, rewrites resolver_snapshot_blob,
-    //    falls back lazily in Stage 3, and matches a cold build on every query.
+    //    stays on the delta resolver index, records a resolver patch beside the
+    //    snapshot, falls back lazily in Stage 3, and matches a cold build on every query.
     std::fs::write(
         src.join("mod_07.ts"),
         "import { computeBase } from './base';\n\
@@ -4807,9 +4809,16 @@ fn scoped_stage2_stage3_decodes_only_affected_rows_and_matches_cold() {
     );
     assert_eq!(
         inc_surface["persist_fast_path"]["resolver_snapshot_rewritten"].as_bool(),
-        Some(true),
-        "surface-mutating edit must rewrite resolver_snapshot_blob: {inc_surface}"
+        Some(false),
+        "a narrow edit must not rewrite the resolver snapshot: {inc_surface}"
     );
+    let patches: i64 = rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM delta_resolver_patches", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(patches > 0, "the edit must be recorded as a resolver patch");
     assert_full_build_and_query_parity_with_cold(&root, "scoped-stage2-stage3-surface-edit");
 
     let _ = std::fs::remove_dir_all(&root);

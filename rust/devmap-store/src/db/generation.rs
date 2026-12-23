@@ -1809,6 +1809,22 @@ impl Store {
             }
         };
 
+        // The symbol to look for is read before the index: a store damaged outside
+        // the index fails here, and is not reported as index damage alone.
+        let probe: Option<String> = snapshot
+            .query_row(
+                "SELECT n.name
+                   FROM generations g
+                   JOIN file_rows r
+                     ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE g.id = ?1
+                  ORDER BY n.payload_id, n.ord_in_file LIMIT 1",
+                params![generation],
+                |row| row.get(0),
+            )
+            .optional()?;
+
         // Fast-tier readability check 1: verify `nodes_fts_config` is readable
         // and non-empty (an empty config table indicates damaged FTS5 metadata).
         match snapshot.query_row("SELECT COUNT(*) FROM nodes_fts_config", [], |row| {
@@ -1828,19 +1844,6 @@ impl Store {
 
         // Fast-tier readability check 2: single-symbol `nodes_fts MATCH` probe
         // catching unreadable postings and zero-hit symbol regressions.
-        let probe: Option<String> = snapshot
-            .query_row(
-                "SELECT n.name
-                   FROM generations g
-                   JOIN file_rows r
-                     ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
-                   JOIN payload_nodes n ON n.payload_id = r.payload_id
-                  WHERE g.id = ?1
-                  ORDER BY n.payload_id, n.ord_in_file LIMIT 1",
-                params![generation],
-                |row| row.get(0),
-            )
-            .optional()?;
         let probe_hits = match &probe {
             Some(name) => {
                 let match_query = fts_match_query(name)?;
