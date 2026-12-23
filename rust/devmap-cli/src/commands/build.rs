@@ -212,19 +212,6 @@ impl ResolutionView for BuildResolution {
     }
 }
 
-fn count_clone_symbols(ext: &devmap_extract::Extraction) -> (usize, usize) {
-    let mut signed = 0usize;
-    let mut unsigned = 0usize;
-    for sym in &ext.symbols {
-        if sym.body_signature.is_some() {
-            signed += 1;
-        } else {
-            unsigned += 1;
-        }
-    }
-    (signed, unsigned)
-}
-
 const STAGE_EXTRACT_BATCH_FILES: usize = 256;
 
 /// What `build` says about a damaged store: where it is, what was found, that
