@@ -4,8 +4,8 @@ use crate::cli::Cli;
 use crate::commands::BlastCursorArgs;
 use crate::daemon_client::{try_query, DaemonQueryOutcome};
 use crate::output::{
-    emit_blast_radius, emit_daemon_answer, emit_text_footer, emit_truncation, emit_unavailable,
-    emit_walk_incomplete, open_for_read, ReadStore, TextFooter, WIDEN_BUDGET,
+    emit_blast_radius, emit_completeness_footer, emit_daemon_answer, emit_truncation,
+    emit_unavailable, emit_walk_incomplete, open_for_read, ReadStore, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -104,8 +104,5 @@ fn emit_affected(
         emit_walk_incomplete(reason, verbose);
     }
     emit_blast_radius(&report.blast_radius, verbose);
-    emit_text_footer(
-        &TextFooter::freshness_and_lane(Some(&report.tests.source_freshness), store),
-        verbose,
-    )
+    emit_completeness_footer(report, store, verbose)
 }

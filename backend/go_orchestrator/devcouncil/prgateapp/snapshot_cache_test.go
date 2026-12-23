@@ -493,7 +493,12 @@ exec %q "$@"
 
 	// Ensure Stage 4 also recovers cleanly (fail-closed -> cold build) if the
 	// cached snapshot on disk becomes corrupt.
-	st, err := devmap.New(realDevMap, filepath.Join(checkout.workDir, "base-worktree")).Status(ctx)
+	baseWorktrees, err := filepath.Glob(filepath.Join(checkout.workDir, "base-worktree-*"))
+	if err != nil || len(baseWorktrees) != 1 {
+		t.Fatalf("expected 1 base-worktree-* dir under %q, got %v (err=%v)", checkout.workDir, baseWorktrees, err)
+	}
+	baseWorktreeDir := baseWorktrees[0]
+	st, err := devmap.New(realDevMap, baseWorktreeDir).Status(ctx)
 	if err != nil {
 		t.Fatalf("status: %v", err)
 	}
@@ -514,7 +519,7 @@ exec %q "$@"
 	if err := os.WriteFile(dbPath, []byte("BROKEN"), 0o444); err != nil {
 		t.Fatalf("corrupt cached snapshot: %v", err)
 	}
-	_ = os.RemoveAll(filepath.Join(checkout.workDir, "base-worktree"))
+	_ = os.RemoveAll(baseWorktreeDir)
 	if err := os.WriteFile(logFile, nil, 0o600); err != nil {
 		t.Fatalf("reset devmap log: %v", err)
 	}

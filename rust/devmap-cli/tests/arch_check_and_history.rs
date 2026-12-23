@@ -122,12 +122,26 @@ reason = "UI must not import storage directly"
         "UI must not import storage directly"
     );
 
-    // Determinism: two consecutive non-strict JSON runs emit identical bytes.
+    // Determinism: two consecutive non-strict JSON runs emit identical bytes,
+    // apart from `verified_age_ms`, which is a clock reading: how long ago the
+    // sources were checked. It is blanked in the text, not by reparsing, so key
+    // order and formatting are still compared.
     let run1 = run_devmap(&root, &db, &["--json", "arch-check"]);
     let run2 = run_devmap(&root, &db, &["--json", "arch-check"]);
     assert!(run1.status.success() && run2.status.success());
+    let without_age = |stdout: &[u8]| {
+        let text = String::from_utf8(stdout.to_vec()).expect("UTF-8 output");
+        let report: Value = serde_json::from_str(&text).expect("JSON output");
+        let age = report["source_freshness"]["verified_age_ms"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("no verified_age_ms: {report}"));
+        let field = format!("\"verified_age_ms\":{age}");
+        assert_eq!(text.matches(&field).count(), 1, "{text}");
+        text.replace(&field, "\"verified_age_ms\":_")
+    };
     assert_eq!(
-        run1.stdout, run2.stdout,
+        without_age(&run1.stdout),
+        without_age(&run2.stdout),
         "arch-check JSON output must be deterministic across runs"
     );
 

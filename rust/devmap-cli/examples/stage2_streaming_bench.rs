@@ -20,9 +20,12 @@
 //!     <edit-file-relative> [rounds=3]
 //! ```
 
+#[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 use std::time::Instant;
 
 struct RunOutput {
