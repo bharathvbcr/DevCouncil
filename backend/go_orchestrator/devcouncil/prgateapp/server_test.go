@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1190,4 +1191,152 @@ func TestServerStagedInlineReviewPublishingPhase1AndPhase2(t *testing.T) {
 			t.Fatalf("expected omitted count note in review body, got:\n%s", gh.reviewCalls[0].Body)
 		}
 	})
+}
+
+func makeMergeGroupPayload(t *testing.T, action string, private bool, visibility string) []byte {
+	t.Helper()
+	b, err := json.Marshal(MergeGroupEvent{
+		Action: action,
+		MergeGroup: MergeGroupBody{
+			BaseSHA: testBaseSHA,
+			BaseRef: "refs/heads/main",
+			HeadSHA: testHeadSHA,
+			HeadRef: "refs/heads/gh-readonly-queue/main/pr-42-" + testBaseSHA,
+		},
+		Repository: RepositoryBody{
+			ID:         42,
+			Name:       "widget",
+			FullName:   "acme/widget",
+			Private:    private,
+			Visibility: visibility,
+			CloneURL:   "https://github.com/acme/widget.git",
+			Owner:      AccountOwner{ID: 1001, Login: "acme", Type: "Organization"},
+		},
+		Installation: InstallationRef{ID: 777},
+	})
+	if err != nil {
+		t.Fatalf("marshal merge_group payload: %v", err)
+	}
+	return b
+}
+
+func TestWebhookIgnoresActionsThatRequestNoRun(t *testing.T) {
+	var closed PullRequestEvent
+	if err := json.Unmarshal(makePRPayload(t, false, "public"), &closed); err != nil {
+		t.Fatal(err)
+	}
+	closed.Action = "closed"
+	closedBody, err := json.Marshal(closed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		event string
+		body  []byte
+	}{
+		{"merge_group", makeMergeGroupPayload(t, "destroyed", false, "public")},
+		{"pull_request", closedBody},
+	} {
+		t.Run(tc.event, func(t *testing.T) {
+			gh := &fakeGitHub{}
+			runner := &fakeRunner{report: passingReport()}
+			srv := NewServer(ServerConfig{WebhookSecret: testSecret, GitHub: gh, Runner: runner})
+			defer srv.Shutdown(context.Background())
+
+			rec := postWebhook(srv.Handler(), tc.body, ComputeWebhookSignature(testSecret, tc.body), "delivery-ignored", tc.event)
+			var reply map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil {
+				t.Fatalf("decode reply %q: %v", rec.Body.String(), err)
+			}
+			if rec.Code != http.StatusOK || reply["status"] != "ignored_action" {
+				t.Fatalf("got %d %v, want 200 ignored_action", rec.Code, reply)
+			}
+			waitIdle(t, srv)
+			if gh.tokenCalls != 0 || len(gh.createCalls) != 0 || len(runner.calls) != 0 {
+				t.Fatalf("an ignored action was processed: tokens=%d checks=%d runs=%d", gh.tokenCalls, len(gh.createCalls), len(runner.calls))
+			}
+		})
+	}
+}
+
+func TestMergeGroupEntitlement(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		private         bool
+		visibility      string
+		wantEntitlement int
+		wantQueries     int
+		wantRuns        int
+		wantConclusion  string
+	}{
+		// The checker denies everything, so a public run also shows it was not asked.
+		{"public runs without consulting the relay", false, "public", 0, 1, 1, "success"},
+		{"denied private repository stops first", true, "private", 1, 0, 0, "action_required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gh := &fakeGitHub{}
+			ent := &fakeEntitlement{result: EntitlementResult{TierRequired: true, ReasonCode: "feature_required"}}
+			runner := &fakeRunner{report: passingReport()}
+			srv := NewServer(ServerConfig{WebhookSecret: testSecret, GitHub: gh, Entitlements: ent, Runner: runner})
+			defer srv.Shutdown(context.Background())
+
+			body := makeMergeGroupPayload(t, "checks_requested", tc.private, tc.visibility)
+			rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "delivery-mg-entitlement", "merge_group")
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+			}
+			waitIdle(t, srv)
+
+			if len(ent.calls) != tc.wantEntitlement || gh.graphqlCalls != tc.wantQueries || len(runner.calls) != tc.wantRuns {
+				t.Fatalf("entitlement=%d sibling queries=%d runs=%d, want %d/%d/%d",
+					len(ent.calls), gh.graphqlCalls, len(runner.calls), tc.wantEntitlement, tc.wantQueries, tc.wantRuns)
+			}
+			if tc.wantEntitlement == 1 && (ent.calls[0].HeadSHA != testHeadSHA || ent.calls[0].RepositoryVisibility != "private") {
+				t.Fatalf("unexpected entitlement request: %+v", ent.calls[0])
+			}
+			finals := gh.finalCheckRuns()
+			if len(finals) != 1 || finals[0].Name != CheckRunName || finals[0].HeadSHA != testHeadSHA || finals[0].Conclusion != tc.wantConclusion {
+				t.Fatalf("final check runs = %+v, want one %s concluding %s", finals, CheckRunName, tc.wantConclusion)
+			}
+		})
+	}
+}
+
+// TestSiblingQueryFailureFailsDedup drives the degraded reason from the GitHub
+// error itself. The runner passes, so only that error can fail the dedup check.
+func TestSiblingQueryFailureFailsDedup(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		queryErr       error
+		wantDegraded   []string
+		wantConclusion string
+	}{
+		{"query fails", errors.New("github 503"), []string{"list_open_prs_failed"}, "failure"},
+		{"query succeeds", nil, nil, "success"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gh := &fakeGitHub{openPRsErr: tc.queryErr}
+			runner := &fakeRunner{report: passingReport()}
+			srv := NewServer(ServerConfig{WebhookSecret: testSecret, GitHub: gh, Runner: runner})
+			defer srv.Shutdown(context.Background())
+
+			body := makeMergeGroupPayload(t, "checks_requested", false, "public")
+			rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "delivery-mg-siblings", "merge_group")
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+			}
+			waitIdle(t, srv)
+
+			if len(runner.calls) != 1 || !slices.Equal(runner.calls[0].DedupDegraded, tc.wantDegraded) {
+				t.Fatalf("runner calls = %+v, want one with DedupDegraded %v", runner.calls, tc.wantDegraded)
+			}
+			dedup, ok := gh.allCompletedCheckRuns()[DedupCheckRunName]
+			if !ok || dedup.Conclusion != tc.wantConclusion {
+				t.Fatalf("%s: ok=%v conclusion=%q, want %q", DedupCheckRunName, ok, dedup.Conclusion, tc.wantConclusion)
+			}
+			if gate := gh.allCompletedCheckRuns()[CheckRunName]; gate.Conclusion != "success" {
+				t.Fatalf("%s concluded %q; a sibling query error must only fail dedup", CheckRunName, gate.Conclusion)
+			}
+		})
+	}
 }
