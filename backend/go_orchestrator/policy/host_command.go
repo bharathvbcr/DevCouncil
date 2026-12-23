@@ -83,8 +83,9 @@ var hostShapes = []hostShape{
 	// Every entry at once, for every worktree. The line names the newest entry
 	// the host saw, and git deletes nothing when another one is on top by then.
 	// Asking first and keeping a copy are the host's to do: the line says
-	// nothing about either.
-	{"stash clear", "update-ref -d refs/stash <existing-oid>", dc.OpDelete},
+	// nothing about either. Without --no-deref git deletes the branch behind a
+	// refs/stash that is a symbolic ref.
+	{"stash clear", "update-ref --no-deref -d refs/stash <existing-oid>", dc.OpDelete},
 	// Puts a saved entry on the list and changes no other. Git takes a merge or
 	// an annotated tag for an entry as well, and an id does not say which it is:
 	// a host names only commits it finds in its own copy.

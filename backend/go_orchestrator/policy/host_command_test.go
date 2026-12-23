@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -126,8 +127,8 @@ func TestHostShapes(t *testing.T) {
 		{"stash", []string{"stash", "apply", "--index", hostOID}},
 		{"stash", []string{"stash", "pop", "stash@{0}"}},
 		{"stash", []string{"stash", "drop", "stash@{12}"}},
-		{"stash clear", []string{"update-ref", "-d", "refs/stash", hostOID}},
-		{"stash clear", []string{"update-ref", "-d", "refs/stash", strings.Repeat("a", 64)}},
+		{"stash clear", []string{"update-ref", "--no-deref", "-d", "refs/stash", hostOID}},
+		{"stash clear", []string{"update-ref", "--no-deref", "-d", "refs/stash", strings.Repeat("a", 64)}},
 		{"stash store", []string{"stash", "store", "-m", "On main: it's $(half) done", hostOID}},
 		{"stash store", []string{"stash", "store", "-m", "--quiet", hostOID}},
 		{"stash store", []string{"stash", "store", "-m", "", strings.Repeat("a", 64)}},
@@ -263,34 +264,36 @@ func TestHostShapesRefuseTheirNeighbours(t *testing.T) {
 		{"worktree", "repair", outside, "relative/path"},
 		{"worktree", "rep"},
 		{"worktree", "prune"},
-		{"update-ref", "-d", "refs/stash"},
-		{"update-ref", "-d", "refs/stash", ""},
-		{"update-ref", "-d", "refs/stash", strings.Repeat("0", 40)},
-		{"update-ref", "-d", "refs/stash", strings.Repeat("0", 64)},
-		{"update-ref", "-d", "refs/stash", hostOID[:12]},
-		{"update-ref", "-d", "refs/stash", hostOID[:39]},
-		{"update-ref", "-d", "refs/stash", hostOID + "0"},
-		{"update-ref", "-d", "refs/stash", strings.Repeat("A", 40)},
-		{"update-ref", "-d", "refs/stash", hostOID + "^1"},
-		{"update-ref", "-d", "refs/stash", " " + hostOID},
-		{"update-ref", "-d", "refs/stash", "stash@{0}"},
-		{"update-ref", "-d", "refs/stash", "refs/stash"},
-		{"update-ref", "-d", "refs/stash", "HEAD"},
-		{"update-ref", "-d", "refs/stash", hostOID, hostOID},
-		{"update-ref", "-d", "refs/stash", "--", hostOID},
-		{"update-ref", "-d", "--", "refs/stash", hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/stash"},
+		{"update-ref", "--no-deref", "-d", "refs/stash", ""},
+		{"update-ref", "--no-deref", "-d", "refs/stash", strings.Repeat("0", 40)},
+		{"update-ref", "--no-deref", "-d", "refs/stash", strings.Repeat("0", 64)},
+		{"update-ref", "--no-deref", "-d", "refs/stash", hostOID[:12]},
+		{"update-ref", "--no-deref", "-d", "refs/stash", hostOID[:39]},
+		{"update-ref", "--no-deref", "-d", "refs/stash", hostOID + "0"},
+		{"update-ref", "--no-deref", "-d", "refs/stash", strings.Repeat("A", 40)},
+		{"update-ref", "--no-deref", "-d", "refs/stash", hostOID + "^1"},
+		{"update-ref", "--no-deref", "-d", "refs/stash", " " + hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/stash", "stash@{0}"},
+		{"update-ref", "--no-deref", "-d", "refs/stash", "refs/stash"},
+		{"update-ref", "--no-deref", "-d", "refs/stash", "HEAD"},
+		{"update-ref", "--no-deref", "-d", "refs/stash", hostOID, hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/stash", "--", hostOID},
+		{"update-ref", "--no-deref", "-d", "--", "refs/stash", hostOID},
 		{"update-ref", "-d", "--no-deref", "refs/stash", hostOID},
-		{"update-ref", "--no-deref", "-d", "refs/stash", hostOID},
-		{"update-ref", "-d", "-m", "x", "refs/stash", hostOID},
-		{"update-ref", "-d", "stash", hostOID},
-		{"update-ref", "-d", "refs/Stash", hostOID},
-		{"update-ref", "-d", "refs/stash/x", hostOID},
-		{"update-ref", "-d", "refs//stash", hostOID},
-		{"update-ref", "-d", "refs/heads/main", hostOID},
-		{"update-ref", "-d", "refs/heads/stash", hostOID},
-		{"update-ref", "-d", "refs/tags/v1", hostOID},
-		{"update-ref", "-d", "refs/remotes/origin/main", hostOID},
-		{"update-ref", "-d", "HEAD", hostOID},
+		{"update-ref", "-d", "refs/stash", hostOID},
+		{"update-ref", "--no-deref", "--no-deref", "-d", "refs/stash", hostOID},
+		{"update-ref", "--deref", "-d", "refs/stash", hostOID},
+		{"update-ref", "--no-deref", "-d", "-m", "x", "refs/stash", hostOID},
+		{"update-ref", "--no-deref", "-d", "stash", hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/Stash", hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/stash/x", hostOID},
+		{"update-ref", "--no-deref", "-d", "refs//stash", hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/heads/main", hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/heads/stash", hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/tags/v1", hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/remotes/origin/main", hostOID},
+		{"update-ref", "--no-deref", "-d", "HEAD", hostOID},
 		{"update-ref", "-D", "refs/stash", hostOID},
 		{"update-ref", "refs/stash", strings.Repeat("0", 40), hostOID},
 		{"stash", "clear"},
@@ -529,10 +532,10 @@ func TestHostShapesRefuseTheirNeighbours(t *testing.T) {
 		{"--git-dir", outside, "worktree", "repair"},
 		{"--work-tree=x", "worktree", "move", outside, outside + "2"},
 		{"--no-pager", "stash", "clear"},
-		{"-c", "core.fsync=reference", "update-ref", "-d", "refs/stash", hostOID},
-		{"-C", outside, "update-ref", "-d", "refs/stash", hostOID},
-		{"--git-dir=x", "update-ref", "-d", "refs/stash", hostOID},
-		{"--no-pager", "update-ref", "-d", "refs/stash", hostOID},
+		{"-c", "core.fsync=reference", "update-ref", "--no-deref", "-d", "refs/stash", hostOID},
+		{"-C", outside, "update-ref", "--no-deref", "-d", "refs/stash", hostOID},
+		{"--git-dir=x", "update-ref", "--no-deref", "-d", "refs/stash", hostOID},
+		{"--no-pager", "update-ref", "--no-deref", "-d", "refs/stash", hostOID},
 		{"-c", "core.hooksPath=/dev/null", "stash", "store", "-m", "x", hostOID},
 		{"-C", outside, "stash", "store", "-m", "x", hostOID},
 		{"--git-dir=x", "stash", "store", "-m", "x", hostOID},
@@ -554,7 +557,7 @@ func TestHostShapesRefuseTheirNeighbours(t *testing.T) {
 		{"env", "git", "stash", "create"}, {"GIT_DIR=x", "git", "stash", "create"}, {"Git", "stash", "create"},
 		{"GIT_DIR=x", "git", "stash", "clear"}, {"GIT_COMMON_DIR=x", "git", "worktree", "repair"}, {"env", "GIT_DIR=x", "git", "stash", "clear"},
 		{"/usr/bin/git", "stash", "clear"}, {"git.exe", "stash", "clear"}, {"sh", "-c", "git stash clear"},
-		{"GIT_DIR=x", "git", "update-ref", "-d", "refs/stash", hostOID}, {"git.exe", "update-ref", "-d", "refs/stash", hostOID},
+		{"GIT_DIR=x", "git", "update-ref", "--no-deref", "-d", "refs/stash", hostOID}, {"git.exe", "update-ref", "--no-deref", "-d", "refs/stash", hostOID},
 		{"GIT_DIR=x", "git", "stash", "store", "-m", "x", hostOID}, {"env", "git", "stash", "store", "-m", "x", hostOID},
 		{"/usr/bin/git", "stash", "store", "-m", "x", hostOID}, {"git.exe", "stash", "store", "-m", "x", hostOID}} {
 		if shape, _, ok := matchHostCommand(argv); ok {
@@ -903,12 +906,37 @@ func TestWaylodesRenderingOfAwkwardWordsReadsBackAsTheSameWords(t *testing.T) {
 	}
 }
 
+// What clears the stash list deletes refs/stash itself. The branch stays that a
+// refs/stash may point at as a symbolic ref.
+func TestClearingTheStashListLeavesABranchBehindIt(t *testing.T) {
+	r := newVerifyRepo(t)
+	gitIn(t, r.main, "branch", "keep")
+	keep, list := filepath.Join(r.main, ".git", "refs", "heads", "keep"), filepath.Join(r.main, ".git", "refs", "stash")
+	id, err := os.ReadFile(keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := strings.TrimSpace(string(id))
+	gitIn(t, r.main, "symbolic-ref", "refs/stash", "refs/heads/keep")
+	clearing := []string{"update-ref", "--no-deref", "-d", "refs/stash", head}
+	if shape, _, ok := matchHostCommand(append([]string{"git"}, clearing...)); !ok || shape != "stash clear" {
+		t.Fatalf("%q is not the line a host may ask for: %q", clearing, shape)
+	}
+	gitIn(t, r.main, clearing...)
+	if now, err := os.ReadFile(keep); err != nil || !slices.Equal(now, id) {
+		t.Errorf("the branch behind the list is %q now, was %q: %v", now, id, err)
+	}
+	if _, err := os.Lstat(list); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("refs/stash is still there: %v", err)
+	}
+}
+
 // Each of these is believed only as the line it is, on its own.
 func TestALineAroundAMarkedCommandIsNotThatCommand(t *testing.T) {
 	r := newVerifyRepo(t)
 	gate := CommandGate{HardRules: true, Root: r.main}
 	for _, argv := range [][]string{
-		{"git", "update-ref", "-d", "refs/stash", hostOID},
+		{"git", "update-ref", "--no-deref", "-d", "refs/stash", hostOID},
 		{"git", "stash", "store", "-m", "x", hostOID},
 		{"git", "worktree", "repair"},
 		{"git", "worktree", "move", r.linked, r.linked + "2"},
