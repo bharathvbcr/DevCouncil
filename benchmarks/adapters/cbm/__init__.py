@@ -75,13 +75,18 @@ class CbmPlugin(PeerAdapterPlugin):
         )
 
     def callers_command(self, ctx: PeerContext, symbol: str) -> CommandSpec:
+        return self.impact_command(ctx, symbol, depth=1)
+
+    def impact_command(
+        self, ctx: PeerContext, symbol: str, *, depth: int = 3
+    ) -> CommandSpec:
         return CommandSpec(
             argv=[
                 ctx.binary, "cli", "trace_call_path",
                 "--project", ctx.project,
                 "--function-name", symbol,
                 "--direction", "inbound",
-                "--depth", "1",
+                "--depth", str(max(1, int(depth))),
                 "--format", "json",
             ],
             cwd=ctx.root,

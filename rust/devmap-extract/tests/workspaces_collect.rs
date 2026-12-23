@@ -1,4 +1,4 @@
-//! npm / yarn / bun workspaces are collected beside source, and what could not
+//! npm / yarn / bun / pnpm workspaces are collected beside source, and what could not
 //! be turned into a mapping is a recorded gap, never silence.
 
 use std::fs;
@@ -114,5 +114,77 @@ fn a_package_json_without_workspaces_maps_nothing_and_is_no_gap() {
     let dir = tree(&[("package.json", r#"{"name":"lone"}"#)]);
     let manifests = collect_project_manifests(dir.path()).unwrap();
     assert!(manifests.ts_workspaces.is_empty());
+    assert!(manifests.refusals.is_empty(), "{:?}", manifests.refusals);
+}
+
+#[test]
+fn a_pnpm_workspace_file_links_members_without_a_workspaces_field() {
+    let dir = tree(&[
+        ("package.json", r#"{"private":true}"#),
+        (
+            "pnpm-workspace.yaml",
+            "packages:\n  - 'packages/*'\n  - '!packages/skip'\n  - gone/*\nlinkWorkspacePackages: true\n",
+        ),
+        ("packages/shared/package.json", r#"{"name":"@acme/shared"}"#),
+        ("packages/skip/package.json", r#"{"name":"@acme/skip"}"#),
+        ("tools/package.json", r#"{"name":"@acme/tools"}"#),
+    ]);
+    let manifests = collect_project_manifests(dir.path()).unwrap();
+    let linked: Vec<_> = manifests
+        .ts_workspaces
+        .iter()
+        .map(|package| (package.name.as_str(), package.dir.as_str()))
+        .collect();
+    assert_eq!(linked, [("@acme/shared", "packages/shared")]);
+    let why = reasons(&manifests, "pnpm-workspace.yaml");
+    assert!(why.len() == 1 && why[0].contains("gone/*"), "{why:?}");
+}
+
+#[test]
+fn a_member_both_files_name_is_linked_once_and_a_broken_pnpm_list_is_a_gap() {
+    let both = tree(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("pnpm-workspace.yaml", "packages: ['packages/*']\n"),
+        ("packages/a/package.json", r#"{"name":"a"}"#),
+    ]);
+    let manifests = collect_project_manifests(both.path()).unwrap();
+    assert_eq!(manifests.ts_workspaces.len(), 1);
+    assert!(manifests.refusals.is_empty(), "{:?}", manifests.refusals);
+
+    let broken = tree(&[
+        ("pnpm-workspace.yaml", "packages: ['packages/*',\n  'b']\n"),
+        ("packages/a/package.json", r#"{"name":"a"}"#),
+    ]);
+    let manifests = collect_project_manifests(broken.path()).unwrap();
+    assert!(manifests.ts_workspaces.is_empty());
+    assert_eq!(reasons(&manifests, "pnpm-workspace.yaml").len(), 1);
+
+    // pnpm keeps settings here too: no `packages:` key is no members, not a gap.
+    let settings = tree(&[("pnpm-workspace.yaml", "onlyBuiltDependencies: [esbuild]\n")]);
+    let manifests = collect_project_manifests(settings.path()).unwrap();
+    assert!(manifests.refusals.is_empty(), "{:?}", manifests.refusals);
+}
+
+/// zod ignores `**/package.json` under its own package, because its build
+/// writes stubs there, and commits the real one past the rule.
+#[test]
+fn a_member_manifest_an_ignore_rule_hides_is_still_linked() {
+    let dir = tree(&[
+        ("pnpm-workspace.yaml", "packages:\n  - packages/*\n"),
+        ("packages/zod/.gitignore", "**/package.json\n"),
+        ("packages/zod/package.json", r#"{"name":"zod"}"#),
+        ("packages/zod/v4/package.json", r#"{"name":"stub"}"#),
+        (".gitignore", "packages/built\n"),
+        ("packages/built/package.json", r#"{"name":"built"}"#),
+    ]);
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    let manifests = collect_project_manifests(dir.path()).unwrap();
+    let names: Vec<_> = manifests
+        .ts_workspaces
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
+    // The ignored directory `built` holds no indexed source, so it stays out.
+    assert_eq!(names, ["zod"]);
     assert!(manifests.refusals.is_empty(), "{:?}", manifests.refusals);
 }

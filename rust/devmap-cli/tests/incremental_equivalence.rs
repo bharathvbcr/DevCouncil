@@ -3320,6 +3320,8 @@ fn warm_daemon_incremental_build_matches_cold_full_across_all_query_methods() {
         ]);
         cmd.args(extra);
         cmd.env("DEVMAP_IPC_PATH", &sock);
+        // The default 12 ms probe reads a slow runner's live daemon as wedged.
+        cmd.env("DEVMAP_DAEMON_PROBE_TIMEOUT_MS", "10000");
         let out = cmd.output().expect("warm devmap build");
         assert!(
             out.status.success(),
@@ -3638,6 +3640,7 @@ fn default_daemon_rejects_ipc_build_and_cli_falls_back_locally() {
             "never",
         ])
         .env("DEVMAP_IPC_PATH", &sock)
+        .env("DEVMAP_DAEMON_PROBE_TIMEOUT_MS", "10000")
         .output()
         .expect("run devmap build");
     assert!(

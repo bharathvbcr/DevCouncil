@@ -1150,4 +1150,13 @@ describe("check:workflows adversarial pins", () => {
     }
     assert.ok(checked > 0, "pr-gate-post.yml fixes GOTOOLCHAIN=local for the whole workflow");
   });
+
+  it("no workflow rebuilds PATH from the env context, which does not hold the runner's PATH", () => {
+    const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
+    const files = workflowFiles(dir);
+    assert.ok(files.length > 0);
+    for (const name of files) {
+      assert.doesNotMatch(readFileSync(path.join(dir, name), "utf8"), /\$\{\{\s*env\.PATH\s*\}\}/, name);
+    }
+  });
 });
