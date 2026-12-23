@@ -45,6 +45,12 @@ func (g FileGate) EvaluateHostPath(path HostPath, task *dc.Task) (d Decision) {
 	if path.Role == HostPathTree {
 		return g.evaluateHostTree(path, task, taskID)
 	}
+	if path.Role == HostPathRepairRoot {
+		if why := path.request.rootRepairRefusal(); why != "" {
+			return refuse(RuleRestrictedPath, why)
+		}
+		return g.noteHardRules(allow("The folder the repair runs in is this repository's.", path.Path, taskID))
+	}
 	if path.Role == HostPathRecordedWorktrees {
 		return g.evaluateRecordedWorktrees(path, task, taskID)
 	}
