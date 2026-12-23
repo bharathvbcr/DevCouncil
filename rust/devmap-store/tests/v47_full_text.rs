@@ -330,7 +330,7 @@ fn definitions_that_tie_are_listed_in_source_order_every_time() {
     extraction.source_code = Some(text.to_string());
     let extractions = vec![extraction];
     let dir = temp_dir("ties");
-    let store = Store::open(&dir.join("devmap.sqlite")).unwrap();
+    let store = Store::open(dir.join("devmap.sqlite")).unwrap();
     save(&store, &extractions);
 
     let scope: HashSet<String> = ["src/lease.py".to_string()].into();

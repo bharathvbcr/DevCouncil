@@ -625,19 +625,22 @@ fn the_store_s_readers_return_the_names_the_writer_was_given() {
     // `whole` is an identifier written by `standalone`; `caf\u{e9}` is not one.
     assert_eq!(
         store
-            .writes_identifier_literal_in(generation, &["standalone"])
+            .writes_identifier_literal_in(generation, &[("standalone", "pkg/hub.py")])
             .unwrap(),
         Some(true)
     );
     assert_eq!(
         store
-            .writes_identifier_literal_in(generation, &["pkg/hub.py::\u{4e2d}\u{6587}.na\u{ef}ve"])
+            .writes_identifier_literal_in(
+                generation,
+                &[("pkg/hub.py::\u{4e2d}\u{6587}.na\u{ef}ve", "pkg/hub.py")]
+            )
             .unwrap(),
         Some(false)
     );
     assert_eq!(
         store
-            .writes_identifier_literal_in(generation, &["no such symbol"])
+            .writes_identifier_literal_in(generation, &[("no such symbol", "pkg/hub.py")])
             .unwrap(),
         Some(false)
     );
