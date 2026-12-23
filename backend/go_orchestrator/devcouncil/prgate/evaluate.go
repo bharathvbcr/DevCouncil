@@ -180,57 +180,10 @@ func Evaluate(in EvalInput) Report {
 	}
 	blastQ := QualifyBlastWithPolicyAndMap(in.Blast, in.BlastErr, in.HeadSHA, blastPolicy, in.RepoMap)
 
-	// Build per-file and per-symbol line lookup from diff hunks and blast seeds
-	// so structural, collision, preview, shape, and merge-tree findings always
-	// carry a positive Line value in JSON output.
-	fileChangedLines := make(map[string]int, len(in.Range.FirstChangedLines))
-	for p, ln := range in.Range.FirstChangedLines {
-		if ln > 0 {
-			if np := NormalizeRepoPath(p); np != "" {
-				fileChangedLines[np] = ln
-			}
-		}
-	}
-	symbolSeedLines := make(map[string]int)
-	if in.Blast != nil {
-		for _, seed := range in.Blast.Seeds {
-			if seed.StartLine <= 0 {
-				continue
-			}
-			np := NormalizeRepoPath(seed.FilePath)
-			if np == "" {
-				continue
-			}
-			if _, exists := fileChangedLines[np]; !exists {
-				fileChangedLines[np] = seed.StartLine
-			}
-			if seed.QualifiedName != "" {
-				key := np + "::" + seed.QualifiedName
-				if _, exists := symbolSeedLines[key]; !exists {
-					symbolSeedLines[key] = seed.StartLine
-				}
-			}
-		}
-	}
-	resolveFindingLine := func(path, symbol string) int {
-		np := NormalizeRepoPath(path)
-		if np != "" && symbol != "" {
-			if ln := symbolSeedLines[np+"::"+symbol]; ln > 0 {
-				return ln
-			}
-		}
-		if np != "" {
-			if ln := fileChangedLines[np]; ln > 0 {
-				return ln
-			}
-		}
-		return 1
-	}
-
 	var structEval verify.StructuralEvalResult
 	hasStructuralDiagnostics := in.Diagnostics != nil || in.DiagnosticsErr != nil
 	if hasStructuralDiagnostics {
-		structEval = verify.EvaluateStructuralDiagnosticsWithLines("", in.Diagnostics, in.DiagnosticsErr, in.Range.ChangedFiles, mode, fileChangedLines)
+		structEval = verify.EvaluateStructuralDiagnostics("", in.Diagnostics, in.DiagnosticsErr, in.Range.ChangedFiles, mode)
 	}
 
 	allGaps := make([]verify.Gap, 0, len(in.Range.Gaps)+len(structEval.Gaps))
@@ -294,9 +247,6 @@ func Evaluate(in EvalInput) Report {
 			if g.Line != nil {
 				line = *g.Line
 			}
-			if line <= 0 {
-				line = resolveFindingLine(path, "")
-			}
 			// Structural findings default to advisory mode in PR gate and always
 			// use privacy-safe FixedGapMessage text and redacted paths.
 			item := FindingItem{
@@ -329,7 +279,6 @@ func Evaluate(in EvalInput) Report {
 				Blocking:   blocking,
 				HardSafety: false,
 				Path:       redactedPath,
-				Line:       resolveFindingLine(c.Path, ""),
 				Message:    FixedGapMessage(GapTypeSymbolCollision),
 			}
 			findings = append(findings, item)
@@ -533,7 +482,6 @@ func Evaluate(in EvalInput) Report {
 				Severity: "high",
 				Blocking: blockingBreaking,
 				Path:     redactedPath,
-				Line:     resolveFindingLine(path, sym.QualifiedName),
 				Message:  FixedGapMessage(gapType),
 			}
 			findings = append(findings, item)
@@ -600,17 +548,12 @@ func Evaluate(in EvalInput) Report {
 		}
 		sort.Strings(mismatchKeys)
 		shapeMismatchCount = len(mismatchKeys)
-		defaultShapePath := ""
-		if len(in.Range.ChangedFiles) > 0 {
-			defaultShapePath = in.Range.ChangedFiles[0]
-		}
 		for i := range mismatchKeys {
 			item := FindingItem{
 				ID:       fmt.Sprintf("api_shape_mismatch_%d", i+1),
 				GapType:  "api_shape_mismatch",
 				Severity: "high",
 				Blocking: blockingBreaking,
-				Line:     resolveFindingLine(defaultShapePath, ""),
 				Message:  FixedGapMessage("api_shape_mismatch"),
 			}
 			findings = append(findings, item)
@@ -653,7 +596,6 @@ func Evaluate(in EvalInput) Report {
 					Severity: "error",
 					Blocking: mode == "enforce",
 					Path:     redactSecretPath(p),
-					Line:     resolveFindingLine(p, ""),
 					Message:  FixedGapMessage("merge_tree_conflict"),
 				}
 				findings = append(findings, item)

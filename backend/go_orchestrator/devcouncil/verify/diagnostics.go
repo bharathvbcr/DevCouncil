@@ -78,46 +78,11 @@ func EvaluateStructuralDiagnostics(
 	scopePaths []string,
 	gateMode string,
 ) StructuralEvalResult {
-	return EvaluateStructuralDiagnosticsWithLines(taskID, diag, diagErr, scopePaths, gateMode, nil)
-}
-
-// EvaluateStructuralDiagnosticsWithLines is like EvaluateStructuralDiagnostics
-// but also accepts a per-file map of first changed diff lines so structural
-// findings without a symbol declaration line still emit a positive Line number.
-func EvaluateStructuralDiagnosticsWithLines(
-	taskID string,
-	diag *devmap.Diagnostics,
-	diagErr error,
-	scopePaths []string,
-	gateMode string,
-	firstChangedLines map[string]int,
-) StructuralEvalResult {
 	mode := strings.ToLower(strings.TrimSpace(gateMode))
 	if mode == "off" {
 		return StructuralEvalResult{}
 	}
 	enforce := mode == "enforce"
-
-	normChangedLines := make(map[string]int, len(firstChangedLines))
-	for p, ln := range firstChangedLines {
-		if ln > 0 {
-			if np := normalizeSlashPath(p); np != "" {
-				normChangedLines[np] = ln
-			}
-		}
-	}
-	resolveLine := func(p string, preferred int) *int {
-		if preferred > 0 {
-			l := preferred
-			return &l
-		}
-		if ln := normChangedLines[normalizeSlashPath(p)]; ln > 0 {
-			l := ln
-			return &l
-		}
-		l := 1
-		return &l
-	}
 
 	scopeSet := normalizeScopePaths(scopePaths)
 	out := StructuralEvalResult{
@@ -226,18 +191,6 @@ func EvaluateStructuralDiagnosticsWithLines(
 		addDegraded(DegradedDiagnosticsGraphIntelIncomplete, strings.Join(parts, "; "))
 	}
 
-	// Index dead symbol declaration lines by file::symbol so stranded clusters
-	// can anchor to a member's declaration line when available.
-	deadSymbolLines := make(map[string]int, len(diag.Dead.Items))
-	for _, sym := range diag.Dead.Items {
-		if sym.Evidence != nil && sym.Evidence.FirstLine != nil && *sym.Evidence.FirstLine > 0 {
-			key := normalizeSlashPath(sym.FilePath) + "::" + sym.Name
-			if _, exists := deadSymbolLines[key]; !exists {
-				deadSymbolLines[key] = *sym.Evidence.FirstLine
-			}
-		}
-	}
-
 	// 1. Unwired files -> unwired_file
 	unwiredPaths := append([]string(nil), diag.Unwired.Paths...)
 	sort.Strings(unwiredPaths)
@@ -256,7 +209,6 @@ func EvaluateStructuralDiagnosticsWithLines(
 			RecommendedFix: "Import or register " + p + " from its intended non-test caller, or verify whether it should be an entry point.",
 			Blocking:       enforce,
 			File:           filePtr(p),
-			Line:           resolveLine(p, 0),
 		})
 	}
 
@@ -279,9 +231,10 @@ func EvaluateStructuralDiagnosticsWithLines(
 		if sym.ExemptionReason != nil && *sym.ExemptionReason != "" {
 			evidence = append(evidence, "note:"+*sym.ExemptionReason)
 		}
-		preferredLine := 0
+		var linePtr *int
 		if sym.Evidence != nil && sym.Evidence.FirstLine != nil && *sym.Evidence.FirstLine > 0 {
-			preferredLine = *sym.Evidence.FirstLine
+			l := *sym.Evidence.FirstLine
+			linePtr = &l
 		}
 		out.Gaps = append(out.Gaps, Gap{
 			ID:             StableGapID(taskID, "DEAD-"+sym.FilePath+"::"+sym.Name),
@@ -293,26 +246,20 @@ func EvaluateStructuralDiagnosticsWithLines(
 			RecommendedFix: fmt.Sprintf("Call or register %s from the code that needs it, or review whether it is intentionally unused.", sym.Name),
 			Blocking:       enforce && confident,
 			File:           filePtr(sym.FilePath),
-			Line:           resolveLine(sym.FilePath, preferredLine),
+			Line:           linePtr,
 		})
 	}
 
 	// 3. Abandoned dead clusters -> stranded_code
 	for _, cluster := range diag.Dead.DeadClusters {
 		matchedFile := ""
-		matchedLine := 0
 		for _, member := range cluster.Members {
 			file := member
-			symName := ""
 			if idx := strings.Index(member, "::"); idx >= 0 {
 				file = member[:idx]
-				symName = member[idx+2:]
 			}
 			if inScope(file) {
 				matchedFile = file
-				if symName != "" {
-					matchedLine = deadSymbolLines[normalizeSlashPath(file)+"::"+symName]
-				}
 				break
 			}
 		}
@@ -343,18 +290,15 @@ func EvaluateStructuralDiagnosticsWithLines(
 			RecommendedFix: "Restore the import or call that keeps this component reachable, or review whether the stranded component is intentionally unused.",
 			Blocking:       enforce && confident,
 			File:           filePtr(matchedFile),
-			Line:           resolveLine(matchedFile, matchedLine),
 		})
 	}
 
 	// 4. Duplicate bodies -> duplicate_code (advisory)
 	for _, group := range diag.Clones.Groups.Items {
 		matchedFile := ""
-		matchedSpanStart := 0
 		for _, member := range group.Members {
 			if inScope(member.FilePath) {
 				matchedFile = member.FilePath
-				matchedSpanStart = member.SpanStart
 				break
 			}
 		}
@@ -378,7 +322,6 @@ func EvaluateStructuralDiagnosticsWithLines(
 			RecommendedFix: "Extract shared logic or consolidate duplicated symbol bodies in " + matchedFile + ", or document why duplication is intentional.",
 			Blocking:       false,
 			File:           filePtr(matchedFile),
-			Line:           resolveLine(matchedFile, matchedSpanStart),
 		})
 	}
 
@@ -405,7 +348,6 @@ func EvaluateStructuralDiagnosticsWithLines(
 			RecommendedFix: "Break the circular import involving " + matchedFile + " by extracting shared types or inverting a dependency.",
 			Blocking:       false,
 			File:           filePtr(matchedFile),
-			Line:           resolveLine(matchedFile, 0),
 		})
 	}
 	for _, node := range gi.GodNodes {
@@ -423,7 +365,6 @@ func EvaluateStructuralDiagnosticsWithLines(
 			RecommendedFix: "Review coupling around " + node.Path + " and consider decomposing responsibilities.",
 			Blocking:       false,
 			File:           filePtr(node.Path),
-			Line:           resolveLine(node.Path, 0),
 		})
 	}
 	for _, spot := range gi.Hotspots {
@@ -441,7 +382,6 @@ func EvaluateStructuralDiagnosticsWithLines(
 			RecommendedFix: "Review high-churn, high-fan-in coupling in " + spot.Path + " and add targeted tests or narrow interfaces.",
 			Blocking:       false,
 			File:           filePtr(spot.Path),
-			Line:           resolveLine(spot.Path, 0),
 		})
 	}
 
