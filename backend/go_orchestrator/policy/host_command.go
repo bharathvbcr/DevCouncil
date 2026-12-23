@@ -46,6 +46,9 @@ var hostShapes = []hostShape{
 	{"worktree lock", "worktree lock [ --reason <text> ] <worktree>", dc.OpWrite},
 	{"worktree unlock", "worktree unlock <worktree>", dc.OpWrite},
 	{"worktree prune", "worktree prune --expire now", dc.OpWrite},
+	// Without --force git moves no locked worktree and none with submodules.
+	{"worktree move", "worktree move <moved-worktree> <move-target>", dc.OpWrite},
+	{worktreeRepairShape, "worktree repair [ <repaired-worktree>... ]", dc.OpWrite},
 	{"sparse checkout", "sparse-checkout init --cone", dc.OpWrite},
 	{"sparse checkout", "sparse-checkout set --cone -- <directory>...", dc.OpWrite},
 
@@ -76,6 +79,9 @@ var hostShapes = []hostShape{
 	{"stash", "stash push [ -u ] [ --keep-index ] [ -m <text> ] [ -- :(literal)<file>... ]", dc.OpWrite},
 	{"stash", "stash apply [ --index ] <oid>", dc.OpWrite},
 	{"stash", "stash { pop | drop } <stash-entry>", dc.OpWrite},
+	// Every entry at once, for every worktree. Asking first and keeping a copy
+	// are the host's to do: the line says nothing about either.
+	{"stash clear", "stash clear", dc.OpDelete},
 	{"bisect reset", "bisect reset", dc.OpWrite},
 	{"mailbox action", "am { --abort | --continue | --skip }", dc.OpWrite},
 
@@ -160,6 +166,15 @@ const (
 	// HostPathTree is a saved tree a checkout is reset to, not a path. The
 	// files that would change are asked about.
 	HostPathTree
+	// HostPathMovedWorktree is a linked worktree that is moved.
+	HostPathMovedWorktree
+	// HostPathMoveTarget is where it is moved to. Nothing may be there yet.
+	HostPathMoveTarget
+	// HostPathRepairedWorktree is a worktree's folder whose record is repaired.
+	HostPathRepairedWorktree
+	// HostPathRecordedWorktrees is the repository itself, for the worktrees a
+	// repair rewrites without being given them.
+	HostPathRecordedWorktrees
 )
 
 // HostPath is a path a host command names.
@@ -207,6 +222,9 @@ func (g CommandGate) EvaluateHostCommand(command string, argv []string, task *dc
 	}
 	if shape == treeRestoreShape {
 		paths = append(paths, HostPath{Path: argv[len(argv)-1], Op: dc.OpWrite, Role: HostPathTree})
+	}
+	if shape == worktreeRepairShape {
+		paths = append(paths, HostPath{Path: g.Root, Op: dc.OpWrite, Role: HostPathRecordedWorktrees})
 	}
 	// Every path is judged, and a hard refusal outranks a soft one that came
 	// first, so a credential late in a long line is reported as itself.
@@ -310,6 +328,9 @@ var hostSlots = map[string]hostSlot{
 	"directory":          {valid: isPathOperand, path: true, role: HostPathDirectory},
 	"new-worktree":       {valid: isWorktreePath, path: true, role: HostPathNewWorktree},
 	"worktree":           {valid: isWorktreePath, path: true, role: HostPathWorktree},
+	"moved-worktree":     {valid: isWorktreePath, path: true, role: HostPathMovedWorktree},
+	"move-target":        {valid: isWorktreePath, path: true, role: HostPathMoveTarget},
+	"repaired-worktree":  {valid: isWorktreePath, path: true, role: HostPathRepairedWorktree},
 }
 
 var (
