@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
@@ -152,12 +153,28 @@ func AppendAutoFixIntentSummary(summary string, intent AutoFixIntent) string {
 	if len(summary) > maxSummary {
 		truncMarker := "\n\n_(truncated)_"
 		if maxSummary > len(truncMarker) {
-			summary = summary[:maxSummary-len(truncMarker)] + truncMarker
+			summary = truncateUTF8(summary, maxSummary-len(truncMarker)) + truncMarker
 		} else {
-			summary = summary[:maxSummary]
+			summary = truncateUTF8(summary, maxSummary)
 		}
 	}
 	return summary + sep + block
+}
+
+// truncateUTF8 returns at most maxBytes of s, backing up so that the cut never
+// lands inside a rune.
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // ParseAutoFixIntentBlock extracts and decodes the structured
