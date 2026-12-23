@@ -248,14 +248,12 @@ fn missing_v43_buckets_fall_back_to_unattributed_sites_naming() {
     ];
     let (db, _store, g) = build_store("fallback", &files, Vec::new());
 
-    // Simulate a pre-v43 generation with no rows in `generation_scoped_attribution_buckets`.
+    // Simulate a pre-v43 generation with no stored buckets.
     {
         let conn = Connection::open(&db).unwrap();
-        conn.execute(
-            "DELETE FROM generation_scoped_attribution_buckets WHERE generation_id = ?1",
-            [g],
-        )
-        .unwrap();
+        conn.execute("DELETE FROM attribution_chunks WHERE valid_from <= ?1", [g])
+            .unwrap();
+        assert!(conn.changes() > 0, "the generation must have had buckets");
     }
 
     // Reopen to ensure no cached bucket index from write time.

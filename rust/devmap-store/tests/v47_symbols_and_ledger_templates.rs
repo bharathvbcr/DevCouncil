@@ -20,6 +20,7 @@ use devmap_store::schema::CURRENT_SCHEMA_VERSION;
 use devmap_store::{GenerationWriteOpts, Store};
 use rusqlite::Connection;
 
+#[allow(dead_code)]
 #[path = "support/v27_shape.rs"]
 mod v27_shape;
 

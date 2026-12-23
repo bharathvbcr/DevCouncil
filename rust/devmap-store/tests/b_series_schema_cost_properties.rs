@@ -49,11 +49,14 @@ fn plan(conn: &Connection, sql: &str) -> Vec<String> {
 /// primary key, v39 the three package boundary tables, keyed the same way,
 /// v41 (#417) the per-generation summary snapshot, v43 the scoped attribution
 /// buckets table, and v44 the four precomputed graph-intelligence summary
-/// tables. The analysis meta row is keyed by `generation_id` too.
+/// tables. The analysis meta row is keyed by `generation_id` too. Since v47 a
+/// generation's dead symbols are a list it points at (`dead_lists`), which
+/// takes the place of the rows it used to hold; what no list names any more is
+/// retired by `v47_generation_copies.rs`'s prune test.
 const PRUNED_PER_GENERATION: [&str; 18] = [
     "generation_analysis_meta",
     "generation_coverage_gaps",
-    "generation_dead_symbols",
+    "dead_lists",
     "generation_edge_snapshots",
     "generation_summary_snapshots",
     "generation_scoped_attribution_buckets",
@@ -90,10 +93,11 @@ const READ_BY_GENERATION: [&str; 10] = [
 /// The statements that retire one payload with the rows derived from it, each of
 /// which must be answered by a search on the payload id (or, for the full-text
 /// index, on the rowid range that payload's symbols occupy).
-const PAYLOAD_RETIREMENT: [&str; 4] = [
+const PAYLOAD_RETIREMENT: [&str; 5] = [
     "DELETE FROM nodes_fts WHERE rowid >= ?1 AND rowid < ?2",
     "DELETE FROM payload_nodes WHERE payload_id = ?1",
     "DELETE FROM literal_sites WHERE payload_id = ?1",
+    "DELETE FROM clone_block_sites WHERE payload_id = ?1",
     "DELETE FROM file_payloads WHERE payload_id = ?1",
 ];
 
@@ -362,10 +366,7 @@ fn b6_the_plan_check_is_not_vacuous() {
     let path = scratch_db("b6-plan-detector");
     drop(Store::open(&path).expect("fresh store"));
     let conn = Connection::open(&path).expect("inspect connection");
-    let unindexed = plan(
-        &conn,
-        "DELETE FROM generation_dead_symbols WHERE symbol_name = ?1",
-    );
+    let unindexed = plan(&conn, "DELETE FROM dead_reports WHERE symbol_name = ?1");
     assert!(
         unindexed.iter().any(|step| step.contains("SCAN")),
         "a delete on an unindexed column must read as a scan, got {unindexed:?}"
@@ -484,9 +485,16 @@ fn b9_no_primary_key_carries_a_column_its_ordinal_already_determines() {
         if key.iter().any(|column| column == "ordinal") {
             // (generation_id, ordinal) already identifies a row; anything more
             // is the redundant column B9 retired (`payload_hash` in the plan).
+            // Since v47 a dead row belongs to a list generations share, so the
+            // list takes the generation's place in the key.
+            let owner = if table == "dead_reports" {
+                "list_id"
+            } else {
+                "generation_id"
+            };
             assert_eq!(
                 key,
-                ["generation_id", "ordinal"],
+                [owner, "ordinal"],
                 "{table} primary key carries a redundant column"
             );
             checked += 1;

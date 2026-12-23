@@ -265,6 +265,11 @@ required-features = ["parse"]
 name = "v47_edges_and_literals"
 required-features = ["parse"]
 
+# v47: dead lists, clone blocks and attribution runs stored once.
+[[test]]
+name = "v47_generation_copies"
+required-features = ["parse"]
+
 [[test]]
 name = "streaming_sidecar_parity"
 required-features = ["parse"]

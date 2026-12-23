@@ -318,8 +318,8 @@ fn a_one_file_edit_writes_one_files_worth_of_rows_to_every_relation() {
     // Copying the generation doubles a relation; one file of 151 is under 1%.
     for (table, rows) in &before {
         let grew = after[table] - rows;
-        // `generation_dead_symbols` is a whole-graph result, written per
-        // generation in full (see `MIGRATION_V27_TO_V28`), and `generations` and
+        // The dead list (`dead_reports`) is a whole-graph result, written in
+        // full whenever it changed (see `MIGRATION_V27_TO_V28`), and `generations` and
         // `build_history` get a row per build by definition. The v36 architecture
         // tables (#295, `MIGRATION_V35_TO_V36`) and v44 precomputed graph
         // intelligence tables (`MIGRATION_V43_TO_V44`) are the same kind of
@@ -332,7 +332,7 @@ fn a_one_file_edit_writes_one_files_worth_of_rows_to_every_relation() {
                 table.as_str(),
                 "generations"
                     | "build_history"
-                    | "generation_dead_symbols"
+                    | "dead_reports"
                     | "generation_layers"
                     | "generation_subsystems"
                     | "generation_file_subsystems"

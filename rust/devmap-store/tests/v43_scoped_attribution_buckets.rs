@@ -3,7 +3,7 @@
 //! - Explained classes never enter `generation_scoped_attribution_buckets`
 //! - Bounded top-`SUMMARY_UNATTRIBUTED_SITES_PER_KEY` sample sites + exact `overflow_count`
 //! - Package-scoped (`package`) vs unpackaged (`lang`) bucketing + `file` bucketing
-//! - Generation pruning deletes `generation_scoped_attribution_buckets` rows
+//! - Generation pruning deletes the stored `attribution_chunks` runs
 //! - Incremental generation updates and `DeltaStore` scoped bucket round-trip / cascade
 
 use devmap_analyze::analyze;
@@ -238,19 +238,38 @@ fn pruning_deletes_old_generation_scoped_attribution_buckets() {
     let conn = Connection::open(&db).unwrap();
     let pruned_rows: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM generation_scoped_attribution_buckets WHERE generation_id = ?1",
+            "SELECT COALESCE(SUM(bucket_count), 0) FROM attribution_chunks
+              WHERE valid_from <= ?1 AND (valid_to IS NULL OR valid_to > ?1)
+                AND EXISTS (SELECT 1 FROM generations WHERE id = ?1)",
             [pruned],
             |r| r.get(0),
         )
         .unwrap();
     let latest_rows: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM generation_scoped_attribution_buckets WHERE generation_id = ?1",
+            "SELECT COALESCE(SUM(bucket_count), 0) FROM attribution_chunks
+              WHERE valid_from <= ?1 AND (valid_to IS NULL OR valid_to > ?1)
+                AND EXISTS (SELECT 1 FROM generations WHERE id = ?1)",
             [latest],
             |r| r.get(0),
         )
         .unwrap();
     assert_eq!(pruned_rows, 0, "pruned generation buckets must be deleted");
+    assert!(
+        store.scoped_attribution_index(pruned).unwrap().is_none(),
+        "a pruned generation has no buckets to read"
+    );
+    // One run serves every generation it is valid for; what a prune takes is a
+    // run that ended before the oldest one kept.
+    let unreachable: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM attribution_chunks
+              WHERE valid_to <= (SELECT MIN(id) FROM generations)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(unreachable, 0, "no run outlives every generation it served");
     assert!(latest_rows > 0, "latest generation buckets must remain");
 }
 

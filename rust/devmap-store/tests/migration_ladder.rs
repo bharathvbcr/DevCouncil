@@ -160,10 +160,12 @@ fn seed_current_store(db_path: &Path) {
                 (SELECT id FROM unresolved_texts WHERE text = 'unresolved'),
                 'obj', 1, NULL);
 
-        INSERT INTO generation_dead_symbols
-            (generation_id, ordinal, file_path, symbol_name, confidence,
-             is_exempt, exemption_reason)
-        VALUES (1, 0, 'a.py', 'a.py::helper', 0.9, 0, NULL);
+        -- Dead rows as v47 stores them: a list, and the generation that has it.
+        INSERT INTO dead_lists (generation_id, list_id) VALUES (1, 1);
+        INSERT INTO dead_reports
+            (list_id, ordinal, file_id, symbol_name, confidence,
+             is_exempt, exemption_reason_id)
+        VALUES (1, 0, (SELECT id FROM paths WHERE path = 'a.py'), 'a.py::helper', 0.9, 0, NULL);
 
         INSERT INTO generation_coverage_gaps (generation_id, gap, path, reason)
         VALUES (1, 'ParseFailed', 'c.rs', 'grammar refused');
@@ -204,9 +206,10 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
-        // MIGRATION_V46_TO_V47 and MIGRATION_V47_EDGES_AND_LITERALS: the
+        // MIGRATION_V46_TO_V47 and its two later parts: the
         // symbol dictionary, the three backing tables and the views over
-        // them. Edges and literal sites are materialised back into the tables
+        // them. Dead rows, clone blocks, edges and literal sites are
+        // materialised back into the tables
         // v18 and v28 made. For the ledger, materialise the view back into the
         // flat-symbol table v31 left, with every reason written out as the
         // sentence it stands for (`generation_unresolved.reason` is that

@@ -118,6 +118,60 @@ pub const REDUCE_V28_TO_V27: &str = "DROP INDEX idx_file_payloads_digest_identit
          SELECT (n.generation_id << 32) | n.ordinal, n.name, n.qualified_name, p.path
            FROM generation_nodes n JOIN paths p ON p.id = n.file_id;";
 
+/// The third part of v47 undone: `generation_dead_symbols` and
+/// `payload_clone_blocks` back as tables holding their own text, and the
+/// attribution runs gone — they are compressed, so SQL cannot spell them out
+/// again, and a generation without bucket rows is one its readers answer from
+/// the ledger. A test that needs bucket rows writes them itself.
+macro_rules! reduce_v47_generation_copies {
+    () => {
+        "CREATE TABLE dead_flat AS SELECT * FROM generation_dead_symbols;
+         DROP VIEW generation_dead_symbols;
+         DROP TABLE dead_reports;
+         DROP TABLE dead_lists;
+         DROP TABLE dead_labels;
+         CREATE TABLE generation_dead_symbols (
+             generation_id    INTEGER NOT NULL,
+             ordinal          INTEGER NOT NULL,
+             file_path        TEXT NOT NULL,
+             symbol_name      TEXT NOT NULL,
+             confidence       REAL NOT NULL,
+             is_exempt        INTEGER NOT NULL,
+             exemption_reason TEXT, evidence_sites INTEGER, evidence_path TEXT,
+             evidence_byte INTEGER, test_reachability TEXT, test_caller_count INTEGER,
+             PRIMARY KEY (generation_id, ordinal)
+         ) WITHOUT ROWID;
+         INSERT INTO generation_dead_symbols
+         SELECT generation_id, ordinal, file_path, symbol_name, confidence, is_exempt,
+                exemption_reason, evidence_sites, evidence_path, evidence_byte,
+                test_reachability, test_caller_count
+           FROM dead_flat;
+         DROP TABLE dead_flat;
+         CREATE TABLE blocks_flat AS SELECT * FROM payload_clone_blocks;
+         DROP VIEW payload_clone_blocks;
+         DROP TABLE clone_block_sites;
+         DROP TABLE clone_block_kinds;
+         CREATE TABLE payload_clone_blocks (
+             payload_id           INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+             ord_in_file          INTEGER NOT NULL CHECK (ord_in_file >= 0),
+             owner_name           TEXT NOT NULL,
+             owner_qualified_name TEXT NOT NULL,
+             block_kind           TEXT NOT NULL,
+             span_start           INTEGER NOT NULL,
+             span_end             INTEGER NOT NULL,
+             body_exact           INTEGER NOT NULL,
+             body_structural      INTEGER NOT NULL,
+             body_nodes           INTEGER NOT NULL,
+             body_sketch          BLOB,
+             PRIMARY KEY (payload_id, ord_in_file)
+         ) WITHOUT ROWID;
+         INSERT INTO payload_clone_blocks SELECT * FROM blocks_flat;
+         DROP TABLE blocks_flat;
+         DROP TABLE attribution_chunks;
+"
+    };
+}
+
 /// The edge and literal half of the v47 reduction, as a literal so that
 /// [`REDUCE_V47_TO_V46`] can hold it and a test that walks further down without
 /// touching the ledger can run it alone.
@@ -211,11 +265,15 @@ macro_rules! reduce_v47_edges_and_literals {
 
 /// `edge_rows` and `payload_literals` back as tables holding their own text,
 /// without the `edge_ranges`, `edge_terms` and `literal_sites` tables v47 put
-/// behind them. The older reductions rebuild or drop those two relations as
-/// tables, so every walk below v47 starts here. `symbols` stays: the ledger
+/// behind them, after the dead lists and clone blocks were put back the same
+/// way. The older reductions rebuild or drop those relations as tables, so
+/// every walk below v47 starts here. `symbols` stays: the ledger
 /// half of the reduction is what drops it.
 #[allow(dead_code)]
-pub const REDUCE_V47_EDGES_AND_LITERALS: &str = reduce_v47_edges_and_literals!();
+pub const REDUCE_V47_EDGES_AND_LITERALS: &str = concat!(
+    reduce_v47_generation_copies!(),
+    reduce_v47_edges_and_literals!()
+);
 
 /// v47 undone: edges and literal sites back in the tables v18 and v28 made,
 /// with names and labels as text, their indexes back over those tables and the
@@ -232,6 +290,7 @@ pub const REDUCE_V47_EDGES_AND_LITERALS: &str = reduce_v47_edges_and_literals!()
 /// ledger the v47 one did.
 #[allow(dead_code)]
 pub const REDUCE_V47_TO_V46: &str = concat!(
+    reduce_v47_generation_copies!(),
     reduce_v47_edges_and_literals!(),
     "         INSERT OR IGNORE INTO unresolved_texts (text)
          SELECT DISTINCT replace(replace(substr(r.text, 2), char(1),

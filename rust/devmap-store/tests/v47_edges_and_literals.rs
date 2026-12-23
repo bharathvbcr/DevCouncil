@@ -21,6 +21,7 @@ use devmap_store::schema::{EDGE_KIND_TERMS, EDGE_RESOLUTION_TERMS, FIRST_UNPINNE
 use devmap_store::{GenerationWriteOpts, Store};
 use rusqlite::Connection;
 
+#[allow(dead_code)]
 #[path = "support/v27_shape.rs"]
 mod v27_shape;
 
