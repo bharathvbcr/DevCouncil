@@ -3877,7 +3877,7 @@ Candidate list to verify, not a delete list.",
             "required": ["index_state", "layers", "subsystems", "edges", "shown", "hidden", "total", "truncated", "source_freshness"],
             "additionalProperties": true
         }),
-        "diagnostics" => json!({
+        "diagnostics" => devmap_query::contract::with_composite_completeness_schema(json!({
             "type": "object",
             "properties": {
                 "check": {"type": "string",
@@ -3923,7 +3923,7 @@ Candidate list to verify, not a delete list.",
             },
             "required": ["check", "index_state"],
             "additionalProperties": true
-        }),
+        })),
         "bloat" => devmap_query::contract::with_composite_completeness_schema(json!({
             "type": "object",
             "properties": {
@@ -4024,7 +4024,7 @@ Candidate list to verify, not a delete list.",
             "additionalProperties": true
         }),
         // Fields transcribed from `AffectedTestsReport`.
-        "affected" => json!({
+        "affected" => devmap_query::contract::with_composite_completeness_schema(json!({
             "type": "object",
             "properties": {
                 "index_state": {"type": "string",
@@ -4043,7 +4043,7 @@ Candidate list to verify, not a delete list.",
             },
             "required": ["index_state", "targets", "tests", "blast_radius"],
             "additionalProperties": true
-        }),
+        })),
         // Fields transcribed from `dc_regress::SuspectReport`.
         "suspects" => json!({
             "type": "object",
@@ -4419,7 +4419,7 @@ Candidate list to verify, not a delete list.",
             "required": ["index_state"],
             "additionalProperties": true
         }),
-        "diff_check" => json!({
+        "diff_check" => devmap_query::contract::with_composite_completeness_schema(json!({
             "type": "object",
             "properties": {
                 "index_state": {"type": "string",
@@ -4439,7 +4439,7 @@ Candidate list to verify, not a delete list.",
             },
             "required": ["index_state", "change", "base_sha", "head_sha", "complete", "findings", "degraded"],
             "additionalProperties": true
-        }),
+        })),
         "breaking_check" => json!({
             "type": "object",
             "properties": {
@@ -4757,7 +4757,7 @@ Candidate list to verify, not a delete list.",
                 "skipped", "findings", "shown", "hidden", "total", "truncated", "tokens_used"],
             "additionalProperties": true
         }),
-        "arch_check" => json!({
+        "arch_check" => devmap_query::contract::with_composite_completeness_schema(json!({
             "type": "object",
             "properties": {
                 "index_state": {"type": "string",
@@ -4794,7 +4794,7 @@ Candidate list to verify, not a delete list.",
                 "boundary_violations", "boundary_violations_total",
                 "budget_exceeded", "passed"],
             "additionalProperties": true
-        }),
+        })),
         other => unreachable!("command tag {other} has no output schema"),
     };
     with_wire_budget_output(with_repository_output(with_index_health_output(schema)))
@@ -9782,6 +9782,197 @@ mod cache_open_stat_and_poison_tests {
     }
 
     #[test]
+    fn output_schemas_enforce_composite_completeness_gate() {
+        // Every check and composite tool that embeds `CompositeCompleteness`
+        // must publish top-level `truncated`, `source_freshness`,
+        // `walk_incomplete`, and `honesty` via
+        // `with_composite_completeness_schema`.
+        const COMPOSITE_AND_CHECK_TOOLS: &[&str] = &[
+            "neighbors",
+            "bloat",
+            "intel",
+            "diagnostics",
+            "preview",
+            "affected",
+            "diff_check",
+            "arch_check",
+        ];
+
+        // Explicit, documented exemption list for non-composite utility tools
+        // and single-`Response` / custom-envelope tools that do not embed
+        // `CompositeCompleteness`. Adding a new tool to `TOOLS` without
+        // classifying it here or in `COMPOSITE_AND_CHECK_TOOLS` fails this gate.
+        const EXEMPT_NON_COMPOSITE_TOOLS: &[&str] = &[
+            // Utility / metadata tool
+            "status",
+            // Single-`Response<T>` tools (already serialize Response completeness fields directly)
+            "search",
+            "ask",
+            "deps",
+            "impact",
+            "trace",
+            "dead",
+            "blast",
+            "routes",
+            "api_impact",
+            "cypher",
+            // Specialized single-report / external-crate / workspace fan-out envelopes
+            "ask_evidence",
+            "skeleton",
+            "clones",
+            "explore",
+            "literals",
+            "doc_drift",
+            "suspects",
+            "workspace_search",
+            "workspace_links",
+            "federate_impact",
+            "architecture",
+            "semantic_conflicts",
+            "merge_queue_plan",
+            "workspace_clones",
+            "workspace_dead",
+            "access",
+            "writers",
+            "breaking_check",
+            "shape_check",
+            "repo_map",
+            // Experimental context_pack tool
+            "context_pack",
+        ];
+
+        let mut checked = Vec::new();
+        for (name, cmd) in super::TOOLS
+            .iter()
+            .map(|t| (t.name, t.cmd))
+            .chain(std::iter::once(super::EXP_CONTEXT_PACK_TOOL))
+        {
+            let is_composite = COMPOSITE_AND_CHECK_TOOLS.contains(&cmd);
+            let is_exempt = EXEMPT_NON_COMPOSITE_TOOLS.contains(&cmd);
+            assert!(
+                is_composite ^ is_exempt,
+                "MCP tool `{name}` (`{cmd}`) must be classified in exactly one of \
+                 COMPOSITE_AND_CHECK_TOOLS or EXEMPT_NON_COMPOSITE_TOOLS \
+                 (is_composite={is_composite}, is_exempt={is_exempt})"
+            );
+
+            if is_composite {
+                let schema = super::describe_output(cmd);
+                let props = schema["properties"]
+                    .as_object()
+                    .expect("output schema must have properties object");
+                let required = schema["required"]
+                    .as_array()
+                    .expect("output schema must have required array");
+
+                for field in [
+                    "truncated",
+                    "source_freshness",
+                    "walk_incomplete",
+                    "honesty",
+                ] {
+                    assert!(
+                        props.contains_key(field),
+                        "{name} ({cmd}) outputSchema must declare top-level `{field}` via with_composite_completeness_schema"
+                    );
+                }
+                for req_field in ["truncated", "source_freshness"] {
+                    assert!(
+                        required.iter().any(|v| v.as_str() == Some(req_field)),
+                        "{name} ({cmd}) outputSchema must require `{req_field}`"
+                    );
+                }
+                for opt_field in ["walk_incomplete", "honesty"] {
+                    assert!(
+                        !required.iter().any(|v| v.as_str() == Some(opt_field)),
+                        "{name} ({cmd}) outputSchema must keep `{opt_field}` optional so clean answers omit it"
+                    );
+                }
+            }
+            checked.push(cmd);
+        }
+
+        assert_eq!(
+            checked.len(),
+            super::TOOLS.len() + 1,
+            "every single MCP tool (including experimental context_pack) must be classified"
+        );
+        for cmd in COMPOSITE_AND_CHECK_TOOLS {
+            assert!(
+                checked.contains(cmd),
+                "stale entry `{cmd}` in COMPOSITE_AND_CHECK_TOOLS"
+            );
+        }
+        for cmd in EXEMPT_NON_COMPOSITE_TOOLS {
+            assert!(
+                checked.contains(cmd),
+                "stale entry `{cmd}` in EXEMPT_NON_COMPOSITE_TOOLS"
+            );
+        }
+
+        // Validate live serialized payloads for all five newly covered tools against their outputSchema.
+        let attribution = json!({
+            "root": "/tmp/repo",
+            "store": "/tmp/repo/.devmap/devmap.sqlite",
+            "resolved_from": "test",
+        });
+        let store = devmap_store::Store::open_in_memory().unwrap();
+        let engine = devmap_query::StoreQueryEngine::new(&store);
+
+        let arch = engine
+            .arch_check(&devmap_query::ArchCheckOptions::default())
+            .unwrap();
+        let mut arch_val = serde_json::to_value(&arch).unwrap();
+        arch_val["repository"] = attribution.clone();
+        assert_eq!(
+            super::structured_content_violation("devmap_arch_check", &arch_val),
+            None
+        );
+
+        let diff = devmap_query::DiffCheckReport::unbuilt(
+            "HEAD~1",
+            devmap_store::RecoveryAction::build_index(),
+        );
+        let mut diff_val = serde_json::to_value(&diff).unwrap();
+        diff_val["repository"] = attribution.clone();
+        assert_eq!(
+            super::structured_content_violation("devmap_diff_check", &diff_val),
+            None
+        );
+
+        let diag = engine
+            .diagnostics_with_options(2000, &devmap_query::DiagnosticsOptions::default())
+            .unwrap();
+        let mut diag_val = serde_json::to_value(&diag).unwrap();
+        diag_val["check"] = json!("snapshot");
+        diag_val["repository"] = attribution.clone();
+        assert_eq!(
+            super::structured_content_violation("devmap_diagnostics", &diag_val),
+            None
+        );
+
+        let affected = engine
+            .affected_tests(&["missing_sym".to_string()], 2000, 0.0, 2)
+            .unwrap();
+        let mut affected_val = serde_json::to_value(&affected).unwrap();
+        affected_val["repository"] = attribution.clone();
+        assert_eq!(
+            super::structured_content_violation("devmap_affected_tests", &affected_val),
+            None
+        );
+
+        let preview = engine
+            .preview("src/demo.py", "def f():\n    return 1\n", 2000, 0.5)
+            .unwrap();
+        let mut preview_val = serde_json::to_value(&preview).unwrap();
+        preview_val["repository"] = attribution;
+        assert_eq!(
+            super::structured_content_violation("devmap_preview", &preview_val),
+            None
+        );
+    }
+
+    #[test]
     fn value_has_error_index_state_walks_bloat_and_intel_nested_envelopes() {
         let states = [
             ("missing_store", true),
@@ -10292,6 +10483,8 @@ mod cache_open_stat_and_poison_tests {
                     "boundary_violations_total": 0,
                     "budget_exceeded": false,
                     "passed": false,
+                    "source_freshness": serde_json::to_value(devmap_query::SourceFreshness::verified(true, 1)).unwrap(),
+                    "truncated": false,
                 }),
             ),
             (
@@ -10350,6 +10543,8 @@ mod cache_open_stat_and_poison_tests {
                     "complete": true,
                     "findings": big_rows,
                     "degraded": [],
+                    "source_freshness": serde_json::to_value(devmap_query::SourceFreshness::verified(true, 1)).unwrap(),
+                    "truncated": false,
                 }),
             ),
             (

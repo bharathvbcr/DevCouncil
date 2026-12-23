@@ -1,5 +1,7 @@
 use crate::cli::Cli;
-use crate::output::{emit_honesty_summary, emit_truncation, open_for_read, WIDEN_BUDGET};
+use crate::output::{
+    emit_completeness_footer, emit_honesty_summary, emit_truncation, open_for_read, WIDEN_BUDGET,
+};
 
 #[derive(clap::Args)]
 #[group(id = "Preview")]
@@ -50,7 +52,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
         emit_preview(&report, cli.verbose);
-        store.warn_incomplete()?;
+        emit_completeness_footer(&report, Some(&store), cli.verbose)?;
     }
     Ok(())
 }

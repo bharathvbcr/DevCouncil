@@ -723,11 +723,11 @@ impl<'a, T> From<&'a Response<T>> for ResponseCompleteness<'a> {
 }
 
 /// Shared top-level completeness and honesty contract embedded into composite
-/// report envelopes (`NeighborsReport`, `BloatReport`, `GraphIntelReport`) via
-/// `#[serde(flatten)]`.
+/// and check report envelopes via `#[serde(flatten)]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompositeCompleteness {
-    /// True when any inner budgeted section was trimmed by the token budget.
+    /// True when any inner budgeted section was trimmed by the token budget or
+    /// an explicit `--limit` cap.
     #[serde(default)]
     pub truncated: bool,
     /// Deduplicated incompleteness summary rolled up from inner sections;
@@ -746,7 +746,44 @@ pub struct CompositeCompleteness {
     pub source_freshness: SourceFreshness,
 }
 
+/// Shared completeness contract for composite and check report structs.
+///
+/// There is deliberately no blanket implementation: every new composite or
+/// check report struct must embed [`CompositeCompleteness`] via
+/// `#[serde(flatten)]` and implement this trait explicitly so compile-time
+/// bounds in `devmap-query` and `devmap-cli` enforce uniform completeness,
+/// freshness, and text-footer disclosure.
+pub trait CompletenessReport {
+    fn completeness(&self) -> &CompositeCompleteness;
+    fn completeness_mut(&mut self) -> &mut CompositeCompleteness;
+}
+
 impl CompositeCompleteness {
+    /// Push a single structured caveat if not already present and refresh the
+    /// derived legacy `walk_incomplete` summary.
+    pub fn push_caveat(&mut self, caveat: crate::honesty::HonestyCaveat) {
+        if caveat.message().trim().is_empty() {
+            return;
+        }
+        if !self.honesty.caveats.contains(&caveat) {
+            self.honesty.push(caveat);
+            self.walk_incomplete = self.honesty.legacy_walk_incomplete();
+        }
+    }
+
+    /// Parse and push a legacy incompleteness string, deduplicating caveats
+    /// and refreshing `walk_incomplete`.
+    pub fn push_legacy_reason(&mut self, reason: &str) {
+        let trimmed = reason.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let legacy = crate::honesty::HonestySummary::from_legacy_reason(trimmed);
+        for caveat in legacy.caveats {
+            self.push_caveat(caveat);
+        }
+    }
+
     /// Roll up one or more inner [`Response`] values into a single
     /// deduplicated top-level completeness summary.
     pub fn from_responses<'a>(
@@ -829,12 +866,24 @@ impl NeighborsReport {
     }
 }
 
+impl CompletenessReport for NeighborsReport {
+    fn completeness(&self) -> &CompositeCompleteness {
+        &self.completeness
+    }
+
+    fn completeness_mut(&mut self) -> &mut CompositeCompleteness {
+        &mut self.completeness
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewReport {
     #[serde(default)]
     pub index_state: IndexState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_action: Option<RecoveryAction>,
+    #[serde(flatten)]
+    pub completeness: CompositeCompleteness,
     pub file_path: String,
     /// `Clean`, `Partial`, `Fallback` or `Failed`, from the buffer's parse.
     pub parse_status: String,
@@ -882,6 +931,16 @@ pub struct PreviewReport {
     pub ambiguous_callers: usize,
     /// Calls from other files into symbols this edit removes or re-declares.
     pub broken_callers: Response<PreviewCaller>,
+}
+
+impl CompletenessReport for PreviewReport {
+    fn completeness(&self) -> &CompositeCompleteness {
+        &self.completeness
+    }
+
+    fn completeness_mut(&mut self) -> &mut CompositeCompleteness {
+        &mut self.completeness
+    }
 }
 
 /// A duplicate-code report, with the coverage it was computed over.
@@ -948,6 +1007,16 @@ pub struct BloatReport {
     pub suppressions: Option<crate::suppressions::SuppressionSummary>,
 }
 
+impl CompletenessReport for BloatReport {
+    fn completeness(&self) -> &CompositeCompleteness {
+        &self.completeness
+    }
+
+    fn completeness_mut(&mut self) -> &mut CompositeCompleteness {
+        &mut self.completeness
+    }
+}
+
 /// Which section of [`GraphIntelReport`] a caller asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -973,6 +1042,16 @@ pub struct GraphIntelReport {
     pub hotspots_computed: bool,
     pub hotspots_unavailable_reason: String,
     pub hotspots_churn_truncated: bool,
+}
+
+impl CompletenessReport for GraphIntelReport {
+    fn completeness(&self) -> &CompositeCompleteness {
+        &self.completeness
+    }
+
+    fn completeness_mut(&mut self) -> &mut CompositeCompleteness {
+        &mut self.completeness
+    }
 }
 
 /// Version of the unified `devmap diagnostics` JSON envelope.
@@ -1039,10 +1118,11 @@ pub struct DiagnosticsReport {
     pub index_state: IndexState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_action: Option<RecoveryAction>,
+    #[serde(flatten)]
+    pub completeness: CompositeCompleteness,
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation_id: Option<u32>,
-    pub source_freshness: SourceFreshness,
     pub resolution: ResolutionAvailability,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scoped_paths: Vec<String>,
@@ -1053,6 +1133,16 @@ pub struct DiagnosticsReport {
     /// Baseline comparison provenance when `--since` / `--delta` is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_basis: Option<DeltaBasis>,
+}
+
+impl CompletenessReport for DiagnosticsReport {
+    fn completeness(&self) -> &CompositeCompleteness {
+        &self.completeness
+    }
+
+    fn completeness_mut(&mut self) -> &mut CompositeCompleteness {
+        &mut self.completeness
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1420,10 +1510,22 @@ pub struct AffectedTestsReport {
     pub index_state: IndexState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_action: Option<RecoveryAction>,
+    #[serde(flatten)]
+    pub completeness: CompositeCompleteness,
     pub targets: Vec<String>,
     /// Ranked nearest-first, then by path, before truncation.
     pub tests: Response<AffectedTest>,
     pub blast_radius: BlastRadius,
+}
+
+impl CompletenessReport for AffectedTestsReport {
+    fn completeness(&self) -> &CompositeCompleteness {
+        &self.completeness
+    }
+
+    fn completeness_mut(&mut self) -> &mut CompositeCompleteness {
+        &mut self.completeness
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1737,5 +1839,42 @@ mod composite_completeness_tests {
         assert!(json["walk_incomplete"]
             .as_str()
             .is_some_and(|s| s.contains("2 files skipped")));
+    }
+
+    #[test]
+    fn all_eight_composite_and_check_reports_implement_completeness_report() {
+        fn assert_impl<T: CompletenessReport>() {}
+
+        assert_impl::<NeighborsReport>();
+        assert_impl::<BloatReport>();
+        assert_impl::<GraphIntelReport>();
+        assert_impl::<crate::arch_check::ArchCheckReport>();
+        assert_impl::<crate::diff_check::DiffCheckReport>();
+        assert_impl::<DiagnosticsReport>();
+        assert_impl::<PreviewReport>();
+        assert_impl::<AffectedTestsReport>();
+    }
+
+    #[test]
+    fn push_caveat_and_push_legacy_reason_deduplicate_and_sync_walk_incomplete() {
+        let mut completeness = CompositeCompleteness::default();
+        completeness.push_caveat(HonestyCaveat::coverage_gap(
+            HonestyCategory::CoverageGap,
+            None,
+            "first gap",
+        ));
+        completeness.push_caveat(HonestyCaveat::coverage_gap(
+            HonestyCategory::CoverageGap,
+            None,
+            "first gap",
+        ));
+        completeness.push_legacy_reason("second gap; first gap");
+        assert_eq!(completeness.honesty.caveats.len(), 2);
+        let walk = completeness
+            .walk_incomplete
+            .as_deref()
+            .expect("walk_incomplete must stay synced");
+        assert!(walk.contains("first gap"));
+        assert!(walk.contains("second gap"));
     }
 }

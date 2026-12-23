@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use super::ts_chain_types::TsChainMember;
 use super::*;
 
 /// Identity of the resolver rules that produced a resolution.
@@ -235,14 +236,22 @@ use super::*;
 /// unresolved rows are stale.
 /// 41: a Swift name is vetoed as an SDK or prelude name only by a declaration
 /// its file can name, so stored Swift unresolved classes are stale.
-/// 42: a Rust field or return type that several crates declare names the one
+/// 42 (recovered-ports line): a Rust field or return type that several crates declare names the one
 /// its own crate declares (`rust_names_same_type_in_crate`), and a member filed
 /// under the bare name by another crate's type is not this crate's
 /// (`rust_member_is_a_namesakes`), so stored Rust edges and unresolved rows are
 /// stale. The persisted resolver snapshot also changed for Go: neither the
 /// per-file surface digest nor the Go model's function signatures hold byte
 /// spans, so digests and models stored by an earlier epoch are not comparable.
-pub const RESOLUTION_REUSE_EPOCH: &str = "42";
+/// 42 (main line): members a `pnpm-workspace.yaml` lists, and workspace members whose
+/// `package.json` an ignore rule hides, link their package name to a directory,
+/// so imports of them bind; stored JS/TS edges and unresolved classes are stale.
+/// A TypeScript chain looks a method up on the file that declares its type, a
+/// Swift array reaches the tree's array extensions and `Type.member` its type,
+/// and an annotated Python `self.field` types its receiver.
+/// 43: both lines stamped 42 on different changes, so a store saved at 42 by
+/// either one lacks the other's; 43 is the two together.
+pub const RESOLUTION_REUSE_EPOCH: &str = "43";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -2383,11 +2392,57 @@ impl Resolver {
                         inner,
                     )
                 });
+                if let Some((file, symbol)) = (family == LangFamily::Swift)
+                    .then(|| {
+                        self.swift_array_extension_method(
+                            &ext.file_path,
+                            recv,
+                            site_binding,
+                            &call.callee_name,
+                        )
+                    })
+                    .flatten()
+                {
+                    resolution = Some(Arc::new(Resolution::ReceiverType {
+                        receiver_type: self
+                            .declaring_type_of(&file, &symbol)
+                            .unwrap_or("Array")
+                            .to_string(),
+                        target_symbol: symbol,
+                        target_file: file,
+                    }));
+                }
+                // A type name two files declare says which only with its file.
+                let ts_member = if family == LangFamily::JsTs {
+                    self.ts_chain_member(
+                        &ext.file_path,
+                        call.caller_symbol.as_deref(),
+                        recv,
+                        site_binding,
+                        &call.callee_name,
+                        false,
+                    )
+                } else {
+                    TsChainMember::NotDecided
+                };
+                if let TsChainMember::Found { file, symbol } = &ts_member {
+                    resolution = Some(Arc::new(Resolution::ReceiverType {
+                        receiver_type: self
+                            .declaring_type_of(file, symbol)
+                            .unwrap_or(recv)
+                            .to_string(),
+                        target_symbol: symbol.clone(),
+                        target_file: file.clone(),
+                    }));
+                }
                 let receiver_chain = call.receiver_chain.as_ref();
                 let is_type_qualifier_chain = receiver_chain.is_some_and(|chain| {
                     chain.kind == devmap_extract::model::ReceiverChainKind::TypeQualifier
                 });
-                if let Some(class_type) = if is_type_qualifier_chain {
+                if let Some(class_type) = if is_type_qualifier_chain
+                    || ts_member != TsChainMember::NotDecided
+                    || resolution.is_some()
+                {
                     None
                 } else if let Some(chain) = receiver_chain {
                     self.resolve_structured_receiver_chain(

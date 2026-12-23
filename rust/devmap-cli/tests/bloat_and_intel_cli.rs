@@ -233,3 +233,194 @@ fn cli_bloat_and_intel_render_corpus_honesty_caveats_on_partial_parse() {
         );
     }
 }
+
+#[test]
+fn cli_five_check_and_composite_commands_emit_completeness_and_text_footers() {
+    let root = temp_root("five-reports-completeness");
+    let db = root.join("index.sqlite");
+
+    // Initialize a real git repo so `diff-check` has a valid `<since>..HEAD` range.
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+
+    // Two mutually importing packages create a cycle and boundary violations for `arch-check --limit 1`.
+    write(
+        &root,
+        ".devcouncil/boundaries.toml",
+        r#"
+[defaults]
+granularity = "directory"
+min_confidence = 0.0
+default_layer_checks = false
+
+[[rules]]
+from = "pkg_a"
+to = "pkg_b"
+action = "deny"
+reason = "pkg_a must not depend on pkg_b"
+"#,
+    );
+    write(
+        &root,
+        "pkg_a/one.py",
+        "from pkg_b.one import b1, b2\n\ndef a1():\n    return b1() + b2()\n",
+    );
+    write(
+        &root,
+        "pkg_b/one.py",
+        "from pkg_a.one import a1\n\ndef b1():\n    return 1\n\ndef b2():\n    return a1()\n",
+    );
+    write(
+        &root,
+        "tests/test_a.py",
+        "from pkg_a.one import a1\n\ndef test_a1():\n    assert a1() == 1\n",
+    );
+    git(&["add", "."]);
+    git(&["commit", "-m", "base"]);
+    let base_sha = git(&["rev-parse", "HEAD"]);
+
+    write(
+        &root,
+        "pkg_a/one.py",
+        "from pkg_b.one import b1, b2\n\ndef a1():\n    return b1() + b2() + 1\n",
+    );
+    git(&["add", "."]);
+    git(&["commit", "-m", "head"]);
+
+    run_devmap_json(&root, &db, &["build", root.to_str().unwrap()]);
+
+    // 1. Clean JSON completeness contract across all 5 commands.
+    let arch_json = run_devmap_json(&root, &db, &["arch-check"]);
+    let diff_json = run_devmap_json(&root, &db, &["diff-check", "--since", &base_sha]);
+    let diag_json = run_devmap_json(&root, &db, &["diagnostics", "--no-churn"]);
+    let affected_json = run_devmap_json(&root, &db, &["affected", "a1"]);
+    let preview_file = root.join("candidate.py");
+    std::fs::write(
+        &preview_file,
+        "from pkg_b.one import b1, b2\n\ndef a1():\n    return b1() + b2() + 2\n",
+    )
+    .expect("write candidate.py");
+    let preview_json = run_devmap_json(
+        &root,
+        &db,
+        &[
+            "preview",
+            "--file",
+            "pkg_a/one.py",
+            "--content",
+            preview_file.to_str().unwrap(),
+        ],
+    );
+
+    for (name, payload) in [
+        ("arch-check", &arch_json),
+        ("diff-check", &diff_json),
+        ("diagnostics", &diag_json),
+        ("preview", &preview_json),
+        ("affected", &affected_json),
+    ] {
+        assert!(
+            payload["truncated"].is_boolean(),
+            "{name} --json must expose top-level boolean truncated: {payload}"
+        );
+        assert!(
+            payload["source_freshness"].is_object(),
+            "{name} --json must expose top-level source_freshness: {payload}"
+        );
+        assert!(
+            payload.get("walk_incomplete").is_none(),
+            "clean {name} --json must omit walk_incomplete: {payload}"
+        );
+        assert!(
+            payload.get("honesty").is_none(),
+            "clean {name} --json must omit empty honesty: {payload}"
+        );
+    }
+
+    // 2. `arch-check --limit 1` sets `truncated: true` in JSON and prints omitted counts in text mode.
+    let arch_limited_json = run_devmap_json(&root, &db, &["arch-check", "--limit", "1"]);
+    assert_eq!(
+        arch_limited_json["truncated"],
+        serde_json::json!(true),
+        "arch-check --limit 1 must set top-level truncated=true when violations exceed limit: {arch_limited_json}"
+    );
+    let arch_limited_text = Command::new(env!("CARGO_BIN_EXE_devmap"))
+        .current_dir(&root)
+        .args(["--db"])
+        .arg(&db)
+        .args(["arch-check", "--limit", "1"])
+        .output()
+        .expect("run devmap arch-check --limit 1");
+    assert!(
+        arch_limited_text.status.success(),
+        "arch-check --limit 1 failed: {}",
+        String::from_utf8_lossy(&arch_limited_text.stderr)
+    );
+    let arch_limited_stdout = String::from_utf8_lossy(&arch_limited_text.stdout);
+    assert!(
+        arch_limited_stdout.contains("omitted by --limit"),
+        "arch-check text mode must report omitted items under --limit: {arch_limited_stdout}"
+    );
+
+    // 3. Make the working tree stale after build and verify text mode emits freshness warning for arch-check, diff-check, and preview.
+    write(
+        &root,
+        "pkg_b/one.py",
+        "from pkg_a.one import a1\n\ndef b1():\n    return 99\n\ndef b2():\n    return a1()\n",
+    );
+
+    for (label, args) in [
+        ("arch-check", vec!["arch-check".to_string()]),
+        (
+            "diff-check",
+            vec!["diff-check".to_string(), "--since".to_string(), base_sha],
+        ),
+        (
+            "preview",
+            vec![
+                "preview".to_string(),
+                "--file".to_string(),
+                "pkg_a/one.py".to_string(),
+                "--content".to_string(),
+                preview_file.to_str().unwrap().to_string(),
+            ],
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_devmap"))
+            .current_dir(&root)
+            .args(["--db"])
+            .arg(&db)
+            .args(&args)
+            .output()
+            .expect("run devmap text mode");
+        assert!(
+            out.status.success(),
+            "devmap {label} text mode failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("stale") || combined.contains("changed since"),
+            "devmap {label} text mode must emit source_freshness warning on stale store: {combined}"
+        );
+    }
+}

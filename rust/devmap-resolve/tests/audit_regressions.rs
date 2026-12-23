@@ -61,11 +61,13 @@ fn entitled_confidence(resolution: &Resolution) -> Confidence {
         // from another. Same evidence, same tier: one declaration of the name,
         // nothing tying it to this file.
         Resolution::UniqueNamespaced { .. } => Confidence::HIGH,
-        Resolution::LanguageServer { .. } => Confidence::HIGH,
+        Resolution::LanguageServer { .. } | Resolution::Scip { .. } => Confidence::HIGH,
         Resolution::AmbiguousGlobal { .. } => Confidence::SPECULATIVE,
         // The same rung with less evidence kept: a budget cut its list short.
         Resolution::CappedGlobal { .. } => Confidence::SPECULATIVE,
-        Resolution::LanguageServerDispatch { .. } => Confidence::SPECULATIVE,
+        Resolution::LanguageServerDispatch { .. } | Resolution::ScipDispatch { .. } => {
+            Confidence::SPECULATIVE
+        }
         // Interface dispatch: a type-system candidate, below every binding.
         Resolution::Dispatch { .. } => Confidence::LOW,
         Resolution::Unresolved { .. } => Confidence::SPECULATIVE,
@@ -190,11 +192,13 @@ fn every_edge_confidence_matches_the_evidence_it_names() {
             Resolution::ImportScoped { .. } => "ImportScoped",
             Resolution::ReceiverType { .. } => "ReceiverType",
             Resolution::LanguageServer { .. } => "LanguageServer",
+            Resolution::Scip { .. } => "Scip",
             Resolution::UniqueGlobal { .. } => "UniqueGlobal",
             Resolution::UniqueNamespaced { .. } => "UniqueNamespaced",
             Resolution::AmbiguousGlobal { .. } => "AmbiguousGlobal",
             Resolution::CappedGlobal { .. } => "CappedGlobal",
             Resolution::LanguageServerDispatch { .. } => "LanguageServerDispatch",
+            Resolution::ScipDispatch { .. } => "ScipDispatch",
             Resolution::Dispatch { .. } => "Dispatch",
             Resolution::Unresolved { .. } => "Unresolved",
             Resolution::Structural { .. } => "Structural",

@@ -3972,23 +3972,39 @@ path, or `file::symbol` for both `from` and `to`"
         validate_blast_cursor_bounds(cursor)?;
         let layer_budget = token_budget / 2;
         let list_budget = token_budget.saturating_sub(layer_budget);
-        let empty_report = |reason: String| AffectedTestsReport {
-            index_state: IndexState::Ready,
-            recovery_action: None,
-            targets: targets.to_vec(),
-            tests: unavailable_response(ResolutionAvailability::Unavailable {
+        let empty_report = |reason: String| {
+            let tests = unavailable_response(ResolutionAvailability::Unavailable {
                 reason: reason.clone(),
-            }),
-            blast_radius: BlastRadius {
+            });
+            let blast_radius = BlastRadius {
                 seeds: Vec::new(),
                 unmatched_targets: targets.to_vec(),
-                layers: unavailable_response(ResolutionAvailability::Unavailable { reason }),
+                layers: unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.clone(),
+                }),
                 seeds_total: 0,
                 seeds_omitted: 0,
                 total_impacted: 0,
                 nodes_omitted: 0,
                 next_cursor: None,
-            },
+            };
+            let mut completeness = CompositeCompleteness::from_responses([
+                ResponseCompleteness::from(&tests),
+                ResponseCompleteness::from(&blast_radius.layers),
+            ]);
+            completeness.push_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::CoverageGap,
+                None,
+                reason,
+            ));
+            AffectedTestsReport {
+                index_state: IndexState::Ready,
+                recovery_action: None,
+                completeness,
+                targets: targets.to_vec(),
+                tests,
+                blast_radius,
+            }
         };
         let latest_gen = self.store.latest_generation_id()?;
         if latest_gen.is_none() {
@@ -4083,12 +4099,18 @@ path, or `file::symbol` for both `from` and `to`"
         // A test list derived from a walk that stopped early is a lower bound,
         // and the counters above cannot say so — they describe the budget.
         response.merge_honesty(walk.honesty_summary());
+        let blast_radius = walk.into_radius_paginated(layer_budget, cursor, index.generation());
+        let completeness = CompositeCompleteness::from_responses([
+            ResponseCompleteness::from(&response),
+            ResponseCompleteness::from(&blast_radius.layers),
+        ]);
         Ok(AffectedTestsReport {
             index_state: IndexState::Ready,
             recovery_action: None,
+            completeness,
             targets: targets.to_vec(),
             tests: response,
-            blast_radius: walk.into_radius_paginated(layer_budget, cursor, index.generation()),
+            blast_radius,
         })
     }
 
@@ -6083,43 +6105,55 @@ path, or `file::symbol` for both `from` and `to`"
             let freshness = view.source_freshness();
             let Some(gen_before) = view.latest_generation_id()? else {
                 let reason = "no persisted generation is available".to_string();
+                let dead = unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.clone(),
+                });
+                let unwired = UnwiredReport {
+                    incomplete_reason: Some(reason.clone()),
+                    ..UnwiredReport::default()
+                };
+                let clones = CloneReport {
+                    index_state: IndexState::Ready,
+                    recovery_action: None,
+                    groups: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.clone(),
+                    }),
+                    signed_symbols: 0,
+                    unsigned_symbols: 0,
+                    lsh_buckets_skipped: 0,
+                    lsh_candidates_affected: 0,
+                    lsh_incomplete: false,
+                    delta_basis: None,
+                    suppressions: None,
+                };
+                let graph_intel = DiagnosticsGraphIntel {
+                    hotspots_computed: false,
+                    hotspots_unavailable_reason: reason.clone(),
+                    incomplete_reason: Some(reason),
+                    ..DiagnosticsGraphIntel::default()
+                };
+                let completeness = diagnostics_completeness(
+                    &dead,
+                    &unwired,
+                    &clones,
+                    &graph_intel,
+                    None,
+                    freshness,
+                );
                 return Ok(DiagnosticsReport {
                     index_state: IndexState::Ready,
                     recovery_action: None,
+                    completeness,
                     schema_version: DIAGNOSTICS_SCHEMA_VERSION,
                     generation_id: None,
-                    source_freshness: freshness,
                     resolution: ResolutionAvailability::Unavailable {
-                        reason: reason.clone(),
+                        reason: "no persisted generation is available".to_string(),
                     },
                     scoped_paths: Vec::new(),
-                    dead: unavailable_response(ResolutionAvailability::Unavailable {
-                        reason: reason.clone(),
-                    }),
-                    unwired: UnwiredReport {
-                        incomplete_reason: Some(reason.clone()),
-                        ..UnwiredReport::default()
-                    },
-                    clones: CloneReport {
-                        index_state: IndexState::Ready,
-                        recovery_action: None,
-                        groups: unavailable_response(ResolutionAvailability::Unavailable {
-                            reason: reason.clone(),
-                        }),
-                        signed_symbols: 0,
-                        unsigned_symbols: 0,
-                        lsh_buckets_skipped: 0,
-                        lsh_candidates_affected: 0,
-                        lsh_incomplete: false,
-                        delta_basis: None,
-                        suppressions: None,
-                    },
-                    graph_intel: DiagnosticsGraphIntel {
-                        hotspots_computed: false,
-                        hotspots_unavailable_reason: reason.clone(),
-                        incomplete_reason: Some(reason),
-                        ..DiagnosticsGraphIntel::default()
-                    },
+                    dead,
+                    unwired,
+                    clones,
+                    graph_intel,
                     delta_basis: None,
                 });
             };
@@ -6388,12 +6422,20 @@ path, or `file::symbol` for both `from` and `to`"
                 graph_intel.incomplete_reason = Some(torn);
             }
 
+            let completeness = diagnostics_completeness(
+                &dead,
+                &unwired,
+                &clones,
+                &graph_intel,
+                delta_basis.as_ref(),
+                freshness,
+            );
             Ok(DiagnosticsReport {
                 index_state: IndexState::Ready,
                 recovery_action: None,
+                completeness,
                 schema_version: DIAGNOSTICS_SCHEMA_VERSION,
                 generation_id: Some(gen_before),
-                source_freshness: freshness,
                 resolution: ResolutionAvailability::Available,
                 scoped_paths,
                 dead,
@@ -6926,7 +6968,7 @@ path, or `file::symbol` for both `from` and `to`"
         &self,
         opts: &crate::arch_check::ArchCheckOptions,
     ) -> anyhow::Result<crate::arch_check::ArchCheckReport> {
-        crate::arch_check::arch_check_report_on_view(self.view(), &self.cancel, opts)
+        self.exit(|| crate::arch_check::arch_check_report_on_view(self.view(), &self.cancel, opts))
     }
 
     fn search_semantic_over(
@@ -8172,23 +8214,31 @@ path, or `file::symbol` for both `from` and `to`"
             if let ParseOutcome::Failed { reason } | ParseOutcome::Skipped { reason } =
                 &candidate.parse_outcome
             {
+                let degraded_reason = Some(format!(
+                    "the buffer was not parsed ({reason}); no delta is reported, \
+                     because an unparsed file yields no symbols and would read \
+                     as a deletion of every symbol in it"
+                ));
+                let broken_callers = empty_callers();
+                let completeness = preview_completeness(
+                    &broken_callers,
+                    &parse_status,
+                    degraded_reason.as_deref(),
+                );
                 return Ok(PreviewReport {
                     index_state: IndexState::Ready,
                     recovery_action: None,
+                    completeness,
                     file_path: canonical_path.to_string(),
                     parse_status,
                     delta_available: false,
                     file_is_indexed: self.latest_extraction_for_path(canonical_path)?.is_some(),
                     compared_against: "nothing".to_string(),
-                    degraded_reason: Some(format!(
-                        "the buffer was not parsed ({reason}); no delta is reported, \
-                     because an unparsed file yields no symbols and would read \
-                     as a deletion of every symbol in it"
-                    )),
+                    degraded_reason,
                     symbols: Vec::new(),
                     bodies_not_compared: 0,
                     ambiguous_callers: 0,
-                    broken_callers: empty_callers(),
+                    broken_callers,
                 });
             }
 
@@ -8447,9 +8497,12 @@ against nothing and no symbol can be reported as removed; this is not a clean de
                 }
             }
 
+            let completeness =
+                preview_completeness(&broken_callers, &parse_status, degraded_reason.as_deref());
             Ok(PreviewReport {
                 index_state: IndexState::Ready,
                 recovery_action: None,
+                completeness,
                 file_path: canonical_path.to_string(),
                 parse_status,
                 delta_available,
@@ -8463,6 +8516,79 @@ against nothing and no symbol can be reported as removed; this is not a clean de
             })
         })
     }
+}
+
+fn diagnostics_completeness(
+    dead: &Response<devmap_analyze::DeadSymbolReport>,
+    unwired: &UnwiredReport,
+    clones: &CloneReport,
+    graph_intel: &DiagnosticsGraphIntel,
+    delta_basis: Option<&DeltaBasis>,
+    freshness: SourceFreshness,
+) -> CompositeCompleteness {
+    let mut completeness = CompositeCompleteness::from_responses([
+        ResponseCompleteness::from(dead),
+        ResponseCompleteness::from(&clones.groups),
+    ]);
+    completeness.source_freshness = freshness;
+    completeness.truncated |= unwired.truncated
+        || graph_intel.god_nodes_truncated
+        || graph_intel.circular_imports_truncated
+        || graph_intel.hotspots_truncated
+        || graph_intel.hotspots_churn_truncated
+        || dead.dead_clusters_truncated > 0;
+    if let Some(reason) = dead.dead_clusters_incomplete.as_deref() {
+        completeness.push_legacy_reason(reason);
+    }
+    if let Some(reason) = unwired.incomplete_reason.as_deref() {
+        completeness.push_legacy_reason(reason);
+    }
+    if let Some(reason) = graph_intel.incomplete_reason.as_deref() {
+        completeness.push_legacy_reason(reason);
+    }
+    if clones.lsh_incomplete {
+        completeness.push_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            Some(clones.lsh_candidates_affected),
+            format!(
+                "near-clone LSH skipped {} oversized bucket(s) affecting {} candidate(s)",
+                clones.lsh_buckets_skipped, clones.lsh_candidates_affected
+            ),
+        ));
+    }
+    if graph_intel.hotspots_churn_truncated {
+        completeness.push_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            None,
+            "git churn history window was truncated; hotspot churn counts and scores are a lower bound",
+        ));
+    }
+    if let Some(reason) = delta_basis.and_then(|basis| basis.delta_incomplete.as_deref()) {
+        completeness.push_legacy_reason(reason);
+    }
+    completeness
+}
+
+#[cfg(feature = "parse")]
+fn preview_completeness(
+    broken_callers: &Response<PreviewCaller>,
+    parse_status: &str,
+    degraded_reason: Option<&str>,
+) -> CompositeCompleteness {
+    let mut completeness =
+        CompositeCompleteness::from_responses([ResponseCompleteness::from(broken_callers)]);
+    if let Some(reason) = degraded_reason {
+        let category = match parse_status {
+            "Failed" | "Partial" | "Fallback" | "Skipped" => {
+                crate::honesty::HonestyCategory::ParseFailure
+            }
+            _ => crate::honesty::HonestyCategory::CoverageGap,
+        };
+        completeness.push_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+            category, None, reason,
+        ));
+    }
+    completeness
 }
 
 #[cfg(test)]

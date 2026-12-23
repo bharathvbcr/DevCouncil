@@ -1265,9 +1265,10 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// host-global property paths from call results, classify regex/array literals,
 /// and resolve DOM-typed local bindings and property chains without matching by
 /// `callee_name` alone. A v146 payload omits those optional fields.
-/// v148 visits Rust `union_item` nodes, so a `union` emits a `Struct` symbol
-/// and its `Field` symbols have a parent that exists. A v147 Rust payload holds
-/// the fields alone.
+/// v148 (recovered-ports line; main stamped the same number on a different
+/// payload, see 152 below) visits Rust `union_item` nodes, so a `union` emits a
+/// `Struct` symbol and its `Field` symbols have a parent that exists. A v147
+/// Rust payload holds the fields alone.
 /// v149 classifies destructuring targets and loop targets that name an existing
 /// variable as writes and Rust `&mut` borrows as read-writes, and emits the
 /// targets that had no reference: `({ a } = obj)`, `for (x of xs)`,
@@ -1283,7 +1284,23 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// declared type, and withholds or redacts `HttpClientCallSite::url` as
 /// literals already are. A v150 payload types the second block's uses by the
 /// first declaration, and may hold a credential written in a request URL.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "151";
+///
+/// 148 (main line): a Swift type written inside `[..]`, a tuple or a function
+/// type no longer types its parameter (`cs: [Command.Type]` was a `Command`, `m: [String: T]` a
+/// `String`), an array of an unnamed element is recorded as `[_]`, and a Python
+/// `self.field: T` files the field's written type as a receiver slot. Expo Router,
+/// Next.js, SvelteKit and Nuxt manifests and configs also emit their route roots
+/// (`ConfigEntryPoint` with a `framework-route-root:` target) and local config
+/// plugins (`DynamicImport`); a v147 payload has neither, so route files stay
+/// listed as unwired.
+///
+/// 152 is both lines together, under a number neither stamped: main's 148 above
+/// and the recovered-ports line's 148 to 151 (union items, access modes of
+/// destructuring and loop targets, inline suppression directives, the C# two-type
+/// local withdrawal and withheld HTTP client URLs). A payload stamped 148 by
+/// either line lacks the other's changes, and one stamped 149 to 151 lacks main's
+/// 148, so none of them may be reused.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "152";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

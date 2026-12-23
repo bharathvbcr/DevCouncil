@@ -1155,9 +1155,9 @@ fn receiver_chain_serialization_round_trip_and_legacy_defaults() {
         ReceiverChain, ReceiverChainKind, ReceiverChainStep, ReceiverChainStepKind,
     };
 
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "151");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "152");
     let key = CacheKey::for_source("java", "class A {}");
-    assert!(key.analyzer_version.ends_with(":extract-v151"));
+    assert!(key.analyzer_version.ends_with(":extract-v152"));
 
     let value_chain = ReceiverChain::value_chain(vec![
         ReceiverChainStep {

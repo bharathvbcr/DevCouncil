@@ -240,6 +240,25 @@ impl MergeQueuePlanReport {
             compatible_batches: Vec::new(),
         }
     }
+
+    /// A truncated plan cannot claim verification or a conflict verdict, also
+    /// when the plan is already degraded for another reason: both are reported.
+    fn fail_closed_when_truncated(&mut self) {
+        if !self.truncated {
+            return;
+        }
+        self.status = "degraded".to_string();
+        self.verified = false;
+        self.has_conflicts = None;
+        let truncation = format!(
+            "merge-queue plan truncated ({} of {} targets analyzed within cap/budget)",
+            self.targets_analyzed, self.targets_requested
+        );
+        self.degraded_reason = Some(match self.degraded_reason.take() {
+            Some(reason) => format!("{reason}; {truncation}"),
+            None => truncation,
+        });
+    }
 }
 
 /// Pre-collected target state for pure graph-based merge-queue planning.
@@ -287,6 +306,24 @@ pub(crate) fn plan_merge_queue_inner_with_git_program(
     targets: &[String],
     opts: &MergeQueuePlanOptions,
     merge_tree_git_program: &OsStr,
+) -> Result<MergeQueuePlanReport> {
+    plan_merge_queue_inner_with_git_program_and_quarantine_dir(
+        engine,
+        repo_root,
+        targets,
+        opts,
+        merge_tree_git_program,
+        None,
+    )
+}
+
+pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
+    engine: &StoreQueryEngine<'_>,
+    repo_root: &Path,
+    targets: &[String],
+    opts: &MergeQueuePlanOptions,
+    merge_tree_git_program: &OsStr,
+    quarantine_temp_dir: Option<&Path>,
 ) -> Result<MergeQueuePlanReport> {
     let store = engine.store();
     let started = Instant::now();
@@ -546,6 +583,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program(
                 &precollected,
                 &commit_pairs,
                 deadline,
+                quarantine_temp_dir,
             ) {
                 Ok(native_conflicts) => {
                     merged_opts.external_conflicts.extend(native_conflicts);
@@ -582,16 +620,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program(
     );
     report.targets_requested = targets.len();
     report.truncated = report.truncated || truncated;
-    if report.truncated && report.degraded_reason.is_none() {
-        // Fail-closed: a truncated plan cannot claim full verification.
-        report.status = "degraded".to_string();
-        report.verified = false;
-        report.has_conflicts = None;
-        report.degraded_reason = Some(format!(
-            "merge-queue plan truncated ({} of {} targets analyzed within cap/budget)",
-            report.targets_analyzed, report.targets_requested
-        ));
-    }
+    report.fail_closed_when_truncated();
     apply_head_drift(&mut report);
     Ok(report)
 }
@@ -721,6 +750,7 @@ fn run_native_git_merge_tree_with_program(
     precollected: &[PrecollectedMergeTarget],
     pairs: &[(usize, usize, &str, &str)],
     deadline: Instant,
+    quarantine_temp_dir: Option<&Path>,
 ) -> std::result::Result<Vec<ExternalConflictPair>, String> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -743,6 +773,22 @@ fn run_native_git_merge_tree_with_program(
         stdin_buf.push('\n');
     }
 
+    // Fail closed: set up the object quarantine before spawning `git merge-tree`
+    // so read-only planning never writes loose trees or blobs into `.git/objects`.
+    let quarantine = match quarantine_temp_dir {
+        Some(base) => devmap_extract::subprocess::ObjectQuarantine::new_in(repo_root, base),
+        None => devmap_extract::subprocess::ObjectQuarantine::new(repo_root),
+    }
+    .map_err(|e| format!("native git merge-tree object quarantine setup failed: {e}"))?;
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(
+            "native git merge-tree timed out: wall-clock budget exhausted before merge-tree check"
+                .to_string(),
+        );
+    }
+
     const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let hooks_cfg = format!("core.hooksPath={NULL_DEVICE}");
     let args = [
@@ -763,7 +809,8 @@ fn run_native_git_merge_tree_with_program(
         "--stdin",
     ];
 
-    let mut cmd = devmap_extract::subprocess::git_with_program(program, repo_root, args)
+    let mut cmd = quarantine
+        .git_with_program(program, repo_root, args)
         .map_err(|e| format!("native git merge-tree setup failed: {e}"))?;
     let bounds = devmap_extract::subprocess::Bounds {
         deadline: remaining,
@@ -1231,16 +1278,32 @@ pub fn plan_merge_queue_from_targets(
 
     let has_conflicts = !conflict_matrix.is_empty();
 
+    #[cfg(feature = "parse")]
+    let (status, verified, degraded_reason) = (
+        if has_conflicts { "conflicts" } else { "clean" }.to_string(),
+        true,
+        None,
+    );
+    #[cfg(not(feature = "parse"))]
+    let (status, verified, degraded_reason) = (
+        "degraded".to_string(),
+        false,
+        Some(
+            "devmap-query built without `parse` feature; AST parsing is disabled so merge-queue conflict filtering cannot be verified"
+                .to_string(),
+        ),
+    );
+
     MergeQueuePlanReport {
         index_state: IndexState::Ready,
         recovery_action: None,
         source_freshness: SourceFreshness::default(),
-        status: if has_conflicts { "conflicts" } else { "clean" }.to_string(),
-        verified: true,
+        status,
+        verified,
         csr_graph_available: true,
         csr_generation: Some(csr.generation()),
         base_head_sha,
-        degraded_reason: None,
+        degraded_reason,
         diagnostic_note,
         has_conflicts: Some(has_conflicts),
         targets_requested: n,
@@ -1731,8 +1794,7 @@ mod tests {
 
         let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
 
-        assert_eq!(report.status, "conflicts");
-        assert!(report.verified);
+        assert_plan_verification(&report, "conflicts");
         assert_eq!(report.has_conflicts, Some(true));
         assert_eq!(report.targets_analyzed, 7);
 
@@ -2482,14 +2544,14 @@ pub fn beta() -> i32 {
         let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/lib.rs"]);
 
         run_git_ok(&repo, &["checkout", "-b", "br-a"]);
-        std::fs::write(repo.join("src/a.txt"), "a\n").unwrap();
-        run_git_ok(&repo, &["add", "src/a.txt"]);
+        std::fs::write(repo.join("src/shared.txt"), "a\n").unwrap();
+        run_git_ok(&repo, &["add", "src/shared.txt"]);
         run_git_ok(&repo, &["commit", "-m", "a"]);
 
         run_git_ok(&repo, &["checkout", &base_sha]);
         run_git_ok(&repo, &["checkout", "-b", "br-b"]);
-        std::fs::write(repo.join("src/b.txt"), "b\n").unwrap();
-        run_git_ok(&repo, &["add", "src/b.txt"]);
+        std::fs::write(repo.join("src/shared.txt"), "b\n").unwrap();
+        run_git_ok(&repo, &["add", "src/shared.txt"]);
         run_git_ok(&repo, &["commit", "-m", "b"]);
         run_git_ok(&repo, &["checkout", "main"]);
 
@@ -2651,7 +2713,7 @@ pub fn beta() -> i32 {
         };
         let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
 
-        assert!(report.verified);
+        assert_plan_verification(&report, "conflicts");
         assert!(
             report.conflict_matrix.iter().any(|e| {
                 e.target_a == "a_caller_low_risk"
@@ -2755,7 +2817,7 @@ pub fn beta() -> i32 {
         ];
         let parallel_report =
             plan_merge_queue_from_targets(&parallel_targets, &csr, None, &opts, None);
-        assert_eq!(parallel_report.status, "clean");
+        assert_plan_verification(&parallel_report, "clean");
         assert_eq!(parallel_report.has_conflicts, Some(false));
         assert!(parallel_report.conflict_matrix.is_empty());
         assert_eq!(
@@ -2772,7 +2834,7 @@ pub fn beta() -> i32 {
             make_target_with_decl_changed("pr_callee", &[2], &[2], &["src/callee.rs"], 5),
         ];
         let drift_report = plan_merge_queue_from_targets(&drift_targets, &csr, None, &opts, None);
-        assert_eq!(drift_report.status, "conflicts");
+        assert_plan_verification(&drift_report, "conflicts");
         assert_eq!(drift_report.has_conflicts, Some(true));
         assert_eq!(drift_report.conflict_matrix.len(), 1);
         assert_eq!(
@@ -2928,8 +2990,7 @@ pub fn handle(v: i32) -> i32 {
         assert!(!opts.block_on_1hop, "block_on_1hop must default to false");
         let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
 
-        assert!(report.verified);
-        assert_eq!(report.status, "clean");
+        assert_plan_verification(&report, "clean");
         assert_eq!(report.has_conflicts, Some(false));
         assert!(
             report.conflict_matrix.is_empty(),
@@ -2987,8 +3048,7 @@ pub fn handle(v: i32) -> i32 {
         };
         let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
 
-        assert!(report.verified);
-        assert_eq!(report.status, "conflicts");
+        assert_plan_verification(&report, "conflicts");
         assert_eq!(report.has_conflicts, Some(true));
         assert!(
             report.advisory_links.is_empty(),
@@ -3061,7 +3121,7 @@ pub fn handle(v: i32) -> i32 {
             &MergeQueuePlanOptions::default(),
             None,
         );
-        assert!(report.verified);
+        assert_plan_verification(&report, "conflicts");
         assert_eq!(report.recommended_order, vec!["cyc_a", "cyc_c", "cyc_b"]);
         assert_eq!(report.conflict_matrix.len(), 3);
 
@@ -3131,7 +3191,7 @@ pub fn handle(v: i32) -> i32 {
             &MergeQueuePlanOptions::default(),
             None,
         );
-        assert!(report.verified);
+        assert_plan_verification(&report, "conflicts");
 
         let pos = |name: &str| {
             report
@@ -3204,7 +3264,7 @@ pub fn handle(v: i32) -> i32 {
             &MergeQueuePlanOptions::default(),
             None,
         );
-        assert!(report.verified);
+        assert_plan_verification(&report, "conflicts");
         assert_eq!(
             report.recommended_order[0], "z1",
             "upstream source SCC must be broken before lexically smaller downstream SCC: {:?}",
@@ -3264,5 +3324,256 @@ pub fn handle(v: i32) -> i32 {
             .expect("deserialize legacy json without cycle_break_edge");
         assert!(!decoded.conflict_matrix[0].cycle_break_edge);
         assert_eq!(decoded, report);
+    }
+
+    fn assert_plan_verification(report: &MergeQueuePlanReport, expected_parsed_status: &str) {
+        if cfg!(feature = "parse") {
+            assert!(
+                report.verified,
+                "expected verified=true with parse enabled: {report:?}"
+            );
+            assert_eq!(report.status, expected_parsed_status);
+            assert!(report.degraded_reason.is_none());
+        } else {
+            assert!(
+                !report.verified,
+                "expected verified=false without parse: {report:?}"
+            );
+            assert_eq!(report.status, "degraded");
+            assert!(
+                report.degraded_reason.is_some(),
+                "expected degraded_reason without parse: {report:?}"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "parse"))]
+    #[test]
+    fn no_parse_plan_merge_queue_from_targets_reports_unverified_degraded() {
+        let csr = build_csr(4, &[(1, 2)]);
+        let targets = vec![
+            make_target("caller", &[1], &["src/caller.rs"], &[], 1),
+            make_target("callee", &[2], &["src/callee.rs"], &[], 1),
+        ];
+        let report = plan_merge_queue_from_targets(
+            &targets,
+            &csr,
+            None,
+            &MergeQueuePlanOptions::default(),
+            None,
+        );
+        assert!(!report.verified, "no-parse build must not claim verified");
+        assert_eq!(report.status, "degraded");
+        let reason = report
+            .degraded_reason
+            .as_deref()
+            .expect("no-parse build must set degraded_reason");
+        assert!(
+            reason.contains("AST parsing is disabled"),
+            "unexpected degraded_reason: {reason}"
+        );
+    }
+
+    #[cfg(feature = "parse")]
+    fn count_loose_objects(objects_dir: &Path) -> usize {
+        let mut count = 0usize;
+        let Ok(entries) = std::fs::read_dir(objects_dir) else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else { continue };
+            if s.len() != 2 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            if let Ok(sub) = std::fs::read_dir(entry.path()) {
+                count += sub.flatten().count();
+            }
+        }
+        count
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn native_git_merge_tree_quarantine_leaves_git_objects_and_fsck_unchanged() {
+        let repo = scratch_path("quarantine-zero-odb-mutation");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 0 }\n").unwrap();
+        std::fs::write(repo.join("README.md"), "line 1\nline 2\n").unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/lib.rs"]);
+
+        // Two branches conflicting on README.md (forces merge-tree to write
+        // merged trees and conflict blobs) plus a third disjoint branch.
+        run_git_ok(&repo, &["checkout", "-b", "br-conflict-a"]);
+        std::fs::write(repo.join("README.md"), "conflict a\nline 2\n").unwrap();
+        run_git_ok(&repo, &["commit", "-am", "conflict-a"]);
+
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "br-conflict-b"]);
+        std::fs::write(repo.join("README.md"), "conflict b\nline 2\n").unwrap();
+        run_git_ok(&repo, &["commit", "-am", "conflict-b"]);
+
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "br-disjoint"]);
+        std::fs::write(repo.join("NOTES.md"), "independent\n").unwrap();
+        run_git_ok(&repo, &["add", "NOTES.md"]);
+        run_git_ok(&repo, &["commit", "-m", "disjoint"]);
+        run_git_ok(&repo, &["checkout", "main"]);
+
+        let objects_dir = repo.join(".git").join("objects");
+        let before_loose = count_loose_objects(&objects_dir);
+        let before_fsck = run_git_ok(&repo, &["fsck", "--dangling", "--no-progress"]);
+
+        let store = Store::open(&db_path).expect("open store");
+        let targets = vec![
+            "br-conflict-a".to_string(),
+            "br-conflict-b".to_string(),
+            "br-disjoint".to_string(),
+        ];
+        let report = plan_merge_queue(
+            &repo,
+            &store,
+            &targets,
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                include_merge_tree: true,
+                ..Default::default()
+            },
+        )
+        .expect("plan_merge_queue");
+
+        let after_loose = count_loose_objects(&objects_dir);
+        let after_fsck = run_git_ok(&repo, &["fsck", "--dangling", "--no-progress"]);
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert!(report.verified, "report={report:?}");
+        assert_eq!(report.status, "conflicts");
+        assert!(
+            report
+                .conflict_matrix
+                .iter()
+                .any(|e| e.git_merge_tree_conflict
+                    && e.merge_tree_paths.contains(&"README.md".to_string())),
+            "expected README.md merge-tree conflict: {:?}",
+            report.conflict_matrix
+        );
+        assert_eq!(
+            after_loose, before_loose,
+            "plan_merge_queue must add zero loose objects to .git/objects"
+        );
+        assert_eq!(
+            after_fsck, before_fsck,
+            "plan_merge_queue must add zero dangling objects to git fsck --dangling"
+        );
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn native_git_merge_tree_quarantine_setup_failure_degrades_without_spawning_merge_tree() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = scratch_path("quarantine-setup-fail");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/lib.rs"]);
+
+        run_git_ok(&repo, &["checkout", "-b", "br-a"]);
+        std::fs::write(repo.join("src/shared.txt"), "a\n").unwrap();
+        run_git_ok(&repo, &["add", "src/shared.txt"]);
+        run_git_ok(&repo, &["commit", "-m", "a"]);
+
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "br-b"]);
+        std::fs::write(repo.join("src/shared.txt"), "b\n").unwrap();
+        run_git_ok(&repo, &["add", "src/shared.txt"]);
+        run_git_ok(&repo, &["commit", "-m", "b"]);
+        run_git_ok(&repo, &["checkout", "main"]);
+
+        let scratch = scratch_path("quarantine-fail-hook");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let file_as_temp_dir = scratch.join("not-a-directory");
+        std::fs::write(&file_as_temp_dir, b"blocker").unwrap();
+        let spawn_marker = scratch.join("merge-tree-was-spawned");
+        let fake_git = scratch.join("git-marker");
+        std::fs::write(
+            &fake_git,
+            format!(
+                "#!/bin/sh\necho spawned > \"{}\"\nexit 0\n",
+                spawn_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = Store::open(&db_path).expect("open store");
+        let engine = StoreQueryEngine::new(&store);
+        let targets = vec!["br-a".to_string(), "br-b".to_string()];
+
+        let report = plan_merge_queue_inner_with_git_program_and_quarantine_dir(
+            &engine,
+            &repo,
+            &targets,
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                include_merge_tree: true,
+                ..Default::default()
+            },
+            fake_git.as_os_str(),
+            Some(&file_as_temp_dir),
+        )
+        .expect("plan_merge_queue");
+
+        let spawned = spawn_marker.exists();
+        let _ = std::fs::remove_dir_all(&scratch);
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_eq!(report.status, "degraded");
+        assert!(!report.verified);
+        assert_eq!(report.has_conflicts, None);
+        assert!(
+            report
+                .degraded_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("quarantine")),
+            "expected quarantine setup failure in degraded_reason: {:?}",
+            report.degraded_reason
+        );
+        assert!(
+            !spawned,
+            "git merge-tree must never be spawned when quarantine setup fails"
+        );
+    }
+
+    #[test]
+    fn a_truncated_plan_gives_no_conflict_verdict_even_when_already_degraded() {
+        for earlier in [None, Some("no parser in this build")] {
+            let mut report =
+                MergeQueuePlanReport::degraded(&["a".to_string(), "b".to_string()], None, "");
+            report.degraded_reason = earlier.map(str::to_string);
+            report.has_conflicts = Some(false);
+            report.targets_analyzed = 1;
+
+            report.fail_closed_when_truncated();
+            assert_eq!(report.has_conflicts, Some(false), "not truncated");
+            assert_eq!(report.degraded_reason.as_deref(), earlier);
+
+            report.truncated = true;
+            report.verified = true;
+            report.fail_closed_when_truncated();
+            assert_eq!(report.has_conflicts, None);
+            assert!(!report.verified);
+            assert_eq!(report.status, "degraded");
+            let reason = report.degraded_reason.expect("a truncated plan says why");
+            assert!(reason.contains("truncated (1 of 2 targets"), "{reason}");
+            if let Some(earlier) = earlier {
+                assert!(reason.starts_with(earlier), "{reason}");
+            }
+        }
     }
 }

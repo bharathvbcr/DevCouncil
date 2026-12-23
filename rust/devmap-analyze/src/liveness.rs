@@ -2160,6 +2160,7 @@ fn supertypes_by_type<R: ResolutionView>(
             edge.resolution,
             Some(Resolution::AmbiguousGlobal { .. })
                 | Some(Resolution::LanguageServerDispatch { .. })
+                | Some(Resolution::ScipDispatch { .. })
                 | Some(Resolution::Unresolved { .. })
         ) {
             continue;
