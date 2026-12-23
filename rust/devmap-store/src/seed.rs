@@ -50,6 +50,9 @@ impl SeedMethod {
     }
 }
 
+/// Canonical SQLite database filename for a DevMap store.
+pub const STORE_FILE_NAME: &str = "devmap.sqlite";
+
 /// The sidecars that follow a store: its CSR graph, the artifact stamp the
 /// manifest writes beside it, and the FTS5 integrity watermark metadata token.
 /// Each describes the one store it sits beside.
@@ -58,6 +61,23 @@ pub const STORE_SIDECARS: [&str; 3] = [".csr", ".artifacts.json", ".fts-watermar
 /// The SQLite files that follow a store while it is open or after a crash.
 /// A left-over one is replayed into whatever store is next placed beside it.
 pub const SQLITE_SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// Return the canonical flat relative filenames required for a local warm-start
+/// snapshot of a DevMap store (`devmap.sqlite`, SQLite sidecars, store
+/// sidecars, and the local resolver snapshot sidecar).
+///
+/// This is the single source of truth shared with `devmap --json status` so
+/// external snapshot caches (such as Go's `SnapshotCache`) automatically pick
+/// up added or renamed store sidecars without duplicating filename allowlists.
+pub fn snapshot_files() -> Vec<String> {
+    let mut files = Vec::with_capacity(2 + SQLITE_SIDECARS.len() + STORE_SIDECARS.len());
+    files.push(STORE_FILE_NAME.to_string());
+    for suffix in SQLITE_SIDECARS.into_iter().chain(STORE_SIDECARS) {
+        files.push(format!("{STORE_FILE_NAME}{suffix}"));
+    }
+    files.push(crate::RESOLVER_SNAPSHOT_SIDECAR_NAME.to_string());
+    files
+}
 
 /// `path` with `suffix` appended to its file name (`devmap.sqlite` + `-wal`).
 pub fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -317,7 +337,7 @@ pub fn remove_file_if_present(path: &Path) -> Result<()> {
 pub fn stage_seed(source: &Path, staged: &Path) -> Result<SeedMethod> {
     let before = Fingerprint::of(source)?;
     if before.wal_len == 0 {
-        let method = clone_or_copy(source, staged)?;
+        let method = clone_or_copy_store(source, staged)?;
         if Fingerprint::of(source)? == before {
             return Ok(method);
         }
@@ -343,7 +363,7 @@ pub fn stage_seed(source: &Path, staged: &Path) -> Result<SeedMethod> {
 pub fn stage_seed_healing_wal(source: &Path, staged: &Path) -> Result<SeedMethod> {
     let before = Fingerprint::of(source)?;
     if before.wal_len == 0 {
-        let method = clone_or_copy(source, staged)?;
+        let method = clone_or_copy_store(source, staged)?;
         if Fingerprint::of(source)? == before {
             return Ok(method);
         }
@@ -393,7 +413,7 @@ fn try_heal_or_pin_wal_and_clone(source: &Path, staged: &Path) -> Result<SeedMet
         drop(conn);
         let clean = Fingerprint::of(source)?;
         if clean.wal_len == 0 {
-            let method = clone_or_copy(source, staged)?;
+            let method = clone_or_copy_store(source, staged)?;
             if Fingerprint::of(source)? == clean {
                 return Ok(method);
             }
@@ -421,7 +441,7 @@ fn try_heal_or_pin_wal_and_clone(source: &Path, staged: &Path) -> Result<SeedMet
     let meta_before = std::fs::symlink_metadata(source)?;
     let len_before = meta_before.len();
     let mtime_before = meta_before.modified().ok();
-    let method = clone_or_copy(source, staged)?;
+    let method = clone_or_copy_store(source, staged)?;
     let meta_after = std::fs::symlink_metadata(source)?;
     let _ = conn.execute_batch("ROLLBACK;");
     if meta_after.len() != len_before || meta_after.modified().ok() != mtime_before {
@@ -615,10 +635,66 @@ fn seed_directory_cow_with(
 }
 
 /// Create `staged` from the file at `source`: a copy-on-write clone, or a plain
-/// copy where the filesystem has no reflink. See [`clone_or_copy_file`].
+/// copy where the filesystem has no reflink. See [`clone_or_copy_file`]. Opens and
+/// closes `source`, so never for a database: see [`clone_or_copy_store`].
 pub fn clone_or_copy(source: &Path, staged: &Path) -> Result<SeedMethod> {
     clone_or_copy_file(&std::fs::File::open(source)?, staged)
 }
+
+/// [`clone_or_copy`] for a database that connections of this process may have
+/// open. Closing a descriptor of it would drop every lock they hold, so it is
+/// cloned by name where the platform can, and otherwise read through a
+/// descriptor that is never closed.
+fn clone_or_copy_store(source: &Path, staged: &Path) -> Result<SeedMethod> {
+    if try_clone(source, staged) {
+        return Ok(SeedMethod::Clone);
+    }
+    match kept_open(source)? {
+        Some(file) => clone_or_copy_file(&file, staged),
+        None => {
+            backup(source, staged)?;
+            Ok(SeedMethod::Backup)
+        }
+    }
+}
+
+/// A descriptor of the database at `path` that stays open until the process
+/// ends, one per file; `None` once [`MAX_KEPT_OPEN`] files are held.
+///
+/// Keyed by the file, not its name, so a store replaced at the same path is
+/// opened afresh. A replaced file's blocks are not freed while it is held.
+#[cfg(unix)]
+fn kept_open(path: &Path) -> Result<Option<std::sync::Arc<std::fs::File>>> {
+    use devmap_extract::safe_fs::FileIdentity;
+    use std::sync::{Arc, Mutex, PoisonError};
+    static KEPT: Mutex<Vec<(FileIdentity, Arc<std::fs::File>)>> = Mutex::new(Vec::new());
+
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let wanted = FileIdentity::of_path(path)?;
+    if let Some((_, file)) = kept.iter().find(|(identity, _)| *identity == wanted) {
+        return Ok(Some(Arc::clone(file)));
+    }
+    if kept.len() >= MAX_KEPT_OPEN {
+        return Ok(None);
+    }
+    let file = Arc::new(std::fs::File::open(path)?);
+    // The name may have moved to another file since it was asked about. Whichever
+    // file was opened is kept: from here on, no path may close it.
+    let identity = FileIdentity::of_file(&file).unwrap_or(wanted);
+    kept.push((identity, Arc::clone(&file)));
+    Ok(Some(file))
+}
+
+/// Windows locks belong to the handle that took them, so closing this one
+/// releases nothing.
+#[cfg(not(unix))]
+fn kept_open(path: &Path) -> Result<Option<std::sync::Arc<std::fs::File>>> {
+    Ok(Some(std::sync::Arc::new(std::fs::File::open(path)?)))
+}
+
+/// Past this many databases a process copies through SQLite instead.
+#[cfg(unix)]
+const MAX_KEPT_OPEN: usize = 32;
 
 /// Create `staged` from the open file `source`: a copy-on-write clone
 /// (`fclonefileat` / `FICLONE`), or a plain copy where the filesystem has no
@@ -745,7 +821,8 @@ fn try_clone_file(_source: &std::fs::File, _staged: &Path) -> bool {
     false
 }
 
-/// Clone a whole directory tree in one `clonefile` call (APFS only).
+/// Clone a file or a whole directory tree in one `clonefile` call (APFS only).
+/// Works on names: no descriptor of `source` is opened or closed.
 #[cfg(target_os = "macos")]
 fn try_clone(source: &Path, staged: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
@@ -1541,6 +1618,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// Where a store cannot be cloned by name its descriptor is kept, because
+    /// closing it is what drops the locks; and it is kept for that file, so a
+    /// store replaced at the same path is not read through the old one.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_opened_for_copying_is_never_closed_and_follows_a_replacement() {
+        let dir = std::env::temp_dir().join(format!("devmap-kept-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, next) = (dir.join("a.sqlite"), dir.join("b.sqlite"));
+        std::fs::write(&db, b"first").unwrap();
+        std::fs::write(&next, b"second").unwrap();
+
+        let first = kept_open(&db).unwrap().expect("under the cap");
+        let again = kept_open(&db).unwrap().expect("under the cap");
+        assert!(std::sync::Arc::ptr_eq(&first, &again));
+        drop(again);
+        assert_eq!(
+            std::sync::Arc::strong_count(&first),
+            2,
+            "the registry holds one"
+        );
+        clone_or_copy_file(&first, &dir.join("copy1")).unwrap();
+
+        std::fs::rename(&next, &db).unwrap();
+        let replaced = kept_open(&db).unwrap().expect("under the cap");
+        clone_or_copy_file(&replaced, &dir.join("copy2")).unwrap();
+        assert_eq!(std::fs::read(dir.join("copy1")).unwrap(), b"first");
+        assert_eq!(std::fs::read(dir.join("copy2")).unwrap(), b"second");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn clone_or_copy_file_copies_the_held_file_not_the_name() {
         let tmp = temp_test_dir("cloneheld");
@@ -2039,5 +2148,42 @@ mod tests {
             "a failure is surfaced"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn snapshot_files_lists_canonical_flat_store_and_sidecar_names() {
+        let files = snapshot_files();
+        assert_eq!(files.first().map(String::as_str), Some(STORE_FILE_NAME));
+        assert!(
+            files
+                .iter()
+                .any(|f| f == crate::RESOLVER_SNAPSHOT_SIDECAR_NAME),
+            "snapshot_files must include {}: {files:?}",
+            crate::RESOLVER_SNAPSHOT_SIDECAR_NAME
+        );
+        for suffix in SQLITE_SIDECARS.into_iter().chain(STORE_SIDECARS) {
+            let expected = format!("{STORE_FILE_NAME}{suffix}");
+            assert!(
+                files.iter().any(|f| f == &expected),
+                "snapshot_files missing {expected}: {files:?}"
+            );
+        }
+        let unique: std::collections::BTreeSet<&str> = files.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique.len(),
+            files.len(),
+            "snapshot_files has duplicates: {files:?}"
+        );
+        for name in &files {
+            assert!(
+                !name.is_empty()
+                    && name != "."
+                    && name != ".."
+                    && !name.contains('/')
+                    && !name.contains('\\')
+                    && !name.contains(".."),
+                "snapshot_files entry must be a flat filename, got {name:?}"
+            );
+        }
     }
 }

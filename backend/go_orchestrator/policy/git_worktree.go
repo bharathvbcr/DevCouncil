@@ -131,55 +131,66 @@ func resolveWorktreeIdentity(dir string) (gitWorktreeIdentity, bool) {
 }
 
 func resolveWorktreeIdentityInternal(dir string, allowRepair bool) (gitWorktreeIdentity, bool) {
+	id, dotInfo, ok := readWorktreeIdentity(dir, allowRepair)
+	if !ok || !isRegisteredMember(id, dotInfo) {
+		return gitWorktreeIdentity{}, false
+	}
+	return id, true
+}
+
+// readWorktreeIdentity reads which git directory the checkout dir uses, as git
+// would. Whether that repository knows the checkout is isRegisteredMember's
+// question; a submodule's does not record it.
+func readWorktreeIdentity(dir string, allowRepair bool) (gitWorktreeIdentity, os.FileInfo, bool) {
 	checkout, err := safefile.ResolvePath(dir)
 	if err != nil {
-		return gitWorktreeIdentity{}, false
+		return gitWorktreeIdentity{}, nil, false
 	}
 	info, err := os.Stat(checkout)
 	if err != nil || !info.IsDir() {
-		return gitWorktreeIdentity{}, false
+		return gitWorktreeIdentity{}, nil, false
 	}
 
 	dotgit := filepath.Join(checkout, ".git")
 	dotInfo, err := os.Lstat(dotgit)
 	if err != nil {
-		return gitWorktreeIdentity{}, false
+		return gitWorktreeIdentity{}, nil, false
 	}
 
 	var gitDir string
 	switch {
 	case safefile.IsReparsePoint(dotInfo):
-		return gitWorktreeIdentity{}, false
+		return gitWorktreeIdentity{}, nil, false
 	case dotInfo.IsDir():
 		resolved, err := safefile.ResolvePath(dotgit)
 		if err != nil {
-			return gitWorktreeIdentity{}, false
+			return gitWorktreeIdentity{}, nil, false
 		}
 		gitDir = resolved
 	case dotInfo.Mode().IsRegular():
 		raw, ok := readBoundedRegularFile(dotgit, maxGitMetadataBytes)
 		if !ok {
-			return gitWorktreeIdentity{}, false
+			return gitWorktreeIdentity{}, nil, false
 		}
 		targetRaw, hasPrefix := strings.CutPrefix(raw, "gitdir: ")
 		if !hasPrefix {
-			return gitWorktreeIdentity{}, false
+			return gitWorktreeIdentity{}, nil, false
 		}
 		targetPath, ok := resolveMetadataTarget(checkout, targetRaw)
 		if !ok {
-			return gitWorktreeIdentity{}, false
+			return gitWorktreeIdentity{}, nil, false
 		}
 		resolved, err := safefile.ResolvePath(targetPath)
 		if err != nil {
 			if allowRepair && tryRepairRelocatedWorktree(checkout, "") {
-				return resolveWorktreeIdentityInternal(checkout, false)
+				return readWorktreeIdentity(checkout, false)
 			}
-			return gitWorktreeIdentity{}, false
+			return gitWorktreeIdentity{}, nil, false
 		}
 		gitDir = resolved
 	default:
 		// Reject symlinked, device, FIFO, or socket .git entries.
-		return gitWorktreeIdentity{}, false
+		return gitWorktreeIdentity{}, nil, false
 	}
 
 	commonPtr := filepath.Join(gitDir, "commondir")
@@ -187,28 +198,28 @@ func resolveWorktreeIdentityInternal(dir string, allowRepair bool) (gitWorktreeI
 	if _, lerr := os.Lstat(commonPtr); lerr == nil {
 		raw, ok := readBoundedRegularFile(commonPtr, maxGitMetadataBytes)
 		if !ok {
-			return gitWorktreeIdentity{}, false
+			return gitWorktreeIdentity{}, nil, false
 		}
 		targetPath, ok := resolveMetadataTarget(gitDir, raw)
 		if !ok {
-			return gitWorktreeIdentity{}, false
+			return gitWorktreeIdentity{}, nil, false
 		}
 		resolved, err := safefile.ResolvePath(targetPath)
 		if err != nil {
-			return gitWorktreeIdentity{}, false
+			return gitWorktreeIdentity{}, nil, false
 		}
 		commonDir = resolved
 	} else if !os.IsNotExist(lerr) {
-		return gitWorktreeIdentity{}, false
+		return gitWorktreeIdentity{}, nil, false
 	}
 
 	headInfo, err := os.Lstat(filepath.Join(gitDir, "HEAD"))
 	if err != nil || !headInfo.Mode().IsRegular() {
-		return gitWorktreeIdentity{}, false
+		return gitWorktreeIdentity{}, nil, false
 	}
 	objInfo, err := os.Stat(filepath.Join(commonDir, "objects"))
 	if err != nil || !objInfo.IsDir() {
-		return gitWorktreeIdentity{}, false
+		return gitWorktreeIdentity{}, nil, false
 	}
 
 	id := gitWorktreeIdentity{
@@ -216,10 +227,7 @@ func resolveWorktreeIdentityInternal(dir string, allowRepair bool) (gitWorktreeI
 		gitDir:    gitDir,
 		commonDir: commonDir,
 	}
-	if !isRegisteredMember(id, dotInfo) {
-		return gitWorktreeIdentity{}, false
-	}
-	return id, true
+	return id, dotInfo, true
 }
 
 // extractStaleWorktreeAdmin splits a stale absolute gitdir pointer of the form
@@ -505,10 +513,15 @@ func resolveMetadataTarget(base, raw string) (string, bool) {
 		}
 	}
 	p := filepath.FromSlash(normalizeSlashes(trimmed))
-	if filepath.IsAbs(p) {
-		return filepath.Clean(p), true
+	if !filepath.IsAbs(p) {
+		p = base + string(filepath.Separator) + p
 	}
-	return filepath.Clean(filepath.Join(base, p)), true
+	// One that is not there is for the caller to notice; one that leads
+	// elsewhere than its text says is not followed.
+	if _, asWritten, ok := withoutDots(p); ok && !asWritten {
+		return "", false
+	}
+	return filepath.Clean(p), true
 }
 
 func readBoundedRegularFile(p string, limit int64) (string, bool) {

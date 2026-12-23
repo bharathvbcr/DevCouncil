@@ -63,6 +63,16 @@
       "study_path": "docs/research/semantic-conflict-prediction.md"
     },
     {
+      "study_id": "hybrid-enrich",
+      "repository": "DevCouncil",
+      "flag_name": "DEVMAP_EXP_HYBRID_ENRICH",
+      "flag_kind": "env",
+      "status": "iterate",
+      "hypothesis_summary": "Gating selective offline SCIP index ingestion and receiver-prioritized bounded LSP enrichment behind DEVMAP_EXP_HYBRID_ENRICH=1 during devmap build raises 4-language devmap impact recall above 75% (precision >= 20%) and DevCouncil SCIP caller oracle F1 above graphify CLI (0.687) with <= 3 unverified cells while keeping query median wall < 0.500s.",
+      "owning_loop": "devmap-resolve",
+      "study_path": "docs/research/hybrid-enrich.md"
+    },
+    {
       "study_id": "suspects-fusion",
       "repository": "DevCouncil",
       "flag_name": "DEVMAP_EXP_SUSPECTS_FUSION",

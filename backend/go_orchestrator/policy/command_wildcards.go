@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/fnmatch"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 // A command that writes, restores or deletes files is judged by the paths it
@@ -206,9 +207,10 @@ func aimedComponent(part string) *protectedName {
 	pattern := readPattern(fnmatch.Fold(part))
 	var found *protectedName
 	first := len(starts)
-	for i := range protectedNames {
-		if at := protectedNames[i].firstStart(pattern, starts[:first]); at < first {
-			found, first = &protectedNames[i], at
+	names := protectedNames()
+	for i := range names {
+		if at := names[i].firstStart(pattern, starts[:first]); at < first {
+			found, first = &names[i], at
 		}
 	}
 	return found
@@ -285,7 +287,7 @@ type protectedName struct {
 
 // protectedNames is the first component of each protected pattern, folded. The
 // `.env.*` family is left to `.env`: `*test*` is not aimed at `.env.test`.
-var protectedNames = func() []protectedName {
+var protectedNames = sync.OnceValue(func() []protectedName {
 	var out []protectedName
 	add := func(rule RuleID, patterns []string) {
 		for _, pattern := range patterns {
@@ -304,7 +306,7 @@ var protectedNames = func() []protectedName {
 	add(RuleRestrictedPath, RestrictedPathPatterns)
 	add(RuleRestrictedPath, PromptInputPatterns)
 	return out
-}()
+})
 
 func newProtectedName(name string, rule RuleID) protectedName {
 	n := protectedName{name: name, rule: rule}
@@ -529,6 +531,7 @@ func (q gitQuestion) list(extra ...string) (rule RuleID, reason string, answered
 	ctx, cancel := context.WithTimeout(context.Background(), *q.time)
 	defer func() { cancel(); *q.time -= time.Since(began) }()
 	cmd := exec.CommandContext(ctx, "git", argv...)
+	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = time.Second
 	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(pair string) bool {
 		return strings.HasPrefix(pair, "GIT_")
@@ -597,8 +600,10 @@ var environmentTemplates = []string{".env.example", ".env.sample", ".env.templat
 
 // credentialFiles are the secret patterns that say what a file is, not which
 // folder it is in.
-var credentialFiles = slices.DeleteFunc(slices.Clone(SecretPathPatterns), func(pattern string) bool {
-	return strings.HasSuffix(pattern, "/**")
+var credentialFiles = sync.OnceValue(func() []string {
+	return slices.DeleteFunc(slices.Clone(SecretPathPatterns), func(pattern string) bool {
+		return strings.HasSuffix(pattern, "/**")
+	})
 })
 
 // holdsCredentials is what a broad command may not reach. A folder named
@@ -610,7 +615,7 @@ func holdsCredentials(name string, namesSecretFolder func() bool) bool {
 	if slices.Contains(environmentTemplates, fnmatch.Fold(path.Base(name))) || !mt.anyFold(SecretPathPatterns, name) {
 		return false
 	}
-	return mt.anyFold(credentialFiles, name) || namesSecretFolder()
+	return mt.anyFold(credentialFiles(), name) || namesSecretFolder()
 }
 
 func (q gitQuestion) namesSecretFolder() bool {

@@ -3320,6 +3320,8 @@ fn warm_daemon_incremental_build_matches_cold_full_across_all_query_methods() {
         ]);
         cmd.args(extra);
         cmd.env("DEVMAP_IPC_PATH", &sock);
+        // The default 12 ms probe reads a slow runner's live daemon as wedged.
+        cmd.env("DEVMAP_DAEMON_PROBE_TIMEOUT_MS", "10000");
         let out = cmd.output().expect("warm devmap build");
         assert!(
             out.status.success(),
@@ -3548,7 +3550,7 @@ fn default_daemon_rejects_ipc_build_and_cli_falls_back_locally() {
     use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
-    let base = scratch("default-daemon-ipc-build-disabled");
+    let base = scratch("no-ipc-build");
     let root = base.join("repo");
     let src = root.join("src");
     std::fs::create_dir_all(&src).unwrap();
@@ -3638,6 +3640,7 @@ fn default_daemon_rejects_ipc_build_and_cli_falls_back_locally() {
             "never",
         ])
         .env("DEVMAP_IPC_PATH", &sock)
+        .env("DEVMAP_DAEMON_PROBE_TIMEOUT_MS", "10000")
         .output()
         .expect("run devmap build");
     assert!(
@@ -4438,7 +4441,14 @@ fn non_lsp_builds_do_not_emit_legacy_json_zst_reuse_blobs() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A 1-file delta edit must NOT rewrite `delta_resolution_meta.resolver_snapshot_blob`,
+/// The resolver snapshot a build keeps beside `db`, named by digest in
+/// `delta_resolution_meta`.
+fn resolver_snapshot_bytes(db: &std::path::Path) -> Vec<u8> {
+    let path = devmap_store::resolver_snapshot_sidecar_path(db).unwrap();
+    std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+/// A 1-file delta edit must NOT rewrite the resolver snapshot,
 /// must populate `delta_bucket_deps` and `delta_resolver_patches`, must replay
 /// patches accurately across consecutive edits, must compact cleanly back to
 /// zero patch rows at `DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD`, and must match
@@ -4454,15 +4464,17 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
     let cold_gen = cold["generation_id"].as_u64().unwrap() as i64;
 
     let db = db_path(&root);
-    let (base_meta_gen, base_snapshot_blob, base_bucket_rows): (i64, Vec<u8>, i64) = {
+    let (base_meta_gen, base_snapshot, base_bucket_rows): (i64, Vec<u8>, i64) = {
         let conn = rusqlite::Connection::open(&db).unwrap();
-        let (g, blob): (i64, Vec<u8>) = conn
+        let g: i64 = conn
             .query_row(
-                "SELECT generation_id, resolver_snapshot_blob FROM delta_resolution_meta WHERE singleton = 1",
+                "SELECT generation_id FROM delta_resolution_meta WHERE singleton = 1",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .unwrap();
+        let snapshot = resolver_snapshot_bytes(&db);
+        assert!(!snapshot.is_empty());
         let patches: i64 = conn
             .query_row("SELECT COUNT(*) FROM delta_resolver_patches", [], |r| {
                 r.get(0)
@@ -4476,19 +4488,21 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
             buckets > 0,
             "cold build must populate delta_bucket_deps inverted index"
         );
-        (g, blob, buckets)
+        (g, snapshot, buckets)
     };
     assert_eq!(base_meta_gen, cold_gen);
 
     // Edit 1..(threshold - 1): each 1-file edit appends a patch row and leaves
-    // `delta_resolution_meta` (and its `resolver_snapshot_blob`) untouched.
+    // `delta_resolution_meta` and the resolver snapshot untouched. Every edit
+    // declares a new name: one that changes nothing the resolver indexes
+    // records no patch.
     let threshold = devmap_store::DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD;
     for step in 1..threshold {
         let idx = 19 - (step % 5);
         std::fs::write(
             src.join(format!("mod_{idx}.py")),
             format!(
-                "def leaf_{idx}():\n    return {val}\n\n\ndef caller_{idx}():\n    return leaf_{idx}() + {step}\n",
+                "def leaf_{idx}():\n    return {val}\n\n\ndef caller_{idx}():\n    return leaf_{idx}() + {step}\n\n\ndef added_at_{step}():\n    return {step}\n",
                 val = idx + step * 100
             ),
         )
@@ -4506,11 +4520,11 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
         );
 
         let conn = rusqlite::Connection::open(&db).unwrap();
-        let (meta_gen, blob): (i64, Vec<u8>) = conn
+        let meta_gen: i64 = conn
             .query_row(
-                "SELECT generation_id, resolver_snapshot_blob FROM delta_resolution_meta WHERE singleton = 1",
+                "SELECT generation_id FROM delta_resolution_meta WHERE singleton = 1",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .unwrap();
         assert_eq!(
@@ -4518,8 +4532,9 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
             "step {step} must not update delta_resolution_meta before compaction"
         );
         assert_eq!(
-            blob, base_snapshot_blob,
-            "step {step} must not rewrite delta_resolution_meta.resolver_snapshot_blob"
+            resolver_snapshot_bytes(&db),
+            base_snapshot,
+            "step {step} must not rewrite the resolver snapshot"
         );
         let patch_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM delta_resolver_patches", [], |r| {
@@ -4544,7 +4559,7 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
     // new generation and clear `delta_resolver_patches` back to 0 rows.
     std::fs::write(
         src.join("mod_19.py"),
-        "def leaf_19():\n    return 99999\n\n\ndef caller_19():\n    return leaf_19() + 16\n",
+        "def leaf_19():\n    return 99999\n\n\ndef caller_19():\n    return leaf_19() + 16\n\n\ndef added_last():\n    return 16\n",
     )
     .unwrap();
     let compacted = build_json(&root);
@@ -4644,7 +4659,6 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
     let _ = std::fs::remove_dir_all(&root);
 }
 
-
 /// A 1-file body-only delta build must keep Stage 2 and Stage 3 scoped to
 /// affected files: it decodes only the affected `delta_file_state` and
 /// `file_payloads.extraction_json` rows, skips re-encoding and rewriting
@@ -4691,19 +4705,10 @@ fn scoped_stage2_stage3_decodes_only_affected_rows_and_matches_cold() {
     assert_eq!(cold["delta_index_used"].as_bool(), Some(false));
     assert_eq!(cold["files_indexed"].as_u64(), Some(16));
 
-    // Snapshot the persisted resolver_snapshot_blob bytes after the cold build.
+    // The persisted resolver snapshot after the cold build.
     let db_path = db_path(&root);
-    let read_resolver_blob = |db: &std::path::Path| -> Vec<u8> {
-        let conn = rusqlite::Connection::open(db).unwrap();
-        conn.query_row(
-            "SELECT resolver_snapshot_blob FROM delta_resolution_meta WHERE singleton = 1",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap()
-    };
-    let blob_before = read_resolver_blob(&db_path);
-    assert!(!blob_before.is_empty());
+    let snapshot_before = resolver_snapshot_bytes(&db_path);
+    assert!(!snapshot_before.is_empty());
 
     // 1. Comment/non-structural edit to a single file (the steady-state `inc2`
     //    pattern): must stay strictly scoped in Stage 2, Stage 3, and Stage 4,
@@ -4755,10 +4760,10 @@ fn scoped_stage2_stage3_decodes_only_affected_rows_and_matches_cold() {
         Some(false),
         "edit with no resolver mutations must skip re-encoding resolver_snapshot_blob: {inc_body}"
     );
-    let blob_after_body = read_resolver_blob(&db_path);
     assert_eq!(
-        blob_after_body, blob_before,
-        "resolver_snapshot_blob bytes must be preserved untouched when resolver did not mutate"
+        resolver_snapshot_bytes(&db_path),
+        snapshot_before,
+        "the resolver snapshot must be preserved untouched when the resolver did not mutate"
     );
     assert_full_build_and_query_parity_with_cold(&root, "scoped-stage2-stage3-comment-edit");
 
@@ -4787,8 +4792,8 @@ fn scoped_stage2_stage3_decodes_only_affected_rows_and_matches_cold() {
     assert_full_build_and_query_parity_with_cold(&root, "scoped-stage2-stage3-body-span-edit");
 
     // 3. Delta-index-mutating edit (adds a private helper and calls it):
-    //    stays on the delta resolver index, rewrites resolver_snapshot_blob,
-    //    falls back lazily in Stage 3, and matches a cold build on every query.
+    //    stays on the delta resolver index, records a resolver patch beside the
+    //    snapshot, falls back lazily in Stage 3, and matches a cold build on every query.
     std::fs::write(
         src.join("mod_07.ts"),
         "import { computeBase } from './base';\n\
@@ -4807,10 +4812,202 @@ fn scoped_stage2_stage3_decodes_only_affected_rows_and_matches_cold() {
     );
     assert_eq!(
         inc_surface["persist_fast_path"]["resolver_snapshot_rewritten"].as_bool(),
-        Some(true),
-        "surface-mutating edit must rewrite resolver_snapshot_blob: {inc_surface}"
+        Some(false),
+        "a narrow edit must not rewrite the resolver snapshot: {inc_surface}"
     );
+    let patches: i64 = rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM delta_resolver_patches", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(patches > 0, "the edit must be recorded as a resolver patch");
     assert_full_build_and_query_parity_with_cold(&root, "scoped-stage2-stage3-surface-edit");
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn patched_wired_to_edges_three_generation_parity_with_cold() {
+    fn subsystem_edges(root: &std::path::Path) -> Vec<(String, String, i64)> {
+        let conn = rusqlite::Connection::open(db_path(root)).unwrap();
+        let gen_id: i64 = conn
+            .query_row("SELECT MAX(id) FROM generations", [], |r| r.get(0))
+            .unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT source_subsystem, target_subsystem, edge_count
+                   FROM generation_subsystem_edges
+                  WHERE generation_id = ?1
+                  ORDER BY source_subsystem, target_subsystem",
+            )
+            .unwrap();
+        stmt.query_map([gen_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+    }
+
+    fn run_case(label: &str, start_wired: bool) {
+        let root = scratch(label);
+        let _ = std::fs::remove_dir_all(&root);
+        let rust_src = root.join("rust").join("src");
+        let go_runner = root.join("go").join("runner");
+        let ts_src = root.join("src");
+        std::fs::create_dir_all(&rust_src).unwrap();
+        std::fs::create_dir_all(&go_runner).unwrap();
+        std::fs::create_dir_all(&ts_src).unwrap();
+
+        std::fs::write(
+            root.join("rust").join("Cargo.toml"),
+            "[package]\nname = \"worker-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [[bin]]\nname = \"worker-bin\"\npath = \"src/main.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            rust_src.join("main.rs"),
+            "fn run_worker() -> i32 { 42 }\nfn main() { let _ = run_worker(); }\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("go.mod"),
+            "module example.com/wiredparity\n\ngo 1.22\n",
+        )
+        .unwrap();
+        std::fs::write(
+            go_runner.join("runner.go"),
+            "package runner\n\nimport \"os/exec\"\n\nfunc Run(binary string) {\n\t_ = exec.Command(binary, \"--check\")\n}\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            ts_src.join("math.ts"),
+            "export function compute(x: number): number { return x + 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ts_src.join("consumer.ts"),
+            "import { compute } from './math';\nexport function runTs(n: number): number { return compute(n); }\n",
+        )
+        .unwrap();
+
+        // Keep `const identity` as the same Go symbol (so `global_surface_hash`
+        // stays stable and the delta fast path applies) while toggling a
+        // private TypeScript helper in `src/math.ts` so Gen 2 mutates the
+        // resolver index and writes a narrow patch row into
+        // `delta_resolver_patches` + `delta_patch_meta`, leaving
+        // `delta_resolution_meta.wired_to_edges_blob` at Gen 1.
+        let write_state = |wired: bool, helper_suffix: &str| {
+            let hints = if wired {
+                "package runner\n\nconst identity = \"worker-bin\"\n"
+            } else {
+                "package runner\n\nconst identity = \"other-tool\"\n"
+            };
+            std::fs::write(go_runner.join("hints.go"), hints).unwrap();
+            std::fs::write(
+                ts_src.join("math.ts"),
+                format!(
+                    "function helper_{helper_suffix}(v: number): number {{ return v; }}\n\
+                     export function compute(x: number): number {{ return helper_{helper_suffix}(x) + 1; }}\n"
+                ),
+            )
+            .unwrap();
+        };
+
+        // Gen 1 (cold): base state (`start_wired`).
+        write_state(start_wired, "gen1");
+        let gen1 = build_json(&root);
+        assert_eq!(
+            gen1["delta_index_used"].as_bool(),
+            Some(false),
+            "{label}: gen1 must be a cold build: {gen1}"
+        );
+
+        // Gen 2 (narrow incremental): flip `hints.go` to `!start_wired` and
+        // mutate a private TS helper in `src/math.ts`, writing the updated
+        // `WiredTo` edges only to `delta_patch_meta`.
+        write_state(!start_wired, "gen2");
+        let gen2 = build_json(&root);
+        assert_eq!(
+            gen2["delta_index_used"].as_bool(),
+            Some(true),
+            "{label}: gen2 must use delta fast path: {gen2}"
+        );
+        {
+            let store = devmap_store::Store::open(db_path(&root)).unwrap();
+            assert!(
+                store.delta_resolver_patch_count().unwrap() > 0,
+                "{label}: gen2 precondition failed: expected narrow resolver patch row"
+            );
+        }
+
+        // Gen 3 (narrow incremental): revert ONLY `hints.go` back to
+        // `start_wired` (leaving `src/math.ts` unchanged so symbol spans stay
+        // identical and Stage 2/3 remain eligible for the scoped fast path).
+        // If delta edge loaders read stale `delta_resolution_meta` instead of
+        // `delta_patch_meta`, prev_wired_to == new_wired_to and scoped guards
+        // skip full-corpus fallback, diverging from a clean build.
+        write_state(start_wired, "gen2");
+        let gen3 = build_json(&root);
+        assert_eq!(
+            gen3["delta_index_used"].as_bool(),
+            Some(true),
+            "{label}: gen3 must use delta fast path: {gen3}"
+        );
+
+        let inc_edges = graph(&root);
+        let wired_count = inc_edges
+            .iter()
+            .filter(|row| row.contains("WiredTo"))
+            .count();
+        let expected_wired = usize::from(start_wired);
+        assert_eq!(
+            wired_count, expected_wired,
+            "{label}: expected {expected_wired} WiredTo edge(s) after gen3, got {inc_edges:?}"
+        );
+
+        // Full store + standard CLI parity check against a clean cold build.
+        assert_full_build_and_query_parity_with_cold(&root, label);
+
+        // Additional cross-language parity checks: `generation_subsystem_edges`,
+        // `devmap architecture`, `devmap impact`, and `devmap deps` on the
+        // process-invocation seam endpoints.
+        let cold_root = scratch(&format!("{label}-extra-cold"));
+        let _ = std::fs::remove_dir_all(&cold_root);
+        copy_tree(&root, &cold_root);
+        build(&cold_root);
+
+        assert_eq!(
+            subsystem_edges(&root),
+            subsystem_edges(&cold_root),
+            "{label}: generation_subsystem_edges diverged between incremental and cold build"
+        );
+        for query_args in [
+            &["architecture"][..],
+            &["impact", "rust/src/main.rs"][..],
+            &["deps", "go/runner/runner.go"][..],
+        ] {
+            assert_eq!(
+                run_query_json(&root, query_args),
+                run_query_json(&cold_root, query_args),
+                "{label}: CLI query {:?} diverged between incremental and cold build",
+                query_args
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&cold_root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Case A: 0 -> 1 -> 0 WiredTo edges
+    run_case("wired-to-3gen-case-a-0-1-0", false);
+    // Case B: 1 -> 0 -> 1 WiredTo edges
+    run_case("wired-to-3gen-case-b-1-0-1", true);
 }
