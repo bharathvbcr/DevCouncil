@@ -2,7 +2,7 @@ use anyhow::bail;
 use devmap_query::{ArchCheckOptions, ArchCheckReport, SubsystemGranularity};
 
 use crate::cli::Cli;
-use crate::output::{emit_unavailable, open_for_read};
+use crate::output::{emit_completeness_footer, emit_unavailable, open_for_read};
 
 #[derive(clap::Args)]
 #[group(id = "ArchCheck")]
@@ -47,7 +47,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
         emit_arch_check(&report);
-        store.warn_incomplete()?;
+        emit_completeness_footer(&report, Some(&store), cli.verbose)?;
     }
 
     let diff_unavailable = report.diff.as_ref().is_some_and(|d| !d.available);
@@ -151,6 +151,14 @@ fn emit_arch_check(report: &ArchCheckReport) {
                 outln!("     ... ({} more edge(s))", cycle.edge_count - 5);
             }
         }
+        if report.subsystem_cycles_total > report.subsystem_cycles.len() {
+            outln!(
+                "  ... ({} more cycle(s) omitted by --limit; {} of {} shown)",
+                report.subsystem_cycles_total - report.subsystem_cycles.len(),
+                report.subsystem_cycles.len(),
+                report.subsystem_cycles_total
+            );
+        }
     }
 
     if !report.boundary_violations.is_empty() {
@@ -170,6 +178,14 @@ fn emit_arch_check(report: &ArchCheckReport) {
                 violation.edge.source_symbol,
                 violation.edge.target_symbol,
                 reason
+            );
+        }
+        if report.boundary_violations_total > report.boundary_violations.len() {
+            outln!(
+                "  ... ({} more boundary violation(s) omitted by --limit; {} of {} shown)",
+                report.boundary_violations_total - report.boundary_violations.len(),
+                report.boundary_violations.len(),
+                report.boundary_violations_total
             );
         }
     }

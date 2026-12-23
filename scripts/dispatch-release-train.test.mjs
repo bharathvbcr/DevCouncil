@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { verifyReleaseTrainManifest } from "../packages/shared-contracts/index.mjs";
 import {
   applyVerifiedReleaseToManifest,
   dispatchReleaseTrain,
@@ -43,10 +44,73 @@ test("verifyReleaseAssets fails closed when devmap-cli-installer.sh is missing",
           { name: "devmap-cli-installer.ps1" },
           { name: "release-compat.json" },
           { name: "SHA256SUMS" },
+          { name: "waylode-sidecar-manifest.json" },
         ],
       }),
     /fail-closed:.*devmap-cli-installer\.sh/,
   );
+});
+
+test("verifyReleaseAssets fails closed when waylode-sidecar-manifest.json is missing from DevCouncil or Manvi", () => {
+  const train = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "protocols/release-train/v1.json"), "utf8"),
+  );
+  assert.throws(
+    () =>
+      verifyReleaseAssets(train, "DevCouncil", "v0.2.5", {
+        tag_name: "v0.2.5",
+        draft: false,
+        assets: [
+          { name: "devmap-cli-installer.sh" },
+          { name: "devmap-cli-installer.ps1" },
+          { name: "release-compat.json" },
+          { name: "SHA256SUMS" },
+        ],
+      }),
+    /fail-closed:.*waylode-sidecar-manifest\.json/,
+  );
+  assert.throws(
+    () =>
+      verifyReleaseAssets(train, "Manvi", "v0.1.0", {
+        tag_name: "v0.1.0",
+        draft: false,
+        assets: [
+          { name: "manvi-v0.1.0-darwin-arm64" },
+          { name: "manvi-v0.1.0-linux-amd64" },
+          { name: "manvi-desktop-v0.1.0-darwin-arm64" },
+          { name: "PROVENANCE.json" },
+          { name: "SHA256SUMS" },
+        ],
+      }),
+    /fail-closed:.*waylode-sidecar-manifest\.json/,
+  );
+  // Also verify required_schema_keys resolve to top-level schemas (dc_store_schema=12, workbench_schema=20).
+  const verified = verifyReleaseTrainManifest(path.join(REPO_ROOT, "packages/shared-contracts"), {
+    repoReleaseTrainPath: path.join(REPO_ROOT, "protocols/release-train/v1.json"),
+  });
+  assert.equal(verified.ok, true, verified.errors.join("; "));
+  assert.equal(train.schemas.dc_store_schema, 12);
+  assert.equal(train.schemas.workbench_schema, 20);
+  for (const name of ["DevCouncil", "Manvi", "GitPulse", "Jarvis"]) {
+    assert.ok(
+      train.repositories[name].required_schema_keys.includes("dc_store_schema"),
+      `${name}.required_schema_keys must include dc_store_schema`,
+    );
+    assert.ok(
+      train.repositories[name].required_schema_keys.includes("workbench_schema"),
+      `${name}.required_schema_keys must include workbench_schema`,
+    );
+    assert.equal(
+      verified.resolvedSchemas[name].dc_store_schema,
+      train.schemas.dc_store_schema,
+      `${name} resolved dc_store_schema must match top-level schemas`,
+    );
+    assert.equal(
+      verified.resolvedSchemas[name].workbench_schema,
+      train.schemas.workbench_schema,
+      `${name} resolved workbench_schema must match top-level schemas`,
+    );
+  }
 });
 
 test("verifyReleaseAssets fails closed when cross-platform GitPulse installers are missing", () => {
@@ -87,6 +151,7 @@ test("dispatchReleaseTrain refuses draft releases and leaves manifest untouched"
               { name: "devmap-cli-installer.ps1" },
               { name: "release-compat.json" },
               { name: "SHA256SUMS" },
+              { name: "waylode-sidecar-manifest.json" },
             ],
           },
         }),
@@ -117,6 +182,7 @@ test("dispatchReleaseTrain verifies assets, updates manifest, and dispatches in 
           { name: "devmap-cli-installer.ps1" },
           { name: "release-compat.json" },
           { name: "SHA256SUMS" },
+          { name: "waylode-sidecar-manifest.json" },
         ],
       },
     });
@@ -178,6 +244,7 @@ test("dispatchReleaseTrain fails closed when shared-contracts manifest is tamper
               { name: "devmap-cli-installer.ps1" },
               { name: "release-compat.json" },
               { name: "SHA256SUMS" },
+              { name: "waylode-sidecar-manifest.json" },
             ],
           },
         }),
@@ -237,6 +304,7 @@ test("dispatchReleaseTrain fails closed when protocols/release-train/v1.json dri
               { name: "devmap-cli-installer.ps1" },
               { name: "release-compat.json" },
               { name: "SHA256SUMS" },
+              { name: "waylode-sidecar-manifest.json" },
             ],
           },
         }),
