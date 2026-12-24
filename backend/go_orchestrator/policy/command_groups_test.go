@@ -108,7 +108,7 @@ func TestALineWithoutASubshellIsReadOnce(t *testing.T) {
 		`(cat "a)b" x) || (ls)`:    "cat \"a)b\" x\n\nls",
 		"(case a in a) ls;; esac)": "case a in a\n ls;; esac",
 	} {
-		if got := groupedCommands(line); got != want {
+		if got, _ := groupedCommands(line); got != want {
 			t.Errorf("%q: %q, want %q", line, got, want)
 		}
 	}
