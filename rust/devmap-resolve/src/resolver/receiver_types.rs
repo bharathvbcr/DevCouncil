@@ -1,3 +1,4 @@
+use super::inference::InferenceFrame;
 use super::*;
 
 impl Resolver {
@@ -134,6 +135,22 @@ impl Resolver {
         name: &str,
         binding: Option<&devmap_extract::model::LocalBinding>,
     ) -> Option<String> {
+        // The one question every inference loop comes back to; see [`super::inference`].
+        let _frame = InferenceFrame::open((
+            file,
+            scope,
+            name,
+            binding.map(|b| {
+                (
+                    b.start_byte,
+                    b.name.as_str(),
+                    b.scope.as_deref(),
+                    b.declared_type.as_deref(),
+                    b.initializer.as_deref(),
+                    b.element_of.as_deref(),
+                )
+            }),
+        ))?;
         let ty = self.receiver_type_unchecked(file, scope, name, binding)?;
         if self.family_of_file(file) == Some(LangFamily::Swift) {
             return self.resolve_swift_type_alias(file, scope, &ty);
