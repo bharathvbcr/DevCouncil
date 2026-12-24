@@ -1001,6 +1001,59 @@ fn assert_matches_cold(root: &std::path::Path) {
     assert_eq!(incremental_analysis, analysis(root));
 }
 
+/// A contract artifact's node belongs to no source file, so an incremental
+/// build that reloads the graph file by file has to put it back.
+#[test]
+fn an_edit_keeps_the_contract_nodes() {
+    let root = scratch("contract-nodes");
+    write_independent_tree(&root);
+    let protocols = root.join("protocols/example");
+    std::fs::create_dir_all(&protocols).unwrap();
+    std::fs::write(protocols.join("wire.v1.json"), r#"{"$id": "wire/v1"}"#).unwrap();
+    std::fs::write(
+        root.join("src/reader.py"),
+        "def read():\n    return open('protocols/example/wire.v1.json')\n",
+    )
+    .unwrap();
+    build(&root);
+    let nodes = |root: &std::path::Path| {
+        let conn = rusqlite::Connection::open(db_path(root)).unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM edge_rows
+              WHERE valid_to IS NULL AND edge_kind = 'Defines'
+                AND source_symbol = 'contract:protocols/example/wire.v1.json'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        nodes(&root),
+        1,
+        "fixture precondition: a clean build has it"
+    );
+
+    // A new function changes the graph, so the whole corpus is reloaded.
+    std::fs::write(
+        root.join("src/mod_19.py"),
+        "def leaf_19():\n    return 19\n\n\ndef added():\n    return leaf_19()\n",
+    )
+    .unwrap();
+    let out = Command::new(devmap())
+        .args(["build", ".", "--json"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["delta_index_used"], true,
+        "fixture precondition: the build under test is incremental"
+    );
+    assert_eq!(nodes(&root), 1);
+    assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A one-file edit of an independent module must not re-resolve the other files.
 ///
 /// The cold build and the edit are the same tree the analysis-equivalence

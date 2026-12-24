@@ -59,6 +59,16 @@ impl Resolver {
         self.emit_contract_edges_inner(extractions, false, edges);
     }
 
+    /// The synthetic `contract:<path>` nodes alone.
+    ///
+    /// The store keeps an incremental build's edges by source file, and no file
+    /// owns these, so whoever reloads the corpus from it has to add them back.
+    pub fn contract_node_edges(&self) -> Vec<ResolvedEdge> {
+        let mut edges = Vec::new();
+        self.emit_contract_edges(&[], &mut edges);
+        edges
+    }
+
     pub(super) fn contract_matcher(&self) -> ContractMatcher<'_> {
         let mut contract_by_path: BTreeMap<&str, String> = BTreeMap::new();
         let mut contract_filenames: BTreeSet<&str> = BTreeSet::new();

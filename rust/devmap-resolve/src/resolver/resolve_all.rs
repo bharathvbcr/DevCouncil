@@ -526,6 +526,16 @@ impl ResolutionEdgesSnapshot {
         }
     }
 
+    /// Add the edges no source file owns, from [`Resolver::contract_node_edges`].
+    pub fn add_contract_nodes(&mut self, mut nodes: Vec<ResolvedEdge>) {
+        if nodes.is_empty() {
+            return;
+        }
+        sort_edges(&mut nodes);
+        let edges = std::mem::take(&mut self.edges);
+        self.edges = merge_sorted_edges(edges.into_iter(), nodes.into_iter());
+    }
+
     /// Move `edges` and `unresolved` into `result` after persisting `self`.
     pub fn finish_into(self, mut result: ResolutionResult) -> ResolutionResult {
         result.edges = self.edges;

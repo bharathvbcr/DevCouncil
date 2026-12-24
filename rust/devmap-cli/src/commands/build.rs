@@ -978,6 +978,7 @@ fn run_build(
     }
 
     let mut delta_output: Option<DeltaFastPathOutput> = None;
+    let mut contract_nodes: Vec<devmap_resolve::ResolvedEdge> = Vec::new();
 
     if !*full
         && !effective_lsp
@@ -1166,6 +1167,8 @@ fn run_build(
                                                     // scoped prior edges so Resolver never
                                                     // coexists with Stage 3/4 structures.
                                                     drop(res_meta);
+                                                    contract_nodes =
+                                                        delta_resolver.contract_node_edges();
                                                     drop(delta_resolver);
 
                                                     match load_resolution_edges_for_paths_from_store(
@@ -2115,6 +2118,7 @@ fn run_build(
             usage,
         };
         let partial_res = res_edges.apply_delta(patch);
+        res_edges.add_contract_nodes(contract_nodes.clone());
         *resolution = BuildResolution::Owned(res_edges.finish_into(partial_res));
 
         let mut full_extractions = load_analysis_extractions_from_store(&store)
