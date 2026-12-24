@@ -15,7 +15,7 @@
 //! this store used for nothing and every reader ignores, so it needs no schema
 //! number of its own.
 
-use super::{lock_conn, Store};
+use super::{lock_conn, refusal, Store};
 use rusqlite::{Connection, Result};
 use std::path::Path;
 
@@ -49,62 +49,149 @@ impl Store {
             || Self::holds_payloads_of_an_older_extractor(&conn, false)?)
     }
 
-    /// Take out what earlier extractors stored, or say why that has to wait.
-    ///
-    /// The caller holds the writer lock. The store is stamped clean after the
-    /// last step and not before, so a run that stops partway is repeated by
-    /// the next build.
-    pub fn take_out_older_text(&self) -> Result<Option<String>> {
+    /// Withdraw the stamp of a store that holds a payload of an earlier
+    /// extractor. Asked before anything is deleted from it: once those rows are
+    /// gone, only the stamp can say that their bytes may still be in the file.
+    pub(super) fn withdraw_a_stamp_that_is_wrong(conn: &Connection) -> Result<()> {
+        if Self::is_stamped_clean(conn)? && Self::holds_payloads_of_an_older_extractor(conn, false)?
         {
-            let conn = lock_conn(&self.conn)?;
-            if Self::holds_payloads_of_an_older_extractor(&conn, true)? {
-                return Ok(Some(
-                    "the latest index was made by an earlier extractor".to_string(),
-                ));
-            }
-            let size: i64 = conn.query_row(
-                "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
-                [],
-                |row| row.get(0),
-            )?;
-            let need = crate::disk_space::rewrite_needs(size.unsigned_abs());
-            let free = self
-                .db_path
-                .as_deref()
-                .and_then(Path::parent)
-                .and_then(crate::disk_space::free_bytes);
+            conn.pragma_update(None, "application_id", 0)?;
+        }
+        Ok(())
+    }
+
+    /// Why a build could not take out older text now, as far as reading tells:
+    /// the latest generation is older text itself, or there is no room for the
+    /// rewrite. `None` when the next build can.
+    pub fn older_text_waits_for(&self) -> Result<Option<String>> {
+        let conn = lock_conn(&self.conn)?;
+        if Self::holds_payloads_of_an_older_extractor(&conn, true)? {
+            return Ok(Some(
+                "the latest index was made by an earlier extractor".to_string(),
+            ));
+        }
+        let size: i64 = conn.query_row(
+            "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+            [],
+            |row| row.get(0),
+        )?;
+        let size = size.unsigned_abs();
+        let store = self.db_path.as_deref().and_then(Path::parent);
+        let copy = crate::disk_space::sqlite_temp_dir();
+        for (what, dir, need) in [
+            ("the store", store, crate::disk_space::rewrite_needs(size)),
+            (
+                "temporary files",
+                Some(copy.as_path()),
+                crate::disk_space::upgrade_needs(size),
+            ),
+        ] {
+            let free = dir.and_then(crate::disk_space::free_bytes);
             if let Some(free) = free.filter(|free| *free < need) {
                 return Ok(Some(format!(
-                    "rewriting the store asks for {} MiB of free space on its disk; {} MiB are free",
+                    "rewriting the store asks for {} MiB of free space on the disk of {what}; \
+                     {} MiB are free",
                     need.div_ceil(1 << 20),
                     free >> 20
                 )));
             }
-            // Asked before the rewrite too, which would be for nothing.
-            if Self::truncate_wal(&conn, Self::CHECKPOINT_BUSY_TIMEOUT)?.0 != 0 {
-                return Ok(Some(Self::BEING_READ.to_string()));
-            }
+        }
+        Ok(None)
+    }
+
+    /// Take out what earlier extractors stored, or say why that has to wait.
+    ///
+    /// The caller holds the writer lock. The store is stamped clean after the
+    /// last step, and loses a stamp it had before the first, so a run that
+    /// stops partway is repeated by the next build.
+    pub fn take_out_older_text(&self) -> Result<Option<String>> {
+        Self::withdraw_a_stamp_that_is_wrong(&*lock_conn(&self.conn)?)?;
+        if let Some(why) = self.older_text_waits_for()? {
+            return Ok(Some(why));
+        }
+        // Asked before the rewrite too, which would be for nothing.
+        if !self.log_is_empty()? {
+            return Ok(Some(Self::BEING_READ.to_string()));
         }
         self.prune_generations(1, &[], true)?;
         self.prune_extraction_cache()?;
-        let conn = lock_conn(&self.conn)?;
         // Declarations and verdicts read out of other commits, by whichever
         // extractor ran then. Both are recomputed when they are next asked for.
-        conn.execute_batch(
+        lock_conn(&self.conn)?.execute_batch(
             "DELETE FROM breaking_file_decl_cache; DELETE FROM breaking_range_verdict_cache;",
         )?;
-        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-        conn.execute_batch("VACUUM")?;
+        interruption::point("the rows are gone")?;
+        self.rewrite_file()?;
+        interruption::point("the file is rewritten")?;
         // Until the log is folded in, the file on disk is still the old one.
-        if Self::truncate_wal(&conn, Self::CHECKPOINT_BUSY_TIMEOUT)?.0 != 0 {
+        if !self.log_is_empty()? {
             return Ok(Some(Self::BEING_READ.to_string()));
         }
-        #[cfg(feature = "parse")]
-        if let Some(dir) = self.db_path.as_deref().and_then(Path::parent) {
-            super::sweep_orphaned_build_temps(dir);
+        interruption::point("the log is empty")?;
+        if let Some(path) = &self.db_path {
+            #[cfg(feature = "parse")]
+            if let Some(dir) = path.parent() {
+                super::sweep_orphaned_build_temps(dir);
+            }
+            Self::remove_resolver_caches(path).map_err(|error| {
+                refusal(format!("a resolver cache could not be removed: {error}"))
+            })?;
         }
-        Self::stamp_clean(&conn)?;
+        Self::stamp_clean(&*lock_conn(&self.conn)?)?;
         Ok(None)
+    }
+
+    fn log_is_empty(&self) -> Result<bool> {
+        let conn = lock_conn(&self.conn)?;
+        Ok(Self::truncate_wal(&conn, Self::CHECKPOINT_BUSY_TIMEOUT)?.0 == 0)
+    }
+
+    /// `VACUUM`, with SQLite's copy of the store in a temporary file. Every
+    /// connection keeps such things in memory otherwise, and this one is as
+    /// large as the store.
+    fn rewrite_file(&self) -> Result<()> {
+        let conn = lock_conn(&self.conn)?;
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        conn.pragma_update(None, "temp_store", "FILE")?;
+        let rewritten = conn.execute_batch("VACUUM");
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        rewritten
+    }
+
+    /// The directories beside the store in which a resolver keeps what it read
+    /// of each file. The next build that wants one makes it again.
+    ///
+    /// Only for the store of a state directory: a copy that is staged beside it
+    /// has none of its own.
+    fn remove_resolver_caches(store: &Path) -> std::io::Result<()> {
+        let is_live = store.ends_with(Path::new("codeintel").join(crate::STORE_FILE_NAME));
+        let Some(state) = store.parent().and_then(Path::parent).filter(|_| is_live) else {
+            return Ok(());
+        };
+        for entry in std::fs::read_dir(state)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let is_cache = ["resolution-reuse-", "resolution-delta-", "lsp-reuse-"]
+                .iter()
+                .any(|kind| name.to_string_lossy().starts_with(kind));
+            if is_cache && entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the latest generation came from an archive without literals, so
+    /// that nothing can be resolved from its documents without loss.
+    pub fn latest_generation_was_stripped(&self) -> Result<bool> {
+        lock_conn(&self.conn)?.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM file_rows r JOIN file_payloads p ON p.payload_id = r.payload_id
+                  WHERE r.valid_to IS NULL
+                    AND substr(p.analyzer_version, -length(?1)) = ?1)",
+            [crate::strip::STRIPPED],
+            |row| row.get(0),
+        )
     }
 
     /// Whether a stored file, or with `latest_only` one of the latest
@@ -132,5 +219,51 @@ impl Store {
             }
         }
         Ok(false)
+    }
+}
+
+/// Where a test stops the clean-up.
+pub mod interruption {
+    use rusqlite::Result;
+
+    /// What stopping means.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[derive(Clone, Copy)]
+    pub enum Stop {
+        /// The step fails, as on a full disk.
+        Fail,
+        /// The process ends without unwinding, as when it is killed.
+        Abort,
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    thread_local! {
+        static AT: std::cell::Cell<Option<(&'static str, Stop)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Run `run` on this thread and stop the clean-up once it is `at`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn stopping<T>(at: &'static str, stop: Stop, run: impl FnOnce() -> T) -> T {
+        AT.set(Some((at, stop)));
+        let result = run();
+        AT.set(None);
+        result
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(super) fn point(here: &str) -> Result<()> {
+        match AT.get() {
+            Some((at, Stop::Fail)) if at == here => {
+                Err(super::refusal(format!("stopped when {here}")))
+            }
+            Some((at, Stop::Abort)) if at == here => std::process::abort(),
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    pub(super) fn point(_: &str) -> Result<()> {
+        Ok(())
     }
 }

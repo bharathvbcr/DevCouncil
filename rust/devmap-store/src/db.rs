@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod breaking_cache;
 mod clean;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use clean::interruption;
 mod delta_reuse;
 #[cfg(feature = "parse")]
 pub(crate) use delta_reuse::{

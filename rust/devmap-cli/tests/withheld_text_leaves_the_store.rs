@@ -265,7 +265,16 @@ fn found(dir: &Path, words: &[String]) -> BTreeSet<(String, String)> {
                 pending.push(path);
                 continue;
             }
-            look(&path.display().to_string(), &fs::read(&path).unwrap());
+            let bytes = fs::read(&path).unwrap();
+            look(&path.display().to_string(), &bytes);
+            // Caches are compressed, some of them behind a header.
+            const ZSTD: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+            let head = &bytes[..bytes.len().min(600)];
+            if let Some(at) = head.windows(4).position(|start| start == ZSTD) {
+                if let Ok(text) = zstd::stream::decode_all(&bytes[at..]) {
+                    look(&format!("{} unpacked", path.display()), &text);
+                }
+            }
             if path.extension().is_some_and(|kind| kind == "sqlite") {
                 look_into_store(&path, &mut look);
             }
@@ -388,6 +397,17 @@ fn a_build_on_an_unpacked_store_finds_what_a_fresh_one_does() {
     assert_eq!(status["analyzer_freshness"], true, "{status}");
     assert_eq!(graph(&unpacked), graph(&root));
 
+    // A lane would resolve its edits from the documents, so not from these.
+    let lane = scratch("rebuilt-lane").join("lane");
+    let at = lane.to_str().unwrap();
+    git(&unpacked, &["worktree", "add", "-q", "--detach", at]);
+    let args = ["seed", "--stacked", "--from", unpacked.to_str().unwrap()];
+    let refused = devmap(&lane, &args);
+    let said = String::from_utf8_lossy(&refused.stderr).into_owned()
+        + &String::from_utf8_lossy(&refused.stdout);
+    assert!(!refused.status.success(), "{said}");
+    assert!(said.contains("archive without literals"), "{said}");
+
     for copy in [&unpacked, &fresh] {
         fs::write(copy.join("more.py"), "def more():\n    return 1\n").unwrap();
         succeed(copy, &["build", "--manifest"]);
@@ -483,7 +503,20 @@ fn a_packed_store_holds_no_literal() {
 fn the_first_build_after_an_earlier_extractor_leaves_nothing_it_stored() {
     let (root, words) = project("aged");
     age(&root);
-    assert!(!found(&root.join(".devmap"), &words).is_empty());
+    // Two caches of what a resolver read, as a build with a language server
+    // leaves them.
+    let caches = ["resolution-reuse-47-zst2", "lsp-reuse-47-zst1"].map(|name| {
+        let cache = root.join(".devmap").join(name);
+        fs::create_dir_all(&cache).unwrap();
+        let blob = zstd::stream::encode_all(words[0].as_bytes(), 1).unwrap();
+        fs::write(cache.join("0.json.zst"), blob).unwrap();
+        cache
+    });
+    let before = found(&root.join(".devmap"), &words);
+    for cache in &caches {
+        let cache = cache.display().to_string();
+        assert!(before.iter().any(|(_, place)| place.starts_with(&cache)));
+    }
     let pending_before = older_text_pending(&root);
 
     // Gone from the source, so the store has no reason to hold any of it.

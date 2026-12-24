@@ -997,6 +997,14 @@ fn publish_base_snapshot_with(source_root: &Path, reuse: bool) -> Result<(PathBu
                 source_canon.display()
             );
         }
+        if store.latest_generation_was_stripped()? {
+            bail!(
+                "donor store {} was unpacked from an archive without literals; run `devmap build` \
+                 in {} first",
+                source_db.display(),
+                source_canon.display()
+            );
+        }
         let generation_id = store.latest_generation_id()?.ok_or_else(|| {
             anyhow::anyhow!(
                 "donor store {} has no indexed generation",

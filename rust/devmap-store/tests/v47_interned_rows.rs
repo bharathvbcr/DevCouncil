@@ -8,7 +8,8 @@ use devmap_extract::{extract_file, Extraction, SymbolKind};
 use devmap_resolve::Resolver;
 use devmap_store::payload_stage::PayloadStagingDb;
 use devmap_store::{
-    GenerationSidecars, GenerationWriteOpts, Store, VacuumAction, CURRENT_SCHEMA_VERSION,
+    interruption, GenerationSidecars, GenerationWriteOpts, Store, VacuumAction,
+    CURRENT_SCHEMA_VERSION,
 };
 use rusqlite::Connection;
 use std::fs;
@@ -961,6 +962,141 @@ fn a_clean_up_without_room_is_left_for_later_and_said_to_be() {
     assert_eq!(store.generation_count().unwrap(), 2, "nothing was given up");
     assert_eq!(store.take_out_older_text().unwrap(), None);
     assert!(!store.may_hold_older_text().unwrap());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const INTERRUPTED_DB: &str = "DEVMAP_V47_INTERRUPTED_DB";
+const INTERRUPTED_AT: &str = "DEVMAP_V47_INTERRUPTED_AT";
+const STEPS: [&str; 3] = [
+    "the rows are gone",
+    "the file is rewritten",
+    "the log is empty",
+];
+
+/// Run by `a_clean_up_that_stops_is_not_taken_for_done` in a process of its own.
+#[test]
+#[ignore = "aborts; run by its parent"]
+fn interrupted_process() {
+    let Some(db) = std::env::var_os(INTERRUPTED_DB) else {
+        return;
+    };
+    let at = std::env::var(INTERRUPTED_AT).unwrap();
+    let step = STEPS.into_iter().find(|step| *step == at).unwrap();
+    let store = Store::open(Path::new(&db)).unwrap();
+    let _ = interruption::stopping(step, interruption::Stop::Abort, || store.vacuum_if_needed());
+    println!("NOT ABORTED");
+}
+
+/// A store with a stamp that an earlier version then wrote to: its older
+/// generation is that version's, and only its rows say so.
+fn stamped_store_with_an_older_generation(db: &Path) {
+    let store = Store::open(db).unwrap();
+    commit(&store, &extractions(0));
+    let conn = Connection::open(db).unwrap();
+    conn.execute(
+        "UPDATE file_payloads SET analyzer_version = '0.2.5:extract-v148'",
+        [],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO symbol_texts (text) VALUES (?1)", [LEFTOVER])
+        .unwrap();
+    commit(&store, &extractions(1));
+    let stamp: i32 = conn
+        .query_row("PRAGMA application_id", [], |row| row.get(0))
+        .unwrap();
+    assert!(stamp > 0, "it was stamped when it was made");
+}
+
+/// Wherever it stops, by an error or with the process, the store opens, answers
+/// from the latest generation, and does not say that it is clean. The next
+/// build finishes the work.
+#[test]
+fn a_clean_up_that_stops_is_not_taken_for_done() {
+    for step in STEPS {
+        for killed in [false, true] {
+            let dir = scratch(if killed {
+                "older-text-kill"
+            } else {
+                "older-text-fail"
+            });
+            let db = dir.join("store.sqlite");
+            stamped_store_with_an_older_generation(&db);
+            if killed {
+                let child = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "interrupted_process", "--ignored", "--nocapture"])
+                    .env(INTERRUPTED_DB, &db)
+                    .env(INTERRUPTED_AT, step)
+                    .output()
+                    .unwrap();
+                assert!(!child.status.success(), "{step}: {child:?}");
+                assert!(!String::from_utf8_lossy(&child.stdout).contains("NOT ABORTED"));
+            } else {
+                let store = Store::open(&db).unwrap();
+                let went_on = interruption::stopping(step, interruption::Stop::Fail, || {
+                    store.vacuum_if_needed()
+                });
+                assert_ne!(
+                    went_on.expect("the build goes on").action,
+                    VacuumAction::CleanedOlderText,
+                    "{step}"
+                );
+            }
+            let store = Store::open(&db).unwrap();
+            assert!(store.may_hold_older_text().unwrap(), "{step}, {killed}");
+            let conn = Connection::open(&db).unwrap();
+            let sound: String = conn
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(sound, "ok", "{step}, {killed}");
+            assert_eq!(store.latest_extractions().unwrap().len(), 2);
+            drop(conn);
+            assert_eq!(
+                store.vacuum_if_needed().unwrap().action,
+                VacuumAction::CleanedOlderText,
+                "{step}, {killed}"
+            );
+            assert!(!store.may_hold_older_text().unwrap());
+            assert_absent(&db, LEFTOVER, step);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// An ordinary prune can delete the last row that shows what an earlier version
+/// wrote. The stamp goes with it.
+#[test]
+fn a_prune_does_not_leave_a_stamp_that_is_wrong() {
+    let dir = scratch("older-text-prune");
+    let db = dir.join("store.sqlite");
+    stamped_store_with_an_older_generation(&db);
+    let store = Store::open(&db).unwrap();
+    assert_eq!(store.prune_generations_keeping(1, &[]).unwrap(), 1);
+    assert!(store.may_hold_older_text().unwrap());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Nothing is deleted and nothing rewritten while somebody reads.
+#[test]
+fn a_clean_up_waits_for_a_reader() {
+    let dir = scratch("older-text-reader");
+    let db = dir.join("store.sqlite");
+    stamped_store_with_an_older_generation(&db);
+    let store = Store::open(&db).unwrap();
+    let reader = Connection::open(&db).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let count = |conn: &Connection| -> i64 {
+        conn.query_row("SELECT count(*) FROM generations", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(count(&reader), 2);
+    commit(&store, &extractions(2));
+    let waits = store.take_out_older_text().unwrap();
+    assert!(waits.unwrap().contains("reading"));
+    assert_eq!(store.generation_count().unwrap(), 3);
+    assert_eq!(count(&reader), 2, "the reader keeps its view");
+    reader.execute_batch("COMMIT").unwrap();
+    assert_eq!(store.take_out_older_text().unwrap(), None);
+    assert_absent(&db, LEFTOVER, "the cleaned store");
     let _ = fs::remove_dir_all(&dir);
 }
 

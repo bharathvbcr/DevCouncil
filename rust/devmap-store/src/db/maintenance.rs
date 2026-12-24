@@ -1264,6 +1264,7 @@ impl Store {
         // between the SELECT and the DELETEs, so the stale list could prune a
         // generation that is now within the retention window.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::withdraw_a_stamp_that_is_wrong(&tx)?;
 
         let gen_rows: Vec<(u32, String)> = {
             let mut stmt = tx.prepare("SELECT id, head_sha FROM generations ORDER BY id DESC")?;
