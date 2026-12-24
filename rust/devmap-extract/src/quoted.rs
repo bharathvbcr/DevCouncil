@@ -365,7 +365,7 @@ fn comment(language: &str, bytes: &[u8], at: usize) -> Option<Literal> {
         "python" | "ruby" => &["#"][..],
         "lua" | "luau" => &["--"],
         "php" => &["//", "/*", "#"],
-        "" => &["//", "/*", "--"],
+        "" => &["//", "/*", "--", "#"],
         _ => &["//", "/*"],
     };
     let sign = sign
