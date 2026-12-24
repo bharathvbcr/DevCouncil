@@ -437,22 +437,24 @@ redacted afterwards.
 - **DevMap.** `dc_glob::secret_paths` carries the same list (a test fails
   when it drifts from the Go one). Extraction withholds a secret file's
   literal values, docstrings and string-made references before they reach
-  the cache or the store, and any text shaped like a `dc_redact` credential is
-  stored redacted wherever it appears. `devmap_extract::secret` decides this
-  for every text of an extraction, at any depth: what isn't listed there as a
-  name or a path keeps only what stands outside string literals and comments,
-  and in a language whose quotes the module doesn't know, only a single word.
-  Names stay in a secret file, because they are what the index is for: symbols,
-  object keys, import, route and asset paths, headings and labels. An ordinary
-  string in an ordinary file stays too. Each generation write
-  scrubs `generation_literals` and `file_payloads` rows for secret paths, so
-  a store written before this is cleaned on its next build. `literals`,
+  the cache or the store. In every file, texts taken from the source lose what
+  is shaped like a `dc_redact` credential. `devmap_extract::secret` decides this
+  for every text of an extraction, at any depth. Names and paths stay in a
+  secret file, because they are what the index is for: symbols, object keys,
+  import, route and asset paths, headings and labels. Source text keeps only
+  what stands outside string literals and comments, and in a language whose
+  quotes the module doesn't know, only a single word. An import statement is
+  shortened to the module it names, except in Rust, Java and Kotlin, where the
+  resolver reads its keywords. A field the module doesn't name is withheld
+  completely, and a test fails until it is named.
+  Known limits: an ordinary string in an ordinary file stays, a regular
+  expression's text counts as code, and a token made of a known prefix and
+  lowercase words only is taken for a name. Each generation write
+  scrubs `generation_literals` and `file_payloads` rows for secret paths.
+  Rebuild a store written by an older version before relying on this.
+  `literals`,
   `search`, `ask` (with `--evidence`), `explore` and `skeleton` mark such
-  items `withheld: secret_path` and return no source for them. A store that
-  has not been rebuilt still matches a `literals` query against its stored
-  values. The query matches anywhere in a value, not only at its start, so
-  until the next build the match count can be probed with any piece of a
-  stale value.
+  items `withheld: secret_path` and return no source for them.
 
 ## Verification
 
