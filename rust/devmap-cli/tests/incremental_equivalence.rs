@@ -5699,3 +5699,90 @@ fn an_edit_of_an_ignored_member_manifest_is_not_an_unchanged_tree() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// What is above an object shape moves where it is written and not what it
+/// holds, so only a changed shape, or a changed name of another file's import,
+/// indexes the corpus again.
+#[test]
+fn an_edit_above_an_object_shape_stays_on_the_delta_path() {
+    const SHAPE: &str = "export function key(n: number): number { return n; }
+export type Api = { load: () => number; save: () => void };
+export function makeApi(): Api {
+  const load = () => key(1);
+  function save() {}
+  return { load, save };
+}
+";
+    assert_edits_match_cold(
+        "shape-moves",
+        &[
+            ("src/shape.ts", SHAPE),
+            (
+                "src/use.ts",
+                "import { key, makeApi } from \"./shape\";
+export function use(): number {
+  const api = makeApi();
+  api.save();
+  return api.load() + key(2);
+}
+",
+            ),
+        ],
+        &[
+            (
+                "a comment above",
+                true,
+                "src/shape.ts",
+                "// a longer first line
+export function key(n: number): number { return n; }
+export type Api = { load: () => number; save: () => void };
+export function makeApi(): Api {
+  const load = () => key(1);
+  function save() {}
+  return { load, save };
+}
+",
+            ),
+            (
+                "a longer body above",
+                true,
+                "src/shape.ts",
+                "export function key(n: number): number { const twice = n * 2; return twice; }
+export type Api = { load: () => number; save: () => void };
+export function makeApi(): Api {
+  const load = () => key(1);
+  function save() {}
+  return { load, save };
+}
+",
+            ),
+            (
+                "a private function above",
+                true,
+                "src/shape.ts",
+                "function added(): number { return 1; }
+export function key(n: number): number { return added(); }
+export type Api = { load: () => number; save: () => void };
+export function makeApi(): Api {
+  const load = () => key(1);
+  function save() {}
+  return { load, save };
+}
+",
+            ),
+            (
+                "another member",
+                false,
+                "src/shape.ts",
+                "export function key(n: number): number { return n; }
+export type Api = { load: () => number; save: () => void; extra: () => void };
+export function makeApi(): Api {
+  const load = () => key(1);
+  function save() {}
+  return { load, save, extra: key };
+}
+",
+            ),
+        ],
+    );
+}

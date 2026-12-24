@@ -222,7 +222,13 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
 
     // 7. JS/TS/Svelte cross-file structural & store-type tables.
     if family == LangFamily::JsTs {
-        deps::fingerprint_debug(&ext.structural_shapes, &mut h);
+        // Where a shape is written is read by nothing here; an edit above it
+        // moves the offset and not the shape.
+        for shape in &ext.structural_shapes {
+            let mut shape = shape.clone();
+            *shape.start_byte_mut() = 0;
+            deps::fingerprint_debug(&shape, &mut h);
+        }
         deps::fingerprint_debug(&ext.svelte_store_payloads, &mut h);
         // Local exports (`export { ns }`, `export { a as b }`) can republish
         // imported bindings into `ts_export_graph`; hash matching imports so
