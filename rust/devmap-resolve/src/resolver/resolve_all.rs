@@ -937,53 +937,6 @@ impl Resolver {
         }
     }
 
-    /// Stream-resolve a corpus whose full per-file [`Extraction`]s were spilled
-    /// to a Stage 1 sidecar. `slim_extractions` supplies corpus-level seam
-    /// metadata while `load_chunk` materializes one bounded chunk of full
-    /// extractions at a time for parallel resolution and contract matching.
-    pub fn resolve_all_streaming_with_loader<F>(
-        &self,
-        slim_extractions: &[Extraction],
-        limits: ResolutionLimits,
-        reused: &BTreeMap<String, ReusedFileResolution>,
-        chunk_size: usize,
-        mut load_chunk: F,
-        sink: &mut dyn ResolutionChunkSink,
-    ) -> Result<StreamedResolutionSummary, StreamedResolutionError>
-    where
-        F: FnMut(std::ops::Range<usize>) -> Result<Vec<Extraction>, String>,
-    {
-        let bounded_chunk = chunk_size.max(1);
-        match self.resolve_streaming_pass(
-            slim_extractions,
-            StreamPassConfig {
-                limits,
-                degrade: false,
-                chunk_size: bounded_chunk,
-            },
-            reused,
-            Some(&mut load_chunk),
-            sink,
-        ) {
-            Err(StreamedResolutionError::Limit(_)) if limits.on_exceed == LimitPolicy::Degrade => {
-                sink.reset_for_retry()
-                    .map_err(StreamedResolutionError::Sink)?;
-                self.resolve_streaming_pass(
-                    slim_extractions,
-                    StreamPassConfig {
-                        limits,
-                        degrade: true,
-                        chunk_size: bounded_chunk,
-                    },
-                    reused,
-                    Some(&mut load_chunk),
-                    sink,
-                )
-            }
-            outcome => outcome,
-        }
-    }
-
     /// Resolve `total_files` extractions loaded in bounded chunks via
     /// `load_chunk(start_index, chunk_size)` without requiring the full corpus
     /// of [`Extraction`] structs to be held in memory at once.

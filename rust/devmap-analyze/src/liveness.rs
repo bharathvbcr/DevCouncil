@@ -4611,22 +4611,6 @@ pub fn analyze_liveness_with_coverage_view<R: ResolutionView>(
     analyze_liveness_inner(extractions, resolution, None, None, discovery)
 }
 
-pub fn analyze_liveness_with_coverage_streaming(
-    extractions: &[Extraction],
-    resolution: &ResolutionResult,
-    unresolved_summary: &UnresolvedAnalysisSummary,
-    site_byte_lookup: Option<SiteByteLookup<'_>>,
-    discovery: DiscoveryCoverage,
-) -> LivenessOutcome {
-    analyze_liveness_with_coverage_streaming_view(
-        extractions,
-        resolution,
-        unresolved_summary,
-        site_byte_lookup,
-        discovery,
-    )
-}
-
 pub fn analyze_liveness_with_coverage_streaming_view<R: ResolutionView>(
     extractions: &[Extraction],
     resolution: &R,
