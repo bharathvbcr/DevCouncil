@@ -3567,6 +3567,7 @@ pub(crate) const OPTIONAL_RELATIONS: &[&str] = &[
     "seed_rebind",
     "fts_integrity_watermark",
     "generation_analysis_meta",
+    "full_text_compaction",
     "delta_resolution_meta",
     "delta_file_state",
     "delta_resolver_patches",

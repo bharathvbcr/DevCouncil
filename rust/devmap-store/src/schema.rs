@@ -2735,6 +2735,20 @@ CREATE TABLE IF NOT EXISTS generation_analysis_meta (
 );
 "#;
 
+/// How many full-text rows retention has deleted since the indexes were last
+/// rewritten whole. FTS5 keeps a deleted row's postings, plus a marker that
+/// hides them, until a merge reaches the segment that holds them; this is what
+/// lets a prune decide whether there is enough of that to be worth a rewrite.
+///
+/// Added without a `user_version` bump, like the tables above: only the prune
+/// reads it, and no row means nothing has been deleted.
+pub const FULL_TEXT_COMPACTION_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS full_text_compaction (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    rows_deleted INTEGER NOT NULL
+);
+"#;
+
 /// Compact SQLite-backed delta reuse tables replacing external `.bin.zst`
 /// delta sidecars and legacy per-file `.json.zst` resolution reuse blobs.
 ///
@@ -2891,6 +2905,7 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     SEED_REBIND_TABLE,
     FTS_INTEGRITY_WATERMARK_TABLE,
     GENERATION_ANALYSIS_META_TABLE,
+    FULL_TEXT_COMPACTION_TABLE,
     DELTA_REUSE_TABLES,
 ];
 
