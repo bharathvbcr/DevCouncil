@@ -457,7 +457,7 @@ redacted afterwards.
   also cleans the rest of the file: it keeps the latest generation only,
   sweeps the text dictionaries, merges the full-text indexes and rewrites the
   store, so freed pages go as well. That takes free space of about twice the
-  store. Without it, or while another process is reading, the build says that
+  store, and once its size on the disk of the temporary folder. Without it, or while another process is reading, the build says that
   the clean-up waits, `devmap status` reports `older_text_pending`, no lane is
   based on the store, and the next build tries again. The copy of a store in
   an archive made earlier, in a backup or in a lane's sealed base is not

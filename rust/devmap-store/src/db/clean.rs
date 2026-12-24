@@ -105,7 +105,10 @@ impl Store {
     /// last step, and loses a stamp it had before the first, so a run that
     /// stops partway is repeated by the next build.
     pub fn take_out_older_text(&self) -> Result<Option<String>> {
-        Self::withdraw_a_stamp_that_is_wrong(&*lock_conn(&self.conn)?)?;
+        {
+            let conn = lock_conn(&self.conn)?;
+            Self::withdraw_a_stamp_that_is_wrong(&conn)?;
+        }
         if let Some(why) = self.older_text_waits_for()? {
             return Ok(Some(why));
         }
@@ -114,11 +117,12 @@ impl Store {
             return Ok(Some(Self::BEING_READ.to_string()));
         }
         self.prune_generations(1, &[], true)?;
-        self.prune_extraction_cache()?;
-        // Declarations and verdicts read out of other commits, by whichever
-        // extractor ran then. Both are recomputed when they are next asked for.
+        // Extractions, and declarations and verdicts read out of other commits,
+        // by whichever extractor ran then. All are made again when next needed.
         lock_conn(&self.conn)?.execute_batch(
-            "DELETE FROM breaking_file_decl_cache; DELETE FROM breaking_range_verdict_cache;",
+            "DELETE FROM extraction_cache;
+             DELETE FROM breaking_file_decl_cache;
+             DELETE FROM breaking_range_verdict_cache;",
         )?;
         interruption::point("the rows are gone")?;
         self.rewrite_file()?;
@@ -137,7 +141,8 @@ impl Store {
                 refusal(format!("a resolver cache could not be removed: {error}"))
             })?;
         }
-        Self::stamp_clean(&*lock_conn(&self.conn)?)?;
+        let conn = lock_conn(&self.conn)?;
+        Self::stamp_clean(&conn)?;
         Ok(None)
     }
 
@@ -203,7 +208,9 @@ impl Store {
                JOIN file_payloads p ON p.payload_id = r.payload_id
               WHERE r.valid_to IS NULL"
         } else {
-            "SELECT DISTINCT analyzer_version FROM file_payloads"
+            // A build that died before its commit left only the cache.
+            "SELECT DISTINCT analyzer_version FROM file_payloads
+             UNION SELECT DISTINCT analyzer_version FROM extraction_cache"
         })?;
         let mut rows = identities.query([])?;
         while let Some(row) = rows.next()? {

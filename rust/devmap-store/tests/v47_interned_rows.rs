@@ -1075,6 +1075,31 @@ fn a_prune_does_not_leave_a_stamp_that_is_wrong() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// An earlier version that died before its commit wrote to the cache only, and
+/// the next build deletes that row before it cleans.
+#[test]
+fn a_cached_extraction_of_an_earlier_version_is_older_text() {
+    let dir = scratch("older-text-cache");
+    let db = dir.join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+    commit(&store, &extractions(0));
+    assert!(!store.may_hold_older_text().unwrap());
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO extraction_cache VALUES (1, 'python', '1', '0.2.5:extract-v148', ?1, 0)",
+            [LEFTOVER],
+        )
+        .unwrap();
+    assert!(store.may_hold_older_text().unwrap());
+    assert_eq!(store.prune_extraction_cache().unwrap(), 1);
+    assert!(store.may_hold_older_text().unwrap(), "its bytes are left");
+    assert_eq!(store.take_out_older_text().unwrap(), None);
+    assert!(!store.may_hold_older_text().unwrap());
+    assert_absent(&db, LEFTOVER, "the cleaned store");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Nothing is deleted and nothing rewritten while somebody reads.
 #[test]
 fn a_clean_up_waits_for_a_reader() {

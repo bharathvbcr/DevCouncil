@@ -76,6 +76,8 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 serde_json::json!(devmap_store::CURRENT_SCHEMA_VERSION),
             );
             payload.insert("capabilities".into(), kernel_capabilities());
+            // Not in the daemon's answer, whose fields are a shared contract.
+            attach_older_text(&mut payload, &Store::open_read_only(&db)?)?;
             attach_rebuild_fields(&mut payload, false);
             payload.extend(host_contract_fields(
                 Some(devmap_store::CURRENT_SCHEMA_VERSION),
@@ -1018,8 +1020,7 @@ pub(crate) fn store_status_fields_with_options(
             }
         }
     }
-    let older_text_pending = store.may_hold_older_text()?;
-    let serde_json::Value::Object(fields) = serde_json::json!({
+    let serde_json::Value::Object(mut fields) = serde_json::json!({
         "generation_id": status.latest_generation,
         "pending_count": status.pending_count,
         "node_count": status.node_count,
@@ -1046,15 +1047,6 @@ pub(crate) fn store_status_fields_with_options(
         // per call: a reader must not parse prose to learn that `search` will
         // fail.
         "search_index_damaged": status.search_index_damaged,
-        // Whether text an earlier extractor stored, and this one withholds,
-        // may still be in the file. A build takes it out.
-        "older_text_pending": older_text_pending,
-        // Why a build could not do that now; `null` when the next one can.
-        "older_text_waits_for": if older_text_pending {
-            store.older_text_waits_for()?
-        } else {
-            None
-        },
         "delta": status.source_delta.as_ref().map(devmap_serve::source_delta_json),
         "quarantined_count": status.quarantined_count,
         // K1(g): naming the stuck paths is what makes a degraded status
@@ -1107,7 +1099,26 @@ pub(crate) fn store_status_fields_with_options(
     }) else {
         unreachable!("json! of an object literal is an object")
     };
+    attach_older_text(&mut fields, store)?;
     Ok(fields)
+}
+
+/// Whether text that an earlier extractor stored, and this one withholds, may
+/// still be in the file, and why a build could not take it out now: `null` when
+/// the next one can.
+fn attach_older_text(
+    payload: &mut serde_json::Map<String, serde_json::Value>,
+    store: &Store,
+) -> anyhow::Result<()> {
+    let pending = store.may_hold_older_text()?;
+    let waits_for = if pending {
+        store.older_text_waits_for()?
+    } else {
+        None
+    };
+    payload.insert("older_text_pending".into(), serde_json::json!(pending));
+    payload.insert("older_text_waits_for".into(), serde_json::json!(waits_for));
+    Ok(())
 }
 
 /// `rebuild_required` / `rebuild_reason` — distinct from `is_fresh`.

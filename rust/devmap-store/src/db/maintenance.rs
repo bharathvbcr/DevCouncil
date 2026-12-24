@@ -1603,6 +1603,7 @@ impl Store {
     pub fn prune_extraction_cache(&self) -> Result<usize> {
         let mut conn = lock_conn(&self.conn)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::withdraw_a_stamp_that_is_wrong(&tx)?;
         let removed = tx.execute(
             "DELETE FROM extraction_cache
              WHERE (content_hash, language) NOT IN

@@ -2075,12 +2075,14 @@ pub fn provision_stacked_worktree_with_gc(
     // extractor wrote may hold text this one withholds.
     let delta_path = stack_delta_path(&wt_canon);
     if delta_path.exists() {
-        let written_by = DeltaStore::open_existing(delta_path.clone())
-            .ok()
-            .flatten()
-            .and_then(|delta| delta.extraction_schema_version().ok().flatten());
-        if written_by.as_deref() != Some(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION) {
-            discard_staged(&delta_path);
+        // One that does not open is left for the reads, which refuse it and
+        // say what is wrong with it.
+        if let Ok(Some(delta)) = DeltaStore::open_read_only(&delta_path) {
+            let written_by = delta.extraction_schema_version()?;
+            drop(delta);
+            if written_by.as_deref() != Some(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION) {
+                discard_staged(&delta_path);
+            }
         }
     }
     let gc = gc_policy.map(|policy| {
