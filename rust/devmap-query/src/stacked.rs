@@ -1606,7 +1606,8 @@ fn read_lease_bytes(lease_path: &Path) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
-/// A base admitted into a lane: the files are the lane's own clones.
+/// The files of a shared base whose bytes had the published sha256.
+#[derive(Debug, PartialEq, Eq)]
 struct AdmittedBase {
     sqlite: FileRecord,
     csr: Option<FileRecord>,
@@ -1624,8 +1625,20 @@ fn require_child_absent(dir: &PinnedDir, name: &str, what: &str) -> Result<()> {
 /// are read from one descriptor, and the identity must be the same before and
 /// after: bytes changed during the read would leave a record of a file nobody
 /// hashed.
-fn verified_record(file: &File, expected: &str, name: &str, what: &str) -> Result<FileRecord> {
+///
+/// `hashed` is an earlier answer of this function. While `file` still has that
+/// sha256 and identity it is not read again; anything else is hashed here.
+fn verified_record(
+    file: &File,
+    expected: &str,
+    hashed: Option<&FileRecord>,
+    name: &str,
+    what: &str,
+) -> Result<FileRecord> {
     let before = file_record(file, expected.to_string())?;
+    if hashed == Some(&before) {
+        return Ok(before);
+    }
     let actual =
         sha256_of_open_file(file).with_context(|| format!("while hashing {name} of {what}"))?;
     if actual != expected {
@@ -1639,6 +1652,45 @@ fn verified_record(file: &File, expected: &str, name: &str, what: &str) -> Resul
     Ok(before)
 }
 
+/// The records the donor's pointer names, and the blob they are in; nothing here
+/// is verified. `None` when there is no readable pointer.
+fn pointed_base(common_git_dir: &Path, source_repo_root: &str) -> Option<(PathBuf, AdmittedBase)> {
+    let raw = fs::read(donor_pointer_path(common_git_dir, source_repo_root)).ok()?;
+    let ptr: DonorBlobPointer = serde_json::from_slice(&raw).ok()?;
+    if ptr.format_version != STACK_FORMAT_VERSION || !is_sha256_hex(&ptr.blob_sha256) {
+        return None;
+    }
+    let files = AdmittedBase {
+        sqlite: ptr.base,
+        csr: ptr.csr,
+    };
+    Some((base_blob_dir(common_git_dir, &ptr.blob_sha256), files))
+}
+
+/// Hash the base the donor's pointer names, for [`admit_shared_blob`].
+///
+/// Called without the bases lock: hashing reads the whole base, and lanes set up
+/// together would otherwise do that one after another, each waiting for the
+/// lock. It decides nothing. Without the lock the blob can be replaced or
+/// collected at any time, so admission holds these records to the file it opens;
+/// `None` (no pointer, unreadable, wrong bytes) leaves the hashing, and the
+/// error, to admission.
+fn hash_pointed_base(common_git_dir: &Path, source_repo_root: &str) -> Option<AdmittedBase> {
+    let (blob, files) = pointed_base(common_git_dir, source_repo_root)?;
+    let dir = PinnedDir::open(&blob, false).ok()?;
+    let hash = |name: &str, sha256: &str| {
+        let file = open_sealed_child(&dir, name, &format!("published {name}"), None).ok()?;
+        verified_record(&file, sha256, None, name, "the pointed base").ok()
+    };
+    Some(AdmittedBase {
+        sqlite: hash(BASE_SQLITE, &files.sqlite.sha256)?,
+        csr: match &files.csr {
+            Some(csr) => Some(hash(BASE_CSR, &csr.sha256)?),
+            None => None,
+        },
+    })
+}
+
 /// Admit one content-addressed shared blob in place (Format 3) with zero file
 /// copies into the lane directory.
 ///
@@ -1649,13 +1701,15 @@ fn verified_record(file: &File, expected: &str, name: &str, what: &str) -> Resul
 /// same descriptor and must have the sha256 the publisher computed
 /// ([`verified_record`]), so a file swapped in after publish is refused even
 /// when it carries the donor's own key. That reads the whole base once per
-/// provision. The resulting [`FileRecord`]s pin the exact
+/// provision; `hashed` carries that reading when it was done before the bases lock
+/// was taken ([`hash_pointed_base`]). The resulting [`FileRecord`]s pin the exact
 /// inode/device/size/timestamps of the shared immutable blob so every
 /// subsequent query open validates descriptor identity in O(1) without rehashing.
 fn admit_shared_blob(
     entry: &Path,
     key: &BaseKey,
     published: &BaseManifest,
+    hashed: Option<&AdmittedBase>,
 ) -> Result<AdmittedBase> {
     let dir = PinnedDir::open(entry, false)
         .with_context(|| format!("cannot pin published base blob {}", entry.display()))?;
@@ -1675,6 +1729,7 @@ fn admit_shared_blob(
     let sqlite_record = verified_record(
         &sqlite_file,
         &published.base_sqlite_sha256,
+        hashed.map(|base| &base.sqlite),
         BASE_SQLITE,
         &what,
     )?;
@@ -1682,7 +1737,10 @@ fn admit_shared_blob(
     let csr_record = match &published.csr_sha256 {
         Some(expected) => {
             let csr_file = open_entry(BASE_CSR)?;
-            Some(verified_record(&csr_file, expected, BASE_CSR, &what)?)
+            let hashed = hashed.and_then(|base| base.csr.as_ref());
+            Some(verified_record(
+                &csr_file, expected, hashed, BASE_CSR, &what,
+            )?)
         }
         None => {
             require_child_absent(&dir, BASE_CSR, &what)?;
@@ -2007,7 +2065,20 @@ pub fn provision_stacked_worktree_with_gc(
     } else {
         None
     };
-    let _bases_lock = lock_bases(&common_git_dir, BASES_LOCK_WAIT)?;
+    let donor = source_canon.to_string_lossy();
+    let mut hashed = hash_pointed_base(&common_git_dir, &donor);
+    let bases_lock = lock_bases(&common_git_dir, BASES_LOCK_WAIT)?;
+    // Another lane may have published the base while this one waited. Hash that
+    // one without the lock too, once; after that admission hashes what differs.
+    let published_meanwhile = pointed_base(&common_git_dir, &donor)
+        .is_some_and(|(_, files)| hashed.as_ref() != Some(&files));
+    let _bases_lock = if published_meanwhile {
+        drop(bases_lock);
+        hashed = hash_pointed_base(&common_git_dir, &donor);
+        lock_bases(&common_git_dir, BASES_LOCK_WAIT)?
+    } else {
+        bases_lock
+    };
     let (published, manifest) = publish_base_snapshot_with(&source_canon, true)?;
     let key = BaseKey::of_manifest(&manifest)?;
 
@@ -2017,19 +2088,23 @@ pub fn provision_stacked_worktree_with_gc(
     // Everything that can fail comes before the lease: a failed provision must
     // not leave a leased lane behind a non-zero exit. `delta.sqlite` is not
     // created here either; only a sync or a build creates it.
-    let (manifest, key, admitted) = match admit_shared_blob(&published, &key, &manifest) {
-        Ok(admitted) => (manifest, key, admitted),
-        Err(first) => {
-            // The cached blob failed admission (corrupt or stale): replace it
-            // once under the bases lock and admit the fresh blob.
-            let (entry, verified) = publish_base_snapshot_with(&source_canon, false)?;
-            let fresh_key = BaseKey::of_manifest(&verified)?;
-            let admitted = admit_shared_blob(&entry, &fresh_key, &verified).with_context(|| {
-                format!("the replacement cache blob was refused too (first refusal: {first:#})")
-            })?;
-            (verified, fresh_key, admitted)
-        }
-    };
+    let (manifest, key, admitted) =
+        match admit_shared_blob(&published, &key, &manifest, hashed.as_ref()) {
+            Ok(admitted) => (manifest, key, admitted),
+            Err(first) => {
+                // The cached blob failed admission (corrupt or stale): replace it
+                // once under the bases lock and admit the fresh blob.
+                let (entry, verified) = publish_base_snapshot_with(&source_canon, false)?;
+                let fresh_key = BaseKey::of_manifest(&verified)?;
+                let admitted = admit_shared_blob(&entry, &fresh_key, &verified, None)
+                    .with_context(|| {
+                        format!(
+                            "the replacement cache blob was refused too (first refusal: {first:#})"
+                        )
+                    })?;
+                (verified, fresh_key, admitted)
+            }
+        };
     seed_derived_artifacts_and_reuse_caches(&source_canon, &wt_canon)?;
 
     let leased_at_unix_ms = now_unix_ms();
@@ -8739,6 +8814,12 @@ fn remove_lease_and_base(lease_path: &Path, stack: &Path) -> Result<()> {
     tolerate(fs::remove_dir_all(stack), stack)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes this thread hashed (while holding the bases lock, without it).
+    static HASHED_BYTES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// Streaming sha256 of an open file, 64 KiB at a time, from offset 0.
 fn sha256_of_open_file(file: &File) -> Result<String> {
     use sha2::{Digest, Sha256};
@@ -8753,6 +8834,16 @@ fn sha256_of_open_file(file: &File) -> Result<String> {
         hasher.update(&buf[..n]);
         offset += n as u64;
     }
+    #[cfg(test)]
+    HASHED_BYTES.with(|hashed| {
+        let (locked, free) = hashed.get();
+        let under_lock = HELD_LOCK_RANKS.with(|held| held.borrow().contains(&LockRank::Bases));
+        hashed.set(if under_lock {
+            (locked + offset, free)
+        } else {
+            (locked, free + offset)
+        });
+    });
     Ok(crate::digest::hex(&hasher.finalize()))
 }
 
@@ -11696,14 +11787,14 @@ mod tests {
         assert!(a2_swap(&entry, &imp_dir));
         // Held to the key publish computed (the entry's own manifest is never
         // read), the impostor's graph is refused.
-        let err = match admit_shared_blob(&entry, &key, &manifest) {
+        let err = match admit_shared_blob(&entry, &key, &manifest, None) {
             Ok(_) => panic!("an impostor swapped in after publish was admitted"),
             Err(err) => format!("{err:#}"),
         };
         assert!(err.contains("generation"), "unexpected refusal: {err}");
         // Even when the sha is the impostor's own, its generation, HEAD and root
         // are not the donor's.
-        let err = match admit_shared_blob(&entry, &key, &forged) {
+        let err = match admit_shared_blob(&entry, &key, &forged, None) {
             Ok(_) => panic!("an impostor with a self-consistent sha was admitted"),
             Err(err) => format!("{err:#}"),
         };
@@ -11721,7 +11812,7 @@ mod tests {
         set_file_readonly(&imp_dir.join(BASE_CSR)).unwrap();
         set_dir_mode(&imp_dir, 0o555).unwrap();
         assert!(a2_swap(&entry, &imp_dir));
-        let err = match admit_shared_blob(&entry, &key, &manifest) {
+        let err = match admit_shared_blob(&entry, &key, &manifest, None) {
             Ok(_) => {
                 panic!("an entry whose manifest still describes the honest bytes was admitted")
             }
@@ -12556,7 +12647,7 @@ mod tests {
         let (entry, manifest) = publish_base_snapshot(&anchor).unwrap();
         let key = BaseKey::of_manifest(&manifest).unwrap();
         let admit = || {
-            admit_shared_blob(&entry, &key, &manifest)
+            admit_shared_blob(&entry, &key, &manifest, None)
                 .map(|_| ())
                 .map_err(|e| format!("{e:#}"))
         };
@@ -12584,9 +12675,10 @@ mod tests {
         set_file_writable(&sqlite).unwrap();
         fs::write(&sqlite, &honest).unwrap();
         set_file_readonly(&sqlite).unwrap();
+        let csr = entry.join(BASE_CSR);
+        set_file_readonly(&csr).unwrap();
         admit().expect("the published bytes are admitted again");
 
-        let csr = entry.join(BASE_CSR);
         assert!(manifest.csr_sha256.is_some(), "the fixture publishes a CSR");
         let mut bytes = fs::read(&csr).unwrap();
         *bytes.last_mut().unwrap() ^= 1;
@@ -12601,6 +12693,77 @@ mod tests {
         let _ = remove_readonly_tree(&root);
     }
 
+    /// Hashing reads the whole base, so a lane does it before it takes the bases
+    /// lock: under the lock, lanes set up together would hash one after another
+    /// and the last ones would run out of [`BASES_LOCK_WAIT`].
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn a_lane_hashes_a_published_base_without_holding_the_bases_lock() {
+        let root = temp_repo_dir("hash-unlocked");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let first = add_lane(&anchor, &root, "lane-1");
+        let second = add_lane(&anchor, &root, "lane-2");
+        let lease = provision_stacked_worktree(&anchor, &first).unwrap();
+
+        HASHED_BYTES.with(|hashed| hashed.set((0, 0)));
+        let again = provision_stacked_worktree(&anchor, &second).unwrap();
+        let (locked, free) = HASHED_BYTES.with(std::cell::Cell::get);
+        assert_eq!(again.base, lease.base, "both lanes stand on one base");
+        let csr = again.csr.as_ref().expect("the fixture publishes a CSR");
+        assert_eq!(free, again.base.len + csr.len, "each file is hashed once");
+        assert_eq!(locked, 0, "bytes were hashed under the bases lock");
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A hash made without the lock speaks for the file it read, not for the one
+    /// admission finds: the same bytes in place are not read again, changed bytes
+    /// of the same length are.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn an_earlier_hash_does_not_admit_bytes_changed_after_it() {
+        let root = temp_repo_dir("hash-stale");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let (entry, manifest) = publish_base_snapshot(&anchor).unwrap();
+        let key = BaseKey::of_manifest(&manifest).unwrap();
+        let common = registered_common_git_dir(&anchor.canonicalize().unwrap()).unwrap();
+        let hashed = hash_pointed_base(&common, &key.source_repo_root).expect("the base is hashed");
+        let admit = |hashed: &AdmittedBase| {
+            HASHED_BYTES.with(|bytes| bytes.set((0, 0)));
+            let admitted = admit_shared_blob(&entry, &key, &manifest, Some(hashed));
+            let (locked, free) = HASHED_BYTES.with(std::cell::Cell::get);
+            (admitted.map_err(|e| format!("{e:#}")), locked + free)
+        };
+        let (admitted, read) = admit(&hashed);
+        assert_eq!(admitted.unwrap(), hashed);
+        assert_eq!(read, 0, "an unchanged base was hashed twice");
+
+        // Byte 80 of a SQLite header is reserved: the changed store still opens.
+        for name in [BASE_CSR, BASE_SQLITE] {
+            let path = entry.join(name);
+            let mut bytes = fs::read(&path).unwrap();
+            bytes[80] ^= 1;
+            make_tree_writable(&entry);
+            set_file_writable(&path).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            for sealed in [BASE_SQLITE, BASE_CSR] {
+                set_file_readonly(&entry.join(sealed)).unwrap();
+            }
+            let (admitted, _) = admit(&hashed);
+            let err = admitted.expect_err("changed bytes were admitted on an earlier hash");
+            assert!(
+                err.contains(&format!("{name} of")) && err.contains("sha256 check"),
+                "{name}: {err}"
+            );
+            assert!(
+                hash_pointed_base(&common, &key.source_repo_root).is_none(),
+                "{name}: wrong bytes were given a record"
+            );
+        }
+        let _ = remove_readonly_tree(&root);
+    }
+
     /// Admission is through descriptors: an entry that is writable, carries a
     /// SQLite sidecar, or has a CSR its manifest does not record is refused.
     #[cfg(all(feature = "parse", unix))]
@@ -12612,7 +12775,7 @@ mod tests {
         let (entry, manifest) = publish_base_snapshot(&anchor).unwrap();
         let key = BaseKey::of_manifest(&manifest).unwrap();
         let admit = || {
-            admit_shared_blob(&entry, &key, &manifest)
+            admit_shared_blob(&entry, &key, &manifest, None)
                 .map(|_| ())
                 .map_err(|e| format!("{e:#}"))
         };
