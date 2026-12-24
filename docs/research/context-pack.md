@@ -6,7 +6,7 @@
 - **Code references**: `rust/devmap-query/src/engine/context_pack.rs`, `rust/devmap-cli/src/cli.rs` (`devmap context-pack`), `rust/devmap-serve/src/mcp.rs` and `rust/devmap-serve/src/protocol.rs` (`devmap_context_pack`), `rust/rank-eval/src/runs.rs` (`context-pack` arm)
 - **Status**: `iterate`
 - **Owning loop**: `devmap-query`
-- **Measurements**: [graph-guided-context-packing.md](graph-guided-context-packing.md), from pull request #567
+- **Measurements**: [graph-guided-context-packing.md](graph-guided-context-packing.md), from pull request #567, and the Stage 1 release-build evaluation of 2026-12-18 reported in #740
 
 This file binds the flag to the research ledger. The measurements, the
 reproduction commands and the failure analysis live in the report linked
@@ -43,22 +43,42 @@ build only: mean 4,433 ms per query against about 607 ms for `devmap ask`.
 The paired agent arms (`agenttokens` arm G, `manvibench --retrieval-arm`)
 have not been run.
 
+### Stage 1 release-build evaluation (2026-12-18)
+
+Reported in pull request #740 (closed without merging); the tables and
+commands are in section 5 of the report. It wired the
+`<store>.body_fts.sqlite` sidecar into `devmap build` on that branch. Main does
+not, so this is not a measurement of what main builds today, and it has not
+been repeated here.
+
+- **Latency gate (p95 under 250 ms at about 3,000 files): FAIL.** p95 772.7 ms
+  (mean 557.8 ms) on DevCouncil at 3,295 files.
+- **Paired MRR gate (interval above zero): FAIL.** Against a release
+  `devmap-ask` that includes `ask_body_fts`, on DevCouncil `dbd0193a`:
+  `W-stranger-nodocs` +0.053 [-0.063, +0.169], `W-stranger-all` +0.031
+  [-0.081, +0.139] (5,000 resamples, seed 20261029). `devmap ask --evidence`
+  scored MRR 0.272 on `W-stranger-nodocs`, against 0.227 for `context-pack`.
+- **Four external repositories:** the interval cleared zero on 3 of 12 slices.
+- The paired agent arms were not run.
+
 ## Decision
 
-**Status: `iterate`.** Keep the tool behind `DEVMAP_EXP_CONTEXT_PACK`: off by
-default, omitted from `tools/list`, `CORE_TOOL_NAMES` and
+**Status: `iterate`, with drop recommended pending an owner decision.** The
+Stage 1 evaluation met the refuting result on both counts. Whether to drop the
+experiment is the owner's call and has not been made, so the ledger status and
+all code are unchanged: the tool stays behind `DEVMAP_EXP_CONTEXT_PACK`, off
+by default, omitted from `tools/list`, `CORE_TOOL_NAMES` and
 `protocols/devmap/tools.v1.json`, and refused by `devmap context-pack` when
-the variable is unset. Do not promote it on the present evidence: one slice's
-interval reaches zero, the latency is far over budget, and no agent-level
-study has run.
+the variable is unset. Do not promote it.
 
 ## Owning-loop handover spec
 
 - **Owner**: `devmap-query` maintainers (the packer), with `devmap-serve` and
   `devmap-cli` for the two surfaces.
-- **Next iteration**: replace the per-query working-tree body scan with an
-  indexed lexical source, then re-measure latency on a release build and rerun
-  both retrieval slices.
+- **Next step**: the owner decides whether to drop. A further iteration would
+  first have to decide how the body index gets built (`devmap build` does not
+  build the sidecar), then re-measure latency and both retrieval slices on a
+  release build.
 - **Graduation criteria**: both slices clear zero on the paired MRR interval,
   release-build p95 is under 250 ms at about 3,000 files, and the paired agent
   arms show no regression in task pass rate. Then set `status` to `adopt` and
