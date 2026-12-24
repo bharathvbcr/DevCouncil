@@ -193,23 +193,43 @@ func compatSchemas(src Sources) (schemas, required map[string]any, err error) {
 	if err := readJSONFile(src.SchemaVersionsPath, &schemas); err != nil {
 		return nil, nil, fmt.Errorf("schema versions: %w", err)
 	}
+	// The train names the schemas a repository must carry as keys into its own
+	// top-level table; a repository that lags one says so in schema_overrides.
 	var train struct {
+		Schemas      map[string]any `json:"schemas"`
 		Repositories map[string]struct {
-			RequiredSchemas map[string]any `json:"required_schemas"`
+			RequiredSchemaKeys []string `json:"required_schema_keys"`
+			SchemaOverrides    map[string]struct {
+				Value any `json:"value"`
+			} `json:"schema_overrides"`
 		} `json:"repositories"`
 	}
 	if err := readJSONFile(src.ReleaseTrainPath, &train); err != nil {
 		return nil, nil, fmt.Errorf("release train: %w", err)
 	}
-	want := train.Repositories[releaseTrainRepo].RequiredSchemas
-	if len(want) == 0 {
-		return nil, nil, fmt.Errorf("%s declares no required_schemas for %s", src.ReleaseTrainPath, releaseTrainRepo)
+	repo := train.Repositories[releaseTrainRepo]
+	if len(repo.RequiredSchemaKeys) == 0 {
+		return nil, nil, fmt.Errorf("%s declares no required_schema_keys for %s", src.ReleaseTrainPath, releaseTrainRepo)
 	}
-	names := make([]string, 0, len(want))
-	for name := range want {
-		names = append(names, name)
-	}
+	names := slices.Clone(repo.RequiredSchemaKeys)
 	sort.Strings(names)
+	want := map[string]any{}
+	for _, name := range names {
+		if _, twice := want[name]; twice {
+			return nil, nil, fmt.Errorf("%s lists required schema %s twice for %s", src.ReleaseTrainPath, quote(name), releaseTrainRepo)
+		}
+		value, ok := train.Schemas[name]
+		if over, lagging := repo.SchemaOverrides[name]; lagging {
+			value, ok = over.Value, over.Value != nil
+		}
+		if !ok || value == nil {
+			if _, known := trainSchemaSources[name]; !known {
+				return nil, nil, fmt.Errorf("%s requires schema %s, which this gate cannot map to %s", src.ReleaseTrainPath, quote(name), src.SchemaVersionsPath)
+			}
+			return nil, nil, fmt.Errorf("%s requires schema %s but gives it no value", src.ReleaseTrainPath, quote(name))
+		}
+		want[name] = value
+	}
 	required = map[string]any{}
 	for _, name := range names {
 		at, known := trainSchemaSources[name]

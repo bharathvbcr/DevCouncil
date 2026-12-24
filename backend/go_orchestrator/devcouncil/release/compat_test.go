@@ -189,8 +189,13 @@ func TestGenerateCompatManifestRefusesAnIncompleteOrAmbiguousRelease(t *testing.
 		if err := json.Unmarshal([]byte(train), &doc); err != nil {
 			t.Fatal(err)
 		}
+		// The train keeps each value once, in its top-level table, and a
+		// repository lists the keys it requires.
+		doc["schemas"].(map[string]any)[name] = value
 		repo := doc["repositories"].(map[string]any)["DevCouncil"].(map[string]any)
-		repo["required_schemas"].(map[string]any)[name] = value
+		if keys := repo["required_schema_keys"].([]any); !slices.Contains(keys, any(name)) {
+			repo["required_schema_keys"] = append(keys, name)
+		}
 		write(t, src.ReleaseTrainPath, mustJSON(t, doc))
 	}
 	edit("dc_store_schema", 1)
