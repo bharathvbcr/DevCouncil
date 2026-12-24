@@ -1014,10 +1014,7 @@ one below. A detached directive waives the whole file when it sits in the
 comment block that opens the file, so a file-wide waiver is followed by a blank
 line; `unwired` is always about the file. A directive with other code directly
 below it (an import, a macro call, a statement) is attached to nothing and is
-ignored, in the header too: it is never widened to the file. An attribute that
-shares its line with such code (`@Inject Service svc;`), a statement before a
-declaration on its line (`setup(); function f() {}`) and a blank line after an
-attribute all count as other code. In a notebook the
+ignored, in the header too: it is never widened to the file. In a notebook the
 header is the first code cell's. A directive inside a string, a template or a
 heredoc is not a comment and is not read. Rules that cannot sit beside the code
 go in `.devmap/suppressions.toml`:

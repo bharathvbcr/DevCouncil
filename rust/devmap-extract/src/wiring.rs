@@ -2084,90 +2084,55 @@ fn block_comment_end(source: &str, from: usize, closer: &str) -> usize {
         .map_or(source.len(), |at| from + at + closer.len())
 }
 
-/// Whether `language` has no `#` line comment. A line that starts with `#`
-/// there is code: a private class field, a preprocessor-free statement.
-/// Languages with a preprocessor are left out, a `#if` above a declaration
-/// stands where an attribute would.
-fn language_lacks_hash_comments(language: &str) -> bool {
-    matches!(
-        language,
-        "typescript"
-            | "tsx"
-            | "javascript"
-            | "arkts"
-            | "go"
-            | "rust"
-            | "java"
-            | "kotlin"
-            | "scala"
-            | "dart"
-            | "solidity"
-    )
+/// A line that may sit between a directive and the declaration it is attached
+/// to: another comment, an attribute or a decorator. Never a blank line.
+///
+/// Only the line that opens an attribute is asked; the lines a multi-line one
+/// continues over are followed by [`bracket_depth_after`].
+fn is_attachable_line(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && (comment_line_text(trimmed).is_some()
+            || trimmed.starts_with('*')
+            || opens_attribute(trimmed))
 }
 
-/// Whether `language` reads none of `--`, `;` and `%` as a line comment. A
-/// line that starts with one there is a statement (`--count;`, `%w[a b]`).
-fn language_lacks_dash_semicolon_percent_comments(language: &str) -> bool {
-    language_lacks_hash_comments(language)
-        || matches!(
-            language,
-            "c" | "cpp"
-                | "objc"
-                | "metal"
-                | "cuda"
-                | "csharp"
-                | "swift"
-                | "python"
-                | "ruby"
-                | "php"
-        )
+/// Whether a line opens an attribute or a decorator: `#[..]`, `@name(..)`,
+/// `[Name(..)]`. A bracketed line counts when it closes on itself or is left
+/// open, never when something follows the closing bracket (`[a, b] = pair`).
+fn opens_attribute(trimmed: &str) -> bool {
+    trimmed.starts_with("#[")
+        || trimmed.starts_with('@')
+        || (trimmed.starts_with('[')
+            && (trimmed.ends_with(']') || bracket_depth_after(trimmed, 0) > 0))
 }
 
-/// Whether `language` writes an attribute as a bracketed line: `[Obsolete]`,
-/// `[[nodiscard]]`, `[CmdletBinding()]`. Anywhere else a line that opens with
-/// `[` is an expression.
-fn language_has_bracket_attributes(language: &str) -> bool {
-    matches!(
-        language,
-        "csharp" | "c" | "cpp" | "objc" | "metal" | "cuda" | "powershell"
-    )
-}
-
-/// Whether `trimmed` opens a line comment in `language`. [`comment_line_split`]
-/// accepts every opener any language has; below a directive a line is only a
-/// comment when the file's own language says so.
-fn opens_line_comment(trimmed: &str, language: &str) -> bool {
-    if trimmed.starts_with("//") {
-        return true;
-    }
-    if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
-        return false;
-    }
-    if trimmed.starts_with('#') {
-        return !language_lacks_hash_comments(language);
-    }
-    (trimmed.starts_with("--") || trimmed.starts_with(';') || trimmed.starts_with('%'))
-        && !language_lacks_dash_semicolon_percent_comments(language)
-}
-
-/// Follow the brackets of `text`, entered at `depth`, to the one that closes
-/// the group: `Ok` is the byte after it, `Err` the depth the line ends at.
-/// Quoted text and what follows `//` are not counted.
-fn close_of_bracket_group(text: &str, mut depth: usize) -> Result<usize, usize> {
+/// The bracket depth after `text`, entered at `depth`. Quoted text and what
+/// follows `//` are not counted. A closer with nothing open stays at zero.
+fn bracket_depth_after(text: &str, mut depth: usize) -> usize {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Ok(i + 1);
-                }
-            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
             b'/' if bytes.get(i + 1) == Some(&b'/') => break,
             quote @ (b'"' | b'\'' | b'`') => {
-                if let Some(end) = closing_quote(bytes, i, quote) {
+                // A quote that does not close on this line is a lifetime or an
+                // apostrophe, not a string.
+                let mut j = i + 1;
+                let mut closed = None;
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == quote {
+                        closed = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(end) = closed {
                     i = end;
                 }
             }
@@ -2175,133 +2140,7 @@ fn close_of_bracket_group(text: &str, mut depth: usize) -> Result<usize, usize> 
         }
         i += 1;
     }
-    Err(depth)
-}
-
-/// The index of the quote that closes the one at `open`. A quote that does not
-/// close on its line is a lifetime or an apostrophe, not a string.
-fn closing_quote(bytes: &[u8], open: usize, quote: u8) -> Option<usize> {
-    let mut j = open + 1;
-    while j < bytes.len() {
-        if bytes[j] == b'\\' {
-            j += 2;
-            continue;
-        }
-        if bytes[j] == quote {
-            return Some(j);
-        }
-        j += 1;
-    }
-    None
-}
-
-/// What a line is once its leading attributes are read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AttributeLine {
-    /// Attributes or decorators and nothing else, but for a closing comment.
-    Whole,
-    /// The last attribute is still open at this bracket depth.
-    Open(usize),
-    /// Something that is neither an attribute nor a comment: `@Inject Foo
-    /// foo;`, `#[cfg(unix)] use x;`, `[a, b] = pair`, or no attribute at all.
-    Code,
-}
-
-/// Read `text` as attributes and decorators: `#[..]`, `@name`, `@name(..)`,
-/// and `[..]` where the language has it. Each one is followed to its own
-/// closing bracket, so what stands after it on the line is seen: an attribute
-/// that shares its line with a field, an import or a statement belongs to
-/// that code, and a directive above it is about that code too.
-fn read_attribute_line(text: &str, language: &str) -> AttributeLine {
-    let mut rest = text.trim_start();
-    loop {
-        if rest.is_empty() || opens_line_comment(rest, language) {
-            return AttributeLine::Whole;
-        }
-        if let Some(after_opener) = rest.strip_prefix("/*") {
-            match after_opener.split_once("*/") {
-                Some((_, after)) => {
-                    rest = after.trim_start();
-                    continue;
-                }
-                None => return AttributeLine::Code,
-            }
-        }
-        let group_at = if rest.starts_with("#[") {
-            1
-        } else if rest.starts_with('[') && language_has_bracket_attributes(language) {
-            0
-        } else if let Some(name) = rest.strip_prefix('@') {
-            // `@a.b`, `@file:Suppress`, `@a::b`: the name runs to its
-            // argument list, to whitespace, or to something that is neither.
-            let name_len = name
-                .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '$')))
-                .unwrap_or(name.len());
-            if name_len == 0 {
-                return AttributeLine::Code;
-            }
-            let after_name = &name[name_len..];
-            if !(after_name.starts_with('(') || after_name.starts_with('[')) {
-                if after_name.is_empty() || after_name.starts_with(char::is_whitespace) {
-                    rest = after_name.trim_start();
-                    continue;
-                }
-                return AttributeLine::Code;
-            }
-            1 + name_len
-        } else {
-            return AttributeLine::Code;
-        };
-        match close_of_bracket_group(&rest[group_at..], 0) {
-            Ok(end) => {
-                let after = &rest[group_at + end..];
-                // `@a(..).b` or `[x].y`: an expression, not an attribute.
-                if !(after.is_empty()
-                    || after.starts_with(char::is_whitespace)
-                    || after.starts_with('#')
-                    || after.starts_with('@')
-                    || after.starts_with('[')
-                    || after.starts_with('/'))
-                {
-                    return AttributeLine::Code;
-                }
-                rest = after.trim_start();
-            }
-            Err(depth) => return AttributeLine::Open(depth),
-        }
-    }
-}
-
-/// Whether `code`, the text between a directive (or the start of a line below
-/// it) and a declaration, is that declaration's own prefix: indentation,
-/// modifiers, an attribute. A statement that ends before the declaration
-/// starts (`setup(); function f() {}`) is what the directive was about, and
-/// so is a bracket the declaration sits inside or closes.
-fn is_declaration_prefix(code: &str) -> bool {
-    let bytes = code.as_bytes();
-    let mut depth = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' if depth == 0 => return false,
-            b')' | b']' | b'}' => depth -= 1,
-            b';' if depth == 0 => return false,
-            b'/' if bytes.get(i + 1) == Some(&b'/') => break,
-            b'/' if bytes.get(i + 1) == Some(&b'*') => match code[i + 2..].find("*/") {
-                Some(at) => i += 2 + at + 1,
-                None => return false,
-            },
-            quote @ (b'"' | b'\'' | b'`') => {
-                if let Some(end) = closing_quote(bytes, i, quote) {
-                    i = end;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    depth == 0
+    depth
 }
 
 /// A line of the comment block that opens a file. A block comment that closes
@@ -2640,8 +2479,7 @@ pub fn extract_inline_suppressions(
 /// detaches it. A detached directive in the leading comment block of the file
 /// is file-scoped; anywhere else it is ignored and reported. A directive with
 /// code that is not a declaration directly below it is ignored and reported
-/// wherever it sits: it was aimed at something, and the file is not it. An
-/// attribute followed by a blank line is such code too.
+/// wherever it sits: it was aimed at something, and the file is not it.
 /// `unwired` is a verdict on a file, so an `unwired` directive is always
 /// file-scoped.
 ///
@@ -2687,19 +2525,11 @@ pub fn extract_inline_suppressions_with(
     let mut state = MultiLineState::Normal;
     let mut in_file_header = true;
     let mut line_start = 0usize;
-    let mut memo = AttachmentMemo::default();
 
     for (line_idx, raw_line) in source.split_inclusive('\n').enumerate() {
         let line_end = line_start + raw_line.len();
         let line = raw_line.trim_end_matches(['\r', '\n']);
-        // A byte order mark opens the file, not a line of code: the comment
-        // after it is still the first thing on its line.
-        let bom_len = if line_idx == 0 && line.starts_with('\u{feff}') {
-            '\u{feff}'.len_utf8()
-        } else {
-            0
-        };
-        let trimmed = line[bom_len..].trim();
+        let trimmed = line.trim();
         let line_no = u32::try_from(line_idx + 1).unwrap_or(u32::MAX);
         let was_block_comment = state == MultiLineState::BlockComment;
 
@@ -2718,11 +2548,8 @@ pub fn extract_inline_suppressions_with(
                     let to = end_byte.min(content_end);
                     // A comment that trails code on its own line annotates
                     // that code, not the declaration below.
-                    if start_byte > line_start + bom_len
-                        && !source
-                            .get(line_start + bom_len..start_byte)?
-                            .trim()
-                            .is_empty()
+                    if start_byte > line_start
+                        && !source.get(line_start..start_byte)?.trim().is_empty()
                     {
                         return None;
                     }
@@ -2737,7 +2564,7 @@ pub fn extract_inline_suppressions_with(
                 DirectiveSite::Unknown => match state {
                     MultiLineState::Normal => {
                         let (text, closer) = comment_line_split(trimmed)?;
-                        let opened_at = content_end - line[bom_len..].trim_start().len();
+                        let opened_at = content_end - line.trim_start().len();
                         let end = closer.map_or(content_end, |closer| {
                             let opener = if closer == "*/" { "/*" } else { "<!--" };
                             block_comment_end(source, opened_at + opener.len(), closer)
@@ -2764,8 +2591,7 @@ pub fn extract_inline_suppressions_with(
         {
             match parse_directive_arguments(arguments) {
                 Ok(parsed) => {
-                    let attachment =
-                        attachment_below(source, language, comment_end, &declarations, &mut memo);
+                    let attachment = attachment_below(source, comment_end, &declarations);
                     // `unwired` is a verdict on a file, so it never names a
                     // declaration and cannot be widened by losing one. Every
                     // other kind is file-scoped only when it is detached in the
@@ -2821,29 +2647,14 @@ const BLOCKED_DIRECTIVE: &str = "is attached to nothing and was ignored: the cod
      the comment block that opens the file to waive the whole file";
 
 /// What stands below a directive.
-#[derive(Clone, Copy)]
 enum Attachment<'a> {
     /// The declaration it is attached to.
     Declaration(&'a crate::model::ExtractedSymbol),
     /// Nothing it could be aimed at: a blank line, a file-level attribute or
     /// the end of the file comes before any code.
     Detached,
-    /// Code that is not a declaration comes first, or an attribute whose
-    /// declaration this pass cannot name.
+    /// Code that is not a declaration comes first.
     Blocked,
-}
-
-/// The answer of the last walk below a directive, for the directives stacked
-/// under it. A walk that starts on a line an earlier one passed, with nothing
-/// but line comments in between, ends where that one ended; without this each
-/// of N stacked directives walks the other N again.
-#[derive(Default)]
-struct AttachmentMemo<'a> {
-    /// The line starts `from..=until` the last walk passed in its initial
-    /// state, and what it found.
-    last: Option<(usize, usize, Attachment<'a>)>,
-    #[cfg(test)]
-    lines_walked: usize,
 }
 
 /// What the directive whose comment ends at `comment_end` is attached to.
@@ -2852,23 +2663,16 @@ struct AttachmentMemo<'a> {
 /// directive is about: the declaration that starts there, or nothing. It never
 /// falls through to the line below.
 ///
-/// Otherwise every whole line down to the declaration has to be a comment in
-/// the file's language, an attribute or a decorator, a multi-line one
-/// included: it is followed from the bracket that opens it to the one that
-/// closes it, and nothing but another attribute or a comment may follow that
-/// bracket on its line. Once an attribute is crossed the directive is about
-/// what the attribute is on: a blank line or the end of the file after it
-/// leaves the directive attached to nothing, never to the file.
-///
-/// What precedes the declaration on its own line has to be its own prefix
-/// ([`is_declaration_prefix`]): indentation, the modifiers its span starts
-/// after, the end of a comment or an attribute.
+/// Otherwise every whole line down to the declaration has to be a comment, an
+/// attribute or a decorator, a multi-line one included: its lines are followed
+/// by bracket depth from the line that opens it to the one that closes it.
+/// What precedes the declaration on its own line is not asked about beyond
+/// that depth: it is the indentation of a method, or the modifiers the
+/// declaration's span starts after.
 fn attachment_below<'a>(
     source: &str,
-    language: &str,
     comment_end: usize,
     sorted_declarations: &[&'a crate::model::ExtractedSymbol],
-    memo: &mut AttachmentMemo<'a>,
 ) -> Attachment<'a> {
     let comment_end = comment_end.min(source.len());
     // A line comment's node may hold its newline; then nothing shares its line.
@@ -2884,40 +2688,20 @@ fn attachment_below<'a>(
     let tail = tail.trim();
     if !tail.is_empty() && !tail.starts_with("//") {
         return match next {
-            Some(sym)
-                if sym.span.start_byte < below
-                    && source
-                        .get(comment_end..sym.span.start_byte)
-                        .is_some_and(is_declaration_prefix) =>
-            {
-                Attachment::Declaration(sym)
-            }
+            Some(sym) if sym.span.start_byte < below => Attachment::Declaration(sym),
             _ => Attachment::Blocked,
         };
     }
-    if let Some((from, until, found)) = memo.last {
-        if (from..=until).contains(&below) {
-            return found;
-        }
-    }
 
     let mut depth = 0usize;
-    let mut crossed_attribute = false;
+    let mut closes_with_bracket = false;
     let mut open_comment: Option<&str> = None;
-    // The last line start reached with nothing opened and nothing crossed yet.
-    let mut unchanged = true;
-    let mut unchanged_until = below;
     let mut offset = below;
-    let mut found = None;
     for raw_line in source
         .get(below..)
         .unwrap_or_default()
         .split_inclusive('\n')
     {
-        #[cfg(test)]
-        {
-            memo.lines_walked += 1;
-        }
         let line_end = offset + raw_line.len();
         if let Some(sym) = next.filter(|sym| sym.span.start_byte < line_end) {
             // Its own line: what stands before it there is the end of a
@@ -2925,89 +2709,50 @@ fn attachment_below<'a>(
             let before = source.get(offset..sym.span.start_byte).unwrap_or_default();
             let code = match open_comment {
                 Some(closer) => before.split_once(closer).map(|(_, after)| after),
-                None if depth > 0 => close_of_bracket_group(before, depth)
-                    .ok()
-                    .map(|end| &before[end..]),
                 None => Some(before),
             };
-            found = Some(match code {
-                Some(code) if is_declaration_prefix(code) => Attachment::Declaration(sym),
+            return match code {
+                Some(code) if bracket_depth_after(code, depth) == 0 => Attachment::Declaration(sym),
                 _ => Attachment::Blocked,
-            });
-            break;
+            };
         }
         let trimmed = raw_line.trim();
         if let Some(closer) = open_comment {
             if let Some((_, after)) = trimmed.split_once(closer) {
                 open_comment = None;
                 if !after.trim().is_empty() {
-                    found = Some(Attachment::Blocked);
-                    break;
+                    return Attachment::Blocked;
                 }
             }
         } else if depth > 0 {
-            // The rest of a multi-line attribute. On the line that closes it
-            // only another attribute or a comment may follow the bracket.
-            let after_close = match close_of_bracket_group(trimmed, depth) {
-                Ok(end) => read_attribute_line(&trimmed[end..], language),
-                Err(still_open) => AttributeLine::Open(still_open),
-            };
-            match after_close {
-                AttributeLine::Whole => depth = 0,
-                AttributeLine::Open(still_open) => depth = still_open,
-                AttributeLine::Code => {
-                    found = Some(Attachment::Blocked);
-                    break;
-                }
+            depth = bracket_depth_after(trimmed, depth);
+            if depth == 0 && closes_with_bracket && !trimmed.ends_with(']') {
+                return Attachment::Blocked;
             }
         } else if trimmed.is_empty() || trimmed.starts_with("#![") {
             // An inner attribute is about the file, as the blank line says the
-            // directive is. Below an attribute neither says that: the
-            // attribute is on something, and it is not the file.
-            found = Some(if crossed_attribute {
-                Attachment::Blocked
-            } else {
-                Attachment::Detached
-            });
-            break;
+            // directive is.
+            return Attachment::Detached;
         } else if let Some((_, Some(closer))) = comment_line_split(trimmed) {
             let opener = if closer == "*/" { "/*" } else { "<!--" };
             match trimmed[opener.len()..].split_once(closer) {
                 None => open_comment = Some(closer),
                 Some((_, after)) if after.trim().is_empty() => {}
-                Some(_) => {
-                    found = Some(Attachment::Blocked);
-                    break;
-                }
+                Some(_) => return Attachment::Blocked,
             }
-        } else if !opens_line_comment(trimmed, language) {
-            match read_attribute_line(trimmed, language) {
-                AttributeLine::Whole => crossed_attribute = true,
-                AttributeLine::Open(open) => {
-                    crossed_attribute = true;
-                    depth = open;
-                }
-                AttributeLine::Code => {
-                    found = Some(Attachment::Blocked);
-                    break;
-                }
-            }
+        } else if !is_attachable_line(trimmed) {
+            return Attachment::Blocked;
+        } else if opens_attribute(trimmed) {
+            depth = bracket_depth_after(trimmed, 0);
+            closes_with_bracket = !trimmed.starts_with('@');
         }
         offset = line_end;
-        unchanged = unchanged && depth == 0 && !crossed_attribute && open_comment.is_none();
-        if unchanged {
-            unchanged_until = offset;
-        }
     }
-    let found = found.unwrap_or(
-        if depth > 0 || crossed_attribute || open_comment.is_some() {
-            Attachment::Blocked
-        } else {
-            Attachment::Detached
-        },
-    );
-    memo.last = Some((below, unchanged_until, found));
-    found
+    if depth > 0 || open_comment.is_some() {
+        Attachment::Blocked
+    } else {
+        Attachment::Detached
+    }
 }
 
 /// Suffixes whose source is worth scanning for dynamic references.
@@ -5291,439 +5036,6 @@ fn a() {}
             extraction.file_liveness().is_candidate(),
             "{:?}",
             extraction.file_liveness()
-        );
-    }
-
-    /// Every case here is a directive above code that is not a declaration,
-    /// with a declaration further down that it must not reach. Parsed, and
-    /// again by the line rules alone.
-    #[cfg(feature = "parse")]
-    fn assert_names_nothing(path: &str, src: &str) {
-        let (sups, warns) = parsed(path, src);
-        assert!(sups.is_empty(), "{path}: {sups:?}\n{src}");
-        assert_eq!(warns.len(), 1, "{path}: {warns:?}\n{src}");
-        assert!(
-            warns[0].contains("not a declaration"),
-            "{path}: {warns:?}\n{src}"
-        );
-
-        let extraction = crate::extract_file(path, src);
-        let (sups, warns) =
-            extract_inline_suppressions(path, &extraction.language, src, &extraction.symbols);
-        assert!(sups.is_empty(), "{path}, line rules: {sups:?}\n{src}");
-        assert_eq!(warns.len(), 1, "{path}, line rules: {warns:?}\n{src}");
-    }
-
-    #[cfg(feature = "parse")]
-    fn assert_names(path: &str, src: &str, expected: &[Option<&str>]) {
-        let (sups, warns) = parsed(path, src);
-        assert!(warns.is_empty(), "{path}: {warns:?}\n{src}");
-        let names: Vec<_> = sups.iter().map(|s| s.symbol_name.as_deref()).collect();
-        assert_eq!(names, expected, "{path}: {sups:?}\n{src}");
-
-        let extraction = crate::extract_file(path, src);
-        let (sups, warns) =
-            extract_inline_suppressions(path, &extraction.language, src, &extraction.symbols);
-        assert!(warns.is_empty(), "{path}, line rules: {warns:?}\n{src}");
-        let names: Vec<_> = sups.iter().map(|s| s.symbol_name.as_deref()).collect();
-        assert_eq!(names, expected, "{path}, line rules: {sups:?}\n{src}");
-    }
-
-    /// A multi-line annotation that closes with a field on its closing line
-    /// is that field's. The field is not a declaration this pass names, and
-    /// the method below it is not what the directive was written above.
-    #[cfg(feature = "parse")]
-    #[test]
-    fn code_after_the_bracket_that_closes_a_multi_line_attribute_blocks() {
-        assert_names_nothing(
-            "src/J.java",
-            "\
-class J {
-  // devmap: allow(dead, reason=\"wired by the container\")
-  @Inject(
-    name = \"q\"
-  ) Service svc2;
-  private void unused() { }
-}
-",
-        );
-        assert_names_nothing(
-            "src/a.rs",
-            "\
-fn live() {}
-
-// devmap: allow(dead, reason=\"the import\")
-#[cfg(
-    unix
-)] use std::os::unix::fs::MetadataExt;
-fn next_use() {}
-",
-        );
-    }
-
-    /// A one-line attribute followed by something that is not a declaration
-    /// is not a line of attributes: the directive is about that field, import
-    /// or impl, and the declaration on the next line is out of its reach.
-    #[cfg(feature = "parse")]
-    #[test]
-    fn an_attribute_that_shares_its_line_with_other_code_blocks() {
-        assert_names_nothing(
-            "src/J.java",
-            "\
-class J {
-  // devmap: allow(dead, reason=\"wired by the container\")
-  @Inject Service svc;
-  private void nextJ() {}
-}
-",
-        );
-        assert_names_nothing(
-            "src/u.rs",
-            "\
-fn live() {}
-
-// devmap: allow(dead, reason=\"the import\")
-#[cfg(unix)] use std::os::unix::fs::MetadataExt;
-fn next_use() {}
-",
-        );
-        assert_names_nothing(
-            "src/i.rs",
-            "\
-struct Foo;
-
-// devmap: allow(dead, reason=\"the impl\")
-#[allow(unused)] impl Foo {}
-fn next_impl() {}
-",
-        );
-    }
-
-    /// The attribute forms that do stand between a directive and its
-    /// declaration: stacked on one line, closed by a comment, or sharing the
-    /// declaration's own line.
-    #[cfg(feature = "parse")]
-    #[test]
-    fn whole_attribute_lines_and_a_declarations_own_attributes_attach() {
-        assert_names(
-            "src/a.rs",
-            "\
-fn live() {}
-
-// devmap: allow(dead, reason=\"stacked\")
-#[inline] #[cold] // both
-#[cfg(unix)] /* and a note */
-fn stacked() {}
-
-// devmap: allow(dead, reason=\"same line\")
-#[inline] fn same_line() {}
-
-fn innocent() {}
-",
-            &[Some("stacked"), Some("same_line")],
-        );
-        assert_names(
-            "src/J.java",
-            "\
-class J {
-  // devmap: allow(dead, reason=\"called by the container\")
-  @Deprecated @SuppressWarnings(\"unused\")
-  @javax.inject.Named(\"q\") // qualified
-  private void wired() { }
-
-  // devmap: allow(dead, reason=\"same line\")
-  @Deprecated private void sameLine() { }
-}
-",
-            &[Some("wired"), Some("sameLine")],
-        );
-        assert_names(
-            "src/a.py",
-            "\
-import functools
-
-# devmap: allow(dead, reason=\"registered\")
-@functools.lru_cache(maxsize=None)  # cached
-@app.route(\"/x\", methods=[\"GET\"])
-def handler():
-    return 1
-",
-            &[Some("handler")],
-        );
-    }
-
-    /// A line that opens with a bracket is an attribute only where the
-    /// language has such a thing, and only when the bracket group is the whole
-    /// line. A destructuring assignment is a statement, on one line or three.
-    #[cfg(feature = "parse")]
-    #[test]
-    fn a_bracketed_statement_is_not_an_attribute() {
-        assert_names_nothing(
-            "src/s.js",
-            "\
-let a = 1, b = 2
-
-// devmap: allow(dead, reason=\"swap\")
-[a, b] = [b, a]
-function swapNext() {}
-",
-        );
-        assert_names_nothing(
-            "src/m.js",
-            "\
-let a = 1, b = 2
-
-// devmap: allow(dead, reason=\"swap\")
-[a, b] = [
-  b, a
-]
-function unusedSwap() {}
-",
-        );
-        assert_names_nothing(
-            "src/l.py",
-            "\
-import os
-
-# devmap: allow(dead, reason=\"the list\")
-[os.getcwd()]
-def after_list():
-    return 1
-",
-        );
-
-        // Where the language has bracketed attributes, the group still has to
-        // be the whole line.
-        let csharp = "\
-// devmap: allow(dead, reason=\"called by the serializer\")
-[Obsolete] [Serializable]
-void Old() {}
-
-// devmap: allow(dead, reason=\"about the assignment\")
-[a, b] = pair;
-void Next() {}
-";
-        let syms = vec![
-            symbol("src/a.cs", "Old", csharp, "void Old() {}"),
-            symbol("src/a.cs", "Next", csharp, "void Next() {}"),
-        ];
-        let (sups, warns) = extract_inline_suppressions("src/a.cs", "csharp", csharp, &syms);
-        let names: Vec<_> = sups.iter().map(|s| s.symbol_name.as_deref()).collect();
-        assert_eq!(names, [Some("Old")], "{sups:?}");
-        assert_eq!(warns.len(), 1, "{warns:?}");
-        assert!(warns[0].contains("src/a.cs:5"), "{warns:?}");
-    }
-
-    /// A header directive directly above an attribute is about what the
-    /// attribute is on. A blank line after the attribute does not turn it
-    /// into a waiver for the file.
-    #[cfg(feature = "parse")]
-    #[test]
-    fn a_blank_line_after_an_attribute_does_not_widen_the_directive_to_the_file() {
-        assert_names_nothing(
-            "src/h.rs",
-            "\
-// devmap: allow(dead, reason=\"R\")
-#[derive(Debug)]
-
-struct Foo;
-
-fn victim_rs() {}
-",
-        );
-        assert_names_nothing(
-            "src/h.py",
-            "\
-# devmap: allow(dead, reason=\"R\")
-@app.route(\"/x\")
-
-def routed():
-    return 1
-
-def victim_py():
-    return 2
-",
-        );
-        // The end of the file after an attribute is no different.
-        assert_names_nothing(
-            "src/e.rs",
-            "\
-// devmap: allow(dead, reason=\"R\")
-#[derive(Debug)]
-",
-        );
-    }
-
-    /// A statement that ends before a declaration starts on the same line is
-    /// what the directive was written about, on the comment's own line or on
-    /// the one below it.
-    #[cfg(feature = "parse")]
-    #[test]
-    fn a_statement_before_a_declaration_on_its_line_blocks() {
-        assert_names_nothing(
-            "src/t.js",
-            "\
-/* devmap: allow(dead, reason=\"about setup\") */ setup(); function other() { return 1; }
-",
-        );
-        assert_names_nothing(
-            "src/b.js",
-            "\
-const k = 1;
-
-// devmap: allow(dead, reason=\"about setup\")
-setup(); function afterCall2() {}
-",
-        );
-        assert_names_nothing(
-            "src/c.js",
-            "\
-if (k) {
-// devmap: allow(dead, reason=\"about the block\")
-} function afterBlock() {}
-",
-        );
-    }
-
-    /// A line is a comment below a directive only in a language that reads its
-    /// opener as one. `--c;` is a statement in TypeScript and a comment in Lua.
-    #[cfg(feature = "parse")]
-    #[test]
-    fn a_comment_opener_from_another_language_is_code() {
-        assert_names_nothing(
-            "src/d.ts",
-            "\
-let c = 1;
-
-// devmap: allow(dead, reason=\"the decrement\")
---c;
-function decNext() {}
-",
-        );
-        assert_names_nothing(
-            "src/semi.js",
-            "\
-let c = 1
-
-// devmap: allow(dead, reason=\"the call\")
-;(function () { c += 1 })()
-function semiNext() {}
-",
-        );
-
-        let lua = "\
--- devmap: allow(dead, reason=\"called by the host\")
--- explains it
-function on_load() end
-";
-        let syms = vec![symbol(
-            "src/a.lua",
-            "on_load",
-            lua,
-            "function on_load() end",
-        )];
-        let (sups, warns) = extract_inline_suppressions("src/a.lua", "lua", lua, &syms);
-        assert!(warns.is_empty(), "{warns:?}");
-        assert_eq!(sups[0].symbol_name.as_deref(), Some("on_load"), "{sups:?}");
-
-        // A preprocessor line stands above a C declaration as an attribute
-        // would.
-        let c = "\
-// devmap: allow(dead, reason=\"called from assembly\")
-#if defined(__x86_64__)
-void entry(void) {}
-#endif
-";
-        let syms = vec![symbol("src/a.c", "entry", c, "void entry(void) {}")];
-        let (sups, warns) = extract_inline_suppressions("src/a.c", "c", c, &syms);
-        assert!(warns.is_empty(), "{warns:?}");
-        assert_eq!(sups[0].symbol_name.as_deref(), Some("entry"), "{sups:?}");
-    }
-
-    /// A byte order mark is not code before the comment on line 1, and it does
-    /// not end the file header.
-    #[cfg(feature = "parse")]
-    #[test]
-    fn a_byte_order_mark_does_not_hide_a_directive_on_the_first_line() {
-        assert_names(
-            "src/bom.js",
-            "\u{feff}// devmap: allow(dead, reason=\"host callback\")\nfunction bom1() {}\n",
-            &[Some("bom1")],
-        );
-        assert_names(
-            "src/bomh.js",
-            "\u{feff}// devmap: allow(dead, reason=\"generated\")\n\nfunction bom2() {}\n",
-            &[None],
-        );
-        assert_names(
-            "src/bomb.js",
-            "\u{feff}/* devmap: allow(dead, reason=\"generated\") */\n// more\n\nfunction bom3() {}\n",
-            &[None],
-        );
-    }
-
-    /// Directives stacked above one declaration are walked once, not once
-    /// each: the walk below the first answers for the rest.
-    #[test]
-    fn stacked_directives_are_walked_once() {
-        const STACKED: usize = 2_000;
-        let mut src = String::new();
-        for i in 0..STACKED {
-            src.push_str(&format!("// devmap: allow(dead, reason=\"r{i}\")\n"));
-        }
-        src.push_str("fn target() {}\n");
-        let syms = [symbol("src/a.rs", "target", &src, "fn target() {}")];
-        let declarations: Vec<&ExtractedSymbol> = syms.iter().collect();
-
-        let mut memo = super::AttachmentMemo::default();
-        let mut line_end = 0;
-        for line in src.split_inclusive('\n').take(STACKED) {
-            line_end += line.len();
-            let found =
-                super::attachment_below(&src, "rust", line_end - 1, &declarations, &mut memo);
-            assert!(
-                matches!(found, super::Attachment::Declaration(sym) if sym.name == "target"),
-                "every stacked directive names the declaration"
-            );
-        }
-        assert!(
-            memo.lines_walked <= 2 * STACKED,
-            "{} lines walked for {STACKED} directives",
-            memo.lines_walked
-        );
-
-        let (sups, warns) = extract_inline_suppressions("src/a.rs", "rust", &src, &syms);
-        assert!(warns.is_empty(), "{warns:?}");
-        assert_eq!(sups.len(), STACKED);
-        assert!(sups
-            .iter()
-            .all(|s| s.symbol_name.as_deref() == Some("target")));
-    }
-
-    /// The memo answers only for a walk that would have gone the same way: a
-    /// directive below an attribute the first walk crossed starts fresh.
-    #[test]
-    fn the_memo_does_not_answer_past_an_attribute() {
-        let src = "\
-// devmap: allow(dead, reason=\"header\")
-#[derive(Debug)]
-// devmap: allow(bloat, reason=\"second\")
-
-fn a() {}
-";
-        let syms = vec![symbol("src/a.rs", "a", src, "fn a() {}")];
-        let (sups, warns) = extract_inline_suppressions("src/a.rs", "rust", src, &syms);
-        // The first crossed an attribute and names nothing. The second stands
-        // above a blank line, past the header: detached, not blocked.
-        assert!(sups.is_empty(), "{sups:?}");
-        assert_eq!(warns.len(), 2, "{warns:?}");
-        assert!(
-            warns[0].contains("src/a.rs:1") && warns[0].contains("not a declaration"),
-            "{warns:?}"
-        );
-        assert!(
-            warns[1].contains("src/a.rs:3") && !warns[1].contains("not a declaration"),
-            "{warns:?}"
         );
     }
 }

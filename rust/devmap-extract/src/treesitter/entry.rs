@@ -1725,18 +1725,13 @@ pub(super) fn extract_treesitter_before_deadline(
                 // so it names the one copy it sits above. The tree answers
                 // whether a candidate is a comment; a string, template or
                 // heredoc that merely looks like one is refused there.
-                let mut directive_sites: Option<DirectiveSites> = None;
                 let (inline_suppressions, suppression_warnings) =
                     crate::wiring::extract_inline_suppressions_with(
                         path,
                         lang,
                         source,
                         &extraction.symbols,
-                        &mut |start_byte, end_byte| {
-                            directive_sites
-                                .get_or_insert_with(|| DirectiveSites::new(root))
-                                .site(start_byte, end_byte)
-                        },
+                        &mut |start_byte, end_byte| directive_site(root, start_byte, end_byte),
                     );
                 extraction.wiring.extend(
                     inline_suppressions
@@ -1784,106 +1779,40 @@ pub(super) fn extract_treesitter_before_deadline(
     unavailable_extraction(path, lang, source, deadline)
 }
 
-/// Where the syntax tree places the bytes of directive candidates.
+/// Where the syntax tree places the bytes of a directive candidate.
 ///
-/// The innermost node holding a range decides, then each ancestor in turn: a
+/// The innermost node holding the range decides, then each ancestor in turn: a
 /// comment is a comment, and a string, template or heredoc is not one however
 /// its content reads. A range the tree holds as neither (raw text of an
 /// embedded region, for one) is left to the line rules.
-///
-/// The nodes that can decide are listed once, in one walk of the tree, the
-/// first time a candidate is asked about. Asking the tree per candidate
-/// (`descendant_for_byte_range`, then `parent`) walks the sibling chain of
-/// every level each time, which is quadratic in a file of stacked directives.
-struct DirectiveSites {
-    /// Every comment, string, template and heredoc node, in source order with
-    /// an outer node before the ones inside it: start, end, and the answer for
-    /// a range whose innermost such node this is.
-    nodes: Vec<(usize, usize, crate::wiring::DirectiveSite)>,
-    /// The furthest end among `nodes[..=i]`: where a search backwards stops.
-    furthest_end: Vec<usize>,
-}
-
-impl DirectiveSites {
-    fn new(root: Node<'_>) -> Self {
-        use crate::wiring::DirectiveSite;
-        let mut nodes = Vec::new();
-        let mut cursor = root.walk();
-        // For each open ancestor, the outermost comment node it is part of: a
-        // Rust `///` line is a `line_comment` holding a `doc_comment` that
-        // starts after the slashes, and read from the inner one the slashes
-        // are code before the comment.
-        let mut comment_of: Vec<Option<(usize, usize)>> = Vec::new();
-        'walk: loop {
-            let node = cursor.node();
-            let kind = node.kind();
-            let own_comment = if kind.contains("comment") {
-                let (start_byte, end_byte) = comment_of
-                    .last()
-                    .copied()
-                    .flatten()
-                    .unwrap_or((node.start_byte(), node.end_byte()));
-                nodes.push((
-                    node.start_byte(),
-                    node.end_byte(),
-                    DirectiveSite::Comment {
-                        start_byte,
-                        end_byte,
-                    },
-                ));
-                Some((start_byte, end_byte))
-            } else {
-                if kind.contains("string") || kind.contains("template") || kind.contains("heredoc")
-                {
-                    nodes.push((
-                        node.start_byte(),
-                        node.end_byte(),
-                        DirectiveSite::NotComment,
-                    ));
-                }
-                None
+fn directive_site(
+    root: Node<'_>,
+    start_byte: usize,
+    end_byte: usize,
+) -> crate::wiring::DirectiveSite {
+    use crate::wiring::DirectiveSite;
+    let mut node = root.descendant_for_byte_range(start_byte, end_byte);
+    while let Some(current) = node {
+        let kind = current.kind();
+        if kind.contains("comment") {
+            // The outermost comment node: a Rust `///` line is a `line_comment`
+            // holding a `doc_comment` that starts after the slashes, and read
+            // from the inner one the slashes are code before the comment.
+            let mut comment = current;
+            while let Some(parent) = comment.parent().filter(|p| p.kind().contains("comment")) {
+                comment = parent;
+            }
+            return DirectiveSite::Comment {
+                start_byte: comment.start_byte(),
+                end_byte: comment.end_byte(),
             };
-            if cursor.goto_first_child() {
-                comment_of.push(own_comment);
-                continue;
-            }
-            while !cursor.goto_next_sibling() {
-                if !cursor.goto_parent() {
-                    break 'walk;
-                }
-                comment_of.pop();
-            }
         }
-        let mut furthest = 0;
-        let furthest_end = nodes
-            .iter()
-            .map(|(_, end, _)| {
-                furthest = furthest.max(*end);
-                furthest
-            })
-            .collect();
-        Self {
-            nodes,
-            furthest_end,
+        if kind.contains("string") || kind.contains("template") || kind.contains("heredoc") {
+            return DirectiveSite::NotComment;
         }
+        node = current.parent();
     }
-
-    fn site(&self, start_byte: usize, end_byte: usize) -> crate::wiring::DirectiveSite {
-        // The last listed node that holds the range is the innermost one.
-        let after = self
-            .nodes
-            .partition_point(|(start, _, _)| *start <= start_byte);
-        for at in (0..after).rev() {
-            if self.furthest_end[at] < end_byte {
-                break;
-            }
-            let (_, end, site) = self.nodes[at];
-            if end_byte <= end {
-                return site;
-            }
-        }
-        crate::wiring::DirectiveSite::Unknown
-    }
+    DirectiveSite::Unknown
 }
 
 /// Grammar false-errors on a lone `&` in JSX text (valid TSX; still open
