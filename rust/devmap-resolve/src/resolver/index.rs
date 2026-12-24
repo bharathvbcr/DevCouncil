@@ -75,6 +75,7 @@ impl Resolver {
         self.python_decorated.clear();
         self.python_class_enclosers.clear();
         self.python_dynamic_all.clear();
+        self.imported_names.clear();
         self.python_scoped_import_bindings.clear();
         self.python_ambiguous_scoped_imports.clear();
         self.py_facts_extracted.clear();
@@ -1995,6 +1996,8 @@ impl Resolver {
         }
 
         let family = LangFamily::from_lang(&ext.language);
+        let imported = self.imported_keys(ext);
+        self.imported_names.extend(imported);
         if family == LangFamily::Python {
             let binds = pytypes::python_import_binds(ext);
             if !binds.is_empty() {

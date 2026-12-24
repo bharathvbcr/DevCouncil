@@ -4631,7 +4631,7 @@ fn external_reuse_dir_tampering_triggers_full_validation_and_fallback() {
 /// Old `DMRSLV02` snapshots (from before `FileIndexMeta` was removed from
 /// `Resolver`) stored in `delta_resolution_meta.resolver_snapshot_blob` must
 /// trigger a clean fallback to full indexing without errors or corrupt graphs,
-/// and the subsequent `DMRSLV03` delta build must achieve exact query parity
+/// and the subsequent `DMRSLV04` delta build must achieve exact query parity
 /// with a cold `--full` build.
 #[test]
 fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
@@ -4665,7 +4665,7 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
         .unwrap();
     }
 
-    // Edit math.ts: must fall back cleanly from DMRSLV02 and write a fresh DMRSLV03 snapshot.
+    // Edit math.ts: must fall back cleanly from DMRSLV02 and write a fresh DMRSLV04 snapshot.
     std::fs::write(
         src.join("math.ts"),
         "export function compute(x: number): number { return x + 10; }\n",
@@ -4679,7 +4679,7 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
     );
     assert_full_build_and_query_parity_with_cold(&root, "dmrslv02-fallback");
 
-    // Subsequent edit must take the DMRSLV03 delta fast path (computing prior
+    // Subsequent edit must take the DMRSLV04 delta fast path (computing prior
     // shared-table keys on demand from SQLite) and match a cold build on every query.
     std::fs::write(
         src.join("math.ts"),
@@ -4690,7 +4690,7 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
     assert_eq!(
         delta_build["delta_index_used"].as_bool(),
         Some(true),
-        "DMRSLV03 delta fast path should activate after fallback rebuild: {delta_build}"
+        "DMRSLV04 delta fast path should activate after fallback rebuild: {delta_build}"
     );
     assert_full_build_and_query_parity_with_cold(&root, "dmrslv03-delta-parity");
 
@@ -5408,4 +5408,182 @@ fn an_incremental_build_keeps_every_contract_node() {
 
     let _ = std::fs::remove_dir_all(&cold);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A tree and one edit of it: what it is, whether the edited file alone may be
+/// indexed again, the file and its new text.
+type TreeEdit = (&'static str, bool, &'static str, &'static str);
+
+/// Build `files`, then each edit in turn on top of the last, and hold the store
+/// to a cold build of the same tree after every one.
+fn assert_edits_match_cold(label: &str, files: &[(&str, &str)], edits: &[TreeEdit]) {
+    let root = scratch(label);
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    for (path, text) in files {
+        write(path, text);
+    }
+    build(&root);
+    for (what, by_delta, path, text) in edits {
+        write(path, text);
+        let out = build_json(&root);
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(*by_delta),
+            "{label}, {what}: {out}"
+        );
+        let cold = scratch(&format!("{label}-cold"));
+        copy_tree(&root, &cold);
+        build(&cold);
+        assert_eq!(node_rows(&root), node_rows(&cold), "{label}, {what}: nodes");
+        assert_eq!(graph(&root), graph(&cold), "{label}, {what}: edges");
+        assert_eq!(
+            unresolved_rows(&root),
+            unresolved_rows(&cold),
+            "{label}, {what}: unresolved"
+        );
+        assert_eq!(dead(&root), dead(&cold), "{label}, {what}: dead symbols");
+        let _ = std::fs::remove_dir_all(&cold);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What a file's imports bind is read off the files they name when it is
+/// indexed, so an edit that moves one of those names is no edit of one file.
+/// Each of these kept an edge a cold build does not have, or lacked one it has.
+#[test]
+fn an_edit_that_moves_what_another_file_binds_matches_a_cold_build() {
+    assert_edits_match_cold(
+        "py-init-retarget",
+        &[
+            ("pkg/__init__.py", "from .a import f\n"),
+            ("pkg/a.py", "def f():\n    return 1\n"),
+            ("pkg/b.py", "def f():\n    return 2\n"),
+            (
+                "user.py",
+                "from pkg import f\n\ndef go():\n    return f()\n",
+            ),
+        ],
+        &[
+            ("retarget", false, "pkg/__init__.py", "from .b import f\n"),
+            ("lift nothing", false, "pkg/__init__.py", "X = 1\n"),
+        ],
+    );
+    assert_edits_match_cold(
+        "py-target-gains-name",
+        &[
+            ("pkg/__init__.py", "X = 1\n"),
+            ("pkg/cmd.py", "def run():\n    return 1\n"),
+            (
+                "user.py",
+                "from pkg import cmd\n\ndef go():\n    return cmd()\n",
+            ),
+        ],
+        &[(
+            "a name of its submodule",
+            false,
+            "pkg/__init__.py",
+            "X = 1\ndef cmd():\n    return 2\n",
+        )],
+    );
+    assert_edits_match_cold(
+        "py-star-gain",
+        &[
+            ("m.py", "def b():\n    return 1\n"),
+            ("user.py", "from m import *\n\ndef go():\n    return a()\n"),
+            ("lone.py", "def one():\n    return 1\n"),
+        ],
+        &[
+            (
+                "a function",
+                false,
+                "m.py",
+                "def b():\n    return 1\ndef a():\n    return 1\n",
+            ),
+            (
+                "a body",
+                true,
+                "m.py",
+                "def b():\n    return a()\ndef a():\n    return 1\n",
+            ),
+            (
+                "a function no file imports",
+                true,
+                "lone.py",
+                "def one():\n    return two()\ndef two():\n    return 1\n",
+            ),
+        ],
+    );
+    assert_edits_match_cold(
+        "py-class-gain",
+        &[
+            ("m.py", "def b():\n    return 1\n"),
+            (
+                "user.py",
+                "from m import K\n\ndef go():\n    k = K()\n    return k.run()\n",
+            ),
+        ],
+        &[(
+            "the class",
+            false,
+            "m.py",
+            "def b():\n    return 1\nclass K:\n    def run(self):\n        return 1\n",
+        )],
+    );
+    assert_edits_match_cold(
+        "rs-super-glob",
+        &[
+            ("src/lib.rs", "pub mod m;\n"),
+            ("src/m.rs", "pub fn b() {}\nmod t;\n"),
+            ("src/m/t.rs", "use super::*;\npub fn go() { a(); }\n"),
+        ],
+        &[
+            (
+                "a private function",
+                false,
+                "src/m.rs",
+                "pub fn b() {}\nfn a() {}\nmod t;\n",
+            ),
+            ("and gone", false, "src/m.rs", "pub fn b() {}\nmod t;\n"),
+        ],
+    );
+    assert_edits_match_cold(
+        "ts-unexported-gain",
+        &[
+            ("m.ts", "export function b() { return 1; }\n"),
+            (
+                "user.ts",
+                "import { a } from './m';\nexport function go() { return a.x(); }\n",
+            ),
+        ],
+        &[(
+            "an object nothing exports",
+            false,
+            "m.ts",
+            "export function b() { return 1; }\nconst a = { x() { return 1; } };\n",
+        )],
+    );
+    assert_edits_match_cold(
+        "py-type-uniqueness",
+        &[
+            (
+                "a.py",
+                "class Engine:\n    def go(self):\n        return 1\n",
+            ),
+            ("other.py", "X = 1\n"),
+            ("use.py", "def f():\n    y = Engine()\n    y.go()\n"),
+        ],
+        &[
+            (
+                "a second class of the name",
+                false,
+                "other.py",
+                "class Engine:\n    def stop(self):\n        return 1\n",
+            ),
+            ("and gone", false, "other.py", "X = 2\n"),
+        ],
+    );
 }

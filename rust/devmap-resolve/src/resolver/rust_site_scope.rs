@@ -1152,6 +1152,13 @@ impl RustFileScope {
         self.decls.get(name)?.iter().find(|decl| decl.scope == 0)
     }
 
+    /// Every item declared at the root of the file, with its visibility.
+    pub(super) fn root_decls(&self) -> impl Iterator<Item = (&str, &RustVis)> {
+        self.decls
+            .keys()
+            .filter_map(|name| Some((name.as_str(), &self.root_decl(name)?.vis)))
+    }
+
     pub(super) fn root_decl_vis(&self, file: &str, name: &str) -> Option<&RustVis> {
         if self.known {
             self.root_decl(name).map(|decl| &decl.vis)

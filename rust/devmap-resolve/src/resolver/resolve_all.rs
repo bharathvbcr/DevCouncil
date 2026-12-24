@@ -270,7 +270,12 @@ use super::*;
 /// 47: a Rust type name belongs to the crate that wrote it, so bindings that
 /// crossed crates to a namesake are gone, and a Go file's surface digest no
 /// longer covers byte positions, so digests and models saved before it differ.
-pub const RESOLUTION_REUSE_EPOCH: &str = "47";
+/// 48: an update of the edited files alone is refused when it moves a name
+/// another file's index entries were built from, so edges kept to where a
+/// Python package used to lift a name from, to the first of two classes of one
+/// name, or past a private Rust item a child module globs are gone. Nothing
+/// else in a stored generation says it holds one.
+pub const RESOLUTION_REUSE_EPOCH: &str = "48";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

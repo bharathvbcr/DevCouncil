@@ -88,6 +88,8 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
 
     // 4. Rust cross-file global tables.
     if family == LangFamily::Rust {
+        // `rust_opaque_publishers`: any syntax error may hide an item.
+        matches!(ext.parse_outcome, ParseOutcome::Clean).hash(&mut h);
         ext.rust_inline_modules.fingerprint(&mut h);
         ext.rust_deref_targets.fingerprint(&mut h);
         ext.rust_blanket_impl_params.fingerprint(&mut h);
@@ -719,6 +721,11 @@ impl Resolver {
         let mut new_hashes: Vec<(u64, u64)> = Vec::with_capacity(changed.len());
         let mut prior_exts: Vec<&Extraction> = Vec::with_capacity(changed.len());
         let mut surface_digests_changed = false;
+        let asked: BTreeSet<u64> = changed
+            .iter()
+            .flat_map(|ext| self.imported_keys(ext))
+            .collect();
+        let mut new_chains: Vec<(String, Option<String>)> = Vec::new();
         for ext in changed {
             let Some(old_digest) = self.file_surface_digests.get(&ext.file_path) else {
                 return DeltaIndexOutcome::FallbackRequired(format!(
@@ -776,8 +783,28 @@ impl Resolver {
                 }
                 surface_digests_changed = true;
             }
+            if let Some(why) = self.published_names_moved(prior_ext, ext) {
+                return DeltaIndexOutcome::FallbackRequired(format!("{why}: {}", ext.file_path));
+            }
+            if LangFamily::from_lang(&ext.language) == LangFamily::Python {
+                match self.python_edit_chains(prior_ext, ext, changed, &asked) {
+                    Ok(chains) => new_chains.extend(chains),
+                    Err(why) => {
+                        return DeltaIndexOutcome::FallbackRequired(format!(
+                            "{why}: {}",
+                            ext.file_path
+                        ));
+                    }
+                }
+            }
             new_hashes.push((new_global_hash, new_exported_hash));
             prior_exts.push(prior_ext);
+        }
+
+        if let Some(name) = self.type_standing_moved(&prior_exts, changed) {
+            return DeltaIndexOutcome::FallbackRequired(format!(
+                "the type name `{name}` became unique, or stopped being it"
+            ));
         }
 
         // Compute prior shared-table keys on demand BEFORE mutating any table
@@ -1045,6 +1072,16 @@ impl Resolver {
                 self.apply_rust_macro_facts_for_file(ext);
             }
         }
+        // Pass 2 reads the chains.
+        let mut t_reexport_chains: BTreeSet<String> = BTreeSet::new();
+        for (key, end) in new_chains {
+            match end {
+                Some(end) => self.reexport_chains.insert(key.clone(), end),
+                None => self.reexport_chains.remove(&key),
+            };
+            t_reexport_chains.insert(key);
+        }
+        let asked_before = self.imported_names.len();
         for ext in changed {
             self.index_file_pass2(ext, &universe, &mut scratch_slice_types);
             self.index_rust_local_bindings_for_file(ext);
@@ -1406,6 +1443,7 @@ impl Resolver {
             fps,
             &mut mutated,
         );
+        refresh_map_keys(&self.reexport_chains, &t_reexport_chains, fps, &mut mutated);
         refresh_map_keys(
             &self.python_scoped_import_bindings,
             &t_python_scoped_imports,
@@ -1464,8 +1502,10 @@ impl Resolver {
         );
 
         let mutated_buckets = Self::into_sorted_buckets(mutated);
-        let resolver_mutated =
-            !mutated_buckets.is_empty() || inert_values_changed || surface_digests_changed;
+        let resolver_mutated = !mutated_buckets.is_empty()
+            || inert_values_changed
+            || surface_digests_changed
+            || self.imported_names.len() != asked_before;
         DeltaIndexOutcome::Applied {
             mutated_buckets,
             inert_values_changed,
@@ -1859,17 +1899,17 @@ mod tests {
         assert!(!ts_graph.contains_key("leaf1.ts"));
         assert!(!ts_graph.contains_key("leaf2.ts"));
 
-        // Verify old DMRSLV02 header is cleanly rejected on load.
+        // Verify old DMRSLV03 header is cleanly rejected on load.
         let mut snap = resolver.to_snapshot_bytes().expect("snapshot bytes");
-        assert_eq!(&snap[..8], b"DMRSLV03");
-        snap[..8].copy_from_slice(b"DMRSLV02");
+        assert_eq!(&snap[..8], b"DMRSLV04");
+        snap[..8].copy_from_slice(b"DMRSLV03");
         let err = match Resolver::from_snapshot_bytes(&snap, &manifests) {
-            Ok(_) => panic!("DMRSLV02 snapshot must be rejected cleanly"),
+            Ok(_) => panic!("DMRSLV03 snapshot must be rejected cleanly"),
             Err(err) => err,
         };
         assert!(
             !err.is_empty(),
-            "rejected DMRSLV02 snapshot should return a diagnostic error"
+            "rejected DMRSLV03 snapshot should return a diagnostic error"
         );
     }
 }
