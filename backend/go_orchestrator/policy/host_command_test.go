@@ -1,8 +1,10 @@
 package policy
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -76,6 +78,8 @@ func TestHostShapes(t *testing.T) {
 	lane := filepath.Join(root, ".gitpulse", "worktrees", "feat-x")
 	sibling := filepath.Join(parent, "repo.worktrees", "feat-x")
 	scratch := filepath.Join(t.TempDir(), "gitpulse-candidate-1-1")
+	repository := newVerifyRepo(t)
+	linked := repository.linked
 
 	tests := []struct {
 		shape string
@@ -95,6 +99,11 @@ func TestHostShapes(t *testing.T) {
 		{"worktree lock", []string{"worktree", "lock", sibling}},
 		{"worktree unlock", []string{"worktree", "unlock", sibling}},
 		{"worktree prune", []string{"worktree", "prune", "--expire", "now"}},
+		{"worktree move", []string{"worktree", "move", linked, filepath.Join(filepath.Dir(linked), "moved")}},
+		{"worktree move", []string{"worktree", "move", linked, filepath.Join(filepath.Dir(linked), "a b [1]")}},
+		{worktreeRepairShape, []string{"worktree", "repair"}},
+		{worktreeRepairShape, []string{"worktree", "repair", linked}},
+		{worktreeRepairShape, []string{"worktree", "repair", linked, linked}},
 		{"sparse checkout", []string{"sparse-checkout", "init", "--cone"}},
 		{"sparse checkout", []string{"sparse-checkout", "set", "--cone", "--", "src", "docs/a b"}},
 		{"merge preview", []string{"merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", hostOID, hostOID2}},
@@ -114,10 +123,17 @@ func TestHostShapes(t *testing.T) {
 		{"stash", []string{"stash", "create"}},
 		{"stash", []string{"stash", "push"}},
 		{"stash", []string{"stash", "push", "-u", "--keep-index", "-m", "--wip: $(x)", "--", ":(literal)a.txt", ":(literal)src/b c.rs"}},
+		{"stash", []string{"stash", "push", "--staged", "-m", "wip"}},
+		{"stash", []string{"stash", "push", "--staged", "-m", "--all: it's $(half) done"}},
 		{"stash", []string{"stash", "apply", hostOID}},
 		{"stash", []string{"stash", "apply", "--index", hostOID}},
 		{"stash", []string{"stash", "pop", "stash@{0}"}},
 		{"stash", []string{"stash", "drop", "stash@{12}"}},
+		{"stash clear", []string{"update-ref", "--no-deref", "-d", "refs/stash", hostOID}},
+		{"stash clear", []string{"update-ref", "--no-deref", "-d", "refs/stash", strings.Repeat("a", 64)}},
+		{"stash store", []string{"stash", "store", "-m", "On main: it's $(half) done", hostOID}},
+		{"stash store", []string{"stash", "store", "-m", "--quiet", hostOID}},
+		{"stash store", []string{"stash", "store", "-m", "", strings.Repeat("a", 64)}},
 		{"bisect reset", []string{"bisect", "reset"}},
 		{"mailbox action", []string{"am", "--abort"}},
 		{"mailbox action", []string{"am", "--continue"}},
@@ -162,8 +178,11 @@ func TestHostShapes(t *testing.T) {
 				t.Fatalf("matched %q (%v), want %q", shape, ok, tt.shape)
 			}
 			root := root
-			if tt.shape == verifyCheckoutShape {
-				root = newVerifyRepo(t).checkout
+			switch tt.shape {
+			case verifyCheckoutShape:
+				root = repository.checkout
+			case "worktree move", worktreeRepairShape:
+				root = repository.main
 			}
 			if d, matched := judgeHost(root, argv, hostTask()); !matched || !reachesAllowlist(d) {
 				t.Errorf("matched=%v, decision %+v", matched, d)
@@ -224,14 +243,133 @@ func TestHostShapesRefuseTheirNeighbours(t *testing.T) {
 		{"worktree", "remove", "--", "--force"},
 		{"worktree", "remove", "--", outside, outside},
 		{"worktree", "remove", "-f", outside},
-		{"worktree", "move", outside, outside + "2"},
-		{"worktree", "repair"},
+		{"worktree", "move"},
+		{"worktree", "move", outside},
+		{"worktree", "move", outside, "relative/path"},
+		{"worktree", "move", "relative/path", outside},
+		{"worktree", "move", "--force", outside, outside + "2"},
+		{"worktree", "move", "-f", outside, outside + "2"},
+		{"worktree", "move", "-f", "-f", outside, outside + "2"},
+		{"worktree", "move", outside, outside + "2", "--force"},
+		{"worktree", "move", "--", outside, outside + "2"},
+		{"worktree", "move", "--relative-paths", outside, outside + "2"},
+		{"worktree", "move", outside, outside + "2", outside + "3"},
+		{"worktree", "mov", outside, outside + "2"},
+		{"worktree", "Move", outside, outside + "2"},
+		{"worktree", "repair", "relative/path"},
+		{"worktree", "repair", "."},
+		{"worktree", "repair", "--"},
+		{"worktree", "repair", "--", outside},
+		{"worktree", "repair", "--relative-paths"},
+		{"worktree", "repair", "--no-relative-paths", outside},
+		{"worktree", "repair", outside, "--force"},
+		{"worktree", "repair", outside, "relative/path"},
+		{"worktree", "rep"},
 		{"worktree", "prune"},
+		{"update-ref", "--no-deref", "-d", "refs/stash"},
+		{"update-ref", "--no-deref", "-d", "refs/stash", ""},
+		{"update-ref", "--no-deref", "-d", "refs/stash", strings.Repeat("0", 40)},
+		{"update-ref", "--no-deref", "-d", "refs/stash", strings.Repeat("0", 64)},
+		{"update-ref", "--no-deref", "-d", "refs/stash", hostOID[:12]},
+		{"update-ref", "--no-deref", "-d", "refs/stash", hostOID[:39]},
+		{"update-ref", "--no-deref", "-d", "refs/stash", hostOID + "0"},
+		{"update-ref", "--no-deref", "-d", "refs/stash", strings.Repeat("A", 40)},
+		{"update-ref", "--no-deref", "-d", "refs/stash", hostOID + "^1"},
+		{"update-ref", "--no-deref", "-d", "refs/stash", " " + hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/stash", "stash@{0}"},
+		{"update-ref", "--no-deref", "-d", "refs/stash", "refs/stash"},
+		{"update-ref", "--no-deref", "-d", "refs/stash", "HEAD"},
+		{"update-ref", "--no-deref", "-d", "refs/stash", hostOID, hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/stash", "--", hostOID},
+		{"update-ref", "--no-deref", "-d", "--", "refs/stash", hostOID},
+		{"update-ref", "-d", "--no-deref", "refs/stash", hostOID},
+		{"update-ref", "-d", "refs/stash", hostOID},
+		{"update-ref", "--no-deref", "--no-deref", "-d", "refs/stash", hostOID},
+		{"update-ref", "--deref", "-d", "refs/stash", hostOID},
+		{"update-ref", "--no-deref", "-d", "-m", "x", "refs/stash", hostOID},
+		{"update-ref", "--no-deref", "-d", "stash", hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/Stash", hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/stash/x", hostOID},
+		{"update-ref", "--no-deref", "-d", "refs//stash", hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/heads/main", hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/heads/stash", hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/tags/v1", hostOID},
+		{"update-ref", "--no-deref", "-d", "refs/remotes/origin/main", hostOID},
+		{"update-ref", "--no-deref", "-d", "HEAD", hostOID},
+		{"update-ref", "-D", "refs/stash", hostOID},
+		{"update-ref", "refs/stash", strings.Repeat("0", 40), hostOID},
 		{"stash", "clear"},
+		{"stash", "clear", "stash@{0}"},
+		{"stash", "clear", "--"},
+		{"stash", "clear", "-q"},
+		{"stash", "clear", "--all"},
+		{"stash", "clear", "clear"},
+		{"stash", "-q", "clear"},
+		{"stash", "cle"},
+		{"stash", "Clear"},
+		{"stash", "clear "},
+		{"stash", "store"},
+		{"stash", "store", hostOID},
+		{"stash", "store", "-m", "x"},
+		{"stash", "store", "-m", hostOID},
+		{"stash", "store", hostOID, "-m", "x"},
+		{"stash", "store", "-m", "x", hostOID, hostOID},
+		{"stash", "store", "-m", "x", "-m", "y", hostOID},
+		{"stash", "store", "-m", "x", "--", hostOID},
+		{"stash", "store", "-m", "x\x00y", hostOID},
+		{"stash", "store", "-mx", hostOID},
+		{"stash", "store", "--message", "x", hostOID},
+		{"stash", "store", "--message=x", hostOID},
+		{"stash", "store", "-q", "-m", "x", hostOID},
+		{"stash", "store", "-m", "x", "-q", hostOID},
+		{"stash", "store", "-m", "x", hostOID, "-q"},
+		{"stash", "store", "--quiet", "-m", "x", hostOID},
+		{"stash", "-q", "store", "-m", "x", hostOID},
+		{"stash", "store", "-m", "x", hostOID[:12]},
+		{"stash", "store", "-m", "x", hostOID[:39]},
+		{"stash", "store", "-m", "x", hostOID + "0"},
+		{"stash", "store", "-m", "x", strings.Repeat("A", 40)},
+		{"stash", "store", "-m", "x", hostOID + "^1"},
+		{"stash", "store", "-m", "x", hostOID + "^{commit}"},
+		{"stash", "store", "-m", "x", " " + hostOID},
+		{"stash", "store", "-m", "x", "HEAD"},
+		{"stash", "store", "-m", "x", "main"},
+		{"stash", "store", "-m", "x", "refs/heads/main"},
+		{"stash", "store", "-m", "x", "refs/gitpulse/stashes/1"},
+		{"stash", "store", "-m", "x", "stash@{0}"},
+		{"stash", "store", "-m", "x", ""},
+		{"stash", "stor", "-m", "x", hostOID},
+		{"stash", "Store", "-m", "x", hostOID},
 		{"stash", "branch", "x"},
 		{"stash", "push", "a.txt"},
 		{"stash", "push", "--", "a.txt"},
 		{"stash", "push", "--pathspec-from-file=x"},
+		{"stash", "push", "--staged"},
+		{"stash", "push", "-S", "-m", "x"},
+		{"stash", "push", "--stage", "-m", "x"},
+		{"stash", "push", "--staged", "-m"},
+		{"stash", "push", "--staged", "-mx"},
+		{"stash", "push", "--staged", "--message=x"},
+		{"stash", "push", "--staged", "--message", "x"},
+		{"stash", "push", "--staged", "-m", "x\x00y"},
+		{"stash", "push", "--staged", "-m", "x", "-m", "y"},
+		{"stash", "push", "-m", "x", "--staged"},
+		{"stash", "push", "--staged", "--staged", "-m", "x"},
+		{"stash", "push", "--staged", "-u", "-m", "x"},
+		{"stash", "push", "-u", "--staged", "-m", "x"},
+		{"stash", "push", "--staged", "-a", "-m", "x"},
+		{"stash", "push", "--staged", "--keep-index", "-m", "x"},
+		{"stash", "push", "--staged", "--no-keep-index", "-m", "x"},
+		{"stash", "push", "--staged", "-p", "-m", "x"},
+		{"stash", "push", "--staged", "-q", "-m", "x"},
+		{"stash", "push", "--staged", "-m", "x", "--"},
+		{"stash", "push", "--staged", "-m", "x", "a.txt"},
+		{"stash", "push", "--staged", "-m", "x", "--", ":(literal)a.txt"},
+		{"stash", "push", "--staged", "-m", "x", "--pathspec-from-file=x"},
+		{"stash", "push", "--staged", "--pathspec-from-file=x", "-m", "x"},
+		{"stash", "push", "--staged", "-m", "x", "--pathspec-file-nul"},
+		{"stash", "--staged", "-m", "x"},
+		{"stash", "save", "--staged", "x"},
 		{"stash", "pop"},
 		{"stash", "pop", "--index", "stash@{0}"},
 		{"stash", "drop", "stash@{1 hour ago}"},
@@ -412,6 +550,31 @@ func TestHostShapesRefuseTheirNeighbours(t *testing.T) {
 		{"-C", outside, "stash", "create"},
 		{"--git-dir=x", "stash", "create"},
 		{"--no-pager", "stash", "create"},
+		{"-c", "alias.x=stash clear", "x"},
+		{"-c", "core.logAllRefUpdates=false", "stash", "clear"},
+		{"-c", "worktree.useRelativePaths=true", "worktree", "repair"},
+		{"-C", outside, "stash", "clear"},
+		{"-C", outside, "worktree", "move", outside, outside + "2"},
+		{"-C", outside, "worktree", "repair"},
+		{"--git-dir=x", "stash", "clear"},
+		{"--git-dir", outside, "worktree", "repair"},
+		{"--work-tree=x", "worktree", "move", outside, outside + "2"},
+		{"--no-pager", "stash", "clear"},
+		{"-c", "core.fsync=reference", "update-ref", "--no-deref", "-d", "refs/stash", hostOID},
+		{"-C", outside, "update-ref", "--no-deref", "-d", "refs/stash", hostOID},
+		{"--git-dir=x", "update-ref", "--no-deref", "-d", "refs/stash", hostOID},
+		{"--no-pager", "update-ref", "--no-deref", "-d", "refs/stash", hostOID},
+		{"-c", "core.hooksPath=/dev/null", "stash", "push", "--staged", "-m", "x"},
+		{"-C", outside, "stash", "push", "--staged", "-m", "x"},
+		{"--git-dir=x", "stash", "push", "--staged", "-m", "x"},
+		{"--no-pager", "stash", "push", "--staged", "-m", "x"},
+		{"-c", "core.hooksPath=/dev/null", "stash", "store", "-m", "x", hostOID},
+		{"-C", outside, "stash", "store", "-m", "x", hostOID},
+		{"--git-dir=x", "stash", "store", "-m", "x", hostOID},
+		{"--no-pager", "stash", "store", "-m", "x", hostOID},
+		{"-c", "alias.x=stash store", "x", "-m", "x", hostOID},
+		{"clear"},
+		{"stash-clear"},
 	}
 	for _, args := range tests {
 		argv := append([]string{"git"}, args...)
@@ -423,7 +586,13 @@ func TestHostShapesRefuseTheirNeighbours(t *testing.T) {
 		}
 	}
 	for _, argv := range [][]string{nil, {}, {"git"}, {"sh", "-c", "git stash create"}, {"/usr/bin/git", "stash", "create"},
-		{"env", "git", "stash", "create"}, {"GIT_DIR=x", "git", "stash", "create"}, {"Git", "stash", "create"}} {
+		{"env", "git", "stash", "create"}, {"GIT_DIR=x", "git", "stash", "create"}, {"Git", "stash", "create"},
+		{"GIT_DIR=x", "git", "stash", "clear"}, {"GIT_COMMON_DIR=x", "git", "worktree", "repair"}, {"env", "GIT_DIR=x", "git", "stash", "clear"},
+		{"/usr/bin/git", "stash", "clear"}, {"git.exe", "stash", "clear"}, {"sh", "-c", "git stash clear"},
+		{"GIT_DIR=x", "git", "update-ref", "--no-deref", "-d", "refs/stash", hostOID}, {"git.exe", "update-ref", "--no-deref", "-d", "refs/stash", hostOID},
+		{"GIT_DIR=x", "git", "stash", "push", "--staged", "-m", "x"}, {"env", "git", "stash", "push", "--staged", "-m", "x"},
+		{"GIT_DIR=x", "git", "stash", "store", "-m", "x", hostOID}, {"env", "git", "stash", "store", "-m", "x", hostOID},
+		{"/usr/bin/git", "stash", "store", "-m", "x", hostOID}, {"git.exe", "stash", "store", "-m", "x", hostOID}} {
 		if shape, _, ok := matchHostCommand(argv); ok {
 			t.Errorf("%q matched %q", argv, shape)
 		}
@@ -767,5 +936,165 @@ func TestWaylodesRenderingOfAwkwardWordsReadsBackAsTheSameWords(t *testing.T) {
 				t.Errorf("%q matched words it does not hold", line)
 			}
 		})
+	}
+}
+
+// What clears the stash list deletes refs/stash itself. The branch stays that a
+// refs/stash may point at as a symbolic ref.
+func TestClearingTheStashListLeavesABranchBehindIt(t *testing.T) {
+	r := newVerifyRepo(t)
+	gitIn(t, r.main, "branch", "keep")
+	keep, list := filepath.Join(r.main, ".git", "refs", "heads", "keep"), filepath.Join(r.main, ".git", "refs", "stash")
+	id, err := os.ReadFile(keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := strings.TrimSpace(string(id))
+	gitIn(t, r.main, "symbolic-ref", "refs/stash", "refs/heads/keep")
+	clearing := []string{"update-ref", "--no-deref", "-d", "refs/stash", head}
+	if shape, _, ok := matchHostCommand(append([]string{"git"}, clearing...)); !ok || shape != "stash clear" {
+		t.Fatalf("%q is not the line a host may ask for: %q", clearing, shape)
+	}
+	gitIn(t, r.main, clearing...)
+	if now, err := os.ReadFile(keep); err != nil || !slices.Equal(now, id) {
+		t.Errorf("the branch behind the list is %q now, was %q: %v", now, id, err)
+	}
+	if _, err := os.Lstat(list); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("refs/stash is still there: %v", err)
+	}
+}
+
+// Each of these is believed only as the line it is, on its own.
+func TestALineAroundAMarkedCommandIsNotThatCommand(t *testing.T) {
+	r := newVerifyRepo(t)
+	gate := CommandGate{HardRules: true, Root: r.main}
+	for _, argv := range [][]string{
+		{"git", "update-ref", "--no-deref", "-d", "refs/stash", hostOID},
+		{"git", "stash", "push", "--staged", "-m", "x"},
+		{"git", "stash", "store", "-m", "x", hostOID},
+		{"git", "worktree", "repair"},
+		{"git", "worktree", "move", r.linked, r.linked + "2"},
+	} {
+		line := shellLine(argv)
+		for _, other := range []string{
+			"GIT_DIR=/x " + line,
+			"GIT_COMMON_DIR=/x " + line,
+			"GIT_WORK_TREE=/x " + line,
+			"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/x " + line,
+			"env GIT_DIR=/x " + line,
+			"git -c core.hooksPath=/x " + strings.TrimPrefix(line, "git "),
+			"cd /x && " + line,
+			line + "; " + line,
+			line + " && git stash drop",
+			line + " | cat",
+			line + " > out",
+			line + " &",
+			line + " --force",
+			line + " $X",
+			"(" + line + ")",
+			"$(" + line + ")",
+			"sh -c '" + line + "'",
+			"command " + line,
+		} {
+			if d, shape := gate.EvaluateHostCommand(other, argv, hostTask(), nil); shape != "" {
+				t.Errorf("%q was judged as %q: %+v", other, argv, d)
+			}
+			if d := gate.EvaluateCommand(other, hostTask()); !d.Blocked() {
+				t.Errorf("%q is allowed with no mark: %+v", other, d)
+			}
+		}
+		d := gate.EvaluateCommand(line, hostTask())
+		if d.Severity != Hard || !HostCommandMayWaive(d.Rule) {
+			t.Errorf("%q with no mark: %+v, want a hard refusal a shape may stand in for", line, d)
+		}
+	}
+}
+
+// The table lets a host delete the stash ref because the line names what the ref
+// must hold: git compares it under the lock of the ref. An id of zeros compares
+// nothing, which is why the table refuses it.
+func TestADeleteThatNamesAnIDIsOnlyDoneWhileItIsThere(t *testing.T) {
+	r := newVerifyRepo(t)
+	run := func(args ...string) (string, error) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = r.main
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+		text, err := cmd.Output()
+		return strings.TrimSpace(string(text)), err
+	}
+	head, err := run("rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ref = "refs/keep/one"
+	for _, tt := range []struct {
+		id      string
+		deletes bool
+	}{
+		{hostOID, false},
+		{head, true},
+		{strings.Repeat("0", 40), true},
+	} {
+		if _, err := run("update-ref", ref, head); err != nil {
+			t.Fatal(err)
+		}
+		_, err := run("update-ref", "-d", ref, tt.id)
+		_, missing := run("rev-parse", "--verify", "--quiet", ref)
+		if (err == nil) != tt.deletes || (missing != nil) != tt.deletes {
+			t.Errorf("a delete that names %s: %v, gone: %v, want it done: %v", tt.id, err, missing != nil, tt.deletes)
+		}
+	}
+}
+
+// The table lets a host store an entry because git then only adds one: the
+// entries already there keep their commits, messages and order, and neither the
+// checkout nor HEAD changes.
+func TestStoringAStashEntryOnlyAddsOne(t *testing.T) {
+	r := newVerifyRepo(t)
+	out := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = r.main
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull,
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
+		text, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("git %q: %v", args, err)
+		}
+		return strings.TrimSpace(string(text))
+	}
+	file := filepath.Join(r.main, "a")
+	write := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("one")
+	out("add", "a")
+	out("commit", "-q", "-m", "two")
+	head := out("rev-parse", "HEAD")
+	gate := CommandGate{HardRules: true, Root: r.main}
+	before := ""
+	for _, text := range []string{"first", "second", "third"} {
+		write(text)
+		entry := out("stash", "create", text)
+		write("one")
+		argv := []string{"git", "stash", "store", "-m", "On main: it's " + text, entry}
+		if d, shape := gate.EvaluateHostCommand(shellLine(argv), argv, hostTask(), nil); shape != "stash store" || d.Severity == Hard {
+			t.Fatalf("%q was judged as %q: %+v", argv, shape, d)
+		}
+		out(argv[1:]...)
+		want := entry + " On main: it's " + text
+		if before != "" {
+			want += "\n" + before
+		}
+		if got := out("stash", "list", "--format=%H %gs"); got != want {
+			t.Fatalf("the list is\n%s\nwant\n%s", got, want)
+		}
+		before = want
+	}
+	if out("rev-parse", "HEAD") != head || out("status", "--porcelain", "--untracked-files=no") != "" {
+		t.Error("storing an entry changed the checkout")
 	}
 }
