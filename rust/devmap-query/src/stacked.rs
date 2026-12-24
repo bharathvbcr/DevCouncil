@@ -7058,13 +7058,8 @@ fn go_base_import_hints(base_specs: &[&str], base_dirs: &BTreeSet<String>) -> Go
         .filter(|spec| spec.contains('/'))
         .map(|&spec| (spec, closest(spec)))
         .collect();
-    // A directory of two or more segments that ends the path is linked by the
-    // suffix rule, in a full build as in the lane: not left unresolved.
-    let tie = |tied: &mut BTreeSet<String>, spec: &str, dir: &str| {
-        if !(dir.contains('/') && spec.ends_with(&format!("/{dir}"))) {
-            tied.insert(spec.to_string());
-        }
-    };
+    // `(directory, the paths that tie for it)`.
+    let mut ties: Vec<(&str, Vec<&str>)> = Vec::new();
     let mut claims: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for dir in base_dirs {
         let best = specs
@@ -7088,18 +7083,13 @@ fn go_base_import_hints(base_specs: &[&str], base_dirs: &BTreeSet<String>) -> Go
         }
         match claimants.as_slice() {
             [only] => claims.entry(only).or_default().push(dir),
-            several => {
-                for spec in several {
-                    tie(&mut hints.tied, spec, dir);
-                }
-            }
+            [] => {}
+            _ => ties.push((dir, claimants)),
         }
     }
     for (spec, dirs) in claims {
         let [dir] = dirs.as_slice() else {
-            for dir in dirs {
-                tie(&mut hints.tied, spec, dir);
-            }
+            ties.extend(dirs.into_iter().map(|dir| (dir, vec![spec])));
             continue;
         };
         hints.exact.insert(spec.to_string(), dir.to_string());
@@ -7118,6 +7108,34 @@ fn go_base_import_hints(base_specs: &[&str], base_dirs: &BTreeSet<String>) -> Go
             .cmp(&left.0.len())
             .then_with(|| left.cmp(right))
     });
+    for (dir, claimants) in ties {
+        // A module prefix that maps one of them exactly here decides the tie:
+        // the others name something else.
+        let decided = claimants.iter().any(|spec| {
+            hints.prefixes.iter().any(|(prefix, module_dir)| {
+                spec.strip_prefix(prefix.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .is_some_and(|rel| {
+                        if module_dir.is_empty() {
+                            dir == rel
+                        } else {
+                            dir == format!("{module_dir}/{rel}")
+                        }
+                    })
+            })
+        });
+        if decided {
+            continue;
+        }
+        // A directory of two or more segments that ends the path is linked by
+        // the suffix rule, in a full build as in the lane: not unresolved.
+        hints.tied.extend(
+            claimants
+                .into_iter()
+                .filter(|spec| !(dir.contains('/') && spec.ends_with(&format!("/{dir}"))))
+                .map(str::to_string),
+        );
+    }
     hints
 }
 
@@ -19258,9 +19276,11 @@ mod tests {
             assert!(changed > 0);
         }
         set_file_readonly(&base).unwrap();
-        if let Some(csr) = &lease.csr {
-            set_file_readonly(&base.with_file_name(BASE_CSR)).unwrap();
-            assert!(csr.len > 0);
+        // Sealing the directory again touched both files: record them anew.
+        if let Some(csr) = lease.csr.as_mut() {
+            let path = base.with_file_name(BASE_CSR);
+            set_file_readonly(&path).unwrap();
+            *csr = file_record(&File::open(&path).unwrap(), csr.sha256.clone()).unwrap();
         }
         lease.base =
             file_record(&File::open(&base).unwrap(), sha256_file_hex(&base).unwrap()).unwrap();
