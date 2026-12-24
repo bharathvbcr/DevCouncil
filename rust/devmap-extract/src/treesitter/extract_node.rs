@@ -1710,7 +1710,12 @@ pub(super) fn extract_node(
             }
             "struct_pattern" => {
                 if let Some(type_node) = node.child_by_field_name("type") {
-                    let type_path = get_node_text(type_node, source);
+                    let mut type_path = get_node_text(type_node, source);
+                    // Every field of the pattern stores a copy. No path a person
+                    // writes is this long, and a cut one resolves to nothing.
+                    if type_path.len() > 8 * MAX_RECEIVER_CHARS {
+                        type_path = bound_receiver_text(&type_path);
+                    }
                     if !type_path.is_empty() {
                         let caller = enclosing_callable_qualified(node, source, file_symbol_name);
                         let mut pat_cursor = node.walk();

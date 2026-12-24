@@ -34,7 +34,7 @@ struct ExtractionV30Reader {
 /// v125 #425, v126 #424, v127 Rust path qualifiers).
 #[test]
 fn extraction_schema_version_is_not_moved_by_access_mode() {
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "154");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "155");
 }
 
 #[test]

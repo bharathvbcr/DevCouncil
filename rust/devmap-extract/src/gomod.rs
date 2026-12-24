@@ -428,6 +428,17 @@ fn cargo_target_path(dir: &str, key: &str, value: &toml::Value) -> Result<String
         .ok_or_else(|| format!("`{key}` names the manifest's own directory, not a file"))
 }
 
+/// Why `source` is not TOML and on which line. The error's own rendering prints
+/// that line, and with it whatever value the line holds.
+pub(crate) fn toml_refusal(source: &str, error: &toml::de::Error) -> String {
+    let line = error
+        .span()
+        .and_then(|span| source.get(..span.start))
+        .map(|before| 1 + before.matches('\n').count());
+    let at = line.map_or_else(String::new, |line| format!(" at line {line}"));
+    format!("could not be parsed as TOML{at}: {}", error.message())
+}
+
 /// Read one `Cargo.toml` at repo-relative `dir`.
 ///
 /// `Err` is a manifest that does not say what its crate is: TOML that does
@@ -439,7 +450,7 @@ fn cargo_target_path(dir: &str, key: &str, value: &toml::Value) -> Result<String
 pub fn parse_cargo_manifest(dir: &str, source: &str) -> Result<CargoManifest, String> {
     let manifest: toml::Table = source
         .parse()
-        .map_err(|error| format!("could not be parsed as TOML: {error}"))?;
+        .map_err(|error| toml_refusal(source, &error))?;
     let workspace_members = match manifest.get("workspace") {
         None => Vec::new(),
         Some(workspace) => {
