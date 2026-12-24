@@ -190,10 +190,87 @@ impl<'tree, 'src> Binders<'tree, 'src> {
                 }
                 associated_call_hint(inner, unwrapped, source)
                     .or_else(|| weak_upgrade_hint(inner, unwrapped, source))
+                    .or_else(|| self.container_value_hint(inner, unwrapped, scope))
+            }
+            Binder::OkPattern(scrutinee, unwrapper) => {
+                let mut value = scrutinee;
+                for _ in 0..MAX_PEEL {
+                    if !matches!(
+                        value.kind(),
+                        "reference_expression" | "parenthesized_expression"
+                    ) {
+                        break;
+                    }
+                    value = value
+                        .child_by_field_name("value")
+                        .or_else(|| value.named_child(0))?;
+                }
+                // `Ok(g)` opens a lock and `Some(x)` everything else.
+                let locks = method_call(value, source).is_some_and(|(_, method, _)| {
+                    matches!(method.as_str(), "lock" | "read" | "write")
+                });
+                (locks == matches!(unwrapper, Unwrapper::Ok))
+                    .then(|| self.container_value_hint(value, true, scope))
+                    .flatten()
             }
             Binder::ClosureParam(closure, index) => closure_argument_hint(closure, index, source),
-            Binder::Typed(_) | Binder::OkPattern(..) | Binder::Loop(_) => None,
+            Binder::Typed(_) | Binder::Loop(_) => None,
         }
+    }
+
+    /// A value read out of a standard container this file may not declare:
+    /// `self.store.lock()` unwrapped, `self.cell.borrow()`, `ctx.items[0]`,
+    /// `self.stores.get(k)` under `Some(..)`. Handed on as the access spelled
+    /// the way a receiver spells it, with [`crate::model::RUST_VALUE_OF`], for
+    /// the resolver to read off the container slot the declaration filed.
+    ///
+    /// Rooted at `self`, or at a name whose binder states its type: the
+    /// resolver reads the slot by name within the function, so any other local
+    /// would be answered by an outer binding it shadows.
+    fn container_value_hint(
+        &mut self,
+        value: Node<'tree>,
+        unwrapped: bool,
+        scope: Node<'tree>,
+    ) -> Option<String> {
+        let source = self.source;
+        let (container, method) = if value.kind() == "index_expression" {
+            if value
+                .named_child(1)
+                .is_none_or(|index| index.kind() == "range_expression")
+            {
+                return None;
+            }
+            (value.named_child(0)?, "[]".to_string())
+        } else if let Some((receiver, method, _)) = method_call(value, source) {
+            (receiver, method)
+        } else {
+            (value, String::new())
+        };
+        crate::model::rust_container_slots(&method, unwrapped)?;
+        let chain = plain_chain(container, source, 0)?;
+        let mut root = container;
+        while root.kind() == "field_expression" {
+            root = root.child_by_field_name("value")?;
+        }
+        if root.kind() != "self" {
+            let name = get_node_text(root, source);
+            if name != "self"
+                && !matches!(binder_of(self, root, &name, scope), Some(Binder::Typed(_)))
+            {
+                return None;
+            }
+        }
+        let access = match method.as_str() {
+            "" => String::new(),
+            "[]" => "[_]".to_string(),
+            method => format!(".{method}"),
+        };
+        let opened = if unwrapped { ".unwrap" } else { "" };
+        Some(format!(
+            "{chain}{access}{opened}{}",
+            crate::model::RUST_VALUE_OF
+        ))
     }
 
     /// The deref-transparent wrappers (`Arc`, `Rc`, `Box`) `name` holds its

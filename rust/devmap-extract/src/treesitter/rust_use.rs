@@ -1881,6 +1881,9 @@ pub(super) fn param_type_bindings(
                     name.as_deref().filter(|name| is_rust_binding_ident(name)),
                     ty_node,
                 ) {
+                    if let Some((slot, held)) = rust_container_target(ty_node, source) {
+                        out.push((format!("{name}{slot}"), held, None));
+                    }
                     let raw_ty = get_node_text(ty_node, source);
                     if let Some(elem) = crate::rustsig::peel_collection_element(&raw_ty) {
                         out.push((
@@ -2005,6 +2008,70 @@ pub(crate) fn rust_weak_target(node: Node, source: &str) -> Option<String> {
                     return None;
                 }
                 ty = *only;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// What a standard container a Rust type is written as holds, and the slot it
+/// is filed under (`model::RUST_CONTAINER_SLOTS`): `&Mutex<Store>` and
+/// `Arc<Mutex<Store>>` are `(".<mutex>", "Store")`, `HashMap<K, V>` is `V`.
+///
+/// `None` for a type that names no nominal value, for a type parameter of the
+/// item around it, and for a path into another crate (`Option<serde_json::Value>`),
+/// whose last segment alone would name an unrelated type here.
+pub(crate) fn rust_container_target(node: Node, source: &str) -> Option<(&'static str, String)> {
+    let mut ty = node;
+    for _ in 0..16 {
+        match ty.kind() {
+            "reference_type" | "pointer_type" => ty = ty.child_by_field_name("type")?,
+            "generic_type" => {
+                let head = get_node_text(ty.child_by_field_name("type")?, source);
+                let bare = head.rsplit("::").next().unwrap_or(&head).trim().to_string();
+                let args = ty.child_by_field_name("type_arguments")?;
+                let mut cursor = args.walk();
+                let types: Vec<Node> = args
+                    .named_children(&mut cursor)
+                    .filter(|arg| arg.kind() != "lifetime")
+                    .collect();
+                let Some((_, slot)) = crate::model::RUST_CONTAINER_SLOTS
+                    .iter()
+                    .find(|(container, _)| *container == bare)
+                else {
+                    let [only] = types.as_slice() else {
+                        return None;
+                    };
+                    if !crate::deref::RUST_DEREF_TRANSPARENT.contains(&bare.as_str()) {
+                        return None;
+                    }
+                    ty = *only;
+                    continue;
+                };
+                // A map with a third argument names its hasher.
+                let held = match (bare.as_str(), types.as_slice()) {
+                    ("HashMap" | "BTreeMap", [_, value] | [_, value, _]) => *value,
+                    ("HashMap" | "BTreeMap", _) => return None,
+                    (_, [only]) => *only,
+                    _ => return None,
+                };
+                let nominal = rust_type_name(held, source, 0).filter(|name| {
+                    name != "Self"
+                        && !name.is_empty()
+                        && !is_rust_primitive_or_slice_type(name)
+                        && !rust_is_enclosing_type_parameter(node, source, name)
+                })?;
+                if rust_type_qualifier(held, source, 0).is_some_and(|qualifier| {
+                    !matches!(
+                        qualifier.split("::").next(),
+                        Some("" | "crate" | "self" | "super")
+                    )
+                }) || nominal.contains('<')
+                {
+                    return None;
+                }
+                return Some((*slot, get_node_text(held, source)));
             }
             _ => return None,
         }

@@ -493,6 +493,11 @@ impl Resolver {
         // chain is typed by what the root holds.
         if let Some(root) = Self::rust_wrapper_chain_root(name) {
             if self.family_of_file(file) == Some(LangFamily::Rust) {
+                if let Some(held) =
+                    self.rust_container_value_type(file, scope, name, binding, false)
+                {
+                    return Some(held);
+                }
                 return self.receiver_type_for(
                     file,
                     scope,
@@ -577,6 +582,13 @@ impl Resolver {
                 return self
                     .factory_return_type(LangFamily::JsTs, file, scope, callee)
                     .or_else(|| self.structural_value_nominal_type(file, scope, callee));
+            }
+        }
+        // `self.store.lock().unwrap().m()`, `self.items[0].m()`: what a standard
+        // container holds, when its declaration says so.
+        if self.family_of_file(file) == Some(LangFamily::Rust) {
+            if let Some(held) = self.rust_container_value_type(file, scope, name, binding, false) {
+                return Some(held);
             }
         }
         if let Some((root, field)) = Self::one_hop_field(name) {
@@ -1367,6 +1379,144 @@ impl Resolver {
             self.receiver_type_for(file, scope, prefix, None)?
         };
         self.field_type_through(file, scope, &owner, &slot(field))
+    }
+
+    /// The containers a Rust receiver may read a value out of, as (container,
+    /// method, slots that say what it holds): `self.store.lock.unwrap` is
+    /// `(self.store, lock, mutex)`, `self.items[0]` is `(self.items, get,
+    /// element or map value)`. See `devmap_extract::model::rust_container_slots`.
+    ///
+    /// `self.last.unwrap` reads two ways, `last()` of a collection and the
+    /// `Option` field `last`; the declarations tell which.
+    fn rust_container_accesses(
+        receiver: &str,
+    ) -> impl Iterator<Item = (&str, &str, &'static [&'static str])> {
+        use devmap_extract::model::rust_container_slots;
+        let is_chain =
+            |chain: &str| !chain.is_empty() && chain.split('.').all(Self::is_plain_ident);
+        // A range yields a slice, not an element.
+        let indexed = receiver
+            .strip_suffix(']')
+            .and_then(|text| text.split_once('['))
+            .filter(|(chain, index)| is_chain(chain) && !index.contains(".."))
+            .and_then(|(chain, _)| Some((chain, "get", rust_container_slots("[]", false)?)));
+        let opened = receiver
+            .strip_suffix(".unwrap")
+            .or_else(|| receiver.strip_suffix(".expect"))
+            .or_else(|| receiver.strip_suffix('?'));
+        let access = Some(opened.unwrap_or(receiver)).filter(|access| is_chain(access));
+        let called =
+            access
+                .and_then(|access| access.rsplit_once('.'))
+                .and_then(|(chain, method)| {
+                    Some((
+                        chain,
+                        method,
+                        rust_container_slots(method, opened.is_some())?,
+                    ))
+                });
+        let itself = access
+            .and_then(|access| Some((access, "", rust_container_slots("", opened.is_some())?)));
+        [indexed, called, itself].into_iter().flatten()
+    }
+
+    /// The written type of the value a Rust receiver reads out of a standard
+    /// container (`self.store.lock().unwrap()`, `ctx.items[0]`), from the slot
+    /// the container's declaration filed
+    /// (`devmap_extract::model::RUST_CONTAINER_SLOTS`, `RUST_ELEMENT_SLOT`).
+    ///
+    /// `binding` is the root's own, when the call site knows it. A bare name
+    /// answers only when that binding states the container (`declared_type`) or
+    /// `root_is_typed` says the extractor checked it: a slot is filed by name
+    /// within the function, and a local shadowing the parameter has none.
+    fn rust_container_value(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        receiver: &str,
+        binding: Option<&LocalBinding>,
+        root_is_typed: bool,
+    ) -> Option<String> {
+        Self::rust_container_accesses(receiver).find_map(|access| {
+            self.rust_container_holds(file, scope, access, binding, root_is_typed)
+        })
+    }
+
+    /// One reading of [`Self::rust_container_accesses`], looked up.
+    fn rust_container_holds(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        (chain, method, slots): (&str, &str, &'static [&'static str]),
+        binding: Option<&LocalBinding>,
+        root_is_typed: bool,
+    ) -> Option<String> {
+        use devmap_extract::model::RUST_CONTAINER_SLOTS;
+        // The container is the standard one only if no indexed type of that
+        // name answers the same method.
+        let is_standard = |slot: &str| {
+            !RUST_CONTAINER_SLOTS
+                .iter()
+                .filter(|(_, filed)| *filed == slot)
+                .any(|(container, _)| {
+                    self.type_methods.contains_key(&(
+                        LangFamily::Rust,
+                        (*container).to_string(),
+                        method.to_string(),
+                    ))
+                })
+        };
+        let mut slots = slots.iter().filter(|slot| is_standard(slot));
+        if Self::is_plain_ident(chain) {
+            if !root_is_typed {
+                let declared = binding
+                    .filter(|binding| binding.name == chain)?
+                    .declared_type
+                    .as_deref()?;
+                let states_a_container = declared == "Vec"
+                    || declared == "VecDeque"
+                    || declared.ends_with("Set")
+                    || RUST_CONTAINER_SLOTS
+                        .iter()
+                        .any(|(container, _)| *container == declared);
+                if !states_a_container {
+                    return None;
+                }
+            }
+            return slots.find_map(|slot| {
+                self.lookup_declared_type_name(file, scope, &format!("{chain}{slot}"))
+            });
+        }
+        let (prefix, field) = chain.rsplit_once('.')?;
+        let owner = if Self::receiver_is_self(prefix) {
+            self.declaring_type_of(file, scope?)?.to_string()
+        } else {
+            self.receiver_type_for(file, scope, prefix, binding)?
+        };
+        // The extractor spells `self.open().unwrap()` and `self.open.unwrap()`
+        // alike, and only the second reads the field.
+        if self
+            .type_methods
+            .contains_key(&(LangFamily::Rust, owner.clone(), field.to_string()))
+        {
+            return None;
+        }
+        slots.find_map(|slot| {
+            self.rust_field_raw_type_through(file, &owner, &format!("{field}{slot}"))
+        })
+    }
+
+    /// [`Self::rust_container_value`] reduced to the type its methods are on.
+    fn rust_container_value_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        receiver: &str,
+        binding: Option<&LocalBinding>,
+        root_is_typed: bool,
+    ) -> Option<String> {
+        let held = self.rust_container_value(file, scope, receiver, binding, root_is_typed)?;
+        Self::admissible_nominal_type_for(Some(LangFamily::Rust), &held)
     }
 
     /// The types a Rust literal can have, as its receiver text spells it:
@@ -2251,6 +2401,9 @@ impl Resolver {
                 Some(LangFamily::Rust),
                 rustsig::closure_parameter(&header, arg, param)?,
             );
+        }
+        if let Some(access) = shape.strip_suffix(devmap_extract::model::RUST_VALUE_OF) {
+            return self.rust_container_value_type(file, scope, access, None, true);
         }
         // `{chain}.upgrade()?`: a `Weak<T>` field or binding upgraded and
         // unwrapped. Not a function's value, so not a header question.
@@ -4447,6 +4600,9 @@ impl Resolver {
         if weak_upgrade(receiver) {
             return Some(devmap_extract::deref::RUST_UPGRADED.to_string());
         }
+        if let Some(held) = self.rust_container_value(file, scope, receiver, binding, false) {
+            return devmap_extract::rustsig::holding_wrappers(&held);
+        }
         if Self::is_plain_ident(receiver) {
             let binding = binding.filter(|binding| binding.name == receiver)?;
             if let Some(wrapper) = &binding.held_by {
@@ -4455,6 +4611,11 @@ impl Resolver {
             let initializer = binding.initializer.as_deref()?;
             if weak_upgrade(initializer) {
                 return Some(devmap_extract::deref::RUST_UPGRADED.to_string());
+            }
+            if let Some(access) = initializer.strip_suffix(devmap_extract::model::RUST_VALUE_OF) {
+                return self
+                    .rust_container_value(file, scope, access, None, true)
+                    .and_then(|held| devmap_extract::rustsig::holding_wrappers(&held));
             }
             let chain = initializer.strip_suffix(devmap_extract::model::RUST_CLONE_OF)?;
             return (chain != receiver)

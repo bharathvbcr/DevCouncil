@@ -245,6 +245,8 @@ mod rust_element_of_rayon_default_self;
 #[cfg(feature = "parse")]
 mod rust_glob_publication;
 #[cfg(feature = "parse")]
+mod rust_guard_and_accessor_receivers;
+#[cfg(feature = "parse")]
 mod rust_macro_and_glob_scope;
 #[cfg(feature = "parse")]
 mod rust_macro_rebinding_sources;

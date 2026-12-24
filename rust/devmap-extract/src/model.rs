@@ -1585,9 +1585,56 @@ pub const JS_ELEMENT_SLOT: &str = ".<js_element>";
 /// of their own.
 pub const PYTHON_FIELD_TYPE_SLOT: &str = ".<py_field_type>";
 
+/// The slots a Rust field or parameter held in a standard container files what
+/// the container holds under, one per container: `store: Mutex<Store>` files
+/// `Store` as `store.<mutex>`. The binding's own type stays `Mutex`, whose
+/// methods are not `Store`'s; only an access that reaches the value reads the
+/// slot, and only the one its container answers (see [`rust_container_slots`]).
+/// The text is the type as written (`Arc<Store>`), so a reader can tell a
+/// wrapper's own methods from the value's.
+pub const RUST_CONTAINER_SLOTS: &[(&str, &str)] = &[
+    ("Mutex", ".<mutex>"),
+    ("RwLock", ".<rwlock>"),
+    ("RefCell", ".<refcell>"),
+    ("Option", ".<option>"),
+    ("HashMap", ".<map_value>"),
+    ("BTreeMap", ".<map_value>"),
+];
+
+/// The slots `method` can read off a Rust container, and `None` for a method
+/// that hands out no value. `method` is empty for the container itself
+/// (`self.opt.unwrap()`, `if let Some(x) = &self.opt`) and `[]` for an index.
+///
+/// `unwrapped` says the call's `Option` or `Result` was opened. A `lock()` that
+/// was not is a `LockResult`, and `borrow()` that was is another type's.
+pub fn rust_container_slots(method: &str, unwrapped: bool) -> Option<&'static [&'static str]> {
+    Some(match (method, unwrapped) {
+        ("lock", true) => &[".<mutex>"],
+        ("read" | "write", true) => &[".<rwlock>"],
+        ("borrow" | "borrow_mut", false) => &[".<refcell>"],
+        ("" | "as_ref" | "as_mut" | "take", true) => &[".<option>"],
+        ("get" | "get_mut", true) => &[RUST_ELEMENT_SLOT, ".<map_value>"],
+        ("remove", true) => &[".<map_value>"],
+        (
+            "first" | "first_mut" | "last" | "last_mut" | "front" | "front_mut" | "back"
+            | "back_mut" | "pop" | "pop_front" | "pop_back",
+            true,
+        ) => &[RUST_ELEMENT_SLOT],
+        ("[]", false) => &[RUST_ELEMENT_SLOT, ".<map_value>"],
+        _ => return None,
+    })
+}
+
+/// The binder hint for a Rust local bound to a value read out of a container:
+/// `let s = self.store.lock().unwrap()` and `if let Some(s) = self.stores.get(k)`
+/// hand the resolver `self.store.lock.unwrap.<value>`, the access as a receiver
+/// spells it.
+pub const RUST_VALUE_OF: &str = ".<value>";
+
 /// Whether a reference is one of the receiver-typing slots filed for
 /// receiver typing (`RUST_HELD_BY`, `RUST_UPGRADE_SLOT`, `JS_BUILTIN_SLOT`,
-/// `JS_LITERAL_SLOT`, `JS_ELEMENT_SLOT`, `PYTHON_FIELD_TYPE_SLOT`) rather than a use of a type. Such a
+/// `JS_LITERAL_SLOT`, `JS_ELEMENT_SLOT`, `PYTHON_FIELD_TYPE_SLOT`,
+/// `RUST_CONTAINER_SLOTS`) rather than a use of a type. Such a
 /// reference is a fact the resolver indexes for typing receivers: a reader
 /// counting uses must skip the slot.
 pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
@@ -1600,6 +1647,9 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
                 || slot.ends_with(JS_LITERAL_SLOT)
                 || slot.ends_with(JS_ELEMENT_SLOT)
                 || slot.ends_with(PYTHON_FIELD_TYPE_SLOT)
+                || RUST_CONTAINER_SLOTS
+                    .iter()
+                    .any(|(_, container)| slot.ends_with(container))
         })
 }
 
