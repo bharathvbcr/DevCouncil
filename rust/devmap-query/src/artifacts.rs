@@ -1042,14 +1042,88 @@ pub(crate) fn is_foreign_artifact(path: &Path, engine_pointer: &str) -> anyhow::
         != Some(CONSUMER_MAP_ENGINE))
 }
 
-/// Whether neither consumer artifact would be refused as foreign: each is
-/// absent, or this kernel wrote it.
-pub fn consumer_artifacts_are_ours(map: &Path, code_graph: &Path) -> bool {
-    [(map, "/map_engine"), (code_graph, "/meta/map_engine")]
+/// Write the files again that were exported from `root`'s index, for a store
+/// that is about to be cleaned of what an earlier extractor put into it: they
+/// repeat it. One that cannot be written beside a foreign one is removed.
+///
+/// Returns the files that were left alone: exports made on request, a link, and
+/// what another program wrote.
+pub fn renew_exports(
+    store: &devmap_store::Store,
+    root: &Path,
+) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    use devmap_extract::paths;
+    let db = paths::store_path(root);
+    // The files beside `root` come from its own store, not from a staged or a
+    // separate one.
+    let open = store.path().and_then(|path| path.canonicalize().ok());
+    if open.is_none() || open != db.canonicalize().ok() {
+        return Ok(Vec::new());
+    }
+    let state = paths::state_dir(root);
+    let mut left: Vec<_> = ["map.html", "graph.html", "graph.graphml"]
+        .map(|name| state.join(name))
         .into_iter()
-        .all(|(path, engine)| {
-            !path.exists() || is_foreign_artifact(path, engine).is_ok_and(|foreign| !foreign)
-        })
+        .filter(|path| path.exists())
+        .collect();
+    let mut is_ours = |path: &Path, engine: &str| -> anyhow::Result<bool> {
+        let ours = match fs::symlink_metadata(path) {
+            Ok(meta) => meta.is_file() && !is_foreign_artifact(path, engine)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if !ours {
+            left.push(path.to_path_buf());
+        }
+        Ok(ours)
+    };
+    let (map, graph, compact) = (
+        paths::repo_map_path(root),
+        paths::code_graph_path(root),
+        paths::compact_code_graph_path(root),
+    );
+    let map_is_ours = is_ours(&map, "/map_engine")?;
+    let graph_is_ours = is_ours(&graph, "/meta/map_engine")?;
+    let compact_is_ours = is_ours(&compact, "/meta/map_engine")?;
+    // The writer always writes the map, and the compact graph with the graph.
+    let writes_map = !left.contains(&map) && (map_is_ours || graph_is_ours);
+    if writes_map {
+        write_consumer_artifacts_default(
+            store,
+            ConsumerArtifactRequest {
+                path: root,
+                db: &db,
+                output: &map,
+                graph_output: &graph,
+                compact_graph_output: compact_is_ours.then_some(compact.as_path()),
+                include_code_graph: graph_is_ours,
+                force: false,
+                supplied_stamps: None,
+                inventory: crate::freshness::InventoryLimits::default(),
+                guides: GuideRefreshMode::None,
+                cancel: None,
+                build_cancel: None,
+            },
+        )?;
+    }
+    for (path, ours) in [(&graph, graph_is_ours), (&compact, compact_is_ours)] {
+        if ours && !(writes_map && graph_is_ours) {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(left)
+}
+
+/// What to say of the files [`renew_exports`] left alone, if any.
+pub fn exports_left_alone(left: &[std::path::PathBuf]) -> Option<String> {
+    let names: Vec<_> = left.iter().map(|path| path.display().to_string()).collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "made from an earlier index and not written again, so they may hold text that this \
+             version withholds; make them again or delete them: {}",
+            names.join(", ")
+        )
+    })
 }
 
 /// `<db>.artifacts.json` — the stamp beside the store the artifacts came from.

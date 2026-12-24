@@ -473,6 +473,8 @@ fn run_build(
         Some(seed) => seed.stage(cli, progress)?,
         None => None,
     };
+    let include_code_graph = *write_manifest || staged_seed.is_some();
+    let emit_artifacts = include_code_graph || *write_repo_map;
     // `build_ms` starts here, once the lock is held, so it means the same on
     // this path as on the daemon's: time spent building, not time spent
     // queued behind another writer (that is the `writer:wait` stage). It ends
@@ -483,19 +485,6 @@ fn run_build(
         .map(|s| s.staged_path().to_path_buf())
         .unwrap_or_else(|| cli.db());
     let store = progress.timed("store:open", || Store::open(&active_db))?;
-    // The files exported from an earlier extractor's rows say what those rows
-    // said. The build that cleans the store writes them again, asked or not,
-    // unless something else wrote them: that would stop the build.
-    let (map_file, graph_file) = (
-        resolve_map_output(output, path),
-        resolve_graph_output(graph_output, path),
-    );
-    let renew_exports = store.may_hold_older_text()?
-        && devmap_query::consumer_artifacts_are_ours(&map_file, &graph_file);
-    let include_code_graph =
-        *write_manifest || staged_seed.is_some() || (renew_exports && graph_file.is_file());
-    let emit_artifacts =
-        include_code_graph || *write_repo_map || (renew_exports && map_file.is_file());
     // Whose store this is comes before whether it is sound, and both are read
     // before anything is written: a store of another live worktree is refused
     // whether it is damaged or not, and a damaged one is never answered
@@ -832,7 +821,7 @@ fn run_build(
             // generation was written, so there is nothing new to prune,
             // and pruning on a read-shaped path would delete history a
             // caller did not ask to lose.
-            let vacuum = progress.timed("persist:vacuum", || store.vacuum_if_needed())?;
+            let vacuum = progress.timed("persist:vacuum", || vacuum(&store, path, progress))?;
             if vacuum
                 .checkpoint
                 .is_none_or(|checkpoint| checkpoint.busy != 0)
@@ -2654,7 +2643,7 @@ fn run_build(
         ));
     }
     let vacuum = if !skip_delta_maintenance || store.freelist_needs_vacuum_without_checkpoint()? {
-        Some(progress.timed("persist:vacuum", || store.vacuum_if_needed())?)
+        Some(progress.timed("persist:vacuum", || vacuum(&store, path, progress))?)
     } else {
         None
     };
@@ -3153,6 +3142,23 @@ fn reclaim_note(vacuum: &devmap_store::VacuumOutcome) -> String {
 /// `StoreStatus::quarantined_paths`, which caps the same way for the same
 /// reason.
 const REFUSAL_SAMPLE: usize = 20;
+
+/// Reclaim free pages, and take out what an earlier extractor stored once the
+/// files that were exported from it are written again.
+fn vacuum(
+    store: &Store,
+    root: &std::path::Path,
+    progress: &crate::reporter::ProgressReporter,
+) -> anyhow::Result<devmap_store::VacuumOutcome> {
+    Ok(store.vacuum_if_needed_after(&mut || {
+        let left = devmap_query::renew_exports(store, root)
+            .map_err(|error| format!("an exported file could not be written again: {error:#}"))?;
+        if let Some(note) = devmap_query::exports_left_alone(&left) {
+            progress.display.diagnostic(format_args!("{note}"));
+        }
+        Ok(())
+    })?)
+}
 
 /// The `--manifest` half of a build: the artifacts and the store's own status,
 /// as one JSON object, or `None` when the build was not asked to write them.

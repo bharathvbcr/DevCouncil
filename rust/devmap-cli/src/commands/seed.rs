@@ -599,6 +599,14 @@ impl Plan {
     /// this worktree's manifest writer patches them block by block instead of
     /// writing them afresh.
     fn seed_artifacts(&self, progress: &ProgressReporter) -> bool {
+        // Files exported from an index that was not cleaned are as old as it is.
+        // The build writes them in full.
+        if !Store::open_read_only(&self.source_store)
+            .and_then(|donor| donor.may_hold_older_text())
+            .is_ok_and(|may_hold| !may_hold)
+        {
+            return false;
+        }
         let mut placed = false;
         let pairs = [
             (repo_map_path(&self.main), repo_map_path(&self.root)),

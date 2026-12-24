@@ -420,6 +420,16 @@ impl Store {
     /// across those 15 builds, and the WAL stayed truncated. Reclaim time went
     /// from 937 ms to 2 ms over the same window.
     pub fn vacuum_if_needed(&self) -> Result<VacuumOutcome> {
+        self.vacuum_if_needed_after(&mut || Ok(()))
+    }
+
+    /// [`Self::vacuum_if_needed`] for a store that files were exported from.
+    /// `renew_exports` runs before older text is taken out, see
+    /// [`Self::take_out_older_text_after`].
+    pub fn vacuum_if_needed_after(
+        &self,
+        renew_exports: &mut dyn FnMut() -> std::result::Result<(), String>,
+    ) -> Result<VacuumOutcome> {
         // Checkpoint before reading the page accounting.
         //
         // In WAL mode `PRAGMA freelist_count` reports the *main database file*.
@@ -452,7 +462,7 @@ impl Store {
             // The generation is written by now; a clean-up that fails is one
             // that waits, not a build that failed.
             let waits = self
-                .take_out_older_text()
+                .take_out_older_text_after(renew_exports)
                 .unwrap_or_else(|error| Some(error.to_string()));
             match waits {
                 None => {

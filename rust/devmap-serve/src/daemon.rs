@@ -586,6 +586,19 @@ fn refusal_lies_in_excluded_dir(root: &Path, policy: &PathPolicy, rel_path: &str
                 .is_ok_and(|metadata| metadata.is_dir()))
 }
 
+/// Reclaim free pages, and take out what an earlier extractor stored once the
+/// files that were exported from it are written again.
+fn vacuum(store: &Store, root: &Path) -> anyhow::Result<devmap_store::VacuumOutcome> {
+    Ok(store.vacuum_if_needed_after(&mut || {
+        let left = devmap_query::renew_exports(store, root)
+            .map_err(|error| format!("an exported file could not be written again: {error:#}"))?;
+        if let Some(note) = devmap_query::exports_left_alone(&left) {
+            warn!("{note}");
+        }
+        Ok(())
+    })?)
+}
+
 impl Daemon {
     pub fn new(store: Store, root: std::path::PathBuf) -> Self {
         let ipc_path = default_ipc_path_for(&root);
@@ -3012,7 +3025,7 @@ impl Daemon {
         let prune_ext_seconds = prune_ext_started.elapsed().as_secs_f64();
 
         let vacuum_started = std::time::Instant::now();
-        let _ = self.store.vacuum_if_needed();
+        let _ = vacuum(&self.store, &self.root);
         let vacuum_seconds = vacuum_started.elapsed().as_secs_f64();
 
         if disabled_rung {
@@ -3444,6 +3457,7 @@ impl Daemon {
         }
 
         let maintenance_store = Arc::clone(&self.store);
+        let maintenance_root = self.root.clone();
         let _maintenance_task = AbortTaskOnDrop(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(300));
             // Skip the immediate t=0 tick so daemon startup does not emit a
@@ -3468,7 +3482,7 @@ impl Daemon {
                 // reclaim pages would be the wrong trade.
                 match maintenance_store.lock_writer(Duration::from_secs(5)) {
                     Ok(_writer) => {
-                        if let Err(err) = maintenance_store.vacuum_if_needed() {
+                        if let Err(err) = vacuum(&maintenance_store, &maintenance_root) {
                             warn!("vacuum_if_needed failed: {err}");
                         }
                     }

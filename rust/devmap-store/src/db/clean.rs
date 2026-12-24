@@ -105,6 +105,18 @@ impl Store {
     /// last step, and loses a stamp it had before the first, so a run that
     /// stops partway is repeated by the next build.
     pub fn take_out_older_text(&self) -> Result<Option<String>> {
+        self.take_out_older_text_after(&mut || Ok(()))
+    }
+
+    /// [`Self::take_out_older_text`] for a store that files were exported from.
+    ///
+    /// They repeat what its rows said. `renew_exports` writes them again before
+    /// anything is deleted, because nobody looks for them once the store is
+    /// stamped; the reason it gives for failing is why the clean-up waits.
+    pub fn take_out_older_text_after(
+        &self,
+        renew_exports: &mut dyn FnMut() -> std::result::Result<(), String>,
+    ) -> Result<Option<String>> {
         {
             let conn = lock_conn(&self.conn)?;
             Self::withdraw_a_stamp_that_is_wrong(&conn)?;
@@ -115,6 +127,9 @@ impl Store {
         // Asked before the rewrite too, which would be for nothing.
         if !self.log_is_empty()? {
             return Ok(Some(Self::BEING_READ.to_string()));
+        }
+        if let Err(why) = renew_exports() {
+            return Ok(Some(why));
         }
         // First, so that a directory that cannot be removed does not have the
         // store rewritten by every build for nothing.

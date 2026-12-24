@@ -610,39 +610,142 @@ fn a_store_that_was_not_cleaned_is_no_base_for_a_lane() {
             "{step:?}: the lane still holds {after:#?}"
         );
     }
+
+    // A writer that was killed in a transaction leaves its journal. Only a
+    // writable open can roll it back, which is what a sync does.
+    let copy = scratch("lane-killed").join("delta.sqlite");
+    let journal = |db: &Path| PathBuf::from(format!("{}-journal", db.display()));
+    fs::write(&copy, &aged).unwrap();
+    let killed = Connection::open(&copy).unwrap();
+    killed
+        .execute_batch("PRAGMA cache_size = 1; BEGIN IMMEDIATE")
+        .unwrap();
+    for at in 0..400 {
+        killed
+            .execute(
+                "INSERT INTO delta_files (path, content_hash, tombstoned, updated_at_ms)
+                 VALUES (?1, ?2, 1, 1)",
+                (format!("{at}.py"), "x".repeat(2000)),
+            )
+            .unwrap();
+    }
+    for step in [&args[..], &["seed", "--sync-delta"]] {
+        fs::copy(&copy, &delta).unwrap();
+        fs::copy(journal(&copy), journal(&delta)).unwrap();
+        assert!(devmap_store::DeltaStore::open_read_only(&delta).is_err());
+        let out = devmap(&lane, step);
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success() || said.contains("run `devmap seed --sync-delta`"),
+            "{step:?}: {said}"
+        );
+        succeed(&lane, &["seed", "--sync-delta"]);
+        let after = found(&state, &words);
+        assert!(
+            after.is_empty(),
+            "{step:?} after a killed writer: {after:#?}"
+        );
+        succeed(&lane, &["search", "f", "--json"]);
+    }
+    drop(killed);
     let _ = fs::remove_dir_all(&root);
 }
 
-/// An exported graph repeats what the rows said. The build that cleans the
-/// store writes it again, and leaves a project without one as it is. A file
-/// that something else wrote stays, and does not stop the build.
+/// Exported files repeat what the rows said. They are written again before the
+/// store counts as clean, each by whose it is.
 #[test]
-fn a_clean_up_renews_the_exported_graph() {
-    for (manifest, ours) in [(true, true), (true, false), (false, true)] {
+fn a_clean_up_renews_the_exported_files() {
+    let word = ["qzexported9k".to_string()];
+    let mark = |file: &Path, ours: bool| {
+        let mut exported: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        exported["left"] = word[0].as_str().into();
+        if !ours {
+            exported["map_engine"] = "another".into();
+        }
+        fs::write(file, exported.to_string()).unwrap();
+    };
+    for case in ["ours", "foreign map", "none", "no room", "another store"] {
         let root = scratch("exported");
         fs::write(root.join("app.py"), "def f():\n    return 1\n").unwrap();
         git(&root, &["init", "-q"]);
         git(&root, &["add", "-A"]);
         git(&root, &["commit", "-qm", "x"]);
-        let first = ["build", "--manifest"];
-        succeed(&root, if manifest { &first } else { &first[..1] });
-        age(&root);
-        let graph = root.join(".devmap/graph/code_graph.json");
-        assert_eq!(graph.is_file(), manifest);
-        if manifest {
-            let mut exported: Value = serde_json::from_slice(&fs::read(&graph).unwrap()).unwrap();
-            exported["left"] = "qzexported9k".into();
-            if !ours {
-                exported["meta"]["map_engine"] = "another".into();
-            }
-            fs::write(&graph, exported.to_string()).unwrap();
-        }
-        fs::write(root.join("app.py"), "def g():\n    return 1\n").unwrap();
         succeed(&root, &["build"]);
-        assert_eq!(older_text_pending(&root), false);
-        assert_eq!(graph.is_file(), manifest);
-        let after = found(&root.join(".devmap"), &["qzexported9k".to_string()]);
-        assert_eq!(after.is_empty(), ours, "{after:#?}");
+        let state = root.join(".devmap");
+        let [map, graph, compact, page] = [
+            "repo_map.json",
+            "graph/code_graph.json",
+            "graph/code_graph.compact.json",
+            "map.html",
+        ]
+        .map(|name| state.join(name));
+        if case != "none" {
+            let compact = compact.to_str().unwrap();
+            succeed(&root, &["manifest", "--compact-graph-output", compact]);
+            fs::write(&page, "<p>").unwrap();
+            mark(&map, case != "foreign map");
+            mark(&graph, true);
+            mark(Path::new(compact), true);
+        }
+        age(&root);
+        fs::write(root.join("app.py"), "def g():\n    return 1\n").unwrap();
+        let build = || {
+            let out = devmap(&root, &["build"]);
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{case}: {said}");
+            said
+        };
+        let places = || -> BTreeSet<PathBuf> {
+            found(&state, &word)
+                .into_iter()
+                .map(|(_, place)| PathBuf::from(place))
+                .collect()
+        };
+        match case {
+            "ours" => {
+                let said = build();
+                assert_eq!(places(), BTreeSet::new());
+                assert!(map.is_file() && graph.is_file() && compact.is_file());
+                assert!(said.contains("map.html"), "it is named: {said}");
+            }
+            "foreign map" => {
+                let said = build();
+                assert_eq!(places(), BTreeSet::from([map.clone()]));
+                assert!(said.contains("repo_map.json"), "it is named: {said}");
+                assert!(!graph.exists() && !compact.exists());
+            }
+            "none" => {
+                build();
+                assert!(!map.exists() && !graph.exists() && !compact.exists());
+            }
+            "no room" => {
+                // A directory in the way of the file: it cannot be written.
+                let kept = fs::read(&graph).unwrap();
+                let parent = graph.parent().unwrap();
+                let lock = |on| {
+                    let mut mode = fs::metadata(parent).unwrap().permissions();
+                    mode.set_readonly(on);
+                    fs::set_permissions(parent, mode).unwrap();
+                };
+                lock(true);
+                let said = build();
+                lock(false);
+                assert_eq!(fs::read(&graph).unwrap(), kept);
+                assert!(said.contains("could not be written again"), "{said}");
+                assert_eq!(older_text_pending(&root), true);
+                build();
+                assert_eq!(places(), BTreeSet::new());
+            }
+            _ => {
+                let own = scratch("exported-store").join("devmap.sqlite");
+                fs::copy(store_of(&root), &own).unwrap();
+                let db = own.to_str().unwrap();
+                succeed(&root, &["--db", db, "build"]);
+                assert_eq!(places().len(), 3, "they are not that store's");
+                continue;
+            }
+        }
+        assert_eq!(older_text_pending(&root), false, "{case}");
         let _ = fs::remove_dir_all(&root);
     }
 }
