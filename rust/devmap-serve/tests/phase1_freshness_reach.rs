@@ -5,7 +5,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use devmap_serve::mcp::{handle_line, StoreSlot, ROOTS_LIST_REQUEST_ID};
 use devmap_serve::RootResolveInput;
@@ -41,17 +40,7 @@ fn file_uri(path: &std::path::Path) -> String {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "devmap-p1-{name}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    root
+    testdir::create(&format!("p1-{name}"))
 }
 
 fn plant_store(root: &Path) -> PathBuf {
@@ -379,3 +368,5 @@ async fn oversized_roots_list_is_capped_in_resolve() {
     .expect_err("no stores");
     assert!(err.contains("only the first 64"), "{err}");
 }
+
+include!("../../testsupport/scratch.rs");

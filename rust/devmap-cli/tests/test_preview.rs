@@ -7,20 +7,14 @@ use devmap_store::Store;
 use std::path::{Path, PathBuf};
 
 /// A scratch directory named for the test using it.
-///
-/// The repository has no `tempfile` dev-dependency and this does not add one;
-/// the convention here is a process-scoped path under the system temp dir. The
-/// test name is part of it because these run in parallel in one process, so the
-/// pid alone is not unique between them.
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("devmap-preview-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
     // Canonical, because the fixture records this directory as the
     // generation's `repo_root` and both production writers of that column do
     // the same. macOS `temp_dir()` is a symlink (`/var` -> `/private/var`), so
     // a non-canonical root would not prefix-match the paths built from it.
-    dir.canonicalize().unwrap()
+    crate::testdir::create(&format!("preview-{name}"))
+        .canonicalize()
+        .unwrap()
 }
 
 const LIB: &str = "\

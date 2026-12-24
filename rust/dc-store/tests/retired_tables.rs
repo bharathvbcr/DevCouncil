@@ -77,10 +77,7 @@ INSERT INTO correction_manifests (id, task_id) VALUES ('m', 'T');
 "#;
 
 fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("dc-store-retired-{}-{name}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create the test directory");
-    dir
+    support::temp_dir(&format!("retired-{name}"))
 }
 
 fn table_present(conn: &Connection, name: &str) -> bool {

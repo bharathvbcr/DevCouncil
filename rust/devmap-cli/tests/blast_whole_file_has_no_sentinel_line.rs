@@ -72,11 +72,7 @@ fn devmap_json(repo: &Path, args: &[&str]) -> serde_json::Value {
 }
 
 fn setup(label: &str) -> (PathBuf, String) {
-    let repo = std::env::temp_dir().join(format!(
-        "devmap-blast-whole-file-{label}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
+    let repo = crate::testdir::create(&format!("blast-whole-file-{label}"));
     std::fs::create_dir_all(repo.join("src")).expect("temp root");
     git(&repo, &["init", "--initial-branch=main"]);
     git(&repo, &["config", "user.name", "Ada"]);

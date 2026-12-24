@@ -9105,14 +9105,7 @@ mod workspace_socket_tests {
     #[cfg(unix)]
     #[test]
     fn stacked_cypher_and_budgeted_graph_health_reflect_worktree_overlay_and_budget() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "devmap-ipc-stacked-cypher-health-{}-{nanos}",
-            std::process::id()
-        ));
+        let root = crate::testdir::create("ipc-stacked-cypher");
         let anchor = root.join("anchor");
         let lane = root.join("lane");
         std::fs::create_dir_all(&anchor).unwrap();

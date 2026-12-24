@@ -3,8 +3,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -15,18 +13,7 @@ struct ScratchRepo {
 
 impl ScratchRepo {
     fn new(tag: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock must be after epoch")
-            .as_nanos();
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "devmap-prgate-bundle-{tag}-{}-{stamp}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create temp root");
+        let root = crate::testdir::create(&format!("prgate-{tag}"));
         let db = root.join(".devcouncil/index.sqlite");
         fs::create_dir_all(db.parent().unwrap()).expect("create db dir");
 
@@ -64,12 +51,6 @@ impl ScratchRepo {
             .args(args)
             .output()
             .unwrap_or_else(|err| panic!("devmap {args:?} failed to launch: {err}"))
-    }
-}
-
-impl Drop for ScratchRepo {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -295,15 +276,7 @@ fn prgate_bundle_isolates_access_and_preview_timeouts_and_file_size_caps() {
 
 #[test]
 fn prgate_bundle_stacked_matches_standalone_and_persists_breaking_cache() {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let sandbox = std::env::temp_dir().join(format!(
-        "devmap-prgate-stacked-{}-{stamp}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&sandbox);
+    let sandbox = crate::testdir::create("prgate-stacked");
     let main_repo = sandbox.join("main");
     let wt_standalone = sandbox.join("wt-standalone");
     let wt_stacked_1 = sandbox.join("wt-stacked-1");

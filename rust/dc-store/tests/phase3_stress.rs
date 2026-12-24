@@ -66,7 +66,7 @@ fn evidence_run_and_handoff_round_trip() {
 
 #[test]
 fn concurrent_acquire_elects_exactly_one_holder() {
-    let dir = tempfile_dir();
+    let dir = support::temp_dir("stress");
     let db = dir.join("state.sqlite");
     {
         let store = Store::open(&db).expect("create");
@@ -101,16 +101,4 @@ fn concurrent_acquire_elects_exactly_one_holder() {
         winners, 1,
         "exactly one acquire must win under WAL contention"
     );
-}
-
-fn tempfile_dir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "dc-store-stress-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).expect("tmpdir");
-    dir
 }

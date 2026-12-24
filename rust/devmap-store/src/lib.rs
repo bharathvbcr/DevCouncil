@@ -1,3 +1,6 @@
+#[cfg(test)]
+include!("../../testsupport/scratch.rs");
+
 pub mod architecture;
 pub mod ask_fts;
 pub mod coverage;

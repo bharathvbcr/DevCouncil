@@ -5008,16 +5008,7 @@ mod tests {
 
     #[cfg(unix)]
     fn scratch_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "devmap-probe-{tag}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::testdir::create(&format!("probe-{tag}"))
     }
 
     #[cfg(unix)]
@@ -11888,20 +11879,8 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// Distinct per call: a nanosecond stamp alone collides when these run in
-    /// parallel on macOS.
     fn scratch(label: &str) -> PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        std::env::temp_dir().join(format!(
-            "devmap-hook-{label}-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ))
+        crate::testdir::unused_path(&format!("hook-{label}"))
     }
 
     /// A file past `MAX_EDIT_LOCATE_BYTES` is never read: edits with their own
@@ -12109,20 +12088,9 @@ mod lock_tests {
     include!("../../testsupport/restriction.rs");
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn scratch(label: &str) -> PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        std::env::temp_dir().join(format!(
-            "devmap-lock-{label}-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ))
+        crate::testdir::unused_path(&format!("lock-{label}"))
     }
 
     /// Runs the rerun loop's script with `first_run` as the program's first
@@ -12748,19 +12716,11 @@ mod attack_hook_trust {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc;
-    use std::time::UNIX_EPOCH;
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "atk-{tag}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir.canonicalize().unwrap()
+        crate::testdir::create(&format!("atk-{tag}"))
+            .canonicalize()
+            .unwrap()
     }
 
     fn script(path: &Path, marker: &Path) {
