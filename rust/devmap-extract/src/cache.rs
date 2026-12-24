@@ -1308,7 +1308,10 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 154 is 153 and main's 149 together. The recovered-ports line had stamped 149
 /// to 153 before main stamped 149, so no payload under those numbers says which
 /// of the two it holds, and none may be reused.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "154";
+///
+/// 155 withholds more string values from the text it keeps, and a TypeScript
+/// string literal return type keeps its quotes. A v154 payload has neither.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "155";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
