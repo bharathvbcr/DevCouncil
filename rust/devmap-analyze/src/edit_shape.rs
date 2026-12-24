@@ -74,7 +74,8 @@ impl ByteShift {
         {
             return None;
         }
-        let mut moves = Vec::with_capacity(old.symbols.len() + old.calls.len());
+        let mut moves =
+            Vec::with_capacity(old.symbols.len() + old.calls.len() + old.references.len());
         for (a, b) in old.symbols.iter().zip(&new.symbols) {
             if a.qualified_name != b.qualified_name {
                 return None;
