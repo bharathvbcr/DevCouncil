@@ -984,13 +984,15 @@ func contains(text string, rules []fallbackRule) bool {
 }
 
 // closingQuoteRe matches a double quote before what can follow a JSON string.
-var closingQuoteRe = regexp.MustCompile(`"\s*(?:$|[:}\]]|,\s*(?:["\[{0-9-]|true\b|false\b|null\b))`)
+var closingQuoteRe = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`"\s*(?:$|[:}\]]|,\s*(?:["\[{0-9-]|true\b|false\b|null\b))`)
+})
 
 // jsonStringEnd returns where the JSON string that text[from] is in ends, or
 // len(text) if no quote after from looks like its end.
 func jsonStringEnd(text string, from int) int {
 	for pos := from; ; {
-		loc := closingQuoteRe.FindStringIndex(text[pos:])
+		loc := closingQuoteRe().FindStringIndex(text[pos:])
 		if loc == nil {
 			return len(text)
 		}

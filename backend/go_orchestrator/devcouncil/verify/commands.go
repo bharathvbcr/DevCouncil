@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -1249,7 +1250,9 @@ func hasPassMark(t string) bool {
 	return strings.HasPrefix(t, "(pass) ") || strings.HasPrefix(t, "✓ ") || strings.HasPrefix(t, "✔ ")
 }
 
-var failedCountRe = regexp.MustCompile(`(?:^|[ \t,;()=])([0-9]+)[ \t,;()=]+(fail|failed|failing)(?:$|[ \t,;()=])`)
+var failedCountRe = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?:^|[ \t,;()=])([0-9]+)[ \t,;()=]+(fail|failed|failing)(?:$|[ \t,;()=])`)
+})
 
 // failedCount returns the N of the "N fail", "N failed" and "N failing" counts
 // on a trimmed runner line. Behind a pass mark, a count inside a sentence, with
@@ -1265,7 +1268,7 @@ func failedCount(t string) int {
 	}
 	total = 0
 	for pos := 0; pos < len(t); {
-		m := failedCountRe.FindStringSubmatchIndex(t[pos:])
+		m := failedCountRe().FindStringSubmatchIndex(t[pos:])
 		if m == nil {
 			break
 		}

@@ -302,12 +302,12 @@ func replaceSpans(s string, spans []span) string {
 }
 
 // markerRE matches every marker that Redact and the shared scrubber write.
-var markerRE = regexp.MustCompile(`\[REDACTED[^\]]*\]`)
+var markerRE = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\[REDACTED[^\]]*\]`) })
 
 // removedSpans finds the parts of text that are gone from out, its redacted
 // form. It is false when out is not text with markers for some of its parts.
 func removedSpans(text, out string) ([]span, bool) {
-	marks := markerRE.FindAllStringIndex(out, -1)
+	marks := markerRE().FindAllStringIndex(out, -1)
 	if len(marks) == 0 {
 		return nil, text == out
 	}
