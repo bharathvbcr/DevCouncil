@@ -430,10 +430,10 @@ impl Store {
     pub fn digests_account_for_live_rows(&self) -> Result<bool> {
         let conn = super::lock_conn(&self.conn)?;
         conn.query_row(
-            "SELECT edges = (SELECT COUNT(*) FROM edge_rows)
-                          - (SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NOT NULL)
-                AND unresolved = (SELECT COUNT(*) FROM unresolved_rows)
-                          - (SELECT COUNT(*) FROM unresolved_rows WHERE valid_to IS NOT NULL)
+            "SELECT edges = (SELECT COUNT(*) FROM edge_facts)
+                          - (SELECT COUNT(*) FROM edge_facts WHERE valid_to IS NOT NULL)
+                AND unresolved = (SELECT COUNT(*) FROM ledger_rows)
+                          - (SELECT COUNT(*) FROM ledger_rows WHERE valid_to IS NOT NULL)
                FROM (SELECT COALESCE(SUM(edge_rows), 0) AS edges,
                             COALESCE(SUM(unresolved_rows), 0) AS unresolved
                        FROM digest_rows WHERE valid_to IS NULL)",
