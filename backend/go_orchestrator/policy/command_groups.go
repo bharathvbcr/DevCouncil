@@ -19,7 +19,16 @@ func (g CommandGate) evaluate(command string, task *dc.Task, depth int) Decision
 	if refusesForWhatItDoes(d) {
 		return d
 	}
-	grouped := groupedCommands(command)
+	grouped, patternRuns := groupedCommands(command)
+	if patternRuns {
+		taskID := ""
+		if task != nil {
+			taskID = task.ID
+		}
+		d, _ = mostImportant([]Decision{d, g.noteHardRules(deny(RuleCommandSubstitution,
+			"A file pattern with a command in it is not allowed; run the command on its own, "+
+				"and quote the word if its brackets are text.", collapseSpaces(command), taskID))})
+	}
 	if grouped == "" {
 		return d
 	}
@@ -66,9 +75,12 @@ const (
 //
 // One that is never closed, as in `${a:-(}`, is text. The line is read again
 // without it, and all of it counts as grouped.
-func groupedCommands(line string) string {
+//
+// patternRuns is whether the brackets at the end of a file pattern name a
+// command (runsForFiles).
+func groupedCommands(line string) (grouped string, patternRuns bool) {
 	if !strings.Contains(line, ")") {
-		return ""
+		return "", false
 	}
 	runes := []rune(line)
 	tests := true
@@ -77,11 +89,11 @@ func groupedCommands(line string) string {
 		tests = false
 		found = findBrackets(runes, tests, nil)
 	}
-	all := len(found.unclosed) > 0
+	all, patternRuns := len(found.unclosed) > 0, found.patternRuns
 	if all {
 		found = findBrackets(runes, tests, found.unclosed)
 	}
-	return cutGroups(runes, found.groups, found.patterns, all || len(found.patterns) > 0)
+	return cutGroups(runes, found.groups, found.patterns, all || len(found.patterns) > 0), patternRuns || found.patternRuns
 }
 
 // lineBrackets is what the round brackets of a line are.
@@ -90,6 +102,8 @@ type lineBrackets struct {
 	// close nothing, unclosed those that nothing closes and that are no subshell.
 	groups             map[int]int
 	patterns, unclosed map[int]bool
+	// patternRuns is groupedCommands's.
+	patternRuns bool
 	// whole is false when a test does not end.
 	whole bool
 }
@@ -122,12 +136,17 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 			open = append(open, openBracket{i, substitution, quote, words, wordAt})
 			quote, words, wordAt = 0, clauseWords{tests: tests}, i+1
 		case quote != 0:
-		case r == '#' && i == wordAt:
+		case r == '#' && i == wordAt && !words.inTest:
 			for i+1 < len(runes) && runes[i+1] != '\n' {
 				i++
 			}
 		case r == '(':
 			begins := words.bracket(runes[wordAt:i])
+			// A test reads only qualifiers that say so.
+			glued := i > wordAt && (!begins || words.inTest)
+			if endsPattern(runes, i, glued) && (!words.inTest || strings.HasPrefix(string(runes[i+1:min(i+3, len(runes))]), "#q")) {
+				found.patternRuns = found.patternRuns || runsForFiles(runes[i+1:])
+			}
 			if begins && top.kind == subshell && !words.inTest {
 				open, found.groups[i] = append(open, openBracket{at: i}), len(runes)
 			} else {
@@ -169,6 +188,24 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 		}
 	}
 	return found
+}
+
+// endsPattern reports whether the bracket at i can hold the qualifiers of a file
+// pattern: behind a part of a word (glued), or behind another bracket. That of
+// `a=(`, `<(` and `>(` is none, unless the `>` ends a range of numbers (`<->`).
+func endsPattern(runes []rune, i int, glued bool) bool {
+	if i == 0 {
+		return false
+	}
+	switch runes[i-1] {
+	case ')':
+		return true
+	case '=', '<':
+		return false
+	case '>':
+		return glued && i > 1 && (runes[i-2] == '-' || unicode.IsDigit(runes[i-2]))
+	}
+	return glued
 }
 
 // isRedirection reports whether the `&` or `|` at i belongs to a redirection, as
