@@ -10,13 +10,7 @@
 use super::*;
 
 fn scratch(label: &str) -> std::path::PathBuf {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("devmap-{label}-{}-{unique}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("scratch dir");
-    dir
+    crate::testdir::create(label)
 }
 
 /// A valid current-schema store with `sql` executed against it by a plain

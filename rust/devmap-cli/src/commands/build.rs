@@ -2243,7 +2243,20 @@ fn run_build(
                 narrowed_affected.iter().cloned().collect();
             let deleted_set: std::collections::BTreeSet<String> =
                 explicit_deleted.iter().cloned().collect();
-            let scoped_result = if explicit_affected.is_empty() {
+            // A scoped write compares only the re-resolved files, so it is
+            // refused where every row must be compared. Settled here, while the
+            // full corpus can still be loaded. `parse_failed_files` lists the
+            // whole corpus's failures, which the slice does not hold.
+            let scope_is_writable = explicit_affected.is_empty()
+                && !*verify_rows
+                && all_blobs_match_binding
+                && !narrowed_affected.is_empty()
+                && prev_ana
+                    .partial_causes
+                    .as_ref()
+                    .is_none_or(|causes| causes.parse_failed == 0)
+                && store.digests_account_for_live_rows()?;
+            let scoped_result = if scope_is_writable {
                 if let BuildResolution::Owned(scoped_res) = &resolution {
                     progress.timed("analyze:incremental", || {
                         Ok::<_, !>(

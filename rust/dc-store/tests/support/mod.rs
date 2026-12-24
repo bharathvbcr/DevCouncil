@@ -34,13 +34,11 @@ pub const LEGACY_TASKS: &str = "CREATE TABLE tasks (
     agent_appended_planned_files_json VARCHAR NOT NULL DEFAULT '[]',
     PRIMARY KEY (id));";
 
-/// A directory of this test's own, named for the process and the case, so
-/// concurrent tests never share a database.
+include!("../../../testsupport/scratch.rs");
+
+/// A directory of this test's own, removed when the test ends.
 pub fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("dc-store-test-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create the test directory");
-    dir
+    testdir::create(&format!("dc-store-{name}"))
 }
 
 pub struct Reply {

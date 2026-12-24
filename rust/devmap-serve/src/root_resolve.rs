@@ -833,7 +833,6 @@ pub fn rebuild_required_reason(
 mod tests {
     use super::*;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     /// Whether `text` names `path` in a spelling the platform gives it: as
     /// written, or canonical. Windows canonicalises to a `\\?\` verbatim path
@@ -851,17 +850,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "devmap-root-resolve-{name}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        root
+        crate::testdir::create(&format!("resolve-{name}"))
     }
 
     fn plant_store(root: &Path) -> PathBuf {

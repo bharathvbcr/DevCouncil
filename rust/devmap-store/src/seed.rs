@@ -1137,20 +1137,9 @@ pub fn csr_generation_of_open_file(file: &std::fs::File) -> Result<u64> {
 mod tests {
     use super::*;
     use crate::Store;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn temp_test_dir(tag: &str) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "devmap-seed-test-{}-{}-{}",
-            tag,
-            std::process::id(),
-            id
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp test dir");
-        dir
+        crate::testdir::create(&format!("seed-{tag}"))
     }
 
     #[test]

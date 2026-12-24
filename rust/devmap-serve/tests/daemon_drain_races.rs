@@ -11,22 +11,13 @@
 use devmap_serve::Daemon;
 use devmap_store::Store;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn scratch(name: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "devmap-drain-race-{name}-{}-{stamp}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
     // macOS `temp_dir()` is a symlink (`/var` -> `/private/var`) and the daemon
     // canonicalizes its root, so the fixture's must be canonical too.
-    dir.canonicalize().unwrap()
+    testdir::create(&format!("drain-race-{name}"))
+        .canonicalize()
+        .unwrap()
 }
 
 fn git(root: &Path, args: &[&str]) {
@@ -619,3 +610,5 @@ fn identical_file_bytes_skip_a_new_generation() {
     ));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+include!("../../testsupport/scratch.rs");

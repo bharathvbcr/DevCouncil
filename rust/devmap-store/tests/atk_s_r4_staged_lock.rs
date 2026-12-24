@@ -9,10 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 fn scratch(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("atk-s-r4-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
+    testdir::create(&format!("atk-s-r4-{tag}"))
+        .canonicalize()
+        .unwrap()
 }
 
 fn staged_name() -> String {
@@ -179,3 +178,5 @@ fn r4_staged_name_becomes_symlink_after_the_check() {
         "a lock of a store that is not this process's was unlinked"
     );
 }
+
+include!("../../testsupport/scratch.rs");

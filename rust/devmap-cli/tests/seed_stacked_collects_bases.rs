@@ -6,7 +6,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
@@ -58,15 +57,9 @@ fn run_json(root: &Path, args: &[&str]) -> Value {
 }
 
 fn scratch_dir(tag: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "devmap-seed-bases-gc-{tag}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
+    crate::testdir::create(&format!("seed-bases-{tag}"))
+        .canonicalize()
+        .unwrap()
 }
 
 /// Remove a scratch tree whose published bases are sealed read-only.

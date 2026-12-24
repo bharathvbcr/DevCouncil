@@ -23,16 +23,7 @@ use devmap_store::{
 };
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "devmap-v31-ask-fts-{tag}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    testdir::create(&format!("ask-fts-{tag}"))
 }
 
 fn write_sample_store(db: &Path, docstring: &str) {
@@ -431,3 +422,5 @@ fn ask_fts_names_only_and_kind_filters() {
     assert_eq!(stats.scoped_symbols, 2);
     assert_eq!(stats.scoped_kind_files, 2);
 }
+
+include!("../../testsupport/scratch.rs");

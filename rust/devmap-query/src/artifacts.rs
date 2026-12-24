@@ -1764,7 +1764,6 @@ pub fn write_consumer_artifacts(
 #[cfg(all(test, feature = "parse"))]
 pub(crate) mod test_support {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::model::FreshnessInfo;
     use devmap_analyze::model::{
@@ -1805,16 +1804,7 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn tmp_scratch_dir(prefix: &str) -> PathBuf {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("{prefix}-{}-{stamp}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::testdir::create(prefix)
     }
 
     pub(crate) fn tmp_artifact_file(prefix: &str, filename: &str, contents: &str) -> PathBuf {

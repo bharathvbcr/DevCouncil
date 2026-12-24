@@ -22,16 +22,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let base = std::env::temp_dir().join(format!(
-            "devmap-delta-lock-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&base).unwrap();
-        let base = base.canonicalize().unwrap();
+        let base = crate::testdir::create("delta-lock").canonicalize().unwrap();
         let main = base.join("main");
         fs::create_dir_all(main.join("src")).unwrap();
         fs::write(
@@ -77,12 +68,6 @@ impl Fixture {
 
     fn devmap(&self, root: &Path, args: &[&str]) -> Output {
         self.command(root, args).output().unwrap()
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.base);
     }
 }
 
