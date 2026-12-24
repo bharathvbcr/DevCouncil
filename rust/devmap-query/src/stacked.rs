@@ -64,6 +64,7 @@ use serde::{Deserialize, Serialize};
 use crate::artifacts::write_atomic;
 use crate::cas::{blake3_hash, CAS_TOMBSTONE};
 use crate::engine::traversal::node_id_of;
+use crate::overlay::CAS_REFUSED_PREFIX;
 use crate::overlay::{OverlayEdge, RoaringBitmap, WorktreeOverlay};
 
 /// `(generation, repository root, [(path, language)])`: the file list a scope resolves against.
@@ -682,6 +683,9 @@ pub struct StackedStatus {
 pub struct StackedSyncReport {
     pub synced_files: usize,
     pub deleted_files: usize,
+    /// Changed paths the sync was refused; see [`CAS_REFUSED_PREFIX`].
+    #[serde(default)]
+    pub refused_files: usize,
     pub cleaned_files: usize,
     pub rebased_to_standalone: Option<PathBuf>,
 }
@@ -1471,6 +1475,41 @@ fn check_store_holds_key(store: &Store, key: &BaseKey, what: &str) -> Result<()>
         );
     }
     Ok(())
+}
+
+/// The notice for a base whose numbers are not this build's, or `None`. A
+/// check that could not run is a notice too.
+fn base_numbers_notice(base: &Store, lease: &StackLease, worktree_root: &Path) -> Option<String> {
+    use devmap_store::ResolverStamp;
+    let checked = base
+        .latest_generation_extraction_is_current()
+        .and_then(|extraction| Ok((extraction, base.latest_generation_resolver_stamp()?)));
+    let (what, newer) = match checked {
+        Ok((true, ResolverStamp::Current)) => return None,
+        Ok((extraction, resolver)) => {
+            let mut what = Vec::new();
+            if !extraction {
+                what.push("its files were extracted by another version");
+            }
+            if resolver != ResolverStamp::Current {
+                what.push(resolver.reason());
+            }
+            (what.join("; "), resolver == ResolverStamp::Newer)
+        }
+        Err(err) => (format!("they could not be read: {err:#}"), false),
+    };
+    let advice = if newer {
+        "answer this lane with the devmap that built the base, or a newer one".to_string()
+    } else {
+        format!(
+            "run `devmap build --manifest` in {}; {}",
+            lease_text(&lease.source_repo_root),
+            restack_hint(&stack_lease_path(worktree_root))
+        )
+    };
+    Some(format!(
+        "the lane's base has different extraction or resolver numbers than this build ({what}), so this answer mixes old and new results; {advice}"
+    ))
 }
 
 /// Refuse a lease whose claims about its base disagree with the base's own
@@ -3171,6 +3210,8 @@ pub struct StackedStore {
     delta: Option<DeltaStore>,
     delta_writable: bool,
     delta_extraction_schema_version: Option<String>,
+    /// [`Self::base_numbers_notice`], once read. The base is immutable.
+    base_numbers: std::sync::OnceLock<Option<String>>,
     overlay: WorktreeOverlay,
     /// The base edge index merged with the delta's edges, built on first use and
     /// dropped whenever the overlay is rebuilt. Unused while the delta is empty.
@@ -3262,6 +3303,7 @@ impl StackedStore {
             delta,
             delta_writable: false,
             delta_extraction_schema_version,
+            base_numbers: std::sync::OnceLock::new(),
             overlay,
             merged_edges: Mutex::new(None),
             merged_dead_analysis: Mutex::new(None),
@@ -3394,7 +3436,7 @@ impl StackedStore {
             "answered over immutable base generation {} merged with {} uncommitted stacked delta file(s) ({} deleted)",
             self.lease.generation_id,
             self.overlay.modified_files.len(),
-            self.overlay.tombstoned_files.len()
+            self.overlay.deleted_count()
         ))
     }
 
@@ -3418,8 +3460,50 @@ impl StackedStore {
         if st.dirty_files > 0 || st.tombstoned_files > 0 {
             reasons.push(format!(
                 "stacked worktree delta has {} dirty and {} deleted file(s) ({} delta edges): this answer comes from the immutable base plus whatever the delta covers; run `devmap build --manifest` for full cross-file resolution",
-                st.dirty_files, st.tombstoned_files, st.delta_edges
+                st.dirty_files, self.overlay.deleted_count(), st.delta_edges
             ));
+        }
+        let refused: BTreeMap<&str, &str> = self.overlay.refusals().collect();
+        if !refused.is_empty() {
+            let shown: Vec<String> = refused
+                .iter()
+                .take(5)
+                .map(|(path, reason)| format!("{path}: {reason}"))
+                .collect();
+            reasons.push(format!(
+                "{} refused path(s) are left out of this lane, not deleted ({}{})",
+                refused.len(),
+                shown.join(", "),
+                if refused.len() > shown.len() {
+                    ", ..."
+                } else {
+                    ""
+                }
+            ));
+        }
+        match self.tied_go_imports() {
+            Ok(tied) if !tied.is_empty() => {
+                let shown: Vec<String> = tied
+                    .iter()
+                    .take(5)
+                    .map(|(file, specs)| {
+                        let specs: Vec<&str> = specs.iter().copied().collect();
+                        format!("{file}: {}", specs.join(", "))
+                    })
+                    .collect();
+                reasons.push(format!(
+                    "Go imports are left unresolved where several import paths tie on their last segment ({}{})",
+                    shown.join("; "),
+                    if tied.len() > shown.len() { "; ..." } else { "" }
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => reasons.push(format!(
+                "cannot tell which Go imports of the delta are unresolved ({err})"
+            )),
+        }
+        if let Some(reason) = self.base_numbers_notice() {
+            reasons.push(reason.to_string());
         }
         if !self.delta_present() {
             reasons.push(
@@ -3443,6 +3527,44 @@ impl StackedStore {
             )),
         }
         Ok((!reasons.is_empty()).then(|| reasons.join("; ")))
+    }
+
+    /// The dirty Go files with an import path the merge leaves unresolved
+    /// because it ties with another for a directory the base resolved.
+    fn tied_go_imports(&self) -> Result<BTreeMap<&str, BTreeSet<&str>>> {
+        let mut out = BTreeMap::new();
+        for (path, ext) in &self.overlay.added_extractions {
+            if ext.language != "go" {
+                continue;
+            }
+            let hints = go_base_import_hints_for(path, ext, &self.overlay, &self.base)?;
+            let specs: BTreeSet<&str> = ext
+                .imports
+                .iter()
+                .map(|imp| go_import_spec(&imp.module_specifier))
+                .filter(|spec| {
+                    hints.tied.contains(*spec)
+                        && !hints.prefixes.iter().any(|(prefix, _)| {
+                            spec.strip_prefix(prefix.as_str())
+                                .is_some_and(|rest| rest.starts_with('/'))
+                        })
+                })
+                .collect();
+            if !specs.is_empty() {
+                out.insert(path.as_str(), specs);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Set when the base was written with other extraction or resolver numbers
+    /// than this build's: its rows and the ones computed here then answer
+    /// together. Read once per open, on the first answer that asks, never on
+    /// the open path.
+    fn base_numbers_notice(&self) -> Option<&str> {
+        self.base_numbers
+            .get_or_init(|| base_numbers_notice(&self.base, &self.lease, &self.worktree_root))
+            .as_deref()
     }
 
     /// Put [`Self::incompleteness_reason`] on a lane answer's JSON, appended to
@@ -3534,9 +3656,15 @@ impl StackedStore {
 
     /// [`Self::record_deleted_file`] for a caller that holds the delta writer lock.
     fn record_deleted_file_locked(&mut self, rel_path: &str) -> Result<()> {
+        self.record_tombstone_locked(rel_path, CAS_TOMBSTONE)
+    }
+
+    /// Mask the base rows of `rel_path` under `marker`: [`CAS_TOMBSTONE`] for a
+    /// deletion, [`CAS_REFUSED_PREFIX`] and the reason for a refusal.
+    fn record_tombstone_locked(&mut self, rel_path: &str, marker: &str) -> Result<()> {
         let normalized = normalize_rel_path(rel_path)?;
         self.writable_delta()?
-            .tombstone_file(&normalized, CAS_TOMBSTONE, now_unix_ms())?;
+            .tombstone_file(&normalized, marker, now_unix_ms())?;
         if self.delta_extraction_schema_version.is_none() {
             if let Some(delta) = &self.delta {
                 self.delta_extraction_schema_version = delta.extraction_schema_version()?;
@@ -3547,7 +3675,7 @@ impl StackedStore {
             .latest_qualified_names_for_paths(std::slice::from_ref(&normalized))?;
         self.overlay.patch_tombstoned_file(
             &normalized,
-            CAS_TOMBSTONE.to_string(),
+            marker.to_string(),
             base_syms.get(&normalized),
         );
         self.overlay.rebuild_delta_edges();
@@ -3652,14 +3780,21 @@ impl StackedStore {
         if policy.is_excluded(&normalized) {
             return Ok(());
         }
-        let full = self.worktree_root.join(&normalized);
-        if !classify_worktree_file(&self.worktree_root, &full)? {
-            return if self.base.latest_path_is_indexed(&normalized)? {
-                self.record_deleted_file_locked(&normalized)
-            } else {
-                self.clear_reverted_file_locked(&normalized)
-            };
+        match classify_worktree_file(&self.worktree_root, policy, &normalized)? {
+            WorktreeSource::File => {}
+            WorktreeSource::Refused(reason) => {
+                let marker = format!("{CAS_REFUSED_PREFIX}{reason}");
+                return self.record_tombstone_locked(&normalized, &marker);
+            }
+            WorktreeSource::Gone => {
+                return if self.base.latest_path_is_indexed(&normalized)? {
+                    self.record_deleted_file_locked(&normalized)
+                } else {
+                    self.clear_reverted_file_locked(&normalized)
+                };
+            }
         }
+        let full = self.worktree_root.join(&normalized);
         if !policy.evaluate(&normalized).is_indexable() {
             return Ok(());
         }
@@ -3697,6 +3832,7 @@ impl StackedStore {
 
         let mut synced_files = 0usize;
         let mut deleted_files = 0usize;
+        let mut refused_files = 0usize;
         let mut cleaned_files = 0usize;
         let mut ops: Vec<DeltaBatchOp> = Vec::new();
         let now_ms = now_unix_ms();
@@ -3705,27 +3841,39 @@ impl StackedStore {
             if policy.is_excluded(rel_path) {
                 continue;
             }
-            let full = self.worktree_root.join(rel_path);
-            if classify_worktree_file(&self.worktree_root, &full)? {
-                if !policy.evaluate(rel_path).is_indexable() {
-                    continue;
+            match classify_worktree_file(&self.worktree_root, &policy, rel_path)? {
+                WorktreeSource::File => {
+                    if !policy.evaluate(rel_path).is_indexable() {
+                        continue;
+                    }
+                    if let Some(op) = self.prepare_disk_sync_op(rel_path, &policy, now_ms)? {
+                        ops.push(op);
+                    }
+                    synced_files += 1;
                 }
-                if let Some(op) = self.prepare_disk_sync_op(rel_path, &policy, now_ms)? {
-                    ops.push(op);
+                WorktreeSource::Refused(reason) => {
+                    ops.push(DeltaBatchOp::Tombstone {
+                        rel_path: normalize_rel_path(rel_path)?,
+                        tombstone_marker: format!("{CAS_REFUSED_PREFIX}{reason}"),
+                        updated_at_ms: now_ms,
+                    });
+                    refused_files += 1;
                 }
-                synced_files += 1;
-            } else if self.base.latest_path_is_indexed(rel_path)? {
-                ops.push(DeltaBatchOp::Tombstone {
-                    rel_path: normalize_rel_path(rel_path)?,
-                    tombstone_marker: CAS_TOMBSTONE.to_string(),
-                    updated_at_ms: now_ms,
-                });
-                deleted_files += 1;
-            } else if existing_delta.contains(rel_path) {
-                ops.push(DeltaBatchOp::Remove {
-                    rel_path: normalize_rel_path(rel_path)?,
-                });
-                cleaned_files += 1;
+                WorktreeSource::Gone if self.base.latest_path_is_indexed(rel_path)? => {
+                    ops.push(DeltaBatchOp::Tombstone {
+                        rel_path: normalize_rel_path(rel_path)?,
+                        tombstone_marker: CAS_TOMBSTONE.to_string(),
+                        updated_at_ms: now_ms,
+                    });
+                    deleted_files += 1;
+                }
+                WorktreeSource::Gone if existing_delta.contains(rel_path) => {
+                    ops.push(DeltaBatchOp::Remove {
+                        rel_path: normalize_rel_path(rel_path)?,
+                    });
+                    cleaned_files += 1;
+                }
+                WorktreeSource::Gone => {}
             }
         }
 
@@ -3827,6 +3975,7 @@ impl StackedStore {
         Ok(StackedSyncReport {
             synced_files,
             deleted_files,
+            refused_files,
             cleaned_files,
             rebased_to_standalone,
         })
@@ -3848,7 +3997,9 @@ impl StackedStore {
         let mut pending: BTreeSet<String> = changed
             .iter()
             .filter(|p| {
-                !is_tool_state_path(p) && policy.evaluate(p).is_indexable() && !self.delta_covers(p)
+                !is_tool_state_path(p)
+                    && policy.evaluate(p).is_indexable()
+                    && !self.delta_covers_under(&policy, p)
             })
             .cloned()
             .collect();
@@ -3870,7 +4021,14 @@ impl StackedStore {
     /// Whether the delta row for `rel_path` is the file as it is now: a
     /// tombstone for a path that is gone, or the hash of the bytes on disk.
     /// Identity by content, not by path: a second edit of a synced path differs.
+    #[cfg(test)]
     fn delta_covers(&self, rel_path: &str) -> bool {
+        let policy = devmap_extract::PathPolicy::for_root(&self.worktree_root);
+        self.delta_covers_under(&policy, rel_path)
+    }
+
+    /// [`Self::delta_covers`] under a policy the caller already built.
+    fn delta_covers_under(&self, policy: &devmap_extract::PathPolicy, rel_path: &str) -> bool {
         if self.delta_extraction_schema_version.as_deref()
             != Some(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION)
         {
@@ -3878,14 +4036,21 @@ impl StackedStore {
         }
         let path = Path::new(rel_path);
         let full = self.worktree_root.join(rel_path);
-        let is_in_repo_file = matches!(
-            devmap_extract::candidate_kind(&self.worktree_root, &full),
-            devmap_extract::CandidateKind::File { .. }
-        );
+        let now = classify_worktree_file(&self.worktree_root, policy, rel_path);
         if self.overlay.is_file_tombstoned(path) {
-            return !is_in_repo_file;
+            // The row must say what the path is now: deleted, or refused.
+            let refused = self
+                .overlay
+                .modified_files
+                .get(path)
+                .is_some_and(|marker| marker.starts_with(CAS_REFUSED_PREFIX));
+            return match now {
+                Ok(WorktreeSource::Gone) => !refused,
+                Ok(WorktreeSource::Refused(_)) => refused,
+                Ok(WorktreeSource::File) | Err(_) => false,
+            };
         }
-        if !is_in_repo_file {
+        if !matches!(now, Ok(WorktreeSource::File)) {
             return false;
         }
         match self.overlay.modified_files.get(path) {
@@ -4880,7 +5045,8 @@ impl StackedStore {
     /// again. So a path the base's discovery refused, or skipped for size, is
     /// still a place a caller can hide — unless the overlay now supplies an
     /// extraction for that path or records it deleted. Those are dropped; the
-    /// rest is charged exactly as the base generation charged it.
+    /// rest is charged exactly as the base generation charged it, plus the
+    /// paths the lane's own syncs were refused.
     ///
     /// A base whose build never measured discovery stays unmeasured
     /// ([`devmap_analyze::DiscoveryCoverage::none`]): reporting zero refusals
@@ -4904,6 +5070,18 @@ impl StackedStore {
         inventory
             .over_limit
             .retain(|row| !resolved_by_overlay(&row.path));
+        // What the lane itself was refused, after the base's row for the same
+        // path was dropped above.
+        inventory
+            .refusals
+            .extend(
+                self.overlay
+                    .refusals()
+                    .map(|(path, reason)| devmap_store::DiscoveryRefusal {
+                        path: path.to_string(),
+                        reason: reason.to_string(),
+                    }),
+            );
         Ok(inventory.coverage())
     }
 
@@ -5664,42 +5842,73 @@ impl StackedStore {
     }
 }
 
-/// Whether `full` names a valid in-repository regular file (or in-repository
-/// symlink to a regular file) under `worktree_root`, matching cold discovery
+/// What a changed path is to the lane.
+#[cfg_attr(not(feature = "parse"), allow(dead_code))]
+enum WorktreeSource {
+    /// A regular file, or an in-repository symlink to one, under its own name.
+    File,
+    /// No source under this name, so whatever the base had there is deleted.
+    Gone,
+    /// A link the repository does not contain, with the reason discovery
+    /// records: a hole in what the lane has read, not a deletion.
+    Refused(String),
+}
+
+/// What `rel_path` is under `worktree_root`, matching cold discovery
 /// (`devmap_extract::candidate_kind`).
 ///
-/// Returns `Ok(true)` for a regular file or an in-repo symlink to one,
-/// `Ok(false)` when absent (including `ENOTDIR` when an ancestor became a
-/// regular file), a directory/linked-directory, a special file, or a dangling /
-/// root-escaping symlink, and `Err` when stat/canonicalization could not decide
+/// `Gone` covers an absent path (including `ENOTDIR` when an ancestor became a
+/// regular file), a directory or linked directory, a special file, and a path
+/// reached through a linked directory, which discovery never descends and whose
+/// bytes can lie outside the repository. A dangling or root-escaping link is
+/// `Refused` where the cold walk charges it: under a source name, or when it
+/// names a directory. `Err` when stat or canonicalization could not decide
 /// (e.g. `EACCES`, symlink loop, I/O error).
-#[cfg(feature = "parse")]
-fn classify_worktree_file(worktree_root: &Path, full: &Path) -> Result<bool> {
-    match fs::symlink_metadata(full) {
+fn classify_worktree_file(
+    worktree_root: &Path,
+    policy: &devmap_extract::PathPolicy,
+    rel_path: &str,
+) -> Result<WorktreeSource> {
+    let full = worktree_root.join(rel_path);
+    for ancestor in Path::new(rel_path).ancestors().skip(1) {
+        let linked = !ancestor.as_os_str().is_empty()
+            && fs::symlink_metadata(worktree_root.join(ancestor))
+                .is_ok_and(|meta| meta.file_type().is_symlink());
+        if linked {
+            return Ok(WorktreeSource::Gone);
+        }
+    }
+    match fs::symlink_metadata(&full) {
         Err(err)
             if matches!(
                 err.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(false);
+            return Ok(WorktreeSource::Gone);
         }
         Err(err) => {
             return Err(err).with_context(|| format!("cannot stat {}", full.display()));
         }
         Ok(_) => {}
     }
-    match devmap_extract::candidate_kind(worktree_root, full) {
-        devmap_extract::CandidateKind::File { .. } => Ok(true),
-        devmap_extract::CandidateKind::Absent
+    Ok(match devmap_extract::candidate_kind(worktree_root, &full) {
+        devmap_extract::CandidateKind::File { .. } => WorktreeSource::File,
+        devmap_extract::CandidateKind::Refused(reason)
+            if policy.evaluate(rel_path).is_indexable()
+                || fs::metadata(&full).is_ok_and(|target| target.is_dir()) =>
+        {
+            WorktreeSource::Refused(reason.to_string())
+        }
+        devmap_extract::CandidateKind::Refused(_)
+        | devmap_extract::CandidateKind::Absent
         | devmap_extract::CandidateKind::Directory
         | devmap_extract::CandidateKind::LinkedDirectory
-        | devmap_extract::CandidateKind::Other
-        | devmap_extract::CandidateKind::Refused(_) => Ok(false),
+        | devmap_extract::CandidateKind::Other => WorktreeSource::Gone,
         devmap_extract::CandidateKind::Undecidable(reason) => {
             bail!("cannot stat {}: {reason}", full.display())
         }
-    }
+    })
 }
 
 /// Whether `c` is a combining diacritical mark stripped inside tokens by
@@ -6812,6 +7021,9 @@ struct GoBaseImportHints {
     exact: BTreeMap<String, String>,
     /// `(import path prefix, directory)`; an empty directory is the root.
     prefixes: Vec<(String, String)>,
+    /// Import paths that tie for a directory the base resolved and that no
+    /// other rule of [`resolve_go_import_dir`] links to it: left unresolved.
+    tied: BTreeSet<String>,
 }
 
 /// `spec` without its last segment, when that is a domain-qualified prefix.
@@ -6825,24 +7037,48 @@ fn go_domain_prefix(spec: &str) -> Option<&str> {
 /// with the directories its `Imports` edges reached there (`base_dirs`).
 ///
 /// The edges do not record which path produced them, so a directory goes to
-/// the path sharing the most trailing segments with it. When several tie, the
-/// ones under a domain-qualified prefix win: `text/util` does not claim what
-/// `example.com/app/util` resolved to.
+/// the path sharing the most trailing segments with it, unless that path has a
+/// closer directory of its own. When several tie, the ones under a
+/// domain-qualified prefix win: `text/util` does not claim what
+/// `example.com/app/util` resolved to. Paths that still tie, and a path tied
+/// between two directories, are paired with nothing: a guess is a false edge.
+/// A module prefix another pair proves still decides between them, in
+/// [`resolve_go_import_dir`].
 fn go_base_import_hints(base_specs: &[&str], base_dirs: &BTreeSet<String>) -> GoBaseImportHints {
     let mut hints = GoBaseImportHints::default();
-    for dir in base_dirs {
-        let best = base_specs
+    let closest = |spec: &str| {
+        base_dirs
             .iter()
+            .map(|dir| shared_trailing_segments(spec, dir))
+            .max()
+            .unwrap_or(0)
+    };
+    let specs: BTreeMap<&str, usize> = base_specs
+        .iter()
+        .filter(|spec| spec.contains('/'))
+        .map(|&spec| (spec, closest(spec)))
+        .collect();
+    // A directory of two or more segments that ends the path is linked by the
+    // suffix rule, in a full build as in the lane: not left unresolved.
+    let tie = |tied: &mut BTreeSet<String>, spec: &str, dir: &str| {
+        if !(dir.contains('/') && spec.ends_with(&format!("/{dir}"))) {
+            tied.insert(spec.to_string());
+        }
+    };
+    let mut claims: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for dir in base_dirs {
+        let best = specs
+            .keys()
             .map(|spec| shared_trailing_segments(spec, dir))
             .max()
             .unwrap_or(0);
         if best == 0 {
             continue;
         }
-        let mut claimants: Vec<&str> = base_specs
+        let mut claimants: Vec<&str> = specs
             .iter()
-            .copied()
-            .filter(|spec| spec.contains('/') && shared_trailing_segments(spec, dir) == best)
+            .filter(|&(spec, &own)| own == best && shared_trailing_segments(spec, dir) == best)
+            .map(|(&spec, _)| spec)
             .collect();
         if claimants
             .iter()
@@ -6850,20 +7086,27 @@ fn go_base_import_hints(base_specs: &[&str], base_dirs: &BTreeSet<String>) -> Go
         {
             claimants.retain(|spec| go_domain_prefix(spec).is_some());
         }
-        for spec in claimants {
-            // Another directory may match this path better; keep the best.
-            let better = hints.exact.get(spec).is_none_or(|current| {
-                let current_shared = shared_trailing_segments(spec, current);
-                current_shared < best || (current_shared == best && dir < current)
-            });
-            if better {
-                hints.exact.insert(spec.to_string(), dir.clone());
-            }
-            if let Some(prefix) = go_domain_prefix(spec) {
-                let pair = (prefix.to_string(), parent_dir_str(dir).to_string());
-                if !hints.prefixes.contains(&pair) {
-                    hints.prefixes.push(pair);
+        match claimants.as_slice() {
+            [only] => claims.entry(only).or_default().push(dir),
+            several => {
+                for spec in several {
+                    tie(&mut hints.tied, spec, dir);
                 }
+            }
+        }
+    }
+    for (spec, dirs) in claims {
+        let [dir] = dirs.as_slice() else {
+            for dir in dirs {
+                tie(&mut hints.tied, spec, dir);
+            }
+            continue;
+        };
+        hints.exact.insert(spec.to_string(), dir.to_string());
+        if let Some(prefix) = go_domain_prefix(spec) {
+            let pair = (prefix.to_string(), parent_dir_str(dir).to_string());
+            if !hints.prefixes.contains(&pair) {
+                hints.prefixes.push(pair);
             }
         }
     }
