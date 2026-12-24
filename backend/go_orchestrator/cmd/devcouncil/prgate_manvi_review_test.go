@@ -16,9 +16,11 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 func TestRunManviReviewActionInvokesRefreshDevMapIndexAndBoundsOutput(t *testing.T) {
+	testsupport.RequireShellFakes(t)
 	tmp := t.TempDir()
 	argsFile := filepath.Join(tmp, "args.txt")
 	envFile := filepath.Join(tmp, "env.txt")
@@ -102,6 +104,7 @@ JSON
 }
 
 func TestRunManviReviewActionRejectsOversizedOutput(t *testing.T) {
+	testsupport.RequireShellFakes(t)
 	tmp := t.TempDir()
 	fakeManvi := filepath.Join(tmp, "manvi")
 	// Emit slightly over MaxReviewArtifactBytes (2 MiB).
@@ -456,6 +459,7 @@ JSON
 }
 
 func TestRunManviReviewActionStripsGitHubTokensFromEnv(t *testing.T) {
+	testsupport.RequireShellFakes(t)
 	t.Setenv("GITHUB_TOKEN", "ghs_secret_github_token_12345")
 	t.Setenv("GH_TOKEN", "ghp_secret_gh_token_67890")
 

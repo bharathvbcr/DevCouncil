@@ -39,6 +39,7 @@ func hasGapForFile(gaps []verify.Gap, gapType, file string) bool {
 // orphans arrays.
 func syntheticDCVerify(t *testing.T, inScope, orphans []string) *dcverify.Client {
 	t.Helper()
+	testsupport.RequireShellFakes(t)
 	if inScope == nil {
 		inScope = []string{}
 	}

@@ -445,7 +445,8 @@ func TestResumeWorkflowCustomPathTopoSortAndStrictDecisions(t *testing.T) {
 
 	// Deliberately list steps out of dependency order:
 	// step-final depends on step-after-gate, which depends on gate-review, which depends on step-prep.
-	orderFile := filepath.Join(tmpDir, "order.log")
+	// Steps run under sh on every platform, and sh reads `\` as an escape.
+	orderFile := filepath.ToSlash(filepath.Join(tmpDir, "order.log"))
 	wfYAML := `
 name: custom-dag-pipeline
 steps:
