@@ -9,7 +9,6 @@
 mod build_git;
 
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -24,8 +23,20 @@ fn fake_git(tag: &str, body: &str) -> (PathBuf, PathBuf) {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("git");
-    std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A child writes the file. Were it open for writing here, a process another
+    // test forks at that moment would inherit the descriptor, and starting the
+    // script would fail with "text file busy" until that process execs.
+    let written = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+        ])
+        .arg(format!("#!/bin/sh\n{body}\n"))
+        .arg(&script)
+        .status()
+        .unwrap();
+    assert!(written.success(), "the fake git was not written");
     (dir, script)
 }
 
