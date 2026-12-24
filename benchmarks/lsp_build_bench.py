@@ -175,7 +175,17 @@ def score_edges_against_truth(
                 key = (row.caller, bare_name(sym))
                 accepted_by_caller_bare.setdefault(key, set()).add(sym)
 
+    # Every forbidden edge at any tier, and the HIGH ones among them: precision is
+    # over HIGH edges, so only those may count against it.
     false_positive_edges: set[tuple[str, str, str]] = set()
+    high_false_positives: set[tuple[str, str, str]] = set()
+
+    def charge(edge: EdgeRecord) -> None:
+        key = (edge.source, edge.target, edge.resolution)
+        false_positive_edges.add(key)
+        if edge.confidence >= HIGH_CONFIDENCE:
+            high_false_positives.add(key)
+
     for row in forbid_rows:
         caller_edges = by_caller.get(row.caller, [])
         forbidden_targets = {sym for alt in row.callee_alts for sym in alt}
@@ -183,19 +193,19 @@ def score_edges_against_truth(
         for e in caller_edges:
             if row.kind == "forbid":
                 if e.confidence >= HIGH_CONFIDENCE and e.target in forbidden_targets:
-                    false_positive_edges.add((e.source, e.target, e.resolution))
+                    charge(e)
             elif row.kind == "forbid_any_tier":
                 if _is_use_edge(e) and e.target in forbidden_targets:
-                    false_positive_edges.add((e.source, e.target, e.resolution))
+                    charge(e)
             elif row.kind == "external":
                 if _is_use_edge(e) and bare_name(e.target) in forbidden_bares:
-                    false_positive_edges.add((e.source, e.target, e.resolution))
+                    charge(e)
 
     for (caller, bname), accepted in accepted_by_caller_bare.items():
         for e in by_caller.get(caller, []):
             if _is_use_edge(e) and e.confidence >= HIGH_CONFIDENCE:
                 if bare_name(e.target) == bname and e.target not in accepted:
-                    false_positive_edges.add((e.source, e.target, e.resolution))
+                    charge(e)
 
     # Count judged HIGH use edges from labelled callers.
     labelled_callers = {r.caller for r in rows}
@@ -204,7 +214,7 @@ def score_edges_against_truth(
         for e in edges
         if e.source in labelled_callers and _is_use_edge(e) and e.confidence >= HIGH_CONFIDENCE
     ]
-    fp_high_count = len(false_positive_edges)
+    fp_high_count = len(high_false_positives)
     tp_high_count = max(0, len(judged_high_edges) - fp_high_count)
     precision = (
         tp_high_count / (tp_high_count + fp_high_count)
@@ -235,6 +245,7 @@ def score_edges_against_truth(
         "must_recall": must_found / len(must_rows) if must_rows else None,
         "judged_high_edges": len(judged_high_edges),
         "false_positives": fp_high_count,
+        "lower_tier_violations": len(false_positive_edges - high_false_positives),
         "precision": precision,
         "lsp_edges_total": len(lsp_edges),
         "lsp_edges_judged": len(lsp_judged),

@@ -1255,20 +1255,22 @@ pub(crate) fn finalize_project_manifests(
     rust_crates.sort_by(|left, right| left.dir.cmp(&right.dir));
     resolve_inherited_dependencies(&mut rust_crates, &rust_workspace_dependencies);
     package_manifests.sort_by(|left, right| left.0.cmp(&right.0));
-    read_ignored_members(
+    // A workspace may list a directory the policy excludes. The walk never
+    // looked there, so "names no package.json" would be a false gap; the
+    // exclusion itself is already in the discovery report.
+    let excluded = |dir: &str| policy.evaluate_dir(dir).is_some() && root.join(dir).is_dir();
+    let excluded_members = read_ignored_members(
         root,
-        policy,
+        excluded,
         &mut package_manifests,
         &mut examined,
         &mut refusals,
     );
-    // A workspace may list a directory the policy excludes. Neither the walk
-    // nor `read_ignored_members` looked there, so "names no package.json" would
-    // be a false gap; the exclusion itself is already in the discovery report.
-    let workspaces =
-        crate::workspaces::link_workspaces_excluding(&package_manifests, |directory| {
-            policy.evaluate_dir(directory).is_some() && root.join(directory).is_dir()
-        });
+    let workspaces = crate::workspaces::link_workspaces_excluding(
+        &package_manifests,
+        excluded,
+        &excluded_members,
+    );
     refusals.extend(
         workspaces
             .gaps
@@ -1330,15 +1332,20 @@ pub(crate) fn finalize_project_manifests(
 /// commits its own past the rule (zod does). npm and pnpm resolve members from
 /// the disk and never ask the ignore rules, so the workspace pattern is the
 /// evidence that the file counts. A member directory that is itself ignored
-/// stays out: the graph holds none of its sources. A `**` pattern is not
+/// stays out, and so does one inside a directory `excluded` names: the graph
+/// holds none of its sources. A `**` pattern is not
 /// expanded here, only matched against the manifests already read.
+///
+/// Returns the member directories left out because `excluded` names them, so a
+/// pattern that selects only those is not reported as selecting nothing.
 fn read_ignored_members(
     root: &Path,
-    policy: &crate::PathPolicy,
+    excluded: impl Fn(&str) -> bool,
     manifests: &mut Vec<(String, crate::workspaces::PackageManifest)>,
     examined: &mut BTreeSet<String>,
     refusals: &mut Vec<(String, DiscoverySkipReason)>,
-) {
+) -> BTreeSet<String> {
+    let mut excluded_members = BTreeSet::new();
     let mut candidates = BTreeSet::new();
     for (path, manifest) in manifests.iter() {
         let base = path.rsplit_once('/').map_or("", |(dir, _)| dir);
@@ -1351,10 +1358,8 @@ fn read_ignored_members(
         if examined.contains(&path) || !root.join(&path).is_file() {
             continue;
         }
-        // An ignore rule hiding the manifest is not the path policy excluding
-        // the directory: the walk pruned that subtree on purpose, and its
-        // sources are never indexed.
-        if policy.evaluate_dir(&dir).is_some() {
+        if excluded(&dir) {
+            excluded_members.insert(dir);
             continue;
         }
         let mut refuse = |reason: String| {
@@ -1379,6 +1384,7 @@ fn read_ignored_members(
         examined.insert(path);
     }
     manifests.sort_by(|left, right| left.0.cmp(&right.0));
+    excluded_members
 }
 
 fn join_rel(dir: &str, rel: &str) -> String {

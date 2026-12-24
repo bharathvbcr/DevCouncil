@@ -249,9 +249,16 @@ use super::*;
 /// A TypeScript chain looks a method up on the file that declares its type, a
 /// Swift array reaches the tree's array extensions and `Type.member` its type,
 /// and an annotated Python `self.field` types its receiver.
-/// 43: both lines stamped 42 on different changes, so a store saved at 42 by
-/// either one lacks the other's; 43 is the two together.
-pub const RESOLUTION_REUSE_EPOCH: &str = "43";
+/// 43: manifest discovery no longer enters the directories source discovery
+/// excludes (`testdata/`, `vendor/`, …), so contracts, modules, workspace
+/// binaries and asset bundles declared there stop feeding resolution. Nothing
+/// else in a stored generation changes with them, so stored contract nodes,
+/// their edges and Go package bindings are stale.
+///
+/// 44: a Rust type name belongs to the crate that wrote it, so bindings that
+/// crossed crates to a namesake are gone, and a Go file's surface digest no
+/// longer covers byte positions, so digests and models saved at 43 differ.
+pub const RESOLUTION_REUSE_EPOCH: &str = "44";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

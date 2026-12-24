@@ -8030,6 +8030,74 @@ mod redaction_tests {
     }
 
     #[test]
+    fn strict_egress_withholds_whole_headers_past_escapes_backslashes_and_inner_quotes() {
+        let cases = [
+            (
+                "cookie after a literal CRLF",
+                fixture("{\"raw\":\"GET / HTTP/1.1\\r\\nCoo¦kie: sid=abc123\"}"),
+                "abc123",
+            ),
+            (
+                "authorization after a literal CRLF",
+                fixture("GET / HTTP/1.1\\r\\nAuthori¦zation: Opaque abcdef123456"),
+                "abcdef123456",
+            ),
+            (
+                "cookie holding JSON",
+                fixture("Coo¦kie: prefs={\"theme\":\"dark\"}; sid=abc123"),
+                "abc123",
+            ),
+            (
+                "authorization holding a quote",
+                fixture("Authori¦zation: Opaque abc'def456"),
+                "def456",
+            ),
+            (
+                "quote inside a header in the other quote",
+                fixture("curl -H \"Authori¦zation: Opaque abc'def456\" https://example.test/x"),
+                "def456",
+            ),
+            (
+                "double quote inside a single-quoted header",
+                fixture("curl -H 'Authori¦zation: Opaque abc\"def456' https://example.test/x"),
+                "def456",
+            ),
+            (
+                "backslash in an authorization value",
+                fixture("Authori¦zation: Custom CORP\\alice:hunter2"),
+                "hunter2",
+            ),
+            (
+                "backslash in a cookie",
+                fixture("Coo¦kie: a=x\\073sid=abc123"),
+                "abc123",
+            ),
+        ];
+        for (label, input, needle) in cases {
+            let out = assert_strict_withholds(label, input, needle);
+            if input.contains("https://example.test/x") {
+                assert!(
+                    out.ends_with(" https://example.test/x"),
+                    "{label}: redacted too far: {out:?}"
+                );
+            }
+        }
+        // A type and a map entry that names a variable are code, not headers.
+        for line in [
+            fixture("fn check(authori¦zation: Option<String>, user: u64) -> bool {"),
+            fixture("function f(authori¦zation: string, id: number) {"),
+            fixture("fn f(authori¦zation: &str) { todo!() }"),
+            fixture("headers = {\"Authori¦zation\": token }"),
+        ] {
+            assert_eq!(
+                redact_secrets_with_mode(line, STRICT),
+                line,
+                "strict changed {line:?}"
+            );
+        }
+    }
+
+    #[test]
     fn strict_egress_redacts_unclosed_quoted_values_to_end_of_line() {
         let cases = [
             (

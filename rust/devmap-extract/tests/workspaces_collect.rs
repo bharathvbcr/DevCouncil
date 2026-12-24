@@ -125,9 +125,13 @@ fn a_workspace_pattern_inside_an_excluded_directory_is_not_a_gap() {
     let dir = tree(&[
         (
             "package.json",
-            r#"{"workspaces":["packages/*","./testdata/apps/*","testdata/gone/*"]}"#,
+            r#"{"workspaces":["packages/*","./testdata/apps/*","testdata/gone/*","examples/*/testdata","examples/*/gone"]}"#,
         ),
         ("packages/ui/package.json", r#"{"name":"@acme/ui"}"#),
+        (
+            "examples/one/testdata/package.json",
+            r#"{"name":"@acme/one"}"#,
+        ),
         (
             "testdata/apps/fixture/package.json",
             r#"{"name":"@acme/fixture"}"#,
@@ -141,8 +145,9 @@ fn a_workspace_pattern_inside_an_excluded_directory_is_not_a_gap() {
         .collect();
     assert_eq!(names, ["@acme/ui"]);
     let why = reasons(&manifests, "package.json");
-    assert_eq!(why.len(), 1, "{:?}", manifests.refusals);
-    assert!(why[0].contains("testdata/gone/*"), "{why:?}");
+    assert_eq!(why.len(), 2, "{:?}", manifests.refusals);
+    assert!(why[0].contains("examples/*/gone"), "{why:?}");
+    assert!(why[1].contains("testdata/gone/*"), "{why:?}");
 }
 
 #[test]

@@ -754,6 +754,56 @@ fn is_header_word_boundary(bytes: &[u8], pos: usize) -> bool {
     pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_')
 }
 
+/// [`is_header_word_boundary`] for a line that may be an escaped string: in
+/// `\\r\\nCookie: …` written out with backslashes, the `n` before the name
+/// belongs to the escape and not to a longer word.
+fn is_strict_header_boundary(bytes: &[u8], pos: usize) -> bool {
+    if is_header_word_boundary(bytes, pos) {
+        return true;
+    }
+    matches!(bytes[pos - 1], b'n' | b'r' | b't') && pos >= 2 && bytes[pos - 2] == b'\\'
+}
+
+/// Where the quote that encloses a bare header closes, given which of `"` and
+/// `'` were `open` before the header's name.
+///
+/// A quote that was not open encloses nothing: in
+/// `Cookie: prefs={"theme":"dark"}; sid=…` it is part of the value, and ending
+/// there would leave the rest of the header standing.
+fn enclosing_quote_end(text: &str, at: usize, open: [bool; 3]) -> Option<usize> {
+    let quote = match open {
+        [true, ..] => b'"',
+        [_, true, _] => b'\'',
+        _ => return None,
+    };
+    let bytes = text.as_bytes();
+    let mut i = at;
+    while i < bytes.len() {
+        if let Some(next) = skip_quoted_param_value(text, at, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'\\' => i += 2,
+            b if b == quote => return (i > at).then_some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// [`header_bare_body_end`] for the strict scanners, which withhold the whole
+/// value: a backslash inside it (`CORP\\user:…`) does not end it. One that
+/// ends the line is a shell continuation and stays.
+fn strict_bare_body_end(line: &str, start: usize) -> usize {
+    match header_bare_body_end(line, start, line.len()) {
+        Some(end) if line[end..].trim_end() == "\\" => end,
+        Some(end) if end < line.len() => line.len(),
+        Some(end) => end,
+        None => line.len(),
+    }
+}
+
 /// Whether `value` is one redaction marker and nothing else: `<redacted>`,
 /// or a `… (N chars)` with at most a kept prefix glued to it.
 ///
@@ -813,15 +863,43 @@ fn header_separator_is_equals(line: &str, val_start: usize) -> bool {
 ///
 /// Narrower than [`crate::annotates_a_type`], which also takes a capitalised
 /// word before `{` for a type: `Authorization: Opaque {{key}}` is a header.
-/// Here the type must be all there is, or be followed by `=`.
+/// Here the type must be all there is, or be followed by `=`, unless it can
+/// only be a type: `authorization: Option<String>, user: u64)`.
 fn header_annotates_a_type(line: &str, val_start: usize) -> bool {
+    /// Longest type read, so a line of comma-joined fields is not rescanned
+    /// to its end at every one of them.
+    const MAX_TYPE_LEN: usize = 128;
     let head = line[..val_start].trim_end();
-    if !head.ends_with(':') || !crate::annotates_a_type(line, head.len() - 1) {
+    if !head.ends_with(':') {
         return false;
     }
-    let mut parts = line[val_start..].split_whitespace();
-    parts.next();
-    matches!(parts.next(), None | Some("="))
+    let rest = &line[val_start..];
+    let len = rest
+        .bytes()
+        .take(MAX_TYPE_LEN + 1)
+        .take_while(|b| b.is_ascii_alphanumeric() || b"_:<>&[]*".contains(b))
+        .count();
+    if len == 0 || len > MAX_TYPE_LEN {
+        return false;
+    }
+    let after = rest[len..].trim_start();
+    if after.starts_with([',', ')', ';', '{']) && is_unmistakable_type(&rest[..len]) {
+        return true;
+    }
+    crate::annotates_a_type(line, head.len() - 1)
+        && (after.starts_with('=') || after.is_empty() || after[1..].trim_start().is_empty())
+}
+
+/// A primitive string-like type, or a generic one, which no header value is.
+fn is_unmistakable_type(ty: &str) -> bool {
+    let base = ty.trim_start_matches(['&', '*', '[', ']']);
+    let base = base.strip_suffix("[]").unwrap_or(base);
+    matches!(
+        base,
+        "str" | "string" | "String" | "byte" | "bytes" | "any" | "unknown" | "bool" | "boolean"
+    ) || (base.starts_with(|c: char| c.is_ascii_alphabetic())
+        && base.contains('<')
+        && base.ends_with('>'))
 }
 
 /// Where the value of a quoted header name starts when it is the first string
@@ -921,13 +999,15 @@ pub(crate) fn strict_authorization_header_spans(line: &str) -> Vec<std::ops::Ran
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
     let mut cursor = 0usize;
+    let mut quotes = crate::OpenQuotes::default();
 
     while let Some(found) = find_ignore_ascii_case(line, cursor, "authorization") {
         let name_end = found + "authorization".len();
-        if !is_header_word_boundary(bytes, found) {
+        if !is_strict_header_boundary(bytes, found) {
             cursor = name_end;
             continue;
         }
+        let open = quotes.before(line, found);
         if let Some((value, next)) = escaped_json_header_value(line, name_end) {
             if strict_withholds_auth(&line[value.clone()]) {
                 spans.push(value);
@@ -981,16 +1061,20 @@ pub(crate) fn strict_authorization_header_spans(line: &str) -> Vec<std::ops::Ran
         let scheme = match_auth_scheme(line, val_start);
         let raw_start = scheme.map_or(val_start, |(_, after)| after);
 
+        // `{"Authorization": token }`: the entry closes right after a variable
+        // that shares a scheme's name, so there is no value.
+        if name_quoted && scheme.is_some() && line[raw_start..].starts_with([',', '}', ']', ')']) {
+            cursor = name_end;
+            continue;
+        }
+
         // Forms 2 and 3: the value ends at a quote that encloses the header.
         if !name_quoted {
-            let embedded_end = header_embedded_double_quote_end(line, raw_start)
-                .map(|quote| (quote, quote + 1))
-                .or_else(|| header_embedded_quote_end(line, raw_start));
-            if let Some((raw_end, next)) = embedded_end {
+            if let Some(raw_end) = enclosing_quote_end(line, raw_start, open) {
                 if strict_withholds_auth(&line[raw_start..raw_end]) {
                     spans.push(raw_start..raw_end);
                 }
-                cursor = next.max(name_end);
+                cursor = (raw_end + 1).max(name_end);
                 continue;
             }
         } else if scheme.is_none() {
@@ -1010,11 +1094,10 @@ pub(crate) fn strict_authorization_header_spans(line: &str) -> Vec<std::ops::Ran
 
         // Form 4: bare to EOL; an unbalanced quote inside it does not end it.
         let line_end = line.len();
+        let body_end = strict_bare_body_end(line, raw_start);
         let raw_end = match header_bare_body_end(line, raw_start, line_end) {
-            Some(body_end) => match find_trailing_url(&line[raw_start..body_end]) {
-                Some(url_at) => raw_start + url_at,
-                None => body_end,
-            },
+            Some(_) => find_trailing_url(&line[raw_start..body_end])
+                .map_or(body_end, |url_at| raw_start + url_at),
             None => line_end,
         };
         if strict_withholds_auth(&line[raw_start..raw_end]) {
@@ -1036,6 +1119,7 @@ pub(crate) fn strict_cookie_header_spans(line: &str) -> Vec<std::ops::Range<usiz
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
     let mut cursor = 0usize;
+    let mut quotes = crate::OpenQuotes::default();
 
     while let Some(found) = find_ignore_ascii_case(line, cursor, "cookie") {
         let name_end = found + "cookie".len();
@@ -1044,10 +1128,11 @@ pub(crate) fn strict_cookie_header_spans(line: &str) -> Vec<std::ops::Range<usiz
         } else {
             found
         };
-        if !is_header_word_boundary(bytes, name_start) {
+        if !is_strict_header_boundary(bytes, name_start) {
             cursor = name_end;
             continue;
         }
+        let open = quotes.before(line, name_start);
         if let Some((value, next)) = escaped_json_header_value(line, name_end) {
             if strict_withholds_cookie(&line[value.clone()]) {
                 spans.push(value);
@@ -1091,14 +1176,11 @@ pub(crate) fn strict_cookie_header_spans(line: &str) -> Vec<std::ops::Range<usiz
 
         // Forms 2 and 3: the value ends at a quote that encloses the header.
         if !name_quoted {
-            let embedded_end = header_embedded_double_quote_end(line, val_start)
-                .map(|quote| (quote, quote + 1))
-                .or_else(|| header_embedded_quote_end(line, val_start));
-            if let Some((raw_end, next)) = embedded_end {
+            if let Some(raw_end) = enclosing_quote_end(line, val_start, open) {
                 if strict_withholds_cookie(&line[val_start..raw_end]) {
                     spans.push(val_start..raw_end);
                 }
-                cursor = next.max(name_end);
+                cursor = (raw_end + 1).max(name_end);
                 continue;
             }
         } else {
@@ -1118,7 +1200,7 @@ pub(crate) fn strict_cookie_header_spans(line: &str) -> Vec<std::ops::Range<usiz
 
         // Form 4: bare to EOL; an unbalanced quote inside it does not end it.
         let line_end = line.len();
-        let raw_end = header_bare_body_end(line, val_start, line_end).unwrap_or(line_end);
+        let raw_end = strict_bare_body_end(line, val_start);
         if strict_withholds_cookie(&line[val_start..raw_end]) {
             spans.push(val_start..raw_end);
         }

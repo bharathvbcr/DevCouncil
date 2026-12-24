@@ -281,9 +281,11 @@ func postWebhook(handler http.Handler, body []byte, sig, deliveryID, eventType s
 	return rec
 }
 
+// waitIdle returns as soon as srv is idle. The limit only ends a hang; it is no
+// speed check, so it leaves room for the race detector on a busy machine.
 func waitIdle(t *testing.T, srv *Server) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	if err := srv.WaitIdle(ctx); err != nil {
 		t.Fatalf("WaitIdle timed out: %v", err)
