@@ -1425,6 +1425,13 @@ const (
 	defaultRebaseDevMapCheckTimeout = 15 * time.Second
 )
 
+// baseDriftRange is a base-branch tree range that must be proven disjoint from
+// a PR before its cached verdict is reused. files lists the paths it changes.
+type baseDriftRange struct {
+	from, to string
+	files    []string
+}
+
 func (r *CLIRunner) tryPatchIDVerdictReuse(
 	ctx context.Context,
 	checkout *ephemeralCheckout,
@@ -1456,6 +1463,13 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 		return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 	}
 
+	// Without the merge-base the cached run was evaluated against, fork-point
+	// drift cannot be checked.
+	cachedMergeBase := cached.PRGate.MergeBaseSHA
+	if !gitrev.IsSHA40(cachedMergeBase) {
+		return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
+	}
+
 	targetFiles, err := gitDiffChangedPathsStrict(ctx, checkout.repoDir, checkout.noAuthGitEnv, targetBase, req.HeadSHA)
 	if err != nil || len(targetFiles) == 0 {
 		return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
@@ -1464,38 +1478,65 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 		return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 	}
 
-	// Verify cross-BaseSHA drift when cached.BaseSHA != req.BaseSHA.
+	// Verify every base-branch edit the cached verdict has not accounted for.
+	// Two tree ranges matter:
+	//
+	//   - cached.BaseSHA..req.BaseSHA: the base branch moved since the cached run.
+	//   - cached merge-base..targetBase: the PR's fork point moved. The cached
+	//     run evaluated a head tree that did not contain these commits, even when
+	//     they were already on the base branch at the time, so a PR that was
+	//     behind its base and is then rebased needs them checked too.
+	//
 	// Fail closed on git diff errors, paths rejected by gitrev.CheckRepoPath,
 	// policy/CI/build/dependency manifest edits, overlap with changed or impacted
 	// files, missing/incomplete DevMap base snapshots, unindexed base-diff files,
 	// or any DevMap dependency edge connecting base-diff files to the PR's
 	// changed/impacted scope or symbols.
-	if !strings.EqualFold(cached.BaseSHA, req.BaseSHA) {
-		baseDiffFiles, diffErr := gitDiffChangedPathsStrict(ctx, checkout.repoDir, checkout.noAuthGitEnv, cached.BaseSHA, req.BaseSHA)
+	driftRanges := []baseDriftRange{{from: cached.BaseSHA, to: req.BaseSHA}}
+	if cachedMergeBase != cached.BaseSHA || targetBase != req.BaseSHA {
+		driftRanges = append(driftRanges, baseDriftRange{from: cachedMergeBase, to: targetBase})
+	}
+	prScopeFiles := make([]string, 0, len(cached.ChangedFiles)+len(cached.ImpactedFiles)+len(cached.PRGate.Blast.AffectedTests))
+	prScopeFiles = append(prScopeFiles, cached.ChangedFiles...)
+	prScopeFiles = append(prScopeFiles, cached.ImpactedFiles...)
+	for _, t := range cached.PRGate.Blast.AffectedTests {
+		if p := normalizeRepoPath(t); p != "" {
+			prScopeFiles = append(prScopeFiles, p)
+		}
+	}
+	prScopeFiles = dedupAndSortStrings(prScopeFiles)
+
+	// Run the cheap path checks on every range before any DevMap query.
+	for i := range driftRanges {
+		drift := &driftRanges[i]
+		if drift.from == drift.to {
+			continue
+		}
+		files, diffErr := gitDiffChangedPathsStrict(ctx, checkout.repoDir, checkout.noAuthGitEnv, drift.from, drift.to)
 		if diffErr != nil {
 			return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 		}
-		if len(baseDiffFiles) > 0 {
-			for _, p := range baseDiffFiles {
-				if isRebaseInvalidatingBasePath(p) {
-					return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
-				}
-			}
-			prScopeFiles := make([]string, 0, len(cached.ChangedFiles)+len(cached.ImpactedFiles)+len(cached.PRGate.Blast.AffectedTests))
-			prScopeFiles = append(prScopeFiles, cached.ChangedFiles...)
-			prScopeFiles = append(prScopeFiles, cached.ImpactedFiles...)
-			for _, t := range cached.PRGate.Blast.AffectedTests {
-				if p := normalizeRepoPath(t); p != "" {
-					prScopeFiles = append(prScopeFiles, p)
-				}
-			}
-			prScopeFiles = dedupAndSortStrings(prScopeFiles)
-			if hasStringIntersection(prScopeFiles, baseDiffFiles) {
+		// The DevMap check reads the graph at req.BaseSHA, so it cannot vouch for
+		// a range that ends at any other tree.
+		if len(files) > 0 && drift.to != req.BaseSHA {
+			return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
+		}
+		for _, p := range files {
+			if isRebaseInvalidatingBasePath(p) {
 				return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 			}
-			if !r.verifyBaseDriftDisjointWithDevMap(ctx, checkout, req, cached.BaseSHA, baseDiffFiles, prScopeFiles, cached.TouchedSymbols) {
-				return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
-			}
+		}
+		if hasStringIntersection(prScopeFiles, files) {
+			return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
+		}
+		drift.files = files
+	}
+	for _, drift := range driftRanges {
+		if len(drift.files) == 0 {
+			continue
+		}
+		if !r.verifyBaseDriftDisjointWithDevMap(ctx, checkout, req, drift.from, drift.files, prScopeFiles, cached.TouchedSymbols) {
+			return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 		}
 	}
 
@@ -1513,11 +1554,14 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 	return prGate, verifyRep, cached, true
 }
 
+// verifyBaseDriftDisjointWithDevMap reports whether the DevMap graph at
+// req.BaseSHA proves that baseDiffFiles, the paths changed in
+// driftFromSHA..req.BaseSHA, have no dependency edge to the PR's scope.
 func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 	ctx context.Context,
 	checkout *ephemeralCheckout,
 	req RunRequest,
-	cachedBaseSHA string,
+	driftFromSHA string,
 	baseDiffFiles []string,
 	prScopeFiles []string,
 	prTouchedSymbols []string,
@@ -1531,7 +1575,7 @@ func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 	if r.SnapshotCache == nil || strings.TrimSpace(r.DevMapBin) == "" || checkout == nil || strings.TrimSpace(checkout.workDir) == "" || strings.TrimSpace(checkout.repoDir) == "" {
 		return false
 	}
-	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(cachedBaseSHA) {
+	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(driftFromSHA) {
 		return false
 	}
 
@@ -1604,8 +1648,8 @@ func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 	}
 
 	// Verify completeness, indexing coverage, and inbound callers of all
-	// base-branch changes in cachedBaseSHA..req.BaseSHA.
-	baseBlast, blastErr := client.Blast(checkCtx, cachedBaseSHA)
+	// base-branch changes in driftFromSHA..req.BaseSHA.
+	baseBlast, blastErr := client.Blast(checkCtx, driftFromSHA)
 	if blastErr != nil || !isBaseBlastDisjointFromPR(baseBlast, req.BaseSHA, baseDiffFiles, prFileSet, prSymbolSet) {
 		return false
 	}
@@ -1643,7 +1687,7 @@ func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 	return true
 }
 
-// isBaseBlastDisjointFromPR validates a `devmap blast --since <cachedBaseSHA>`
+// isBaseBlastDisjointFromPR validates a `devmap blast --since <driftFromSHA>`
 // result for rebase verdict reuse, failing closed whenever the blast is
 // incomplete, has any Unavailable or Unattributed entries, misses any
 // base-diff file, or intersects the cached PR file/symbol footprint.
@@ -1827,9 +1871,8 @@ func normalizeRepoPath(p string) string {
 }
 
 // isRebaseInvalidatingBasePath reports whether a file modified on the base
-// branch between cached.BaseSHA and req.BaseSHA is a policy, CI, build,
-// bootstrap, or dependency manifest file that must always invalidate rebase
-// verdict reuse.
+// branch within a checked drift range is a policy, CI, build, bootstrap, or
+// dependency manifest file that must always invalidate rebase verdict reuse.
 func isRebaseInvalidatingBasePath(p string) bool {
 	if verify.IsSensitivePRPath(p) || verify.IsDependencyManifestPath(p) || verify.IsRunnerBootstrapPath(p) {
 		return true

@@ -117,6 +117,39 @@ fn a_package_json_without_workspaces_maps_nothing_and_is_no_gap() {
     assert!(manifests.refusals.is_empty(), "{:?}", manifests.refusals);
 }
 
+/// The manifest walk never enters a policy-excluded directory, so a workspace
+/// that lists one links nothing there — and must not be charged with a broken
+/// pattern for it. A pattern beside it that really names nothing still is.
+#[test]
+fn a_workspace_pattern_inside_an_excluded_directory_is_not_a_gap() {
+    let dir = tree(&[
+        (
+            "package.json",
+            r#"{"workspaces":["packages/*","./testdata/apps/*","testdata/gone/*","examples/*/testdata","examples/*/gone"]}"#,
+        ),
+        ("packages/ui/package.json", r#"{"name":"@acme/ui"}"#),
+        (
+            "examples/one/testdata/package.json",
+            r#"{"name":"@acme/one"}"#,
+        ),
+        (
+            "testdata/apps/fixture/package.json",
+            r#"{"name":"@acme/fixture"}"#,
+        ),
+    ]);
+    let manifests = collect_project_manifests(dir.path()).unwrap();
+    let names: Vec<&str> = manifests
+        .ts_workspaces
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
+    assert_eq!(names, ["@acme/ui"]);
+    let why = reasons(&manifests, "package.json");
+    assert_eq!(why.len(), 2, "{:?}", manifests.refusals);
+    assert!(why[0].contains("examples/*/gone"), "{why:?}");
+    assert!(why[1].contains("testdata/gone/*"), "{why:?}");
+}
+
 #[test]
 fn a_pnpm_workspace_file_links_members_without_a_workspaces_field() {
     let dir = tree(&[

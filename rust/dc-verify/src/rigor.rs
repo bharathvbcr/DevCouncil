@@ -2038,7 +2038,7 @@ pub fn scan_secrets(files: &[FileDiff]) -> Vec<Finding> {
 /// report verbatim while the secret gate beside it showed only `sk-ant-…`.
 fn safe_evidence(line: &str) -> String {
     let trimmed = line.trim();
-    match dc_redact::find_secret(trimmed) {
+    match dc_redact::find_secret_with_mode(trimmed, dc_redact::RedactionMode::StrictEgress) {
         Some(secret) => format!("<contains a {}; quoted text withheld>", secret.name),
         None => truncate(trimmed, 120),
     }

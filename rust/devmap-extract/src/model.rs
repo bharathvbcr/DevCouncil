@@ -1795,7 +1795,7 @@ impl<'a> CallIndex<'a> {
     }
 
     /// Where the innermost call `reference` names ends.
-    pub(crate) fn end_of(&self, reference: &ExtractedReference) -> Option<usize> {
+    pub fn end_of(&self, reference: &ExtractedReference) -> Option<usize> {
         self.around(reference)
             .map(|at| self.calls[at].span.end_byte)
             .min()

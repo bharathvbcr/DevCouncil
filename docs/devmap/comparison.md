@@ -363,7 +363,7 @@ The query row matters for anyone reading across reports: raw cross-report number
   population-level accuracy or noise-gated latency verdicts.
 - **The speed campaign is not an accuracy benchmark.** Population-level
   precision, recall and incomplete-walk rates are in the separate
-  [multi-repo accuracy benchmark](../../benchmarks/results/accuracy/20261221-multirepo/REPORT.md)
+  [multi-repo accuracy benchmark](../../benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/REPORT.md)
   (80 real breaking PRs and 40 `git bisect` regressions across 8 external repos
   at 3 repeats: `ripgrep`, `zap`, `zod`, `click`, `swift-argument-parser`,
   `kotlinpoet`, `lz4`, and `gson`). On that external corpus,

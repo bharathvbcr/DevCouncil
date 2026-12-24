@@ -1079,7 +1079,8 @@ fn visit_python_manifest(repo: &RepoReader, rel_str: &str, found: &std::sync::Mu
 /// One walk for every manifest kind, so a build pays for the tree once: this
 /// is already the second walk of it on the build path.
 pub fn collect_project_manifests(root: &Path) -> anyhow::Result<ProjectManifests> {
-    collect_project_manifests_with(root, None)
+    let policy = crate::PathPolicy::for_root(root);
+    collect_project_manifests_with(root, policy, None)
 }
 
 /// [`collect_project_manifests`] that stops between directory entries when
@@ -1088,25 +1089,51 @@ pub fn collect_project_manifests_cancellable(
     root: &Path,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<ProjectManifests> {
-    collect_project_manifests_with(root, Some(cancel))
+    let policy = crate::PathPolicy::for_root(root);
+    collect_project_manifests_with(root, policy, Some(cancel))
+}
+
+/// [`collect_project_manifests`] under a policy the caller has already built,
+/// so a pass that decided its sources with one does not list the git index a
+/// second time — and cannot decide its manifests by a different answer.
+pub fn collect_project_manifests_with_policy(
+    root: &Path,
+    policy: &crate::PathPolicy,
+) -> anyhow::Result<ProjectManifests> {
+    collect_project_manifests_with(root, policy.clone(), None)
 }
 
 fn collect_project_manifests_with(
     root: &Path,
+    policy: crate::PathPolicy,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<ProjectManifests> {
+    let policy = std::sync::Arc::new(policy);
+    let policy_filter = std::sync::Arc::clone(&policy);
     let walk_root = root.to_path_buf();
     let marker_errors = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
         String,
         String,
     >::new()));
     let marker_error_writer = std::sync::Arc::clone(&marker_errors);
-    // The same rule sources as discovery, from the same owner: a manifest the
-    // cold walk skips must not be read by this one, or a `.ignore`d `go.mod`
-    // would map modules for sources the graph never holds.
+    // The same rule sources and the same `PathPolicy` as discovery, from the
+    // same owners: a manifest the cold walk skips must not be read by this one,
+    // or a `.ignore`d `go.mod`, or a fixture package under `testdata/`, would
+    // map modules for sources the graph never holds. Nothing is recorded here
+    // for a pruned directory; the discovery report already names it.
     let walker = crate::walk_builder_with_filter(root, None, move |entry| {
         if entry.path() == walk_root || !entry.file_type().is_some_and(|kind| kind.is_dir()) {
             return true;
+        }
+        let excluded = entry
+            .path()
+            .strip_prefix(&walk_root)
+            .ok()
+            .and_then(Path::to_str)
+            .and_then(|relative| crate::repo_relative_key(relative).ok())
+            .is_some_and(|key| policy_filter.evaluate_dir(&key).is_some());
+        if excluded {
+            return false;
         }
         match crate::is_cache_directory(entry.path()) {
             Ok(tagged) => !tagged,
@@ -1185,11 +1212,12 @@ fn collect_project_manifests_with(
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let marker_errors = std::mem::take(&mut *crate::recover_lock(&marker_errors));
-    finalize_project_manifests(&repo, found, marker_errors)
+    finalize_project_manifests(&repo, &policy, found, marker_errors)
 }
 
 pub(crate) fn finalize_project_manifests(
     repo: &RepoReader,
+    policy: &crate::PathPolicy,
     found: Found,
     marker_errors: std::collections::BTreeMap<String, String>,
 ) -> anyhow::Result<ProjectManifests> {
@@ -1231,8 +1259,22 @@ pub(crate) fn finalize_project_manifests(
     rust_crates.sort_by(|left, right| left.dir.cmp(&right.dir));
     resolve_inherited_dependencies(&mut rust_crates, &rust_workspace_dependencies);
     package_manifests.sort_by(|left, right| left.0.cmp(&right.0));
-    read_ignored_members(repo, &mut package_manifests, &mut examined, &mut refusals);
-    let workspaces = crate::workspaces::link_workspaces(&package_manifests);
+    // A workspace may list a directory the policy excludes. The walk never
+    // looked there, so "names no package.json" would be a false gap; the
+    // exclusion itself is already in the discovery report.
+    let excluded = |dir: &str| policy.evaluate_dir(dir).is_some() && repo.root().join(dir).is_dir();
+    let excluded_members = read_ignored_members(
+        repo,
+        excluded,
+        &mut package_manifests,
+        &mut examined,
+        &mut refusals,
+    );
+    let workspaces = crate::workspaces::link_workspaces_excluding(
+        &package_manifests,
+        excluded,
+        &excluded_members,
+    );
     refusals.extend(
         workspaces
             .gaps
@@ -1294,15 +1336,21 @@ pub(crate) fn finalize_project_manifests(
 /// commits its own past the rule (zod does). npm and pnpm resolve members from
 /// the disk and never ask the ignore rules, so the workspace pattern is the
 /// evidence that the file counts. A member directory that is itself ignored
-/// stays out: the graph holds none of its sources. A `**` pattern is not
+/// stays out, and so does one inside a directory `excluded` names: the graph
+/// holds none of its sources. A `**` pattern is not
 /// expanded here, only matched against the manifests already read.
+///
+/// Returns the member directories left out because `excluded` names them, so a
+/// pattern that selects only those is not reported as selecting nothing.
 fn read_ignored_members(
     repo: &RepoReader,
+    excluded: impl Fn(&str) -> bool,
     manifests: &mut Vec<(String, crate::workspaces::PackageManifest)>,
     examined: &mut BTreeSet<String>,
     refusals: &mut Vec<(String, DiscoverySkipReason)>,
-) {
+) -> BTreeSet<String> {
     let root = repo.root();
+    let mut excluded_members = BTreeSet::new();
     let mut candidates = BTreeSet::new();
     for (path, manifest) in manifests.iter() {
         let base = path.rsplit_once('/').map_or("", |(dir, _)| dir);
@@ -1313,6 +1361,10 @@ fn read_ignored_members(
     for dir in candidates {
         let path = join_rel(&dir, "package.json");
         if examined.contains(&path) || !root.join(&path).is_file() {
+            continue;
+        }
+        if excluded(&dir) {
+            excluded_members.insert(dir);
             continue;
         }
         let mut refuse = |reason: String| {
@@ -1337,6 +1389,7 @@ fn read_ignored_members(
         examined.insert(path);
     }
     manifests.sort_by(|left, right| left.0.cmp(&right.0));
+    excluded_members
 }
 
 fn join_rel(dir: &str, rel: &str) -> String {

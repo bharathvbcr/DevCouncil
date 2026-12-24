@@ -331,7 +331,8 @@ jobs:
       - name: Full gate suite
         env:
           VERIFY_LATENCY_REPORT: latency-report.json
-        run: bash ./verify.sh
+        # --continue: a failed gate must not hide what the later steps find.
+        run: bash ./verify.sh --continue
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ always() }}
         with:

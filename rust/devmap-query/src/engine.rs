@@ -351,6 +351,27 @@ impl<'a> StoreQueryEngine<'a> {
         }
     }
 
+    /// Apply an `access_modes` filter to stored edges, reading each edge's mode
+    /// from its source file's extraction. The third value discloses a spent
+    /// file budget. See [`crate::access::hydrate_and_narrow`].
+    fn narrow_by_access(
+        &self,
+        edges: Vec<ResolvedEdge>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
+    ) -> anyhow::Result<(
+        Vec<ResolvedEdge>,
+        Option<crate::access::AccessAccounting>,
+        Option<String>,
+    )> {
+        crate::access::hydrate_and_narrow(
+            edges,
+            access_modes,
+            crate::access::DEFAULT_HYDRATION_FILE_BUDGET,
+            &self.cancel,
+            |path| self.latest_extraction_for_path(path),
+        )
+    }
+
     fn generation_edges_with_id(
         &self,
     ) -> anyhow::Result<Option<(u32, std::sync::Arc<GenerationEdges>)>> {
@@ -933,7 +954,8 @@ impl<'a> StoreQueryEngine<'a> {
                 .into_iter()
                 .map(stored_edge_to_resolved)
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            let (edges, mut access_accounting) = crate::access::narrow(edges, access_modes);
+            let (edges, mut access_accounting, hydration_note) =
+                self.narrow_by_access(edges, access_modes)?;
             let outbound_before_rung = edges.len();
             let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
             edges.sort_by(dependency_order);
@@ -967,7 +989,7 @@ impl<'a> StoreQueryEngine<'a> {
                 .as_ref()
                 .and_then(crate::access::unrecorded_reason);
             if let Some(accounting) = access_accounting.as_mut() {
-                accounting.truncated = response.truncated || coverage_gap.is_some();
+                accounting.truncated |= response.truncated || coverage_gap.is_some();
             }
             response.access_accounting = access_accounting;
             // Composed, not assigned: `budget_take` may already have set a reason
@@ -975,7 +997,7 @@ impl<'a> StoreQueryEngine<'a> {
             // every qualification the answer holds, not the last one written.
             response.walk_incomplete = devmap_analyze::combine_reasons(
                 devmap_analyze::combine_reasons(response.walk_incomplete.take(), coverage_gap),
-                unrecorded_note,
+                devmap_analyze::combine_reasons(unrecorded_note, hydration_note),
             );
             Ok(response)
         })
@@ -1073,7 +1095,8 @@ impl<'a> StoreQueryEngine<'a> {
             self.cancel.check_every(checked)?;
             edges.push(stored_edge_to_resolved(index.stored_edge(id))?);
         }
-        let (edges, mut access_accounting) = crate::access::narrow(edges, access_modes);
+        let (edges, mut access_accounting, hydration_note) =
+            self.narrow_by_access(edges, access_modes)?;
         let outbound_before_rung = edges.len();
         let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
         edges.sort_by(dependency_order);
@@ -1141,7 +1164,7 @@ impl<'a> StoreQueryEngine<'a> {
             .as_ref()
             .and_then(crate::access::unrecorded_reason);
         if let Some(accounting) = access_accounting.as_mut() {
-            accounting.truncated =
+            accounting.truncated |=
                 response.truncated || coverage_gap.is_some() || call_blind.reason().is_some();
         }
         response.access_accounting = access_accounting;
@@ -1155,7 +1178,7 @@ impl<'a> StoreQueryEngine<'a> {
         if let Some(caveat) = call_blind.honesty_caveat() {
             response.add_honesty_caveat(caveat);
         }
-        if let Some(note) = unrecorded_note {
+        for note in unrecorded_note.into_iter().chain(hydration_note) {
             response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
                 crate::honesty::HonestyCategory::CoverageGap,
                 None,
@@ -3188,9 +3211,12 @@ path, or `file::symbol` for both `from` and `to`"
             },
         );
         self.cancel.check()?;
-        let (mut traversed, mut access_accounting) =
-            indexed_traversed_edges(index, &walk, min_confidence, access_modes, &self.cancel)?;
+        let mut traversed = indexed_traversed_edges(index, &walk, min_confidence, &self.cancel)?;
         sort_traversed_edges_by_hop_depth(&mut traversed, &walk.node_depths, reverse);
+        // After the sort, so that a walk over more files than the hydration
+        // budget holds reads the nearest ones.
+        let (traversed, mut access_accounting, hydration_note) =
+            self.narrow_by_access(traversed, access_modes)?;
         let node_depths = compute_node_depths(&start, &traversed, reverse);
         // Before the budget, deliberately: a floor applied to the packed slice
         // would report a distribution of whatever happened to fit, and would
@@ -3255,7 +3281,7 @@ path, or `file::symbol` for both `from` and `to`"
                 honesty.push(caveat);
             }
         }
-        if let Some(note) = unrecorded_note {
+        for note in unrecorded_note.into_iter().chain(hydration_note) {
             honesty.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, note);
         }
         let incomplete = honesty.legacy_walk_incomplete();
@@ -3296,7 +3322,7 @@ path, or `file::symbol` for both `from` and `to`"
         let mut response = budget_take(stratified, req.token_budget, |_| EDGE_TOKENS);
         response.rungs = Some(rungs);
         if let Some(accounting) = access_accounting.as_mut() {
-            accounting.truncated = response.truncated || walk_stop_reason.is_some();
+            accounting.truncated |= response.truncated || walk_stop_reason.is_some();
         }
         response.access_accounting = access_accounting;
         // Two independent qualifications, composed rather than ranked.

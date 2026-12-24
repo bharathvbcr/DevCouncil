@@ -242,7 +242,17 @@ use super::*;
 /// A TypeScript chain looks a method up on the file that declares its type, a
 /// Swift array reaches the tree's array extensions and `Type.member` its type,
 /// and an annotated Python `self.field` types its receiver.
-pub const RESOLUTION_REUSE_EPOCH: &str = "42";
+/// 43: manifest discovery no longer enters the directories source discovery
+/// excludes (`testdata/`, `vendor/`, …), so contracts, modules, workspace
+/// binaries and asset bundles declared there stop feeding resolution. Nothing
+/// else in a stored generation changes with them, so stored contract nodes,
+/// their edges and Go package bindings are stale.
+/// 44: builds after an edit no longer store what a clean build would not. One
+/// that reassembled the graph lost every contract node, a dead verdict or an
+/// unreachable file that another file decides was carried over, and nothing
+/// else in a stored generation says so: an unchanged repository would keep
+/// them.
+pub const RESOLUTION_REUSE_EPOCH: &str = "44";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

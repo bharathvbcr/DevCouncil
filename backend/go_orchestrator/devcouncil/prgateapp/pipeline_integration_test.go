@@ -320,11 +320,7 @@ func TestServerProcessJobStage1ShortCircuitFailClosedAndSuppressesAutoFixIntent(
 		t.Fatalf("status = %d, want 202", rec.Code)
 	}
 
-	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := srv.WaitIdle(waitCtx); err != nil {
-		t.Fatalf("WaitIdle: %v", err)
-	}
+	waitIdle(t, srv)
 
 	completed := gh.allCompletedCheckRuns()
 	for _, name := range []string{CheckRunName, VerifyCheckRunName, DedupCheckRunName} {
