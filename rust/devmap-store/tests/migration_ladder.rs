@@ -35,11 +35,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use devmap_store::{Store, CURRENT_SCHEMA_VERSION};
+use devmap_store::{Store, CURRENT_SCHEMA_VERSION, SKIPPED_SCHEMA_VERSIONS};
 use rusqlite::Connection;
 
 #[path = "support/v27_shape.rs"]
 mod v27_shape;
+
+#[path = "support/v45_shape.rs"]
+mod v45_shape;
 
 fn tmp_dir(label: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -68,6 +71,17 @@ fn tmp_dir(label: &str) -> PathBuf {
 /// are structurally incapable of the divergence this file hunts.
 const OLDEST_REDUCIBLE: i32 = 5;
 
+/// Every schema an existing store can be at below the current one.
+fn older_schemas() -> impl DoubleEndedIterator<Item = i32> {
+    (OLDEST_REDUCIBLE..CURRENT_SCHEMA_VERSION)
+        .filter(|version| !SKIPPED_SCHEMA_VERSIONS.contains(version))
+}
+
+/// The schema the last rung starts from.
+fn previous_schema() -> i32 {
+    older_schemas().next_back().expect("the ladder has rungs")
+}
+
 /// A store at the current schema, carrying rows in every relation the ladder
 /// touches.
 ///
@@ -78,6 +92,7 @@ fn seed_current_store(db_path: &Path) {
     let store = Store::open(db_path).expect("a fresh store must open");
     drop(store);
     let conn = Connection::open(db_path).unwrap();
+    conn.execute_batch(v45_shape::PLANT_BY_V45_NAMES).unwrap();
     conn.execute_batch(
         r#"
         INSERT INTO paths (id, path) VALUES (1, 'a.py'), (2, 'twin.py'), (3, 'b.py');
@@ -189,6 +204,10 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // `Store::migrate_to_v47`: row text moved into dictionaries.
+        47 => v45_shape::REDUCE_V47_TO_V45,
+        // No release wrote 46: the rung above leaves the v45 shape already.
+        46 => "",
         // MIGRATION_V44_TO_V45: `ask_body_fts` virtual table.
         45 => "DROP TABLE IF EXISTS ask_body_fts;",
         // MIGRATION_V43_TO_V44: precomputed graph-intelligence summary tables.
@@ -573,7 +592,7 @@ fn row_census(conn: &Connection) -> BTreeMap<&'static str, i64> {
 fn every_rung_from_five_up_migrates_to_the_current_schema() {
     let dir = tmp_dir("ladder-open");
     let mut failures = Vec::new();
-    for target in OLDEST_REDUCIBLE..CURRENT_SCHEMA_VERSION {
+    for target in older_schemas() {
         let db_path = store_at_version(&dir, target);
         match Store::open(&db_path) {
             Ok(store) => {
@@ -618,8 +637,10 @@ fn a_store_missing_a_declared_index_two_rungs_down_heals_at_open() {
     seed_current_store(&db_path);
     {
         let conn = Connection::open(&db_path).unwrap();
-        reduce_one_rung(&conn, CURRENT_SCHEMA_VERSION);
-        reduce_one_rung(&conn, CURRENT_SCHEMA_VERSION - 1);
+        // Two rungs: 47 to 45 (46 is only a number), then 45 to 44.
+        for version in [47, 46, 45] {
+            reduce_one_rung(&conn, version);
+        }
         conn.execute_batch("DROP INDEX idx_file_payloads_cache_identity;")
             .unwrap();
     }
@@ -720,7 +741,7 @@ fn a_migrated_store_carries_the_same_schema_as_a_fresh_one() {
     );
 
     let mut failures = Vec::new();
-    for target in OLDEST_REDUCIBLE..CURRENT_SCHEMA_VERSION {
+    for target in older_schemas() {
         let db_path = store_at_version(&dir, target);
         let Ok(store) = Store::open(&db_path) else {
             // `every_rung_from_five_up_migrates_to_the_current_schema` owns the
@@ -792,7 +813,7 @@ fn migrating_from_any_rung_keeps_every_row() {
     drop(reference);
 
     let mut failures = Vec::new();
-    for target in OLDEST_REDUCIBLE..CURRENT_SCHEMA_VERSION {
+    for target in older_schemas() {
         let db_path = store_at_version(&dir, target);
         let Ok(store) = Store::open(&db_path) else {
             continue;
@@ -835,7 +856,7 @@ fn migrating_from_any_rung_keeps_every_row() {
 #[test]
 fn a_migrated_store_reopens_without_migrating_again() {
     let dir = tmp_dir("ladder-idempotent");
-    for target in OLDEST_REDUCIBLE..CURRENT_SCHEMA_VERSION {
+    for target in older_schemas() {
         let db_path = store_at_version(&dir, target);
         let first = Store::open(&db_path).unwrap_or_else(|error| {
             panic!("v{target} must open: {error}");
@@ -883,7 +904,7 @@ fn a_migrated_store_reopens_without_migrating_again() {
 /// *column* is gone. (A missing declared index used to be the fixture here;
 /// since the open path recreates those, it no longer fails the gate — see
 /// `a_store_missing_a_declared_index_two_rungs_down_heals_at_open`.) The rung
-/// the fixture starts on is `CURRENT_SCHEMA_VERSION - 1` and moves with the
+/// the fixture starts on is `previous_schema()` and moves with the
 /// end of the chain — validation runs once, at the last step, because
 /// `validate_schema` asserts the *current* schema and no earlier rung's shape
 /// satisfies it.
@@ -898,7 +919,7 @@ fn a_step_that_fails_its_gate_leaves_the_version_where_it_was() {
         conn.execute_batch(&format!(
             "ALTER TABLE generations DROP COLUMN repo_root;
              PRAGMA user_version = {};",
-            CURRENT_SCHEMA_VERSION - 1
+            previous_schema()
         ))
         .unwrap();
     }
@@ -919,7 +940,7 @@ fn a_step_that_fails_its_gate_leaves_the_version_where_it_was() {
         .unwrap();
     assert_eq!(
         version,
-        CURRENT_SCHEMA_VERSION - 1,
+        previous_schema(),
         "the step failed, so the store is still at the rung it started on; a \
          stamp that survived its own failed validation would make the next \
          open skip the chain and trust an unchecked shape"
@@ -1495,12 +1516,10 @@ fn migrating_the_ledger_preserves_every_column_and_not_only_the_count() {
         )
         .unwrap();
 
+        conn.execute_batch(v45_shape::PLANT_BY_V45_NAMES).unwrap();
         let intern = |text: &str| -> i64 {
-            conn.execute(
-                "INSERT OR IGNORE INTO unresolved_texts (text) VALUES (?1)",
-                [text],
-            )
-            .unwrap();
+            conn.execute("INSERT INTO unresolved_texts (text) VALUES (?1)", [text])
+                .unwrap();
             conn.query_row(
                 "SELECT id FROM unresolved_texts WHERE text = ?1",
                 [text],

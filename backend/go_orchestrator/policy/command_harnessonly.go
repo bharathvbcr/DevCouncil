@@ -115,6 +115,9 @@ var wrapperSpecs = map[string]wrapperSpec{
 
 // commandPeel is what stepping through a clause's wrappers found.
 type commandPeel struct {
+	// quoted is the index of the first wrapper stepped over whose name begins
+	// inside quotes, or -1.
+	quoted int
 	// at is the index of the command word, or -1. With unknown set it is the
 	// best guess readerBehindWrapper-style: the first later word naming a
 	// program a rung knows (over-refusing is safe, skipping is not).
@@ -268,10 +271,11 @@ afterOptions:
 }
 
 // peelCommand finds the command word of one clause: assignments,
-// redirections, reserved words and the wrappers of wrapperSpecs with their own
-// options are stepped over, and what the options mean is reported.
+// redirections, reserved words, zsh's prefixes and the wrappers of wrapperSpecs
+// with their own options are stepped over, and what the options mean is
+// reported.
 func peelCommand(words []shellWord) commandPeel {
-	p := commandPeel{at: -1}
+	p := commandPeel{at: -1, quoted: -1}
 	wrapped := false
 	for i := 0; i < len(words); i++ {
 		word := words[i]
@@ -282,14 +286,17 @@ func peelCommand(words []shellWord) commandPeel {
 			p.at = guessCommandWord(words, i+1)
 			return p
 		}
-		if word.quotedHead {
-			p.at = i
-			return p
-		}
-		if isAssignmentWord(word.text) || shellReservedPrefixes[word.text] {
+		// A word that begins inside quotes is no assignment, reserved word or
+		// redirection. It still names the program it spells, a wrapper included:
+		// `"env" rm x` and `\nice rm x` run rm.
+		if !word.quotedHead && (isAssignmentWord(word.text) || shellReservedPrefixes[word.text]) {
 			continue
 		}
-		if operand, isRedirect := redirectionPrefix(word.text); isRedirect {
+		if n := zshPrefix(words, i); n > 0 {
+			i += n - 1
+			continue
+		}
+		if operand, isRedirect := redirectionPrefix(word.text); isRedirect && !word.quotedHead {
 			if operand {
 				i++
 			}
@@ -302,6 +309,9 @@ func peelCommand(words []shellWord) commandPeel {
 					p.at = guessCommandWord(words, i+1)
 				}
 				return p
+			}
+			if word.quotedHead && p.quoted < 0 {
+				p.quoted = i
 			}
 			i = next - 1
 			wrapped = true
@@ -367,7 +377,17 @@ func harnessOnlyIn(text string, depth int) string {
 func harnessOnlyInCommand(words []shellWord, depth int) string {
 	commandPosition, wrapped := true, false
 	runner := false
+	prefixed := 0
 	for i, word := range words {
+		if i < prefixed {
+			continue
+		}
+		if commandPosition {
+			if n := zshPrefix(words, i); n > 0 {
+				prefixed = i + n
+				continue
+			}
+		}
 		base := strings.ToLower(path.Base(strings.ReplaceAll(strings.TrimLeft(word.text, "({"), `\`, "/")))
 		// Inside a quoted command line (depth > 0) the binary is looked for in
 		// every position: that text may be code in another language

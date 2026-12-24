@@ -730,7 +730,7 @@ enum RustCfgKind {
 /// `#[cfg_attr(..)]` does not poison `cfg_spans` for `R-cfg`.
 fn rust_item_cfg_kind(node: Node, source: &str) -> Option<RustCfgKind> {
     let mut has_cfg_attr = false;
-    let mut previous = crate::parent_index::prev_sibling_of(node);
+    let mut previous = node.prev_sibling();
     while let Some(sibling) = previous {
         match sibling.kind() {
             "attribute_item" => {
@@ -750,7 +750,7 @@ fn rust_item_cfg_kind(node: Node, source: &str) -> Option<RustCfgKind> {
             "line_comment" | "block_comment" => {}
             _ => break,
         }
-        previous = crate::parent_index::prev_sibling_of(sibling);
+        previous = sibling.prev_sibling();
     }
     has_cfg_attr.then_some(RustCfgKind::CfgAttr)
 }
@@ -830,7 +830,7 @@ pub(crate) fn rust_attribute_is_cfg_test(attr_text: &str) -> bool {
 }
 
 fn rust_item_has_cfg_test_attr(node: Node, source: &str) -> bool {
-    let mut previous = crate::parent_index::prev_sibling_of(node);
+    let mut previous = node.prev_sibling();
     while let Some(sibling) = previous {
         match sibling.kind() {
             "attribute_item" => {
@@ -844,7 +844,7 @@ fn rust_item_has_cfg_test_attr(node: Node, source: &str) -> bool {
             "line_comment" | "block_comment" => {}
             _ => break,
         }
-        previous = crate::parent_index::prev_sibling_of(sibling);
+        previous = sibling.prev_sibling();
     }
     false
 }
@@ -1002,7 +1002,7 @@ const STD_DERIVES: &[&str] = &[
 /// The attributes written directly above `item`, comments between them skipped.
 fn rust_item_attribute_leaves(item: Node, source: &str) -> Vec<AttributeLeaf> {
     let mut leaves = Vec::new();
-    let mut previous = crate::parent_index::prev_sibling_of(item);
+    let mut previous = item.prev_sibling();
     while let Some(sibling) = previous {
         match sibling.kind() {
             "attribute_item" => {
@@ -1012,7 +1012,7 @@ fn rust_item_attribute_leaves(item: Node, source: &str) -> Vec<AttributeLeaf> {
             "line_comment" | "block_comment" => {}
             _ => break,
         }
-        previous = crate::parent_index::prev_sibling_of(sibling);
+        previous = sibling.prev_sibling();
     }
     leaves
 }

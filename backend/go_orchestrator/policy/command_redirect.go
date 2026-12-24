@@ -89,9 +89,8 @@ type SiblingWrite struct {
 // beside the targets, so the one caller that knows whether a scope is bound
 // can decide what Unjudged means.
 //
-// Every reading of the line with its variables bound (expandBindings) is
-// scanned, and the writes are their union: a file one reading writes is a file
-// the line may write.
+// Every reading of the line (lineReadings) is scanned, and the writes are their
+// union: a file one reading writes is a file the line may write.
 func RedirectWrites(command string) (RedirectSet, error) {
 	return RedirectWritesInRoot(command, "")
 }
@@ -101,7 +100,7 @@ func RedirectWrites(command string) (RedirectSet, error) {
 func RedirectWritesInRoot(command, root string) (RedirectSet, error) {
 	var found redirectFindings
 	memo := scanMemo{}
-	readings, truncated := expandBindings(command)
+	readings, asPrograms, truncated := lineReadings(command)
 	finish := func(set RedirectSet) RedirectSet {
 		// A word whose expansion can steer the path (see escapingPathWord) is
 		// reported beside the targets, bounded like them, and makes the set
@@ -117,7 +116,6 @@ func RedirectWritesInRoot(command, root string) (RedirectSet, error) {
 		// as opaque. The line as written and every reading that fit are still
 		// scanned, so a target a hard rule refuses is reported as itself and the
 		// opacity ranks below it (see unreadableRules).
-		readings = append([]string{command}, readings...)
 		finish = func(set RedirectSet) RedirectSet {
 			set.Opaque = true
 			set.OpaqueReason = "A loop or variable in this command takes more values than the gate judges (at most " +
@@ -136,6 +134,19 @@ func RedirectWritesInRoot(command, root string) (RedirectSet, error) {
 			continue
 		}
 		found.mergeFrom(one)
+	}
+	for _, reading := range asPrograms {
+		one, err := redirectTargetsMemo(reading, root, 0, memo)
+		if err != nil {
+			return RedirectSet{}, err
+		}
+		// Only what such a reading cannot read is new in it: the program is
+		// unknown there, so every file it names is named above.
+		found.mergeFrom(redirectFindings{
+			opaque:       one.opaque,
+			opaqueReason: strings.ReplaceAll(one.opaqueReason, unpeeledMark, ""),
+			unjudged:     strings.ReplaceAll(one.unjudged, unpeeledMark, ""),
+		})
 	}
 	distinct, deletes, overflow := dedupeWriteTargets(found.targets, found.deleted, maxRedirectTargets)
 	if overflow {
