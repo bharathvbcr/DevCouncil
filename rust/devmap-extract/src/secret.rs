@@ -104,7 +104,7 @@ fn kind_of(list: &str, field: &str) -> Text {
         // so all of them follow one rule.
         (_, "symbol" | "scope" | "scope_locals" | "owner") => Text::Name,
         (_, field)
-            if ["name", "names", "_symbol"]
+            if ["name", "names", "_symbol", "qname"]
                 .iter()
                 .any(|end| field.ends_with(end)) =>
         {
@@ -567,6 +567,7 @@ pub fn show() {
         ("rs", "fn f(x: u8 /* ~ */) { open(x /* ~ */).run(); }"),
         ("ts", "class K { @dec() [open('~').id]() { this.x(); } }"),
         ("py", "@app.get(x)  # ~\ndef f():\n    return g()\n"),
+        ("py", "import pytest\n@pytest.fixture\ndef one():\n    return open('~')\n@pytest.mark.parametrize('one', ['~'])\ndef test_one(one):\n    return one.x\n"),
         ("nix", "{ f }: (f ''~'').y z\n"),
         ("mk", "deploy: TOKEN = ~\n\techo ~\n"),
         ("hs", "f = open \"~\" 1 -- ~\n"),
@@ -617,7 +618,7 @@ pub fn show() {
     /// its file's path is made of, so a caller still finds its symbol.
     #[test]
     fn a_symbol_keeps_one_name_in_every_field() {
-        let mut checked = 0;
+        let (mut checked, mut pytest) = (0, 0);
         for (extension, written) in WRITTEN {
             let source = written.replace('~', PLANTED[0]);
             for directory in ["secrets/it's (a) \"b", "secrets/a b", "src/it's"] {
@@ -643,6 +644,19 @@ pub fn show() {
                     let (a, b) = (&a.target_symbol, &b.target_symbol);
                     assert_eq!(known(&raw, a), known(&kept, b), "{path}: {a} => {b}");
                 }
+                let facts = |extraction: &Extraction| -> Vec<String> {
+                    let facts = extraction.py_facts.iter().flat_map(|facts| {
+                        let fixtures = facts.pytest_fixtures.iter().map(|f| &f.function_qname);
+                        let cases = facts.pytest_parametrize.iter().map(|p| &p.target_qname);
+                        let returns = facts.return_shapes.iter().map(|r| &r.function_qname);
+                        fixtures.chain(cases).chain(returns)
+                    });
+                    facts.cloned().collect()
+                };
+                for (a, b) in facts(&raw).iter().zip(&facts(&kept)) {
+                    assert_eq!(known(&raw, a), known(&kept, b), "{path}: {a} => {b}");
+                    pytest += usize::from(known(&raw, a));
+                }
                 let hashes = |extraction: &Extraction| -> Vec<_> {
                     extraction
                         .symbols
@@ -654,7 +668,7 @@ pub fn show() {
                 assert_eq!(raw.symbols.len(), kept.symbols.len());
             }
         }
-        assert!(checked > 100, "{checked}");
+        assert!(checked > 100 && pytest > 5, "{checked} {pytest}");
     }
 
     /// The key of an object names its member, in a secret file too, but a key
