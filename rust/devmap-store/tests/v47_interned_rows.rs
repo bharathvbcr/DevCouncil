@@ -7,7 +7,6 @@ use devmap_analyze::analyze;
 use devmap_extract::{extract_file, Extraction, SymbolKind};
 use devmap_resolve::Resolver;
 use devmap_store::payload_stage::PayloadStagingDb;
-use devmap_store::reuse_cache::SpilledExtractionPayloads;
 use devmap_store::{GenerationSidecars, GenerationWriteOpts, Store, CURRENT_SCHEMA_VERSION};
 use rusqlite::Connection;
 use std::fs;
@@ -511,7 +510,7 @@ fn assert_absent(path: &Path, needle: &str, when: &str) {
     }
 }
 
-/// All three ways a payload is written, each handed an extraction that still
+/// Both ways a payload is written, each handed an extraction that still
 /// carries a secret file's value.
 #[test]
 fn no_payload_writer_puts_a_secret_files_value_on_disk() {
@@ -539,6 +538,7 @@ fn no_payload_writer_puts_a_secret_files_value_on_disk() {
             &resolution,
             &analysis,
             GenerationWriteOpts::default(),
+            GenerationSidecars::default(),
             "0000000000000000000000000000000000000000",
             None,
             None,
@@ -547,30 +547,9 @@ fn no_payload_writer_puts_a_secret_files_value_on_disk() {
         .unwrap();
     drop(store);
 
-    let streamed = dir.join("streamed.sqlite");
-    let spilled =
-        std::sync::Arc::new(SpilledExtractionPayloads::spill_from_extractions(&all).unwrap());
-    let store = Store::open(&streamed).unwrap();
-    store
-        .save_generation_timed_with_policy_and_sidecars(
-            &all,
-            &resolution,
-            &analysis,
-            GenerationWriteOpts::default(),
-            GenerationSidecars {
-                streamed_extraction_payloads: Some(spilled),
-                ..Default::default()
-            },
-            "0000000000000000000000000000000000000000",
-            None,
-            None,
-        )
-        .unwrap();
-    drop(store);
-
     let expected = literal_values(&owned);
     assert!(expected.contains(&"<withheld: secret_path>".to_string()));
-    for db in [&owned, &staged, &streamed] {
+    for db in [&owned, &staged] {
         assert_absent(db, SECRET, "the committed store");
         assert_eq!(literal_values(db), expected, "{}", db.display());
         assert_eq!(moved_rows(db), moved_rows(&owned), "{}", db.display());
