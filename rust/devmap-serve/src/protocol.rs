@@ -4572,7 +4572,7 @@ fn load_graph_health_from_store(
                 Some(format!(
                     "code_graph.json reflects the base generation; stacked worktree has {} dirty and {} deleted file(s) — run `devmap build --manifest` to refresh graph_health",
                     overlay.modified_files.len(),
-                    overlay.tombstoned_files.len()
+                    overlay.deleted_count()
                 )),
             )
         }

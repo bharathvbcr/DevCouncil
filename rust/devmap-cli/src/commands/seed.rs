@@ -128,11 +128,12 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             emit_json(cli, &serde_json::to_value(&report)?)?;
         } else {
             outln!(
-                "synced={} deleted={} cleaned={} rebased={}",
+                "synced={} deleted={} cleaned={} rebased={} refused={}",
                 report.synced_files,
                 report.deleted_files,
                 report.cleaned_files,
                 report.rebased_to_standalone.is_some(),
+                report.refused_files,
             );
         }
         return Ok(());
@@ -190,6 +191,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             "base_sqlite_path": lease.base_sqlite_path(),
             "synced_files": sync.synced_files,
             "deleted_files": sync.deleted_files,
+            "refused_files": sync.refused_files,
             "rebased_to_standalone": sync.rebased_to_standalone,
             "bases_gc": bases_gc,
             "elapsed_ms": elapsed_ms,
