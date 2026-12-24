@@ -431,6 +431,36 @@ jobs:
         working-directory: backend/go_orchestrator
         # The policy package has taken 439 s on Windows; the default limit is 600 s.
         run: go test ./... -count=1 -timeout 20m
+      # The junction tests skip when mklink or a hard link is refused, and only
+      # Windows has them: the step above would be green without them. Runs after a
+      # failed Test step too, so that its answer isn't lost.
+      - name: Junction and file pattern tests must have run
+        if: ${{ !cancelled() }}
+        shell: bash
+        working-directory: backend/go_orchestrator
+        run: |
+          names=(
+            TestNormalizeRepoPathBlocksExternalJunction
+            TestIsOutsideCredentialTargetResolvesJunction
+            TestProtectedHardLinkBlocksExternalHardLinkDespiteJunction
+            TestAPatternIsJudgedByWhatItCanReach
+            TestAPatternNoFileCanHaveIsNotEveryInvalidName
+          )
+          set +e
+          out="$(go test ./policy/ -count=1 -run "^($(IFS='|'; echo "${names[*]}"))\$" -v 2>&1)"
+          status="$?"
+          set -e
+          echo "$out"
+          if [ "$status" -ne 0 ]; then
+            echo "::error::a junction or file pattern test failed"; exit 1
+          fi
+          if echo "$out" | grep -q -- '--- SKIP'; then
+            echo "::error::a junction or file pattern test skipped; nothing was checked"; exit 1
+          fi
+          for name in "${names[@]}"; do
+            echo "$out" | grep -qE -- "^--- PASS: $name " || {
+              echo "::error::$name did not run"; exit 1; }
+          done
 
   # Known advisories in the Cargo.lock the kernel and the dc-* crates ship with.
   supply-chain:
