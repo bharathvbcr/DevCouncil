@@ -149,6 +149,28 @@ function f() connect("@luarecv@"):status(); g([[@lualong@]]) end
     ),
 ];
 
+/// Statements that load something and say more than what they load.
+const IMPORTS: &[(&str, &str)] = &[
+    (
+        "main.tf",
+        "module \"db\" {\n  source = \"./db\"\n  password = \"@tfmodule@\"\n}\n",
+    ),
+    ("load.sh", "#!/bin/bash\nsource ./env.sh @sharg@\n"),
+    (
+        "load.ps1",
+        "Import-Module ./Tools.psm1 -ArgumentList \"@psmodule@\"\n. ./env.ps1 \"@psdot@\"\n",
+    ),
+    (
+        "load.py",
+        "import runpy\nrunpy.run_path(\"t.py\", init_globals={\"TOKEN\": \"@pyrunpath@\"})\n",
+    ),
+    ("load.r", "source(\"env.R\", local = \"@rsource@\")\n"),
+    (
+        "load.js",
+        "const a = require(connect(\"@jsrequire@\").path);\nconst b = import(`./${pick(\"@jsimport@\")}`);\n",
+    ),
+];
+
 fn word(place: &str) -> String {
     format!("qz{place}9k")
 }
@@ -234,7 +256,7 @@ fn project(tag: &str) -> (PathBuf, Vec<String>) {
     let root = scratch(tag);
     fs::write(root.join(".gitignore"), ".devmap/\n").unwrap();
     let mut words = Vec::new();
-    for (path, text) in SOURCES {
+    for (path, text) in SOURCES.iter().chain(IMPORTS) {
         let (text, mut here) = filled(text);
         fs::write(root.join(path), text).unwrap();
         words.append(&mut here);
@@ -520,7 +542,7 @@ fn the_first_build_after_an_earlier_extractor_leaves_nothing_it_stored() {
     let pending_before = older_text_pending(&root);
 
     // Gone from the source, so the store has no reason to hold any of it.
-    for (path, _) in SOURCES {
+    for (path, _) in SOURCES.iter().chain(IMPORTS) {
         fs::write(root.join(path), "").unwrap();
     }
     fs::write(root.join("left.py"), "def left():\n    return 1\n").unwrap();
@@ -627,6 +649,27 @@ fn the_shared_cache_of_declarations_is_emptied_too() {
     check();
     let after = found(&place, &words);
     assert!(after.is_empty(), "the shared cache still holds {after:#?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// In a file whose path says that it holds secrets, a statement that loads
+/// something is stored as what it loads.
+#[test]
+fn an_import_in_a_secret_file_is_stored_without_its_arguments() {
+    let root = scratch("secret-imports");
+    fs::create_dir(root.join("secrets")).unwrap();
+    let mut words = Vec::new();
+    for (path, text) in IMPORTS {
+        let (text, mut here) = filled(text);
+        fs::write(root.join("secrets").join(path), text).unwrap();
+        words.append(&mut here);
+    }
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "x"]);
+    succeed(&root, &["build", "--manifest"]);
+    let stored = found(&root.join(".devmap"), &words);
+    assert!(stored.is_empty(), "the store holds {stored:#?}");
     let _ = fs::remove_dir_all(&root);
 }
 
