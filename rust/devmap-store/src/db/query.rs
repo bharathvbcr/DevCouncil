@@ -893,6 +893,19 @@ impl Store {
         &self,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Vec<Extraction>>> {
+        self.latest_extractions_as_until(stop)
+    }
+
+    /// [`Self::latest_extractions_until`], each stored document deserialized
+    /// into the caller's `T` instead of the whole [`Extraction`].
+    ///
+    /// For a reader that uses a few of its fields: every field `T` does not
+    /// declare is stepped over rather than allocated. The document is still
+    /// read to its end, so one that is not JSON is refused as before.
+    pub fn latest_extractions_as_until<T: serde::de::DeserializeOwned + Send>(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<T>>> {
         use rayon::prelude::*;
 
         let raw_rows: Vec<(crate::payload_codec::StoredDocument, String)> = {
@@ -933,7 +946,7 @@ impl Store {
             if stop() {
                 return Ok(None);
             }
-            let decoded: Result<Vec<Extraction>> = chunk
+            let decoded: Result<Vec<T>> = chunk
                 .into_par_iter()
                 .map(|(doc, path)| {
                     let json = doc.into_json(&path)?;

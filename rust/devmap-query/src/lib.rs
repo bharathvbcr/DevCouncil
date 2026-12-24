@@ -234,7 +234,8 @@ pub use params::{
     SYMBOL_KIND_LABELS,
 };
 pub use repo_map::{
-    build_repo_map, RepoMapQuery, RepoMapReport, RepoMapSymbol, DEFAULT_REPO_MAP_BUDGET,
+    build_repo_map, RepoMapDeclaration, RepoMapFile, RepoMapQuery, RepoMapReport, RepoMapSymbol,
+    DEFAULT_REPO_MAP_BUDGET,
 };
 pub use rung::{
     filter_by_rung, histogram as rung_histogram, LadderHistogram, ResolutionLadderTier, Rung,
