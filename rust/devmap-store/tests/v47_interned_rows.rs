@@ -155,6 +155,8 @@ fn a_v45_store_migrates_in_place_and_answers_as_it_did() {
 }
 
 const UPGRADE_DB: &str = "DEVMAP_V47_UPGRADE_DB";
+/// Set, the child is told its disk does not say how much is free.
+const UPGRADE_FREE_UNKNOWN: &str = "DEVMAP_V47_UPGRADE_FREE_UNKNOWN";
 const UPGRADE_ARGS: [&str; 4] = ["--exact", "upgrading_process", "--ignored", "--nocapture"];
 
 /// The child of the interrupted-upgrade tests: open one store, which upgrades it.
@@ -167,7 +169,13 @@ fn upgrading_process() {
     let Some(db) = std::env::var_os(UPGRADE_DB) else {
         return;
     };
-    match Store::open(Path::new(&db)) {
+    let open = || Store::open(Path::new(&db));
+    let opened = if std::env::var_os(UPGRADE_FREE_UNKNOWN).is_some() {
+        devmap_store::disk_space::with_free_bytes(None, open)
+    } else {
+        open()
+    };
+    match opened {
         Ok(_) => println!("UPGRADED"),
         Err(error) => println!("REFUSED {error}"),
     }
@@ -314,6 +322,57 @@ fn an_upgrade_without_room_for_it_is_refused_before_it_writes() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A store in another journal mode is switched to a log on opening, which is a
+/// write as well. The refusal comes before that too.
+#[test]
+fn a_refused_upgrade_does_not_change_the_journal_mode() {
+    let dir = scratch("no-room-rollback-journal");
+    let db = dir.join("store.sqlite");
+    large_v45_store(&db);
+    let mode = Connection::open(&db).unwrap();
+    assert_eq!(
+        rows(&mode, "PRAGMA journal_mode=DELETE"),
+        [r#"Text("delete")"#]
+    );
+    drop(mode);
+    let bytes = fs::read(&db).unwrap();
+    let refused = devmap_store::disk_space::with_free_bytes(Some(0), || Store::open(&db));
+    assert!(refused.is_err());
+    assert!(fs::read(&db).unwrap() == bytes, "the store was written to");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// What a killed upgrade left in the log is room the next one can have, so it
+/// is emptied before the answer is no.
+#[test]
+fn a_leftover_log_is_emptied_before_an_upgrade_is_refused() {
+    let dir = scratch("no-room-leftover-log");
+    let db = dir.join("store.sqlite");
+    let before = large_v45_store(&db);
+    let log = || fs::metadata(dir.join("store.sqlite-wal")).map_or(0, |meta| meta.len());
+    let reader = Connection::open(&db).unwrap();
+    assert_eq!(rows(&reader, "PRAGMA user_version"), ["Integer(45)"]);
+    let writer = Connection::open(&db).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE leftover (text TEXT);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+             INSERT INTO leftover SELECT printf('%0200d', i) FROM n;
+             DROP TABLE leftover;",
+        )
+        .unwrap();
+    drop(writer);
+    assert!(log() > 1 << 20, "no log was left: {}", log());
+    let refused = devmap_store::disk_space::with_free_bytes(Some(0), || Store::open(&db));
+    let error = refused.err().expect("the upgrade is refused").to_string();
+    assert!(error.contains("was not upgraded"), "{error}");
+    assert_eq!(log(), 0, "the leftover log still takes room");
+    drop(reader);
+    assert_whole_then_upgrades(&db, &before);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A filesystem that does not say how much is free cannot be checked. The
 /// upgrade goes on, because its one transaction leaves the old store whole.
 #[test]
@@ -321,16 +380,25 @@ fn an_upgrade_goes_on_where_free_space_is_unknown() {
     let dir = scratch("unknown-room");
     let db = dir.join("store.sqlite");
     let before = large_v45_store(&db);
-    drop(devmap_store::disk_space::with_free_bytes(None, || Store::open(&db)).unwrap());
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(UPGRADE_ARGS)
+        .env(UPGRADE_DB, &db)
+        .env(UPGRADE_FREE_UNKNOWN, "1")
+        .output()
+        .expect("spawn the upgrading process");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("UPGRADED"));
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("could not tell how much space"), "{said}");
     assert_eq!(schema_version(&db), CURRENT_SCHEMA_VERSION);
     assert_eq!(moved_rows(&db), before);
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// The pages the old tables held are moved after the commit. Moving them inside
-/// it wrote them to the log beside everything the upgrade had already written.
+/// Once it is through, the store is as small as it can be and the log is empty,
+/// also beside an idle reader. That the pages move after the commit and not in
+/// it is what the test under a busy reader shows.
 #[test]
-fn an_upgrade_returns_its_free_pages_after_the_commit() {
+fn an_upgrade_leaves_no_free_pages_and_no_log() {
     let dir = scratch("reclaim");
     let db = dir.join("store.sqlite");
     large_v45_store(&db);

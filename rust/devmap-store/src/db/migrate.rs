@@ -1307,7 +1307,8 @@ impl Store {
         store: &str,
         tolerate_full_text_damage: bool,
     ) -> Result<()> {
-        let upgrades = Self::refuse_an_upgrade_without_room(conn, store)?;
+        let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let upgrades = version != 0 && version != CURRENT_SCHEMA_VERSION;
         let migrated = (|| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             Self::migrate_locked(&tx, store, tolerate_full_text_damage)?;
@@ -1330,19 +1331,22 @@ impl Store {
         Ok(())
     }
 
-    /// Whether opening this store upgrades it, or an error if the disk has no
-    /// room for that. Asked before the first write.
-    fn refuse_an_upgrade_without_room(conn: &Connection, store: &str) -> Result<bool> {
-        let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    /// Refuse a store at `version` that the disk has no room to upgrade. Asked
+    /// before the connection is configured: a change of journal mode is a write.
+    pub(super) fn refuse_an_upgrade_without_room(
+        conn: &Connection,
+        store: &str,
+        version: i32,
+    ) -> Result<()> {
         if version == 0 || version == CURRENT_SCHEMA_VERSION {
-            return Ok(false);
+            return Ok(());
         }
         let Some(dir) = conn
             .path()
             .filter(|path| !path.is_empty())
             .and_then(|path| Path::new(path).parent())
         else {
-            return Ok(true);
+            return Ok(());
         };
         let size: i64 = conn.query_row(
             "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
@@ -1350,21 +1354,24 @@ impl Store {
             |row| row.get(0),
         )?;
         let need = crate::disk_space::upgrade_needs(size.unsigned_abs());
-        match crate::disk_space::free_bytes(dir) {
-            Some(free) if free < need => Err(refusal(format!(
-                "devmap store {store} is at schema {version}, and upgrading it to schema \
-                 {CURRENT_SCHEMA_VERSION} asks for {} MiB of free space on its disk; {} MiB are \
-                 free. Nothing was changed; make room and run `devmap build` again",
-                need.div_ceil(1 << 20),
-                free >> 20
+        let mut free = crate::disk_space::free_bytes(dir);
+        if free.is_some_and(|free| free < need) {
+            // What a killed upgrade left in the log counts as used until it is
+            // emptied. A reader in the way leaves the answer as it was.
+            let _ = Self::truncate_wal(conn, std::time::Duration::ZERO);
+            free = crate::disk_space::free_bytes(dir);
+        }
+        match free {
+            Some(free) if free < need => Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                super::NoRoomForUpgrade::new(store, version, need, free),
             ))),
-            Some(_) => Ok(true),
+            Some(_) => Ok(()),
             None => {
                 eprintln!(
                     "devmap-store: could not tell how much space is free for upgrading {store}; \
                      going on, and a failure would leave the store as it was"
                 );
-                Ok(true)
+                Ok(())
             }
         }
     }

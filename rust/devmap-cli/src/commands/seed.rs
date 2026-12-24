@@ -512,16 +512,26 @@ pub(crate) fn plan(cli: &Cli, seed_from: &Path) -> anyhow::Result<Plan> {
     })
 }
 
+/// Whether a seed that failed with `error` is worth answering with a cold build.
+/// Not when the disk had no room to upgrade the copy: a cold build writes a
+/// whole store to that same disk.
+fn a_cold_build_may_follow(error: &anyhow::Error) -> bool {
+    !error
+        .chain()
+        .any(|cause| cause.is::<devmap_store::NoRoomForUpgrade>())
+}
+
 impl Plan {
     /// Stage a seeded store at `<cli.db()>.seed-<pid>` and clone `resolution-reuse-*`
     /// directories (each with its generation binding, kept only if the donor did
     /// not write during the copy), or say why not and leave the build to start
-    /// cold. Call with the writer lock held.
+    /// cold. An error is a disk too full for the seed, which is too full for a
+    /// cold build as well. Call with the writer lock held.
     pub(crate) fn stage<'a>(
         &'a self,
         cli: &Cli,
         progress: &ProgressReporter,
-    ) -> Option<StagedSeed<'a>> {
+    ) -> anyhow::Result<Option<StagedSeed<'a>>> {
         let db = cli.db();
         match std::fs::symlink_metadata(&db) {
             Ok(_) => {
@@ -529,7 +539,7 @@ impl Plan {
                     "devmap: --seed-from ignored, {} already exists",
                     db.display()
                 );
-                return None;
+                return Ok(None);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -537,7 +547,7 @@ impl Plan {
                     "devmap: --seed-from not used, cold build instead: cannot inspect {}: {error}",
                     db.display()
                 );
-                return None;
+                return Ok(None);
             }
         }
         let started = std::time::Instant::now();
@@ -554,17 +564,20 @@ impl Plan {
                     method.label(),
                     started.elapsed().as_millis()
                 ));
-                Some(StagedSeed {
+                Ok(Some(StagedSeed {
                     plan: self,
                     final_db: db,
                     staged_db: staged,
                     committed: false,
-                })
+                }))
             }
             Err(error) => {
                 seed::discard_staged(&staged);
+                if !a_cold_build_may_follow(&error) {
+                    return Err(error);
+                }
                 eprintln!("devmap: --seed-from not used, cold build instead: {error:#}");
-                None
+                Ok(None)
             }
         }
     }
@@ -765,6 +778,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_seed_refused_for_room_is_not_followed_by_a_cold_build() {
+        let refusal = |cause: Box<dyn std::error::Error + Send + Sync>| {
+            anyhow::Error::new(rusqlite::Error::ToSqlConversionFailure(cause))
+                .context("the seed store cannot be opened by this devmap")
+        };
+        let full = devmap_store::NoRoomForUpgrade::new("main.sqlite", 45, 3 << 30, 1 << 20);
+        assert!(!a_cold_build_may_follow(&refusal(Box::new(full))));
+        assert!(a_cold_build_may_follow(&refusal(
+            "some other refusal".into()
+        )));
     }
 
     /// A sidecar the staged store does not bring is swept from the final path:
