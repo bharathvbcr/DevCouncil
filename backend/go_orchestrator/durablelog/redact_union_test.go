@@ -73,7 +73,7 @@ func TestRedactRemovesWhatOlderVersionsRemoved(t *testing.T) {
 	t.Parallel()
 	failed := 0
 	eachText([]string{"Authorization: ", "credentials: "}, []string{
-		"Authorization: ", `"authorization":`, "authorization=[", "Digest a=", "Hawk ",
+		"Authorization: ", `"authorization":`, "authorization=[", "basic ", "Hawk ",
 		"token=", `"token":`, "secret: ", "{", "} ", "] ",
 		`"q7` + `wz# x" `, "q7" + "wz# ", "Zx9" + "kQ27vTmB41pLw8#=", "sk-" + "a1b2c3d4e5f6a7b8#", "=", ", ", "\n",
 	}, func(in string) {
@@ -195,6 +195,8 @@ func TestRedactHeaderParameters(t *testing.T) {
 		{"nested_key_quoted", `authorization: value: "` + short + `"`, "authorization: " + auth, short},
 		{"known_scheme_parameter", `Authorization: Token token="` + short + `" status=401`, "Authorization: Token " + auth + " status=401", short},
 		{"known_scheme_later_parameter", `Authorization: Digest username="bob", response="` + short + `"`, "Authorization: Digest " + auth, short},
+		{"key_in_parameter", `Authorization: Token a="token":` + short, "", short},
+		{"key_in_later_parameter", `Authorization: Digest a=1, b="secret":` + short, "", short},
 		{"unknown_scheme_parameter", `Authorization: Signature signature="` + short + `"`, "Authorization: " + auth, short},
 		{"unknown_scheme_later_parameter", `Authorization: Hawk id=bob, mac=` + short + " status=401", "Authorization: " + auth + " status=401", short},
 		{"padding_before_quote", `{"Authorization":"` + opaque + `=","n":1}`, `{"Authorization":"` + auth + `","n":1}`, opaque},

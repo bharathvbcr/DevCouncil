@@ -420,7 +420,8 @@ func cutRedactInput(s string) string {
 // A decimal value under a plural "tokens" key (input_tokens=1234) is a usage
 // count and is kept. Input beyond 64 KiB is cut before scanning. If the shared
 // scrubber reports non-convergence, Redact fails closed by returning an inert
-// redaction placeholder. Redact is idempotent.
+// redaction placeholder. A second pass over its output changes nothing, except
+// that text touching a marker can go too.
 func Redact(s string) string { return redactText(cutRedactInput(s)) }
 
 func redactText(s string) string {
