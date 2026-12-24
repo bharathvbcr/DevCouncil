@@ -61,7 +61,17 @@ func remotePrMutationInCommand(words []shellWord, depth int) (RemotePrMutation, 
 	commandPosition, wrapped := true, false
 	runner := false
 	skipTarget := false
+	prefixed := 0
 	for i, word := range words {
+		if i < prefixed {
+			continue
+		}
+		if commandPosition {
+			if n := zshPrefix(words, i); n > 0 {
+				prefixed = i + n
+				continue
+			}
+		}
 		// A redirection may stand before the command name and is not a word
 		// of the command: `>/dev/null gh pr merge 5` runs gh. Its target is
 		// skipped with it when it is a separate word.

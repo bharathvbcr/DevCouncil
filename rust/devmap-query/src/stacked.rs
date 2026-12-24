@@ -16796,7 +16796,7 @@ mod tests {
         let _ = remove_readonly_tree(&root);
     }
 
-    #[cfg(feature = "parse")]
+    #[cfg(all(feature = "parse", unix))]
     #[test]
     fn unmodified_importer_of_dirty_file_keeps_cross_file_use_edges() {
         let (root, _anchor, lane) = lane_over(
@@ -16876,7 +16876,7 @@ mod tests {
         let _ = remove_readonly_tree(&root);
     }
 
-    #[cfg(feature = "parse")]
+    #[cfg(all(feature = "parse", unix))]
     #[test]
     fn shared_base_neighbor_is_decoded_once_per_merge() {
         let (root, _anchor, lane) = lane_over(
@@ -16929,7 +16929,7 @@ mod tests {
         let _ = remove_readonly_tree(&root);
     }
 
-    #[cfg(feature = "parse")]
+    #[cfg(all(feature = "parse", unix))]
     #[test]
     fn neighborhood_abstains_when_cap_hides_a_namesake() {
         let (root, _anchor, lane) = lane_over(

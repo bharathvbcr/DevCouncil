@@ -10,7 +10,7 @@
 //!   with a static `source` path. Interpolated `source` paths (`"${...}"` or
 //!   `"%{...}"`) are skipped so no synthetic edges are emitted.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
 use crate::treesitter::{get_node_text, hcl_block_address, is_callee_identity, node_span};
