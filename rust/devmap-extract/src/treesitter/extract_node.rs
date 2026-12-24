@@ -1238,7 +1238,12 @@ pub(super) fn extract_node(
                     // edge and showed up as unwired / dead.
                     if callee == "require" || callee == "import" {
                         if let Some(args) = node.child_by_field_name("arguments") {
-                            if let Some(arg) = args.named_child(0) {
+                            let mut cursor = args.walk();
+                            // `import(/* why */ "./a")`: a comment is a child too.
+                            let arg = args
+                                .named_children(&mut cursor)
+                                .find(|child| child.kind() != "comment");
+                            if let Some(arg) = arg {
                                 let raw = get_node_text(arg, source);
                                 if !raw.contains("${") {
                                     // `"a" + b + "c"` starts and ends with a quote
