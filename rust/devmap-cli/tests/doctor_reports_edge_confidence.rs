@@ -33,17 +33,11 @@ fn json(root: &Path, args: &[&str]) -> serde_json::Value {
 }
 
 fn fixture(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "devmap-doctor-edges-{name}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    without_verbatim_prefix(root.canonicalize().unwrap())
+    without_verbatim_prefix(
+        crate::testdir::create(&format!("doctor-edges-{name}"))
+            .canonicalize()
+            .unwrap(),
+    )
 }
 
 /// On Windows `canonicalize` returns a `\\?\` verbatim path, and `git worktree

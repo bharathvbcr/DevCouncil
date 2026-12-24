@@ -14,7 +14,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use dc_regress::blast::{blast_change_with_program, UnattributedReason};
 use dc_regress::change::{ChangeSet, ChangeStatus, ChangedRange, FileChange};
@@ -22,19 +21,9 @@ use dc_regress::{
     AffectedTestFile, BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, WalkCompleteness,
 };
 
-static SEQUENCE: AtomicU32 = AtomicU32::new(0);
-
-/// A unique root per test.
-///
-/// Both the pid and a process-wide counter, because `cargo test` runs these on
-/// several threads of one process and a pid-only name collides between them.
+/// A root per test.
 fn temp_root(label: &str) -> PathBuf {
-    let seq = SEQUENCE.fetch_add(1, Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!(
-        "dc-regress-blast-{label}-{}-{seq}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = testdir::create(&format!("blast-{label}"));
     std::fs::create_dir_all(root.join("src")).expect("temp root");
     root
 }
@@ -1193,3 +1182,5 @@ fn go_build_directive_and_mixed_import_and_raw_string_and_deletion_only_remain_i
         "deletion_only hunk on a blank line must leave complete: false: {deletion_report:#?}"
     );
 }
+
+include!("../../testsupport/scratch.rs");

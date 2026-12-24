@@ -15,6 +15,8 @@
 //!   as a separate target or silently skipped: `every_test_file_is_a_module`
 //!   fails until it is declared here or isolated.
 
+include!("../../testsupport/scratch.rs");
+
 #[cfg(feature = "parse")]
 mod a_bare_ruby_send_has_a_caller;
 #[cfg(feature = "parse")]

@@ -9,48 +9,24 @@ use devmap_extract::extract_file;
 use devmap_resolve::Resolver;
 use devmap_store::Store;
 use rusqlite::Connection;
-use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Fixture {
     store: Store,
     inspect: Connection,
     // Fields drop in declaration order: close both connections before
     // removing the directory, including on platforms that lock open files.
-    _scratch: Scratch,
-}
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("retained failing store at {}", self.0.display());
-            return;
-        }
-        fs::remove_dir_all(&self.0).unwrap();
-    }
+    _scratch: testdir::TestDir,
 }
 
 impl Fixture {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "devmap-retention-churn-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).unwrap();
-        let database = root.join("store.sqlite");
+        let scratch = testdir::TestDir::new("retention-churn");
+        let database = scratch.path().join("store.sqlite");
         Self {
             store: Store::open(&database).unwrap(),
             inspect: Connection::open(&database).unwrap(),
-            _scratch: Scratch(root),
+            _scratch: scratch,
         }
     }
 
@@ -83,7 +59,7 @@ impl Fixture {
         // 3.53.2's FTS integrity hook can hold stale segment metadata after
         // another connection optimizes the index; actual persistent search
         // is exercised separately below.
-        let inspect = Connection::open(self._scratch.0.join("store.sqlite")).unwrap();
+        let inspect = Connection::open(self._scratch.path().join("store.sqlite")).unwrap();
         let errors: i64 = inspect
             .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
                 row.get(0)
@@ -101,7 +77,7 @@ impl Fixture {
 fn a_persistent_search_reader_observes_renames_after_fts_pruning() {
     let fixture = Fixture::new();
     fixture.commit(&[("initial.py", "def old_symbol(): return 1\n")]);
-    let reader = Store::open_read_only(fixture._scratch.0.join("store.sqlite")).unwrap();
+    let reader = Store::open_read_only(fixture._scratch.path().join("store.sqlite")).unwrap();
     assert!(!reader.search_fts("old_symbol", 10).unwrap().is_empty());
     for round in 0..32 {
         let path = format!("new_{round}.py");
@@ -359,7 +335,7 @@ fn retiring_thousands_of_orphans_does_not_scan_the_ledger_once_per_orphan() {
         .query_row("SELECT count(*) FROM unresolved_rows", [], |row| row.get(0))
         .unwrap();
 
-    let database = fixture._scratch.0.join("store.sqlite");
+    let database = fixture._scratch.path().join("store.sqlite");
     let pruned = prune_within(database, 1, std::time::Duration::from_secs(10));
     assert_eq!(
         pruned,
@@ -642,3 +618,5 @@ fn a_prune_that_deletes_closed_ledger_rows_retires_the_texts_and_paths_only_they
     assert_eq!(paths_left, 8 - orphan_paths);
     fixture.assert_integrity();
 }
+
+include!("../../testsupport/scratch.rs");

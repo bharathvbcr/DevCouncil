@@ -22,7 +22,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use devmap_extract::{collect_project_manifests, scan_tree, store_path};
 use devmap_query::stacked::provision_stacked_worktree;
@@ -32,15 +31,9 @@ use rusqlite::{params, Connection};
 const STALE: &str = "changed since its index was built";
 
 fn tmp_dir(label: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "devmap-donor-no-grammars-{label}-{}-{seq}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
+    crate::testdir::create(&format!("donor-{label}"))
+        .canonicalize()
+        .unwrap()
 }
 
 fn git(root: &Path, args: &[&str]) -> String {

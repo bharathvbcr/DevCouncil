@@ -5,7 +5,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -19,17 +18,8 @@ use dc_regress::{
     WalkCompleteness,
 };
 
-static SEQUENCE: AtomicU32 = AtomicU32::new(0);
-
 fn temp_root(label: &str) -> PathBuf {
-    let seq = SEQUENCE.fetch_add(1, Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!(
-        "dc-regress-owners-{label}-{}-{seq}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("temp root");
-    root
+    testdir::create(&format!("owners-{label}"))
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -485,3 +475,5 @@ fn an_incomplete_test_walk_is_unavailable_on_the_report() {
     assert_eq!(src.test_signal, TestSignal::Unavailable);
     assert!(!report.complete);
 }
+
+include!("../../testsupport/scratch.rs");
