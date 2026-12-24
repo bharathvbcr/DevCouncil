@@ -23,6 +23,10 @@ use crate::quoted::{redact_string_contents, withhold_string_contents};
 /// source span was not shown because its file is a secret path.
 pub const WITHHELD_SECRET_PATH: &str = "secret_path";
 
+/// What a literal of an ordinary file is stored as when it was cut at a length:
+/// a credential that was cut has lost the shape it is known by.
+pub(crate) const WITHHELD_CUT_LITERAL: &str = "<withheld: cut>";
+
 /// What a string literal in a secret file is stored and reported as.
 ///
 /// A constant rather than a dropped row, so `devmap literals` can still say
@@ -72,45 +76,157 @@ enum Text {
     /// words. It is structure even in a secret file, and loses only a
     /// credential shape.
     Path,
-    /// What code is called, or why it counts as used. It is kept like a path,
-    /// unless it is written as an expression with a string literal in it: a
-    /// computed method name, a decorator's line.
+    /// What code is called. It is kept like a path, unless it is written as an
+    /// expression with a string literal in it: a computed method name.
     Name,
+    /// The module an import names. It is kept like a path, unless it is written
+    /// as an expression: `require(connect("..").path)`.
+    Specifier,
+    /// A whole import statement. It is [`Text::Source`] where the resolver reads
+    /// it. A secret file in any other language keeps the module's name instead:
+    /// what else such a statement says can be a value, with or without quotes.
+    Statement,
+    /// Why code counts as used, in the index's own words. Where it quotes code,
+    /// it is source text.
+    Reason,
     /// Text kept as the source wrote it. The rule holds inside its string
     /// literals, and what is outside them is structure.
     Source,
+    /// A field [`kind_of`] doesn't name. A secret file keeps nothing of it.
+    Unlisted,
 }
+
+/// The languages whose import statements the resolver reads: Rust's `mod`,
+/// `pub` and `super`, and the `static` and the backticks of the JVM's.
+const READS_IMPORTS: &[&str] = &["java", "kotlin", "rust"];
+
+const QUOTES: [char; 3] = ['"', '\'', '`'];
 
 /// What the text at `field` is, somewhere under the extraction's `list`.
 ///
-/// Whatever is not named here is [`Text::Source`], the strictest kind that
-/// still leaves an identifier as it is. So a field added later, at any depth,
-/// is withheld until it is listed as something else.
+/// `field` is the name of a field or of an enum's variant. Every one that can
+/// hold a text is named here, and `every_text_of_the_model_is_listed` fails for
+/// one that is not. Until it is, a secret file keeps nothing of it.
 fn kind_of(list: &str, field: &str) -> Text {
     match (list, field) {
-        (_, "file_path" | "language" | "content_hash" | "declaration_hash" | "kind") => {
-            Text::Identity
-        }
-        ("literals" | "go_binary_hints", "value")
-        | ("http_client_calls", "url")
-        | (_, "command_literal" | "docstring") => Text::Value,
-        // Why a file was not read, in the index's own words.
-        ("engine" | "parse_outcome" | "diagnostics", _) => Text::Path,
-        ("js_objects", _) => Text::Path,
-        ("structural_shapes", field) if field != "return_type" => Text::Path,
-        (_, "raw_import" | "module_specifier" | "path_pattern" | "asset_path") => Text::Path,
-        ("wiring", "details") => Text::Name,
-        // A symbol's name is written in many fields and joined on across them,
-        // so all of them follow one rule.
-        (_, "symbol" | "scope" | "scope_locals" | "owner") => Text::Name,
-        (_, field)
-            if ["name", "names", "_symbol", "qname"]
-                .iter()
-                .any(|end| field.ends_with(end)) =>
-        {
-            Text::Name
-        }
-        _ => Text::Source,
+        ("literals" | "go_binary_hints", "value") | ("http_client_calls", "url") => Text::Value,
+        ("js_objects" | "structural_shapes", "value" | "key" | "properties" | "parts")
+        | ("js_objects", "name" | "alias_of" | "Inline" | "Opaque" | "Spread")
+        | (
+            "structural_shapes",
+            "name" | "context_name" | "type_name" | "members" | "member" | "base" | "callee"
+            | "expr" | "init" | "Call" | "Ident",
+        ) => Text::Path,
+        (
+            "go_facts",
+            "Addr" | "Alias" | "Array" | "Assert" | "Chan" | "Composite" | "Defined" | "Expr"
+            | "Ident" | "Index" | "Map" | "Ptr" | "Recv" | "Selector" | "Slice" | "Star" | "Type"
+            | "arg0" | "args" | "embeds" | "fun" | "over" | "params" | "pkg" | "recv" | "results"
+            | "source" | "targs" | "ty",
+        ) => Text::Source,
+        (_, field) => match field {
+            "file_path" | "language" | "content_hash" | "declaration_hash" | "kind" => {
+                Text::Identity
+            }
+            // The index's own words.
+            "engine" | "parse_outcome" | "grammar" | "requested_language" | "kernel_language"
+            | "access_mode" | "receiver_kind" | "receiver_dom_type" | "dom_type" | "block_kind"
+            | "source_kind" | "framework" => Text::Identity,
+            "reason" | "diagnostics" => Text::Path,
+            "details" => Text::Reason,
+            "command_literal" | "docstring" => Text::Value,
+            "path_pattern" | "asset_path" => Text::Path,
+            "module_specifier" => Text::Specifier,
+            "raw_import" => Text::Statement,
+            // A symbol's name is written in many fields and joined on across
+            // them, so all of them follow one rule.
+            "name"
+            | "qualified_name"
+            | "callee_name"
+            | "exported_name"
+            | "local_name"
+            | "handler_name"
+            | "interface_name"
+            | "type_name"
+            | "method_name"
+            | "owner_name"
+            | "owner_qualified_name"
+            | "enclosing_name"
+            | "enclosing_qualified_name"
+            | "companion_name"
+            | "fixture_name"
+            | "param_names"
+            | "imported_names"
+            | "local_names"
+            | "go_member_names"
+            | "caller_symbol"
+            | "parent_symbol"
+            | "enclosing_symbol"
+            | "target_symbol"
+            | "symbol"
+            | "function_qname"
+            | "target_qname"
+            | "scope"
+            | "scope_locals"
+            | "owner" => Text::Name,
+            // Types, receivers and the like, as the source writes them.
+            "signature"
+            | "return_type"
+            | "php_namespace"
+            | "go_package"
+            | "jvm_package"
+            | "csharp_project_root"
+            | "alias"
+            | "alias_target"
+            | "receiver_expr"
+            | "receiver"
+            | "segments"
+            | "assigned_to"
+            | "http_method"
+            | "verb"
+            | "qualifier"
+            | "expression"
+            | "type_params"
+            | "class_type_params"
+            | "lambda_param_types"
+            | "type_args"
+            | "class_arg_types"
+            | "payload_type"
+            | "target"
+            | "targets"
+            | "target_path"
+            | "method"
+            | "item_macros"
+            | "restricted_visibility"
+            | "defined"
+            | "macro_use_mods"
+            | "declares"
+            | "module"
+            | "trait_path"
+            | "rust_inline_modules"
+            | "rust_deref_targets"
+            | "rust_blanket_impl_params"
+            | "declared_type"
+            | "initializer"
+            | "held_by"
+            | "element_of"
+            | "lambda_param_of"
+            | "name_prefix"
+            | "private_members"
+            | "interface_static_methods"
+            | "tu_private_statics"
+            | "spelling"
+            | "supertype"
+            | "enclosing_namespace"
+            | "path"
+            | "attribute"
+            | "callee"
+            | "elements"
+            | "local"
+            | "call"
+            | "command_expr" => Text::Source,
+            _ => Text::Unlisted,
+        },
     }
 }
 
@@ -120,6 +236,41 @@ struct Rule<'a> {
     secret: bool,
     path: &'a str,
     language: &'a str,
+}
+
+/// Whether `text` has a credential shape that is not a long name made of words.
+///
+/// Some shapes are a short prefix and a length, which a name can meet:
+/// `r8_receiver_with_import_of_same_named_class_in_same_file`. A random token
+/// of that length has a digit or a capital letter in it.
+fn holds_credential(text: &str) -> bool {
+    if !dc_redact::contains_secret(text) {
+        return false;
+    }
+    let part_of_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut rest = String::with_capacity(text.len());
+    for run in text.split_inclusive(|c| !part_of_name(c)) {
+        let name = run.trim_end_matches(|c| !part_of_name(c));
+        let words = name
+            .bytes()
+            .skip(3)
+            .all(|b| b.is_ascii_lowercase() || b == b'_');
+        if words && dc_redact::contains_secret(name) {
+            rest.push('x');
+            rest.push_str(&run[name.len()..]);
+        } else {
+            rest.push_str(run);
+        }
+    }
+    dc_redact::contains_secret(&rest)
+}
+
+/// Whether the module an import names is written as an expression and not as
+/// the one word it is otherwise.
+fn is_expression(specifier: &str) -> bool {
+    specifier.contains(QUOTES)
+        || specifier.contains(char::is_whitespace)
+        || (specifier.contains("/*") && specifier.contains("*/"))
 }
 
 impl Rule<'_> {
@@ -133,19 +284,25 @@ impl Rule<'_> {
             }
         }
         let kind = match kind {
-            Text::Name if text.contains(['(', '[']) && text.contains(['"', '\'', '`']) => {
+            Text::Name if text.contains(['(', '[']) && text.contains(QUOTES) => Text::Source,
+            Text::Reason if text.contains(QUOTES) => Text::Source,
+            Text::Statement if !self.secret || READS_IMPORTS.contains(&self.language) => {
                 Text::Source
             }
+            Text::Specifier | Text::Statement if is_expression(text) => Text::Source,
+            Text::Unlisted if !self.secret => Text::Source,
             kind => kind,
         };
         let kept = match kind {
             Text::Identity => return None,
-            Text::Value => kept_literal_value(self.secret, text),
+            Text::Value | Text::Unlisted => kept_literal_value(self.secret, text),
             Text::Source if self.secret => withhold_string_contents(self.language, text),
             Text::Source => redact_string_contents(self.language, text),
-            Text::Name | Text::Path => Cow::Borrowed(text),
+            Text::Name | Text::Path | Text::Reason | Text::Specifier | Text::Statement => {
+                Cow::Borrowed(text)
+            }
         };
-        let kept = if dc_redact::contains_secret(&kept) {
+        let kept = if holds_credential(&kept) {
             Cow::Owned(dc_redact::redact_secrets(&kept))
         } else {
             kept
@@ -190,6 +347,20 @@ impl Rule<'_> {
             if let Some(serde_json::Value::String(line)) = note.get_mut("details") {
                 if let Some(kept) = self.kept(Text::Source, line) {
                     *line = kept;
+                    changed = true;
+                }
+            }
+        }
+        if self.secret && !READS_IMPORTS.contains(&self.language) {
+            for import in rows(payload, "imports") {
+                let specifier = import.get("module_specifier").and_then(|s| s.as_str());
+                let kept = specifier.map(|specifier| {
+                    let kept = self.kept(Text::Specifier, specifier);
+                    kept.unwrap_or_else(|| specifier.to_string())
+                });
+                let kept = serde_json::Value::from(kept.unwrap_or_default());
+                if let Some(raw) = import.get_mut("raw_import").filter(|raw| **raw != kept) {
+                    *raw = kept;
                     changed = true;
                 }
             }
@@ -240,7 +411,7 @@ impl Rule<'_> {
 /// Replaces the credential values an extraction carries.
 ///
 /// Every text in it is decided by [`kind_of`], over the extraction as it is
-/// stored, so no field can be forgotten. Symbols, spans, calls and references
+/// stored, and one that isn't named there is withheld, so none can be forgotten. Symbols, spans, calls and references
 /// are kept: they say where code is, not what a credential is.
 ///
 /// `source` is the file's text where the caller has it. Without a credential
@@ -575,6 +746,45 @@ pub fn show() {
         ("mk", "deploy: TOKEN = ~\n\techo ~\n"),
         ("hs", "f = open \"~\" 1 -- ~\n"),
         ("sh", "f() { K='~' run \"~\"; }\n"),
+        ("ts", "\"~\".concat({ toString() { return x; } });\nsql`~`.run({ go() {} });"),
+    ];
+
+    /// The same for import statements, which say more than the module they name.
+    const IMPORTS: &[(&str, &str)] = &[
+        (
+            "tf",
+            "module \"db\" {\n  source = \"./db\"\n  password = \"~\"\n}\n",
+        ),
+        ("sh", "source ./env.sh ~\n"),
+        ("ps1", ". ./env.ps1 ~\nImport-Module Db -ArgumentList ~\n"),
+        ("r", "source(\"db.R\", \"~\")\nlibrary(db, \"~\")\n"),
+        (
+            "py",
+            "import runpy\nrunpy.run_path(\"t.py\", init_globals={\"TOKEN\": \"~\"})\n",
+        ),
+        ("py", "from a import (  # ~\n    b)\nimport c  # ~\n"),
+        ("js", "const a = require(connect('~').path);\n"),
+        ("js", "const a = require(b /* ~ */ + c);\n"),
+        (
+            "ts",
+            "import { a /* ~ */ } from './a';\nexport { b /* ~ */ } from './b';\n",
+        ),
+        ("rb", "require 'a' # ~\nrequire_relative('b') if ENV['~']\n"),
+        ("php", "<?php use A\\B /* ~ */; require 'c.php' . '~';\n"),
+        ("java", "import /* ~ */ a.B;\nclass C {}\n"),
+        ("kt", "import a.b /* ~ */ as c\nclass C\n"),
+        ("scala", "import a.b /* ~ */\nclass C\n"),
+        ("swift", "import /* ~ */ Db\n"),
+        ("cs", "using /* ~ */ A.B;\nclass C {}\n"),
+        ("go", "package p\nimport ( a \"b/a\" /* ~ */ )\n"),
+        ("c", "#include \"a.h\" /* ~ */\n"),
+        ("rs", "#[cfg(feature = \"~\")]\nmod a;\n#[path = \"~.rs\"]\nmod d; // ~\nuse /* ~ */ b::c; // ~\n"),
+        ("lua", "local a = require('a' --[[ ~ ]])\n"),
+        ("dart", "import 'a.dart' /* ~ */ as a;\n"),
+        ("nix", "{ a = import ./a.nix \"~\"; }\n"),
+        ("proto", "syntax = \"proto3\";\nimport \"a.proto\"; // ~\n"),
+        ("sol", "import {A /* ~ */} from \"./a.sol\";\n"),
+        ("erl", "-module(a).\n-include(\"a.hrl\"). % ~\n"),
     ];
 
     /// No text of a secret file's string literals is left anywhere in its
@@ -586,7 +796,7 @@ pub fn show() {
         let named = ["zebra", "moon", "417"].join("_");
         let shaped = PLANTED[0];
         let mut found = Vec::new();
-        for (extension, written) in WRITTEN {
+        for (extension, written) in WRITTEN.iter().chain(IMPORTS) {
             for (path, value) in [
                 (format!("secrets/a.{extension}"), plain.as_str()),
                 (format!("secrets/a.{extension}"), named.as_str()),
@@ -615,6 +825,206 @@ pub fn show() {
             }
         }
         assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+
+    /// A whole import statement holds what it says beside the module's name: a
+    /// premise of the samples above. The module itself stays known in a secret
+    /// file, and so does what the resolver reads of a statement.
+    #[test]
+    fn an_import_keeps_its_module_and_loses_the_rest() {
+        let limit = std::time::Duration::from_secs(30);
+        let mut held = std::collections::BTreeSet::new();
+        for (extension, written) in IMPORTS {
+            let path = format!("secrets/a.{extension}");
+            let source = written.replace('~', PLANTED[3]);
+            let raw = crate::extract_file_unfiltered(&path, &source, limit);
+            let kept = crate::extract_file(&path, &source);
+            assert_eq!(raw.imports.len(), kept.imports.len());
+            for (raw, kept) in raw.imports.iter().zip(&kept.imports) {
+                if raw.raw_import.contains(PLANTED[3]) {
+                    held.insert(*extension);
+                }
+                if !is_expression(&raw.module_specifier) {
+                    assert_eq!(raw.module_specifier, kept.module_specifier, "{path}");
+                }
+                assert_eq!(raw.imported_names, kept.imported_names, "{path}");
+                if !READS_IMPORTS.contains(&kept_language(extension)) {
+                    assert_eq!(kept.raw_import, kept.module_specifier, "{path}");
+                }
+            }
+        }
+        for extension in ["tf", "sh", "ps1", "r", "py", "js", "ts"] {
+            assert!(held.contains(extension), "premise: {extension}, {held:?}");
+        }
+
+        let json = |extraction: &Extraction| serde_json::to_value(&extraction.imports).unwrap();
+        let source = "#[cfg(test)]\npub(crate) mod log;\npub use super::a::B;\nuse c::d;\n";
+        let raw = crate::extract_file_unfiltered("secrets/a.rs", source, limit);
+        let kept = crate::extract_file("secrets/a.rs", source);
+        assert!(raw.imports.len() >= 3, "premise");
+        assert_eq!(json(&raw), json(&kept));
+        let source = "import static a.B.c;\nimport a.D;\nclass C {}\n";
+        let raw = crate::extract_file_unfiltered("secrets/a.java", source, limit);
+        let kept = crate::extract_file("secrets/a.java", source);
+        assert_eq!(raw.imports.len(), 2, "premise");
+        assert_eq!(json(&raw), json(&kept));
+    }
+
+    fn kept_language(extension: &str) -> &'static str {
+        match extension {
+            "java" => "java",
+            "kt" => "kotlin",
+            "rs" => "rust",
+            _ => "",
+        }
+    }
+
+    /// The items of the model's source: for each struct and enum, what it holds
+    /// as (field or variant, type), and for an enum, whether it can be a word.
+    type Items = std::collections::BTreeMap<String, (Vec<(String, String)>, bool)>;
+
+    fn items_of(source: &str) -> Items {
+        let mut items = Items::new();
+        let (mut current, mut snake) = (None::<(String, bool)>, false);
+        for line in source.lines() {
+            let line = line.split("//").next().unwrap_or_default();
+            let item = ["pub struct ", "pub enum "]
+                .iter()
+                .find_map(|start| line.strip_prefix(start));
+            if let Some(name) = item.and_then(|rest| rest.strip_suffix(" {")) {
+                items.entry(name.to_string()).or_default();
+                current = Some((name.to_string(), snake));
+                continue;
+            }
+            let text = line.trim();
+            if text.starts_with('#') {
+                snake |= current.is_none() && text.contains("rename_all = \"snake_case\"");
+                continue;
+            }
+            if line == "}" {
+                current = None;
+            }
+            let Some((item, snake_case)) = &current else {
+                snake &= text.is_empty();
+                continue;
+            };
+            let entry = items.get_mut(item).unwrap();
+            // `Variant { a: A, b: B },` holds its fields on the same line.
+            let (head, body) = text.split_once(" {").unwrap_or(("", text));
+            let body = body.trim_matches([' ', ',', '{', '}']);
+            let word =
+                |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+            let cased = |name: &str| {
+                let mut out = String::new();
+                for c in name.chars() {
+                    if *snake_case && c.is_uppercase() && !out.is_empty() {
+                        out.push('_');
+                    }
+                    out.push(if *snake_case {
+                        c.to_ascii_lowercase()
+                    } else {
+                        c
+                    });
+                }
+                out
+            };
+            if let Some((name, of)) = body.split_once('(').filter(|(name, _)| word(name)) {
+                entry.0.push((cased(name), of.to_string()));
+            } else if head.is_empty() && !body.contains(':') {
+                entry.1 |= word(body);
+            } else {
+                let parts: Vec<&str> = if head.is_empty() {
+                    vec![body]
+                } else {
+                    body.split(", ").collect()
+                };
+                for (name, of) in parts.iter().filter_map(|part| part.split_once(": ")) {
+                    let name = name.rsplit(' ').next().unwrap_or(name);
+                    entry.0.push((name.to_string(), of.to_string()));
+                }
+            }
+        }
+        items
+    }
+
+    /// Every field that can hold a text, wherever it is nested, is named by
+    /// [`kind_of`]. This reads the model's source, so a field added later fails
+    /// here before a secret file loses it.
+    #[test]
+    fn every_text_of_the_model_is_listed() {
+        let mut items = items_of(include_str!("model.rs"));
+        items.append(&mut items_of(include_str!("gofacts.rs")));
+        let words = |of: &str| -> Vec<String> {
+            of.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .map(str::to_string)
+                .collect()
+        };
+        let (mut seen, mut missing) = (std::collections::BTreeSet::new(), Vec::new());
+        let mut texts = 0;
+        let mut open: Vec<(String, String)> = Vec::new();
+        for (field, of) in &items["Extraction"].0 {
+            open.push((field.clone(), format!("{field}: {of}")));
+        }
+        while let Some((list, entry)) = open.pop() {
+            if !seen.insert((list.clone(), entry.clone())) {
+                continue;
+            }
+            let (field, of) = entry.split_once(": ").unwrap();
+            for word in words(of) {
+                let item = items.get(&word);
+                let text = word == "String" || item.is_some_and(|item| item.1);
+                // The source itself, which is never stored.
+                if text && field != "source_code" {
+                    texts += 1;
+                    if matches!(kind_of(&list, field), Text::Unlisted) {
+                        missing.push(format!("{list}: {field}"));
+                    }
+                }
+                for (field, of) in item.into_iter().flat_map(|item| &item.0) {
+                    open.push((list.clone(), format!("{field}: {of}")));
+                }
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        assert!(missing.is_empty(), "name these in kind_of: {missing:#?}");
+        assert!(texts > 150, "the model's source was not read: {texts}");
+    }
+
+    /// A field nobody has named is withheld whatever it is called and wherever
+    /// it is added.
+    #[test]
+    fn a_field_nobody_named_is_withheld_at_every_depth() {
+        fn plant(value: &mut serde_json::Value, planted: &mut usize) {
+            match value {
+                serde_json::Value::Array(items) => {
+                    items.iter_mut().for_each(|item| plant(item, planted));
+                }
+                serde_json::Value::Object(fields) => {
+                    fields.values_mut().for_each(|item| plant(item, planted));
+                    for name in ["", "_name", "_names", "_symbol", "_qname", "_kind", "_path"] {
+                        fields.insert(format!("made_up{name}"), PLANTED[3].into());
+                    }
+                    fields.insert("made_ups".to_string(), serde_json::json!([[PLANTED[3], 1]]));
+                    *planted += 1;
+                }
+                _ => {}
+            }
+        }
+        let (mut found, mut planted) = (Vec::new(), 0);
+        for (extension, written) in WRITTEN.iter().chain(IMPORTS) {
+            let path = format!("secrets/a.{extension}");
+            let source = written.replace('~', "x");
+            let limit = std::time::Duration::from_secs(30);
+            let mut raw = crate::extract_file_unfiltered(&path, &source, limit);
+            raw.source_code = None;
+            let mut json = serde_json::to_value(&raw).unwrap();
+            plant(&mut json, &mut planted);
+            assert!(withhold_secret_values_json(&path, &mut json));
+            holding(&json, &path, PLANTED[3], &mut found);
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
+        assert!(planted > 500, "{planted}");
     }
 
     /// A symbol is named alike in every field that names it, whatever its name or
@@ -672,6 +1082,28 @@ pub fn show() {
             }
         }
         assert!(checked > 100 && pytest > 5, "{checked} {pytest}");
+    }
+
+    /// A long name can have the length and the prefix of a token.
+    #[test]
+    fn a_name_made_of_words_is_not_a_credential() {
+        let name = "r8_receiver_with_import_of_same_named_class_in_same_file";
+        assert!(dc_redact::contains_secret(name), "premise");
+        let source = format!(
+            "const K: &str = \"{}\";\nfn {name}() {{ open(K).run(); }}\nfn g() {{ {name}(); }}\n",
+            PLANTED[1]
+        );
+        let kept = crate::extract_file("src/a.rs", &source);
+        assert!(kept.symbols.iter().any(|s| s.name == name));
+        assert!(kept.calls.iter().any(|c| c.callee_name == name));
+        let caller = format!("src/a.rs::{name}");
+        assert!(kept
+            .calls
+            .iter()
+            .any(|c| c.caller_symbol.as_deref() == Some(&caller)));
+
+        let token = ["r8", "_", "Q7xK2mNp4RsTuVw3Yz8Ab5Cd9Ef1Gh6Jk0LmN"].concat();
+        assert!(holds_credential(&token) && holds_credential(&format!("{name} {token}")));
     }
 
     /// The key of an object names its member, in a secret file too, but a key

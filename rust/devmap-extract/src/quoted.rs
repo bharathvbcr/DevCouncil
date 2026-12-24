@@ -15,7 +15,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use crate::secret::WITHHELD_LITERAL_VALUE;
+use crate::secret::{WITHHELD_CUT_LITERAL, WITHHELD_LITERAL_VALUE};
 
 /// What ends a text that was cut at a length.
 const CUT: char = '\u{2026}';
@@ -31,8 +31,8 @@ enum Scan {
         open: bool,
     },
     /// A literal starts before this byte, and where it or a later one ends is
-    /// not certain.
-    Unsure { inside: usize },
+    /// not certain. `open` if one was not closed in the text.
+    Unsure { inside: usize, open: bool },
 }
 
 /// `text` with the inside of every string literal replaced by
@@ -44,11 +44,11 @@ enum Scan {
 /// `language` is an [`crate::Extraction`]'s; pass `""` when it is not known.
 pub fn withhold_string_contents<'a>(language: &str, text: &'a str) -> Cow<'a, str> {
     if !language.is_empty() && !KNOWN.contains(&language) && holds_bare_words(text) {
-        return withhold_from(text, 0);
+        return withhold_from(text, 0, WITHHELD_LITERAL_VALUE);
     }
     match scan(language, text) {
         Scan::NoLiteral => Cow::Borrowed(text),
-        Scan::Unsure { inside } => withhold_from(text, inside),
+        Scan::Unsure { inside, .. } => withhold_from(text, inside, WITHHELD_LITERAL_VALUE),
         Scan::Literals { insides, .. } => replace(text, &insides, |inside, _| {
             // The module's own export list is a name, not a value.
             (!inside.is_empty() && inside != "__all__").then(|| WITHHELD_LITERAL_VALUE.to_string())
@@ -64,15 +64,21 @@ fn holds_bare_words(text: &str) -> bool {
         || text[quote..].starts_with("''")
 }
 
-/// `text` with every credential shape in it redacted. A literal that was cut, or
-/// whose end is not certain, is withheld: a cut credential has lost its shape.
+/// `text` with every credential shape in its literals redacted. A literal that
+/// was cut is withheld, and so is the rest of a text that has one where the
+/// literals are not certain: a cut credential has lost its shape. Where they are
+/// not certain and nothing was cut, the text is returned as it is, for the caller
+/// to search as a whole.
 pub(crate) fn redact_string_contents<'a>(language: &str, text: &'a str) -> Cow<'a, str> {
     match scan(language, text) {
         Scan::NoLiteral => Cow::Borrowed(text),
-        Scan::Unsure { inside } => withhold_from(text, inside),
+        Scan::Unsure { inside, open } if open || text.contains(CUT) => {
+            withhold_from(text, inside, WITHHELD_CUT_LITERAL)
+        }
+        Scan::Unsure { .. } => Cow::Borrowed(text),
         Scan::Literals { insides, open } => replace(text, &insides, |inside, last| {
             if !inside.is_empty() && (inside.contains(CUT) || (open && last)) {
-                return Some(WITHHELD_LITERAL_VALUE.to_string());
+                return Some(WITHHELD_CUT_LITERAL.to_string());
             }
             dc_redact::contains_secret(inside).then(|| dc_redact::redact_secrets(inside))
         }),
@@ -81,11 +87,11 @@ pub(crate) fn redact_string_contents<'a>(language: &str, text: &'a str) -> Cow<'
 
 /// `text` up to `inside`, then the marker. The literal stays open, so no
 /// reader takes what is left for a finished call or a finished string.
-fn withhold_from(text: &str, inside: usize) -> Cow<'_, str> {
-    if &text[inside..] == WITHHELD_LITERAL_VALUE {
+fn withhold_from<'a>(text: &'a str, inside: usize, marker: &str) -> Cow<'a, str> {
+    if &text[inside..] == marker {
         return Cow::Borrowed(text);
     }
-    Cow::Owned(format!("{}{WITHHELD_LITERAL_VALUE}", &text[..inside]))
+    Cow::Owned(format!("{}{marker}", &text[..inside]))
 }
 
 fn replace<'a>(
@@ -175,7 +181,10 @@ fn scan(language: &str, text: &str) -> Scan {
         let Some(next) = literal.next else {
             // Never closed. Certain only if the text was cut inside it.
             if odd || !literal.sure || !cut {
-                return Scan::Unsure { inside: first };
+                return Scan::Unsure {
+                    inside: first,
+                    open: true,
+                };
             }
             insides.push(literal.inside);
             return Scan::Literals {
@@ -184,7 +193,10 @@ fn scan(language: &str, text: &str) -> Scan {
             };
         };
         if odd || !literal.sure {
-            return Scan::Unsure { inside: first };
+            return Scan::Unsure {
+                inside: first,
+                open: false,
+            };
         }
         insides.push(literal.inside);
         at = next;
@@ -193,6 +205,7 @@ fn scan(language: &str, text: &str) -> Scan {
         None => Scan::NoLiteral,
         Some(first) if odd => Scan::Unsure {
             inside: first.start,
+            open: false,
         },
         Some(_) => Scan::Literals {
             insides,
@@ -237,7 +250,7 @@ fn is_plain_quote(language: &str, bytes: &[u8], at: usize) -> bool {
                 Some(lead) if *lead >= 0xc0 => 2,
                 Some(_) => 1,
             };
-            rest.get(width) != Some(&b'\'') && !rest.starts_with(WITHHELD_LITERAL_VALUE.as_bytes())
+            rest.get(width) != Some(&b'\'') && !rest.starts_with(b"<withheld: ")
         }
         // `1'000`.
         b'\'' if matches!(language, "c" | "cpp" | "objc") => {
@@ -527,6 +540,13 @@ mod tests {
         let shaped = redact_string_contents("java", &format!("connect(\"{key}\").x")).into_owned();
         assert!(!shaped.contains(&key), "{shaped}");
         assert!(shaped.starts_with("connect(\"") && shaped.ends_with("\").x"));
+        // Not certain, but whole: kept, for its shape to be found outside.
+        for text in ["\"=,;{\".contains(x)", "f(\"a\\\"b\").x"] {
+            assert_eq!(redact_string_contents("rust", text), text);
+        }
+        // Not certain, and cut before a method was put after it.
+        let cut = format!("f(\"{{\", \"{}\u{2026}.run", &key[..12]);
+        assert!(!redact_string_contents("java", &cut).contains(&key[..12]));
         assert_eq!(
             redact_string_contents("java", "connect(\"plain\").x"),
             "connect(\"plain\").x"
@@ -534,7 +554,7 @@ mod tests {
         let cut = format!("connect(\"{}\u{2026}", &key[..12]);
         assert_eq!(
             redact_string_contents("java", &cut),
-            format!("connect(\"{WITHHELD_LITERAL_VALUE}\u{2026}")
+            format!("connect(\"{WITHHELD_CUT_LITERAL}\u{2026}")
         );
     }
 
