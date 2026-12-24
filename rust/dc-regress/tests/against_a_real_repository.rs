@@ -4,24 +4,12 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use dc_regress::suspects::suspects;
 use dc_regress::{BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, WalkCompleteness};
 
-/// Unique temp roots. Not a timestamp: on macOS two tests entering this within
-/// the same nanosecond tick get the same name, and `cargo test` runs them in
-/// parallel by default. Process id plus an atomic sequence cannot collide
-/// within a run, and the pid separates runs.
-static SEQUENCE: AtomicU32 = AtomicU32::new(0);
-
 fn temp_root(label: &str) -> PathBuf {
-    let seq = SEQUENCE.fetch_add(1, Ordering::SeqCst);
-    let root =
-        std::env::temp_dir().join(format!("dc-regress-{label}-{}-{seq}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("temp root");
-    root
+    testdir::create(&format!("regress-{label}"))
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -622,3 +610,5 @@ fn the_same_question_twice_gives_the_same_answer() {
         serde_json::to_string(&second).unwrap()
     );
 }
+
+include!("../../testsupport/scratch.rs");

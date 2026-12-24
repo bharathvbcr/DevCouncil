@@ -18,19 +18,9 @@ use dc_regress::{
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
-
-static SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
 fn temp_root(label: &str) -> PathBuf {
-    let seq = SEQUENCE.fetch_add(1, Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!(
-        "dc-regress-hostile-{label}-{}-{seq}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("temp root");
-    root
+    testdir::create(&format!("hostile-{label}"))
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -538,3 +528,5 @@ fn a_nonexistent_rev_refuses_every_file_rather_than_answering_empty() {
          'this change affects nothing': {report:#?}"
     );
 }
+
+include!("../../testsupport/scratch.rs");

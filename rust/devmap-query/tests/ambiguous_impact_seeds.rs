@@ -14,13 +14,9 @@ use devmap_store::{GenerationWriteOpts, Store};
 use std::path::{Path, PathBuf};
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "devmap-ambiguous-impact-{name}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
+    crate::testdir::create(&format!("ambiguous-{name}"))
+        .canonicalize()
+        .unwrap()
 }
 
 /// Two same-named definitions with disjoint callers.

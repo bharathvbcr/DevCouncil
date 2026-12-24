@@ -38,11 +38,7 @@ fn git(cwd: &Path, args: &[&str]) -> String {
 }
 
 fn scratch(tag: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("devmap-cstyle-split-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    testdir::create(&format!("cstyle-split-{tag}"))
 }
 
 /// A committed, indexed anchor holding `files`, and a lane provisioned over it.
@@ -423,3 +419,5 @@ fn a_delta_kotlin_qualified_call_binds_a_delta_java_member() {
     );
     let _ = fs::remove_dir_all(root);
 }
+
+include!("../../testsupport/scratch.rs");

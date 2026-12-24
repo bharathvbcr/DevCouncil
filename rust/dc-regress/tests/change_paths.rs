@@ -4,11 +4,8 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use dc_regress::change::{changes_between_with_program, ChangeSet, ChangeStatus};
-
-static SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
 fn git(repo: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -32,13 +29,7 @@ fn git(repo: &Path, args: &[&str]) -> String {
 }
 
 fn repo(label: &str) -> PathBuf {
-    let seq = SEQUENCE.fetch_add(1, Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!(
-        "dc-change-paths-{label}-{}-{seq}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("root");
+    let root = testdir::create(&format!("change-paths-{label}"));
     git(&root, &["init", "--initial-branch=main"]);
     root
 }
@@ -194,3 +185,5 @@ fn a_deleted_odd_name_and_an_empty_change_are_both_answered() {
     );
     assert!(read(&root).files.is_empty());
 }
+
+include!("../../testsupport/scratch.rs");
