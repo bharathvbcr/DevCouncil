@@ -5,6 +5,9 @@
 //! `build_code_graph_value` paths across duplicate nodes, edge-only routes,
 //! unhandled routes, middleware bindings, and non-matching route filters.
 
+#[path = "../../devmap-store/tests/support/v45_shape.rs"]
+mod v45_shape;
+
 use std::path::PathBuf;
 
 use devmap_analyze::analyze;
@@ -550,6 +553,7 @@ fn indexed_route_sites_serve_template_urls_without_disk_scan_and_fallback_on_v39
     // `payload_route_sites` rows and have `route_sites_bytes = NULL`).
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
         conn.execute_batch(
             "DROP TABLE payload_route_sites;
              DROP INDEX idx_payload_nodes_name;

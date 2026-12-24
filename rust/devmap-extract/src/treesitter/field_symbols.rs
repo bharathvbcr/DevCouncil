@@ -150,7 +150,7 @@ fn is_serde_attr_path(path: &str) -> bool {
 /// (`C`, `transparent`, `packed`) whose fields cannot be removed without
 /// changing the memory layout.
 fn rust_node_has_abi_repr(owner_node: Node, source: &str) -> bool {
-    let mut sibling = crate::parent_index::prev_sibling_of(owner_node);
+    let mut sibling = owner_node.prev_sibling();
     while let Some(candidate) = sibling {
         match candidate.kind() {
             "line_comment" | "block_comment" => {}
@@ -178,7 +178,7 @@ fn rust_node_has_abi_repr(owner_node: Node, source: &str) -> bool {
             }
             _ => break,
         }
-        sibling = crate::parent_index::prev_sibling_of(candidate);
+        sibling = candidate.prev_sibling();
     }
     false
 }

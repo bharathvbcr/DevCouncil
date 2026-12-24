@@ -1048,7 +1048,7 @@ fn rows_deleted_behind_the_write_path_are_written_again() {
         let conn = Connection::open(&db).unwrap();
         let edges = conn
             .execute(
-                "DELETE FROM edge_rows WHERE edge_id IN (
+                "DELETE FROM edge_facts WHERE edge_id IN (
                    SELECT e.edge_id FROM edge_rows e
                     JOIN paths p ON p.id = e.source_file_id
                    WHERE e.valid_to IS NULL AND p.path <> 'mod_1.py' LIMIT 5)",
@@ -1057,7 +1057,7 @@ fn rows_deleted_behind_the_write_path_are_written_again() {
             .unwrap();
         let ledger = conn
             .execute(
-                "DELETE FROM unresolved_rows WHERE unresolved_id IN (
+                "DELETE FROM ledger_rows WHERE unresolved_id IN (
                    SELECT u.unresolved_id FROM unresolved_rows u
                      JOIN paths p ON p.id = u.source_file_id
                     WHERE u.valid_to IS NULL AND p.path <> 'mod_1.py' LIMIT 2)",
@@ -1228,7 +1228,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
         "expected unresolved diff query to use idx_unresolved_rows_live_source, got: {unresolved_diff_plan}"
     );
 
-    let edge_total_plan = explain_plan(&conn, "SELECT COUNT(*) FROM edge_rows", &[]);
+    let edge_total_plan = explain_plan(&conn, "SELECT COUNT(*) FROM edge_facts", &[]);
     assert!(
         edge_total_plan.contains("USING COVERING INDEX"),
         "expected edge_rows total count to use a covering index, got: {edge_total_plan}"
@@ -1236,7 +1236,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
 
     let edge_closed_plan = explain_plan(
         &conn,
-        "SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NOT NULL",
+        "SELECT COUNT(*) FROM edge_facts WHERE valid_to IS NOT NULL",
         &[],
     );
     assert!(
@@ -1244,7 +1244,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
         "expected edge_rows closed count to use idx_edge_rows_closed, got: {edge_closed_plan}"
     );
 
-    let unresolved_total_plan = explain_plan(&conn, "SELECT COUNT(*) FROM unresolved_rows", &[]);
+    let unresolved_total_plan = explain_plan(&conn, "SELECT COUNT(*) FROM ledger_rows", &[]);
     assert!(
         unresolved_total_plan.contains("USING COVERING INDEX"),
         "expected unresolved_rows total count to use a covering index, got: {unresolved_total_plan}"
@@ -1252,7 +1252,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
 
     let unresolved_closed_plan = explain_plan(
         &conn,
-        "SELECT COUNT(*) FROM unresolved_rows WHERE valid_to IS NOT NULL",
+        "SELECT COUNT(*) FROM ledger_rows WHERE valid_to IS NOT NULL",
         &[],
     );
     assert!(
@@ -1262,12 +1262,12 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
 
     let text_lookup_plan = explain_plan(
         &conn,
-        "SELECT id FROM unresolved_texts WHERE text = ?1",
-        &[&"unresolved"],
+        "SELECT id FROM ledger_texts WHERE symbol_id = ?1 AND file_id = ?2 AND shape_id = ?3",
+        &[&1i64, &1i64, &1i64],
     );
     assert!(
-        text_lookup_plan.contains("SEARCH unresolved_texts USING COVERING INDEX"),
-        "expected unresolved_texts lookup to use its UNIQUE(text) autoindex, got: {text_lookup_plan}"
+        text_lookup_plan.contains("SEARCH ledger_texts USING COVERING INDEX"),
+        "expected a ledger text lookup to use its key's autoindex, got: {text_lookup_plan}"
     );
 
     // v34 added `payload_routes`, and an incremental build counts a reused
@@ -1326,7 +1326,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
     // dead-symbol test reachability), v43 (scoped attribution buckets), v44
     // (precomputed graph-intelligence summary tables), and v45 (body-token
     // FTS) each raised the store schema; the reader floor stays at v30.
-    assert_eq!(version, 45);
+    assert_eq!(version, 47);
     assert_eq!(floor, 30);
 
     let _ = fs::remove_dir_all(&dir);
@@ -1358,7 +1358,7 @@ fn isolated_edge_or_unresolved_deletions_trigger_mismatch_fallback() {
             let conn = Connection::open(&db).unwrap();
             let deleted = if delete_edges_only {
                 conn.execute(
-                    "DELETE FROM edge_rows WHERE edge_id IN (
+                    "DELETE FROM edge_facts WHERE edge_id IN (
                        SELECT e.edge_id FROM edge_rows e
                         JOIN paths p ON p.id = e.source_file_id
                        WHERE e.valid_to IS NULL AND p.path <> 'mod_0.py' LIMIT 2)",
@@ -1367,7 +1367,7 @@ fn isolated_edge_or_unresolved_deletions_trigger_mismatch_fallback() {
                 .unwrap()
             } else {
                 conn.execute(
-                    "DELETE FROM unresolved_rows WHERE unresolved_id IN (
+                    "DELETE FROM ledger_rows WHERE unresolved_id IN (
                        SELECT u.unresolved_id FROM unresolved_rows u
                          JOIN paths p ON p.id = u.source_file_id
                         WHERE u.valid_to IS NULL AND p.path <> 'mod_0.py' LIMIT 2)",

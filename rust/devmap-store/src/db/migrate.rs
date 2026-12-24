@@ -3,22 +3,26 @@ use super::{
     Store, UnsupportedSchema, REQUIRED_SCHEMA,
 };
 use crate::schema::{
-    declared_index_names, declared_index_statements, BUILD_HISTORY_TABLE, COVERAGE_GAPS_TABLE,
-    CREATE_SCHEMA_V3, CURRENT_SCHEMA_VERSION, DELTA_REUSE_TABLES, FTS_INTEGRITY_WATERMARK_TABLE,
-    GENERATION_ANALYSIS_META_TABLE, MIGRATION_V10_TO_V11, MIGRATION_V11_TO_V12,
-    MIGRATION_V12_TO_V13, MIGRATION_V14_TO_V15, MIGRATION_V15_TO_V16, MIGRATION_V16_TO_V17,
-    MIGRATION_V17_TO_V18_BACKFILL_EDGES, MIGRATION_V17_TO_V18_BACKFILL_UNRESOLVED,
-    MIGRATION_V17_TO_V18_RENAME_EDGES, MIGRATION_V17_TO_V18_RENAME_UNRESOLVED,
-    MIGRATION_V18_TO_V19, MIGRATION_V19_TO_V20, MIGRATION_V20_TO_V21, MIGRATION_V21_TO_V22,
-    MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26, MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28,
-    MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V30_TO_V31, MIGRATION_V31_TO_V32,
-    MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34, MIGRATION_V34_TO_V35, MIGRATION_V35_TO_V36,
-    MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40,
-    MIGRATION_V39_TO_V40_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41,
-    MIGRATION_V41_TO_V42, MIGRATION_V42_TO_V43, MIGRATION_V43_TO_V44, MIGRATION_V44_TO_V45,
-    MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
-    MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
-    READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    declared_index_names, declared_index_statements, without_indexes_on_views, BUILD_HISTORY_TABLE,
+    COVERAGE_GAPS_TABLE, CREATE_SCHEMA_V3, CURRENT_SCHEMA_VERSION, DELTA_REUSE_TABLES,
+    FTS_INTEGRITY_WATERMARK_TABLE, GENERATION_ANALYSIS_META_TABLE, MIGRATION_V10_TO_V11,
+    MIGRATION_V11_TO_V12, MIGRATION_V12_TO_V13, MIGRATION_V14_TO_V15, MIGRATION_V15_TO_V16,
+    MIGRATION_V16_TO_V17, MIGRATION_V17_TO_V18_BACKFILL_EDGES,
+    MIGRATION_V17_TO_V18_BACKFILL_UNRESOLVED, MIGRATION_V17_TO_V18_RENAME_EDGES,
+    MIGRATION_V17_TO_V18_RENAME_UNRESOLVED, MIGRATION_V18_TO_V19, MIGRATION_V19_TO_V20,
+    MIGRATION_V20_TO_V21, MIGRATION_V21_TO_V22, MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26,
+    MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28, MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30,
+    MIGRATION_V30_TO_V31, MIGRATION_V31_TO_V32, MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34,
+    MIGRATION_V34_TO_V35, MIGRATION_V35_TO_V36, MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38,
+    MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40, MIGRATION_V39_TO_V40_BYTES_COLUMN,
+    MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41, MIGRATION_V41_TO_V42, MIGRATION_V42_TO_V43,
+    MIGRATION_V43_TO_V44, MIGRATION_V44_TO_V45, MIGRATION_V4_TO_V5,
+    MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8,
+    MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
+    SEED_REBIND_TABLE, SKIPPED_SCHEMA_VERSIONS, V47_EDGE_BACKFILL, V47_EDGE_SWAP, V47_EDGE_TABLES,
+    V47_LEDGER_INDEXES, V47_LEDGER_SWAP, V47_LEDGER_TABLES, V47_LITERAL_INDEXES,
+    V47_PAYLOAD_BACKFILL, V47_PAYLOAD_SWAP, V47_PAYLOAD_TABLES, V47_PAYLOAD_VERSION_INDEX,
+    V47_SYMBOL_TEXTS, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -154,6 +158,20 @@ impl Store {
             )));
         }
         Ok(Some(floor as i32))
+    }
+
+    /// Run a rung that indexes the row tables.
+    ///
+    /// A store stamped below v47 may already carry its views (every rung is
+    /// re-entrant), and `CREATE INDEX IF NOT EXISTS` on a view is an error, not
+    /// a no-op. Those indexes exist on the tables behind the views, or
+    /// [`Self::heal_declared_indexes`] puts them there.
+    fn index_row_tables(conn: &Connection, batch: &str) -> Result<()> {
+        if Self::relation_is_table(conn, "ledger_rows")? {
+            conn.execute_batch(&without_indexes_on_views(batch))
+        } else {
+            conn.execute_batch(batch)
+        }
     }
 
     /// The v28 rung: move nodes, literals, full-text rows, file membership and
@@ -303,7 +321,7 @@ impl Store {
     /// The v31 rung: add the live-source index and the partial
     /// `source_symbol` index on `unresolved_rows` ([`MIGRATION_V30_TO_V31`]).
     fn migrate_to_v31(conn: &Connection) -> Result<()> {
-        conn.execute_batch(MIGRATION_V30_TO_V31)
+        Self::index_row_tables(conn, MIGRATION_V30_TO_V31)
     }
 
     /// The v32 rung: create `ask_fts` and backfill pre-tokenized symbol names,
@@ -413,7 +431,7 @@ impl Store {
     /// The v33 rung: create the precomputed edge-snapshot and generation status
     /// summary tables ([`MIGRATION_V32_TO_V33`]).
     fn migrate_to_v33(conn: &Connection) -> Result<()> {
-        conn.execute_batch(MIGRATION_V32_TO_V33)?;
+        Self::index_row_tables(conn, MIGRATION_V32_TO_V33)?;
         Ok(())
     }
 
@@ -573,6 +591,63 @@ impl Store {
         Self::backfill_ask_fts(conn)?;
         Self::backfill_ask_body_fts(conn)?;
         Ok(())
+    }
+
+    /// The v47 rung: move the row tables' text into dictionaries
+    /// ([`V47_LEDGER_TABLES`]).
+    ///
+    /// Guarded on the shape, like the v22 and v28 rungs: a relation that is
+    /// already a view has been moved. Rows are counted before and after and a
+    /// difference refuses the migration, whose one transaction then leaves the
+    /// v45 store whole.
+    fn migrate_to_v47(conn: &Connection) -> Result<()> {
+        let refuse_lost_rows = |moved: &[(&str, &str)]| -> Result<()> {
+            for (old, new) in moved {
+                let (before, after): (i64, i64) = conn.query_row(
+                    &format!("SELECT (SELECT COUNT(*) FROM {old}), (SELECT COUNT(*) FROM {new})"),
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                if before != after {
+                    return Err(refusal(format!(
+                        "moving `{old}` to schema 47 changed its row count: {before} before, \
+                         {after} after; the store has been left unmigrated"
+                    )));
+                }
+            }
+            Ok(())
+        };
+        conn.execute_batch(V47_SYMBOL_TEXTS)?;
+        if Self::relation_is_table(conn, "unresolved_rows")? {
+            conn.execute_batch(V47_LEDGER_TABLES)?;
+            super::interned::backfill_ledger(conn)?;
+            refuse_lost_rows(&[
+                ("unresolved_rows", "ledger_rows"),
+                ("unresolved_texts", "ledger_texts"),
+            ])?;
+            conn.execute_batch(V47_LEDGER_SWAP)?;
+            conn.execute_batch(V47_LEDGER_INDEXES)?;
+        }
+        if Self::relation_is_table(conn, "payload_literals")? {
+            conn.execute_batch(V47_PAYLOAD_TABLES)?;
+            conn.execute_batch(V47_PAYLOAD_BACKFILL)?;
+            refuse_lost_rows(&[
+                ("payload_literals", "literal_rows"),
+                ("payload_clone_blocks", "clone_block_rows"),
+            ])?;
+            conn.execute_batch(V47_PAYLOAD_SWAP)?;
+            conn.execute_batch(V47_LITERAL_INDEXES)?;
+        }
+        if Self::relation_is_table(conn, "edge_rows")? {
+            conn.execute_batch(V47_EDGE_TABLES)?;
+            conn.execute_batch(V47_EDGE_BACKFILL)?;
+            refuse_lost_rows(&[("edge_rows", "edge_facts")])?;
+            conn.execute_batch(V47_EDGE_SWAP)?;
+        }
+        // Every pair it held is in `delta_file_state.deps_blob` too.
+        conn.execute_batch("DROP TABLE IF EXISTS delta_bucket_deps;")?;
+        conn.execute_batch(V47_PAYLOAD_VERSION_INDEX)?;
+        Self::release_free_pages(conn)
     }
 
     /// Populate `ask_body_fts` for every stored payload, reading one file at a
@@ -1199,9 +1274,12 @@ impl Store {
     /// the predicate is stated once and consulted from both places.
     ///
     /// 0 is a store with no schema yet; 1 and 2 are the Python engine's
-    /// databases, which this kernel never wrote and cannot read.
+    /// databases, which this kernel never wrote and cannot read. The numbers in
+    /// [`SKIPPED_SCHEMA_VERSIONS`] have no rung.
     pub fn schema_is_migratable(version: i32) -> bool {
-        version == 0 || (3..=CURRENT_SCHEMA_VERSION).contains(&version)
+        version == 0
+            || ((3..=CURRENT_SCHEMA_VERSION).contains(&version)
+                && !SKIPPED_SCHEMA_VERSIONS.contains(&version))
     }
 
     pub(super) fn migrate(conn: &mut Connection, store: &str) -> Result<()> {
@@ -1300,7 +1378,8 @@ impl Store {
             Self::migrate_to_v43(tx)?;
             Self::migrate_to_v44(tx)?;
             Self::migrate_to_v45(tx)?;
-            // That rung drops the six flat tables the batches above just made
+            Self::migrate_to_v47(tx)?;
+            // v28 drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
             // reclaiming" to `vacuum_if_needed`. Nothing is referenced by
@@ -1571,7 +1650,7 @@ impl Store {
             }
             // Unconditional, and idempotent by `IF NOT EXISTS`: the v18 shape
             // must exist at the end of this rung however the store arrived.
-            tx.execute_batch(VALIDITY_RANGE_TABLES)?;
+            Self::index_row_tables(tx, VALIDITY_RANGE_TABLES)?;
             if carry_edges {
                 tx.execute_batch(MIGRATION_V17_TO_V18_BACKFILL_EDGES)?;
             }
@@ -1684,7 +1763,7 @@ impl Store {
         if version == 23 {
             // `CREATE INDEX IF NOT EXISTS`, so a racing opener that already
             // built it makes this a no-op rather than a failure.
-            conn.execute_batch(MIGRATION_V23_TO_V24)?;
+            Self::index_row_tables(conn, MIGRATION_V23_TO_V24)?;
             conn.execute("PRAGMA user_version = 24", [])?;
             version = 24;
         }
@@ -1803,6 +1882,12 @@ impl Store {
             Self::migrate_to_v45(conn)?;
             conn.execute("PRAGMA user_version = 45", [])?;
             version = 45;
+        }
+        // No rung makes or leaves a 46: see `SKIPPED_SCHEMA_VERSIONS`.
+        if version == 45 {
+            Self::migrate_to_v47(conn)?;
+            conn.execute("PRAGMA user_version = 47", [])?;
+            version = 47;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

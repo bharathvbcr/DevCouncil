@@ -25,7 +25,7 @@
 //! of its own. It is also what the declaration *means*: `mod foo;` inside a
 //! module declares `self::foo`.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use super::{file_import, unquote};
 use crate::model::ExtractedImport;
@@ -103,7 +103,7 @@ pub(crate) fn extract_mod(node: Node, source: &str, imports: &mut Vec<ExtractedI
 /// separate children, so `#[ path  =  "x.rs" ]` and `#[path="x.rs"]` are the
 /// same tree and only one of them survives text surgery.
 fn path_attribute(node: Node, source: &str) -> Option<String> {
-    let mut sibling = crate::parent_index::prev_sibling_of(node);
+    let mut sibling = node.prev_sibling();
     while let Some(current) = sibling {
         match current.kind() {
             "attribute_item" => {
@@ -118,7 +118,7 @@ fn path_attribute(node: Node, source: &str) -> Option<String> {
             // Anything else ends the attribute run — the previous item.
             _ => return None,
         }
-        sibling = crate::parent_index::prev_sibling_of(current);
+        sibling = current.prev_sibling();
     }
     None
 }
@@ -147,7 +147,7 @@ fn rust_mod_is_cfg_test(node: Node, source: &str) -> bool {
     let mut current = Some(node);
     while let Some(item) = current {
         if item.kind() == "mod_item" {
-            let mut sibling = crate::parent_index::prev_sibling_of(item);
+            let mut sibling = item.prev_sibling();
             while let Some(prev) = sibling {
                 match prev.kind() {
                     "attribute_item" => {
@@ -159,7 +159,7 @@ fn rust_mod_is_cfg_test(node: Node, source: &str) -> bool {
                     "line_comment" | "block_comment" => {}
                     _ => break,
                 }
-                sibling = crate::parent_index::prev_sibling_of(prev);
+                sibling = prev.prev_sibling();
             }
         }
         current = item.parent();

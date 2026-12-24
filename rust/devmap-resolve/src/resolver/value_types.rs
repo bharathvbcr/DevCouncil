@@ -135,6 +135,7 @@ impl Resolver {
                 }
             }
         }
+        let calls = CallIndex::new(&ext.calls);
         for (name, spans) in declarations {
             // Two module-level declarations of one name: the type is whichever
             // ran last, which is not a fact the extraction holds.
@@ -193,14 +194,12 @@ impl Resolver {
                 }
                 if reference.kind == ReferenceKind::Call
                     && family == LangFamily::JsTs
-                    && reference
-                        .initializer_shape(&ext.calls)
-                        .is_some_and(|shape| {
-                            matches!(
-                                shape.as_str(),
-                                "$state" | "$state.raw" | "$derived" | "untrack"
-                            )
-                        })
+                    && reference.initializer_shape(&calls).is_some_and(|shape| {
+                        matches!(
+                            shape.as_str(),
+                            "$state" | "$state.raw" | "$derived" | "untrack"
+                        )
+                    })
                 {
                     continue;
                 }
@@ -226,7 +225,7 @@ impl Resolver {
             } else if initializer.kind == ReferenceKind::Call {
                 // A factory. Its declaration may sit in a file not yet indexed,
                 // so the shape is kept and resolved when it is read.
-                if let Some(shape) = initializer.initializer_shape(&ext.calls) {
+                if let Some(shape) = initializer.initializer_shape(&calls) {
                     self.module_value_factories.insert(key, (family, shape));
                 }
             }

@@ -285,7 +285,7 @@ fn a_one_file_edit_writes_one_files_worth_of_rows_to_every_relation() {
     // Every comparison below is vacuous against a fixture that stored nothing,
     // and a fixture can come to store nothing by a change to the extractor
     // rather than to anything this file is about.
-    for relation in ["payload_nodes", "nodes_fts", "file_rows", "edge_rows"] {
+    for relation in ["payload_nodes", "nodes_fts", "file_rows", "edge_facts"] {
         assert!(
             before.get(relation).copied().unwrap_or(0) > 100,
             "the fixture must hold enough `{relation}` rows for a one-file edit's \
@@ -507,7 +507,7 @@ fn literal_index_rootpage(conn: &rusqlite::Connection) -> Option<i64> {
     conn.query_row(
         "SELECT rootpage FROM sqlite_master
           WHERE type = 'index' AND name = 'idx_payload_literals_value'
-            AND tbl_name = 'payload_literals'",
+            AND tbl_name = 'literal_rows'",
         [],
         |row| row.get(0),
     )
@@ -522,9 +522,7 @@ fn schema_version(conn: &rusqlite::Connection) -> i64 {
 
 fn assert_integrity_ok(conn: &rusqlite::Connection) {
     let status: String = conn
-        .query_row("PRAGMA integrity_check(payload_literals)", [], |row| {
-            row.get(0)
-        })
+        .query_row("PRAGMA integrity_check(literal_rows)", [], |row| row.get(0))
         .unwrap();
     assert_eq!(
         status, "ok",
@@ -651,6 +649,11 @@ fn cold_write_with_no_insertable_literals_leaves_literal_index_untouched() {
     let store = Store::open(&db).unwrap();
 
     let inspect = rusqlite::Connection::open(&db).unwrap();
+    // The symbol dictionary rebuilds its own index when it starts empty; one
+    // text in it leaves the literal index as the only DDL this write could run.
+    inspect
+        .execute("INSERT INTO symbol_texts (text) VALUES ('earlier')", [])
+        .unwrap();
     let rootpage_before = literal_index_rootpage(&inspect)
         .expect("schema creation must install idx_payload_literals_value");
     let schema_before = schema_version(&inspect);
@@ -706,8 +709,8 @@ fn failed_cold_write_rolls_back_literal_index_drop_cleanly() {
     inspect
         .execute_batch(
             "CREATE TRIGGER fail_second_literal
-             BEFORE INSERT ON payload_literals
-             WHEN (SELECT COUNT(*) FROM payload_literals) >= 1
+             BEFORE INSERT ON literal_rows
+             WHEN (SELECT COUNT(*) FROM literal_rows) >= 1
              BEGIN
                  SELECT RAISE(ABORT, 'injected literal failure');
              END;",

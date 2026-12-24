@@ -766,3 +766,78 @@ fn rust_unique_rung_declines_absent_and_preserves_glob_and_sole_block_glob() {
         "rust_unique_rung_declines must not decline RustOrigin::Glob"
     );
 }
+
+#[test]
+#[cfg(feature = "parse")]
+fn js_ts_module_boundary_blocks_unimported_bare_unique_global() {
+    let unimported = resolve(&[
+        ("src/other.ts", "export function otherHelper() { return 2; }\n"),
+        ("src/defs.ts", "export function uniqueHelper() { return 1; }\n"),
+        (
+            "src/caller.ts",
+            "import { otherHelper } from './other';\nexport function run() { return otherHelper() + uniqueHelper(); }\n",
+        ),
+    ]);
+    assert!(
+        !edge_rows(&unimported)
+            .iter()
+            .any(|e| e == "src/caller.ts::run->src/defs.ts::uniqueHelper"),
+        "unimported bare call across TS modules must not bind via UniqueGlobal: {:?}",
+        edge_rows(&unimported)
+    );
+
+    let imported = resolve(&[
+        ("src/defs.ts", "export function uniqueHelper() { return 1; }\n"),
+        (
+            "src/caller.ts",
+            "import { uniqueHelper } from './defs';\nexport function run() { return uniqueHelper(); }\n",
+        ),
+    ]);
+    assert!(
+        edge_rows(&imported)
+            .iter()
+            .any(|e| e == "src/caller.ts::run->src/defs.ts::uniqueHelper"),
+        "imported call across TS modules must bind via ImportScoped: {:?}",
+        edge_rows(&imported)
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn go_package_boundary_blocks_unimported_bare_unique_global() {
+    let cross_pkg = resolve(&[
+        (
+            "pkg_a/defs.go",
+            "package pkga\nfunc UniqueGoHelper() int { return 1 }\n",
+        ),
+        (
+            "pkg_b/caller.go",
+            "package pkgb\nfunc Run() int { return UniqueGoHelper() }\n",
+        ),
+    ]);
+    assert!(
+        !edge_rows(&cross_pkg)
+            .iter()
+            .any(|e| e == "pkg_b/caller.go::Run->pkg_a/defs.go::UniqueGoHelper"),
+        "unimported bare call across Go packages must not bind via UniqueGlobal: {:?}",
+        edge_rows(&cross_pkg)
+    );
+
+    let same_pkg = resolve(&[
+        (
+            "pkg_a/defs.go",
+            "package pkga\nfunc UniqueGoHelper() int { return 1 }\n",
+        ),
+        (
+            "pkg_a/caller.go",
+            "package pkga\nfunc Run() int { return UniqueGoHelper() }\n",
+        ),
+    ]);
+    assert!(
+        edge_rows(&same_pkg)
+            .iter()
+            .any(|e| e == "pkg_a/caller.go::Run->pkg_a/defs.go::UniqueGoHelper"),
+        "same-package bare call in Go must still resolve: {:?}",
+        edge_rows(&same_pkg)
+    );
+}
