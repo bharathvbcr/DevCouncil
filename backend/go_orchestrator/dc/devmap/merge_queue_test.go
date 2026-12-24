@@ -134,9 +134,7 @@ cat <<'EOF'
 {"status":"conflicts","verified":true,"csr_graph_available":true,"has_conflicts":true,"targets_requested":2,"targets_analyzed":2,"truncated":false,"conflict_matrix":[{"target_a":"pr-a","target_b":"pr-b","relation":"git_merge_tree","direct_symbol_overlap":0,"path_add_add_collisions":0,"caller_callee_links":0,"git_merge_tree_conflict":true,"merge_tree_paths":["NOTES.txt"]}],"compatible_batches":[{"batch_index":0,"targets":["pr-a"],"max_risk_score":1,"total_risk_score":1},{"batch_index":1,"targets":["pr-b"],"max_risk_score":1,"total_risk_score":1}]}
 EOF
 `
-	if err := os.WriteFile(fakeDevmap, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake devmap: %v", err)
-	}
+	writeFakeBinary(t, fakeDevmap, script)
 
 	client := New(fakeDevmap, repoDir)
 	pairs := []ExternalConflictPair{

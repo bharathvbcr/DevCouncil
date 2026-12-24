@@ -16,6 +16,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 func TestMain(m *testing.M) {
@@ -546,6 +547,7 @@ func TestPRGateE2EDegradedGitattributesDiffSuppression(t *testing.T) {
 }
 
 func TestPRGateE2EHeadMismatchError(t *testing.T) {
+	testsupport.RequireShellFakes(t)
 	repo, git := setupPRGateRepo(t)
 	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
 	git("add", ".")
