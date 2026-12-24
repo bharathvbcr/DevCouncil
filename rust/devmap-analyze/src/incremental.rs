@@ -23,7 +23,7 @@ use crate::arch::{infer_subsystem, is_excluded_cycle_path, DEFAULT_SUBSYSTEM_MIN
 use crate::bloat::SymbolSizeRecord;
 use crate::clones::{clone_coverage, CloneCoverage};
 use crate::dead_clusters::strongly_connected_components;
-use crate::edit_shape::{same_shape, ByteShift};
+use crate::edit_shape::{same_shape, same_source, ByteShift};
 use crate::graph_intel::{
     compute_precomputed_intel, god_node_path_and_name, FileCouplingRecord, GodNode,
     PrecomputedGraphIntel,
@@ -179,8 +179,7 @@ fn only_positions_moved<R: ResolutionView>(
             == ledger_rows_for(new_resolution, affected_files)
         // Which declarations an ambiguous call may reach is in neither: the
         // ledger row and its class read the same with another candidate set.
-        && open_names(prev_resolution, affected_files)
-            == open_names(new_resolution, affected_files)
+        && open_names(prev_resolution, affected_files) == open_names(new_resolution, affected_files)
 }
 
 /// Move the site byte of every dead-code row whose evidence lies in an affected
@@ -200,9 +199,13 @@ fn move_evidence(
         let Some(path) = affected_files.get(path) else {
             continue;
         };
-        let shift = shifts.entry(path).or_insert_with(|| {
-            ByteShift::between(prev_map.get(path.as_str())?, new_map.get(path.as_str())?)
-        });
+        let (old, new) = (prev_map.get(path.as_str()), new_map.get(path.as_str()));
+        if old.zip(new).is_some_and(|(old, new)| same_source(old, new)) {
+            continue;
+        }
+        let shift = shifts
+            .entry(path)
+            .or_insert_with(|| ByteShift::between(old?, new?));
         let Some(now) = shift.as_ref().and_then(|shift| shift.moved(byte)) else {
             return false;
         };

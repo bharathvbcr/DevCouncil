@@ -11,6 +11,12 @@ use std::collections::HashMap;
 
 use devmap_extract::model::{Extraction, ParseOutcome, Span};
 
+/// Whether both were read from the same bytes with the same outcome. Most files a
+/// build re-resolves are: only something they refer to was edited.
+pub(crate) fn same_source(old: &Extraction, new: &Extraction) -> bool {
+    old.content_hash == new.content_hash && old.parse_outcome == new.parse_outcome
+}
+
 /// Whether the analysis passes read the same facts from `old` and `new`, byte
 /// positions aside.
 ///
@@ -19,6 +25,9 @@ use devmap_extract::model::{Extraction, ParseOutcome, Span};
 /// parsed file never matches: its error regions are judged against declaration
 /// spans, so there a moved byte is a different fact.
 pub(crate) fn same_shape(old: &Extraction, new: &Extraction) -> bool {
+    if same_source(old, new) {
+        return true;
+    }
     if matches!(old.parse_outcome, ParseOutcome::Partial { .. })
         || matches!(new.parse_outcome, ParseOutcome::Partial { .. })
     {
