@@ -320,7 +320,7 @@ pub(crate) fn create_private_temp(path: &Path) -> std::io::Result<std::fs::File>
     options.open(path)
 }
 
-/// Remove the streamed files of builds that died before they could.
+/// Remove the staging files of builds that died before they could.
 #[cfg(feature = "parse")]
 pub(crate) fn sweep_orphaned_build_temps(dir: &Path) {
     sweep_orphaned_temps(
@@ -329,6 +329,7 @@ pub(crate) fn sweep_orphaned_build_temps(dir: &Path) {
             STAGE2_UNRESOLVED_TEMP_PREFIX,
             STAGE2_DELTA_STATE_TEMP_PREFIX,
             RESOLVER_SNAPSHOT_TEMP_PREFIX,
+            crate::payload_stage::STAGE_DB_PREFIX,
         ],
     );
 }

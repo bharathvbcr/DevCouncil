@@ -24,6 +24,7 @@ pub mod schema;
 pub mod scoped_attribution;
 pub mod seed;
 pub mod source_identities;
+pub mod strip;
 pub mod summary_snapshot;
 #[cfg(test)]
 #[path = "../tests/support/v45_shape.rs"]
@@ -53,6 +54,7 @@ pub use csr::{
     CsrHashMatches, CsrHeader, CsrNodeRecord, CsrUnsupportedVersion, FastBitSet,
     IncrementalDigestEngine, CSR_FLAG_HASH_INDICES, DC_GRAPH_MAGIC, DC_GRAPH_VERSION,
 };
+pub use db::EXPORTS_ON_REQUEST;
 pub use db::{
     checked_min_confidence, current_git_head, resolve_base_branch_head_shas,
     resolver_snapshot_sidecar_path, AskFtsCandidate, AskFtsOptions, AskFtsPage, BuildHistoryRow,
@@ -72,7 +74,7 @@ pub use db::{
     RESOLVER_SNAPSHOT_SIDECAR_NAME, UNAVAILABLE_HEAD,
 };
 #[cfg(any(test, feature = "test-hooks"))]
-pub use db::{count_query_reads, QueryReadCounts};
+pub use db::{count_query_reads, interruption, QueryReadCounts};
 #[cfg(feature = "parse")]
 pub use db::{
     encode_resolver_snapshot_zst, encode_resolver_snapshot_zst_to_temp_file, encode_seam_state_zst,

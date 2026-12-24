@@ -273,7 +273,7 @@ Remote cache artifacts (`devmap cache pack|unpack|push|pull` in `rust/devmap-cli
 - **Wire format & cipher:** Fixed 17-byte header (`b"DMC1"` || `1u8` version || 12-byte CSPRNG nonce) followed by RFC 8439 ChaCha20-Poly1305 ciphertext and 16-byte authentication tag.
 - **Key derivation & AAD binding:** Per-repo subkey derived via RFC 5869 HKDF-SHA256 (`devmap-cache-hkdf-v1` salt from `DEVMAP_CACHE_ENCRYPTION_KEY`), with AAD authenticating `devmap-cache/v1\0` || `repo_root_hash`.
 - **Fail-closed remote operations:** Both `devmap cache push` and `devmap cache pull` refuse plaintext `.tar.gz` archives (`missing DMC1 header` / `must start with DMC1`), missing keys, unsupported container versions, truncated inputs, or tag mismatches (`--allow-plaintext` applies strictly to local offline pack/unpack archives).
-- **Default literal stripping & memory hygiene:** Packed cache stores strip source literals unless `--include-literals` is explicitly passed; read-side secret-path redaction (`dc_glob::secret_paths`, `dc-redact`) still applies. Key material is zeroized after derivation/use.
+- **Default literal stripping & memory hygiene:** Packed cache stores strip source literals unless `--include-literals` is explicitly passed. What a program is called and wired by stays, less any credential shape in it: names (also one computed from a literal), file paths, import paths, route patterns. Every table is listed with what becomes of it (`devmap-store/src/strip.rs`), an unlisted table refuses the export, and the finished file is gone through a second time before it is packed. The next build on an unpacked store reads every file again. Read-side secret-path redaction (`dc_glob::secret_paths`, `dc-redact`) still applies. Key material is zeroized after derivation/use.
 
 These checks protect against hostile repository paths and files. They are not
 an operating-system sandbox against a privileged actor or another process
@@ -455,6 +455,27 @@ redacted afterwards.
   `literals`,
   `search`, `ask` (with `--evidence`), `explore` and `skeleton` mark such
   items `withheld: secret_path` and return no source for them.
+  The first build with an extractor that withholds more than the one before
+  also cleans the rest of the file: it keeps the latest generation only, sweeps
+  the text dictionaries, merges the full-text indexes and rewrites the store,
+  so freed pages go as well. That takes free space of about twice the store,
+  and once its size on the disk of the temporary folder. Without it, or while
+  another process is reading, the build says that the clean-up waits, `devmap
+  status --json` has `older_text_pending: true` with the reason in
+  `older_text_waits_for` (`null` in both means that it could not tell), no lane
+  is based on the store, and the next build tries again. `repo_map.json`,
+  `code_graph.json` and `code_graph.compact.json` repeat what the store said,
+  so those that exist are written again first; one that cannot be written has
+  the clean-up wait. A code graph of DevMap beside a `repo_map.json` of another
+  program cannot be written and is deleted. `map.html`, `graph.html`,
+  `graph.graphml`, links, files in a linked directory and files that another
+  program wrote are left alone. The build names both. A new index beside such
+  files goes through the same clean-up. `devmap build --seed-from` and `devmap
+  seed --stacked` replace the worktree's own earlier exports without naming
+  them; a plain `devmap seed` and `devmap cache unpack` leave them, so delete
+  them before. The copy of a store in an
+  archive made earlier, in a backup or in a lane's sealed base is not reached,
+  nor is a file exported elsewhere: delete those, and seed the lanes again.
 
 ## Verification
 

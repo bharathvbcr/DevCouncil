@@ -277,8 +277,12 @@ impl Store {
     /// checkpoint.
     ///
     /// Used on narrow delta builds that skipped pruning to avoid paying a
-    /// full WAL checkpoint when no pages were freed.
+    /// full WAL checkpoint when no pages were freed. A store that still has
+    /// older text to take out needs one whatever its freelist.
     pub fn freelist_needs_vacuum_without_checkpoint(&self) -> Result<bool> {
+        if self.may_hold_older_text()? {
+            return Ok(true);
+        }
         let conn = lock_conn(&self.conn)?;
         let freelist_count: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
         let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
@@ -416,6 +420,16 @@ impl Store {
     /// across those 15 builds, and the WAL stayed truncated. Reclaim time went
     /// from 937 ms to 2 ms over the same window.
     pub fn vacuum_if_needed(&self) -> Result<VacuumOutcome> {
+        self.vacuum_if_needed_after(&mut || Ok(()))
+    }
+
+    /// [`Self::vacuum_if_needed`] for a store that files were exported from.
+    /// `renew_exports` runs before older text is taken out, see
+    /// [`Self::take_out_older_text_after`].
+    pub fn vacuum_if_needed_after(
+        &self,
+        renew_exports: &mut dyn FnMut() -> std::result::Result<(), String>,
+    ) -> Result<VacuumOutcome> {
         // Checkpoint before reading the page accounting.
         //
         // In WAL mode `PRAGMA freelist_count` reports the *main database file*.
@@ -436,6 +450,39 @@ impl Store {
         // refusing to reclaim because bookkeeping was unavailable would be
         // worse than reclaiming on a conservative estimate.
         let checkpoint_before = self.checkpoint_wal().ok();
+
+        if self.may_hold_older_text()? {
+            let (freelist_before, page_count_before) = {
+                let conn = lock_conn(&self.conn)?;
+                (
+                    conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?,
+                    conn.query_row("PRAGMA page_count", [], |row| row.get(0))?,
+                )
+            };
+            // The generation is written by now; a clean-up that fails is one
+            // that waits, not a build that failed.
+            let waits = self
+                .take_out_older_text_after(renew_exports)
+                .unwrap_or_else(|error| Some(error.to_string()));
+            match waits {
+                None => {
+                    let conn = lock_conn(&self.conn)?;
+                    let page_count: i64 =
+                        conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+                    return Ok(VacuumOutcome {
+                        freelist_before,
+                        page_count_before,
+                        action: VacuumAction::CleanedOlderText,
+                        checkpoint: checkpoint_before,
+                        pages_freed: (page_count_before - page_count).max(0),
+                    });
+                }
+                Some(why) => eprintln!(
+                    "devmap-store: this index may still hold text that earlier versions \
+                     stored and this one withholds. Taking it out waits for a later build: {why}"
+                ),
+            }
+        }
 
         let conn = lock_conn(&self.conn)?;
         let freelist_count: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
@@ -1190,6 +1237,19 @@ impl Store {
         keep_generations: usize,
         pinned_head_shas: &[&str],
     ) -> Result<usize> {
+        self.prune_generations(keep_generations, pinned_head_shas, false)
+    }
+
+    /// [`Self::prune_generations_keeping`]; `thorough` also takes out what a
+    /// prune leaves for later because nothing reads it: dictionary texts below
+    /// the sweep's threshold, and the words of deleted rows in every full-text
+    /// index. It does so when there is no generation to delete, too.
+    pub(super) fn prune_generations(
+        &self,
+        keep_generations: usize,
+        pinned_head_shas: &[&str],
+        thorough: bool,
+    ) -> Result<usize> {
         // Foreign keys are off for this transaction and on again after it.
         //
         // `unresolved_rows` declares `source_file_id`, `reason_id` and
@@ -1214,6 +1274,7 @@ impl Store {
         // between the SELECT and the DELETEs, so the stale list could prune a
         // generation that is now within the retention window.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::withdraw_a_stamp_that_is_wrong(&tx)?;
 
         let gen_rows: Vec<(u32, String)> = {
             let mut stmt = tx.prepare("SELECT id, head_sha FROM generations ORDER BY id DESC")?;
@@ -1223,7 +1284,7 @@ impl Store {
             rows
         };
 
-        if gen_rows.len() <= keep_generations {
+        if gen_rows.is_empty() || (gen_rows.len() <= keep_generations && !thorough) {
             drop(tx);
             conn.restore()?;
             return Ok(0);
@@ -1256,7 +1317,7 @@ impl Store {
             .filter(|id| !retained.contains(id))
             .collect();
 
-        if to_prune.is_empty() {
+        if to_prune.is_empty() && !thorough {
             drop(tx);
             conn.restore()?;
             return Ok(0);
@@ -1423,7 +1484,7 @@ impl Store {
         // next prune that does delete ledger rows, which bounds it; the early
         // return above already gives a prune that drops no generation the same
         // contract.
-        let texts_retired = if ledger_rows_deleted > 0 {
+        let texts_retired = if ledger_rows_deleted > 0 || thorough {
             tx.execute(
                 "DELETE FROM ledger_texts WHERE id NOT IN (SELECT reason_id FROM ledger_rows)
                     AND id NOT IN (SELECT classification_id FROM ledger_rows)",
@@ -1481,7 +1542,7 @@ impl Store {
             refuse_dangling_references(&tx, "ledger_text_shapes")?;
         }
 
-        Self::retire_symbol_texts(&tx)?;
+        Self::retire_symbol_texts(&tx, thorough)?;
 
         // FTS5 deletes only tombstone their postings; without a merge the freed
         // space stays inside the index and the prune reclaims nothing there.
@@ -1492,9 +1553,15 @@ impl Store {
         // prune that deleted nothing from the index. A one-file edit retires one
         // payload's rows, and the rows it adds are a small new segment the
         // index merges on its own schedule.
-        if fts_rows_removed > 0 {
+        if fts_rows_removed > 0 || thorough {
             tx.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('optimize')", [])?;
             tx.execute("INSERT INTO ask_fts(ask_fts) VALUES('optimize')", [])?;
+        }
+        if thorough {
+            tx.execute(
+                "INSERT INTO ask_body_fts(ask_body_fts) VALUES('optimize')",
+                [],
+            )?;
         }
 
         tx.commit()?;
@@ -1546,6 +1613,7 @@ impl Store {
     pub fn prune_extraction_cache(&self) -> Result<usize> {
         let mut conn = lock_conn(&self.conn)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::withdraw_a_stamp_that_is_wrong(&tx)?;
         let removed = tx.execute(
             "DELETE FROM extraction_cache
              WHERE (content_hash, language) NOT IN

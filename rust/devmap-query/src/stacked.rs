@@ -776,6 +776,31 @@ fn lock_delta_writer_at(worktree_root: &Path, wait: std::time::Duration) -> Resu
     ordered_lock(LockRank::Delta, || Store::lock_writer_at(&delta_path, wait))
 }
 
+/// Whether another extractor wrote the delta at `path`. One that is locked is an
+/// error. One that cannot be read otherwise is left as it is: reads refuse it and
+/// say why, and the sync that repairs it empties it if it is outdated.
+fn delta_is_outdated(path: &Path) -> Result<bool> {
+    let written_by = DeltaStore::open_read_only(path).and_then(|delta| {
+        delta
+            .map(|delta| delta.extraction_schema_version())
+            .transpose()
+    });
+    match written_by {
+        Ok(None) => Ok(false),
+        Ok(Some(version)) => {
+            Ok(version.as_deref() != Some(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION))
+        }
+        Err(error)
+            if error
+                .downcast_ref::<devmap_store::delta::DeltaBusy>()
+                .is_some() =>
+        {
+            Err(error)
+        }
+        Err(_) => Ok(false),
+    }
+}
+
 /// The writer lock on the lane's `devmap.sqlite` path.
 fn lock_store_writer_at(store: &Path, wait: std::time::Duration) -> Result<OrderedLock> {
     ordered_lock(LockRank::Store, || Store::lock_writer_at(store, wait))
@@ -993,6 +1018,22 @@ fn publish_base_snapshot_with(source_root: &Path, reuse: bool) -> Result<(PathBu
     let key = {
         let store = Store::open_read_only(&source_db)
             .with_context(|| format!("cannot read donor store {}", source_db.display()))?;
+        if store.may_hold_older_text()? {
+            bail!(
+                "donor store {} may hold text an earlier version stored and this one withholds; \
+                 run `devmap build` in {} first",
+                source_db.display(),
+                source_canon.display()
+            );
+        }
+        if store.latest_generation_was_stripped()? {
+            bail!(
+                "donor store {} was unpacked from an archive without literals; run `devmap build` \
+                 in {} first",
+                source_db.display(),
+                source_canon.display()
+            );
+        }
         let generation_id = store.latest_generation_id()?.ok_or_else(|| {
             anyhow::anyhow!(
                 "donor store {} has no indexed generation",
@@ -2132,6 +2173,9 @@ pub fn provision_stacked_worktree_with_gc(
     } else {
         None
     };
+    // One that another extractor wrote may hold text this one withholds, and
+    // the next sync makes it again from the files.
+    let delta_is_outdated = delta_is_outdated(&stack_delta_path(&wt_canon))?;
     let donor = source_canon.to_string_lossy();
     let mut hashed = hash_pointed_base(&common_git_dir, &donor);
     let bases_lock = lock_bases(&common_git_dir, BASES_LOCK_WAIT)?;
@@ -2225,6 +2269,9 @@ pub fn provision_stacked_worktree_with_gc(
     if let Err(err) = placed {
         return Err(err.context(restack_hint(&lease_path)));
     }
+    if delta_is_outdated {
+        discard_staged(&stack_delta_path(&wt_canon));
+    }
     let gc = gc_policy.map(|policy| {
         let policy = GcBasesPolicy {
             protected_key: Some(key.clone()),
@@ -2242,6 +2289,7 @@ pub fn seed_derived_artifacts_and_reuse_caches(
     source_root: &Path,
     worktree_root: &Path,
 ) -> Result<()> {
+    crate::artifacts::remove_own_exports(worktree_root)?;
     let _ = seed_artifact(&repo_map_path(source_root), &repo_map_path(worktree_root))?;
     let _ = seed_artifact(
         &code_graph_path(source_root),
@@ -3098,6 +3146,15 @@ fn open_lane_base(wt_canon: &Path, repo_root_override: Option<String>) -> Result
                 )
             })?;
     check_lease_matches_base(&base, &lease, &lease_path, wt_canon)?;
+    // A sealed file cannot be cleaned; the lane needs one made after the donor
+    // was. The old one goes when no lane leases it.
+    if base.may_hold_older_text()? {
+        bail!(
+            "the lane's base snapshot {} was made from an index that may hold text an earlier \
+             version stored and this one withholds; {hint}",
+            base_sqlite_path.display()
+        );
+    }
     Ok(LaneBase {
         lease,
         lease_path,
