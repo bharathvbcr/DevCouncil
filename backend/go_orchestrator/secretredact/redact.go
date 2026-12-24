@@ -1015,6 +1015,10 @@ func scrubEncodedShadow(text string, rules []fallbackRule) (string, error) {
 		return text, nil
 	}
 	mapped := make([]fallbackSpan, 0, len(shadowSpans))
+	// The end of the JSON string that a header is in, good for every position from
+	// stringFrom to stringEnd. Looked up anew for each header, a text with many
+	// headers in one string, or in none, would be read again for every one.
+	stringFrom, stringEnd := 0, -1
 	for _, sp := range shadowSpans {
 		lo, hi, ok := shadow.origRange(sp.start, sp.end)
 		if !ok || lo < 0 || hi > len(text) || lo >= hi {
@@ -1023,7 +1027,10 @@ func scrubEncodedShadow(text string, rules []fallbackRule) (string, error) {
 		if sp.marker == authHeaderMarker {
 			// The quote that opened the value may have been encoded and the one
 			// that ended it not: that one closes the JSON string.
-			hi = min(hi, jsonStringEnd(text, lo))
+			if lo < stringFrom || lo > stringEnd {
+				stringFrom, stringEnd = lo, jsonStringEnd(text, lo)
+			}
+			hi = min(hi, stringEnd)
 		}
 		mapped = append(mapped, fallbackSpan{start: lo, end: hi, marker: sp.marker})
 	}

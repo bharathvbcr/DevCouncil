@@ -2,6 +2,7 @@ package secretredact
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -149,5 +150,56 @@ func TestScrubKeepsJSONValid(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// The end of a JSON string is looked for once per string and pass, however many
+// headers the string holds. The searches are counted: each can read the rest of
+// the text, so one per header would make the work grow with the square of it.
+func TestScrubLooksForAStringEndOnce(t *testing.T) {
+	search := closingQuoteRe
+	defer func() { closingQuoteRe = search }()
+	calls := 0
+	closingQuoteRe = func() *regexp.Regexp {
+		calls++
+		return search()
+	}
+	const header = "%41uthorization: Token ab" + "c1 "
+	for name, wrap := range map[string]func(string) string{
+		"no string":     func(s string) string { return s },
+		"one string":    func(s string) string { return `{"h":"` + s + `"}` },
+		"after its end": func(s string) string { return `{"h":"` + header + `"} ` + s },
+	} {
+		t.Run(name, func(t *testing.T) {
+			count := func(headers int) int {
+				calls = 0
+				got, err := Scrub(wrap(strings.Repeat(header, headers)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(got, "abc1") {
+					t.Errorf("a value is left with %d headers", headers)
+				}
+				return calls
+			}
+			small, large := count(50), count(400)
+			if small == 0 {
+				t.Fatal("no search was counted")
+			}
+			if large > small {
+				t.Errorf("%d searches for 50 headers, %d for 400", small, large)
+			}
+		})
+	}
+}
+
+// An end that was found belongs to its own string only.
+func TestScrubFindsTheEndOfEachString(t *testing.T) {
+	const value, marker = `%41uthorization: Token t=%22ab` + `c1`, "%41uthorization: Token [REDACTED:auth-header]"
+	in := `["` + value + ` ` + value + `","` + value + `",{"h":"` + value + `"}]`
+	want := `["` + marker + `","` + marker + `",{"h":"` + marker + `"}]`
+	got, err := Scrub(in)
+	if err != nil || got != want {
+		t.Errorf("Scrub(%s) = %s, %v, want %s", in, got, err, want)
 	}
 }
