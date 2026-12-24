@@ -1311,7 +1311,11 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///
 /// 155 withholds more string values from the text it keeps, and a TypeScript
 /// string literal return type keeps its quotes. A v154 payload has neither.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "155";
+///
+/// 156 withholds by one list that names every text of an extraction, reads past
+/// comments, and leaves texts that a second pass does not change. A v155
+/// payload was written before any of that.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "156";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

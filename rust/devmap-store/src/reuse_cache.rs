@@ -3214,7 +3214,7 @@ mod tests {
         for older in [
             "lsp-reuse-47-zst1".to_string(),
             format!("lsp-reuse-{RESOLUTION_REUSE_EPOCH}-zst1"),
-            format!("lsp-reuse-{RESOLUTION_REUSE_EPOCH}-ext154-zst1"),
+            format!("lsp-reuse-{RESOLUTION_REUSE_EPOCH}-ext155-zst1"),
         ] {
             let older = state_dir.join(older);
             std::fs::rename(&current, &older).unwrap();

@@ -17,7 +17,7 @@
 use std::borrow::Cow;
 
 use crate::model::Extraction;
-use crate::quoted::{redact_string_contents, withhold_string_contents};
+use crate::quoted::{redact_string_contents, withhold_string_contents, PASSES};
 
 /// The `withheld` marker a query answer carries for an item whose value or
 /// source span was not shown because its file is a secret path.
@@ -67,6 +67,7 @@ fn kept_literal_value(secret: bool, value: &str) -> Cow<'_, str> {
 }
 
 /// What a text of an extraction is, which decides how much of it is kept.
+#[derive(Clone, Copy)]
 enum Text {
     /// Which file this is about, or a fixed word of the index. Kept.
     Identity,
@@ -294,8 +295,39 @@ fn is_expression(specifier: &str) -> bool {
 }
 
 impl Rule<'_> {
-    /// What is kept of `text`, or `None` for all of it.
+    /// What is kept of `text`, or `None` for all of it. Judging that again
+    /// changes nothing.
     fn kept(&self, kind: Text, text: &str) -> Option<String> {
+        self.settled(text, |text| self.judged(kind, text))
+    }
+
+    /// [`Rule::kept`] for a decorator's line. It is source text whether or not
+    /// it quotes something, and the line can be in another language than the
+    /// file it stands in, whose quotes the file's language does not have.
+    fn kept_decorator(&self, line: &str) -> Option<String> {
+        self.settled(line, |line| {
+            self.judged(Text::Source, line)
+                .or_else(|| self.judged(Text::Reason, line))
+        })
+    }
+
+    fn settled(&self, text: &str, judge: impl Fn(&str) -> Option<String>) -> Option<String> {
+        let mut now = None;
+        for _ in 0..PASSES {
+            match judge(now.as_deref().unwrap_or(text)) {
+                Some(next) => now = Some(next),
+                None => return now,
+            }
+        }
+        let all = if self.secret {
+            WITHHELD_LITERAL_VALUE
+        } else {
+            WITHHELD_CUT_LITERAL
+        };
+        Some(all.to_string())
+    }
+
+    fn judged(&self, kind: Text, text: &str) -> Option<String> {
         // A qualified name starts with the file's path, which can hold a quote.
         if let (Text::Name, Some(name)) = (&kind, text.strip_prefix(self.path)) {
             if !name.is_empty() && !self.path.is_empty() {
@@ -367,13 +399,12 @@ impl Rule<'_> {
     /// also loses its docstrings, which are its own prose.
     fn extraction(&self, payload: &mut serde_json::Value) -> bool {
         let mut changed = false;
-        // A decorator's line is source text whether or not it quotes something.
         for note in rows(payload, "wiring") {
             if note.get("kind").and_then(|kind| kind.as_str()) != Some("FrameworkDecorator") {
                 continue;
             }
             if let Some(serde_json::Value::String(line)) = note.get_mut("details") {
-                if let Some(kept) = self.kept(Text::Source, line) {
+                if let Some(kept) = self.kept_decorator(line) {
                     *line = kept;
                     changed = true;
                 }
@@ -403,7 +434,11 @@ impl Rule<'_> {
             changed |= references.len() != before;
         }
         let names: Vec<String> = rows(payload, "symbols")
-            .filter_map(|symbol| symbol.get("name")?.as_str().map(str::to_string))
+            .filter_map(|symbol| {
+                let name = symbol.get("name")?.as_str()?;
+                let kept = self.kept(kind_of("symbols", "name"), name);
+                Some(kept.unwrap_or_else(|| name.to_string()))
+            })
             .collect();
         for site in rows(payload, "dynamic_dispatch") {
             // The prefix of a method this file declares is a name the index
@@ -413,7 +448,8 @@ impl Rule<'_> {
                 .get("name_prefix")
                 .and_then(|prefix| prefix.as_str())
                 .is_none_or(|prefix| {
-                    !dc_redact::contains_secret(prefix)
+                    self.kept(kind_of("dynamic_dispatch", "name_prefix"), prefix)
+                        .is_none()
                         && (!self.secret
                             || prefix.is_empty()
                             || names.iter().any(|name| name.starts_with(prefix)))
@@ -928,6 +964,73 @@ pub fn show() {
 
         let js = crate::extract_file("secrets/a.js", "import(/* why */ \"./a\");\n");
         assert_eq!(js.imports[0].module_specifier, "./a");
+    }
+
+    /// What is stored of a text is the same however often the rule sees it: a
+    /// scrub or a rebuild of a clean store finds nothing to change.
+    #[test]
+    fn a_kept_text_is_kept_by_the_next_pass() {
+        let token = PLANTED[0];
+        let quoted = format!("connect(\"{token}\").x");
+        let named = format!("called as `{token}`");
+        let texts = [
+            "a//b",
+            "df[[1]]",
+            "a b/* c */",
+            "x['a'](\"b\")",
+            "@app.get('/users')\\n\\",
+            "@app.route('/a')\"b\"",
+            "@Get('/x', \"y\")",
+            quoted.as_str(),
+            named.as_str(),
+            token,
+            WITHHELD_LITERAL_VALUE,
+            "<withheld: cut> hunter2",
+        ];
+        let kinds = [
+            Text::Identity,
+            Text::Value,
+            Text::Path,
+            Text::Name,
+            Text::Specifier,
+            Text::Statement,
+            Text::Reason,
+            Text::Source,
+            Text::Unlisted,
+        ];
+        for (secret, language, text) in [true, false].into_iter().flat_map(|secret| {
+            ["java", "rust", "typescript", "python", "scala", "r"]
+                .into_iter()
+                .flat_map(move |language| texts.map(|text| (secret, language, text)))
+        }) {
+            let rule = Rule {
+                secret,
+                path: "secrets/a",
+                language,
+            };
+            for kind in kinds {
+                if let Some(kept) = rule.kept(kind, text) {
+                    assert_eq!(rule.kept(kind, &kept), None, "{secret} {language}: {text}");
+                }
+            }
+            if let Some(kept) = rule.kept_decorator(text) {
+                assert_eq!(rule.kept_decorator(&kept), None, "{language}: {text}");
+                assert_eq!(rule.kept(Text::Reason, &kept), None, "{language}: {text}");
+            }
+        }
+    }
+
+    /// A Rust test can hold a Python file, whose quotes are lifetimes to Rust.
+    #[test]
+    fn a_decorator_quoted_in_another_language_loses_its_values() {
+        let source = "const S: &str = \"@app.get('~')\\n\\\n@Get('/x', \\\"~\\\")\\n\\\ndef a(): pass\\n\";\n";
+        let source = source.replace('~', PLANTED[3]);
+        let mut json = serde_json::to_value(crate::extract_file("secrets/a.rs", &source)).unwrap();
+        json["source_code"] = serde_json::Value::Null;
+        let wired = json["wiring"].as_array().map_or(0, Vec::len);
+        assert!(wired >= 2, "premise: {json}");
+        assert!(!json.to_string().contains(PLANTED[3]), "{json}");
+        assert!(!withhold_secret_values_json("secrets/a.rs", &mut json));
     }
 
     fn kept_language(extension: &str) -> &'static str {
