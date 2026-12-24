@@ -14,7 +14,7 @@ use devmap_extract::secret::{withhold_values_json, WITHHELD_LITERAL_VALUE};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::db::{payload_digest, Store};
@@ -127,7 +127,8 @@ pub fn strip_staged_literals(staged: &Path) -> Result<()> {
     })?;
     conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA secure_delete = ON;")?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    rewrite(&tx)?;
+    let mut said = HashMap::new();
+    rewrite(&tx, &mut said, None)?;
     // A literal relation that is no longer the tables above would still answer.
     for relation in ["payload_literals", "generation_literals"] {
         let answers: bool = tx.query_row(
@@ -157,15 +158,19 @@ pub fn strip_staged_literals(staged: &Path) -> Result<()> {
         .with_context(|| format!("VACUUM INTO {target} failed after literal scrubbing"))?;
     conn.close().map_err(|(_, error)| error)?;
 
+    let mut places = BTreeSet::new();
     let left = {
         let mut finished = Connection::open(&vacuumed)?;
         let tx = finished.transaction()?;
         // Rolled back on drop: this pass only counts.
-        rewrite(&tx)?
+        rewrite(&tx, &mut said, Some(&mut places))?
     };
     if left > 0 {
         let _ = std::fs::remove_file(&vacuumed);
-        bail!("{left} row(s) still held literals after the scrub; the archive was not written");
+        bail!(
+            "{left} row(s) still held literals after the scrub, in {}; the archive was not written",
+            Vec::from_iter(places).join("; ")
+        );
     }
 
     for suffix in SQLITE_SIDECARS {
@@ -214,38 +219,64 @@ pub(crate) fn empty_what_outlives_its_generation(conn: &Connection) -> rusqlite:
 }
 
 /// Apply [`TABLES`] and return how many rows changed: none, for a store that
-/// has been through this.
-fn rewrite(conn: &Connection) -> Result<usize> {
+/// has been through this. `said` maps each annotation that was changed to what
+/// is kept of it. It is handed from one pass to the next, so that a verdict
+/// that still repeats the first form is found by the second.
+fn rewrite(
+    conn: &Connection,
+    said: &mut HashMap<String, String>,
+    mut places: Option<&mut BTreeSet<String>>,
+) -> Result<usize> {
     let mut changed = 0;
+    let explain = places.is_some();
+    let mut count = |place: &str, rows: usize| {
+        if let (Some(places), true) = (places.as_deref_mut(), rows > 0) {
+            places.insert(place.to_string());
+        }
+        changed += rows;
+    };
     for (table, fate, _) in TABLES {
         if *fate == Emptied && *table != "ask_body_fts" {
-            changed += conn.execute(&format!("DELETE FROM {table}"), [])?;
+            count(table, conn.execute(&format!("DELETE FROM {table}"), [])?);
         }
     }
     // Emptied by value: a symbol without a row here reads as a damaged index.
-    changed += conn.execute("UPDATE ask_body_fts SET body = '' WHERE body <> ''", [])?;
-    changed += conn.execute(
+    let bodies = conn.execute("UPDATE ask_body_fts SET body = '' WHERE body <> ''", [])?;
+    count("ask_body_fts.body", bodies);
+    let docstrings = conn.execute(
         "UPDATE ask_fts SET docstring = '' WHERE docstring <> ''",
         [],
     )?;
-    changed += conn.execute(
+    count("ask_fts.docstring", docstrings);
+    let identities = conn.execute(
         "UPDATE file_payloads SET analyzer_version = analyzer_version || ?1
           WHERE substr(analyzer_version, -length(?1)) <> ?1",
         [STRIPPED],
     )?;
-    let mut said = HashMap::new();
-    changed += rewrite_payloads(conn, &mut said)?;
-    changed += rewrite_routes(conn)?;
-    changed += rewrite_receivers(conn)?;
-    changed += rewrite_ledger_reasons(conn)?;
-    changed += rewrite_dead_reasons(conn, &said)?;
-    changed += rewrite_gaps(conn)?;
+    count("file_payloads.analyzer_version", identities);
+    let mut fields = explain.then(BTreeSet::new);
+    let documents = rewrite_payloads(conn, said, fields.as_mut())?;
+    let fields = Vec::from_iter(fields.unwrap_or_default()).join(", ");
+    count(&format!("file_payloads ({fields})"), documents);
+    count("payload_routes", rewrite_routes(conn)?);
+    count("ledger_rows.receiver_id", rewrite_receivers(conn)?);
+    count("ledger_text_shapes", rewrite_ledger_reasons(conn)?);
+    count("generation_dead_symbols", rewrite_dead_reasons(conn, said)?);
+    count("generation_coverage_gaps.reason", rewrite_gaps(conn)?);
     Ok(changed)
 }
 
 /// Every payload document, and in `said` each annotation whose text changed:
 /// a verdict stored elsewhere may repeat it.
-fn rewrite_payloads(conn: &Connection, said: &mut HashMap<String, String>) -> Result<usize> {
+///
+/// `fields` gets the language and the field of up to [`NAMED_FIELDS`] changes,
+/// for a message that has to say where text was left and not what it says.
+fn rewrite_payloads(
+    conn: &Connection,
+    said: &mut HashMap<String, String>,
+    mut fields: Option<&mut BTreeSet<String>>,
+) -> Result<usize> {
+    const NAMED_FIELDS: usize = 5;
     let mut changed = 0;
     let ids = conn
         .prepare("SELECT payload_id FROM file_payloads")?
@@ -286,6 +317,12 @@ fn rewrite_payloads(conn: &Connection, said: &mut HashMap<String, String>) -> Re
             });
         }
         if touched {
+            if let Some(fields) = fields.as_mut().filter(|fields| fields.len() < NAMED_FIELDS) {
+                let language = parsed["language"].as_str().unwrap_or("?").to_string();
+                let before: Value = serde_json::from_str(&document)?;
+                let field = changed_field(&before, &parsed).unwrap_or_default();
+                fields.insert(format!("{language}: {field}"));
+            }
             let document = serde_json::to_string(&parsed)?;
             let outcome = serde_json::to_string(&parsed_outcome)?;
             let digest = payload_digest(&outcome, &engine, &document);
@@ -299,6 +336,25 @@ fn rewrite_payloads(conn: &Connection, said: &mut HashMap<String, String>) -> Re
         }
     }
     Ok(changed)
+}
+
+/// The first field that differs, as the names that lead to it.
+fn changed_field(before: &Value, after: &Value) -> Option<String> {
+    match (before, after) {
+        (Value::Object(before), Value::Object(after)) => before.iter().find_map(|(name, value)| {
+            let inner = match after.get(name) {
+                Some(kept) => changed_field(value, kept)?,
+                None => String::new(),
+            };
+            let dot = if inner.is_empty() { "" } else { "." };
+            Some(format!("{name}{dot}{inner}"))
+        }),
+        (Value::Array(before), Value::Array(after)) if before.len() == after.len() => before
+            .iter()
+            .zip(after)
+            .find_map(|(before, after)| changed_field(before, after)),
+        _ => (before != after).then(String::new),
+    }
 }
 
 /// Take the literals out of one extraction document, by the rule for a secret
@@ -502,12 +558,17 @@ fn symbol_id(conn: &Connection, text: &str) -> rusqlite::Result<i64> {
 /// Verdicts that repeat an annotation, in their rows and in the analysis
 /// document beside them.
 fn rewrite_dead_reasons(conn: &Connection, said: &HashMap<String, String>) -> Result<usize> {
+    // The longest first: a shorter one can be part of it.
+    let mut said: Vec<_> = said.iter().collect();
+    said.sort_by_key(|(old, _)| (std::cmp::Reverse(old.len()), *old));
     let mut withhold = |reason: &str| {
-        said.get(reason).cloned().or_else(|| {
-            said.iter()
-                .find(|(old, _)| reason.contains(old.as_str()))
-                .map(|(old, kept)| reason.replace(old.as_str(), kept))
-        })
+        let mut kept = Cow::Borrowed(reason);
+        for (old, new) in &said {
+            if kept.contains(old.as_str()) {
+                kept = Cow::Owned(replace_unless_kept(&kept, old, new));
+            }
+        }
+        (kept != reason).then(|| kept.into_owned())
     };
     let mut changed = 0;
     let reasons = conn
@@ -544,6 +605,21 @@ fn rewrite_dead_reasons(conn: &Connection, said: &HashMap<String, String>) -> Re
         }
     }
     Ok(changed)
+}
+
+/// `text` with every `old` replaced by `new`, which can itself start with `old`:
+/// where it stands already, it stays.
+fn replace_unless_kept(text: &str, old: &str, new: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(old).filter(|_| !old.is_empty()) {
+        out.push_str(&rest[..at]);
+        let here = &rest[at..];
+        out.push_str(new);
+        rest = here.strip_prefix(new).unwrap_or(&here[old.len()..]);
+    }
+    out.push_str(rest);
+    out
 }
 
 fn rewrite_gaps(conn: &Connection) -> Result<usize> {
@@ -613,6 +689,56 @@ mod tests {
             assert!(exists, "{table} is listed and not in the schema");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A verdict can repeat several annotations, one of them part of another.
+    /// None may stay, in either place, and the pass that checks has to see one
+    /// that did.
+    #[test]
+    fn every_annotation_a_verdict_repeats_is_replaced() {
+        let (dir, conn) = fresh("verdicts");
+        let mut said: HashMap<String, String> = [
+            ("@a('one')", "@a('<w>')"),
+            ("@a('one') @b('two')", "@a('<w>') @b('<w>')"),
+            ("@c('three')", "@c('<w>')"),
+            ("@d('", "@d('<w>"),
+        ]
+        .map(|(old, new)| (old.to_string(), new.to_string()))
+        .into();
+        let reason = "by @c('three'), @a('one') @b('two'), @a('one') and @d('";
+        let kept = "by @c('<w>'), @a('<w>') @b('<w>'), @a('<w>') and @d('<w>";
+        conn.execute(
+            "INSERT INTO generation_dead_symbols
+                 (generation_id, ordinal, file_path, symbol_name, confidence, is_exempt,
+                  exemption_reason)
+             VALUES (1, 0, 'a.py', 'f', 0.9, 1, ?1)",
+            [reason],
+        )
+        .unwrap();
+        let mut places = BTreeSet::new();
+        assert!(rewrite(&conn, &mut said, Some(&mut places)).unwrap() >= 1);
+        assert!(places.contains("generation_dead_symbols"), "{places:?}");
+        let stored: String = conn
+            .query_row(
+                "SELECT exemption_reason FROM generation_dead_symbols",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, kept);
+        assert_eq!(rewrite(&conn, &mut said, None).unwrap(), 0, "it is stable");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_change_is_named_by_its_field_and_not_by_its_text() {
+        let before = serde_json::json!({"a": 1, "wiring": [{"k": 1}, {"details": "secret"}]});
+        let after = serde_json::json!({"a": 1, "wiring": [{"k": 1}, {"details": "kept"}]});
+        assert_eq!(
+            changed_field(&before, &after).as_deref(),
+            Some("wiring.details")
+        );
+        assert_eq!(changed_field(&before, &before), None);
     }
 
     /// A table that is neither emptied nor deleted from holds these texts, and
