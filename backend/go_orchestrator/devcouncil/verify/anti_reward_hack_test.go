@@ -484,6 +484,11 @@ func TestInspectTestRunnerOutcomeRejectsMixedPassAndFailMarkers(t *testing.T) {
 			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "# pass 1\nafter fail 2 times | # fail 1\n", OutputCaptured: true},
 		},
 		{
+			name: "npm one-line summary behind a word label",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "Summary fail 1 pass 3\n", OutputCaptured: true},
+		},
+		{
 			name: "PASS line does not hide a fail count",
 			cmd:  "npm test",
 			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "PASS 1 passed, 1 failed\n", OutputCaptured: true},

@@ -702,6 +702,12 @@ fn route_site_urls_carry_no_credentials_in_the_store_or_in_routes() {
             "{what}: {text}"
         );
         assert_eq!(consumers("/health"), Vec::<String>::new(), "{what}: {text}");
+        // So the scan cannot say that nothing else calls either route.
+        assert_eq!(
+            routes["scan"]["sites_unreadable_shape"], 1,
+            "{what}: {text}"
+        );
+        assert_eq!(routes["scan"]["complete"], false, "{what}: {text}");
     };
     let direct = route_map_from_store(&root, &store, &budget, None).unwrap();
     check_routes(&direct, "indexed sites");

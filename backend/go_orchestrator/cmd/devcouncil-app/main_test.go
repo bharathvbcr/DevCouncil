@@ -419,12 +419,15 @@ func TestBuildServerWiresRelayNotifierOnFailingPRGate(t *testing.T) {
 		noRelayURL bool
 		appSecret  string
 		relayToken string
+		optIn      bool
 		wantPosts  int
+		wantRefuse bool
 	}{
-		{name: "relay URL and secret", appSecret: relaySecret, wantPosts: 1},
-		{name: "relay URL and fallback token", relayToken: relaySecret, wantPosts: 1},
-		{name: "relay URL without a secret"},
-		{name: "secret without a relay URL", noRelayURL: true, appSecret: relaySecret},
+		{name: "relay URL and secret", appSecret: relaySecret, optIn: true, wantPosts: 1},
+		{name: "relay URL and fallback token", relayToken: relaySecret, optIn: true, wantPosts: 1},
+		{name: "configured relay without the opt-in", appSecret: relaySecret},
+		{name: "relay URL without a secret", optIn: true, wantRefuse: true},
+		{name: "secret without a relay URL", noRelayURL: true, appSecret: relaySecret, optIn: true, wantRefuse: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var (
@@ -482,11 +485,17 @@ func TestBuildServerWiresRelayNotifierOnFailingPRGate(t *testing.T) {
 			t.Setenv("DEVCOUNCIL_RELAY_TOKEN", tc.relayToken)
 			t.Setenv("DEVCOUNCIL_REPOCACHE_INGRESS_SECRET", "")
 
-			cfg := appConfig{appID: "999", privateKeyFile: keyPath, githubAPIBase: ghSrv.URL, relayURL: relaySrv.URL}
+			cfg := appConfig{appID: "999", privateKeyFile: keyPath, githubAPIBase: ghSrv.URL, relayURL: relaySrv.URL, enableAutoFixIntents: tc.optIn}
 			if tc.noRelayURL {
 				cfg.relayURL = ""
 			}
 			srv, err := buildServerFromEnv(cfg)
+			if tc.wantRefuse {
+				if err == nil || !strings.Contains(err.Error(), "--enable-autofix-intents requires") {
+					t.Fatalf("buildServerFromEnv error = %v, want a refusal of the unusable opt-in", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("buildServerFromEnv: %v", err)
 			}

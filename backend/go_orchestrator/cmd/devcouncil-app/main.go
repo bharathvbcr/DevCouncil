@@ -9,14 +9,14 @@
 //   - DEVCOUNCIL_REVIEW_CALLBACK_SECRET: HMAC-SHA256 secret for verifying /callbacks/manvi-review completions
 //   - DEVCOUNCIL_APP_PRIVATE_KEY_FILE:  path to PEM RSA private key (or --private-key-file)
 //
-// Relay egress: with both --relay-url (DEVCOUNCIL_RELAY_URL) and a relay secret
-// configured, every failing pull_request gate also POSTs an HMAC-signed
+// Relay egress: with --enable-autofix-intents, a relay URL and a relay secret,
+// every failing pull_request gate also POSTs an HMAC-signed
 // auto-fix intent (repository, PR number, head ref and SHAs, and up to 20
 // blocking or hard-safety findings) to the relay's /v1/pr-gate/autofix-intent.
 // The intent is scrubbed fail-closed first: if scrubbing fails nothing is sent.
 // Delivery is best-effort. It starts after the Check Runs are published, is
 // bounded at 10 seconds inside the --timeout job deadline, and its failure
-// changes no Check Run. Without a relay URL or a relay secret nothing is sent.
+// changes no Check Run. Without the flag nothing is sent.
 //
 // Credential isolation: devcouncil-app holds GitHub App signing keys and holds
 // zero LLM provider credentials.
@@ -70,6 +70,7 @@ type appConfig struct {
 	verdictCacheMaxEntries     int
 	verdictCacheTTL            time.Duration
 	enableInlineReviewComments bool
+	enableAutoFixIntents       bool
 }
 
 func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
@@ -122,12 +123,16 @@ func buildServerAndCacheFromEnv(cfg appConfig) (*prgateapp.Server, *prgateapp.Re
 			BaseURL:      strings.TrimSpace(cfg.relayURL),
 			ServiceToken: relaySecret,
 		}
-		if relaySecret != "" {
+		if cfg.enableAutoFixIntents && relaySecret != "" {
 			notifier = &prgateapp.HTTPRelayNotifier{
 				BaseURL:      strings.TrimSpace(cfg.relayURL),
 				ServiceToken: relaySecret,
 			}
 		}
+	}
+
+	if cfg.enableAutoFixIntents && notifier == nil {
+		return nil, nil, errors.New("--enable-autofix-intents requires --relay-url (or DEVCOUNCIL_RELAY_URL) and GITPULSE_PR_GATE_APP_SECRET (or DEVCOUNCIL_RELAY_TOKEN)")
 	}
 
 	for _, tool := range []struct{ flag, env, path string }{
@@ -288,6 +293,7 @@ func run(args []string) int {
 	fs.Int64Var(&cfg.snapshotCacheMaxBytes, "snapshot-cache-max-bytes", envInt64Or("DEVCOUNCIL_SNAPSHOT_CACHE_MAX_BYTES", prgateapp.DefaultSnapshotCacheMaxBytes), "Maximum disk budget in bytes for the BaseSHA snapshot LRU cache")
 	fs.IntVar(&cfg.verdictCacheMaxEntries, "verdict-cache-max-entries", envIntOr("DEVCOUNCIL_VERDICT_CACHE_MAX_ENTRIES", prgateapp.DefaultVerdictMaxEntries), "Maximum entries in the in-memory PR Gate verdict cache")
 	fs.DurationVar(&cfg.verdictCacheTTL, "verdict-cache-ttl", envDurationOr("DEVCOUNCIL_VERDICT_CACHE_TTL", prgateapp.DefaultVerdictTTL), "TTL for cached deterministic PR Gate verdicts")
+	fs.BoolVar(&cfg.enableAutoFixIntents, "enable-autofix-intents", envBoolOr("DEVCOUNCIL_ENABLE_AUTOFIX_INTENTS", false), "Opt in to POSTing a signed, scrubbed auto-fix intent to the relay for each failing pull_request gate (requires --relay-url and a relay secret)")
 	fs.BoolVar(&cfg.enableInlineReviewComments, "enable-inline-review-comments", false, "Opt in to native GitHub Pull Request Reviews (requests pull_requests: write; default false uses Check Run annotations)")
 
 	if err := fs.Parse(args); err != nil {

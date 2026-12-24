@@ -1255,7 +1255,8 @@ func isPassingTestLine(t string) bool {
 // label a script runner puts before each line ("web:test: ", "[test] ",
 // "web | "). hasGenericJSTestPassSummary takes "pass N" at any position, so
 // the only "fail N" ignored here is one inside a sentence, with a word on both
-// sides of it: "simulating fail 3 of the retry loop".
+// sides of it: "simulating fail 3 of the retry loop". A second count after it
+// ("Summary fail 1 pass 3") makes it a total again.
 func failCountLine(t string) int {
 	const form = "fail "
 	total := 0
@@ -1278,12 +1279,21 @@ func failCountLine(t string) int {
 			prev, _ := utf8.DecodeLastRuneInString(before)
 			next, _ := utf8.DecodeRuneInString(fields[1])
 			// Unicode classes the marker "ℹ" as a letter.
-			if unicode.IsLetter(prev) && prev != 'ℹ' && unicode.IsLetter(next) {
+			if unicode.IsLetter(prev) && prev != 'ℹ' && unicode.IsLetter(next) && !isCountLabel(fields[1]) {
 				continue
 			}
 		}
 		total += n
 	}
+}
+
+// isCountLabel reports whether word names another count on a one-line summary.
+func isCountLabel(word string) bool {
+	switch strings.ToLower(strings.TrimRight(word, ",:;")) {
+	case "pass", "passed", "passing", "skip", "skipped", "todo", "cancelled", "total", "tests":
+		return true
+	}
+	return false
 }
 
 func hasBunTestFailSummary(text string) bool {

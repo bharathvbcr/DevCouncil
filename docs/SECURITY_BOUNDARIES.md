@@ -248,13 +248,13 @@ and passed to `curl` via a mode-0600 temporary `--config` file deleted on drop.
 
 ### Hosted PR Gate relay egress (`devcouncil-app`)
 
-With `--relay-url` (`DEVCOUNCIL_RELAY_URL`) and a relay secret
-(`GITPULSE_PR_GATE_APP_SECRET`, or `DEVCOUNCIL_RELAY_TOKEN` when that is unset)
-both configured, every `pull_request` gate that concludes `failure` POSTs an
-HMAC-signed auto-fix intent to the relay's `/v1/pr-gate/autofix-intent`. There is
-no separate opt-in: a deployment that configured the relay for entitlements sends
-it too. Merge-group runs and runs short-circuited by deduplication send nothing,
-and neither does an app missing the URL or the secret. A gate that fails for an
+With `--enable-autofix-intents` (`DEVCOUNCIL_ENABLE_AUTOFIX_INTENTS`), which is off by default and refuses to start
+without `--relay-url` (`DEVCOUNCIL_RELAY_URL`) and a relay secret
+(`GITPULSE_PR_GATE_APP_SECRET`, or `DEVCOUNCIL_RELAY_TOKEN` when that is unset),
+every `pull_request` gate that concludes `failure` POSTs an
+HMAC-signed auto-fix intent to the relay's `/v1/pr-gate/autofix-intent`. A
+deployment that configured the relay only for entitlements sends none. Merge-group runs and runs short-circuited by deduplication send nothing,
+and neither does an app without the flag. A gate that fails for an
 infrastructure reason (clone refused, timeout, a tool that could not run) sends
 an intent too, with no findings and `blocking_findings` 0; a receiver should not
 start a fix from one. The body holds the owner,

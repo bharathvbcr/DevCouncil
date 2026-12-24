@@ -111,7 +111,8 @@ pub struct ScanReport {
     pub sites_dropped_budget: usize,
     /// Client call sites seen whose URL this scan cannot read: `fetch(url)`,
     /// `apiClient.get(path)` — a variable or an expression where a literal
-    /// would be. Each could be the consumer of any route, so a scan that met
+    /// would be, or a URL withheld because it held a credential or its file is
+    /// a secret path. Each could be the consumer of any route, so a scan that met
     /// one is not complete, whatever it matched elsewhere.
     pub sites_unreadable_shape: usize,
     /// The first few of them, `path:line`, so a reader can look.
@@ -234,8 +235,8 @@ pub fn scan_report_caveats(report: &ScanReport) -> crate::honesty::HonestySummar
             crate::honesty::HonestyCategory::CoverageGap,
             Some(report.sites_unreadable_shape),
             format!(
-                "client route scan found {} call site(s) with dynamic or unreadable URL shapes \
-                 that could not be matched to routes",
+                "client route scan found {} call site(s) with dynamic, withheld or unreadable \
+                 URL shapes that could not be matched to routes",
                 report.sites_unreadable_shape
             ),
         );
@@ -501,6 +502,10 @@ fn scan_sites_for_files(
                 continue;
             }
             report.sites_found += 1;
+            // A withheld URL matches no route, so any route may have this caller.
+            if devmap_extract::route_sites::site_url_is_withheld(&row.url) {
+                report.sites_unreadable_shape += 1;
+            }
             if sites.len() >= budget.max_sites.min(2_000) {
                 report.sites_dropped_budget += 1;
                 continue;
@@ -1914,6 +1919,10 @@ fn route_map_with_analysis_from_store(
                     continue;
                 }
                 report.sites_found += 1;
+                // A withheld URL matches no route, so any route may have this caller.
+                if devmap_extract::route_sites::site_url_is_withheld(&row.url) {
+                    report.sites_unreadable_shape += 1;
+                }
                 if sites.len() >= budget.max_sites.min(2_000) {
                     report.sites_dropped_budget += 1;
                     continue;
