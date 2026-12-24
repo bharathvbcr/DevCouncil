@@ -4993,14 +4993,19 @@ impl Store {
                 }
             }
 
-            let mut candidates: Vec<AskFtsCandidate> = by_rowid.into_values().collect();
-            candidates.sort_by(|a, b| {
+            // The rowid last: the rows come out of a hash map, and two
+            // definitions of one name in one file tie on everything else.
+            let mut ranked: Vec<(i64, AskFtsCandidate)> = by_rowid.into_iter().collect();
+            ranked.sort_unstable_by(|(a_rowid, a), (b_rowid, b)| {
                 b.score
                     .partial_cmp(&a.score)
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| a.symbol.path.cmp(&b.symbol.path))
                     .then_with(|| a.symbol.qualified_name.cmp(&b.symbol.qualified_name))
+                    .then_with(|| a_rowid.cmp(b_rowid))
             });
+            let mut candidates: Vec<AskFtsCandidate> =
+                ranked.into_iter().map(|(_, candidate)| candidate).collect();
             let merged_count = candidates.len();
             if candidates.len() > limit {
                 candidates.truncate(limit);

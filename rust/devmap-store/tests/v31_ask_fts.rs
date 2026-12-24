@@ -424,3 +424,67 @@ fn ask_fts_names_only_and_kind_filters() {
 }
 
 include!("../../testsupport/scratch.rs");
+
+/// Three definitions of one name in one file tie on score, path and qualified
+/// name. The page lists them in source order, every time it is asked: the
+/// matches are gathered in a hash map, whose own order differs between calls.
+#[test]
+fn definitions_that_tie_are_listed_in_source_order_every_time() {
+    let text = "import os\n\nif os.name == \"nt\":\n    def acquire_lease(item):\n        return item\n\nelif os.name == \"posix\":\n    def acquire_lease(item):\n        return item\n\nelse:\n    def acquire_lease(item):\n        return item\n";
+    let mut extraction = extract_file("src/lease.py", text);
+    extraction.source_code = Some(text.to_string());
+    let extractions = vec![extraction];
+    let dir = temp_dir("ties");
+    let store = Store::open(&dir.join("devmap.sqlite")).unwrap();
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .unwrap();
+
+    let scope: HashSet<String> = ["src/lease.py".to_string()].into();
+    for paths in [Some(&scope), None] {
+        let page = |limit: usize| -> Vec<(String, usize)> {
+            let terms = devmap_store::ask_fts::tokenize("lease");
+            store
+                .ask_fts_candidates(
+                    &terms,
+                    &terms,
+                    limit,
+                    AskFtsOptions {
+                        allowed_paths: paths,
+                        need_bm25_stats: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .expect("the store has a generation")
+                .candidates
+                .iter()
+                .map(|candidate| (candidate.symbol.name.clone(), candidate.symbol.span_start))
+                .collect()
+        };
+        let whole = page(1000);
+        let spans: Vec<usize> = whole
+            .iter()
+            .filter(|(name, _)| name == "acquire_lease")
+            .map(|(_, span_start)| *span_start)
+            .collect();
+        assert_eq!(spans.len(), 3, "scoped: {}", paths.is_some());
+        assert!(
+            spans.windows(2).all(|pair| pair[0] < pair[1]),
+            "not in source order: {spans:?}"
+        );
+        for _ in 0..40 {
+            assert_eq!(page(1000), whole, "scoped: {}", paths.is_some());
+        }
+        // A page too short for all of them holds the first ones, not any.
+        for limit in 1..whole.len() {
+            for _ in 0..20 {
+                assert_eq!(page(limit), whole[..limit], "scoped: {}", paths.is_some());
+            }
+        }
+    }
+}
