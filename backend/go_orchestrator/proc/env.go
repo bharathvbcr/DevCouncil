@@ -11,8 +11,9 @@ import (
 // may inherit. Everything else is dropped. The list is what the common
 // toolchains need to find themselves and their caches (PATH, HOME, the Go,
 // Cargo, Rustup, Node, Python and JVM roots) and to behave like a
-// terminal-less CI run; it holds no credential. A caller that needs more names
-// them in ScrubEnv's extra.
+// terminal-less CI run. No variable on it holds a credential, but HOME, and
+// what stands for it on Windows, name folders in which other tools keep theirs.
+// A caller that needs more names them in ScrubEnv's extra.
 //
 // DevCouncil owns this list. It is not shared with any host that embeds
 // DevCouncil: the embedder is downstream and decides its own.
@@ -29,7 +30,7 @@ var baseEnvAllow = map[string]struct{}{
 
 // windowsEnvAllow is what HOME stands for on Windows: without LOCALAPPDATA the
 // Go command has no build cache and refuses to run, and without USERPROFILE it
-// and Cargo have no home. Both name folders.
+// and Cargo have no home.
 var windowsEnvAllow = map[string]struct{}{"LOCALAPPDATA": {}, "USERPROFILE": {}}
 
 // baseEnvAllowPrefixes admits families: LC_ALL, LC_CTYPE and the rest.
@@ -73,6 +74,7 @@ func ScrubEnv(environ []string, extra ...string) []string {
 
 func scrubEnv(goos string, environ, extra []string) []string {
 	out := make([]string, 0, len(environ))
+	kept := map[string]int{} // where a name's entry is in out
 	for _, kv := range environ {
 		name, _, ok := strings.Cut(kv, "=")
 		if !ok {
@@ -81,6 +83,13 @@ func scrubEnv(goos string, environ, extra []string) []string {
 		name = envName(goos, name)
 		named := func(e string) bool { return envName(goos, e) == name }
 		if baseEnvAllowed(goos, name) || slices.ContainsFunc(extra, named) {
+			// Spellings of one Windows name are one variable; the last one
+			// counts, as in os/exec.
+			if at, again := kept[name]; again && goos == "windows" {
+				out[at] = kv
+				continue
+			}
+			kept[name] = len(out)
 			out = append(out, kv)
 		}
 	}

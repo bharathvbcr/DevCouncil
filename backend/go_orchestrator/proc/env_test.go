@@ -40,6 +40,9 @@ func TestScrubEnvReadsNamesAsThePlatformDoes(t *testing.T) {
 	if want := "Path=p LocalAppData=l UserProfile=u Extra_One=e"; got != want {
 		t.Errorf("windows: got %q, want %q", got, want)
 	}
+	if got := scrubEnv("windows", []string{"PATH=first", "TMP=t", "Path=last"}, nil); !slices.Equal(got, []string{"Path=last", "TMP=t"}) {
+		t.Errorf("windows: two spellings of one name gave %q", got)
+	}
 	if got := scrubEnv("linux", append(environ, "LOCALAPPDATA=l", "USERPROFILE=u"), extra); len(got) != 0 {
 		t.Errorf("linux matches names exactly and has no Windows folders, got %q", got)
 	}
