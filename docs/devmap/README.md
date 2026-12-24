@@ -994,50 +994,6 @@ imports.
   empty list over a corpus whose symbols are mostly exported is not a clean
   bill of health, and `excluded` is how to tell the two apart.
 
-### Waiving a finding
-
-A finding that is known and accepted can be waived where it lives, with a
-reason:
-
-```python
-# devmap: allow(dead, reason="called by the plugin host")
-def on_load(): ...
-```
-
-The comment has to open with `devmap:`; the kinds are `dead`, `unwired`,
-`clone` and `bloat`; `reason` is required and `expires="YYYY-MM-DD"` is
-optional. It attaches to the next declaration (a blank line detaches it), or to
-the whole file when it sits in the header before any declaration; `unwired` is
-always about the file. A directive inside a string, a template or a heredoc is
-not a comment and is not read. Rules that cannot sit beside the code go in
-`.devmap/suppressions.toml`:
-
-```toml
-[[suppressions]]
-kind = "clone"                 # dead | unwired | clone | bloat
-path = "src/generated"         # a file, or a directory prefix
-symbol = "render"              # optional; not for unwired
-signature = "#00c0ffee00c0ffee" # optional; a clone group's signature
-reason = "generated twice on purpose"
-expires = "2027-01-01"         # optional
-```
-
-**Nothing is hidden unless the query asks.** `devmap dead`, `clones`, `bloat`
-and `diagnostics` (and their MCP tools) report every finding by default, and
-their default JSON carries no trace of suppression — a waiver is written by the
-change under review, so anything that blocks on these reports runs them as
-they are. `--apply-suppressions` (MCP: `apply_suppressions`) hides the waived
-findings and adds a `suppressions` object saying how many, by kind;
-`--include-suppressed` lists them with their reasons; `--suppressions <PATH>`
-reads another allowlist; `--audit-suppressions` reports the waivers that have
-expired, and — only when the query examined the whole population — the ones
-that match nothing. A narrowed, capped or filtered query says so in
-`unmatched_not_evaluated` instead of calling a rule stale. An expired waiver
-hides nothing. A waiver is never a liveness claim: it does not keep a symbol's
-callees alive, and `dead_clusters` and `unreachable_files` are not filtered.
-The MCP `devmap_diagnostics` check `graph_health` reads the graph artifact, has
-nothing to waive, and refuses these options.
-
 Two CLI views stay CLI-only, by decision rather than omission: `devmap pdg`
 reads one Python file from disk rather than the index, and its sinks are a
 heuristic list — a security review's question, not graph navigation; and

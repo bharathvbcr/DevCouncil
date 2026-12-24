@@ -201,8 +201,6 @@ mod subsystem_handoff_paths_are_computed;
 mod subsystem_neighbours_are_computed;
 mod subsystem_roles_and_file_kinds_are_computed;
 #[cfg(feature = "parse")]
-mod suppressions_engine;
-#[cfg(feature = "parse")]
 mod the_core_graph_is_the_artifacts_nodes_and_edges;
 mod the_freshness_inventory_counts_only_what_discovery_can_index;
 mod the_repository_inventory_bounds_are_honest;

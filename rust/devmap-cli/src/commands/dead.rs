@@ -2,8 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_suppressions, emit_text_footer, emit_truncation, emit_unavailable, emit_walk_incomplete,
-    open_for_read, ReadStore, SuppressionArgs, TextFooter, WIDEN_BUDGET,
+    emit_text_footer, emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read,
+    ReadStore, TextFooter, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -29,8 +29,6 @@ pub(crate) struct Args {
     /// Diff HEAD against the persisted generation for `--since` instead of filtering to touched files.
     #[arg(long, default_value_t = false)]
     pub(crate) delta: bool,
-    #[command(flatten)]
-    pub(crate) suppression: SuppressionArgs,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -42,7 +40,6 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         min_confidence,
         since,
         delta,
-        suppression,
     } = args;
     let filter = devmap_query::NameQueryFilter::new(paths, languages, kinds)?;
     let store = open_for_read(cli)?;
@@ -52,10 +49,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         since: since.as_deref(),
         delta: *delta,
     };
-    let payload =
-        store
-            .engine()
-            .dead_symbols_suppressed(*budget, &options, &suppression.options())?;
+    let payload = store
+        .engine()
+        .dead_symbols_with_options(*budget, &options)?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&payload)?)?;
     } else {
@@ -123,7 +119,6 @@ fn emit_dead(
         resp.truncated,
         Some(WIDEN_BUDGET),
     );
-    emit_suppressions(resp.suppressions.as_ref());
     if let Some(reason) = resp.walk_incomplete.as_ref() {
         // The line this warning used to follow with a blank one.
         outln!("");
@@ -498,7 +493,6 @@ mod tests {
                 scope: None,
                 recovery: None,
                 delta_basis: None,
-                suppressions: None,
             }
         }
         let joined = |resp| dead_cluster_lines(&resp).join("\n");
@@ -575,7 +569,6 @@ mod tests {
             recovery: None,
             access_accounting: None,
             delta_basis: None,
-            suppressions: None,
         };
 
         // Populated unreachable files & unwired candidates

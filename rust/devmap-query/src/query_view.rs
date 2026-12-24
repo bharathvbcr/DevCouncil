@@ -9,10 +9,8 @@
 use std::sync::Arc;
 
 use devmap_analyze::{CloneCandidate, SymbolSizeRecord};
-use devmap_extract::model::{Extraction, InlineSuppression, WiringKind};
-use devmap_store::{
-    DeadFilter, DeadPage, GenerationEdges, InlineSuppressionRead, Store, StoredEdge,
-};
+use devmap_extract::model::Extraction;
+use devmap_store::{DeadFilter, DeadPage, GenerationEdges, Store, StoredEdge};
 
 use crate::cancel::{Cancel, QueryCancelled};
 use crate::model::SourceFreshness;
@@ -70,23 +68,6 @@ pub(crate) trait QueryView {
         generation_id: u32,
         min_confidence: f32,
     ) -> anyhow::Result<Option<Vec<StoredEdge>>>;
-
-    /// The inline suppression directives the view holds for `generation`, the
-    /// generation the caller read its findings from: those of the files in
-    /// `paths`, or of every file with `None`.
-    ///
-    /// `Ok(None)` when that generation is no longer in the store, so the
-    /// caller cannot pair its findings with another generation's waivers.
-    /// Under a dirty stacked overlay a file the worktree changed answers with
-    /// the directives of its worktree text, and a file it deleted with none:
-    /// the findings a stacked query returns are about the worktree, and a
-    /// directive added or removed there has to count.
-    fn inline_suppressions(
-        &self,
-        generation: u32,
-        paths: Option<&[String]>,
-        cancel: &Cancel,
-    ) -> anyhow::Result<Option<Vec<InlineSuppression>>>;
 
     /// The persisted store behind the view: the store itself in plain mode,
     /// the base store under a stacked overlay. Generation-keyed reads the
@@ -152,15 +133,6 @@ impl QueryView for Store {
         min_confidence: f32,
     ) -> anyhow::Result<Option<Vec<StoredEdge>>> {
         Ok(self.edges_for_generation(generation_id, min_confidence)?)
-    }
-
-    fn inline_suppressions(
-        &self,
-        generation: u32,
-        paths: Option<&[String]>,
-        cancel: &Cancel,
-    ) -> anyhow::Result<Option<Vec<InlineSuppression>>> {
-        stored_inline_suppressions(self, generation, paths, cancel)
     }
 
     fn persisted_store(&self) -> &Store {
@@ -231,105 +203,11 @@ impl QueryView for StackedStore {
             .edges_for_generation(generation_id, min_confidence)?)
     }
 
-    fn inline_suppressions(
-        &self,
-        generation: u32,
-        paths: Option<&[String]>,
-        cancel: &Cancel,
-    ) -> anyhow::Result<Option<Vec<InlineSuppression>>> {
-        if !self.has_delta_changes() {
-            return stored_inline_suppressions(self.base_store(), generation, paths, cancel);
-        }
-        let overlay = self.overlay();
-        // What the worktree says about a file it changed, or `None` for a
-        // file the base still speaks for.
-        let worktree_answer = |path: &str| -> Option<Vec<InlineSuppression>> {
-            let as_path = std::path::Path::new(path);
-            if overlay.is_file_tombstoned(as_path) {
-                return Some(Vec::new());
-            }
-            match overlay.added_extractions.get(path) {
-                Some(extraction) => Some(extraction_inline_suppressions(extraction)),
-                None => overlay.modified_files.contains_key(as_path).then(Vec::new),
-            }
-        };
-        match paths {
-            Some(paths) => {
-                let mut found = Vec::new();
-                let mut from_base = Vec::new();
-                for path in paths {
-                    match worktree_answer(path) {
-                        Some(suppressions) => found.extend(suppressions),
-                        None => from_base.push(path.clone()),
-                    }
-                }
-                let Some(base) = stored_inline_suppressions(
-                    self.base_store(),
-                    generation,
-                    Some(&from_base),
-                    cancel,
-                )?
-                else {
-                    return Ok(None);
-                };
-                found.extend(base);
-                Ok(Some(found))
-            }
-            None => {
-                let Some(base) =
-                    stored_inline_suppressions(self.base_store(), generation, None, cancel)?
-                else {
-                    return Ok(None);
-                };
-                let mut found: Vec<InlineSuppression> = base
-                    .into_iter()
-                    .filter(|suppression| worktree_answer(&suppression.file_path).is_none())
-                    .collect();
-                let mut changed: Vec<&String> = overlay.added_extractions.keys().collect();
-                changed.sort();
-                for path in changed {
-                    cancel.check()?;
-                    found.extend(worktree_answer(path).unwrap_or_default());
-                }
-                Ok(Some(found))
-            }
-        }
-    }
-
     fn persisted_store(&self) -> &Store {
         self.base_store()
     }
 
     fn is_clean_persisted(&self) -> bool {
         !self.has_delta_changes()
-    }
-}
-
-/// The directives one extraction carries.
-fn extraction_inline_suppressions(extraction: &Extraction) -> Vec<InlineSuppression> {
-    extraction
-        .wiring
-        .iter()
-        .filter(|annotation| annotation.kind == WiringKind::Suppress)
-        .filter_map(|annotation| {
-            InlineSuppression::from_wiring_annotation(&extraction.file_path, annotation)
-        })
-        .collect()
-}
-
-/// [`Store::inline_suppressions_for_generation`] as the view reports it: a
-/// cancelled read is the query's cancellation, a missing generation is `None`.
-fn stored_inline_suppressions(
-    store: &Store,
-    generation: u32,
-    paths: Option<&[String]>,
-    cancel: &Cancel,
-) -> anyhow::Result<Option<Vec<InlineSuppression>>> {
-    match store
-        .inline_suppressions_for_generation(generation, paths, &mut || cancel.check().is_err())?
-    {
-        InlineSuppressionRead::Read(found) => Ok(Some(found)),
-        InlineSuppressionRead::GenerationGone => Ok(None),
-        InlineSuppressionRead::Stopped => Err(anyhow::Error::new(QueryCancelled)),
     }
 }

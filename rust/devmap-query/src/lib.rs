@@ -56,7 +56,6 @@ pub mod scope;
 pub mod snapshots;
 pub mod stacked;
 pub mod stat_memo;
-pub mod suppressions;
 
 pub mod ask;
 pub mod semantic;
@@ -206,11 +205,6 @@ pub use stacked::{
     DEFAULT_BASES_MAX_BYTES, DEFAULT_GC_MAX_REMOVALS, DEFAULT_GC_TIME_BUDGET,
     DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, DEFAULT_STAGE_GRACE_WINDOW,
     STACK_FORMAT_VERSION, STACK_FORMAT_VERSION_V2,
-};
-pub use suppressions::{
-    load_allowlist, AllowlistConfig, AllowlistRule, StaleReason, StaleSuppression, SuppressedItem,
-    SuppressionMatcher, SuppressionOptions, SuppressionSource, SuppressionSummary,
-    DEFAULT_SUPPRESSIONS_CONFIG, LEGACY_SUPPRESSIONS_CONFIG, SUPPRESSION_DETAIL_CAP,
 };
 pub use workspace_index::{
     sync_workspace_index, workspace_index_path, WorkspaceSyncReport, WORKSPACE_INDEX_FILENAME,

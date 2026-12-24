@@ -44,7 +44,6 @@ mod a_v94_python_extraction_is_not_served_after_the_bump;
 mod a_v96_swift_extraction_is_not_served_after_the_bump;
 mod a_v97_extraction_is_not_served_after_the_bump;
 mod a_v98_extraction_is_not_served_after_the_bump;
-mod a_waived_finding_is_hidden_only_when_asked;
 #[cfg(unix)]
 mod a_workspace_registry_is_trusted_only_when_untracked;
 mod agents_install;

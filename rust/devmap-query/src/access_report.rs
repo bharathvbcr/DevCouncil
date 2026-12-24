@@ -877,7 +877,6 @@ mod tests {
             recovery: None,
             access_accounting: None,
             delta_basis: None,
-            suppressions: None,
         }
     }
 

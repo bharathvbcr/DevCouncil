@@ -1274,15 +1274,11 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// targets that had no reference: `({ a } = obj)`, `for (x of xs)`,
 /// `for i = range xs`. A v148 payload records the first group as reads and lacks
 /// the second.
-/// v150 adds `WiringKind::Suppress`: an inline suppression directive (a comment
-/// starting `devmap:` then `allow(<kind>, reason="...")`) is recorded as a
-/// wiring annotation on the declaration it sits above, or on the file. A v149
-/// payload holds none, so a query asked to apply suppressions would hide
-/// nothing in a file served from the cache, and an older reader does not know
-/// the variant.
+/// v150 and v152 recorded inline suppression directives, which were withdrawn
+/// before release: an older reader could not decode them.
 /// v151 leaves a C# local declared with two types in sibling blocks without a
 /// declared type, and withholds or redacts `HttpClientCallSite::url` as
-/// literals already are. A v150 payload types the second block's uses by the
+/// literals already are. An earlier payload types the second block's uses by the
 /// first declaration, and may hold a credential written in a request URL.
 ///
 /// 148 (main line): a Swift type written inside `[..]`, a tuple or a function
@@ -1294,13 +1290,13 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// plugins (`DynamicImport`); a v147 payload has neither, so route files stay
 /// listed as unwired.
 ///
-/// 152 is both lines together, under a number neither stamped: main's 148 above
-/// and the recovered-ports line's 148 to 151 (union items, access modes of
-/// destructuring and loop targets, inline suppression directives, the C# two-type
-/// local withdrawal and withheld HTTP client URLs). A payload stamped 148 by
-/// either line lacks the other's changes, and one stamped 149 to 151 lacks main's
-/// 148, so none of them may be reused.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "152";
+/// 153 is both lines together, under a number neither stamped: main's 148 above
+/// and the recovered-ports line's changes (union items, access modes of
+/// destructuring and loop targets, the C# two-type local withdrawal and withheld
+/// HTTP client URLs). A payload stamped 148 by either line lacks the other's
+/// changes, one stamped 149 to 151 lacks main's 148, and one stamped 150 to 152
+/// may hold a directive this reader does not know, so none may be reused.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "153";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

@@ -825,16 +825,6 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
-          "apply_suppressions": {
-            "default": false,
-            "description": "Hide findings waived by an inline `devmap: allow(<kind>, reason=\"...\")` directive or a rule in `.devmap/suppressions.toml`, and report the hidden count in `suppressions`. Off by default: every finding is returned. Leave it off when the answer gates a change, since the change can add its own waivers.",
-            "type": "boolean"
-          },
-          "audit_suppressions": {
-            "default": false,
-            "description": "Report expired suppressions in `suppressions.stale_suppressions`, and unmatched ones when the query is not narrowed (`unmatched_not_evaluated` says when it was). Implies `apply_suppressions`.",
-            "type": "boolean"
-          },
           "budget": {
             "default": 2000,
             "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
@@ -845,11 +835,6 @@
           "delta": {
             "default": false,
             "description": "When true (requires `since`), diff HEAD against the persisted generation for `since`, classifying findings as `new` and dropping unchanged legacy rows.",
-            "type": "boolean"
-          },
-          "include_suppressed": {
-            "default": false,
-            "description": "List the hidden findings with their reasons in `suppressions.suppressed_items`. Implies `apply_suppressions`.",
             "type": "boolean"
           },
           "kind": {
@@ -946,12 +931,6 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "suppressions_path": {
-            "description": "Allowlist to read instead of `.devmap/suppressions.toml`: repository-relative, or absolute under the indexed root. Implies `apply_suppressions`.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "type": "object"
@@ -995,16 +974,6 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
-          "apply_suppressions": {
-            "default": false,
-            "description": "Hide findings waived by an inline `devmap: allow(<kind>, reason=\"...\")` directive or a rule in `.devmap/suppressions.toml`, and report the hidden count in `suppressions`. Off by default: every finding is returned. Leave it off when the answer gates a change, since the change can add its own waivers.",
-            "type": "boolean"
-          },
-          "audit_suppressions": {
-            "default": false,
-            "description": "Report expired suppressions in `suppressions.stale_suppressions`, and unmatched ones when the query is not narrowed (`unmatched_not_evaluated` says when it was). Implies `apply_suppressions`.",
-            "type": "boolean"
-          },
           "budget": {
             "default": 2000,
             "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
@@ -1040,11 +1009,6 @@
               "all"
             ],
             "type": "string"
-          },
-          "include_suppressed": {
-            "default": false,
-            "description": "List the hidden findings with their reasons in `suppressions.suppressed_items`. Implies `apply_suppressions`.",
-            "type": "boolean"
           },
           "include_tests": {
             "default": false,
@@ -1101,12 +1065,6 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "suppressions_path": {
-            "description": "Allowlist to read instead of `.devmap/suppressions.toml`: repository-relative, or absolute under the indexed root. Implies `apply_suppressions`.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "type": "object"
@@ -1117,27 +1075,12 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
-          "apply_suppressions": {
-            "default": false,
-            "description": "Hide findings waived by an inline `devmap: allow(<kind>, reason=\"...\")` directive or a rule in `.devmap/suppressions.toml`, and report the hidden count in `suppressions`. Off by default: every finding is returned. Leave it off when the answer gates a change, since the change can add its own waivers.",
-            "type": "boolean"
-          },
-          "audit_suppressions": {
-            "default": false,
-            "description": "Report expired suppressions in `suppressions.stale_suppressions`, and unmatched ones when the query is not narrowed (`unmatched_not_evaluated` says when it was). Implies `apply_suppressions`.",
-            "type": "boolean"
-          },
           "budget": {
             "default": 2000,
             "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
             "maximum": 100000,
             "minimum": 1,
             "type": "integer"
-          },
-          "include_suppressed": {
-            "default": false,
-            "description": "List the hidden findings with their reasons in `suppressions.suppressed_items`. Implies `apply_suppressions`.",
-            "type": "boolean"
           },
           "include_tests": {
             "description": "Include test paths in the bloat report (default: false).",
@@ -1167,12 +1110,6 @@
               "string",
               "null"
             ]
-          },
-          "suppressions_path": {
-            "description": "Allowlist to read instead of `.devmap/suppressions.toml`: repository-relative, or absolute under the indexed root. Implies `apply_suppressions`.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "type": "object"
@@ -1223,16 +1160,6 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
-          "apply_suppressions": {
-            "default": false,
-            "description": "Hide findings waived by an inline `devmap: allow(<kind>, reason=\"...\")` directive or a rule in `.devmap/suppressions.toml`, and report the hidden count in `suppressions`. Off by default: every finding is returned. Leave it off when the answer gates a change, since the change can add its own waivers.",
-            "type": "boolean"
-          },
-          "audit_suppressions": {
-            "default": false,
-            "description": "Report expired suppressions in `suppressions.stale_suppressions`, and unmatched ones when the query is not narrowed (`unmatched_not_evaluated` says when it was). Implies `apply_suppressions`.",
-            "type": "boolean"
-          },
           "budget": {
             "default": 2000,
             "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
@@ -1278,11 +1205,6 @@
               "all"
             ],
             "type": "string"
-          },
-          "include_suppressed": {
-            "default": false,
-            "description": "List the hidden findings with their reasons in `suppressions.suppressed_items`. Implies `apply_suppressions`.",
-            "type": "boolean"
           },
           "include_tests": {
             "default": false,
@@ -1419,12 +1341,6 @@
           },
           "since": {
             "description": "Git revision (e.g. `origin/main`, `HEAD~1`) to scope `dead_symbols`, `clones`, or `snapshot` to touched files, or to diff against when `delta` is true.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
-          "suppressions_path": {
-            "description": "Allowlist to read instead of `.devmap/suppressions.toml`: repository-relative, or absolute under the indexed root. Implies `apply_suppressions`.",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"

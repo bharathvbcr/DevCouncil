@@ -2,8 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_completeness_footer, emit_suppressions, emit_truncation, emit_unavailable,
-    emit_walk_incomplete, open_for_read, ReadStore, SuppressionArgs, WIDEN_BUDGET,
+    emit_completeness_footer, emit_truncation, emit_unavailable, emit_walk_incomplete,
+    open_for_read, ReadStore, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -51,8 +51,6 @@ pub(crate) struct Args {
     /// Clone granularity: whole symbols, sub-function AST blocks, or both.
     #[arg(long, value_parser = ["symbols", "blocks", "all"], default_value = "symbols")]
     pub(crate) granularity: String,
-    #[command(flatten)]
-    pub(crate) suppression: SuppressionArgs,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -78,11 +76,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         min_similarity: args.min_similarity,
         granularity,
     };
-    let report = store.engine().diagnostics_suppressed(
-        args.budget,
-        &options,
-        &args.suppression.options(),
-    )?;
+    let report = store
+        .engine()
+        .diagnostics_with_options(args.budget, &options)?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
@@ -157,7 +153,6 @@ fn emit_diagnostics(
         report.dead.truncated,
         Some(WIDEN_BUDGET),
     );
-    emit_suppressions(report.dead.suppressions.as_ref());
     if let Some(reason) = report.dead.walk_incomplete.as_ref() {
         emit_walk_incomplete(reason, verbose);
     }
@@ -192,7 +187,6 @@ fn emit_diagnostics(
         let hidden_u32 = total_u32.saturating_sub(shown_u32);
         emit_truncation(shown_u32, hidden_u32, total_u32, true, None);
     }
-    emit_suppressions(report.unwired.suppressions.as_ref());
     if let Some(reason) = report.unwired.incomplete_reason.as_ref() {
         outln!("unwired incomplete: {reason}");
     }
@@ -207,7 +201,6 @@ fn emit_diagnostics(
     for group in &report.clones.groups.items {
         outln!("{}", clone_group_line(group));
     }
-    emit_suppressions(report.clones.suppressions.as_ref());
 
     // Graph intel
     let gi = &report.graph_intel;

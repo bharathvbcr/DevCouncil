@@ -1719,26 +1719,6 @@ pub(super) fn extract_treesitter_before_deadline(
                     statics.dedup();
                     extraction.tu_private_statics = statics;
                 }
-                // Once, against the outer source and the final symbols: after
-                // the embedded-script merge, so a Vue or Svelte directive
-                // carries the outer file's line, and after the cfg-copy split,
-                // so it names the one copy it sits above. The tree answers
-                // whether a candidate is a comment; a string, template or
-                // heredoc that merely looks like one is refused there.
-                let (inline_suppressions, suppression_warnings) =
-                    crate::wiring::extract_inline_suppressions_with(
-                        path,
-                        lang,
-                        source,
-                        &extraction.symbols,
-                        &mut |start_byte, end_byte| directive_site(root, start_byte, end_byte),
-                    );
-                extraction.wiring.extend(
-                    inline_suppressions
-                        .iter()
-                        .map(crate::model::InlineSuppression::to_wiring_annotation),
-                );
-                extraction.diagnostics.extend(suppression_warnings);
                 let (literals, mut notes) = crate::literals::index_literals(
                     root,
                     source,
@@ -1777,35 +1757,6 @@ pub(super) fn extract_treesitter_before_deadline(
     }
 
     unavailable_extraction(path, lang, source, deadline)
-}
-
-/// Where the syntax tree places the bytes of a directive candidate.
-///
-/// The innermost node holding the range decides, then each ancestor in turn: a
-/// comment is a comment, and a string, template or heredoc is not one however
-/// its content reads. A range the tree holds as neither (raw text of an
-/// embedded region, for one) is left to the line rules.
-fn directive_site(
-    root: Node<'_>,
-    start_byte: usize,
-    end_byte: usize,
-) -> crate::wiring::DirectiveSite {
-    use crate::wiring::DirectiveSite;
-    let mut node = root.descendant_for_byte_range(start_byte, end_byte);
-    while let Some(current) = node {
-        let kind = current.kind();
-        if kind.contains("comment") {
-            return DirectiveSite::Comment {
-                start_byte: current.start_byte(),
-                end_byte: current.end_byte(),
-            };
-        }
-        if kind.contains("string") || kind.contains("template") || kind.contains("heredoc") {
-            return DirectiveSite::NotComment;
-        }
-        node = current.parent();
-    }
-    DirectiveSite::Unknown
 }
 
 /// Grammar false-errors on a lone `&` in JSX text (valid TSX; still open

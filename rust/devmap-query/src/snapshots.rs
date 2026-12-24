@@ -204,7 +204,6 @@ pub fn semantic_snapshots_from_store(
         recovery: None,
         access_accounting: None,
         delta_basis: None,
-        suppressions: None,
     })
 }
 
@@ -303,7 +302,6 @@ pub fn semantic_snapshots(
         recovery: None,
         access_accounting: None,
         delta_basis: None,
-        suppressions: None,
     }
 }
 

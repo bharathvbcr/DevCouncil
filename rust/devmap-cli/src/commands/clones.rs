@@ -2,8 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_suppressions, emit_text_footer, emit_truncation, emit_unavailable, emit_walk_incomplete,
-    open_for_read, ReadStore, SuppressionArgs, TextFooter, WIDEN_BUDGET,
+    emit_text_footer, emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read,
+    ReadStore, TextFooter, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -45,8 +45,6 @@ pub(crate) struct Args {
     /// Diff HEAD clone groups against the persisted generation for `--since`.
     #[arg(long, default_value_t = false)]
     pub(crate) delta: bool,
-    #[command(flatten)]
-    pub(crate) suppression: SuppressionArgs,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -62,7 +60,6 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         granularity,
         since,
         delta,
-        suppression,
     } = args;
     // `--path` is checked by the engine (`devmap_query::clone_path_scope`),
     // which also knows the indexed root an absolute path must lie under.
@@ -84,9 +81,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         since: since.as_deref(),
         delta: *delta,
     };
-    let report = store
-        .engine()
-        .clones_suppressed(*budget, &options, &suppression.options())?;
+    let report = store.engine().clones_with_options(*budget, &options)?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
@@ -197,7 +192,6 @@ fn emit_clones(
         report.groups.truncated,
         Some(WIDEN_BUDGET),
     );
-    emit_suppressions(report.suppressions.as_ref());
     if let Some(reason) = &report.groups.walk_incomplete {
         emit_walk_incomplete(reason, verbose);
     }

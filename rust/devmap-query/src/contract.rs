@@ -425,43 +425,12 @@ pub fn delta_basis_schema() -> Value {
     })
 }
 
-/// JSON Schema for the [`crate::suppressions::SuppressionSummary`] an answer
-/// carries when, and only when, its caller asked for suppression.
-pub fn suppressions_schema() -> Value {
-    json!({
-        "type": ["object", "null"],
-        "description": "What suppression did to this answer. Present only when the request set `apply_suppressions`, `suppressions_path`, `include_suppressed` or `audit_suppressions`; an answer without it is unfiltered. Never read a short list as clean without reading `suppressed_count`.",
-        "properties": {
-            "suppressed_count": {"type": "integer", "minimum": 0,
-                "description": "Findings hidden by an inline `devmap: allow(...)` directive or an allowlist rule, counted over the same population as the answer's `total`."},
-            "suppressed_by_kind": {"type": "object",
-                "description": "`suppressed_count` by finding kind (`dead`, `unwired`, `clone`, `bloat`).",
-                "additionalProperties": {"type": "integer", "minimum": 0}},
-            "suppressed_items": {"type": "array",
-                "description": "The hidden findings (`kind`, `file_path`, `symbol_name`, `signature`, `reason`, `source`, `source_location`), capped; present when `include_suppressed` was set."},
-            "suppressed_items_hidden": {"type": "integer", "minimum": 0,
-                "description": "Hidden findings `suppressed_items` does not list."},
-            "stale_suppressions": {"type": "array",
-                "description": "Expired or unmatched directives and rules (`kind`, `source`, `stale_reason`, `file_path`, `symbol`, `signature`, `reason`, `expires`, `source_location`), capped; present when `audit_suppressions` was set."},
-            "stale_suppressions_hidden": {"type": "integer", "minimum": 0},
-            "unmatched_not_evaluated": {"type": "string",
-                "description": "Why the audit lists no `unmatched` entry: the query was narrowed or capped, so a rule that matched nothing in it may match a finding outside it."},
-            "incomplete": {"type": "string",
-                "description": "Why `suppressed_count` is a lower bound, or why nothing was hidden although suppression was asked for."},
-            "allowlist_path": {"type": "string",
-                "description": "The allowlist that was read, repository-relative. Absent when the repository has none."}
-        },
-        "required": ["suppressed_count"]
-    })
-}
-
 /// Attach canonical dead-symbol diagnostic properties (`dead_clusters`,
 /// `dead_clusters_truncated`, `dead_clusters_incomplete`, `excluded`,
-/// `delta_basis`, `suppressions`) to an envelope schema.
+/// `delta_basis`) to an envelope schema.
 pub fn with_dead_symbol_envelope_fields(mut schema: Value) -> Value {
     if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
         properties.insert("delta_basis".into(), delta_basis_schema());
-        properties.insert("suppressions".into(), suppressions_schema());
         properties.insert(
             "dead_clusters".into(),
             json!({

@@ -1848,18 +1848,6 @@ pub struct CallersPage {
     pub total_unfiltered: usize,
 }
 
-/// What [`Store::inline_suppressions_for_generation`] read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InlineSuppressionRead {
-    /// The directives of the generation asked for.
-    Read(Vec<devmap_extract::model::InlineSuppression>),
-    /// The generation is not in this store: pruned, or never written. Not an
-    /// empty list, which would say its files carry no directive.
-    GenerationGone,
-    /// The caller's `stop` returned `true` before the read finished.
-    Stopped,
-}
-
 /// The dead-symbol rows and the analysis that qualifies them, from one
 /// generation.
 ///

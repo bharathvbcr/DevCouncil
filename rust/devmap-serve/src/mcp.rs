@@ -2239,49 +2239,6 @@ fn confidence_prop_defaulting(default: f32) -> Value {
     })
 }
 
-/// The four suppression properties `dead`, `clones`, `bloat` and
-/// `diagnostics` share. All default to off: a request that sets none of them
-/// gets every finding, whatever the repository says about suppressing it.
-fn apply_suppressions_prop() -> Value {
-    json!({
-        "type": "boolean",
-        "default": false,
-        "description": "Hide findings waived by an inline `devmap: allow(<kind>, reason=\"...\")` \
-    directive or a rule in `.devmap/suppressions.toml`, and report the hidden count in \
-    `suppressions`. Off by default: every finding is returned. Leave it off when the answer gates \
-    a change, since the change can add its own waivers."
-    })
-}
-
-fn suppressions_path_prop() -> Value {
-    json!({
-        "type": "string",
-        "minLength": 1,
-        "maxLength": 4096,
-        "description": "Allowlist to read instead of `.devmap/suppressions.toml`: \
-    repository-relative, or absolute under the indexed root. Implies `apply_suppressions`."
-    })
-}
-
-fn include_suppressed_prop() -> Value {
-    json!({
-        "type": "boolean",
-        "default": false,
-        "description": "List the hidden findings with their reasons in \
-    `suppressions.suppressed_items`. Implies `apply_suppressions`."
-    })
-}
-
-fn audit_suppressions_prop() -> Value {
-    json!({
-        "type": "boolean",
-        "default": false,
-        "description": "Report expired suppressions in `suppressions.stale_suppressions`, and \
-    unmatched ones when the query is not narrowed (`unmatched_not_evaluated` says when it was). \
-    Implies `apply_suppressions`."
-    })
-}
-
 /// The `tools/list` payload. Deterministic: built from literals and [`TOOLS`],
 /// with no map iteration and no dependence on process or filesystem state.
 /// The `min_rung` property: a named floor on the resolution ladder.
@@ -2766,11 +2723,7 @@ explaining when the unwired scan is absent or dropped on a dirty stacked worktre
                     "since": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "Git revision (e.g. `origin/main`, `HEAD~1`) to scope findings to touched files, or to diff against when `delta` is true."},
                     "delta": {"type": "boolean", "default": false,
-                        "description": "When true (requires `since`), diff HEAD against the persisted generation for `since`, classifying findings as `new` and dropping unchanged legacy rows."},
-                    "apply_suppressions": apply_suppressions_prop(),
-                    "suppressions_path": suppressions_path_prop(),
-                    "include_suppressed": include_suppressed_prop(),
-                    "audit_suppressions": audit_suppressions_prop()
+                        "description": "When true (requires `since`), diff HEAD against the persisted generation for `since`, classifying findings as `new` and dropping unchanged legacy rows."}
                 },
                 "additionalProperties": false
             }),
@@ -2818,11 +2771,7 @@ indexed root). Same as a single entry of `paths`."},
                     "since": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "Git revision (e.g. `origin/main`, `HEAD~1`) to scope clone groups to touched files, or to diff against when `delta` is true."},
                     "delta": {"type": "boolean", "default": false,
-                        "description": "When true (requires `since`), diff HEAD clone groups against the persisted generation for `since`, returning only `new` or `expanded` groups."},
-                    "apply_suppressions": apply_suppressions_prop(),
-                    "suppressions_path": suppressions_path_prop(),
-                    "include_suppressed": include_suppressed_prop(),
-                    "audit_suppressions": audit_suppressions_prop()
+                        "description": "When true (requires `since`), diff HEAD clone groups against the persisted generation for `since`, returning only `new` or `expanded` groups."}
                 },
                 "additionalProperties": false
             }),
@@ -2858,11 +2807,7 @@ Filter by subsystem prefix, layer name, hierarchy depth, and token budget.",
                     "path": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "Repository-relative file or directory (or absolute path under the indexed root) to narrow the report. Omit for the whole corpus."},
                     "include_tests": {"type": "boolean",
-                        "description": "Include test paths in the bloat report (default: false)."},
-                    "apply_suppressions": apply_suppressions_prop(),
-                    "suppressions_path": suppressions_path_prop(),
-                    "include_suppressed": include_suppressed_prop(),
-                    "audit_suppressions": audit_suppressions_prop()
+                        "description": "Include test paths in the bloat report (default: false)."}
                 },
                 "additionalProperties": false
             }),
@@ -2923,11 +2868,7 @@ and baseline delta comparison (`since`, `delta`). Always pass `repo_path`.",
                     "delta": {"type": "boolean", "default": false,
                         "description": "When true (requires `since`), diff HEAD against the persisted generation for `since`."},
                     "no_churn": {"type": "boolean", "default": false,
-                        "description": "Snapshot-only flag: skip git-log churn computation (hotspots_computed will be false)."},
-                    "apply_suppressions": apply_suppressions_prop(),
-                    "suppressions_path": suppressions_path_prop(),
-                    "include_suppressed": include_suppressed_prop(),
-                    "audit_suppressions": audit_suppressions_prop()
+                        "description": "Snapshot-only flag: skip git-log churn computation (hotspots_computed will be false)."}
                 },
                 "required": ["check"],
                 "additionalProperties": false
@@ -3840,8 +3781,7 @@ Candidate list to verify, not a delete list.",
                     "description": "Number of distinct candidates belonging to at least one skipped LSH bucket."},
                 "lsh_incomplete": {"type": "boolean",
                     "description": "True when at least one LSH bucket exceeded MAX_LSH_BUCKET (256), indicating near-clone detection may be incomplete."},
-                "delta_basis": devmap_query::contract::delta_basis_schema(),
-                "suppressions": devmap_query::contract::suppressions_schema()
+                "delta_basis": devmap_query::contract::delta_basis_schema()
             },
             "required": ["index_state", "groups", "signed_symbols", "unsigned_symbols"],
             "additionalProperties": true
@@ -3918,8 +3858,7 @@ Candidate list to verify, not a delete list.",
                 "hotspots_total": {"type": "integer"},
                 "hotspots_truncated": {"type": "boolean"},
                 "hotspots_churn_truncated": {"type": "boolean"},
-                "delta_basis": devmap_query::contract::delta_basis_schema(),
-                "suppressions": devmap_query::contract::suppressions_schema()
+                "delta_basis": devmap_query::contract::delta_basis_schema()
             },
             "required": ["check", "index_state"],
             "additionalProperties": true
@@ -3946,8 +3885,7 @@ Candidate list to verify, not a delete list.",
                 "churn_unavailable_reason": {"type": "string",
                     "description": "Reason git churn was unavailable when churn_computed is false."},
                 "churn_truncated": {"type": "boolean",
-                    "description": "Whether the git churn history window hit a truncation bound."},
-                "suppressions": devmap_query::contract::suppressions_schema()
+                    "description": "Whether the git churn history window hit a truncation bound."}
             },
             "required": [
                 "index_state",

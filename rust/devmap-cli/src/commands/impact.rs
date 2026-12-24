@@ -360,7 +360,6 @@ mod tests {
                 recovery: None,
                 access_accounting: None,
                 delta_basis: None,
-                suppressions: None,
             },
             total_impacted: count,
             nodes_omitted: 0,

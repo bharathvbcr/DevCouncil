@@ -39,22 +39,12 @@ fn is_never_dead_candidate(kind: SymbolKind) -> bool {
 }
 
 fn dead_symbol_identity(symbol: &ExtractedSymbol, file_path: &str) -> String {
-    dead_row_identity(&symbol.qualified_name, &symbol.name, file_path).to_string()
-}
-
-/// The `symbol_name` a dead row carries for the declaration `qualified_name`
-/// of `file_path`: its qualified name without the file prefix, or its short
-/// name when the qualified name does not start with the file.
-///
-/// The one owner of that spelling. A reader that has a declaration's
-/// qualified name (an inline suppression's target) and wants its dead row asks
-/// here instead of comparing short names, which two methods of different
-/// types in one file share.
-pub fn dead_row_identity<'a>(qualified_name: &'a str, name: &'a str, file_path: &str) -> &'a str {
-    qualified_name
+    symbol
+        .qualified_name
         .strip_prefix(file_path)
         .and_then(|rest| rest.strip_prefix("::"))
-        .unwrap_or(name)
+        .map(str::to_string)
+        .unwrap_or_else(|| symbol.name.clone())
 }
 
 /// Whether a file-scoped `ScriptEntry` still exempts every symbol of the file.

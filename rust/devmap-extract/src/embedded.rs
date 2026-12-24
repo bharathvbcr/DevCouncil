@@ -3054,16 +3054,13 @@ fn absorb(extraction: &mut Extraction, inner: Extraction, offset: usize, source:
     }
     // File-scoped wiring is dropped: the outer run computed it from the same
     // path and from a source that *contains* this region, so every file-level
-    // annotation here is already present. Symbol-scoped ones are new, except a
-    // suppression directive: the inner run numbered its line from the top of
-    // the region, and the outer run reads every directive once against the
-    // whole file after this merge.
-    extraction
-        .wiring
-        .extend(inner.wiring.into_iter().filter(|annotation| {
-            annotation.target_symbol != file_path
-                && annotation.kind != crate::model::WiringKind::Suppress
-        }));
+    // annotation here is already present. Symbol-scoped ones are new.
+    extraction.wiring.extend(
+        inner
+            .wiring
+            .into_iter()
+            .filter(|annotation| annotation.target_symbol != file_path),
+    );
     extraction.scope_locals.extend(inner.scope_locals);
     extraction
         .js_objects
@@ -3087,12 +3084,7 @@ fn absorb(extraction: &mut Extraction, inner: Extraction, offset: usize, source:
             binding.start_byte = binding.start_byte.saturating_add(offset);
             binding
         }));
-    extraction.diagnostics.extend(
-        inner
-            .diagnostics
-            .into_iter()
-            .filter(|note| !note.starts_with(crate::wiring::DEVMAP_DIRECTIVE_WARNING_PREFIX)),
-    );
+    extraction.diagnostics.extend(inner.diagnostics);
     for mut call in inner.rust_implicit_calls {
         shift(&mut call.span, offset);
         extraction.rust_implicit_calls.push(call);
