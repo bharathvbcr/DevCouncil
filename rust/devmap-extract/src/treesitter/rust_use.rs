@@ -829,15 +829,14 @@ pub(crate) fn rust_attribute_is_cfg_test(attr_text: &str) -> bool {
     cfg_predicate_requires_test(args)
 }
 
-fn rust_item_has_cfg_test_attr(node: Node, source: &str) -> bool {
+/// Whether an attribute above `node` satisfies `wanted`.
+fn rust_item_has_attr(node: Node, source: &str, wanted: fn(&str) -> bool) -> bool {
     let mut previous = node.prev_sibling();
     while let Some(sibling) = previous {
         match sibling.kind() {
             "attribute_item" => {
                 let text = get_node_text(sibling, source);
-                if rust_attribute_is_cfg_test(&text)
-                    || rust_attribute_is_cfg_not_test_dead_code(&text)
-                {
+                if wanted(&text) {
                     return true;
                 }
             }
@@ -851,6 +850,9 @@ fn rust_item_has_cfg_test_attr(node: Node, source: &str) -> bool {
 
 /// Whether `text` is `#[cfg_attr(not(test), allow(dead_code))]` (or `expect(dead_code)`):
 /// Rust's standard idiom for a test helper defined outside a `#[cfg(test)]` block.
+///
+/// It only silences a lint. The item still ships, so it is exempt from the dead
+/// list and is not test code: what it calls is used by production.
 fn rust_attribute_is_cfg_not_test_dead_code(text: &str) -> bool {
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let Some(inner) = compact
@@ -866,11 +868,15 @@ fn rust_attribute_is_cfg_not_test_dead_code(text: &str) -> bool {
 /// Collect byte spans of every Rust item/module gated by `#[cfg(test)]` (or
 /// `#[cfg(all(test, ...))]`), plus whether the entire file has `#![cfg(test)]`.
 ///
+/// The third value is the spans whose author allowed dead code outside tests.
+///
 /// Returns `None` if the walk deadline passes.
+#[allow(clippy::type_complexity)]
 pub(super) fn collect_rust_cfg_test_spans(
     root: Node,
     source: &str,
-) -> Option<(Vec<(usize, usize)>, bool)> {
+) -> Option<(Vec<(usize, usize)>, bool, Vec<(usize, usize)>)> {
+    let mut allowed_dead: Vec<(usize, usize)> = Vec::new();
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut file_is_cfg_test = false;
     let mut stack = vec![root];
@@ -910,10 +916,14 @@ pub(super) fn collect_rust_cfg_test_spans(
             | "extern_crate_declaration"
             | "associated_type"
             | "function_signature_item"
-            | "field_declaration"
-                if rust_item_has_cfg_test_attr(node, source) =>
-            {
-                spans.push((node.start_byte(), node.end_byte()));
+            | "field_declaration" => {
+                let span = (node.start_byte(), node.end_byte());
+                if rust_item_has_attr(node, source, rust_attribute_is_cfg_test) {
+                    spans.push(span);
+                } else if rust_item_has_attr(node, source, rust_attribute_is_cfg_not_test_dead_code)
+                {
+                    allowed_dead.push(span);
+                }
             }
             _ => {}
         }
@@ -921,7 +931,28 @@ pub(super) fn collect_rust_cfg_test_spans(
     }
     spans.sort_unstable();
     spans.dedup();
-    Some((spans, file_is_cfg_test))
+    Some((spans, file_is_cfg_test, allowed_dead))
+}
+
+/// Exempt the symbols inside `spans` from the dead list, and claim nothing else
+/// about them. See [`rust_attribute_is_cfg_not_test_dead_code`].
+pub(super) fn exempt_allowed_dead_code(extraction: &mut Extraction, spans: &[(usize, usize)]) {
+    let exempt: Vec<WiringAnnotation> = extraction
+        .symbols
+        .iter()
+        .filter(|sym| {
+            sym.kind != SymbolKind::File
+                && spans
+                    .iter()
+                    .any(|&(s, e)| s <= sym.span.start_byte && sym.span.end_byte <= e)
+        })
+        .map(|sym| WiringAnnotation {
+            kind: WiringKind::StructuralExempt,
+            target_symbol: sym.qualified_name.clone(),
+            details: "Rust item whose author allows dead code outside tests".to_string(),
+        })
+        .collect();
+    extraction.wiring.extend(exempt);
 }
 
 /// Tag every symbol in `extraction` that lives inside a test scope:

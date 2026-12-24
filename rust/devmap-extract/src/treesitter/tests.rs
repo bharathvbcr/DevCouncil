@@ -4859,3 +4859,26 @@ fn js_private_property_ident_is_js_ts_scoped_and_preserves_is_user_ident() {
         );
     }
 }
+
+/// Every link of a dotted chain in a macro is a read whose receiver holds the
+/// links before it, so uncapped receivers grow with the square of the chain.
+#[test]
+fn macro_field_receivers_are_bounded() {
+    let chain = vec!["a"; 20_000].join(".");
+    // The second body is not an argument list, so the token scan reads it.
+    for body in [chain.clone(), format!("{{ \"k\": {chain} }}")] {
+        let source = format!("fn f() {{ m!({body}); }}\n");
+        let extraction = crate::extract_file("src/lib.rs", &source);
+        let receivers: Vec<&str> = extraction
+            .references
+            .iter()
+            .filter_map(|r| r.receiver_expr.as_deref())
+            .collect();
+        assert!(!receivers.is_empty());
+        assert!(
+            receivers.iter().all(|r| r.chars().count() <= 65),
+            "longest receiver: {:?}",
+            receivers.iter().map(|r| r.len()).max()
+        );
+    }
+}

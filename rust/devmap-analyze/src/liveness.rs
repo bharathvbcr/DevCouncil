@@ -3558,11 +3558,18 @@ fn rust_reexported_symbols<R: ResolutionView>(
                 .push(edge.target_file);
         }
     }
+    // One edge per `use` line, so a file re-exported a thousand times was read a
+    // thousand times for each of them.
+    for targets in import_targets_by_file.values_mut() {
+        targets.sort_unstable();
+        targets.dedup();
+    }
     let by_path: HashMap<&str, &Extraction> = extractions
         .iter()
         .filter(|e| e.language == "rust")
         .map(|e| (e.file_path.as_str(), e))
         .collect();
+    let mut by_name: HashMap<&str, HashMap<&str, Vec<&ExtractedSymbol>>> = HashMap::new();
 
     let mut reexported = HashSet::new();
     for ext in extractions.iter().filter(|e| e.language == "rust") {
@@ -3580,6 +3587,11 @@ fn rust_reexported_symbols<R: ResolutionView>(
             };
             // 1. Cross-file `pub use` re-export via resolved `Imports` edges
             // whose target file matches `spec`.
+            let first = spec.trim_start_matches("::").split("::").next();
+            if matches!(first, Some("std" | "core" | "alloc")) {
+                // Names nothing in this repository, whatever shares its name.
+                continue;
+            }
             let mut matched_cross_file = false;
             let target_files = import_targets_by_file.get(ext.file_path.as_str());
             if let Some(files) = target_files {
@@ -3591,15 +3603,23 @@ fn rust_reexported_symbols<R: ResolutionView>(
                     let Some(target_ext) = by_path.get(tf) else {
                         continue;
                     };
-                    for sym in &target_ext.symbols {
-                        if sym.kind == SymbolKind::File {
-                            continue;
+                    if let Some(name) = target_name {
+                        let named = by_name.entry(tf).or_insert_with(|| {
+                            let mut names: HashMap<&str, Vec<&ExtractedSymbol>> = HashMap::new();
+                            for sym in &target_ext.symbols {
+                                if sym.kind != SymbolKind::File {
+                                    names.entry(sym.name.as_str()).or_default().push(sym);
+                                }
+                            }
+                            names
+                        });
+                        for sym in named.get(name).into_iter().flatten() {
+                            reexported.insert(sym.qualified_name.clone());
                         }
-                        let matches_item = match target_name {
-                            Some(name) => sym.name == name,
-                            None => sym.is_exported,
-                        };
-                        if matches_item {
+                        continue;
+                    }
+                    for sym in &target_ext.symbols {
+                        if sym.kind != SymbolKind::File && sym.is_exported {
                             reexported.insert(sym.qualified_name.clone());
                         }
                     }

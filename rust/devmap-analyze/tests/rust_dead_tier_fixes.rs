@@ -252,3 +252,40 @@ pub fn render(direct: &PrivateView, maybe: Option<&PrivateView>) -> u32 {
         "expected PrivateView.genuinely_unused to be dead, dead={dead:?}"
     );
 }
+
+/// `cfg_attr(not(test), allow(dead_code))` silences a lint on code that ships.
+#[test]
+fn an_allowed_dead_module_is_exempt_but_is_not_test_code() {
+    let src = r#"
+fn work() -> u32 { 3 }
+
+#[cfg_attr(not(test), allow(dead_code))]
+mod engine {
+    pub(crate) fn run() -> u32 { crate::work() }
+    fn spare() -> u32 { 4 }
+}
+
+pub fn entry() -> u32 { engine::run() }
+"#;
+    let ext = extract_file("src/lib.rs", src);
+    assert!(
+        ext.symbols.iter().all(|sym| !sym.is_test_scoped),
+        "{:?}",
+        ext.symbols
+    );
+    let dead = dead_names(&analyze_rust(&[("src/lib.rs", src)]));
+    assert!(dead.is_empty(), "{dead:?}");
+}
+
+#[test]
+fn a_standard_library_re_export_exempts_nothing_here() {
+    let src = r#"
+pub use std::fmt::Display;
+
+mod local {
+    struct Display;
+}
+"#;
+    let dead = dead_names(&analyze_rust(&[("src/lib.rs", src)]));
+    assert!(dead.iter().any(|d| d.ends_with("Display")), "{dead:?}");
+}

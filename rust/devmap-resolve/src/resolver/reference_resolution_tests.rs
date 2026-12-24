@@ -841,3 +841,87 @@ fn go_package_boundary_blocks_unimported_bare_unique_global() {
         edge_rows(&same_pkg)
     );
 }
+
+#[test]
+#[cfg(feature = "parse")]
+fn auto_imported_composables_are_reached_without_an_import_line() {
+    let vue = "<script setup lang=\"ts\">\nimport { ref } from 'vue';\nconst n = ref(0);\nconst cart = useCart();\nconst p = formatPrice(n);\n</script>\n";
+    let result = resolve(&[
+        (
+            "composables/useCart.ts",
+            "export function useCart() { return 1; }\n",
+        ),
+        (
+            "utils/price.ts",
+            "export function formatPrice(n: number) { return n; }\n",
+        ),
+        ("pages/index.vue", vue),
+        (
+            "server/utils/db.ts",
+            "export function openDb() { return 1; }\n",
+        ),
+        (
+            "server/api/cart.ts",
+            "import { z } from 'zod';\nexport function handler() { return openDb(); }\n",
+        ),
+        (
+            "src/plain.ts",
+            "import { z } from 'zod';\nexport function plain() { return formatPrice(1); }\n",
+        ),
+    ]);
+    let rows = edge_rows(&result);
+    for target in [
+        "composables/useCart.ts::useCart",
+        "utils/price.ts::formatPrice",
+        "server/utils/db.ts::openDb",
+    ] {
+        assert!(
+            rows.iter().any(|row| row.ends_with(&format!("->{target}"))),
+            "{target} is auto-imported: {rows:?}"
+        );
+    }
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.starts_with("src/plain.ts") && row.ends_with("::formatPrice")),
+        "`utils/` is an ordinary directory to a plain module: {rows:?}"
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn a_rust_method_path_is_not_a_field_and_a_variant_is_not_a_struct() {
+    let result = resolve(&[
+        (
+            "src/types.rs",
+            "pub struct Item { pub score: u32 }\npub struct Circle { pub radius: u32 }\npub enum Shape { Circle { radius: u32 } }\n",
+        ),
+        (
+            "src/acc.rs",
+            "use crate::types::Item;\nimpl Item { pub fn score(&self) -> u32 { 1 } }\n",
+        ),
+        (
+            "src/lib.rs",
+            "mod types;\nmod acc;\nuse types::{Item, Shape};\npub fn total(v: &[Item]) -> u32 { v.iter().map(Item::score).sum() }\npub fn size(s: &Shape) -> u32 { match s { Shape::Circle { radius } => *radius } }\npub fn take(i: Item) -> u32 { let Item { score } = i; score }\n",
+        ),
+    ]);
+    let rows = edge_rows(&result);
+    let has = |row: &str| rows.iter().any(|r| r == row);
+    assert!(has("src/lib.rs::total->src/acc.rs::Item.score"), "{rows:?}");
+    assert!(
+        !has("src/lib.rs::total->src/types.rs::Item.score"),
+        "{rows:?}"
+    );
+    assert!(
+        has("src/lib.rs::size->src/types.rs::Shape.radius"),
+        "{rows:?}"
+    );
+    assert!(
+        !has("src/lib.rs::size->src/types.rs::Circle.radius"),
+        "{rows:?}"
+    );
+    assert!(
+        has("src/lib.rs::take->src/types.rs::Item.score"),
+        "{rows:?}"
+    );
+}

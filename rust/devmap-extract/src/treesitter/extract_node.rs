@@ -1730,6 +1730,8 @@ pub(super) fn extract_node(
                                         enclosing_symbol: caller.clone(),
                                         assigned_to: None,
                                         receiver_expr: Some(type_path.clone()),
+                                        // The resolver tells a pattern from a
+                                        // `Type::name` expression by this.
                                         access_mode: None,
                                     });
                                 }

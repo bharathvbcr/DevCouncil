@@ -236,23 +236,28 @@ impl Resolver {
         }
         // Rust struct/enum-variant destructuring patterns (`let S { a, .. } = s`,
         // `match e { E::V { a, .. } => .. }`): `receiver` is the written type or
-        // `Enum::Variant` path. Resolve strictly against `type_fields` (trying the
-        // full leaf type first for structs, then the preceding segment for enum
-        // variants whose fields are owned by the enum).
-        if family == LangFamily::Rust && binding.is_none() && !receiver.contains('.') {
-            let mut candidates: Vec<&str> = Vec::with_capacity(2);
-            let mut parts = receiver.rsplit("::");
-            if let Some(last) = parts.next() {
-                if !last.is_empty() && !matches!(last, "self" | "super" | "crate") {
-                    candidates.push(last);
-                }
-            }
-            if let Some(prev) = parts.next() {
-                if !prev.is_empty() && !matches!(prev, "self" | "super" | "crate") {
-                    candidates.push(prev);
-                }
-            }
-            for candidate in candidates {
+        // `Enum::Variant` path, resolved strictly against `type_fields`. The
+        // extractor records no access mode for a pattern and one for every path
+        // in an expression, which is what tells them apart: `.map(Item::score)`
+        // names a method and goes on to the method rungs.
+        //
+        // The owner is the last segment, unless the one before it is a type: then
+        // the last is a variant, whose fields the enum owns, and a struct that
+        // shares the variant's name is a different declaration.
+        if family == LangFamily::Rust
+            && binding.is_none()
+            && !receiver.contains('.')
+            && reference.access_mode.is_none()
+        {
+            let mut parts = receiver.rsplit("::").map(str::trim);
+            let last = parts.next();
+            let owner = match parts.next() {
+                Some(prev) if prev.starts_with(|c: char| c.is_uppercase()) => Some(prev),
+                _ => last,
+            };
+            let owner = owner
+                .filter(|name| !name.is_empty() && !matches!(*name, "self" | "super" | "crate"));
+            if let Some(candidate) = owner {
                 if let Some(((target_file, target_symbol), receiver_type)) = self
                     .receiver_field_through_deref(
                         ext,

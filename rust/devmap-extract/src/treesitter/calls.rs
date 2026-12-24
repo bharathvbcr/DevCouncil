@@ -658,7 +658,12 @@ fn probe_macro_field_reads(inner: &str) -> (Vec<(String, String)>, Vec<String>) 
     let mut nested = Vec::new();
     let mut stack = vec![root];
     let mut cursor = root.walk();
+    let mut visited = 0usize;
     while let Some(current) = stack.pop() {
+        if visited.is_multiple_of(DEADLINE_CHECK_STRIDE as usize) && walk_deadline_passed() {
+            return (Vec::new(), Vec::new());
+        }
+        visited += 1;
         match current.kind() {
             "field_expression" => {
                 // Skip method calls (`x.foo()`): those are handled by `rust_macro_calls`.
@@ -673,7 +678,7 @@ fn probe_macro_field_reads(inner: &str) -> (Vec<(String, String)>, Vec<String>) 
                         current.child_by_field_name("field"),
                     ) {
                         let field_name = get_node_text(field, &probe_source);
-                        let receiver = get_node_text(val, &probe_source);
+                        let receiver = bounded_macro_receiver(&probe_source[val.byte_range()]);
                         if is_user_ident(&field_name) && !receiver.is_empty() {
                             reads.push((field_name, receiver));
                         }
@@ -698,6 +703,24 @@ fn probe_macro_field_reads(inner: &str) -> (Vec<(String, String)>, Vec<String>) 
         push_named_children(current, &mut cursor, &mut stack);
     }
     (reads, nested)
+}
+
+/// [`bound_receiver_text`] without first reading a receiver of any length: a
+/// chain of `n` links has `n` receivers, each holding the ones before it.
+fn bounded_macro_receiver(text: &str) -> String {
+    const READ_BYTES: usize = 8 * MAX_RECEIVER_CHARS;
+    if text.len() <= READ_BYTES {
+        return bound_receiver_text(text);
+    }
+    let mut end = READ_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = bound_receiver_text(&text[..end]);
+    if !out.ends_with('\u{2026}') {
+        out.push('\u{2026}');
+    }
+    out
 }
 
 fn macro_token_body_for_fields(raw: &str) -> Option<String> {
@@ -820,7 +843,13 @@ fn scan_rust_token_tree_field_reads(source: &str) -> Vec<(String, String)> {
                 if !followed_by_call && !KEYWORDS.contains(&ident.as_str()) && ident != "_" {
                     if let Some(recv) = prev_ident.as_ref() {
                         found.push((ident.clone(), recv.clone()));
-                        prev_ident = Some(format!("{recv}.{ident}"));
+                        // A receiver already cut stays cut: every link of a long
+                        // chain would otherwise copy all the links before it.
+                        prev_ident = Some(if recv.ends_with('\u{2026}') {
+                            recv.clone()
+                        } else {
+                            bounded_macro_receiver(&format!("{recv}.{ident}"))
+                        });
                     } else {
                         prev_ident = Some(ident);
                     }

@@ -850,6 +850,21 @@ impl Resolver {
         false
     }
 
+    /// Whether a build plugin may import `target` into `caller` with no
+    /// `import` line. See [`Self::bare_call_module_boundary_out_of_scope`].
+    fn js_auto_import_reaches(caller: &str, target: &str) -> bool {
+        let under = |path: &str, dir: &str| {
+            path.rsplit_once('/')
+                .is_some_and(|(parents, _)| parents.split('/').any(|part| part == dir))
+        };
+        // `utils/` and `stores/` are ordinary names elsewhere, so the caller has
+        // to be a Vue file, a composable or a Nuxt server handler as well.
+        under(target, "composables")
+            || ((caller.ends_with(".vue") || under(caller, "composables"))
+                && (under(target, "utils") || under(target, "stores")))
+            || (under(caller, "server") && under(target, "server") && under(target, "utils"))
+    }
+
     /// Module- and package-boundary guard for bare `UniqueGlobal` call sites.
     ///
     /// - Go has no implicit cross-package bare globals: an unimported bare call
@@ -859,6 +874,10 @@ impl Resolver {
     ///   `.svelte`, `.vue`, `.astro`) do not expose bare cross-file globals to
     ///   importing modules unless the target is an ambient `.d.ts`/`.d.mts`/
     ///   `.d.cts` declaration or HTML `<script>`.
+    /// - Nuxt, and `unplugin-auto-import` in a Vue project, import what is
+    ///   declared under `composables/`, `utils/` and `stores/` without an
+    ///   `import` line, so a call into one of those is not declined for lacking
+    ///   it. Only paths are read, so no other file's edit changes the answer.
     pub(super) fn bare_call_module_boundary_out_of_scope(
         &self,
         ext: &Extraction,
@@ -894,7 +913,9 @@ impl Resolver {
                         || p.ends_with(".vue")
                         || p.ends_with(".astro")
                 };
-                if is_module_path(target_file) {
+                if is_module_path(target_file)
+                    && !Self::js_auto_import_reaches(&ext.file_path, target_file)
+                {
                     return true;
                 }
             }
