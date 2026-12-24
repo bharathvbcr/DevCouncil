@@ -1,7 +1,6 @@
 package proc
 
 import (
-	"runtime"
 	"slices"
 	"strings"
 )
@@ -27,33 +26,14 @@ var baseEnvAllow = map[string]struct{}{
 	"DEVELOPER_DIR": {}, "SDKROOT": {},
 }
 
-// windowsEnvAllow is what HOME stands for on Windows: without LOCALAPPDATA the
-// Go command has no build cache and refuses to run, and without USERPROFILE it
-// and Cargo have no home. Both name folders.
-var windowsEnvAllow = map[string]struct{}{"LOCALAPPDATA": {}, "USERPROFILE": {}}
-
 // baseEnvAllowPrefixes admits families: LC_ALL, LC_CTYPE and the rest.
 var baseEnvAllowPrefixes = []string{"LC_"}
 
-// envName is name as goos compares it: exactly, or without regard to case on
-// Windows, where the search path is usually spelled Path.
-func envName(goos, name string) string {
-	if goos == "windows" {
-		return strings.ToUpper(name)
-	}
-	return name
-}
-
-// baseEnvAllowed reports whether name, as [envName] returns it, is on goos's
-// base allowlist.
-func baseEnvAllowed(goos, name string) bool {
+// baseEnvAllowed reports whether name is on the base allowlist. Names are
+// matched exactly, as the process environment spells them.
+func baseEnvAllowed(name string) bool {
 	if _, ok := baseEnvAllow[name]; ok {
 		return true
-	}
-	if goos == "windows" {
-		if _, ok := windowsEnvAllow[name]; ok {
-			return true
-		}
 	}
 	for _, prefix := range baseEnvAllowPrefixes {
 		if strings.HasPrefix(name, prefix) {
@@ -68,19 +48,13 @@ func baseEnvAllowed(goos, name string) bool {
 // non-nil slice: a nil Cmd.Env means "inherit everything", which is exactly
 // what this exists to prevent.
 func ScrubEnv(environ []string, extra ...string) []string {
-	return scrubEnv(runtime.GOOS, environ, extra)
-}
-
-func scrubEnv(goos string, environ, extra []string) []string {
 	out := make([]string, 0, len(environ))
 	for _, kv := range environ {
 		name, _, ok := strings.Cut(kv, "=")
 		if !ok {
 			continue
 		}
-		name = envName(goos, name)
-		named := func(e string) bool { return envName(goos, e) == name }
-		if baseEnvAllowed(goos, name) || slices.ContainsFunc(extra, named) {
+		if baseEnvAllowed(name) || slices.Contains(extra, name) {
 			out = append(out, kv)
 		}
 	}
