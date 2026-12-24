@@ -4021,7 +4021,7 @@ impl StackedStore {
     /// Whether the delta row for `rel_path` is the file as it is now: a
     /// tombstone for a path that is gone, or the hash of the bytes on disk.
     /// Identity by content, not by path: a second edit of a synced path differs.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "parse"))]
     fn delta_covers(&self, rel_path: &str) -> bool {
         let policy = devmap_extract::PathPolicy::for_root(&self.worktree_root);
         self.delta_covers_under(&policy, rel_path)
@@ -7024,6 +7024,8 @@ struct GoBaseImportHints {
     /// Import paths that tie for a directory the base resolved and that no
     /// other rule of [`resolve_go_import_dir`] links to it: left unresolved.
     tied: BTreeSet<String>,
+    /// For an unmodified file, the directories its imports reached in the base.
+    kept: BTreeSet<String>,
 }
 
 /// `spec` without its last segment, when that is a domain-qualified prefix.
@@ -7111,20 +7113,29 @@ fn go_base_import_hints(base_specs: &[&str], base_dirs: &BTreeSet<String>) -> Go
     for (dir, claimants) in ties {
         // A module prefix that maps one of them exactly here decides the tie:
         // the others name something else.
-        let decided = claimants.iter().any(|spec| {
-            hints.prefixes.iter().any(|(prefix, module_dir)| {
-                spec.strip_prefix(prefix.as_str())
-                    .and_then(|rest| rest.strip_prefix('/'))
-                    .is_some_and(|rel| {
-                        if module_dir.is_empty() {
-                            dir == rel
-                        } else {
-                            dir == format!("{module_dir}/{rel}")
-                        }
-                    })
+        let proven: Vec<&str> = claimants
+            .iter()
+            .copied()
+            .filter(|spec| {
+                hints.prefixes.iter().any(|(prefix, module_dir)| {
+                    spec.strip_prefix(prefix.as_str())
+                        .and_then(|rest| rest.strip_prefix('/'))
+                        .is_some_and(|rel| {
+                            if module_dir.is_empty() {
+                                dir == rel
+                            } else {
+                                dir == format!("{module_dir}/{rel}")
+                            }
+                        })
+                })
             })
-        });
-        if decided {
+            .collect();
+        if !proven.is_empty() {
+            // Exact, so the suffix rule does not answer for it first: a full
+            // build asks the module prefix before any suffix.
+            for spec in proven {
+                hints.exact.insert(spec.to_string(), dir.to_string());
+            }
             continue;
         }
         // A directory of two or more segments that ends the path is linked by
@@ -7164,7 +7175,13 @@ fn go_base_import_hints_for(
         .iter()
         .map(|imp| go_import_spec(&imp.module_specifier))
         .collect();
-    Ok(go_base_import_hints(&specs, &base_dirs))
+    let mut hints = go_base_import_hints(&specs, &base_dirs);
+    // An unmodified file's imports are the base's: what they reached there they
+    // still reach, whichever path reached it.
+    if !overlay.added_extractions.contains_key(rel_path) {
+        hints.kept = base_dirs;
+    }
+    Ok(hints)
 }
 
 /// The live package directory a Go import names, or `None`.
@@ -7241,12 +7258,33 @@ fn resolve_go_import_targets(
     if spec.is_empty() || spec == "C" {
         return Ok(targets);
     }
-    let go_dirs = go.dirs(live_files);
-    let Some(dir) = resolve_go_import_dir(spec, go_dirs, hints) else {
+    let Some(dir) = resolve_go_import_dir(spec, go.dirs(live_files), hints) else {
         return Ok(targets);
     };
     let dir = dir.to_string();
-    let files = go_dirs.get(&dir).cloned().unwrap_or_default();
+    go_dir_targets(
+        from_path,
+        &dir,
+        go,
+        live_files,
+        overlay,
+        affected_extractions,
+        base,
+    )
+}
+
+/// The `Imports` edge targets of the live package directory `dir`.
+fn go_dir_targets(
+    from_path: &str,
+    dir: &str,
+    go: &mut GoLaneImports,
+    live_files: &HashSet<&str>,
+    overlay: &WorktreeOverlay,
+    affected_extractions: &BTreeMap<String, Extraction>,
+    base: &Store,
+) -> Result<BTreeSet<String>> {
+    let mut targets = BTreeSet::new();
+    let files = go.dirs(live_files).get(dir).cloned().unwrap_or_default();
     for file in files {
         let dirty_ext = overlay
             .added_extractions
@@ -8499,6 +8537,7 @@ fn resolve_delta_stored_edges_with_affected(
 
     // Built on the first Go import: what this file's base imports resolved to.
     let mut go_hints: Option<GoBaseImportHints> = None;
+    let mut go_linked: BTreeSet<String> = BTreeSet::new();
     for (imp_idx, imp) in ext.imports.iter().enumerate() {
         cancel.check_every(imp_idx)?;
         let spec = imp.module_specifier.trim();
@@ -8539,6 +8578,7 @@ fn resolve_delta_stored_edges_with_affected(
                 affected_extractions,
                 base,
             )? {
+                go_linked.insert(target.clone());
                 out.push(StoredEdge {
                     source_file: rel_path.to_string(),
                     target_file: target.clone(),
@@ -8595,6 +8635,32 @@ fn resolve_delta_stored_edges_with_affected(
                         resolution: Some("ImportScoped".to_string()),
                     });
                     break;
+                }
+            }
+        }
+    }
+
+    if let Some(hints) = &go_hints {
+        for dir in &hints.kept {
+            for target in go_dir_targets(
+                rel_path,
+                dir,
+                go,
+                live_files,
+                overlay,
+                affected_extractions,
+                base,
+            )? {
+                if go_linked.insert(target.clone()) {
+                    out.push(StoredEdge {
+                        source_file: rel_path.to_string(),
+                        target_file: target.clone(),
+                        source_symbol: rel_path.to_string(),
+                        target_symbol: target,
+                        edge_kind: "Imports".to_string(),
+                        confidence: 1.0,
+                        resolution: Some("ImportScoped".to_string()),
+                    });
                 }
             }
         }
@@ -19074,6 +19140,35 @@ mod tests {
         index_tree(&anchor, &files);
         let lane = add_lane(&anchor, &root, "lane-go-tied");
         provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        // A witnessed module prefix settles the tie, for the path under it.
+        assert_eq!(
+            hints(
+                &[
+                    "example.com/app/store",
+                    "example.com/app/util",
+                    "github.com/other/util"
+                ],
+                &["store", "util"]
+            ),
+            (
+                vec![
+                    "example.com/app/store -> store".to_string(),
+                    "example.com/app/util -> util".to_string(),
+                ],
+                vec!["example.com/app -> ".to_string()]
+            )
+        );
+
+        // An importer the lane did not edit keeps what its imports reached,
+        // tie or not.
+        fs::write(lane.join("util/u.go"), "package util\n\nfunc U() {}\n").unwrap();
+        let live = live_go_package_edges(&lane);
+        assert_eq!(live, full_build_go_package_edges(&lane, &files, &[]));
+        assert!(
+            live.contains(&"api/bare.go -> package:util/util".to_string()),
+            "{live:?}"
+        );
 
         // The lane drops the path under this module, keeps the foreign one and
         // adds another foreign path whose tail is a live directory.
