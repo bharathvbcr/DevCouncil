@@ -1,6 +1,7 @@
 package secretredact
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -94,5 +95,59 @@ func TestScrubAuthorizationParameters(t *testing.T) {
 				t.Errorf("Contains(%q) = true after Scrub", got)
 			}
 		})
+	}
+}
+
+// JSON text stays JSON, wherever a header value inside one of its strings was
+// cut off.
+func TestScrubKeepsJSONValid(t *testing.T) {
+	frags := []string{
+		`t="`, `t='`, "ab" + "c1", `" `, "'", `, u=`, `\`, `%22`, `\u0022`,
+	}
+	wrap := func(s string) []string {
+		str, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested, err := json.Marshal(string(str))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []string{
+			`{"h":` + string(str) + `,"n":1}`,
+			`["x",` + string(str) + ", true]",
+			"{\n  " + string(str) + ": {\"h\": " + string(str) + "\n}}",
+			`{"h":` + string(nested) + `,"y":"it's"}`,
+			// An encoded quote is content; the string ends at the next plain one.
+			`{"h":` + strings.NewReplacer(`\\`, `\\`, `\"`, `\u0022`).Replace(string(str)) + `, "n":"x"}`,
+		}
+	}
+	seen := map[string]bool{}
+	failed := 0
+	const start = "Authorization: Token "
+	for _, a := range frags {
+		for _, b := range frags {
+			for _, c := range frags {
+				text := start + a + b + c
+				for cut := len(start); cut <= len(text); cut++ {
+					if seen[text[:cut]] {
+						continue
+					}
+					seen[text[:cut]] = true
+					for _, in := range wrap(text[:cut]) {
+						if !json.Valid([]byte(in)) {
+							t.Fatalf("the test wrote invalid JSON: %s", in)
+						}
+						got, err := Scrub(in)
+						if err != nil || !json.Valid([]byte(got)) {
+							t.Errorf("Scrub(%s) = %s, %v", in, got, err)
+							if failed++; failed > 20 {
+								t.Fatal("too many failures")
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 }

@@ -4,8 +4,10 @@ import (
 	"cmp"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/secretredact"
 )
@@ -63,11 +65,14 @@ type logRules struct {
 	openPrivateKey *regexp.Regexp
 	// authHeader matches an Authorization key and the start of its value: a
 	// parameter list or one word. authNext matches the same after a space, and
-	// authMember the value of a "key:" word. authQuoted is a quoted parameter value.
-	authHeader *regexp.Regexp
-	authNext   *regexp.Regexp
-	authMember *regexp.Regexp
-	authQuoted *regexp.Regexp
+	// authMember the value of a "key:" word. authQuoted is a quoted parameter
+	// value. The Word forms match one word only.
+	authHeader     *regexp.Regexp
+	authHeaderWord *regexp.Regexp
+	authNext       *regexp.Regexp
+	authNextWord   *regexp.Regexp
+	authMember     *regexp.Regexp
+	authQuoted     *regexp.Regexp
 	// bareAuth matches "Bearer x" and "Basic x" with no Authorization key.
 	bareAuth *regexp.Regexp
 	skKey    *regexp.Regexp
@@ -75,10 +80,13 @@ type logRules struct {
 
 var getLogRules = sync.OnceValue(func() *logRules {
 	const word = "[^\\s\"'`,;&)}\\]\\\\]"
+	const header = `(?i)authorization(?:\\*["'])?[ \t]*(?::=|:|=)[ \t]*\[*(?:\\*["'])?(`
 	return &logRules{
 		openPrivateKey: regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----|$)`),
-		authHeader:     regexp.MustCompile(`(?i)authorization(?:\\*["'])?[ \t]*(?::=|:|=)[ \t]*\[*(?:\\*["'])?(` + secretredact.AuthParams + `|` + word + `+)`),
+		authHeader:     regexp.MustCompile(header + secretredact.AuthParams + `|` + word + `+)`),
+		authHeaderWord: regexp.MustCompile(header + word + `+)`),
 		authNext:       regexp.MustCompile(`^[ \t]+(` + secretredact.AuthParams + `|` + word + `+)`),
+		authNextWord:   regexp.MustCompile(`^[ \t]+(` + word + `+)`),
 		authMember:     regexp.MustCompile(`^[ \t]*(` + secretredact.AuthQuoted + `|` + word + `+)`),
 		authQuoted:     regexp.MustCompile(secretredact.AuthQuoted),
 		bareAuth:       regexp.MustCompile(`(?i)\b((?:bearer|basic)\s+)([A-Za-z0-9._~+/=-]{16,})`),
@@ -171,11 +179,16 @@ func authObjectSpan(s string, open int) span {
 // parameters after a scheme secretredact knows, or a value with no scheme, or
 // an unknown scheme together with its credential, or the members of an object.
 // As with password=, the key alone is enough: "authorization: x" loses its x
-// whatever x is.
-func authorizationSpans(s string, rules *logRules) []span {
+// whatever x is. With wordsOnly it takes single words, as if parameters, keys
+// inside the value and objects did not exist.
+func authorizationSpans(s string, rules *logRules, wordsOnly bool) []span {
+	header, nextRE := rules.authHeader, rules.authNext
+	if wordsOnly {
+		header, nextRE = rules.authHeaderWord, rules.authNextWord
+	}
 	var spans []span
 	for pos := 0; ; {
-		loc := rules.authHeader.FindStringSubmatchIndex(s[pos:])
+		loc := header.FindStringSubmatchIndex(s[pos:])
 		if loc == nil {
 			return spans
 		}
@@ -185,7 +198,7 @@ func authorizationSpans(s string, rules *logRules) []span {
 		if strings.HasPrefix(first, "[REDACTED") || strings.HasPrefix(first, "REDACTED") && s[start-1] == '[' {
 			continue
 		}
-		if first[0] == '{' {
+		if first[0] == '{' && !wordsOnly {
 			sp := authObjectSpan(s, start)
 			if inner := s[sp.start:sp.end]; strings.TrimSpace(inner) != "" && !strings.HasPrefix(inner, markerAuth) {
 				spans = append(spans, sp)
@@ -193,7 +206,7 @@ func authorizationSpans(s string, rules *logRules) []span {
 			pos = max(pos, sp.end)
 			continue
 		}
-		next := rules.authNext.FindStringSubmatchIndex(s[end:])
+		next := nextRE.FindStringSubmatchIndex(s[end:])
 		if next != nil && strings.HasPrefix(s[end+next[2]:], "[REDACTED") {
 			next = nil
 		}
@@ -203,13 +216,13 @@ func authorizationSpans(s string, rules *logRules) []span {
 				continue
 			}
 			start, end = end+next[2], end+next[3]
-		case strings.HasSuffix(first, ":"):
+		case strings.HasSuffix(first, ":") && !wordsOnly:
 			// The word is a key too, so the value is what follows it.
 			if m := rules.authMember.FindStringSubmatchIndex(s[end:]); m != nil && !strings.HasPrefix(s[end+m[2]:], "[REDACTED") {
 				end += m[3]
 			}
 		case next != nil:
-			if word := s[end+next[2] : end+next[3]]; looksLikeCredential(word) || isParameterOf(first, word, rules) {
+			if word := s[end+next[2] : end+next[3]]; looksLikeCredential(word) || !wordsOnly && isParameterOf(first, word, rules) {
 				end += next[3]
 			}
 		}
@@ -217,8 +230,14 @@ func authorizationSpans(s string, rules *logRules) []span {
 		if i := strings.LastIndex(s[start:end], "[REDACTED"); i >= 0 && !strings.Contains(s[start+i:end], "]") && end < len(s) && s[end] == ']' {
 			end++
 		}
-		spans = append(spans, span{start, end, markerAuth})
 		pos = end
+		// The brace of an object is no value.
+		for start < end && s[start] == '{' {
+			start++
+		}
+		if start < end {
+			spans = append(spans, span{start, end, markerAuth})
+		}
 	}
 }
 
@@ -282,6 +301,114 @@ func replaceSpans(s string, spans []span) string {
 	return b.String()
 }
 
+// markerRE matches every marker that Redact and the shared scrubber write.
+var markerRE = regexp.MustCompile(`\[REDACTED[^\]]*\]`)
+
+// removedSpans finds the parts of text that are gone from out, its redacted
+// form. It is false when out is not text with markers for some of its parts.
+func removedSpans(text, out string) ([]span, bool) {
+	marks := markerRE.FindAllStringIndex(out, -1)
+	if len(marks) == 0 {
+		return nil, text == out
+	}
+	if !strings.HasPrefix(text, out[:marks[0][0]]) {
+		return nil, false
+	}
+	pos := marks[0][0]
+	spans := make([]span, 0, len(marks))
+	for i, m := range marks {
+		mark := out[m[0]:m[1]]
+		var gap, kept int
+		if i+1 < len(marks) {
+			between := out[m[1]:marks[i+1][0]]
+			gap, kept = strings.Index(text[pos:], between), len(between)
+			if strings.HasPrefix(text[pos:], mark+between) {
+				gap = len(mark) // text had this marker already
+			}
+		} else {
+			tail := out[m[1]:]
+			gap, kept = len(text)-pos-len(tail), len(tail)
+			if gap >= 0 && !strings.HasSuffix(text, tail) {
+				gap = -1
+			}
+		}
+		if gap < 0 {
+			return nil, false
+		}
+		spans = append(spans, span{pos, pos + gap, mark})
+		pos += gap + kept
+	}
+	return spans, true
+}
+
+// quotedValue is an attribute value that strconv.Quote changed: raw, and where
+// its quoted form starts in the record.
+type quotedValue struct {
+	at  int
+	raw string
+}
+
+// redactRecord redacts a record. Quoting escapes the quotes the rules find a
+// value by, and its escapes hide the line breaks that end one, so the record
+// and each quoted value as it was are searched, and what either search finds is
+// replaced.
+func redactRecord(record string, values []quotedValue) string {
+	record = cutRedactInput(record)
+	out := redactText(record)
+	spans, ok := removedSpans(record, out)
+	if !ok {
+		return redacted
+	}
+	found := len(spans)
+	for _, v := range values {
+		raw := v.raw[:min(len(v.raw), maxRedactInput)]
+		inRaw, ok := removedSpans(raw, redactText(raw))
+		if !ok {
+			inRaw = []span{{0, len(raw), redacted}}
+		}
+		if len(inRaw) == 0 {
+			continue
+		}
+		offsets := quotedOffsets(raw)
+		for _, sp := range inRaw {
+			sp.start, sp.end = v.at+offsets[sp.start], min(v.at+offsets[sp.end], len(record))
+			if sp.start < sp.end {
+				spans = append(spans, sp)
+			}
+		}
+	}
+	if len(spans) == found {
+		return out
+	}
+	return replaceSpans(record, spans)
+}
+
+// quotedOffsets maps every byte offset in raw, its end included, to the offset
+// in strconv.Quote(raw) where that byte's character starts.
+func quotedOffsets(raw string) []int {
+	offsets := make([]int, len(raw)+1)
+	at := 1
+	var buf []byte
+	for i := 0; i < len(raw); {
+		_, size := utf8.DecodeRuneInString(raw[i:])
+		for j := range size {
+			offsets[i+j] = at
+		}
+		buf = strconv.AppendQuote(buf[:0], raw[i:i+size])
+		at += len(buf) - 2
+		i += size
+	}
+	offsets[len(raw)] = at
+	return offsets
+}
+
+func cutRedactInput(s string) string {
+	if len(s) > maxRedactInput {
+		return s[:maxRedactInput] + "…[truncated]"
+	}
+	return s
+}
+
 // Redact replaces secrets in s with inert [REDACTED] markers by delegating
 // vendor tokens, PEM private keys, JWT/JWE tokens, Authorization and Cookie
 // headers, CLI secret flags, URL credentials, and Azure AccountKey strings to
@@ -294,23 +421,56 @@ func replaceSpans(s string, spans []span) string {
 // count and is kept. Input beyond 64 KiB is cut before scanning. If the shared
 // scrubber reports non-convergence, Redact fails closed by returning an inert
 // redaction placeholder. Redact is idempotent.
-func Redact(s string) string {
-	if len(s) > maxRedactInput {
-		s = s[:maxRedactInput] + "…[truncated]"
-	}
+func Redact(s string) string { return redactText(cutRedactInput(s)) }
+
+func redactText(s string) string {
 	rules := getLogRules()
 	// Before Scrub, which replaces a lone PEM header and so would leave the
 	// key's body with nothing to recognise it by.
 	s = rules.openPrivateKey.ReplaceAllString(s, markerPrivateKey)
-	scrubbed, err := scrubSecrets(s)
+	full, err := scrubSecrets(s)
 	if err != nil {
 		return redacted
 	}
+	if !strings.Contains(full, markerAuth) {
+		return redactScrubbed(full, rules)
+	}
+	// The scrubber took whole parameter lists. The rules below have to see the
+	// keys in them, and what either way finds is replaced.
+	words, err := secretredact.ScrubHeaderWords(s)
+	if err != nil {
+		return redacted
+	}
+	spans, ok := removedSpans(s, redactScrubbed(words, rules))
+	params, okParams := removedSpans(s, full)
+	if !ok || !okParams {
+		return redacted
+	}
+	return replaceSpans(s, append(spans, params...))
+}
+
+// redactScrubbed applies the log's own rules to the shared scrubber's output.
+func redactScrubbed(scrubbed string, rules *logRules) string {
 	// Every rule reads the same text. Run in turn, one rule's marker could take
 	// the key that another needs to find its value.
 	spans := keyValueSpans(scrubbed)
-	spans = append(spans, authorizationSpans(scrubbed, rules)...)
+	spans = append(spans, authorizationSpans(scrubbed, rules, false)...)
 	spans = append(spans, bareAuthSpans(scrubbed, rules)...)
 	spans = append(spans, skKeySpans(scrubbed, rules)...)
-	return replaceSpans(scrubbed, spans)
+	// But a value can hold the next key ("token=\ntoken=x"), which only shows
+	// once the value is gone. So what the rules find in turn goes as well.
+	inTurn := scrubbed
+	for _, find := range []func(string) []span{
+		func(s string) []span { return authorizationSpans(s, rules, true) },
+		func(s string) []span { return bareAuthSpans(s, rules) },
+		func(s string) []span { return skKeySpans(s, rules) },
+		keyValueSpans,
+	} {
+		inTurn = replaceSpans(inTurn, find(inTurn))
+	}
+	later, ok := removedSpans(scrubbed, inTurn)
+	if !ok {
+		return redacted
+	}
+	return replaceSpans(scrubbed, append(spans, later...))
 }

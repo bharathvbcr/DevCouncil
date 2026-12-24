@@ -34,10 +34,23 @@ type fallbackRule struct {
 // the end of a JSON string), so it opens no value.
 const AuthParams = authParam + `(?:[ \t]*,[ \t]*` + authParam + `)*`
 
+const authHeaderMarker = "[REDACTED:auth-header]"
+
 const authParam = `[A-Za-z][A-Za-z0-9_-]*=(?:` + AuthQuoted + "|[^\\s\"',;=\\\\`][^\\s\"',;\\\\`]*)"
 
-// AuthQuoted matches one quoted parameter value; a cut one may lack its end.
-const AuthQuoted = `\\*"[^\s"',;:&)}\]\\][^"\r\n]*"?|\\*'[^\s"',;:&)}\]\\][^'\r\n]*'?`
+// AuthQuoted matches one quoted parameter value; a cut one may lack its end. A
+// backslash and what it escapes count as one, and a value whose own quote is
+// escaped or single ends before a plain double quote: that one closes the JSON
+// string around the header, which has to stay in place. The alternatives are a
+// value inside a string inside a string (\\\"), inside a string (\"), in plain
+// text, and the same for single quotes.
+const AuthQuoted = `(?:\\\\)+\\"` + authFirst + `(?:[^"\\\r\n]|\\[^"\r\n])*(?:\\")?` +
+	`|\\"` + authFirst + `(?:\\\\\\"|[^"\\\r\n]|\\[^"\r\n])*(?:\\")?` +
+	`|"` + authFirst + `(?:[^"\\\r\n]|\\[^\r\n])*"?` +
+	`|(?:\\\\)*\\'` + authFirst + `(?:[^'"\\\r\n]|\\[^'\r\n])*(?:\\')?` +
+	`|(?:\\\\)*'` + authFirst + `(?:[^'"\\\r\n]|\\[^\r\n])*'?`
+
+const authFirst = `[^\s"',;:&)}\]\\]`
 
 // fallbackRules holds high-confidence secret token and contextual secret
 // patterns for pure-Go defense-in-depth egress scrubbing. Patterns are ordered
@@ -46,9 +59,16 @@ const AuthQuoted = `\\*"[^\s"',;:&)}\]\\][^"\r\n]*"?|\\*'[^\s"',;:&)}\]\\][^'\r\
 // because `_` is a word char in regex and must still separate tokens in
 // filenames or identifiers). Replacements are inert markers that never
 // re-trigger any rule or break JSON/Markdown/SARIF structure.
-var fallbackRules = sync.OnceValue(func() []fallbackRule {
+var fallbackRules = sync.OnceValue(func() []fallbackRule { return newFallbackRules(AuthParams + "|") })
+
+// headerWordRules are fallbackRules with an Authorization value of one word.
+var headerWordRules = sync.OnceValue(func() []fallbackRule { return newFallbackRules("") })
+
+// newFallbackRules builds the rules; authValue is what an Authorization value
+// can be apart from a word.
+func newFallbackRules(authValue string) []fallbackRule {
 	urlCredsRe := regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]{1,20}://[^/\s:@"'` + "`" + `]+:)([^/\s@"'` + "`" + `<>]+)(@)`)
-	authHeaderRe := regexp.MustCompile(`(?i)((?:["']?Authorization["']?\s*[:=]\s*["']?)(?:Bearer|Basic|Token|Digest|Negotiate|AWS4-HMAC-SHA256)\s+)(` + AuthParams + `|[^\s"',;\r\n\\` + "`" + `]+)`)
+	authHeaderRe := regexp.MustCompile(`(?i)((?:["']?Authorization["']?\s*[:=]\s*["']?)(?:Bearer|Basic|Token|Digest|Negotiate|AWS4-HMAC-SHA256)\s+)(` + authValue + `[^\s"',;\r\n\\` + "`" + `]+)`)
 	cookieJSONRe := regexp.MustCompile(`(?i)(["'](?:Set-)?Cookie["']\s*:\s*")((?:[^"\\\r\n]|\\.)+)(")`)
 	cookieInlineRe := regexp.MustCompile(`(?i)((?:^|[^A-Za-z0-9_-])(?:Set-)?Cookie\s*:\s*)([^\r\n"'\\` + "`" + `]+)`)
 	cliFlagQuotedRe := regexp.MustCompile(`(?i)((?:^|[\s"'` + "`" + `])--(?:password|passwd|secret|client-secret|api-key|apikey|token|access-token|refresh-token|auth-token|oauth-token|oauth2-bearer)=["'])([^"'\r\n\\]+)(["'])`)
@@ -216,7 +236,7 @@ var fallbackRules = sync.OnceValue(func() []fallbackRule {
 		// Contextual secret rules (run after vendor token, PEM, and JWT rules
 		// so specific markers are preserved and already-redacted values are skipped).
 		makeSubmatchRule("url_credentials", urlCredsRe, 2, "[REDACTED:url-password]", isInertRedactedValue),
-		makeSubmatchRule("authorization_header", authHeaderRe, 2, "[REDACTED:auth-header]", isInertRedactedValue),
+		makeSubmatchRule("authorization_header", authHeaderRe, 2, authHeaderMarker, isInertRedactedValue),
 		makeSubmatchRule("cookie_header_json", cookieJSONRe, 2, "[REDACTED:cookie]", isInertRedactedValue),
 		makeSubmatchRule("cookie_header_inline", cookieInlineRe, 2, "[REDACTED:cookie]", isInertRedactedValue),
 		makeSubmatchRule("cli_secret_flag_quoted", cliFlagQuotedRe, 2, "[REDACTED:cli-secret]", isInertAssignmentValue),
@@ -225,7 +245,7 @@ var fallbackRules = sync.OnceValue(func() []fallbackRule {
 		makeSubmatchRule("secret_assignment_quoted", assignQuotedRe, 2, "[REDACTED:credential]", isInertAssignmentValue),
 		makeSubmatchRule("secret_assignment_unquoted", assignUnquotedRe, 2, "[REDACTED:credential]", isInertAssignmentValue),
 	}
-})
+}
 
 func makeSpanRule(name string, finder func(string) [][2]int, marker string) fallbackRule {
 	return fallbackRule{
@@ -926,16 +946,16 @@ func ruleSpans(rule fallbackRule, text string) []fallbackSpan {
 	return out
 }
 
-func findAllFallbackSpans(text string) []fallbackSpan {
+func findAllFallbackSpans(text string, rules []fallbackRule) []fallbackSpan {
 	var spans []fallbackSpan
-	for _, rule := range fallbackRules() {
+	for _, rule := range rules {
 		spans = append(spans, ruleSpans(rule, text)...)
 	}
 	return spans
 }
 
-func containsRawFallbackSecret(text string) bool {
-	for _, rule := range fallbackRules() {
+func containsRawFallbackSecret(text string, rules []fallbackRule) bool {
+	for _, rule := range rules {
 		if rule.contains != nil {
 			if rule.contains(text) {
 				return true
@@ -951,22 +971,44 @@ func containsRawFallbackSecret(text string) bool {
 
 // ContainsFallbackSecret reports whether text matches any high-confidence
 // fallback secret pattern, either directly or after bounded URL/JSON decoding.
-func Contains(text string) bool {
-	if containsRawFallbackSecret(text) {
+func Contains(text string) bool { return contains(text, fallbackRules()) }
+
+func contains(text string, rules []fallbackRule) bool {
+	if containsRawFallbackSecret(text, rules) {
 		return true
 	}
 	if shadow := buildDecodeShadowView(text); shadow != nil {
-		return containsRawFallbackSecret(shadow.text)
+		return containsRawFallbackSecret(shadow.text, rules)
 	}
 	return false
 }
 
-func scrubEncodedShadow(text string) (string, error) {
+// closingQuoteRe matches a double quote before what can follow a JSON string.
+var closingQuoteRe = regexp.MustCompile(`"\s*(?:$|[:}\]]|,\s*(?:["\[{0-9-]|true\b|false\b|null\b))`)
+
+// jsonStringEnd returns where the JSON string that text[from] is in ends, or
+// len(text) if no quote after from looks like its end.
+func jsonStringEnd(text string, from int) int {
+	for pos := from; ; {
+		loc := closingQuoteRe.FindStringIndex(text[pos:])
+		if loc == nil {
+			return len(text)
+		}
+		quote := pos + loc[0]
+		before := strings.TrimRight(text[:quote], `\`)
+		if (quote-len(before))%2 == 0 {
+			return quote
+		}
+		pos = quote + 1
+	}
+}
+
+func scrubEncodedShadow(text string, rules []fallbackRule) (string, error) {
 	shadow := buildDecodeShadowView(text)
 	if shadow == nil {
 		return text, nil
 	}
-	shadowSpans := findAllFallbackSpans(shadow.text)
+	shadowSpans := findAllFallbackSpans(shadow.text, rules)
 	if len(shadowSpans) == 0 {
 		return text, nil
 	}
@@ -975,6 +1017,11 @@ func scrubEncodedShadow(text string) (string, error) {
 		lo, hi, ok := shadow.origRange(sp.start, sp.end)
 		if !ok || lo < 0 || hi > len(text) || lo >= hi {
 			return "", errors.New("fallback shadow offset mapping failed")
+		}
+		if sp.marker == authHeaderMarker {
+			// The quote that opened the value may have been encoded and the one
+			// that ended it not: that one closes the JSON string.
+			hi = min(hi, jsonStringEnd(text, lo))
 		}
 		mapped = append(mapped, fallbackSpan{start: lo, end: hi, marker: sp.marker})
 	}
@@ -1013,14 +1060,22 @@ func scrubEncodedShadow(text string) (string, error) {
 // patterns in pure Go (including bounded URL percent-decoding and JSON Unicode
 // unescaping) and verifies convergence before returning. Fails closed if the
 // output still matches any secret pattern after maxFallbackPasses.
-func Scrub(text string) (string, error) {
+func Scrub(text string) (string, error) { return scrub(text, fallbackRules()) }
+
+// ScrubHeaderWords is Scrub, except that it takes one word after an
+// Authorization scheme and leaves the parameters that follow. A parameter can
+// hold a key whose value comes after it, so a caller with rules of its own for
+// keys has to see both results.
+func ScrubHeaderWords(text string) (string, error) { return scrub(text, headerWordRules()) }
+
+func scrub(text string, rules []fallbackRule) (string, error) {
 	if text == "" {
 		return "", nil
 	}
 	cur := text
 	for pass := 0; pass < maxFallbackPasses; pass++ {
 		next := cur
-		for _, rule := range fallbackRules() {
+		for _, rule := range rules {
 			if rule.apply != nil {
 				next = rule.apply(next)
 			} else {
@@ -1028,7 +1083,7 @@ func Scrub(text string) (string, error) {
 			}
 		}
 		var err error
-		next, err = scrubEncodedShadow(next)
+		next, err = scrubEncodedShadow(next, rules)
 		if err != nil {
 			return "", err
 		}
@@ -1037,7 +1092,7 @@ func Scrub(text string) (string, error) {
 		}
 		cur = next
 	}
-	if Contains(cur) {
+	if contains(cur, rules) {
 		return "", errors.New("fallback redaction did not converge: secret pattern still present")
 	}
 	return cur, nil

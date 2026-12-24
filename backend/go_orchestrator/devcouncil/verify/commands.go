@@ -1274,7 +1274,7 @@ func failedCount(t string) int {
 		prev, _ := utf8.DecodeLastRuneInString(strings.TrimRight(before, " \t"))
 		after := strings.TrimLeft(t[pos:], " \t")
 		next, _ := utf8.DecodeRuneInString(after)
-		if unicode.IsLetter(prev) && unicode.IsLetter(next) && !endsFailedCount(strings.Fields(after)[0]) {
+		if unicode.IsLetter(prev) && unicode.IsLetter(next) && !endsFailedCount(strings.Fields(after)) {
 			continue
 		}
 		if count, ok := parseNonNegInt(n); ok {
@@ -1284,17 +1284,30 @@ func failedCount(t string) int {
 	return total
 }
 
-// endsFailedCount reports whether word, right after "N failed", reads as part
+// endsFailedCount reports whether the words right after "N failed" read as part
 // of a total ("1 failed in 3s", "1 failed tests") and not of a sentence.
-func endsFailedCount(word string) bool {
-	if isCountLabel(word) {
+func endsFailedCount(after []string) bool {
+	if isNextCount(after) {
 		return true
 	}
-	switch strings.ToLower(strings.TrimRight(word, ",:;.")) {
-	case "in", "of", "out", "and", "test", "suite", "suites", "file", "files", "spec", "specs":
+	switch strings.ToLower(strings.TrimRight(after[0], ",:;.")) {
+	case "in", "of", "out", "and", "overall", "altogether", "test", "suite", "suites", "file", "files", "spec", "specs":
 		return true
 	}
 	return false
+}
+
+// isNextCount reports whether the words after a failure count go on with
+// another count: "pass 3", "error 0", "error=0", or the total in "1 of 2".
+func isNextCount(after []string) bool {
+	if isCountLabel(after[0]) || strings.ContainsAny(after[0], "=:") {
+		return true
+	}
+	if len(after) < 2 {
+		return false
+	}
+	_, ok := parseNonNegInt(strings.TrimRight(after[1], ",;)"))
+	return ok
 }
 
 // failCountLine returns the N of the "fail N" counts on a runner line: "ℹ fail N"
@@ -1303,7 +1316,7 @@ func endsFailedCount(word string) bool {
 // "web | "). hasGenericJSTestPassSummary takes "pass N" at any position, so
 // the only "fail N" ignored here is one inside a sentence, with a word on both
 // sides of it: "simulating fail 3 of the retry loop". A second count after it
-// ("Summary fail 1 pass 3") makes it a total again.
+// ("Summary fail 1 pass 3", "web fail 1 of 2") makes it a total again.
 func failCountLine(t string) int {
 	const form = "fail "
 	total := 0
@@ -1326,7 +1339,7 @@ func failCountLine(t string) int {
 			prev, _ := utf8.DecodeLastRuneInString(before)
 			next, _ := utf8.DecodeRuneInString(fields[1])
 			// Unicode classes the marker "ℹ" as a letter.
-			if unicode.IsLetter(prev) && prev != 'ℹ' && unicode.IsLetter(next) && !isCountLabel(fields[1]) {
+			if unicode.IsLetter(prev) && prev != 'ℹ' && unicode.IsLetter(next) && !isNextCount(fields[1:]) {
 				continue
 			}
 		}
