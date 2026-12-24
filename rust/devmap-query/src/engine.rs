@@ -245,6 +245,9 @@ pub struct StoreQueryEngine<'a> {
     interleave: Option<Box<dyn Fn() + Send + Sync + 'a>>,
 }
 
+/// One answer's test-entry symbols, filled on first use.
+type TestSymbols = std::cell::OnceCell<std::collections::HashSet<String>>;
+
 struct DeferredAttributionGap {
     side: RadiusSide,
     reached: BTreeSet<(String, String)>,
@@ -389,6 +392,19 @@ impl<'a> StoreQueryEngine<'a> {
         } else {
             Ok(self.store.latest_test_entry_symbols()?)
         }
+    }
+
+    /// [`Self::latest_test_entry_symbols`], read at most once per answer: the
+    /// read walks every file's payload row.
+    fn test_symbols_once<'c>(
+        &self,
+        cell: &'c TestSymbols,
+    ) -> anyhow::Result<&'c std::collections::HashSet<String>> {
+        if let Some(symbols) = cell.get() {
+            return Ok(symbols);
+        }
+        let symbols = self.latest_test_entry_symbols()?;
+        Ok(cell.get_or_init(|| symbols))
     }
 
     /// Forward access query: inspect what symbols `target` (typically a function
@@ -2540,18 +2556,18 @@ path, or `file::symbol` for both `from` and `to`"
 
         let has_concrete_starts = wanted.iter().any(|(_, _, sf)| !sf.is_empty());
         if has_concrete_starts {
-            let mut sym_names = Vec::new();
+            let mut symbols: Vec<(String, String)> = Vec::new();
             let mut target_files = Vec::new();
             for (_, _, sym_files) in &wanted {
                 for (sym, file) in sym_files {
-                    sym_names.push(sym.clone());
+                    symbols.push((sym.clone(), file.clone()));
                     target_files.push(file.clone());
                 }
             }
             let manifests = self.store.package_manifests_for_generation(generation)?;
             let Some(export_map) = self
                 .store
-                .symbol_export_status_at_generation(generation, &sym_names)?
+                .symbol_export_status_at_generation(generation, &symbols)?
             else {
                 return Ok(NamesakeRead::GenerationGone);
             };
@@ -6699,6 +6715,7 @@ path, or `file::symbol` for both `from` and `to`"
                     min_confidence,
                     crate::ask::AskShape::Hits,
                     scope,
+                    &TestSymbols::new(),
                 )?
                 .0)
         })
@@ -6736,24 +6753,30 @@ path, or `file::symbol` for both `from` and `to`"
     ) -> anyhow::Result<crate::evidence::EvidencePack> {
         self.exit(|| {
             let test_budget = token_budget / EVIDENCE_TEST_BUDGET_SHARE;
+            let test_cell = TestSymbols::new();
             let (response, qualified, ranked_files, resolved) = self.ask_ranked(
                 query,
                 token_budget - test_budget,
                 min_confidence,
                 crate::ask::AskShape::Evidence,
                 scope,
+                &test_cell,
             )?;
+            let no_tests = std::collections::HashSet::new();
             let (edges, test_symbols) = if response.items.is_empty() {
-                (None, std::collections::HashSet::new())
+                (None, &no_tests)
             } else {
-                (self.generation_edges()?, self.latest_test_entry_symbols()?)
+                (
+                    self.generation_edges()?,
+                    self.test_symbols_once(&test_cell)?,
+                )
             };
             let (related_tests, coverage_gap, outside_scope) = match edges.as_deref() {
                 Some(edges) => self.evidence_related_tests(
                     edges,
                     &response,
                     &qualified,
-                    &test_symbols,
+                    test_symbols,
                     test_budget,
                     min_confidence,
                     resolved.as_ref(),
@@ -6786,7 +6809,7 @@ path, or `file::symbol` for both `from` and `to`"
                 &qualified,
                 edges.as_deref(),
                 min_confidence,
-                &test_symbols,
+                test_symbols,
                 related_tests,
                 &self.cancel,
             )?;
@@ -6907,6 +6930,7 @@ path, or `file::symbol` for both `from` and `to`"
         min_confidence: f32,
         shape: crate::ask::AskShape,
         scope: Option<&crate::scope::SymbolScope>,
+        test_cell: &TestSymbols,
     ) -> anyhow::Result<(
         Response<SymbolHit>,
         Vec<String>,
@@ -6968,16 +6992,10 @@ path, or `file::symbol` for both `from` and `to`"
             let lex_handle = if run_lexical {
                 let root_path = PathBuf::from(hybrid_root.as_deref().unwrap_or_default());
                 let query_owned = query.to_string();
-                Some(thread_scope.spawn(move || {
-                    dc_grep::ranked_search(&dc_grep::RankedRequest {
-                        query: query_owned,
-                        root: root_path,
-                        path: String::new(),
-                        max_results: crate::hybrid::HYBRID_CANDIDATE_DEPTH,
-                        fallback_max_files: 0,
-                        fallback_max_duration_ms: 0,
-                    })
-                }))
+                Some(
+                    thread_scope
+                        .spawn(move || crate::hybrid::ranked_lexical(&root_path, &query_owned)),
+                )
             } else {
                 None
             };
@@ -7030,6 +7048,7 @@ path, or `file::symbol` for both `from` and `to`"
             scope,
             resolved.as_ref(),
             lex_result,
+            test_cell,
         )?;
         response.scope = resolved.as_ref().map(|resolved| resolved.report.clone());
         Ok((response, qualified, ranked_files, resolved))
@@ -7051,6 +7070,7 @@ path, or `file::symbol` for both `from` and `to`"
         symbol_scope: Option<&crate::scope::SymbolScope>,
         scope: Option<&crate::scope::ResolvedScope>,
         lex_result: Option<Result<dc_grep::RankedResponse, String>>,
+        test_cell: &TestSymbols,
     ) -> anyhow::Result<(
         Response<SymbolHit>,
         Vec<String>,
@@ -7131,7 +7151,7 @@ path, or `file::symbol` for both `from` and `to`"
             if page.scoped_symbols == 0 || page.candidates.is_empty() {
                 (Vec::new(), Vec::new(), 0u32, None)
             } else {
-                self.ask_symbol_candidates(min_confidence, page, probe_terms, scope)?
+                self.ask_symbol_candidates(min_confidence, page, probe_terms, scope, test_cell)?
             };
 
         if ordered.is_empty() && lex_files.is_empty() {
@@ -7181,12 +7201,12 @@ path, or `file::symbol` for both `from` and `to`"
         // `ask` keeps fused score order and needs no test set.
         let (ordered, ranked_files) = match shape {
             crate::ask::AskShape::Evidence => {
-                let test_symbols = self.latest_test_entry_symbols()?;
-                let ordered = crate::ask::implementation_first(&symbols, ordered, &test_symbols);
+                let test_symbols = self.test_symbols_once(test_cell)?;
+                let ordered = crate::ask::implementation_first(&symbols, ordered, test_symbols);
                 let ranked_files = crate::evidence::build_ranked_files(
                     &symbols,
                     &ordered,
-                    &test_symbols,
+                    test_symbols,
                     crate::evidence::EVIDENCE_MAX_RANKED_FILES,
                 );
                 (ordered, ranked_files)
@@ -7221,6 +7241,7 @@ path, or `file::symbol` for both `from` and `to`"
         page: devmap_store::AskFtsPage,
         probe_terms: &[String],
         scope: Option<&crate::scope::ResolvedScope>,
+        test_cell: &TestSymbols,
     ) -> anyhow::Result<(Vec<StoredSymbol>, Vec<(usize, f32)>, u32, Option<String>)> {
         const MIN_PROMOTED_NORM_PPR: f32 = 0.05;
         let generation = page.generation;
@@ -7357,7 +7378,7 @@ path, or `file::symbol` for both `from` and `to`"
         // `related_tests`) and secret paths (whose source is withheld and
         // which should only appear when matched directly by the query).
         if max_graph > 0.0 {
-            let test_symbols = self.latest_test_entry_symbols()?;
+            let test_symbols = self.test_symbols_once(test_cell)?;
             let mut promoted: Vec<(&str, f32)> = nodes
                 .iter()
                 .enumerate()

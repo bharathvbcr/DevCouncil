@@ -1,3 +1,5 @@
+use crate::attack_dsr_quarantine_ownership::v45_shape;
+
 use std::process::Command;
 
 fn devmap() -> String {
@@ -309,7 +311,12 @@ fn age_payloads(conn: &rusqlite::Connection, analyzer: Option<&str>) -> usize {
         )
         .unwrap();
     }
-    for table in ["payload_nodes", "payload_literals", "file_payloads"] {
+    for table in [
+        "payload_nodes",
+        "literal_rows",
+        "clone_block_rows",
+        "file_payloads",
+    ] {
         conn.execute(&format!("DELETE FROM {table} WHERE {ORPHAN}"), [])
             .unwrap();
     }
@@ -370,7 +377,7 @@ fn drop_stored_edges(root: &std::path::Path, keep_source: &str, drop_count: usiz
             // `edge_id`. Only currently-valid rows are removed — a closed row
             // is already invisible to the latest generation, so deleting one
             // would not reproduce anything.
-            "DELETE FROM edge_rows
+            "DELETE FROM edge_facts
              WHERE valid_to IS NULL
                AND edge_id IN (
                  SELECT e.edge_id FROM edge_rows e
@@ -470,6 +477,143 @@ fn stored_edges_that_disagree_with_a_fresh_resolution_are_replaced_not_carried()
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// Two calls swap receivers and every unresolved name stays. `ext` is an import,
+/// so `ext.gone()` is known to mean something else; `thing` is anything, so
+/// `thing.gone()` may be the `gone` nothing else calls, which is then no longer
+/// confidently dead. The file declaring it is not edited and no edge reaches it.
+#[test]
+fn a_dead_verdict_follows_the_receiver_of_an_unbound_call_elsewhere() {
+    let root = scratch("dead-verdict-receiver");
+    let cold_root = scratch("dead-verdict-receiver-cold");
+    write_independent_tree(&root);
+    std::fs::create_dir_all(root.join("web")).unwrap();
+    let app = |first: &str, second: &str| {
+        format!(
+            "import * as ext from 'ext';\n\nexport function run(thing) {{\n  {first}.other();\n  {second}.gone();\n}}\n"
+        )
+    };
+    std::fs::write(
+        root.join("web/lib.ts"),
+        "export const kept = 1;\n\nfunction gone() {\n  return kept;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("web/app.ts"), app("thing", "ext")).unwrap();
+    build(&root);
+
+    let verdict = |rows: &[String]| {
+        rows.iter()
+            .find(|row| row.starts_with("web/lib.ts::gone "))
+            .unwrap_or_else(|| panic!("no dead row for gone: {rows:?}"))
+            .clone()
+    };
+    let confident = verdict(&dead(&root));
+    assert!(confident.contains(" 0.900 "), "{confident}");
+
+    for (what, first, second, still) in [
+        ("a call that may be it appears", "ext", "thing", false),
+        ("and goes away again", "thing", "ext", true),
+    ] {
+        std::fs::write(root.join("web/app.ts"), app(first, second)).unwrap();
+        let out = build_json(&root);
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(true),
+            "{what}: {out}"
+        );
+        let cold = cold_generation(&root, &cold_root).2;
+        assert_eq!(verdict(&cold) == confident, still, "{what}: {cold:?}");
+        assert_eq!(dead(&root), cold, "{what}");
+    }
+
+    let _ = std::fs::remove_dir_all(&cold_root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What decides a dead verdict can sit in a file other than the one declaring
+/// the symbol, and move with no edge, no unresolved reference and no declaration.
+///
+/// `Run: runAlpha` names a function two platform files declare. The resolver
+/// abstains between them, so the mention is no edge, and liveness spares both
+/// declarations for being named. Naming `runBravo` instead flips four verdicts
+/// in files the build did not extract.
+#[test]
+fn a_dead_verdict_another_file_decides_is_not_carried() {
+    let root = scratch("dead-verdict-elsewhere");
+    let cold_root = scratch("dead-verdict-elsewhere-cold");
+    write_independent_tree(&root);
+    std::fs::create_dir_all(root.join("mapcli")).unwrap();
+    let handlers = |os: &str| {
+        format!(
+            "//go:build {os}\n\npackage mapcli\n\nfunc runAlpha() {{}}\n\nfunc runBravo() {{}}\n"
+        )
+    };
+    let registry = |handler: &str| {
+        format!("package mapcli\n\nfunc Commands() []*Command {{\n\treturn []*Command{{{{Run: {handler}}}}}\n}}\n")
+    };
+    for (path, text) in [
+        ("go.mod", "module example.com/tool\n\ngo 1.21\n".to_string()),
+        (
+            "mapcli/command.go",
+            "package mapcli\n\ntype Command struct {\n\tRun func()\n}\n".to_string(),
+        ),
+        ("mapcli/run_linux.go", handlers("linux")),
+        ("mapcli/run_windows.go", handlers("windows")),
+        ("mapcli/registry.go", registry("runAlpha")),
+    ] {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+    build(&root);
+
+    let exempt = |rows: &[String], symbol: &str| -> Vec<bool> {
+        ["linux", "windows"]
+            .iter()
+            .map(|os| {
+                let row = format!("mapcli/run_{os}.go::{symbol} ");
+                rows.iter()
+                    .find(|have| have.starts_with(&row))
+                    .unwrap_or_else(|| panic!("no dead row for {row}: {rows:?}"))
+                    .contains("exempt=true")
+            })
+            .collect()
+    };
+    let before = dead(&root);
+    assert_eq!(exempt(&before, "runAlpha"), [true, true], "{before:?}");
+    assert_eq!(exempt(&before, "runBravo"), [false, false], "{before:?}");
+
+    for (what, source, carried) in [
+        ("another function is named", registry("runBravo"), false),
+        (
+            "nothing a verdict reads moves",
+            format!("{}\n// a note\n", registry("runBravo")),
+            true,
+        ),
+    ] {
+        std::fs::write(root.join("mapcli/registry.go"), source).unwrap();
+        let out = build_json(&root);
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(true),
+            "{what}: {out}"
+        );
+        let rows = dead(&root);
+        assert_eq!(
+            exempt(&rows, "runAlpha"),
+            [false, false],
+            "{what}: {rows:?}"
+        );
+        assert_eq!(exempt(&rows, "runBravo"), [true, true], "{what}: {rows:?}");
+        assert_eq!(rows, cold_generation(&root, &cold_root).2, "{what}");
+        assert_eq!(
+            out["persist_fast_path"]["dead_symbols_carried"].as_bool(),
+            Some(carried),
+            "{what}: {out}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cold_root);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A row from before the identity columns existed carries no identity, and
@@ -630,7 +774,7 @@ fn an_incremental_build_equals_a_cold_build_under_random_churn() {
                 let index = live[rng.pick(live.len())];
                 let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
                 conn.execute(
-                    "DELETE FROM edge_rows
+                    "DELETE FROM edge_facts
                       WHERE valid_to IS NULL
                         AND edge_id IN (
                           SELECT edge_id FROM edge_rows WHERE valid_to IS NULL LIMIT 2
@@ -835,16 +979,17 @@ fn assert_unchanged_attribution_upgrade(
         // and matching the file through its path id. The fixture is unchanged
         // in intent -- it still writes one wrong live classification and still
         // requires the rebuild to recompute it.
+        conn.execute_batch(v45_shape::PLANT_BY_V45_NAMES).unwrap();
         conn.execute(
-            "INSERT OR IGNORE INTO unresolved_texts (text) VALUES (?1)",
+            "INSERT INTO unresolved_texts (text) VALUES (?1)",
             [old_class],
         )
         .unwrap();
         let changed = conn
             .execute(
-                "UPDATE unresolved_rows \
+                "UPDATE ledger_rows \
              SET classification_id = (SELECT id FROM unresolved_texts WHERE text = ?1) \
-             WHERE callee_name = ?2 \
+             WHERE callee_id = (SELECT id FROM symbol_texts WHERE text = ?2) \
                AND source_file_id = (SELECT id FROM paths WHERE path = ?3) \
                AND valid_to IS NULL",
                 [old_class, callee, relative_path],
@@ -999,6 +1144,59 @@ fn assert_matches_cold(root: &std::path::Path) {
     assert_eq!(incremental_graph, graph(root));
     assert_eq!(incremental_dead, dead(root));
     assert_eq!(incremental_analysis, analysis(root));
+}
+
+/// A contract artifact's node belongs to no source file, so an incremental
+/// build that reloads the graph file by file has to put it back.
+#[test]
+fn an_edit_keeps_the_contract_nodes() {
+    let root = scratch("contract-node-edit");
+    write_independent_tree(&root);
+    let protocols = root.join("protocols/example");
+    std::fs::create_dir_all(&protocols).unwrap();
+    std::fs::write(protocols.join("wire.v1.json"), r#"{"$id": "wire/v1"}"#).unwrap();
+    std::fs::write(
+        root.join("src/reader.py"),
+        "def read():\n    return open('protocols/example/wire.v1.json')\n",
+    )
+    .unwrap();
+    build(&root);
+    let nodes = |root: &std::path::Path| {
+        let conn = rusqlite::Connection::open(db_path(root)).unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM edge_rows
+              WHERE valid_to IS NULL AND edge_kind = 'Defines'
+                AND source_symbol = 'contract:protocols/example/wire.v1.json'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        nodes(&root),
+        1,
+        "fixture precondition: a clean build has it"
+    );
+
+    // A new function changes the graph, so the whole corpus is reloaded.
+    std::fs::write(
+        root.join("src/mod_19.py"),
+        "def leaf_19():\n    return 19\n\n\ndef added():\n    return leaf_19()\n",
+    )
+    .unwrap();
+    let out = Command::new(devmap())
+        .args(["build", ".", "--json"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["delta_index_used"], true,
+        "fixture precondition: the build under test is incremental"
+    );
+    assert_eq!(nodes(&root), 1);
+    assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A one-file edit of an independent module must not re-resolve the other files.
@@ -4523,6 +4721,11 @@ fn non_lsp_builds_do_not_emit_legacy_json_zst_reuse_blobs() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+fn recorded_dependencies(db: &std::path::Path) -> usize {
+    let store = devmap_store::Store::open_read_only(db).unwrap();
+    store.delta_dependency_count().unwrap()
+}
+
 /// The resolver snapshot a build keeps beside `db`, named by digest in
 /// `delta_resolution_meta`.
 fn resolver_snapshot_bytes(db: &std::path::Path) -> Vec<u8> {
@@ -4531,7 +4734,7 @@ fn resolver_snapshot_bytes(db: &std::path::Path) -> Vec<u8> {
 }
 
 /// A 1-file delta edit must NOT rewrite the resolver snapshot,
-/// must populate `delta_bucket_deps` and `delta_resolver_patches`, must replay
+/// must record each file's dependencies and `delta_resolver_patches`, must replay
 /// patches accurately across consecutive edits, must compact cleanly back to
 /// zero patch rows at `DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD`, and must match
 /// a cold `--full` build on every query.
@@ -4546,7 +4749,7 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
     let cold_gen = cold["generation_id"].as_u64().unwrap() as i64;
 
     let db = db_path(&root);
-    let (base_meta_gen, base_snapshot, base_bucket_rows): (i64, Vec<u8>, i64) = {
+    let (base_meta_gen, base_snapshot, base_dependencies): (i64, Vec<u8>, usize) = {
         let conn = rusqlite::Connection::open(&db).unwrap();
         let g: i64 = conn
             .query_row(
@@ -4563,12 +4766,10 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
             })
             .unwrap();
         assert_eq!(patches, 0, "cold build must start with 0 resolver patches");
-        let buckets: i64 = conn
-            .query_row("SELECT COUNT(*) FROM delta_bucket_deps", [], |r| r.get(0))
-            .unwrap();
+        let buckets = recorded_dependencies(&db);
         assert!(
             buckets > 0,
-            "cold build must populate delta_bucket_deps inverted index"
+            "cold build must record what each file depends on"
         );
         (g, snapshot, buckets)
     };
@@ -4680,34 +4881,40 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
             patch_meta_after, 0,
             "compaction must clear delta_patch_meta"
         );
-        let buckets_after: i64 = conn
-            .query_row("SELECT COUNT(*) FROM delta_bucket_deps", [], |r| r.get(0))
-            .unwrap();
         assert_eq!(
-            buckets_after, base_bucket_rows,
-            "delta_bucket_deps row count must remain bounded across edits"
+            recorded_dependencies(&db),
+            base_dependencies,
+            "the recorded dependencies must remain bounded across edits"
         );
     }
     assert_full_build_and_query_parity_with_cold(&root, "indexed-delta-post-compaction");
 
-    // Verify clean fallback if `delta_bucket_deps` is emptied or
+    // Verify clean fallback if a `deps_blob` is cut short or
     // `delta_resolver_patches` is corrupted.
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute("DELETE FROM delta_bucket_deps", []).unwrap();
+        let cut = conn
+            .execute(
+                "UPDATE delta_file_state
+                    SET deps_blob = substr(deps_blob, 1, length(deps_blob) - 2)
+                  WHERE length(deps_blob) > 8",
+                [],
+            )
+            .unwrap();
+        assert!(cut > 0);
     }
     std::fs::write(
         src.join("mod_18.py"),
         "def leaf_18():\n    return 1818\n\n\ndef caller_18():\n    return leaf_18() + 1\n",
     )
     .unwrap();
-    let fallback_buckets = build_json(&root);
+    let fallback_deps = build_json(&root);
     assert_eq!(
-        fallback_buckets["delta_index_used"].as_bool(),
+        fallback_deps["delta_index_used"].as_bool(),
         Some(false),
-        "empty delta_bucket_deps must fall back cleanly to full build: {fallback_buckets}"
+        "a truncated deps_blob must fall back cleanly to full build: {fallback_deps}"
     );
-    assert_full_build_and_query_parity_with_cold(&root, "indexed-delta-empty-buckets-fallback");
+    assert_full_build_and_query_parity_with_cold(&root, "indexed-delta-truncated-deps-fallback");
 
     // Corrupt a pending patch row's JSON and verify clean fallback.
     std::fs::write(
@@ -5092,4 +5299,96 @@ fn patched_wired_to_edges_three_generation_parity_with_cold() {
     run_case("wired-to-3gen-case-a-0-1-0", false);
     // Case B: 1 -> 0 -> 1 WiredTo edges
     run_case("wired-to-3gen-case-b-1-0-1", true);
+}
+
+/// A contract node is an edge whose source is the node, not a file, so it is in
+/// no file's stored share of the resolution. A build that puts the whole graph
+/// together from those shares has to add every contract node back.
+///
+/// The broken script makes the stored status `Partial`, which the scoped
+/// analysis refuses, so the edit takes the path that reassembles the graph.
+#[test]
+fn an_incremental_build_keeps_every_contract_node() {
+    let root = scratch("contract-nodes");
+    for dir in ["src", "contracts", "scripts"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for (path, text) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"shapes\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "contracts/shape.schema.json",
+            "{\n  \"$id\": \"shape.v1\",\n  \"type\": \"object\"\n}\n",
+        ),
+        (
+            "contracts/other.schema.json",
+            "{\n  \"$id\": \"other.v1\"\n}\n",
+        ),
+        (
+            "scripts/clean.py",
+            "def tidy():\n    return 1\n\n\ndef neat():\n    return tidy()\n",
+        ),
+        (
+            "scripts/broken.py",
+            "def ok():\n    return 1\n\n\n?? !! ))) (((\n\n\ndef after():\n    return ok()\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod first;\npub mod hub;\npub mod named;\n",
+        ),
+        (
+            "src/hub.rs",
+            "pub fn bump() -> u32 {\n    1\n}\n\npub fn peek() -> u32 {\n    2\n}\n",
+        ),
+        (
+            "src/first.rs",
+            "use crate::hub::{bump, peek};\n\npub fn run() -> u32 {\n    bump()\n}\n",
+        ),
+        (
+            "src/named.rs",
+            "pub const SHAPE: &str = \"contracts/shape.schema.json\";\n\n\
+             pub fn lone() -> usize {\n    SHAPE.len()\n}\n",
+        ),
+    ] {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+    let contract_rows = |rows: &[String]| -> Vec<String> {
+        rows.iter()
+            .filter(|row| row.contains("contract:"))
+            .cloned()
+            .collect()
+    };
+    build(&root);
+    let nodes = contract_rows(&graph(&root));
+    for contract in ["shape", "other"] {
+        assert!(
+            nodes.iter().any(|row| row
+                .matches(&format!("contract:contracts/{contract}.schema.json"))
+                .count()
+                >= 2),
+            "the cold build must write the node of {contract}: {nodes:?}"
+        );
+    }
+
+    // One more call, in a file that names no contract.
+    std::fs::write(
+        root.join("src/first.rs"),
+        "use crate::hub::{bump, peek};\n\npub fn run() -> u32 {\n    bump() + peek()\n}\n",
+    )
+    .unwrap();
+    let out = build_json(&root);
+    assert_eq!(out["delta_index_used"].as_bool(), Some(true), "{out}");
+    assert_eq!(
+        out["persist_fast_path"]["scoped_stage2_stage3"].as_bool(),
+        Some(false),
+        "the edit must take the path that reassembles the graph: {out}"
+    );
+    assert_eq!(contract_rows(&graph(&root)), nodes);
+    let cold = scratch("contract-nodes-cold");
+    assert_eq!(graph(&root), cold_generation(&root, &cold).0);
+
+    let _ = std::fs::remove_dir_all(&cold);
+    let _ = std::fs::remove_dir_all(&root);
 }

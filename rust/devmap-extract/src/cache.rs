@@ -1296,7 +1296,19 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// HTTP client URLs). A payload stamped 148 by either line lacks the other's
 /// changes, one stamped 149 to 151 lacks main's 148, and one stamped 150 to 152
 /// may hold a directive this reader does not know, so none may be reused.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "153";
+///
+/// 149 (main line) extracts Rust macro field reads, `struct_pattern` field references,
+/// implicit format-string identifier captures, `#[repr(C)]`/`#[serde(...)]`
+/// field markers (`RUST_REPR_C_FIELD`, `RUST_SERDE_FIELD`), `#[cfg(test)] mod`
+/// raw-import annotations, `#[cfg_attr(not(test), allow/expect(dead_code))]`
+/// test-scope tagging, `let Some/Ok(x) = ... else` local bindings, and C
+/// `preproc_def` macro-body calls / bare identifier call arguments. A v148
+/// payload omits those references, markers, and bindings.
+///
+/// 154 is 153 and main's 149 together. The recovered-ports line had stamped 149
+/// to 153 before main stamped 149, so no payload under those numbers says which
+/// of the two it holds, and none may be reused.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "154";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

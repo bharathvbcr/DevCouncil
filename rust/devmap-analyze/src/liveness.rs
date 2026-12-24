@@ -2301,7 +2301,7 @@ pub(crate) fn unresolved_namesake_names<R: ResolutionView>(resolution: &R) -> Ha
 /// The one predicate for "this ledger row may be a call to a symbol of its
 /// name", shared by the veto and by the site evidence an unconfirmed row
 /// carries — so the count a reader sees is the count that demoted the row.
-fn is_namesake_veto_row(row: &UnresolvedRef<'_>) -> bool {
+pub(crate) fn is_namesake_veto_row(row: &UnresolvedRef<'_>) -> bool {
     matches!(
         row.kind,
         UnresolvedKind::Call | UnresolvedKind::Reference | UnresolvedKind::Route
@@ -3393,7 +3393,7 @@ fn record_ambiguous(set: &mut HashSet<(String, String)>, file: &str, symbol: &st
 /// none of them (S2). A bare-name site with in-repo namesakes is carried by its
 /// ledger row — `Resolution::AmbiguousGlobal` with the complete candidate list
 /// — and never by edges, so liveness reads the ambiguity from the ledger.
-fn ambiguous_ledger_rows<R: ResolutionView>(
+pub(crate) fn ambiguous_ledger_rows<R: ResolutionView>(
     resolution: &R,
 ) -> impl Iterator<Item = (UnresolvedRef<'_>, &[(String, String)])> {
     resolution.unresolved_iter().filter_map(|row| {
@@ -3417,14 +3417,268 @@ pub(crate) struct TestScopeIndex {
     pub(crate) test_harness_entries: HashSet<String>,
 }
 
+/// Resolve a Rust `mod` import specifier (`self::foo`, `self::a::b`, or
+/// `self::custom.rs`) relative to `declaring_file` against the set of known
+/// Rust file paths in the corpus.
+fn resolve_rust_mod_file<'a>(
+    declaring_file: &str,
+    specifier: &str,
+    known_files: &'a HashSet<&str>,
+) -> Option<&'a str> {
+    let rel = specifier.strip_prefix("self::")?;
+    let (dir, stem) = match declaring_file.rsplit_once('/') {
+        Some((d, f)) => (d, f),
+        None => ("", declaring_file),
+    };
+    let is_mod_root = matches!(stem, "mod.rs" | "lib.rs" | "main.rs");
+    let base = if is_mod_root {
+        dir.to_string()
+    } else {
+        let bare = stem.strip_suffix(".rs").unwrap_or(stem);
+        if dir.is_empty() {
+            bare.to_string()
+        } else {
+            format!("{dir}/{bare}")
+        }
+    };
+    let join_base = |tail: &str| {
+        if base.is_empty() {
+            tail.to_string()
+        } else {
+            format!("{base}/{tail}")
+        }
+    };
+    if rel.ends_with(".rs") {
+        let direct = if dir.is_empty() {
+            rel.to_string()
+        } else {
+            format!("{dir}/{rel}")
+        };
+        if let Some(&found) = known_files.get(direct.as_str()) {
+            return Some(found);
+        }
+        let under_base = join_base(rel);
+        return known_files.get(under_base.as_str()).copied();
+    }
+    let path_rel = rel.replace("::", "/");
+    let as_file = join_base(&format!("{path_rel}.rs"));
+    if let Some(&found) = known_files.get(as_file.as_str()) {
+        return Some(found);
+    }
+    let as_mod = join_base(&format!("{path_rel}/mod.rs"));
+    known_files.get(as_mod.as_str()).copied()
+}
+
+/// Rust files declared exclusively via `#[cfg(test)] mod <name>;` (and any
+/// submodules nested inside them). These files do not carry `#[cfg(test)]`
+/// internally, so their test scope must be propagated from their parent module.
+fn rust_cfg_test_mod_files(extractions: &[Extraction]) -> HashSet<String> {
+    let known_rust: HashSet<&str> = extractions
+        .iter()
+        .filter(|e| e.language == "rust")
+        .map(|e| e.file_path.as_str())
+        .collect();
+    if known_rust.is_empty() {
+        return HashSet::new();
+    }
+    let by_path: HashMap<&str, &Extraction> = extractions
+        .iter()
+        .filter(|e| e.language == "rust")
+        .map(|e| (e.file_path.as_str(), e))
+        .collect();
+
+    let mut cfg_test_targets: HashSet<&str> = HashSet::new();
+    let mut non_test_targets: HashSet<&str> = HashSet::new();
+
+    for ext in extractions.iter().filter(|e| e.language == "rust") {
+        for imp in &ext.imports {
+            let trimmed = imp.raw_import.trim_start();
+            let is_cfg_test_mod = trimmed.starts_with("#[cfg(test)] ");
+            let is_plain_mod = !is_cfg_test_mod
+                && (trimmed.starts_with("mod ")
+                    || trimmed.starts_with("pub mod ")
+                    || trimmed.starts_with("pub("));
+            if !is_cfg_test_mod && !is_plain_mod {
+                continue;
+            }
+            if let Some(target) =
+                resolve_rust_mod_file(&ext.file_path, &imp.module_specifier, &known_rust)
+            {
+                if is_cfg_test_mod {
+                    cfg_test_targets.insert(target);
+                } else if is_plain_mod && imp.raw_import.contains("mod ") {
+                    non_test_targets.insert(target);
+                }
+            }
+        }
+    }
+
+    // Only mark files that are not also mounted as non-test modules elsewhere.
+    let mut result: HashSet<String> = cfg_test_targets
+        .into_iter()
+        .filter(|target| !non_test_targets.contains(target))
+        .map(str::to_string)
+        .collect();
+
+    // Propagate transitively to child `mod` files declared inside a test module.
+    let mut queue: Vec<String> = result.iter().cloned().collect();
+    while let Some(file) = queue.pop() {
+        let Some(ext) = by_path.get(file.as_str()) else {
+            continue;
+        };
+        for imp in &ext.imports {
+            if !imp.raw_import.contains("mod ") {
+                continue;
+            }
+            if let Some(target) =
+                resolve_rust_mod_file(&ext.file_path, &imp.module_specifier, &known_rust)
+            {
+                if !non_test_targets.contains(target) && result.insert(target.to_string()) {
+                    queue.push(target.to_string());
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Qualified names of Rust symbols re-exported via `pub use ...;` (named or
+/// glob), either from another file via an `Imports` edge or from an inline
+/// `mod` in the same file.
+fn rust_reexported_symbols<R: ResolutionView>(
+    extractions: &[Extraction],
+    resolution: &R,
+) -> HashSet<String> {
+    let mut import_targets_by_file: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in resolution.edges_iter() {
+        if edge.edge_kind == EdgeKind::Imports && edge.source_file.ends_with(".rs") {
+            import_targets_by_file
+                .entry(edge.source_file)
+                .or_default()
+                .push(edge.target_file);
+        }
+    }
+    let by_path: HashMap<&str, &Extraction> = extractions
+        .iter()
+        .filter(|e| e.language == "rust")
+        .map(|e| (e.file_path.as_str(), e))
+        .collect();
+
+    let mut reexported = HashSet::new();
+    for ext in extractions.iter().filter(|e| e.language == "rust") {
+        if ext.exports.is_empty() {
+            continue;
+        }
+        for exp in &ext.exports {
+            let Some(spec) = exp.module_specifier.as_deref() else {
+                continue;
+            };
+            let target_name = if exp.exported_name == "*" {
+                None
+            } else {
+                Some(exp.local_name.as_deref().unwrap_or(&exp.exported_name))
+            };
+            // 1. Cross-file `pub use` re-export via resolved `Imports` edges
+            // whose target file matches `spec`.
+            let mut matched_cross_file = false;
+            let target_files = import_targets_by_file.get(ext.file_path.as_str());
+            if let Some(files) = target_files {
+                for &tf in files {
+                    if !rust_file_matches_spec(tf, spec) {
+                        continue;
+                    }
+                    matched_cross_file = true;
+                    let Some(target_ext) = by_path.get(tf) else {
+                        continue;
+                    };
+                    for sym in &target_ext.symbols {
+                        if sym.kind == SymbolKind::File {
+                            continue;
+                        }
+                        let matches_item = match target_name {
+                            Some(name) => sym.name == name,
+                            None => sym.is_exported,
+                        };
+                        if matches_item {
+                            reexported.insert(sym.qualified_name.clone());
+                        }
+                    }
+                }
+            }
+            // 2. Same-file inline module re-export (`mod inner { ... } pub use inner::foo;`).
+            if !matched_cross_file {
+                let inline_mod_prefix = spec
+                    .strip_prefix("self::")
+                    .or_else(|| spec.strip_prefix("crate::"))
+                    .unwrap_or(spec);
+                for sym in &ext.symbols {
+                    if sym.kind == SymbolKind::File {
+                        continue;
+                    }
+                    let Some(rel_qname) = sym
+                        .qualified_name
+                        .strip_prefix(&format!("{}::", ext.file_path))
+                    else {
+                        continue;
+                    };
+                    let matches_item = match target_name {
+                        Some(name) => {
+                            sym.name == name
+                                || rel_qname == name
+                                || rel_qname
+                                    .strip_prefix(&format!("{inline_mod_prefix}::"))
+                                    .is_some_and(|rest| rest == name)
+                        }
+                        None => {
+                            rel_qname
+                                .strip_prefix(&format!("{inline_mod_prefix}::"))
+                                .is_some()
+                                && sym.is_exported
+                        }
+                    };
+                    if matches_item {
+                        reexported.insert(sym.qualified_name.clone());
+                    }
+                }
+            }
+        }
+    }
+    reexported
+}
+
+/// Checks whether a Rust target file path corresponds to a `pub use` module
+/// specifier (e.g. `geo` -> `.../geo.rs` or `.../geo/mod.rs`, `shapes::circle`
+/// -> `.../shapes/circle.rs` or `.../shapes/circle/mod.rs`).
+fn rust_file_matches_spec(target_file: &str, spec: &str) -> bool {
+    let mut cleaned = spec.trim();
+    while let Some(rest) = cleaned
+        .strip_prefix("crate::")
+        .or_else(|| cleaned.strip_prefix("self::"))
+        .or_else(|| cleaned.strip_prefix("super::"))
+    {
+        cleaned = rest;
+    }
+    if cleaned.is_empty() {
+        return false;
+    }
+    let rel = cleaned.replace("::", "/");
+    let as_rs = format!("{rel}.rs");
+    let as_mod = format!("{rel}/mod.rs");
+    target_file == as_rs
+        || target_file == as_mod
+        || target_file.ends_with(&format!("/{as_rs}"))
+        || target_file.ends_with(&format!("/{as_mod}"))
+}
+
 impl TestScopeIndex {
     pub(crate) fn from_extractions(extractions: &[Extraction]) -> Self {
-        let mut test_files = HashSet::new();
+        let mut test_files = rust_cfg_test_mod_files(extractions);
         let mut test_symbols = HashSet::new();
         let mut test_harness_entries = HashSet::new();
 
         for ext in extractions {
-            let is_test_file = ext.wiring.iter().any(|w| w.kind == WiringKind::TestFile);
+            let is_test_file = test_files.contains(&ext.file_path)
+                || ext.wiring.iter().any(|w| w.kind == WiringKind::TestFile);
             if is_test_file {
                 test_files.insert(ext.file_path.clone());
                 for sym in &ext.symbols {
@@ -3915,6 +4169,8 @@ fn symbol_exemption_index<R: ResolutionView>(
     let go_exported_specs = go_exported_interface_specs(extractions);
     let swift_conforming = swift_types_with_supertypes(extractions);
     let python_inheriting = python_classes_with_bases(extractions);
+    let rust_cfg_test_files = rust_cfg_test_mod_files(extractions);
+    let rust_reexported = rust_reexported_symbols(extractions, resolution);
 
     // The one annotation kind whose target lives in a *different* file from the
     // one that carries it: `[project.scripts] cli = "pkg.mod:func"` is written
@@ -4062,8 +4318,14 @@ fn symbol_exemption_index<R: ResolutionView>(
                 .get(sym.qualified_name.as_str())
                 .map(|details| (*details).to_string())
                 .or_else(|| {
-                    sym.is_test_scoped
+                    (sym.is_test_scoped || rust_cfg_test_files.contains(&ext.file_path))
                         .then(|| TEST_SCOPE_EXEMPT_REASON.to_string())
+                })
+                .or_else(|| {
+                    (ext.language == "rust" && rust_reexported.contains(sym.qualified_name.as_str()))
+                        .then(|| {
+                            "Rust item re-exported via pub use — public module surface".to_string()
+                        })
                 })
                 .or_else(|| python_contracts.get(&sym.qualified_name).cloned())
                 // An explicit declaration in a manifest, ahead of every
@@ -4130,6 +4392,22 @@ fn symbol_exemption_index<R: ResolutionView>(
                             )
                         } else if ext.language == "rust"
                             && sym.signature.as_deref()
+                                == Some(devmap_extract::model::RUST_REPR_C_FIELD)
+                        {
+                            Some(
+                                "Rust field of a #[repr(C)] type — FFI ABI layout field"
+                                    .to_string(),
+                            )
+                        } else if ext.language == "rust"
+                            && sym.signature.as_deref()
+                                == Some(devmap_extract::model::RUST_SERDE_FIELD)
+                        {
+                            Some(
+                                "Rust serde-annotated field — read or written by serialization"
+                                    .to_string(),
+                            )
+                        } else if ext.language == "rust"
+                            && sym.signature.as_deref()
                                 == Some(devmap_extract::model::RUST_DERIVED_FIELD)
                         {
                             Some(
@@ -4159,6 +4437,36 @@ fn symbol_exemption_index<R: ResolutionView>(
                         {
                             Some(
                                 "Python @dataclass or inherited-class field — read by dataclass synthesis or base contract"
+                                    .to_string(),
+                            )
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten()
+                })
+                .or_else(|| {
+                    (ext.language == "java" && sym.kind == SymbolKind::Method).then(|| {
+                        if matches!(
+                            sym.name.as_str(),
+                            "readObject"
+                                | "writeObject"
+                                | "readObjectNoData"
+                                | "writeReplace"
+                                | "readResolve"
+                        ) {
+                            Some(
+                                "Java Serializable protocol hook invoked reflectively by the JVM"
+                                    .to_string(),
+                            )
+                        } else if sym
+                            .parent_symbol
+                            .as_deref()
+                            .and_then(|parent| parent.rsplit(['.', ':']).next())
+                            .is_some_and(|owner| owner == sym.name)
+                        {
+                            Some(
+                                "Java constructor — invoked via new/super/enum or utility-class instantiation guard"
                                     .to_string(),
                             )
                         } else {

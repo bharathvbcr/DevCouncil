@@ -507,6 +507,7 @@ fn degraded_nonempty(reply: &str) -> bool {
 /// True when the v2 reply's structured `binary_scan_degraded` list names
 /// `path` with a reason. Since the v2 wire (#108) a skipped binary read is
 /// reported there, no longer as a sentinel inside `stub_ast_degraded`.
+#[cfg(unix)]
 fn binary_scan_degraded_names(reply: &str, path: &str) -> bool {
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(reply.trim()) else {
         return false;

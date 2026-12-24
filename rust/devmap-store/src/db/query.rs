@@ -6,7 +6,7 @@ use super::{
     IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, PrecomputedIntelMeta, SearchNarrowing,
     SearchPage, Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol, StoredSymbolDefinition,
     ASK_BODY_FTS_ORD_SQL, ASK_BODY_FTS_PAYLOAD_SQL, ASK_FTS_ORD_SQL, ASK_FTS_PAYLOAD_SQL,
-    FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
+    FILE_PAYLOAD_IN, FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
 use devmap_analyze::bloat::SymbolSizeRecord;
@@ -554,11 +554,14 @@ impl Store {
         let total =
             u32::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))?;
         let page_sql = format!(
-            "SELECT p.path, l.line, l.span_start, l.value, l.qualified_name, l.symbol_name
+            "SELECT p.path, l.line, l.span_start, x.text, q.text, n.text
              FROM {LITERAL_SITES}
              JOIN paths p ON p.id = r.file_id
+             LEFT JOIN literal_values x ON x.id = l.value_id
+             LEFT JOIN symbol_texts q   ON q.id = l.owner_id
+             LEFT JOIN symbol_texts n   ON n.id = l.name_id
              WHERE {predicate}
-             ORDER BY p.path, l.line, l.span_start
+             ORDER BY p.path, l.line, l.span_start, x.text, q.text
              LIMIT ?"
         );
         let limit = i64::try_from(page_cap.max(1)).unwrap_or(i64::MAX);
@@ -2233,67 +2236,45 @@ impl Store {
         Ok(Some(out))
     }
 
-    /// Batch-lookup `is_exported` for a set of symbol `qualified_name`s at
+    /// Batch-lookup `is_exported` for `(qualified_name, file)` pairs at
     /// `generation`. Returns `Ok(None)` if `generation` was pruned.
     ///
-    /// If a symbol name appears multiple times at `generation`, `true` wins
+    /// If a symbol name appears multiple times in the files named, `true` wins
     /// (fail-closed: any exported definition requires exported-scope probing).
     pub fn symbol_export_status_at_generation(
         &self,
         generation: u32,
-        qualified_names: &[String],
+        symbols: &[(String, String)],
     ) -> Result<Option<std::collections::HashMap<String, bool>>> {
         let conn = lock_conn(&self.conn)?;
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
         let mut out = std::collections::HashMap::new();
-        if qualified_names.is_empty() {
-            return Ok(Some(out));
+        let mut wanted: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (name, file) in symbols {
+            wanted.entry(file).or_default().insert(name);
         }
-        let gen_i64 = i64::from(generation);
-        let latest_id: Option<i64> =
-            snapshot.query_row("SELECT MAX(id) FROM generations", [], |row| row.get(0))?;
-        let is_latest = latest_id == Some(gen_i64);
-        let validity = if is_latest {
-            "r.valid_from <= ? AND r.valid_to IS NULL"
-        } else {
-            "r.valid_from <= ? AND (r.valid_to IS NULL OR r.valid_to > ?)"
-        };
-        let unique: Vec<&str> = {
-            let mut seen = std::collections::BTreeSet::new();
-            qualified_names
-                .iter()
-                .map(String::as_str)
-                .filter(|s| seen.insert(*s))
-                .collect()
-        };
-        for chunk in unique.chunks(Self::MAX_CALLER_BATCH) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let sql = format!(
-                "SELECT n.qualified_name, MAX(n.is_exported)
-                   FROM file_rows r
-                   JOIN payload_nodes n ON n.payload_id = r.payload_id
-                  WHERE {validity}
-                    AND n.qualified_name IN ({placeholders})
-                  GROUP BY n.qualified_name"
-            );
-            let mut stmt = snapshot.prepare(&sql)?;
-            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
-            values.push(rusqlite::types::Value::Integer(gen_i64));
-            if !is_latest {
-                values.push(rusqlite::types::Value::Integer(gen_i64));
-            }
-            values.extend(
-                chunk
-                    .iter()
-                    .map(|name| rusqlite::types::Value::Text((*name).to_string())),
-            );
-            let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+        let mut payload_of = snapshot.prepare(FILE_PAYLOAD_IN)?;
+        let mut stmt = snapshot.prepare(
+            "SELECT qualified_name, is_exported FROM payload_nodes WHERE payload_id = ?1",
+        )?;
+        for (file, names) in wanted {
+            let Some(payload) = payload_of
+                .query_row(params![i64::from(generation), file], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .optional()?
+            else {
+                continue;
+            };
+            let mut rows = stmt.query(params![payload])?;
             while let Some(row) = rows.next()? {
-                let qn: String = row.get(0)?;
-                let exported: i64 = row.get(1)?;
-                out.insert(qn, exported != 0);
+                let name = row.get_ref(0)?.as_str()?;
+                if names.contains(name) {
+                    let exported = row.get::<_, i64>(1)? != 0;
+                    *out.entry(name.to_string()).or_insert(false) |= exported;
+                }
             }
         }
         Ok(Some(out))
@@ -2536,7 +2517,8 @@ impl Store {
         };
         let paths = PathRanks::read(&snapshot)?;
         let edge_count: i64 = snapshot.query_row(
-            "SELECT COUNT(*) FROM generation_edges WHERE generation_id = ?1",
+            "SELECT COUNT(*) FROM edge_facts
+              WHERE valid_from <= ?1 AND (valid_to IS NULL OR valid_to > ?1)",
             params![gen],
             |row| row.get(0),
         )?;
@@ -4348,17 +4330,8 @@ impl Store {
                 u32::try_from(scoped).unwrap_or(u32::MAX),
             )
         } else {
-            let count: i64 = snapshot.query_row(
-                "SELECT COUNT(*)
-                   FROM generations g
-                   JOIN file_rows r
-                     ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
-                   JOIN payload_nodes n ON n.payload_id = r.payload_id
-                  WHERE g.id = ?1",
-                params![generation],
-                |row| row.get(0),
-            )?;
-            let c = u32::try_from(count).unwrap_or(u32::MAX);
+            let symbols = self.generation_counts_locked(&snapshot, generation)?.0;
+            let c = u32::try_from(symbols).unwrap_or(u32::MAX);
             (c, c)
         };
 

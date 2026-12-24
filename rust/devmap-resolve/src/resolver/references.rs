@@ -234,6 +234,51 @@ impl Resolver {
                 TsChainMember::NotDecided => {}
             }
         }
+        // Rust struct/enum-variant destructuring patterns (`let S { a, .. } = s`,
+        // `match e { E::V { a, .. } => .. }`): `receiver` is the written type or
+        // `Enum::Variant` path. Resolve strictly against `type_fields` (trying the
+        // full leaf type first for structs, then the preceding segment for enum
+        // variants whose fields are owned by the enum).
+        if family == LangFamily::Rust && binding.is_none() && !receiver.contains('.') {
+            let mut candidates: Vec<&str> = Vec::with_capacity(2);
+            let mut parts = receiver.rsplit("::");
+            if let Some(last) = parts.next() {
+                if !last.is_empty() && !matches!(last, "self" | "super" | "crate") {
+                    candidates.push(last);
+                }
+            }
+            if let Some(prev) = parts.next() {
+                if !prev.is_empty() && !matches!(prev, "self" | "super" | "crate") {
+                    candidates.push(prev);
+                }
+            }
+            for candidate in candidates {
+                if let Some(((target_file, target_symbol), receiver_type)) = self
+                    .receiver_field_through_deref(
+                        ext,
+                        family,
+                        reference.enclosing_symbol.as_deref(),
+                        receiver,
+                        None,
+                        candidate,
+                        name,
+                        reference.span.start_byte,
+                    )
+                {
+                    return self.reference_edge(
+                        ext,
+                        target_file,
+                        target_symbol,
+                        reference,
+                        Resolution::ReceiverType {
+                            target_symbol: self.qualified_for(target_file, target_symbol),
+                            target_file: target_file.clone(),
+                            receiver_type,
+                        },
+                    );
+                }
+            }
+        }
         let receiver_type = self.receiver_type_for(
             &ext.file_path,
             reference.enclosing_symbol.as_deref(),

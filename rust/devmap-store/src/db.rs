@@ -33,6 +33,7 @@ pub use delta_reuse::{
 mod generation;
 pub use generation::{ResolverStamp, RESOLVER_NEWER_REASON};
 mod integrity;
+mod interned;
 mod maintenance;
 mod migrate;
 mod open;
@@ -439,6 +440,8 @@ impl UnsupportedSchema {
             crate::RecoveryAction::upgrade_devmap(found, expected)
         } else if (1..=PYTHON_INDEX_SCHEMA_VERSION).contains(&found) {
             crate::RecoveryAction::replace_legacy_python_store(found)
+        } else if SKIPPED_SCHEMA_VERSIONS.contains(&found) {
+            crate::RecoveryAction::replace_unreleased_store(found)
         } else {
             crate::RecoveryAction::migrate_store(found, expected)
         };
@@ -531,7 +534,7 @@ fn validate_head_sha(head_sha: &str) -> Result<()> {
 }
 
 use crate::coverage::{CoverageGaps, DiscoveryRefusal};
-use crate::schema::{CURRENT_SCHEMA_VERSION, PYTHON_INDEX_SCHEMA_VERSION};
+use crate::schema::{CURRENT_SCHEMA_VERSION, PYTHON_INDEX_SCHEMA_VERSION, SKIPPED_SCHEMA_VERSIONS};
 
 /// Failed drain attempts after which a pending path stops being retried.
 ///
@@ -1105,6 +1108,8 @@ pub struct Store {
     /// Number of deep [`Store::check_full_text_index_integrity`] scans run on
     /// this handle (incremented only when the FTS5 watermark is absent or stale).
     fts_deep_check_calls: std::sync::atomic::AtomicU64,
+    /// Whether this handle knows the full-text index to be whole.
+    fts_vouch: Mutex<integrity::FtsVouch>,
     /// Number of uncached [`Store::store_health`] probes performed on this
     /// handle (cache misses that inspected SQLite tables).
     store_health_probe_calls: std::sync::atomic::AtomicU64,
@@ -2688,7 +2693,7 @@ pub struct PersistFastPathStats {
     /// `GenerationSidecars::resolver_snapshot_file` instead of a heap buffer.
     #[serde(default)]
     pub streamed_resolver_snapshot_sidecar: bool,
-    /// `delta_file_state` and `delta_bucket_deps` were streamed from
+    /// `delta_file_state`, with each file's dependencies, was streamed from
     /// `GenerationSidecars::streamed_delta_file_state`.
     #[serde(default)]
     pub streamed_delta_file_state: bool,
@@ -3154,17 +3159,23 @@ fn append_kinds(sql: &mut String, params: &mut Vec<Box<dyn ToSql>>, kinds: &[Str
     sql.push(')');
 }
 
-/// The payload a `nodes_fts` rowid names, as SQL. Decodes
-/// [`Store::fts_rowid`]; the test beside it holds the literal to
-/// [`crate::schema::NODE_ORD_BITS`].
 /// The literal sites of one generation, as `l`, under the file row `r` that
 /// brings each payload into it. Binds the generation with the first `?`; a
 /// caller adds `JOIN paths p ON p.id = r.file_id` for the path.
-pub(crate) const LITERAL_SITES: &str = "payload_literals l
+pub(crate) const LITERAL_SITES: &str = "literal_rows l
      JOIN file_rows r ON r.payload_id = l.payload_id
      JOIN generations g
        ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)";
 
+/// The payload of the file at path `?2` in generation `?1`.
+pub(crate) const FILE_PAYLOAD_IN: &str = "SELECT r.payload_id FROM paths p
+       JOIN file_rows r ON r.file_id = p.id
+        AND ?1 >= r.valid_from AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+      WHERE p.path = ?2";
+
+/// The payload a `nodes_fts` rowid names, as SQL. Decodes
+/// [`Store::fts_rowid`]; the test beside it holds the literal to
+/// [`crate::schema::NODE_ORD_BITS`].
 pub(crate) const FTS_PAYLOAD_SQL: &str = "(nodes_fts.rowid >> 24)";
 
 /// The symbol's place in its payload, as SQL: the other half of
@@ -3292,10 +3303,12 @@ fn distinct_kinds(
 fn literal_predicate(generation: u32, query: &str, exact: bool) -> (String, Vec<Box<dyn ToSql>>) {
     let params: Vec<Box<dyn ToSql>> =
         vec![Box::new(i64::from(generation)), Box::new(query.to_string())];
+    // Over the dictionary, so each distinct value is compared once and the rows
+    // are reached by its id.
     let predicate = if exact {
-        "l.value = ?"
+        "l.value_id = (SELECT v.id FROM literal_values v WHERE v.text = ?)"
     } else {
-        "instr(l.value, ?) > 0"
+        "l.value_id IN (SELECT v.id FROM literal_values v WHERE instr(v.text, ?) > 0)"
     };
     (predicate.to_string(), params)
 }
@@ -3520,7 +3533,6 @@ pub(crate) const OPTIONAL_RELATIONS: &[&str] = &[
     "generation_analysis_meta",
     "delta_resolution_meta",
     "delta_file_state",
-    "delta_bucket_deps",
     "delta_resolver_patches",
     "delta_patch_meta",
     "delta_patch_prior_payloads",
@@ -3730,6 +3742,69 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     // built the pool with the wrong columns would pass the gate and fail at the
     // first write.
     ("unresolved_texts", &["id", "text"]),
+    // v47's base tables, for the same reason.
+    ("symbol_texts", &["id", "text"]),
+    ("symbol_text_sweep", &["singleton", "swept_at"]),
+    ("ledger_text_shapes", &["id", "head", "mid", "tail"]),
+    ("ledger_texts", &["id", "shape_id", "symbol_id", "file_id"]),
+    ("literal_values", &["id", "text"]),
+    (
+        "literal_rows",
+        &[
+            "payload_id",
+            "span_start",
+            "value_id",
+            "owner_id",
+            "name_id",
+            "line",
+        ],
+    ),
+    (
+        "clone_block_rows",
+        &[
+            "payload_id",
+            "ord_in_file",
+            "owner_id",
+            "name_id",
+            "block_kind",
+            "span_start",
+            "span_end",
+            "body_exact",
+            "body_structural",
+            "body_nodes",
+            "body_sketch",
+        ],
+    ),
+    (
+        "edge_facts",
+        &[
+            "edge_id",
+            "source_file_id",
+            "target_file_id",
+            "source_id",
+            "target_id",
+            "edge_kind",
+            "confidence",
+            "resolution",
+            "candidate_total",
+            "valid_from",
+            "valid_to",
+        ],
+    ),
+    (
+        "ledger_rows",
+        &[
+            "unresolved_id",
+            "source_file_id",
+            "source_id",
+            "callee_id",
+            "reason_id",
+            "classification_id",
+            "receiver_id",
+            "valid_from",
+            "valid_to",
+        ],
+    ),
     (
         "generation_coverage_gaps",
         &["generation_id", "gap", "path", "reason"],

@@ -3637,6 +3637,7 @@ impl Resolver {
     pub(super) fn record_python_field_initializer(
         &mut self,
         ext: &Extraction,
+        calls: &CallIndex<'_>,
         reference: &ExtractedReference,
         field: &str,
     ) {
@@ -3649,7 +3650,7 @@ impl Resolver {
         let file = ext.file_path.as_str();
         let (Some(scope), Some(shape)) = (
             reference.enclosing_symbol.as_deref(),
-            reference.initializer_shape(&ext.calls),
+            reference.initializer_shape(calls),
         ) else {
             return;
         };
@@ -3717,6 +3718,7 @@ impl Resolver {
     pub(super) fn record_jsts_field_initializer(
         &mut self,
         ext: &Extraction,
+        calls: &CallIndex<'_>,
         reference: &ExtractedReference,
         field: &str,
     ) {
@@ -3729,7 +3731,7 @@ impl Resolver {
         let file = ext.file_path.as_str();
         let (Some(scope), Some(shape)) = (
             reference.enclosing_symbol.as_deref(),
-            reference.initializer_shape(&ext.calls),
+            reference.initializer_shape(calls),
         ) else {
             return;
         };

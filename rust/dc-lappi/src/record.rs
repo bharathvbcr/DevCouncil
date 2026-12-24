@@ -11,6 +11,8 @@
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -26,6 +28,27 @@ pub const MAX_STORE_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(unix)]
 const MAX_STORE_FILES: usize = 4096;
 pub const COLLECT_ENV: &str = "LAPPI_COLLECT";
+
+/// The rule for a day file that does not end in a newline, for every writer of
+/// the store: give its last line [`UNFINISHED_LINE_GRACE`] to be finished, and
+/// only if it still has no newline put one before your own record.
+///
+/// A write in progress can show its length before its last byte, so a newline
+/// put in at once would land after that write and leave an empty line.
+#[cfg(unix)]
+pub const UNFINISHED_LINE_GRACE: Duration = Duration::from_millis(50);
+#[cfg(unix)]
+const UNFINISHED_LINE_POLL: Duration = Duration::from_millis(1);
+
+/// Why a store stopped recording, as [`Appended::Dropped`] and
+/// [`StoreStatus::stopped`] spell it.
+pub const STOPPED_STORE_OVER_CAP: &str = "store_over_cap";
+pub const STOPPED_TOO_MANY_FILES: &str = "store_too_many_files";
+pub const STOPPED_DAY_FILE_OVER_CAP: &str = "day_file_over_cap";
+/// The day file is a link, a pipe, a folder, or has a second name.
+pub const STOPPED_NOT_A_PLAIN_FILE: &str = "day_file_not_a_plain_file";
+pub const STOPPED_NOT_OUR_FILE: &str = "day_file_not_ours";
+pub const STOPPED_SHORT_WRITE: &str = "short_write";
 
 /// Whether `LAPPI_COLLECT=0` forces recording off.
 pub fn collect_forced_off() -> bool {
@@ -82,11 +105,22 @@ struct StoreState {
 pub struct Store {
     dir: PathBuf,
     state: Mutex<StoreState>,
+    /// [`UNFINISHED_LINE_GRACE`], except in the test that must not depend on
+    /// the scheduler.
+    #[cfg(unix)]
+    line_grace: Duration,
 }
 
 impl Store {
-    /// Opens a store at `dir`, refusing any path without a held-out segment.
+    /// Opens a store at `dir`, refusing any path without a held-out segment and
+    /// any path with a `..` in it, which could leave that segment again.
     pub fn new(dir: PathBuf) -> Result<Self, String> {
+        if dir
+            .components()
+            .any(|component| component == Component::ParentDir)
+        {
+            return Err(format!("{} has a `..` in it", dir.display()));
+        }
         let held = dir.components().any(|component| match component {
             Component::Normal(segment) => segment.to_str().is_some_and(|segment| {
                 HELD_OUT_MARKERS
@@ -104,6 +138,8 @@ impl Store {
         Ok(Self {
             dir,
             state: Mutex::new(StoreState::default()),
+            #[cfg(unix)]
+            line_grace: UNFINISHED_LINE_GRACE,
         })
     }
 
@@ -154,6 +190,11 @@ impl Store {
             state.dropped += 1;
             return Ok(Appended::Dropped("line_over_cap"));
         }
+        // A blank line is not a record, and the reader counts one as invalid.
+        if line.iter().all(u8::is_ascii_whitespace) {
+            state.dropped += 1;
+            return Ok(Appended::Dropped("empty_line"));
+        }
         if !is_day(day) {
             state.dropped += 1;
             return Ok(Appended::Dropped("bad_day"));
@@ -190,7 +231,7 @@ impl Store {
     ) -> io::Result<Appended> {
         use std::fs::{DirBuilder, OpenOptions, Permissions};
         use std::io::Write;
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
         DirBuilder::new()
             .recursive(true)
@@ -200,35 +241,65 @@ impl Store {
         let store_bytes = match state.store_bytes {
             Some(bytes) => bytes,
             None => {
-                let bytes = scan_store(&self.dir)?;
+                let Some(bytes) = scan_entries(&self.dir)? else {
+                    return Ok(stop(state, STOPPED_TOO_MANY_FILES));
+                };
                 state.store_bytes = Some(bytes);
                 bytes
             }
         };
         if store_bytes.saturating_add(framed_len) > MAX_STORE_BYTES {
-            state.stopped = Some("store_over_cap");
-            return Ok(Appended::Dropped("store_over_cap"));
+            return Ok(stop(state, STOPPED_STORE_OVER_CAP));
         }
         let path = self.dir.join(format!("{day}{STORE_FILE_EXTENSION}"));
-        let mut file = OpenOptions::new()
+        // Never through a link, and never waiting on a pipe: what is appended
+        // to and given mode 0600 must be the day file itself.
+        let opened = OpenOptions::new()
+            .read(true)
             .append(true)
             .create(true)
             .mode(0o600)
-            .open(&path)?;
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path);
+        let mut file = match opened {
+            Ok(file) => file,
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ELOOP | libc::ENXIO | libc::EISDIR)
+                ) =>
+            {
+                return Ok(stop(state, STOPPED_NOT_A_PLAIN_FILE));
+            }
+            Err(error) => return Err(error),
+        };
         let metadata = file.metadata()?;
-        if metadata.permissions().mode() & 0o777 != 0o600 {
-            file.set_permissions(Permissions::from_mode(0o600))?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Ok(stop(state, STOPPED_NOT_A_PLAIN_FILE));
         }
-        if metadata.len().saturating_add(framed_len) > MAX_DAY_FILE_BYTES {
-            state.stopped = Some("day_file_over_cap");
-            return Ok(Appended::Dropped("day_file_over_cap"));
+        // The system lets only a file's owner set its mode, so this also tells
+        // another user's file from ours.
+        if let Err(error) = file.set_permissions(Permissions::from_mode(0o600)) {
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                return Ok(stop(state, STOPPED_NOT_OUR_FILE));
+            }
+            return Err(error);
         }
-        let mut framed = Vec::with_capacity(line.len() + 1);
+        // An earlier short write can have left half a line; ours starts on its own.
+        let (len, unfinished) = settled_end(&file, self.line_grace)?;
+        let framed_len = framed_len + u64::from(unfinished);
+        if len.saturating_add(framed_len) > MAX_DAY_FILE_BYTES {
+            return Ok(stop(state, STOPPED_DAY_FILE_OVER_CAP));
+        }
+        let mut framed = Vec::with_capacity(line.len() + 2);
+        if unfinished {
+            framed.push(b'\n');
+        }
         framed.extend_from_slice(line);
         framed.push(b'\n');
         let wrote = file.write(&framed)?;
         if wrote != framed.len() {
-            state.stopped = Some("short_write");
+            state.stopped = Some(STOPPED_SHORT_WRITE);
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 format!(
@@ -257,6 +328,34 @@ impl Store {
     }
 }
 
+/// The day file's length, and whether its last line is still without a newline
+/// after `grace`. See [`UNFINISHED_LINE_GRACE`].
+#[cfg(unix)]
+fn settled_end(file: &std::fs::File, grace: Duration) -> io::Result<(u64, bool)> {
+    use std::os::unix::fs::FileExt;
+
+    let deadline = Instant::now() + grace;
+    loop {
+        let len = file.metadata()?.len();
+        let unfinished = len > 0 && {
+            let mut last = [0u8; 1];
+            file.read_exact_at(&mut last, len - 1)?;
+            last[0] != b'\n'
+        };
+        if !unfinished || Instant::now() >= deadline {
+            return Ok((len, unfinished));
+        }
+        std::thread::sleep(UNFINISHED_LINE_POLL);
+    }
+}
+
+/// Stops the store for the rest of the process and says why.
+#[cfg(unix)]
+fn stop(state: &mut StoreState, reason: &'static str) -> Appended {
+    state.stopped = Some(reason);
+    Appended::Dropped(reason)
+}
+
 /// Validates `YYYY-MM-DD` (ASCII digits and dashes only).
 pub fn is_day(day: &str) -> bool {
     let bytes = day.as_bytes();
@@ -268,18 +367,153 @@ pub fn is_day(day: &str) -> bool {
 }
 
 /// Sums the bytes of every regular file directly in `dir`, whatever its name.
-/// Subdirectories and symlinks are not followed. More than [`MAX_STORE_FILES`] entries is treated as over the cap.
+/// Subdirectories and symlinks are not followed. More than [`MAX_STORE_FILES`]
+/// entries is treated as over the cap.
 #[cfg(unix)]
 pub fn scan_store(dir: &Path) -> io::Result<u64> {
+    Ok(scan_entries(dir)?.unwrap_or(u64::MAX))
+}
+
+/// [`scan_store`], with `None` for a folder of more than [`MAX_STORE_FILES`]
+/// entries, which is not walked to the end.
+#[cfg(unix)]
+fn scan_entries(dir: &Path) -> io::Result<Option<u64>> {
     let mut total = 0u64;
     for (seen, entry) in std::fs::read_dir(dir)?.enumerate() {
         if seen >= MAX_STORE_FILES {
-            return Ok(u64::MAX);
+            return Ok(None);
         }
         let entry = entry?;
         if entry.file_type()?.is_file() {
             total = total.saturating_add(entry.metadata()?.len());
         }
     }
-    Ok(total)
+    Ok(Some(total))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+
+    const DAY: &str = "2026-12-23";
+
+    /// A held-out folder of its own, removed on drop.
+    struct Held(PathBuf);
+
+    impl Held {
+        fn new(name: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("dc-lappi-lines-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("heldout")).expect("folder");
+            Self(root)
+        }
+
+        fn dir(&self) -> PathBuf {
+            self.0.join("heldout")
+        }
+
+        fn day(&self) -> PathBuf {
+            self.dir().join(format!("{DAY}{STORE_FILE_EXTENSION}"))
+        }
+
+        fn half_written_line(&self, half: &str) -> fs::File {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.day())
+                .expect("day file");
+            file.write_all(half.as_bytes()).expect("half a line");
+            file
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_line_finished_within_the_grace_gets_no_newline_in_front() {
+        let held = Held::new("finished");
+        let mut other = held.half_written_line("AAA");
+        let mut store = Store::new(held.dir()).expect("store");
+        // Far longer than the other writer takes, so a slow machine can not
+        // decide this; the append returns as soon as the newline is there.
+        store.line_grace = Duration::from_secs(30);
+        let ours = std::thread::spawn(move || store.append(DAY, b"ours").expect("append"));
+        std::thread::sleep(Duration::from_millis(200));
+        other.write_all(b"BBB\n").expect("the rest");
+        assert_eq!(ours.join().expect("join"), Appended::Written);
+        assert_eq!(
+            fs::read_to_string(held.day()).expect("read"),
+            "AAABBB\nours\n"
+        );
+    }
+
+    #[test]
+    fn a_line_that_stays_half_written_is_left_on_its_own() {
+        let held = Held::new("left");
+        drop(held.half_written_line("AAA"));
+        let store = Store::new(held.dir()).expect("store");
+        let started = Instant::now();
+        store.append(DAY, b"ours").expect("append");
+        assert!(started.elapsed() >= UNFINISHED_LINE_GRACE);
+        store.append(DAY, b"next").expect("append");
+        assert_eq!(
+            fs::read_to_string(held.day()).expect("read"),
+            "AAA\nours\nnext\n"
+        );
+    }
+
+    #[test]
+    fn many_writers_leave_only_their_own_whole_lines() {
+        const WRITERS: usize = 8;
+        const LINES: usize = 40;
+        let held = Held::new("many");
+        let pad = "p".repeat(4096);
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let (dir, pad) = (held.dir(), &pad);
+                scope.spawn(move || {
+                    // A store each, so nothing in this process orders them.
+                    let store = Store::new(dir).expect("store");
+                    for line in 0..LINES {
+                        let body = format!("{writer}:{line}:{pad}");
+                        assert_eq!(
+                            store.append(DAY, body.as_bytes()).expect("append"),
+                            Appended::Written
+                        );
+                    }
+                });
+            }
+        });
+        let text = fs::read_to_string(held.day()).expect("read");
+        let mut expected: Vec<String> = (0..WRITERS)
+            .flat_map(|writer| (0..LINES).map(move |line| (writer, line)))
+            .map(|(writer, line)| format!("{writer}:{line}:{pad}"))
+            .collect();
+        let mut written: Vec<&str> = text.split_terminator('\n').collect();
+        written.sort_unstable();
+        expected.sort_unstable();
+        assert!(text.ends_with('\n'));
+        assert_eq!(written, expected);
+    }
+
+    #[test]
+    fn a_blank_record_is_refused_and_writes_nothing() {
+        let held = Held::new("blank");
+        let store = Store::new(held.dir()).expect("store");
+        for blank in [&b""[..], b" ", b"\t \r"] {
+            assert_eq!(
+                store.append(DAY, blank).expect("append"),
+                Appended::Dropped("empty_line")
+            );
+        }
+        assert!(!held.day().exists());
+        assert_eq!(store.status().dropped, 3);
+    }
 }

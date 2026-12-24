@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 use devmap_extract::{
     git_metadata, global_excludes_path, ignore_rule_files, ignore_verdict_with, is_cache_directory,
     is_ignore_rule_file, paths::STATE_DIR_NAMES, repo_relative_key, walk_builder_with_entry_filter,
-    IgnoreVerdict, PathPolicy, SiblingChurn,
+    IgnoreVerdict, PathPolicy, SiblingChurn, StatIdentity,
 };
 
 const MAX_IGNORE_CACHE_ENTRIES: usize = 8_192;
@@ -1140,7 +1140,7 @@ struct FallbackState {
     force: bool,
     snapshot: Option<MetadataSnapshot>,
     next_scan_at: Instant,
-    delivered_stamps: HashMap<PathBuf, (Option<FileMetaStamp>, Instant)>,
+    delivered_stamps: HashMap<PathBuf, (Option<StatIdentity>, Instant)>,
     warned_broken_git: bool,
     #[cfg(target_os = "macos")]
     last_canary_check: Instant,
@@ -1231,41 +1231,9 @@ impl FallbackState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileMetaStamp {
-    len: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    ino: u64,
-    #[cfg(unix)]
-    ctime_sec: i64,
-    #[cfg(unix)]
-    ctime_nsec: i64,
-}
-
-fn stat_stamp(path: &Path) -> Option<FileMetaStamp> {
+fn stat_stamp(path: &Path) -> Option<StatIdentity> {
     let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.is_dir() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(FileMetaStamp {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-            ino: meta.ino(),
-            ctime_sec: meta.ctime(),
-            ctime_nsec: meta.ctime_nsec(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        Some(FileMetaStamp {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        })
-    }
+    (!meta.is_dir()).then(|| StatIdentity::of(&meta))
 }
 
 fn poll_stop(stop_rx: &std::sync::mpsc::Receiver<()>, stop_requested: &mut bool) -> bool {
@@ -1277,9 +1245,9 @@ fn poll_stop(stop_rx: &std::sync::mpsc::Receiver<()>, stop_requested: &mut bool)
 
 #[derive(Debug, Default)]
 struct MetadataSnapshot {
-    source_files: HashMap<PathBuf, FileMetaStamp>,
-    rule_files: HashMap<PathBuf, FileMetaStamp>,
-    git_ref_files: HashMap<PathBuf, FileMetaStamp>,
+    source_files: HashMap<PathBuf, StatIdentity>,
+    rule_files: HashMap<PathBuf, StatIdentity>,
+    git_ref_files: HashMap<PathBuf, StatIdentity>,
 }
 
 impl MetadataSnapshot {
@@ -1428,8 +1396,8 @@ impl MetadataSnapshot {
 }
 
 fn diff_stamp_maps(
-    old: &HashMap<PathBuf, FileMetaStamp>,
-    new: &HashMap<PathBuf, FileMetaStamp>,
+    old: &HashMap<PathBuf, StatIdentity>,
+    new: &HashMap<PathBuf, StatIdentity>,
     events: &mut Vec<notify::Event>,
 ) {
     for (path, new_stamp) in new {

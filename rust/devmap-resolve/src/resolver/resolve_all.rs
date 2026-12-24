@@ -254,11 +254,23 @@ use super::*;
 /// binaries and asset bundles declared there stop feeding resolution. Nothing
 /// else in a stored generation changes with them, so stored contract nodes,
 /// their edges and Go package bindings are stale.
-///
-/// 44: a Rust type name belongs to the crate that wrote it, so bindings that
+/// 44: builds after an edit no longer store what a clean build would not. One
+/// that reassembled the graph lost every contract node, a dead verdict or an
+/// unreachable file that another file decides was carried over, and nothing
+/// else in a stored generation says so: an unchanged repository would keep
+/// them.
+/// 45: Enforces Go package boundaries (requiring same-package or dot-import)
+/// and JS/TS ES-module boundaries (declining cross-module bare UniqueGlobal
+/// call leaks unless target is an ambient `.d.ts` or HTML script) in
+/// `bare_call_module_boundary_out_of_scope`. Stored Go and JS/TS edges and
+/// unresolved rows are stale.
+/// 46: Rust `resolve_member_reference` resolves `struct_pattern` and
+/// `Enum::Variant` type-path field references against `type_fields` (against
+/// extraction v149), so stored Rust edges and unresolved rows are stale.
+/// 47: a Rust type name belongs to the crate that wrote it, so bindings that
 /// crossed crates to a namesake are gone, and a Go file's surface digest no
-/// longer covers byte positions, so digests and models saved at 43 differ.
-pub const RESOLUTION_REUSE_EPOCH: &str = "44";
+/// longer covers byte positions, so digests and models saved before it differ.
+pub const RESOLUTION_REUSE_EPOCH: &str = "47";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -540,6 +552,23 @@ impl ResolutionEdgesSnapshot {
             reexport_chains: patch.reexport_chains,
             unresolved: Vec::new(),
         }
+    }
+
+    /// Put back the boundary node of every contract in `contracts`.
+    ///
+    /// A snapshot reassembled from per-file state holds the edges whose
+    /// source is a file and no others. A contract node is its own source, so
+    /// it is in no file's share, and a build that wrote such a snapshot back
+    /// as the whole graph closed every contract node the cold build had
+    /// written. An edge already present is not added twice.
+    pub fn restore_contract_nodes(&mut self, contracts: &[devmap_extract::ContractArtifact]) {
+        if contracts.is_empty() {
+            return;
+        }
+        let mut nodes = super::contracts::contract_node_edges(contracts);
+        nodes.sort_by(edge_order);
+        let held = std::mem::take(&mut self.edges);
+        self.edges = merge_sorted_edges(held.into_iter(), nodes.into_iter());
     }
 
     /// Move `edges` and `unresolved` into `result` after persisting `self`.
@@ -4221,19 +4250,22 @@ impl Resolver {
                         target_f,
                         target_identity,
                         true,
-                    ) && !self.plain_c_caller_declines_method(
-                        family,
-                        devmap_extract::model::code_language_of(&ext.language, &ext.engine),
-                        &call.callee_name,
-                        target_f,
-                        target_identity,
-                    ) && !self.rust_call_unique_rung_declines(
-                        family,
-                        &ext.file_path,
-                        &call.callee_name,
-                        target_f,
-                        Site::of(call.span.start_byte),
-                    ) {
+                    ) && !self.bare_call_module_boundary_out_of_scope(ext, family, target_f)
+                        && !self.plain_c_caller_declines_method(
+                            family,
+                            devmap_extract::model::code_language_of(&ext.language, &ext.engine),
+                            &call.callee_name,
+                            target_f,
+                            target_identity,
+                        )
+                        && !self.rust_call_unique_rung_declines(
+                            family,
+                            &ext.file_path,
+                            &call.callee_name,
+                            target_f,
+                            Site::of(call.span.start_byte),
+                        )
+                    {
                         match self.rust_item_visible_at(
                             family,
                             &ext.file_path,

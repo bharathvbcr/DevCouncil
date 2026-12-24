@@ -47,6 +47,9 @@ var hostShapes = []hostShape{
 	{"worktree lock", "worktree lock [ --reason <text> ] <worktree>", dc.OpWrite},
 	{"worktree unlock", "worktree unlock <worktree>", dc.OpWrite},
 	{"worktree prune", "worktree prune --expire now", dc.OpWrite},
+	// Without --force git moves no locked worktree and none with submodules.
+	{"worktree move", "worktree move <moved-worktree> <move-target>", dc.OpWrite},
+	{worktreeRepairShape, "worktree repair [ <repaired-worktree>... ]", dc.OpWrite},
 	{"sparse checkout", "sparse-checkout init --cone", dc.OpWrite},
 	{"sparse checkout", "sparse-checkout set --cone -- <directory>...", dc.OpWrite},
 
@@ -75,8 +78,21 @@ var hostShapes = []hostShape{
 	{treeRestoreShape, "read-tree --reset -u <turn-checkpoint>", dc.OpWrite},
 	{"stash", "stash create", dc.OpWrite},
 	{"stash", "stash push [ -u ] [ --keep-index ] [ -m <text> ] [ -- :(literal)<file>... ]", dc.OpWrite},
+	// Of what is staged, all of it: beside --staged git takes a path for the
+	// files it cleans up and not for what it saves.
+	{"stash", "stash push --staged -m <text>", dc.OpWrite},
 	{"stash", "stash apply [ --index ] <oid>", dc.OpWrite},
 	{"stash", "stash { pop | drop } <stash-entry>", dc.OpWrite},
+	// Every entry at once, for every worktree. The line names the newest entry
+	// the host saw, and git deletes nothing when another one is on top by then.
+	// Asking first and keeping a copy are the host's to do: the line says
+	// nothing about either. Without --no-deref git deletes the branch behind a
+	// refs/stash that is a symbolic ref.
+	{"stash clear", "update-ref --no-deref -d refs/stash <existing-oid>", dc.OpDelete},
+	// Puts a saved entry on the list and changes no other. Git takes a merge or
+	// an annotated tag for an entry as well, and an id does not say which it is:
+	// a host names only commits it finds in its own copy.
+	{"stash store", "stash store -m <text> <oid>", dc.OpWrite},
 	{"bisect reset", "bisect reset", dc.OpWrite},
 	{"mailbox action", "am { --abort | --continue | --skip }", dc.OpWrite},
 
@@ -161,6 +177,18 @@ const (
 	// HostPathTree is a saved tree a checkout is reset to, not a path. The
 	// files that would change are asked about.
 	HostPathTree
+	// HostPathMovedWorktree is a linked worktree that is moved.
+	HostPathMovedWorktree
+	// HostPathMoveTarget is where it is moved to. Nothing may be there yet.
+	HostPathMoveTarget
+	// HostPathRepairedWorktree is a worktree's folder whose record is repaired.
+	HostPathRepairedWorktree
+	// HostPathRepairRoot is the folder a repair without a path runs in, which
+	// git repairs then.
+	HostPathRepairRoot
+	// HostPathRecordedWorktrees is the repository itself, for the worktrees a
+	// repair rewrites without being given them.
+	HostPathRecordedWorktrees
 )
 
 // HostPath is a path a host command names.
@@ -208,6 +236,12 @@ func (g CommandGate) EvaluateHostCommand(command string, argv []string, task *dc
 	}
 	if shape == treeRestoreShape {
 		paths = append(paths, HostPath{Path: argv[len(argv)-1], Op: dc.OpWrite, Role: HostPathTree})
+	}
+	if shape == worktreeRepairShape {
+		if len(paths) == 0 {
+			paths = append(paths, HostPath{Path: g.Root, Op: dc.OpWrite, Role: HostPathRepairRoot})
+		}
+		paths = append(paths, HostPath{Path: g.Root, Op: dc.OpWrite, Role: HostPathRecordedWorktrees})
 	}
 	// Every path is judged, and a hard refusal outranks a soft one that came
 	// first, so a credential late in a long line is reported as itself.
@@ -290,9 +324,11 @@ type hostSlot struct {
 
 // hostSlots checks each value itself. A host sends values it has already
 // checked, and this does not rely on that: every kind that stands where git
-// could read an option refuses a leading dash.
+// could read an option refuses a leading dash. An existing-oid is not all zeros,
+// which git reads as no id: a delete with it asks nothing about the ref.
 var hostSlots = map[string]hostSlot{
 	"oid":                {valid: isObjectID},
+	"existing-oid":       {valid: func(s string) bool { return isObjectID(s) && strings.Trim(s, "0") != "" }},
 	"rev":                {valid: func(s string) bool { return isObjectID(s) || isRefName(s) }},
 	"branch":             {valid: isRefName},
 	"unprotected-branch": {valid: isUnprotectedBranch},
@@ -312,6 +348,9 @@ var hostSlots = map[string]hostSlot{
 	"directory":          {valid: isPathOperand, path: true, role: HostPathDirectory},
 	"new-worktree":       {valid: isWorktreePath, path: true, role: HostPathNewWorktree},
 	"worktree":           {valid: isWorktreePath, path: true, role: HostPathWorktree},
+	"moved-worktree":     {valid: isWorktreePath, path: true, role: HostPathMovedWorktree},
+	"move-target":        {valid: isWorktreePath, path: true, role: HostPathMoveTarget},
+	"repaired-worktree":  {valid: isWorktreePath, path: true, role: HostPathRepairedWorktree},
 }
 
 var (

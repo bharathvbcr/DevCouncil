@@ -2189,6 +2189,7 @@ impl Resolver {
         let mut explicit_jsts_annotations: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut jsts_call_assigned_keys: Vec<String> = Vec::new();
+        let calls = CallIndex::new(&ext.calls);
         for reference in &ext.references {
             let Some(raw_receiver) = &reference.assigned_to else {
                 continue;
@@ -2263,14 +2264,14 @@ impl Resolver {
                 if let Some(field) = receiver.strip_prefix("self.") {
                     match field.strip_suffix(devmap_extract::model::PYTHON_FIELD_TYPE_SLOT) {
                         Some(field) => self.record_python_field_annotation(ext, reference, field),
-                        None => self.record_python_field_initializer(ext, reference, field),
+                        None => self.record_python_field_initializer(ext, &calls, reference, field),
                     }
                     continue;
                 }
             }
             if family == LangFamily::JsTs {
                 if let Some(field) = receiver.strip_prefix("this.") {
-                    self.record_jsts_field_initializer(ext, reference, field);
+                    self.record_jsts_field_initializer(ext, &calls, reference, field);
                     let scope = reference.enclosing_symbol.as_deref();
                     let owner_scope = scope
                         .and_then(|s| self.jsts_enclosing_or_self_class(&ext.file_path, s))
@@ -2365,7 +2366,7 @@ impl Resolver {
             {
                 if let (Some(scope), Some(shape)) = (
                     reference.enclosing_symbol.as_deref(),
-                    reference.initializer_shape(&ext.calls),
+                    reference.initializer_shape(&calls),
                 ) {
                     self.field_initializers
                         .entry(format!("{}:{}:{}", ext.file_path, scope, receiver))
@@ -2541,7 +2542,7 @@ impl Resolver {
                     .receiver_expr
                     .clone()
                     .or_else(|| {
-                        reference.initializer_shape(&ext.calls).and_then(|shape| {
+                        reference.initializer_shape(&calls).and_then(|shape| {
                             shape
                                 .rsplit_once('.')
                                 .map(|(qualifier, _)| qualifier.to_string())

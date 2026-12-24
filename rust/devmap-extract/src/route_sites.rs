@@ -370,9 +370,9 @@ mod withheld_url_tests {
         assert_eq!(secret.source_bytes, raw.source_bytes);
         for row in &secret.rows {
             if row.unreadable_count > 0 {
-                assert_eq!(row.url, "", "{row:?}");
+                assert_eq!(row.url, "", "line {}", row.line);
             } else {
-                assert_eq!(row.url, WITHHELD_LITERAL_VALUE, "{row:?}");
+                assert_eq!(row.url, WITHHELD_LITERAL_VALUE, "line {}", row.line);
                 assert!(site_url_is_withheld(&row.url));
             }
         }

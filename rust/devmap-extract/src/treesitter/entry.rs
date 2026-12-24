@@ -188,7 +188,7 @@ pub(crate) fn grammar_for(lang: &str) -> Option<(&'static str, Language)> {
 /// [`linked_grammar_keys_cover_every_grammar_for_arm`]. Hosts compare
 /// [`linked_grammar_count`] against a vendored expectation; the count is
 /// derived from this list rather than asserted, so it cannot silently drift.
-pub(super) const GRAMMAR_LANGUAGE_KEYS: &[&str] = &[
+pub(crate) const GRAMMAR_LANGUAGE_KEYS: &[&str] = &[
     "python",
     "javascript",
     "typescript",
@@ -266,7 +266,7 @@ pub fn extract_treesitter(path: &str, lang: &str, source: &str) -> Extraction {
 /// two, and in the grammar-load case exactly what a tree-sitter ABI regression
 /// would look like while the build stayed green.
 pub(super) enum ParseAttempt {
-    Parsed(tree_sitter::Tree),
+    Parsed(crate::syntax::Tree),
     /// The parser exceeded its budget and was cancelled.
     Budget(std::time::Duration),
     /// `set_language` refused a grammar that *is* linked.
@@ -290,7 +290,14 @@ pub(super) enum ParseAttempt {
 /// `parse` on it would *resume* that state instead of starting on the new
 /// text. The probes reuse one parser per thread, so a cancel resets it here
 /// rather than relying on every caller to.
-pub(crate) use dc_parse_repair::parse_until;
+pub(crate) fn parse_until(
+    parser: &mut Parser,
+    source: &str,
+    deadline: std::time::Instant,
+) -> (Option<Tree>, bool) {
+    let (tree, cancelled) = dc_parse_repair::parse_until(parser, source, deadline);
+    (tree.map(Tree::new), cancelled)
+}
 
 /// Parse an in-memory fragment — a macro body, a macro's expansion — against
 /// the deadline of the file whose walk asked for it.
@@ -302,7 +309,7 @@ pub(crate) use dc_parse_repair::parse_until;
 /// the probe never read. Outside an armed extraction (a unit test calling a
 /// helper directly) it is held to [`DEFAULT_PARSE_BUDGET`] from now, never to
 /// nothing.
-pub(super) fn parse_probe(parser: &mut Parser, text: &str) -> Option<tree_sitter::Tree> {
+pub(super) fn parse_probe(parser: &mut Parser, text: &str) -> Option<crate::syntax::Tree> {
     #[cfg(test)]
     PROBE_START_HOOK.with(|hook| {
         if let Some(start) = hook.take() {
@@ -846,7 +853,7 @@ pub(super) fn extract_treesitter_before_deadline(
         // merging embedded scripts (which may re-enter extraction on this thread).
         drop(parser_lease);
         if let ParseAttempt::Parsed(tree) = attempt {
-            return crate::parent_index::with_index(&tree, deadline, || {
+            return {
                 // The budget covers parse *and* walk *and* everything after it.
                 // Measured: a 4,000-byte C++ file of 2,000 nested braces parses
                 // in 3 ms and then spends 199 s in the walk, so bounding the
@@ -926,8 +933,8 @@ pub(super) fn extract_treesitter_before_deadline(
                 let mut site_nodes: HashMap<
                     (usize, usize),
                     Node<'_>,
-                    crate::parent_index::NodeIdBuildHasher,
-                > = HashMap::with_hasher(crate::parent_index::NodeIdBuildHasher::default());
+                    crate::syntax::NodeIdBuildHasher,
+                > = HashMap::with_hasher(crate::syntax::NodeIdBuildHasher::default());
                 let walk_completed = walk_tree(
                     root,
                     source,
@@ -1351,8 +1358,9 @@ pub(super) fn extract_treesitter_before_deadline(
                 // The walk emits symbols from more than thirty grammar-specific
                 // branches; hashing in each is thirty chances to add a grammar
                 // later and silently omit its signatures.
-                crate::clonesig::stamp_signatures(&mut symbols, root, source);
-                let clone_blocks = crate::clonesig::extract_clone_blocks(&symbols, root, source);
+                let mut bodies = crate::clonesig::BodySignatures::new(root, source);
+                crate::clonesig::stamp_signatures(&mut symbols, &mut bodies);
+                let clone_blocks = crate::clonesig::extract_clone_blocks(&symbols, &mut bodies);
                 crate::clonesig::stamp_declaration_hashes(&mut symbols, root, source);
                 crate::returns::stamp_return_types(&mut symbols, root, source);
 
@@ -1752,7 +1760,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     }
                 });
                 extraction
-            });
+            };
         }
     }
 
@@ -1782,7 +1790,7 @@ pub(super) fn extract_treesitter_before_deadline(
 /// place to be warned about.
 pub(super) fn push_children<'tree>(
     node: Node<'tree>,
-    cursor: &mut tree_sitter::TreeCursor<'tree>,
+    cursor: &mut crate::syntax::TreeCursor<'tree>,
     worklist: &mut Vec<Node<'tree>>,
 ) {
     cursor.reset(node);
@@ -1802,7 +1810,7 @@ pub(super) fn push_children<'tree>(
 /// order — which several walks depend on for deterministic output (R4).
 pub(super) fn push_children_reversed<'tree>(
     node: Node<'tree>,
-    cursor: &mut tree_sitter::TreeCursor<'tree>,
+    cursor: &mut crate::syntax::TreeCursor<'tree>,
     worklist: &mut Vec<Node<'tree>>,
 ) {
     let mark = worklist.len();
@@ -1813,7 +1821,7 @@ pub(super) fn push_children_reversed<'tree>(
 /// [`push_children`] over named children only.
 pub(crate) fn push_named_children<'tree>(
     node: Node<'tree>,
-    cursor: &mut tree_sitter::TreeCursor<'tree>,
+    cursor: &mut crate::syntax::TreeCursor<'tree>,
     worklist: &mut Vec<Node<'tree>>,
 ) {
     cursor.reset(node);

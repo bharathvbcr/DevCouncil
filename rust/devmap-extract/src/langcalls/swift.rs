@@ -32,7 +32,7 @@
 //! one per-file diagnostic, because the file stays `Clean` and would otherwise
 //! carry no trace of it.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
 use crate::treesitter::{
@@ -708,7 +708,7 @@ mod tests {
         parser
             .set_language(&tree_sitter_swift::LANGUAGE.into())
             .expect("swift grammar");
-        let tree = parser.parse(source, None).expect("parse");
+        let tree = crate::syntax::Tree::new(parser.parse(source, None).expect("parse"));
         let mut calls = Vec::new();
         let mut references = Vec::new();
         let mut stack = vec![tree.root_node()];
@@ -799,7 +799,7 @@ mod tests {
         parser
             .set_language(&tree_sitter_swift::LANGUAGE.into())
             .expect("swift grammar");
-        let tree = parser.parse(source, None).expect("parse");
+        let tree = crate::syntax::Tree::new(parser.parse(source, None).expect("parse"));
         let mut calls = Vec::new();
         let mut references = Vec::new();
         let mut stack = vec![tree.root_node()];

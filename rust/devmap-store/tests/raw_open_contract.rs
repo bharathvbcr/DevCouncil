@@ -191,6 +191,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         1,
         "the resolution cache's binding file",
     ),
+    (
+        "source_identities.rs::read_sidecar",
+        1,
+        "the .source-identities file",
+    ),
 ];
 
 fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {

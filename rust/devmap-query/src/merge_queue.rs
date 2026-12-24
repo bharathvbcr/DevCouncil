@@ -3576,4 +3576,56 @@ pub fn handle(v: i32) -> i32 {
             }
         }
     }
+
+    // `git merge-tree` must see every pair: these two branches change no common
+    // path, yet one renames the directory the other adds a file to.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn native_git_merge_tree_reports_a_directory_rename_conflict_between_disjoint_paths() {
+        let repo = scratch_path("merge-tree-directory-rename");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("foo")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 0 }\n").unwrap();
+        std::fs::write(repo.join("foo/a.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(repo.join("foo/b.txt"), "four\nfive\nsix\n").unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/lib.rs"]);
+
+        run_git_ok(&repo, &["checkout", "-b", "br-rename"]);
+        run_git_ok(&repo, &["mv", "foo", "bar"]);
+        run_git_ok(&repo, &["commit", "-m", "rename foo to bar"]);
+
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "br-add"]);
+        std::fs::write(repo.join("foo/new.txt"), "new\n").unwrap();
+        run_git_ok(&repo, &["add", "foo/new.txt"]);
+        run_git_ok(&repo, &["commit", "-m", "add foo/new.txt"]);
+        run_git_ok(&repo, &["checkout", "main"]);
+
+        let store = Store::open(&db_path).expect("open store");
+        let report = plan_merge_queue(
+            &repo,
+            &store,
+            &["br-rename".to_string(), "br-add".to_string()],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                include_merge_tree: true,
+                ..Default::default()
+            },
+        )
+        .expect("plan_merge_queue");
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_eq!(report.status, "conflicts", "report={report:?}");
+        assert!(
+            report
+                .conflict_matrix
+                .iter()
+                .any(|e| e.git_merge_tree_conflict),
+            "expected the directory-rename conflict: {:?}",
+            report.conflict_matrix
+        );
+    }
 }

@@ -1008,6 +1008,10 @@ pub const SWIFT_PROPERTY_REQUIREMENT: &str = "property requirement";
 /// synthesis are not flagged as dead.
 pub const RUST_DERIVED_FIELD: &str = "rust derived field";
 /// See [`RUST_DERIVED_FIELD`].
+pub const RUST_REPR_C_FIELD: &str = "rust repr(C) field";
+/// See [`RUST_DERIVED_FIELD`].
+pub const RUST_SERDE_FIELD: &str = "rust serde field";
+/// See [`RUST_DERIVED_FIELD`].
 pub const GO_TAGGED_FIELD: &str = "go tagged field";
 /// See [`RUST_DERIVED_FIELD`].
 pub const GO_EMBEDDED_FIELD: &str = "go embedded field";
@@ -1689,19 +1693,14 @@ impl ExtractedReference {
     /// is a `scoped_identifier` whose receiver lives on the mirrored
     /// `ExtractedCall` — so the call whose span contains this reference is
     /// consulted for it.
-    pub fn initializer_shape(&self, calls: &[ExtractedCall]) -> Option<String> {
+    pub fn initializer_shape(&self, calls: &CallIndex<'_>) -> Option<String> {
         match self.kind {
             ReferenceKind::Constructor => Some(format!("{}{{..}}", self.name)),
             ReferenceKind::Call => {
-                let receiver = self.receiver_expr.as_deref().or_else(|| {
-                    calls.iter().find_map(|call| {
-                        (call.callee_name == self.name
-                            && call.span.start_byte <= self.span.start_byte
-                            && call.span.end_byte >= self.span.end_byte)
-                            .then_some(call.receiver_expr.as_deref())
-                            .flatten()
-                    })
-                });
+                let receiver = self
+                    .receiver_expr
+                    .as_deref()
+                    .or_else(|| calls.receiver_of(self));
                 Some(match receiver {
                     // The module keyword, stored with a trailing `::` so it is
                     // not the value `self`. `self::new` stays a path, not
@@ -1714,6 +1713,166 @@ impl ExtractedReference {
             }
             _ => None,
         }
+    }
+}
+
+/// One file's calls, found by callee and position.
+///
+/// An initializer's reference is asked which call it begins. Looking through
+/// the file's calls for each one costs the square of a long run of
+/// `self.x = X()`, so they are sorted once, when the first is asked for.
+pub struct CallIndex<'a> {
+    calls: &'a [ExtractedCall],
+    by_callee: std::cell::OnceCell<std::collections::HashMap<&'a str, Vec<CallSlot>>>,
+}
+
+/// One call among those of its callee, which are in order of their starts.
+struct CallSlot {
+    start: usize,
+    end: usize,
+    /// Its place in the file's calls.
+    call: usize,
+    /// The nearest slot before this one that ends after it.
+    outer: Option<usize>,
+}
+
+impl<'a> CallIndex<'a> {
+    pub fn new(calls: &'a [ExtractedCall]) -> Self {
+        Self {
+            calls,
+            by_callee: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn slots(&self, callee: &str) -> &[CallSlot] {
+        let by_callee = self.by_callee.get_or_init(|| {
+            let mut found = std::collections::HashMap::<&str, Vec<CallSlot>>::new();
+            for (at, call) in self.calls.iter().enumerate() {
+                found.entry(&call.callee_name).or_default().push(CallSlot {
+                    start: call.span.start_byte,
+                    end: call.span.end_byte,
+                    call: at,
+                    outer: None,
+                });
+            }
+            for slots in found.values_mut() {
+                slots.sort_by_key(|slot| slot.start);
+                for at in 1..slots.len() {
+                    let mut outer = Some(at - 1);
+                    while let Some(before) = outer.filter(|&o| slots[o].end <= slots[at].end) {
+                        outer = slots[before].outer;
+                    }
+                    slots[at].outer = outer;
+                }
+            }
+            found
+        });
+        by_callee.get(callee).map_or(&[], Vec::as_slice)
+    }
+
+    /// The calls to what `reference` names whose span holds it, in no order.
+    fn around(&self, reference: &ExtractedReference) -> impl Iterator<Item = usize> + '_ {
+        let slots = self.slots(&reference.name);
+        let (start, end) = (reference.span.start_byte, reference.span.end_byte);
+        let mut next = slots
+            .partition_point(|slot| slot.start <= start)
+            .checked_sub(1);
+        std::iter::from_fn(move || loop {
+            let at = next?;
+            let slot = &slots[at];
+            if slot.end >= end {
+                next = at.checked_sub(1);
+                return Some(slot.call);
+            }
+            // Nothing between the two ends later than this one does.
+            next = slot.outer;
+        })
+    }
+
+    /// The receiver written on the call `reference` names, from the first call
+    /// in the file's order that has one.
+    fn receiver_of(&self, reference: &ExtractedReference) -> Option<&'a str> {
+        self.around(reference)
+            .filter(|&at| self.calls[at].receiver_expr.is_some())
+            .min()
+            .and_then(|at| self.calls[at].receiver_expr.as_deref())
+    }
+
+    /// Where the innermost call `reference` names ends.
+    pub fn end_of(&self, reference: &ExtractedReference) -> Option<usize> {
+        self.around(reference)
+            .map(|at| self.calls[at].span.end_byte)
+            .min()
+    }
+}
+
+#[cfg(test)]
+mod call_index_tests {
+    use super::*;
+
+    /// The index answers what a look through every call does, for spans that
+    /// nest, repeat, touch and cross.
+    #[test]
+    fn a_call_index_finds_what_a_look_through_every_call_finds() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % limit as u64) as usize
+        };
+        let mut answered = [0usize; 2];
+        for round in 0..400 {
+            let calls: Vec<ExtractedCall> = (0..below(30))
+                .map(|at| {
+                    let start_byte = below(40);
+                    ExtractedCall {
+                        caller_symbol: None,
+                        callee_name: ["f", "g"][below(2)].to_string(),
+                        receiver_expr: (below(3) > 0).then(|| format!("r{at}")),
+                        receiver_chain: None,
+                        receiver_kind: None,
+                        receiver_dom_type: None,
+                        span: Span {
+                            start_byte,
+                            end_byte: start_byte + below(25),
+                        },
+                    }
+                })
+                .collect();
+            let index = CallIndex::new(&calls);
+            for asked in 0..40 {
+                let start_byte = below(45);
+                let reference = ExtractedReference {
+                    name: ["f", "g", "h"][below(3)].to_string(),
+                    kind: ReferenceKind::Call,
+                    span: Span {
+                        start_byte,
+                        end_byte: start_byte + below(6),
+                    },
+                    enclosing_symbol: None,
+                    assigned_to: None,
+                    receiver_expr: None,
+                    access_mode: None,
+                };
+                let around = || {
+                    calls.iter().filter(|call| {
+                        call.callee_name == reference.name
+                            && call.span.start_byte <= reference.span.start_byte
+                            && call.span.end_byte >= reference.span.end_byte
+                    })
+                };
+                let receiver = around().find_map(|call| call.receiver_expr.as_deref());
+                let end = around().map(|call| call.span.end_byte).min();
+                assert_eq!(
+                    (index.receiver_of(&reference), index.end_of(&reference)),
+                    (receiver, end),
+                    "round {round}, question {asked}: {reference:?} in {calls:?}"
+                );
+                answered[usize::from(end.is_some())] += 1;
+            }
+        }
+        assert!(answered.iter().all(|&count| count > 1_000), "{answered:?}");
     }
 }
 
@@ -2337,6 +2496,9 @@ pub const RUST_MACRO_FACTS_VERSION: u32 = 3;
 /// a visibility prefix cannot turn a module into something else.
 pub fn rust_mod_declaration_name(raw_import: &str) -> Option<&str> {
     let mut rest = raw_import.trim_start();
+    if let Some(after_cfg) = rest.strip_prefix("#[cfg(test)]") {
+        rest = after_cfg.trim_start();
+    }
     if let Some(after_pub) = rest.strip_prefix("pub") {
         let after_pub_trimmed = after_pub.trim_start();
         rest = if after_pub_trimmed.starts_with('(') {
@@ -4072,6 +4234,7 @@ impl Extraction {
     /// allocations immediately.
     pub fn into_liveness_projection(self) -> Self {
         let is_go = self.language == "go";
+        let is_rust = self.language == "rust";
         let is_c_family = matches!(self.language.as_str(), "c" | "cpp" | "objc" | "cuda");
         let symbols = self
             .symbols
@@ -4088,12 +4251,17 @@ impl Extraction {
             .imports
             .into_iter()
             .map(|mut imp| {
-                imp.raw_import = String::new();
+                if !(is_rust
+                    && (imp.raw_import.starts_with("#[cfg(test)] ")
+                        || imp.raw_import.contains("mod ")))
+                {
+                    imp.raw_import = String::new();
+                }
                 imp.path_load = None;
                 imp
             })
             .collect();
-        let exports = if is_c_family {
+        let exports = if is_c_family || is_rust {
             self.exports
         } else {
             Vec::new()

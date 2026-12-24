@@ -7,6 +7,9 @@
 //! Families: codec boundary, wiring consistency, migration/heal, digest
 //! invariance, oversize documents.
 
+#[path = "support/v45_shape.rs"]
+mod v45_shape;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -122,6 +125,7 @@ fn reduce_to_v28(db: &Path) {
         )
         .unwrap();
     }
+    conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
     conn.execute_batch(
         "DROP TABLE IF EXISTS generation_package_deps;
          DROP TABLE IF EXISTS generation_package_members;
