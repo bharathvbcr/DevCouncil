@@ -1789,7 +1789,7 @@ pub(super) fn extract_c_family_call(
     if is_inside_c_attribute(node) {
         return;
     }
-    if node.kind() == "preproc_function_def" {
+    if matches!(node.kind(), "preproc_function_def" | "preproc_def") {
         extract_c_macro_body_calls(lang, node, source, file_symbol_name, calls, references);
         return;
     }
@@ -2269,16 +2269,24 @@ pub(super) fn extract_c_macro_body_calls(
         .replace("\\\n", "\n")
         .replace("##", "");
     let mut found: BTreeSet<(String, Option<String>)> = BTreeSet::new();
-    for probe in [
-        body.clone(),
-        format!("void {C_MACRO_PROBE}() {{\n{body}\n}}\n"),
+    for (probe, require_error_free) in [
+        (body.clone(), false),
+        (format!("void {C_MACRO_PROBE}() {{\n{body}\n}}\n"), false),
+        (format!("void {C_MACRO_PROBE}() {{\n{body};\n}}\n"), true),
     ] {
         let Some(tree) = parse_c_probe(lang, &probe) else {
             continue;
         };
+        if require_error_free && tree.root_node().has_error() {
+            continue;
+        }
         collect_c_probe_calls(tree.root_node(), &probe, &parameters, &mut found);
     }
-    let caller = format!("{file_symbol_name}::{name}");
+    let caller = if node.kind() == "preproc_def" {
+        file_symbol_name.to_string()
+    } else {
+        format!("{file_symbol_name}::{name}")
+    };
     let span = node_span(value);
     for (callee, receiver) in found {
         references.push(ExtractedReference {

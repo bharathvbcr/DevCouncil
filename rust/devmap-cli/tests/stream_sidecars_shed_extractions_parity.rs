@@ -17,8 +17,8 @@
 //! 4. End-to-end `devmap build --full --json` executes
 //!    `ScopedAttributionStreamBuilder`, `GenerationSummarySnapshotBuilder`,
 //!    `stage_delta_resolver_sidecar`, and `StreamedDeltaFileState` without falling
-//!    back to `GenerationSidecars::default()`, populates `delta_resolution_meta`
-//!    and `delta_file_state`, and enables `delta_index_used`
+//!    back to `GenerationSidecars::default()`, populates `delta_resolution_meta`,
+//!    and `delta_file_state` with its dependencies, and enables `delta_index_used`
 //!    on a subsequent 1-file edit.
 
 use std::collections::BTreeMap;
@@ -635,7 +635,7 @@ fn streaming_sidecars_and_staged_pipeline_match_in_memory_and_leave_no_orphans()
         "CLI build generation_scoped_attribution_buckets must match in-memory baseline"
     );
 
-    // Verify delta_resolution_meta and delta_file_state were populated.
+    // Verify delta_resolution_meta and delta_file_state, with its dependencies, were populated.
     {
         let conn = Connection::open(&cli_db).expect("open cli db");
         let meta_rows: i64 = conn
@@ -646,11 +646,19 @@ fn streaming_sidecars_and_staged_pipeline_match_in_memory_and_leave_no_orphans()
         let file_rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM delta_file_state", [], |r| r.get(0))
             .expect("count delta_file_state");
+        let dependencies = Store::open(&cli_db)
+            .expect("open cli store")
+            .delta_dependency_count()
+            .expect("dependencies");
         assert_eq!(meta_rows, 1, "delta_resolution_meta must be persisted");
         assert_eq!(
             file_rows,
             in_mem_extractions.len() as i64,
             "delta_file_state must contain every indexed file"
+        );
+        assert!(
+            dependencies > 0,
+            "streamed delta_file_state must record what each file depends on"
         );
     }
 

@@ -93,6 +93,24 @@ pub union RawWord {
 }
 
 #[test]
+fn a_rust_union_emits_a_struct_symbol_that_parents_its_fields() {
+    let src = "pub union RawWord {\n    pub bits: u64,\n    bytes: [u8; 8],\n}\n";
+    let symbols = extract_file("src/lib.rs", src).symbols;
+    let union = symbols
+        .iter()
+        .find(|s| s.qualified_name == "src/lib.rs::RawWord")
+        .expect("the union itself is a symbol");
+    assert_eq!(union.kind, SymbolKind::Struct);
+    assert!(union.is_exported);
+    let parents: Vec<Option<&str>> = symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Field)
+        .map(|s| s.parent_symbol.as_deref())
+        .collect();
+    assert_eq!(parents, vec![Some("src/lib.rs::RawWord"); 2]);
+}
+
+#[test]
 fn go_multi_name_embedded_and_tagged_fields_are_extracted() {
     let src = r#"package p
 

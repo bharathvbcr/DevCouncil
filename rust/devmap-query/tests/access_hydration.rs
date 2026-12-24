@@ -92,7 +92,7 @@ fn schema_constants_remain_unchanged() {
     // store schema; the pins track the numbers this tree carries.
     assert_eq!(CURRENT_SCHEMA_VERSION, 47);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "148");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "154");
 }
 
 #[test]
@@ -1269,4 +1269,181 @@ fn stacked_graph_queries_filter_a_dirty_file_by_its_edited_access() {
     };
     assert_eq!(accessors(ResolvedAccessMode::Write), ["dirty.py::touch"]);
     assert_eq!(accessors(ResolvedAccessMode::Read), ["clean.py::touch"]);
+}
+
+/// Enough readers to spend the walk's budget must not hide the one writer, and
+/// putting it back must move it between the counts rather than count it twice.
+#[test]
+fn a_writer_hidden_by_the_token_budget_is_listed_and_counted_once() {
+    use devmap_query::access_report::{
+        build_access_report_hydrated, build_writers_report_hydrated,
+    };
+    use devmap_query::Request;
+
+    const READERS: usize = 6;
+    let store = Store::open_in_memory().unwrap();
+    let mut extractions = Vec::new();
+    let mut edges = Vec::new();
+    // Every reader sorts ahead of the writer, so a two-edge budget holds readers.
+    let mut accessor = |path: &str, name: &str, target: &str, mode: Option<AccessMode>| {
+        let symbol = format!("{path}::{name}");
+        let mut ext = extract_file(path, "");
+        ext.references = vec![make_ref("count", &symbol, Some("s"), mode, 1)];
+        extractions.push(ext);
+        edges.push(make_ref_edge(
+            path,
+            target.split("::").next().unwrap(),
+            &symbol,
+            target,
+        ));
+    };
+    for i in 0..READERS {
+        let path = format!("src/a_{i}.rs");
+        accessor(
+            &path,
+            "peek",
+            "src/state.rs::State.count",
+            Some(AccessMode::Read),
+        );
+    }
+    accessor("src/y.rs", "legacy", "src/state.rs::State.count", None);
+    accessor(
+        "src/z.rs",
+        "bump",
+        "src/state.rs::State.count",
+        Some(AccessMode::Write),
+    );
+    // The same spelling on another type: its writer writes nothing here.
+    accessor(
+        "src/other_writer.rs",
+        "bump_other",
+        "src/other.rs::State.count",
+        Some(AccessMode::Write),
+    );
+    let total_edges = edges.len();
+    store
+        .save_generation(
+            &extractions,
+            &ResolutionResult {
+                edges,
+                unresolved: Vec::new(),
+                receiver_types: Default::default(),
+                reexport_chains: Default::default(),
+            },
+            &AnalysisSummary {
+                total_files: extractions.len(),
+                total_edges,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let engine = StoreQueryEngine::new(&store);
+    let target = "src/state.rs::State.count";
+    let request = |token_budget| Request {
+        query: target.to_string(),
+        token_budget,
+        min_confidence: 0.0,
+        max_depth: 2,
+    };
+    let load = |path: &str| engine.latest_extraction_for_path(path);
+    let budgeted = engine.impact(request(50)).unwrap();
+    assert_eq!((budgeted.shown, budgeted.hidden), (2, 6), "{budgeted:?}");
+    assert!(
+        budgeted
+            .items
+            .iter()
+            .all(|e| e.source_symbol != "src/z.rs::bump"),
+        "the fixture must hide the writer: {budgeted:?}"
+    );
+
+    let resp = engine.impact_with_direct_accesses(request(50)).unwrap();
+    assert_eq!(resp.total, budgeted.total);
+    // The access nothing records stays hidden: it was not classified.
+    assert_eq!((resp.shown, resp.hidden), (7, 1), "{resp:?}");
+    assert_eq!(resp.items.len(), 7);
+    assert!(resp.truncated);
+    assert_eq!(resp.honesty.omitted_by_depth.get(&1), Some(&1), "{resp:?}");
+
+    let writers = build_writers_report_hydrated(&resp, None, target, 50, load).unwrap();
+    let named: Vec<_> = writers.writers.iter().map(|w| w.symbol.as_str()).collect();
+    assert_eq!(named, ["src/z.rs::bump"]);
+    assert_eq!((writers.writer_count, writers.total), (1, 1));
+    assert!(
+        writers
+            .walk_incomplete
+            .as_deref()
+            .is_some_and(|why| why.contains("(1 hidden edge(s) were not inspected for writes)")),
+        "{:?}",
+        writers.walk_incomplete
+    );
+
+    let access = build_access_report_hydrated(&resp, None, target, 50, load).unwrap();
+    assert_eq!((access.read_count, access.write_count), (READERS, 1));
+    assert_eq!((access.shown, access.hidden, access.total), (7, 1, 8));
+
+    // A walk the budget held is answered as `impact` answers it.
+    let whole = engine.impact(request(2_000)).unwrap();
+    let same = engine.impact_with_direct_accesses(request(2_000)).unwrap();
+    assert_eq!(
+        serde_json::to_value(&whole.items).unwrap(),
+        serde_json::to_value(&same.items).unwrap()
+    );
+    assert_eq!(whole.hidden, 0);
+}
+
+/// Every hidden edge put back leaves nothing uninspected, and says so.
+#[test]
+fn a_walk_whose_hidden_edges_were_all_direct_accesses_ends_complete() {
+    use devmap_query::Request;
+
+    let store = Store::open_in_memory().unwrap();
+    let mut extractions = Vec::new();
+    let mut edges = Vec::new();
+    for i in 0..4 {
+        let path = format!("src/a_{i}.rs");
+        let symbol = format!("{path}::bump");
+        let mut ext = extract_file(&path, "");
+        ext.references = vec![make_ref(
+            "count",
+            &symbol,
+            Some("s"),
+            Some(AccessMode::Write),
+            1,
+        )];
+        extractions.push(ext);
+        edges.push(make_ref_edge(
+            &path,
+            "src/state.rs",
+            &symbol,
+            "src/state.rs::State.count",
+        ));
+    }
+    store
+        .save_generation(
+            &extractions,
+            &ResolutionResult {
+                edges,
+                unresolved: Vec::new(),
+                receiver_types: Default::default(),
+                reexport_chains: Default::default(),
+            },
+            &AnalysisSummary {
+                total_files: 4,
+                total_edges: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let resp = StoreQueryEngine::new(&store)
+        .impact_with_direct_accesses(Request {
+            query: "src/state.rs::State.count".to_string(),
+            token_budget: 25,
+            min_confidence: 0.0,
+            max_depth: 1,
+        })
+        .unwrap();
+    assert_eq!((resp.shown, resp.hidden, resp.total), (4, 0, 4), "{resp:?}");
+    assert!(!resp.truncated, "{resp:?}");
+    assert!(resp.honesty.omitted_by_depth.is_empty(), "{resp:?}");
 }

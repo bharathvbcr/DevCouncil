@@ -4180,6 +4180,88 @@ fn persisted_delta_sidecars_multi_language_incremental_build_matches_cold_rebuil
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A Go body edit that changes the file's length shifts every later function's
+/// byte span. That is not a change of the package's surface: the build keeps the
+/// delta path, and calls inside the shifted generic function and method (whose
+/// type parameters are found by position) resolve as a cold build resolves them.
+#[test]
+fn a_length_changing_go_body_edit_uses_delta_state_and_matches_a_cold_build() {
+    let root = scratch("delta-go-length");
+    let pkg = root.join("pkg");
+    let cmd = root.join("cmd");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::create_dir_all(&cmd).unwrap();
+    std::fs::write(root.join("go.mod"), "module example.com/shift\n\ngo 1.22\n").unwrap();
+    let box_go = |compute: &str, pick: &str| {
+        format!(
+            "package pkg\n\n\
+             type Tick struct{{}}\n\n\
+             func (t Tick) Fire() int {{ return 1 }}\n\n\
+             func (t Tick) Stop() int {{ return 0 }}\n\n\
+             func Compute(x int) int {{\n{compute}}}\n\n\
+             type Box[T any] struct {{ item T }}\n\n\
+             func (b *Box[T]) Get() T {{ return b.item }}\n\n\
+             func Pick[T any](b *Box[T]) T {{ {pick}return b.Get() }}\n"
+        )
+    };
+    std::fs::write(pkg.join("box.go"), box_go("\treturn x + 1\n", "")).unwrap();
+    std::fs::write(
+        cmd.join("main.go"),
+        "package main\n\nimport \"example.com/shift/pkg\"\n\n\
+         func main() {\n\tb := &pkg.Box[pkg.Tick]{}\n\tpkg.Pick(b).Fire()\n\tb.Get().Fire()\n}\n",
+    )
+    .unwrap();
+    // Enough untouched files that one edit is not most of the corpus.
+    for i in 0..4 {
+        std::fs::write(
+            pkg.join(format!("filler{i}.go")),
+            format!("package pkg\n\nfunc Filler{i}() int {{ return {i} }}\n"),
+        )
+        .unwrap();
+    }
+    build_json(&root);
+
+    // The declaring file: an earlier function grows, the generic ones shift, and
+    // the shifted generic function gains a call.
+    std::fs::write(
+        pkg.join("box.go"),
+        box_go(
+            "\ttotal := x\n\ttotal += 41\n\treturn total + Filler1()\n",
+            "_ = Compute(2); ",
+        ),
+    )
+    .unwrap();
+    let inc1 = build_json(&root);
+    assert_eq!(
+        inc1["delta_index_used"].as_bool(),
+        Some(true),
+        "a body edit of any length must keep the delta path: {inc1}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-go-length-inc1");
+
+    // The calling file, on top of the delta-updated state.
+    std::fs::write(
+        cmd.join("main.go"),
+        "package main\n\nimport \"example.com/shift/pkg\"\n\n\
+         func main() {\n\tb := &pkg.Box[pkg.Tick]{}\n\t_ = pkg.Compute(12345)\n\tpkg.Pick(b).Stop()\n\tb.Get().Fire()\n}\n",
+    )
+    .unwrap();
+    let inc2 = build_json(&root);
+    assert_eq!(
+        inc2["delta_index_used"].as_bool(),
+        Some(true),
+        "a chained body edit must keep the delta path: {inc2}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-go-length-inc2");
+    let edges = format!("{:?}", graph(&root));
+    assert!(
+        edges.contains("Tick.Stop") && edges.contains("Tick.Fire"),
+        "the generic calls must resolve at all: {edges}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// SQLite delta reuse metadata must be invalidated whenever the extraction
 /// schema version or stored generation payload identity changes, while
 /// compatible schema versions continue reusing cached state without a

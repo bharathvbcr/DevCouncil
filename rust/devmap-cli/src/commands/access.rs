@@ -107,7 +107,7 @@ pub(crate) fn compute_access(
         min_confidence: 0.0,
         max_depth: depth,
     };
-    let resp = engine.impact(req)?;
+    let resp = engine.impact_with_direct_accesses(req)?;
     build_access_report_hydrated(&resp, None, target, limit, |path| {
         engine.latest_extraction_for_path(path)
     })
@@ -128,7 +128,7 @@ pub(crate) fn compute_writers(
         min_confidence: 0.0,
         max_depth: depth,
     };
-    let resp = engine.impact(req)?;
+    let resp = engine.impact_with_direct_accesses(req)?;
     build_writers_report_hydrated(&resp, None, target, limit, |path| {
         engine.latest_extraction_for_path(path)
     })

@@ -885,6 +885,7 @@ fn diff_check_source(
     // A range that changed no eligible source file cannot have caused a route
     // mismatch, so it reports none rather than every pre-existing one.
     if !cancelled && !changed_eligible_paths.is_empty() {
+        let degraded_before = degraded.len();
         run_route_shape_checks(
             source,
             root,
@@ -893,6 +894,13 @@ fn diff_check_source(
             &mut findings,
             &mut degraded,
         )?;
+        // The route phase records whatever it left out as a degraded row. One
+        // left incomplete while the caller had cancelled was cancelled, as the
+        // changed-file loop reports; one that finished is not made incomplete
+        // by a late cancel.
+        if degraded.len() > degraded_before && options.cancel.is_cancelled() {
+            cancelled = true;
+        }
     }
 
     findings.sort_by(|a, b| {
@@ -1428,6 +1436,54 @@ mod tests {
             .iter()
             .filter(|f| f.kind == DiffCheckFindingKind::ApiShapeMismatch)
             .collect()
+    }
+
+    /// Cancellation the route phase observes (here, while it loads the graph,
+    /// after every changed file was analysed) leaves the report incomplete and
+    /// must say it was cancelled, as the changed-file loop does.
+    #[test]
+    fn cancellation_in_the_route_phase_marks_the_report_cancelled() {
+        let (repo, _) = init_repo();
+        let base_sha = write_and_commit(
+            &repo,
+            &[
+                ("server.ts", &route_server("meFull")),
+                ("handlers.ts", ROUTE_HANDLERS),
+                ("web/app.ts", ROUTE_CLIENT),
+            ],
+            "base",
+        );
+        let server_head = route_server("meShort");
+        let head_sha = write_and_commit(&repo, &[("server.ts", &server_head)], "rebind");
+        let store = build_store(
+            &repo,
+            &[
+                ("server.ts", &server_head),
+                ("handlers.ts", ROUTE_HANDLERS),
+                ("web/app.ts", ROUTE_CLIENT),
+            ],
+            &head_sha,
+        );
+
+        // The changed-file loop reads the flag without `check`, so the first
+        // `check` is the route phase's graph load: trip the flag there.
+        let flag = Cancel::new();
+        let trip = flag.clone();
+        let options = DiffCheckOptions {
+            cancel: flag.with_check_probe(move || trip.cancel()),
+            ..DiffCheckOptions::default()
+        };
+        let report = diff_check_store(&store, &repo, &base_sha, &options).unwrap();
+        assert_eq!(report.files_checked, report.files_total, "{report:?}");
+        assert!(!report.complete, "{report:?}");
+        assert!(report.cancelled, "{report:?}");
+        assert!(
+            report.degraded.iter().any(|d| d.code == "cancelled"),
+            "{report:?}"
+        );
+        assert!(api_shape_findings(&report).is_empty(), "{report:?}");
+
+        let _ = fs::remove_dir_all(&repo);
     }
 
     /// A range that changes only prose cannot have caused a route mismatch

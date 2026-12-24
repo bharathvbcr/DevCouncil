@@ -71,6 +71,7 @@ pub(crate) use self::calls::*;
 
 mod rust_use;
 pub(crate) use self::rust_use::*;
+pub(crate) use rust_use::rust_attribute_is_cfg_test;
 
 mod references;
 pub(crate) use self::references::*;

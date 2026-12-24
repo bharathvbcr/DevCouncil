@@ -1504,6 +1504,28 @@ pub(super) fn extract_node(
                         access_mode: None,
                     });
                 }
+                for (field_name, receiver_expr) in rust_macro_field_reads(node, source) {
+                    references.push(ExtractedReference {
+                        name: field_name,
+                        kind: ReferenceKind::Name,
+                        span: span.clone(),
+                        enclosing_symbol: caller.clone(),
+                        assigned_to: None,
+                        receiver_expr: Some(receiver_expr),
+                        access_mode: None,
+                    });
+                }
+                for capture_name in rust_format_string_captures(node, source) {
+                    references.push(ExtractedReference {
+                        name: capture_name,
+                        kind: ReferenceKind::Name,
+                        span: span.clone(),
+                        enclosing_symbol: caller.clone(),
+                        assigned_to: None,
+                        receiver_expr: None,
+                        access_mode: None,
+                    });
+                }
                 for (callee_name, receiver_expr) in rust_macro_calls(node, source, file_symbol_name)
                     .into_iter()
                     .map(|(callee_name, receiver_expr)| {
@@ -1685,6 +1707,38 @@ pub(super) fn extract_node(
             }
             "attribute_item" => {
                 rust_attribute_callback_refs(node, source, file_symbol_name, references);
+            }
+            "struct_pattern" => {
+                if let Some(type_node) = node.child_by_field_name("type") {
+                    let type_path = get_node_text(type_node, source);
+                    if !type_path.is_empty() {
+                        let caller = enclosing_callable_qualified(node, source, file_symbol_name);
+                        let mut pat_cursor = node.walk();
+                        for child in node.named_children(&mut pat_cursor) {
+                            let field_node = match child.kind() {
+                                "shorthand_field_identifier" => Some(child),
+                                "field_pattern" => child.child_by_field_name("name"),
+                                _ => None,
+                            };
+                            if let Some(field_node) = field_node {
+                                let field_name = get_node_text(field_node, source);
+                                if is_user_ident(&field_name) && field_name != "_" {
+                                    references.push(ExtractedReference {
+                                        name: field_name,
+                                        kind: ReferenceKind::Name,
+                                        span: node_span(field_node),
+                                        enclosing_symbol: caller.clone(),
+                                        assigned_to: None,
+                                        receiver_expr: Some(type_path.clone()),
+                                        // The resolver tells a pattern from a
+                                        // `Type::name` expression by this.
+                                        access_mode: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
             }
             "call_expression" => {
                 if let Some(f) = node.child_by_field_name("function") {

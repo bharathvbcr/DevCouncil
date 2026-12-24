@@ -1023,6 +1023,10 @@ impl LaneLru {
     /// Look up `key` and validate it against `LaneFileStamp` (`stack_lease.json`,
     /// `base.sqlite`, `delta.sqlite`, `delta.sqlite-wal`) and SQLite's
     /// `PRAGMA data_version` on both `base.sqlite` and `delta.sqlite`.
+    ///
+    /// A lane a panic poisoned is evicted too: it would fail every call that
+    /// needs the poisoned lock, and a hit refreshes `last_used`, so the idle
+    /// sweep would never retire a lane that keeps being asked.
     pub fn get_verified(&mut self, key: &Path) -> LaneCacheLookup {
         let Some(pos) = self.entries.iter().position(|entry| entry.key == key) else {
             return LaneCacheLookup::Miss;
@@ -1032,6 +1036,9 @@ impl LaneLru {
             LaneFileStamp::capture(key) == Some(entry.file_stamp)
                 && entry.stacked.base_store().data_version().ok() == Some(entry.base_data_version)
                 && entry.stacked.delta_data_version().ok() == Some(entry.delta_data_version)
+                // The data-version reads above catch a poisoned connection; the
+                // derived-cache mutexes are only seen by asking.
+                && !entry.stacked.is_poisoned()
         };
         if !valid {
             let removed = self.entries.remove(pos);
@@ -1212,11 +1219,29 @@ pub fn is_lane_evictable_error(error: &anyhow::Error) -> bool {
     {
         return true;
     }
+    if is_lane_mutex_poisoned(error) {
+        return true;
+    }
     error.chain().any(|cause| {
         let text = cause.to_string();
         text.contains("stack lease")
             || text.contains("was replaced or modified after it was admitted")
             || text.contains("devmap seed --stacked")
+    })
+}
+
+/// Whether `error` is a stacked lane refusing to continue because a panic
+/// poisoned one of its derived-cache mutexes (`merged_edges`,
+/// `merged_dead_analysis`).
+///
+/// The poison belongs to that in-memory `StackedStore`, not to any file, so a
+/// freshly opened lane is healthy. Deliberately narrower than "any poisoned
+/// mutex": a poisoned plain store says `store mutex poisoned` and has its own
+/// recovery, which reopens the store rather than the lane.
+pub fn is_lane_mutex_poisoned(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let text = cause.to_string();
+        text.contains("StackedStore") && text.contains("mutex poisoned")
     })
 }
 
@@ -1545,7 +1570,7 @@ pub fn infer_root_from_store(store_path: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         CacheLookup, Clock, DamageKind, DamageMemory, DamageStamp, IdleSweeper, StoreFileIdentity,
         StoreLru, StoreOrigin, DAMAGE_MEMORY_CAP, DAMAGE_MEMORY_TTL, STORE_IDLE_TTL,
@@ -2055,7 +2080,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn setup_stacked_lane_fixture(tag: &str) -> (PathBuf, PathBuf) {
+    /// `(scratch root, lane worktree)`: a one-file anchor repository with a
+    /// built store and a provisioned stacked lane beside it.
+    pub(crate) fn setup_stacked_lane_fixture(tag: &str) -> (PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!(
             "devmap-lane-cache-{tag}-{}-{}",
             std::process::id(),
@@ -2277,6 +2304,80 @@ mod tests {
             path: PathBuf::from("/tmp/delta.sqlite"),
         });
         assert!(!super::is_lane_evictable_error(&busy_err));
+
+        // A lane whose derived-cache mutex a panic poisoned: the messages
+        // `StackedStore` reports, bare and under a caller's context.
+        for text in [
+            "StackedStore merged_edges mutex poisoned",
+            "StackedStore merged_dead_analysis mutex poisoned",
+        ] {
+            let bare = anyhow::anyhow!(text);
+            assert!(super::is_lane_mutex_poisoned(&bare), "{text}");
+            assert!(super::is_lane_evictable_error(&bare), "{text}");
+            let wrapped = anyhow::anyhow!(text).context("answering devmap_impact");
+            assert!(super::is_lane_mutex_poisoned(&wrapped), "{text}");
+            assert!(super::is_lane_evictable_error(&wrapped), "{text}");
+        }
+        // A plain store's poison is the store's to recover, not the lane's.
+        let store_poison =
+            anyhow::anyhow!("store mutex poisoned — refusing to continue (fail-closed)");
+        assert!(!super::is_lane_mutex_poisoned(&store_poison));
+        assert!(!super::is_lane_evictable_error(&store_poison));
+    }
+
+    /// A panic that unwound while a cached lane held its merged-edge lock
+    /// leaves that lane failing every edge query. The file stamp and both
+    /// data versions are unchanged, so only the poison check can retire it.
+    #[test]
+    fn lane_cache_evicts_a_poisoned_lane_and_reopens_a_healthy_one() {
+        let (root, lane) = setup_stacked_lane_fixture("poison");
+        std::fs::write(
+            lane.join("src/app.rs"),
+            "pub fn alpha() -> usize { 2 }\npub fn gamma() -> usize { alpha() }\n",
+        )
+        .unwrap();
+        {
+            let mut writer = devmap_query::stacked::StackedStore::open(&lane).unwrap();
+            writer.sync_worktree().unwrap();
+        }
+        let cache = super::LaneCache::new();
+        let key = super::canonicalize_path(&lane);
+
+        let first = cache.open_for_call(&lane).unwrap().expect("leased lane");
+        let cancel = devmap_query::Cancel::new();
+        assert!(first.generation_edges_with_id(&cancel).is_ok());
+        assert!(!first.is_poisoned());
+
+        first.poison_merged_edges_for_test();
+        assert!(first.is_poisoned());
+        let error = first
+            .generation_edges_with_id(&cancel)
+            .expect_err("a poisoned lane refuses edge queries");
+        assert!(super::is_lane_mutex_poisoned(&error), "{error:#}");
+
+        // The LRU reports the entry evicted, once, and then holds nothing.
+        {
+            let mut lru = crate::lock_recover(&cache.lru);
+            assert!(matches!(
+                lru.get_verified(&key),
+                super::LaneCacheLookup::Evicted(_)
+            ));
+            assert!(matches!(
+                lru.get_verified(&key),
+                super::LaneCacheLookup::Miss
+            ));
+        }
+
+        // The next call opens a fresh lane that answers.
+        let second = cache.open_for_call(&lane).unwrap().expect("leased lane");
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(!second.is_poisoned());
+        assert!(second.generation_edges_with_id(&cancel).is_ok());
+        let third = cache.open_for_call(&lane).unwrap().expect("leased lane");
+        assert!(Arc::ptr_eq(&second, &third), "a healthy lane stays cached");
+
+        drop((first, second, third, cache));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

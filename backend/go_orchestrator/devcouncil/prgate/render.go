@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 )
@@ -74,6 +76,15 @@ func EscapeMarkdownPath(p string) string {
 		return "-"
 	}
 	return "`" + sanitizeCodeSpanInner(p, true) + "`"
+}
+
+// escapeMarkdownDir is EscapeMarkdownPath for a directory, where "." is the
+// repository root.
+func escapeMarkdownDir(p string) string {
+	if p == "." {
+		return "`.`"
+	}
+	return EscapeMarkdownPath(p)
 }
 
 // EscapeMarkdownLocation renders an optional path and line number inside a
@@ -157,10 +168,7 @@ func RenderMarkdown(r Report) string {
 		}
 		for i := 0; i < limit; i++ {
 			s := r.Blast.AffectedSubsystems[i]
-			subLabel := EscapeMarkdownPath(s.Subsystem)
-			if s.Subsystem == "." {
-				subLabel = "`.`"
-			}
+			subLabel := escapeMarkdownDir(s.Subsystem)
 			layerLabel := "-"
 			if s.Layer != "" {
 				layerLabel = "`" + safeWord(s.Layer) + "`"
@@ -346,7 +354,55 @@ func RenderMarkdown(r Report) string {
 		}
 	}
 
+	// Last on purpose: enforceCommentCap cuts from the end, so long paths here
+	// can never push a finding out of the comment.
+	writeBlastDetails(&b, r.Blast)
+
 	return enforceCommentCap(b.String())
+}
+
+// writeBlastDetails lists the affected test files, and the impacted modules
+// whose tests are missing or did not move with the change. Modules with any
+// other signal stay in the JSON report; Affected Subsystems has the counts.
+func writeBlastDetails(b *strings.Builder, q BlastQualification) {
+	if len(q.AffectedTestDetails) > 0 {
+		b.WriteString("\n#### Affected Test Files\n\n| Test File | Hops |\n| --- | ---: |\n")
+		rows := q.AffectedTestDetails[:min(len(q.AffectedTestDetails), MaxBlastDetailRows)]
+		for _, t := range rows {
+			fmt.Fprintf(b, "| %s | %d |\n", EscapeMarkdownPath(t.Path), t.Distance)
+		}
+		if more := len(q.AffectedTests) - len(rows); more > 0 {
+			fmt.Fprintf(b, "\n_... and %d more test file(s) omitted._\n", more)
+		}
+	}
+
+	total := q.ModuleTestSignals[devmap.BlastTestSignalStale] + q.ModuleTestSignals[devmap.BlastTestSignalNone]
+	unknown := q.ModuleTestSignals[devmap.BlastTestSignalUnavailable]
+	if total == 0 && unknown == 0 {
+		return
+	}
+	b.WriteString("\n#### Modules Without Updated Tests\n\n")
+	if total > 0 {
+		b.WriteString("`none`: DevMap reached no test file from this change. `stale`: it reached tests, but this change edits none of them.\n\n")
+		b.WriteString("| Module | Test Signal | Hops |\n| --- | --- | ---: |\n")
+		shown := 0
+		for _, m := range q.ImpactedModules {
+			if m.TestSignal != devmap.BlastTestSignalStale && m.TestSignal != devmap.BlastTestSignalNone {
+				continue
+			}
+			if shown == MaxBlastDetailRows {
+				break
+			}
+			shown++
+			fmt.Fprintf(b, "| %s | `%s` | %d |\n", escapeMarkdownDir(m.Path), safeWord(m.TestSignal), m.NearestDistance)
+		}
+		if more := total - shown; more > 0 {
+			fmt.Fprintf(b, "\n_... and %d more module(s) omitted._\n", more)
+		}
+	}
+	if unknown > 0 {
+		fmt.Fprintf(b, "\n_Test signal unavailable for %d module(s)._\n", unknown)
+	}
 }
 
 func outcomeHeadline(outcome string) string {
@@ -687,6 +743,10 @@ func (s ScrubbedReport) Report() Report {
 	cp := s.report
 	cp.GatesRun = slices.Clone(s.report.GatesRun)
 	cp.Blast.AffectedTests = slices.Clone(s.report.Blast.AffectedTests)
+	cp.Blast.AffectedTestDetails = slices.Clone(s.report.Blast.AffectedTestDetails)
+	cp.Blast.ImpactedModules = slices.Clone(s.report.Blast.ImpactedModules)
+	cp.Blast.ModuleTestSignals = maps.Clone(s.report.Blast.ModuleTestSignals)
+	cp.Blast.ImpactedFiles = slices.Clone(s.report.Blast.ImpactedFiles)
 	cp.Blast.AffectedSubsystems = slices.Clone(s.report.Blast.AffectedSubsystems)
 	cp.Blast.AffectedLayers = slices.Clone(s.report.Blast.AffectedLayers)
 	cp.Blast.Degraded = slices.Clone(s.report.Blast.Degraded)

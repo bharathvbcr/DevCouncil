@@ -30,3 +30,19 @@ exempt	corelib/src/ops.rs::Meters.from	C26: `5u32.into()` (ops.rs:45)
 exempt	corelib/src/ops.rs::MyErr.from	C26: `?` on a ParseIntError (ops.rs:46)
 exported_unreferenced	scopes/src/vis/inner.rs::sup_v2	pub(super) decoy of the visibility rows: exported, restricted, nothing in the corpus reaches it
 exported_unreferenced	scopes/src/vis/inner.rs::inp_v3	pub(in crate::vis) decoy of the visibility rows: exported, restricted, nothing in the corpus reaches it
+# Fourth pass: Rust 0.9-tier FP fixes (field reads, destructuring, #[repr(C)], trait impl, serde, pub use, format! captures, #[cfg(test)] mod, &T / let-else).
+live	corelib/src/dead_tier_probes.rs::ProbeRecord.direct_field	direct struct field read
+live	corelib/src/dead_tier_probes.rs::ProbeRecord.macro_field	struct field read inside format! macro
+live	corelib/src/dead_tier_probes.rs::ProbeRecord.destructured_field	struct destructuring pattern binding
+truly_dead	corelib/src/dead_tier_probes.rs::ProbeRecord.unused_field	negative control: genuinely unread private struct field
+live	corelib/src/dead_tier_probes.rs::ProbeEvent.status_code	enum-variant destructuring pattern binding
+exempt	corelib/src/dead_tier_probes.rs::FfiHeader.reserved_pad	#[repr(C)] FFI layout field
+exempt	corelib/src/dead_tier_probes.rs::ProbeImpl.trait_hook	trait implementation member
+exempt	tauri_like/src/commands.rs::WirePayload.wire_tag	#[serde(...)] annotated field
+exempt	corelib/src/dead_tier_probes.rs::reexported_crate_fn	pub use re-exported item
+live	corelib/src/dead_tier_probes.rs::IMPLICIT_FMT_CONST	implicit format-string identifier capture
+exempt	corelib/src/dead_tier_probes.rs::inline_test_helper	helper inside inline #[cfg(test)] mod called by #[ignore] test
+exempt	corelib/src/dead_tier_probes.rs::cfg_not_test_helper	#[cfg_attr(not(test), allow(dead_code))] test helper
+exempt	corelib/src/dead_tier_probes_tests.rs::external_test_helper	helper inside external #[cfg(test)] mod called by #[ignore] test
+live	corelib/src/dead_tier_probes.rs::PrivateView.read_via_ref	method call through &T param on crate-private struct
+live	corelib/src/dead_tier_probes.rs::PrivateView.read_via_let_else	method call through let Some(view) = maybe else { ... } on crate-private struct

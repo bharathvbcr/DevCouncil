@@ -3650,7 +3650,7 @@ pub(crate) fn dispatch_with_stacked(
         } => {
             if targets.is_empty() {
                 let single = target.unwrap_or_default();
-                let resp = engine.impact(Request {
+                let resp = engine.impact_with_direct_accesses(Request {
                     query: single.clone(),
                     token_budget: budget,
                     min_confidence: 0.0,
@@ -3673,7 +3673,7 @@ pub(crate) fn dispatch_with_stacked(
                 let mut reports = Vec::with_capacity(targets.len());
                 for sym in &targets {
                     cancel.check()?;
-                    let resp = engine.impact(Request {
+                    let resp = engine.impact_with_direct_accesses(Request {
                         query: sym.clone(),
                         token_budget: budget,
                         min_confidence: 0.0,
@@ -3716,7 +3716,7 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             limit,
         } => {
-            let resp = engine.impact(Request {
+            let resp = engine.impact_with_direct_accesses(Request {
                 query: target.clone(),
                 token_budget: budget,
                 min_confidence: 0.0,
@@ -4044,8 +4044,9 @@ pub(crate) fn dispatch_with_stacked(
             let impact = match stacked {
                 Some(stacked) => {
                     let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
-                    devmap_query::api_routes::api_impact(
+                    devmap_query::api_routes::api_impact_from_stacked(
                         &root,
+                        stacked,
                         &graph,
                         &route_scan_budget(cancel),
                         &route,

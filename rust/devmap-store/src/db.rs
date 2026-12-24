@@ -2552,11 +2552,23 @@ pub struct CypherNodeRow {
 }
 
 /// Lightweight edge projection returned by SQLite-pushed Cypher queries.
+///
+/// One row stands for every stored edge sharing `(a.id, b.id, relationship
+/// label, confidence)`. When those edges disagree on their evidence tier the
+/// row carries the smallest `(resolution_kind, resolution_source)` pair, the
+/// same survivor `code_graph::graph_core` keeps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CypherEdgeRow {
     pub a: CypherNodeRow,
     pub rel_edge_kind: String,
     pub b: CypherNodeRow,
+    /// `extracted`, `inferred` or `ambiguous`.
+    pub confidence: &'static str,
+    /// The evidence tier the confidence rests on (`ResolutionKind::label`).
+    pub resolution_kind: &'static str,
+    /// `stored` when the tier was read from the row, `reconstructed` when the
+    /// row predates the column and the tier is a labelled guess.
+    pub resolution_source: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2717,7 +2729,7 @@ pub struct PersistFastPathStats {
     /// `GenerationSidecars::resolver_snapshot_file` instead of a heap buffer.
     #[serde(default)]
     pub streamed_resolver_snapshot_sidecar: bool,
-    /// `delta_file_state` and `delta_bucket_deps` were streamed from
+    /// `delta_file_state`, with each file's dependencies, was streamed from
     /// `GenerationSidecars::streamed_delta_file_state`.
     #[serde(default)]
     pub streamed_delta_file_state: bool,

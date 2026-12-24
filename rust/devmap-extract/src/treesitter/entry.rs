@@ -1698,21 +1698,23 @@ pub(super) fn extract_treesitter_before_deadline(
                         over_budget("splitting cfg copies"),
                     );
                 }
-                let (rust_cfg_test_spans, rust_file_is_cfg_test) = if effective_lang == "rust" {
-                    match super::rust_use::collect_rust_cfg_test_spans(root, source) {
-                        Some(result) => result,
-                        None => {
-                            return refused_extraction(
-                                path,
-                                lang,
-                                source,
-                                over_budget("tagging Rust #[cfg(test)] scopes"),
-                            );
+                let (rust_cfg_test_spans, rust_file_is_cfg_test, rust_allowed_dead) =
+                    if effective_lang == "rust" {
+                        match super::rust_use::collect_rust_cfg_test_spans(root, source) {
+                            Some(result) => result,
+                            None => {
+                                return refused_extraction(
+                                    path,
+                                    lang,
+                                    source,
+                                    over_budget("tagging Rust #[cfg(test)] scopes"),
+                                );
+                            }
                         }
-                    }
-                } else {
-                    (Vec::new(), false)
-                };
+                    } else {
+                        (Vec::new(), false, Vec::new())
+                    };
+                super::rust_use::exempt_allowed_dead_code(&mut extraction, &rust_allowed_dead);
                 super::rust_use::stamp_test_scopes(
                     &mut extraction,
                     &rust_cfg_test_spans,

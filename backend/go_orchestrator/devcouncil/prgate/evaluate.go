@@ -794,8 +794,11 @@ func Evaluate(in EvalInput) Report {
 	// succeeded cleanly so a stale/partial blast cannot silently disagree with
 	// git's commit range. When blast explicitly declared partial_coverage,
 	// its changed files must still be a subset of git's range (never foreign
-	// paths), while blastQ.Degraded keeps the gate fail-closed.
-	blastPartial := false
+	// paths), while blastQ.Degraded keeps the gate fail-closed. A changed_files
+	// list devmap cut to fit its byte budget is a prefix of the real one and is
+	// held to the same rule: compared exactly, 1 kept file of 526 reads as a
+	// disagreement with git and hides every blocking finding behind it.
+	blastPartial := in.Blast != nil && in.Blast.Truncation.Cut("/changed_files")
 	for _, d := range blastQ.Degraded {
 		if d.Code == BlastDegPartialCoverage {
 			blastPartial = true

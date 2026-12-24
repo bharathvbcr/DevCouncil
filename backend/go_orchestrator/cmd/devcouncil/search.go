@@ -38,6 +38,12 @@ type UnifiedSearchResult struct {
 	Truncated   bool           `json:"truncated"`
 	Matches     []UnifiedMatch `json:"matches"`
 	Error       string         `json:"error,omitempty"`
+	// Stale, Degraded and Note carry devmap's qualifications of a symbol
+	// answer (see devmap.Result). Without them a stale or partial index answer
+	// reads as a clean one. The other routes do not set them.
+	Stale    bool     `json:"stale,omitempty"`
+	Degraded []string `json:"degraded,omitempty"`
+	Note     string   `json:"note,omitempty"`
 }
 
 var identRegex = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -237,6 +243,9 @@ func routeDevmapSymbol(ctx context.Context, root, query, searchPath string, maxR
 		Shown:       len(matches),
 		Truncated:   rawRes.Hidden > 0 || capped,
 		Matches:     matches,
+		Stale:       rawRes.Stale,
+		Degraded:    rawRes.Degraded,
+		Note:        rawRes.Note,
 	}, nil
 }
 
@@ -348,6 +357,7 @@ func outputSearchResult(res UnifiedSearchResult, jsonOut bool) int {
 
 	if len(res.Matches) == 0 {
 		console.Printf("No matches found for %q (engine: %s, type: %s)\n", res.Query, res.EngineUsed, res.RoutingType)
+		printSearchQualifications(res)
 		return 0
 	}
 
@@ -362,5 +372,17 @@ func outputSearchResult(res UnifiedSearchResult, jsonOut bool) int {
 	if res.Truncated {
 		console.Errorf("truncated at %d matches\n", res.Shown)
 	}
+	printSearchQualifications(res)
 	return 0
+}
+
+// printSearchQualifications reports, on stderr, what qualifies a text-mode
+// answer, so that stdout stays one match per line.
+func printSearchQualifications(res UnifiedSearchResult) {
+	if res.Note != "" {
+		console.Errorf("note: %s\n", res.Note)
+	}
+	for _, d := range res.Degraded {
+		console.Errorf("degraded: %s\n", d)
+	}
 }

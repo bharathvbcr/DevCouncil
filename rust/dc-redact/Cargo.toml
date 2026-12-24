@@ -2,7 +2,9 @@
 name = "dc-redact"
 version.workspace = true
 edition = "2024"
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "The credential table every secret gate and redactor shares, with no dependencies"
 
 # None, and tests/no_dependencies.rs keeps it that way. GitPulse vendors this

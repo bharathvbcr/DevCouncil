@@ -129,3 +129,87 @@ fn shadowed_member_writes_and_reads_resolve_in_cli_across_languages() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A field read from enough places spends the walk's token budget on readers.
+/// Its one writer must still be named, and named alike by the CLI and MCP.
+#[test]
+fn cli_and_mcp_list_a_writer_the_token_budget_hid() {
+    use std::sync::Arc;
+
+    use devmap_serve::mcp::{handle_line, StoreSlot, ToolSet};
+    use serde_json::{json, Value};
+
+    let root = scratch("cli-mcp-budget-hidden-writer");
+    std::fs::write(root.join("state.py"), "class State:\n    count = 0\n").unwrap();
+    for i in 0..8 {
+        std::fs::write(
+            root.join(format!("a_{i}.py")),
+            "from state import State\n\ndef peek():\n    return State.count\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.join("z.py"),
+        "from state import State\n\ndef touch():\n    State.count = 1\n",
+    )
+    .unwrap();
+    run_devmap(&root, &["build"]);
+
+    let target = "state.py::State.count";
+    let cli = |command: &str| -> Value {
+        serde_json::from_str(&run_devmap(
+            &root,
+            &["--json", command, target, "--budget", "100"],
+        ))
+        .unwrap()
+    };
+    let db = devmap_extract::paths::store_path(&root);
+    let store = devmap_store::Store::open_read_only(&db).unwrap();
+    let slot = Arc::new(StoreSlot::ready(db, Arc::new(store)).with_tool_set(ToolSet::All));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mcp = |tool: &str, arguments: Value| -> Value {
+        let frame = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        });
+        let reply = runtime
+            .block_on(handle_line(&slot, &frame.to_string()))
+            .expect("mcp reply");
+        assert_eq!(reply["result"]["isError"], json!(false), "{tool}: {reply}");
+        reply["result"]["structuredContent"].clone()
+    };
+
+    let access = cli("access");
+    let batch = mcp("devmap_access", json!({"targets": [target], "budget": 100}));
+    let single = mcp("devmap_access", json!({"target": target, "budget": 100}));
+    let writers = cli("writers");
+    let mcp_writers = mcp("devmap_writers", json!({"target": target, "budget": 100}));
+    for (label, answer) in [
+        ("cli access", &access),
+        ("mcp access", &single),
+        ("mcp access batch", &batch["results"][0]),
+        ("cli writers", &writers),
+        ("mcp writers", &mcp_writers),
+    ] {
+        assert_eq!(answer["writer_count"], json!(1), "{label}: {answer}");
+        assert_eq!(
+            answer["writers"][0]["symbol"],
+            json!("z.py::touch"),
+            "{label}: {answer}"
+        );
+    }
+    assert_eq!(access["read_count"], json!(8), "{access}");
+    for key in ["reads", "writes", "shown", "hidden", "total", "truncated"] {
+        assert_eq!(access[key], single[key], "access `{key}`");
+        assert_eq!(access[key], batch["results"][0][key], "batch `{key}`");
+    }
+    for key in ["writers", "hidden", "total", "truncated", "walk_incomplete"] {
+        assert_eq!(writers[key], mcp_writers[key], "writers `{key}`");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

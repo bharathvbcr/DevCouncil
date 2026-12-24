@@ -699,7 +699,7 @@ impl Drop for StreamedUnresolvedSidecar {
 /// [`devmap_resolve::UnresolvedAnalysisSummary`] online) and, when
 /// `write_delta_file_state` is enabled, pre-encodes per-file
 /// `(file_path, deps_blob, unresolved_blob)` chunks in parallel into a second
-/// temporary sidecar for Stage 4 `delta_file_state` / `delta_bucket_deps`.
+/// temporary sidecar for Stage 4 `delta_file_state`.
 ///
 /// All temporary files live beside the store and are unlinked on [`Drop`] if
 /// dropped before [`Self::finish`]. A build killed first leaves them behind, and

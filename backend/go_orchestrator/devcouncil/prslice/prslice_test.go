@@ -865,6 +865,15 @@ func TestAssemblePopulatesGraphCompletenessAndRendersWarning(t *testing.T) {
 				},
 				signal: "blast:unattributed_mismatch",
 			},
+			{
+				name: "result_truncated",
+				blast: &devmap.Blast{
+					Change:     testBaseSHA + ".." + testHeadSHA,
+					Complete:   true,
+					Truncation: &devmap.BlastTruncation{ArraysTotal: 1, Arrays: []devmap.BlastTruncatedArray{{Pointer: "/seeds", Kept: 0, Total: 9}}},
+				},
+				signal: "blast:result_truncated",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				client := &fakeDevMapClient{

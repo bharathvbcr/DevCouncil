@@ -475,8 +475,23 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
             truncated = true;
             break;
         }
-        let col = match collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target) {
+        let col = match collect_target_dirty_nodes(
+            repo_root,
+            store,
+            &lookup,
+            &base_sha,
+            target,
+            engine.cancel(),
+        ) {
             Ok(col) => col,
+            // A caller that stopped waiting is not a degraded plan.
+            Err(err)
+                if err
+                    .downcast_ref::<crate::cancel::QueryCancelled>()
+                    .is_some() =>
+            {
+                return Err(err);
+            }
             Err(err) => {
                 let mut report = MergeQueuePlanReport::degraded(
                     targets,

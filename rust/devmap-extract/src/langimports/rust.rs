@@ -53,7 +53,13 @@ pub(crate) fn extract_mod(node: Node, source: &str, imports: &mut Vec<ExtractedI
     // pick. Honouring it matters: the attribute exists precisely because the
     // conventional path is wrong for that module, so a resolver that ignored it
     // would resolve to nothing and report the real file unwired.
-    let raw = get_node_text(node, source);
+    let is_cfg_test = rust_mod_is_cfg_test(node, source);
+    let raw_node = get_node_text(node, source);
+    let raw = if is_cfg_test && !raw_node.starts_with("#[cfg(test)]") {
+        format!("#[cfg(test)] {raw_node}")
+    } else {
+        raw_node
+    };
     if let Some(path) = path_attribute(node, source) {
         imports.push(file_import(&raw, format!("self::{path}"), node_span(node)));
         return;
@@ -135,4 +141,28 @@ fn path_from_attribute_item(item: Node, source: &str) -> Option<String> {
         .find(|child| child.kind().contains("string"))?;
     let path = unquote(&get_node_text(*literal, source));
     (!path.is_empty()).then_some(path)
+}
+
+fn rust_mod_is_cfg_test(node: Node, source: &str) -> bool {
+    let mut current = Some(node);
+    while let Some(item) = current {
+        if item.kind() == "mod_item" {
+            let mut sibling = item.prev_sibling();
+            while let Some(prev) = sibling {
+                match prev.kind() {
+                    "attribute_item" => {
+                        let text = get_node_text(prev, source);
+                        if crate::treesitter::rust_attribute_is_cfg_test(&text) {
+                            return true;
+                        }
+                    }
+                    "line_comment" | "block_comment" => {}
+                    _ => break,
+                }
+                sibling = prev.prev_sibling();
+            }
+        }
+        current = item.parent();
+    }
+    false
 }

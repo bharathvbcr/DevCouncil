@@ -113,21 +113,30 @@ const (
 )
 
 // WaylodeMCPCollisionChecker queries `waylode-mcp call waylode_collision_risk`
-// when `waylode-mcp` is available on PATH. When the binary is not installed, it
-// returns (nil, nil) so offline/standalone runs stay unaffected.
+// when `waylode-mcp` is installed. The binary is found through
+// proc.ResolveComponent and run by the absolute path that was checked. When it
+// is not installed the answer is (nil, nil), so offline/standalone runs stay
+// unaffected; one refused for sitting inside the repository is an error, since
+// that is a check that did not run rather than one that is not wanted.
 func WaylodeMCPCollisionChecker(ctx context.Context, repoRoot string, plannedPaths []string) (*RemoteCollisionReport, error) {
 	if strings.TrimSpace(repoRoot) == "" {
 		return nil, nil
 	}
-	if _, err := exec.LookPath("waylode-mcp"); err != nil {
+	binary, err := proc.ResolveComponent("waylode-mcp", repoRoot, proc.Override{})
+	if errors.Is(err, exec.ErrNotFound) {
 		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolving waylode-mcp: %w", err)
 	}
 	callCtx, cancel := context.WithTimeout(ctx, waylodeCollisionTimeout)
 	defer cancel()
 
+	// #nosec G204 -- binary was resolved outside the repository under analysis
+	// just above, and is run directly with no shell.
 	cmd := exec.CommandContext(
 		callCtx,
-		"waylode-mcp",
+		binary,
 		"call",
 		"waylode_collision_risk",
 		"repo_path="+repoRoot,
@@ -140,18 +149,28 @@ func WaylodeMCPCollisionChecker(ctx context.Context, repoRoot string, plannedPat
 		return nil, context.DeadlineExceeded
 	}
 	// waylode-mcp exits with code 3 when an answer is partial (still valid JSON).
+	partial := false
 	if err != nil {
 		var exitErr *exec.ExitError
 		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 3 {
 			return nil, err
 		}
+		partial = true
 	}
 	if stdout.Overflowed() {
 		return nil, errors.New("waylode-mcp collision output exceeded byte limit")
 	}
-	var report RemoteCollisionReport
+	// Decoded through a pointer so a literal null, which a struct would accept
+	// as an empty and therefore clean report, is told apart from an object.
+	var report *RemoteCollisionReport
 	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decoding waylode-mcp collision report: %w", err)
+	}
+	if report == nil {
+		return nil, errors.New("waylode-mcp returned null instead of a collision report object")
+	}
+	if partial && strings.TrimSpace(report.RemoteBlastError) == "" {
+		report.RemoteBlastError = "waylode-mcp returned a partial collision report (exit code 3)"
 	}
 	planned := make([]dc.PlannedFile, 0, len(plannedPaths))
 	for _, p := range plannedPaths {
@@ -159,7 +178,7 @@ func WaylodeMCPCollisionChecker(ctx context.Context, repoRoot string, plannedPat
 			planned = append(planned, dc.PlannedFile{Path: norm, AllowedChange: dc.ChangeModify})
 		}
 	}
-	return filterCollisionReportForPlanned(repoRoot, &report, planned), nil
+	return filterCollisionReportForPlanned(repoRoot, report, planned), nil
 }
 
 func filterCollisionReportForPlanned(repoRoot string, report *RemoteCollisionReport, planned []dc.PlannedFile) *RemoteCollisionReport {
@@ -212,7 +231,14 @@ func hasBlockingRemoteSymbolCollision(report *RemoteCollisionReport) bool {
 	return false
 }
 
-func attachRemoteCollisionReport(payload map[string]any, report *RemoteCollisionReport) map[string]any {
+// attachRemoteCollisionReport adds what the remote check found to a checkout
+// payload, and what it could not find out: checkErr when the check failed
+// outright, remote_blast_error when it answered only in part. Neither blocks
+// here; they keep a degraded check from reading as a clean one.
+func attachRemoteCollisionReport(payload map[string]any, report *RemoteCollisionReport, checkErr error) map[string]any {
+	if checkErr != nil {
+		payload["remote_collision_error"] = checkErr.Error()
+	}
 	if report == nil {
 		return payload
 	}
@@ -221,6 +247,9 @@ func attachRemoteCollisionReport(payload map[string]any, report *RemoteCollision
 	}
 	if len(report.RemoteBlast) > 0 {
 		payload["remote_blast"] = report.RemoteBlast
+	}
+	if strings.TrimSpace(report.RemoteBlastError) != "" {
+		payload["remote_blast_error"] = report.RemoteBlastError
 	}
 	return payload
 }
@@ -331,7 +360,7 @@ func (s *LeaseService) Checkout(ctx context.Context, taskID, clientID, agent str
 	if !force && gate.Mode == gatescfg.ModeEnforce {
 		if checkErr != nil {
 			if held := s.heldBy(ctx, taskID, clientID); held != nil {
-				return s.checkoutPayload(taskID, task, held)
+				return attachRemoteCollisionReport(s.checkoutPayload(taskID, task, held), nil, checkErr)
 			}
 			return withGateConfigError(map[string]any{
 				"ok":      false,
@@ -342,19 +371,15 @@ func (s *LeaseService) Checkout(ctx context.Context, taskID, clientID, agent str
 		}
 		if hasBlockingRemoteSymbolCollision(remoteReport) {
 			if held := s.heldBy(ctx, taskID, clientID); held != nil {
-				return attachRemoteCollisionReport(s.checkoutPayload(taskID, task, held), remoteReport)
+				return attachRemoteCollisionReport(s.checkoutPayload(taskID, task, held), remoteReport, checkErr)
 			}
 			payload := map[string]any{
-				"ok":                false,
-				"code":              "remote_symbol_collision",
-				"error":             fmt.Sprintf("Remote teammate is actively editing overlapping symbols for task %s; pass force=true to override.", taskID),
-				"task_id":           taskID,
-				"remote_collisions": remoteReport.RemoteCollisions,
+				"ok":      false,
+				"code":    "remote_symbol_collision",
+				"error":   fmt.Sprintf("Remote teammate is actively editing overlapping symbols for task %s; pass force=true to override.", taskID),
+				"task_id": taskID,
 			}
-			if len(remoteReport.RemoteBlast) > 0 {
-				payload["remote_blast"] = remoteReport.RemoteBlast
-			}
-			return withGateConfigError(payload, gate)
+			return withGateConfigError(attachRemoteCollisionReport(payload, remoteReport, nil), gate)
 		}
 	}
 
@@ -415,7 +440,7 @@ func (s *LeaseService) Checkout(ctx context.Context, taskID, clientID, agent str
 		// rather than lock the holder out for the whole TTL (its own token is
 		// the thing it lost, usually to a restarted session).
 		if held := s.heldBy(ctx, taskID, clientID); held != nil {
-			return attachRemoteCollisionReport(s.checkoutPayload(taskID, task, held), remoteReport)
+			return attachRemoteCollisionReport(s.checkoutPayload(taskID, task, held), remoteReport, checkErr)
 		}
 		// Python lease_ops surfaces lease_conflict (not lease_held_by_other).
 		return map[string]any{
@@ -454,7 +479,7 @@ func (s *LeaseService) Checkout(ctx context.Context, taskID, clientID, agent str
 	if len(remoteConflicts) > 0 {
 		payload["remote_symbol_warnings"] = remoteConflicts
 	}
-	return attachRemoteCollisionReport(payload, remoteReport)
+	return attachRemoteCollisionReport(payload, remoteReport, checkErr)
 }
 
 func (s *LeaseService) collisionChecker() RemoteCollisionChecker {
@@ -464,10 +489,12 @@ func (s *LeaseService) collisionChecker() RemoteCollisionChecker {
 	if strings.TrimSpace(s.Root) == "" {
 		return nil
 	}
-	if _, err := exec.LookPath("waylode-mcp"); err == nil {
-		return WaylodeMCPCollisionChecker
+	// Only absence means there is no checker. A refused binary keeps the
+	// checker, whose own resolution then reports the refusal.
+	if _, err := proc.ResolveComponent("waylode-mcp", s.Root, proc.Override{}); errors.Is(err, exec.ErrNotFound) {
+		return nil
 	}
-	return nil
+	return WaylodeMCPCollisionChecker
 }
 
 // activeLease returns the live lease on a task, or nil when there is none or

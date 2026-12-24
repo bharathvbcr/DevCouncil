@@ -697,6 +697,12 @@ status, and a relationship name the graph cannot emit would return zero rows
 that read as "nothing matches" rather than "that name cannot match". Refusals
 exit non-zero, so a script can tell "not run" from "matched nothing".
 
+A relationship row carries the edge's `confidence` (`extracted`, `inferred` or
+`ambiguous`), its `resolution_kind` (the evidence tier the confidence rests on)
+and its `resolution_source` (`stored`, or `reconstructed` when the generation
+predates the column and the tier is a labelled guess). Text output prints the
+confidence after each edge: `a  -[calls]->  b  [extracted]`.
+
 ### Dependence and taint
 
 ```bash
@@ -747,7 +753,12 @@ The scan is bounded (`--max-files`, `--max-file-bytes`) and reports itself:
 a `complete` flag. **This is what the risk band is built on.** A route with no
 caller found is `none_observed` when the scan finished and `unknown` when it did
 not — never a band that reads as "safe to change", because absence from an
-unfinished, pattern-based search is not evidence of no caller. `scope` says what
+unfinished, pattern-based search is not evidence of no caller. It is also
+`unknown` when the scan finished but the generation's analysis was partial,
+timed out or unreadable: the routes and handlers come from that generation, and
+`risk_reason` names which. In a stacked lane that analysis is the one recomputed
+over the base plus the lane's synced edits, and edits the delta has not ingested
+yet make the band `unknown` as well. `scope` says what
 `complete` covers: the files the graph names, not the whole working tree.
 
 `middleware` is read where a producer exists — Express (`X.use(...)` registered

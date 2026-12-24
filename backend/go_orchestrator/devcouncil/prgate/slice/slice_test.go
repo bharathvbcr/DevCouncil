@@ -2,6 +2,7 @@ package slice_test
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -313,5 +314,16 @@ func TestPRGateReportPrivacyInvariantPreserved(t *testing.T) {
 		if strings.Contains(out, "INTERNAL_SYMBOL_NEVER_IN_PRGATE_REPORT") || strings.Contains(out, "Stage 1: DevMap Structural Index") {
 			t.Fatalf("prgate %s leaked internal symbol or Stage 1 index", name)
 		}
+	}
+}
+
+func TestStage1IndexIsNotCompleteOverACutBlast(t *testing.T) {
+	blast := &devmap.Blast{
+		Complete:   true,
+		Truncation: &devmap.BlastTruncation{ArraysTotal: 1, Arrays: []devmap.BlastTruncatedArray{{Pointer: "/seeds", Kept: 0, Total: 9}}},
+	}
+	idx := slice.BuildStructuralIndex(slice.IndexInput{Blast: blast})
+	if idx.Complete || !slices.Contains(idx.Unavailable, "result_truncated") {
+		t.Fatalf("index over a cut blast: complete=%t unavailable=%v", idx.Complete, idx.Unavailable)
 	}
 }

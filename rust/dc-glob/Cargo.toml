@@ -2,7 +2,9 @@
 name = "dc-glob"
 version.workspace = true
 edition = "2024"
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Python fnmatch semantics, shared by the harness's analysis plane"
 
 [lints]

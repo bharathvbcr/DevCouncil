@@ -1008,6 +1008,10 @@ pub const SWIFT_PROPERTY_REQUIREMENT: &str = "property requirement";
 /// synthesis are not flagged as dead.
 pub const RUST_DERIVED_FIELD: &str = "rust derived field";
 /// See [`RUST_DERIVED_FIELD`].
+pub const RUST_REPR_C_FIELD: &str = "rust repr(C) field";
+/// See [`RUST_DERIVED_FIELD`].
+pub const RUST_SERDE_FIELD: &str = "rust serde field";
+/// See [`RUST_DERIVED_FIELD`].
 pub const GO_TAGGED_FIELD: &str = "go tagged field";
 /// See [`RUST_DERIVED_FIELD`].
 pub const GO_EMBEDDED_FIELD: &str = "go embedded field";
@@ -2492,6 +2496,9 @@ pub const RUST_MACRO_FACTS_VERSION: u32 = 3;
 /// a visibility prefix cannot turn a module into something else.
 pub fn rust_mod_declaration_name(raw_import: &str) -> Option<&str> {
     let mut rest = raw_import.trim_start();
+    if let Some(after_cfg) = rest.strip_prefix("#[cfg(test)]") {
+        rest = after_cfg.trim_start();
+    }
     if let Some(after_pub) = rest.strip_prefix("pub") {
         let after_pub_trimmed = after_pub.trim_start();
         rest = if after_pub_trimmed.starts_with('(') {
@@ -4227,6 +4234,7 @@ impl Extraction {
     /// allocations immediately.
     pub fn into_liveness_projection(self) -> Self {
         let is_go = self.language == "go";
+        let is_rust = self.language == "rust";
         let is_c_family = matches!(self.language.as_str(), "c" | "cpp" | "objc" | "cuda");
         let symbols = self
             .symbols
@@ -4243,12 +4251,17 @@ impl Extraction {
             .imports
             .into_iter()
             .map(|mut imp| {
-                imp.raw_import = String::new();
+                if !(is_rust
+                    && (imp.raw_import.starts_with("#[cfg(test)] ")
+                        || imp.raw_import.contains("mod ")))
+                {
+                    imp.raw_import = String::new();
+                }
                 imp.path_load = None;
                 imp
             })
             .collect();
-        let exports = if is_c_family {
+        let exports = if is_c_family || is_rust {
             self.exports
         } else {
             Vec::new()

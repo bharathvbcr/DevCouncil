@@ -551,7 +551,10 @@ func TestServerExactSHAVerdictCacheHitReopenedAndMergeGroup(t *testing.T) {
 		"pull_request": map[string]any{
 			"number": 7,
 			"base":   map[string]any{"ref": "main", "sha": baseSHA},
-			"head":   map[string]any{"ref": "feat", "sha": headSHA},
+			"head": map[string]any{
+				"ref": "feat", "sha": headSHA,
+				"repo": map[string]any{"id": 1, "full_name": "acme/demo"},
+			},
 		},
 	})
 	if runner.suiteCalls.Load() != 1 {
@@ -572,7 +575,10 @@ func TestServerExactSHAVerdictCacheHitReopenedAndMergeGroup(t *testing.T) {
 		"pull_request": map[string]any{
 			"number": 7,
 			"base":   map[string]any{"ref": "main", "sha": baseSHA},
-			"head":   map[string]any{"ref": "feat", "sha": headSHA},
+			"head": map[string]any{
+				"ref": "feat", "sha": headSHA,
+				"repo": map[string]any{"id": 1, "full_name": "acme/demo"},
+			},
 		},
 	})
 	if runner.suiteCalls.Load() != 1 {
@@ -633,7 +639,10 @@ func TestServerExactSHAVerdictCacheHitReopenedAndMergeGroup(t *testing.T) {
 		"pull_request": map[string]any{
 			"number": 7,
 			"base":   map[string]any{"ref": "main", "sha": baseSHA},
-			"head":   map[string]any{"ref": "feat", "sha": headSHA},
+			"head": map[string]any{
+				"ref": "feat", "sha": headSHA,
+				"repo": map[string]any{"id": 1, "full_name": "acme/demo"},
+			},
 		},
 	})
 	if runner.suiteCalls.Load() != 2 {
@@ -1055,13 +1064,13 @@ func publishBaseSnapshotForTest(t *testing.T, runner *CLIRunner, repoWorkDir, ba
 	if _, err := client.Build(ctx, time.Minute); err != nil {
 		t.Fatalf("devmap build for snapshot %s: %v", baseSHA, err)
 	}
-	binVer, schemaVer, ok := runner.devmapIdentity(ctx, baseEnv, t.TempDir())
+	binVer, schemaVer, ok := runner.devmapIdentity(ctx, runner.DevMapBin, baseEnv, t.TempDir())
 	if !ok {
 		t.Fatalf("devmapIdentity failed for %s", runner.DevMapBin)
 	}
 	storeDir := filepath.Dir(devmap.StorePath(wtDir))
 	archivePath := filepath.Join(storeDir, snapshotArchiveFileName)
-	if err := runner.runDevMapCachePack(ctx, wtDir, baseEnv, archivePath); err != nil {
+	if err := runDevMapCachePack(ctx, runner.DevMapBin, wtDir, baseEnv, archivePath); err != nil {
 		t.Fatalf("devmap cache pack for %s: %v", baseSHA, err)
 	}
 	key := SnapshotKey{

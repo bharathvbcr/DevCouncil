@@ -5876,6 +5876,18 @@ impl Store {
                     }
                 }
 
+                const CONF_LABELS: [&str; 3] = ["ambiguous", "extracted", "inferred"];
+                let conf_ord_of = |id: u32| -> u8 {
+                    let millis = devmap_extract::model::confidence_millis(edges.confidence(id));
+                    if millis >= 800 {
+                        1 // "extracted"
+                    } else if millis >= 400 {
+                        2 // "inferred"
+                    } else {
+                        0 // "ambiguous"
+                    }
+                };
+
                 let mut seen: HashSet<(u32, u32, u8, u8)> = HashSet::new();
                 let mut heap: std::collections::BinaryHeap<RankedWinner> =
                     std::collections::BinaryHeap::with_capacity(limit.saturating_add(1));
@@ -5893,15 +5905,7 @@ impl Store {
                     if !is_live[src_rank as usize] || !is_live[tgt_rank as usize] {
                         continue;
                     }
-                    let millis = devmap_extract::model::confidence_millis(edges.confidence(id));
-                    let conf_ord: u8 = if millis >= 800 {
-                        1 // "extracted"
-                    } else if millis >= 400 {
-                        2 // "inferred"
-                    } else {
-                        0 // "ambiguous"
-                    };
-                    let key = (src_rank, tgt_rank, kind_ord, conf_ord);
+                    let key = (src_rank, tgt_rank, kind_ord, conf_ord_of(id));
                     if !seen.insert(key) {
                         continue;
                     }
@@ -5922,6 +5926,45 @@ impl Store {
 
                 let mut winners: Vec<RankedWinner> = heap.into_vec();
                 winners.sort();
+
+                // The edge that claimed a key in the scan above is whichever
+                // came first out of the store, and edges sharing a key can
+                // differ in evidence tier. Pick the smallest
+                // `(resolution kind, source)` label pair per winning key, the
+                // survivor `code_graph::graph_core` and the in-memory Cypher
+                // path keep, so the row does not depend on edge order. Only
+                // the `<= limit` winning keys are tracked.
+                let mut evidence: HashMap<(u32, u32, u8, u8), (&'static str, &'static str)> =
+                    winners
+                        .iter()
+                        .map(|winner| {
+                            let res = edges.resolution(winner.edge_id);
+                            (winner.key, (res.kind.label(), res.source.label()))
+                        })
+                        .collect();
+                if !evidence.is_empty() {
+                    for id in 0..edges.len() as u32 {
+                        if (id as usize).is_multiple_of(4096) && stop() {
+                            return Ok(None);
+                        }
+                        let Some(kind_ord) = kind_match[edges.kind_id(id) as usize] else {
+                            continue;
+                        };
+                        let key = (
+                            edges.source_symbol_rank(id),
+                            edges.target_symbol_rank(id),
+                            kind_ord,
+                            conf_ord_of(id),
+                        );
+                        if let Some(smallest) = evidence.get_mut(&key) {
+                            let res = edges.resolution(id);
+                            let pair = (res.kind.label(), res.source.label());
+                            if pair < *smallest {
+                                *smallest = pair;
+                            }
+                        }
+                    }
+                }
 
                 let mut hydrated_cache: HashMap<String, Option<super::CypherNodeRow>> =
                     HashMap::new();
@@ -5960,10 +6003,18 @@ impl Store {
                         hydrated_cache.insert(tgt_sym.to_string(), Some(h.clone()));
                         h
                     };
+                    let res = edges.resolution(winner.edge_id);
+                    let (resolution_kind, resolution_source) = evidence
+                        .get(&winner.key)
+                        .copied()
+                        .unwrap_or((res.kind.label(), res.source.label()));
                     out.push(super::CypherEdgeRow {
                         a,
                         rel_edge_kind: edges.kind_label(winner.edge_id).to_string(),
                         b,
+                        confidence: CONF_LABELS[winner.key.3 as usize],
+                        resolution_kind,
+                        resolution_source,
                     });
                 }
                 return Ok(Some((out, total)));
@@ -6058,13 +6109,24 @@ impl Store {
         // (via `paths` index + `idx_edge_rows_target`), and `GROUP BY`
         // deduplication on `(source_symbol, target_symbol, kind_label, conf)`
         // directly into SQLite so Rust allocates zero per-row Strings.
+        //
+        // The last column is the group's evidence: the smallest
+        // `(resolution kind, source)` label pair, the survivor
+        // `code_graph::graph_core` keeps when edges sharing an identity differ
+        // in tier. The pair is joined by a space, which sorts below every
+        // label byte, so `MIN` over the joined text is `MIN` over the pair. A
+        // row without the column gets the labelled reconstruction
+        // `edge_index::reconstructed_resolution` gives it.
         let mut bind_params: Vec<Box<dyn ToSql>> = Vec::new();
         let mut sql = String::from(
             "SELECT e.source_symbol, e.target_symbol, MIN(e.edge_kind),
                     CASE WHEN CAST(ROUND(e.confidence * 1000.0) AS INTEGER) >= 800 THEN 'extracted'
                          WHEN CAST(ROUND(e.confidence * 1000.0) AS INTEGER) >= 400 THEN 'inferred'
                          ELSE 'ambiguous' END AS conf,
-                    MIN(e.source_file_id), MIN(e.target_file_id)",
+                    MIN(e.source_file_id), MIN(e.target_file_id),
+                    MIN(CASE WHEN e.resolution IS NOT NULL THEN e.resolution || ' stored'
+                             WHEN e.source_file_id = e.target_file_id THEN 'SameFile reconstructed'
+                             ELSE 'UniqueGlobal reconstructed' END)",
         );
         if edge_kinds.len() > 1 {
             sql.push_str(", CASE e.edge_kind");
@@ -6121,6 +6183,7 @@ impl Store {
             raw_edge_kind: String,
             source_file_id: i64,
             target_file_id: i64,
+            evidence: String,
         }
         impl Ord for TopEdge {
             fn cmp(&self, other: &Self) -> std::cmp::Ordering {
@@ -6169,6 +6232,7 @@ impl Store {
             let conf_str = row.get_ref(3)?.as_str()?;
             let source_file_id: i64 = row.get(4)?;
             let target_file_id: i64 = row.get(5)?;
+            let evidence = row.get_ref(6)?.as_str()?;
 
             let kind_label = kind_label_of(raw_edge_kind);
             let conf_label: &'static str = match conf_str {
@@ -6243,6 +6307,7 @@ impl Store {
                         raw_edge_kind: raw_edge_kind.to_string(),
                         source_file_id,
                         target_file_id,
+                        evidence: evidence.to_string(),
                     });
                 }
             }
@@ -6288,10 +6353,34 @@ impl Store {
                 hydrated_cache.insert(edge.target.clone(), Some(h.clone()));
                 h
             };
+            // An unknown stored tier is refused, never rounded to a
+            // neighbour: the same rule `generation_edges` reads rows under.
+            let (stored_kind, stored_source) = edge
+                .evidence
+                .split_once(' ')
+                .unwrap_or((edge.evidence.as_str(), ""));
+            let resolution_kind = crate::edge_index::resolution_kind_from_stored(stored_kind)
+                .map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        6,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?
+                .label();
+            let resolution_source = if stored_source == "stored" {
+                crate::edge_index::ResolutionSource::Stored
+            } else {
+                crate::edge_index::ResolutionSource::Reconstructed
+            }
+            .label();
             out.push(super::CypherEdgeRow {
                 a,
                 rel_edge_kind: edge.raw_edge_kind,
                 b,
+                confidence: edge.conf_label,
+                resolution_kind,
+                resolution_source,
             });
         }
 
@@ -6369,10 +6458,15 @@ impl Store {
             if seen.is_multiple_of(256) && stop() {
                 return Ok(None);
             }
+            // A row written before site URLs followed the literal rule, and
+            // not yet rewritten, answers as a fresh one does.
+            let path: String = row.get(0)?;
+            let mut url: String = row.get(2)?;
+            devmap_extract::route_sites::withhold_site_url(&path, &mut url);
             rows.push(super::StoredRouteSite {
-                path: row.get(0)?,
+                path,
                 line: usize::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0),
-                url: row.get(2)?,
+                url,
                 verb: row.get(3)?,
                 response_var: row.get(4)?,
                 keys_json: row.get(5)?,

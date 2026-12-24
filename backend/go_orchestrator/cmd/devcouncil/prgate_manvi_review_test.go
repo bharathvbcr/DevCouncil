@@ -260,6 +260,33 @@ func TestBuildPRGateReviewRequestFiltersAndCaps(t *testing.T) {
 	}
 }
 
+// TestPRGateReviewOmissionNoteSurvivesTheBodyClamp has more comments than are
+// posted and a summary longer than the body cap, which is cut at its end.
+func TestPRGateReviewOmissionNoteSurvivesTheBodyClamp(t *testing.T) {
+	comments := make([]prgate.PullRequestReviewComment, 80)
+	for i := range comments {
+		comments[i] = prgate.PullRequestReviewComment{Path: "pkg/ok.go", Line: i + 1, Body: "comment body"}
+	}
+	req, ok := boundPRGateReviewRequest(prgate.PullRequestReviewRequest{
+		CommitID: strings.Repeat("c", 40),
+		Body:     strings.Repeat("summary ", 70_000/8),
+		Comments: comments,
+	})
+	if !ok {
+		t.Fatal("expected ok=true")
+	}
+	posted, err := prgate.ScrubPullRequestReviewRequest(t.Context(), req, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(posted.Body) > prgate.MaxPullRequestReviewBodyBytes || !strings.HasSuffix(posted.Body, "_(truncated)_") {
+		t.Fatalf("body was not clamped: %d bytes", len(posted.Body))
+	}
+	if !strings.Contains(posted.Body, "30 additional review comment(s) were omitted") {
+		t.Fatalf("the omission note was cut off; body starts %q", posted.Body[:100])
+	}
+}
+
 func TestRunPRGateActionRejectsInvalidReviewModeAndUntrustedManvi(t *testing.T) {
 	tmp := t.TempDir()
 	baseSHA := strings.Repeat("1", 40)

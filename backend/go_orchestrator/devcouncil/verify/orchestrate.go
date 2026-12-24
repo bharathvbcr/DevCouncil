@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
@@ -353,8 +354,20 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		claimed = in.Task.AcceptanceCriterionIDs
 	}
 	commandsPassed := len(commands) > 0 && len(commandGaps) == 0
-	criteriaGaps := dispatchCriteria(taskID, claimed, in.Requirements, in.RequirementsErr, commands, commandsPassed, in.Reviews)
+	evidenceReport, evidenceErr := checkEvidence(ctx, in)
+	criteriaGaps, verificationMode, bundleJudged := dispatchCriteria(taskID, claimed, in.Requirements, in.RequirementsErr,
+		commands, commandsPassed, in.Reviews, evidenceReport, evidenceErr)
 	gaps = append(gaps, criteriaGaps...)
+	if (evidenceReport != nil || evidenceErr != nil) && bundleJudged == 0 {
+		// The operator asked for this proof and nothing consumed it. Saying
+		// nothing would let the run read as one the bundle backed.
+		reason := "an evidence bundle was supplied but the task claims no unit_test, integration_test or " +
+			"static_check criterion it could prove"
+		if evidenceErr != nil {
+			reason += "; it could not be checked either: " + evidenceErr.Error()
+		}
+		meta.DegradedReasons = append(meta.DegradedReasons, reason)
+	}
 	if in.VerificationConfig.Rigor.IsEnabled() &&
 		in.VerificationConfig.Rigor.ReviewerRequiredOnHard &&
 		strings.EqualFold(strings.TrimSpace(meta.Difficulty), "hard") {
@@ -447,9 +460,31 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	gaps = appendLappiAdvisory(gaps, runLappi(ctx, in, taskID, gaps))
 
 	meta.CompilerActive = false
-	meta.VerificationMode = "coarse"
+	meta.VerificationMode = verificationMode
 	gaps = NormalizeGaps(gaps)
 	return gaps, meta
+}
+
+// checkEvidence has dcverify judge the bundle the caller opted into. Both
+// results are nil when none was supplied. A bundle nothing could check is an
+// error, never a run without one: the caller asked for this proof.
+func checkEvidence(ctx context.Context, in Input) (*dcverify.EvidenceCheckResponse, error) {
+	if in.Evidence == nil || in.EvidenceReport != nil || in.EvidenceErr != nil {
+		return in.EvidenceReport, in.EvidenceErr
+	}
+	if in.Rigor == nil {
+		return nil, dcverify.ErrNoBinary
+	}
+	return in.Rigor.EvidenceCheck(ctx, dcverify.EvidenceCheckRequest{
+		Contract:                 in.Evidence.ContractPath,
+		Bundle:                   in.Evidence.BundlePath,
+		ArtifactsRoot:            in.Evidence.ArtifactsRoot,
+		ExpectedContractSHA256:   in.Evidence.ExpectedContractSHA256,
+		ExpectedCapabilitySHA256: in.Evidence.ExpectedCapabilitySHA256,
+		ExpectedRunID:            in.Evidence.ExpectedRunID,
+		ExpectedSessionID:        in.Evidence.ExpectedSessionID,
+		ExpectedEpoch:            in.Evidence.ExpectedEpoch,
+	})
 }
 
 type runMeta struct {
@@ -1336,6 +1371,11 @@ func shortHash(s string) string {
 // sandbox is refused unless ParseSandbox accepts it, before anything runs or
 // is persisted.
 func VerifyTask(ctx context.Context, root string, client *store.Client, taskID string, gate GateState, sandbox, coveragePath string) (MCPResult, []Gap, error) {
+	return VerifyTaskWithOptions(ctx, root, client, taskID, gate, sandbox, coveragePath, VerifyOptions{})
+}
+
+// VerifyTaskWithOptions is VerifyTask with the opt-in parts of a run.
+func VerifyTaskWithOptions(ctx context.Context, root string, client *store.Client, taskID string, gate GateState, sandbox, coveragePath string, opts VerifyOptions) (MCPResult, []Gap, error) {
 	resolvedSandbox, err := ParseSandbox(sandbox)
 	if err != nil {
 		return MCPResult{}, nil, err
@@ -1426,6 +1466,7 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 		Requirements:         linked,
 		RequirementsErr:      linkedErr,
 		Reviews:              reviews,
+		Evidence:             opts.Evidence,
 		Root:                 root,
 		Task:                 task,
 		Sandbox:              resolvedSandbox,

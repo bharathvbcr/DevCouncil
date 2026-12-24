@@ -440,7 +440,7 @@ func TestEndToEndEntitledPRDispatchesSignedReviewAndCallbackUpdatesCheckRun(t *t
 			Title:  "Fix tax rounding",
 			Body:   "Adjusts rounding logic",
 			Base:   GitCommitRef{Ref: "main", SHA: baseSHA},
-			Head:   GitCommitRef{Ref: "feat/tax", SHA: headSHA},
+			Head:   GitCommitRef{Ref: "feat/tax", SHA: headSHA, Repo: &RepositoryBody{ID: 1001, FullName: "acme/payments"}},
 		},
 		Repository: RepositoryBody{
 			ID:         1001,
@@ -607,7 +607,7 @@ func TestStage1DedupShortCircuitAndUnentitledSkipReviewDispatch(t *testing.T) {
 			PullRequest: PullRequestBody{
 				Number: 42,
 				Base:   GitCommitRef{Ref: "main", SHA: baseSHA},
-				Head:   GitCommitRef{Ref: "feat/dup", SHA: headSHA},
+				Head:   GitCommitRef{Ref: "feat/dup", SHA: headSHA, Repo: &RepositoryBody{ID: 1, FullName: "o/r"}},
 			},
 			Repository: RepositoryBody{
 				ID: 1, Name: "r", FullName: "o/r", Private: true, Visibility: "private",
@@ -660,7 +660,7 @@ func TestStage1DedupShortCircuitAndUnentitledSkipReviewDispatch(t *testing.T) {
 			PullRequest: PullRequestBody{
 				Number: 7,
 				Base:   GitCommitRef{Ref: "main", SHA: baseSHA},
-				Head:   GitCommitRef{Ref: "feat/oss", SHA: headSHA},
+				Head:   GitCommitRef{Ref: "feat/oss", SHA: headSHA, Repo: &RepositoryBody{ID: 9, FullName: "org/oss"}},
 			},
 			Repository: RepositoryBody{
 				ID: 9, Name: "oss", FullName: "org/oss", Private: false, Visibility: "public",

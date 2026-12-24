@@ -1739,8 +1739,9 @@ impl Store {
                 let encoded: Result<Vec<EncodedDeltaRow>, String> = chunk
                     .into_par_iter()
                     .map(|(path, raw_deps, unresolved_blob)| {
-                        let deps = decode_raw_le_u64s(&raw_deps)?;
-                        let deps_blob = encode_deps_blob(&deps, &deps_dict_lookup)?;
+                        // Spilled as raw ids, before the dictionary existed.
+                        let deps_blob =
+                            encode_deps_blob(&decode_raw_le_u64s(&raw_deps)?, &deps_dict_lookup)?;
                         let file_edges = edges_by_file
                             .get(path.as_str())
                             .map_or(&[][..], Vec::as_slice);

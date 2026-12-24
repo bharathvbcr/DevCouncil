@@ -914,8 +914,28 @@ impl GenerationEdges {
         edges: Arc<Vec<StoredEdge>>,
         analysis: Option<AnalysisDisclosure>,
     ) -> Result<Self, UnknownEdgeKind> {
+        Ok(Self::builder_over(&edges)?.finish(analysis, EdgeOrder::AsPushed))
+    }
+
+    /// [`Self::build`], reading each edge's own `resolution` label instead of
+    /// reconstructing its evidence tier.
+    ///
+    /// For a caller whose rows carry the column: edges read from a store, or
+    /// resolved in this process and labelled by the resolver. An edge with no
+    /// label is still a labelled reconstruction, and an unknown label is an
+    /// error rather than a default, as in
+    /// [`GenerationEdgesBuilder::finish_with_stored_evidence`].
+    pub fn build_with_stored_evidence(
+        edges: Arc<Vec<StoredEdge>>,
+        analysis: Option<AnalysisDisclosure>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self::builder_over(&edges)?
+            .finish_with_stored_evidence(analysis, EdgeOrder::AsPushed)?)
+    }
+
+    fn builder_over(edges: &[StoredEdge]) -> Result<GenerationEdgesBuilder, UnknownEdgeKind> {
         let mut builder = GenerationEdgesBuilder::with_capacity(edges.len());
-        for edge in edges.iter() {
+        for edge in edges {
             let source_file = builder.intern_file(&edge.source_file);
             let target_file = builder.intern_file(&edge.target_file);
             builder.push_ranked(
@@ -928,7 +948,7 @@ impl GenerationEdges {
                 edge.resolution.as_deref(),
             )?;
         }
-        Ok(builder.finish(analysis, EdgeOrder::AsPushed))
+        Ok(builder)
     }
 
     /// The coverage disclosure of the generation these edges came from.

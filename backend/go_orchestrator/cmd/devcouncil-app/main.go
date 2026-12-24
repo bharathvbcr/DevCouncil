@@ -4,9 +4,19 @@
 // Secrets are read strictly from environment variables or mode-restricted key
 // files (never from CLI argv):
 //   - DEVCOUNCIL_WEBHOOK_SECRET:        GitHub App webhook HMAC-SHA256 secret
-//   - GITPULSE_PR_GATE_APP_SECRET:      shared HMAC secret for gitpulse-relay /v1/pr-gate/app-authorize and review dispatch
+//   - GITPULSE_PR_GATE_APP_SECRET:      shared HMAC secret for gitpulse-relay /v1/pr-gate/app-authorize, /v1/pr-gate/autofix-intent, and review dispatch
+//     (DEVCOUNCIL_RELAY_TOKEN is read when it is unset)
 //   - DEVCOUNCIL_REVIEW_CALLBACK_SECRET: HMAC-SHA256 secret for verifying /callbacks/manvi-review completions
 //   - DEVCOUNCIL_APP_PRIVATE_KEY_FILE:  path to PEM RSA private key (or --private-key-file)
+//
+// Relay egress: with --enable-autofix-intents, a relay URL and a relay secret,
+// every failing pull_request gate also POSTs an HMAC-signed
+// auto-fix intent (repository, PR number, head ref and SHAs, and up to 20
+// blocking or hard-safety findings) to the relay's /v1/pr-gate/autofix-intent.
+// The intent is scrubbed fail-closed first: if scrubbing fails nothing is sent.
+// Delivery is best-effort. It starts after the Check Runs are published, is
+// bounded at 10 seconds inside the --timeout job deadline, and its failure
+// changes no Check Run. Without the flag nothing is sent.
 //
 // Credential isolation: devcouncil-app holds GitHub App signing keys and holds
 // zero LLM provider credentials.
@@ -60,6 +70,7 @@ type appConfig struct {
 	verdictCacheMaxEntries     int
 	verdictCacheTTL            time.Duration
 	enableInlineReviewComments bool
+	enableAutoFixIntents       bool
 }
 
 func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
@@ -98,6 +109,10 @@ func buildServerAndCacheFromEnv(cfg appConfig) (*prgateapp.Server, *prgateapp.Re
 	var (
 		entChecker  prgateapp.EntitlementChecker
 		relaySecret string
+		// notifier stays a nil interface unless it is fully configured:
+		// NewServer wraps, and the job then calls, any non-nil value.
+		// NewServer also puts cfg.Scrubber in front of it.
+		notifier prgateapp.RelayNotifier
 	)
 	if strings.TrimSpace(cfg.relayURL) != "" {
 		relaySecret = strings.TrimSpace(os.Getenv("GITPULSE_PR_GATE_APP_SECRET"))
@@ -108,14 +123,30 @@ func buildServerAndCacheFromEnv(cfg appConfig) (*prgateapp.Server, *prgateapp.Re
 			BaseURL:      strings.TrimSpace(cfg.relayURL),
 			ServiceToken: relaySecret,
 		}
+		if cfg.enableAutoFixIntents && relaySecret != "" {
+			notifier = &prgateapp.HTTPRelayNotifier{
+				BaseURL:      strings.TrimSpace(cfg.relayURL),
+				ServiceToken: relaySecret,
+			}
+		}
+	}
+
+	if cfg.enableAutoFixIntents && notifier == nil {
+		return nil, nil, errors.New("--enable-autofix-intents requires --relay-url (or DEVCOUNCIL_RELAY_URL) and GITPULSE_PR_GATE_APP_SECRET (or DEVCOUNCIL_RELAY_TOKEN)")
+	}
+
+	for _, tool := range []struct{ flag, env, path string }{
+		{"--devmap-bin", "DEVMAP_BIN", cfg.devmapBin},
+		{"--dcverify-bin", "DCVERIFY_BIN", cfg.dcverifyBin},
+		{"--dcredact-bin", "DCREDACT_BIN", cfg.dcredactBin},
+	} {
+		if err := prgateapp.CheckToolPath(tool.path); err != nil {
+			return nil, nil, fmt.Errorf("%s (or %s): %w", tool.flag, tool.env, err)
+		}
 	}
 
 	var scrubber *redact.Scrubber
 	if bin := strings.TrimSpace(cfg.dcredactBin); bin != "" {
-		info, err := os.Stat(bin)
-		if err != nil || info.IsDir() {
-			return nil, nil, fmt.Errorf("resolve --dcredact-bin %q: executable not found", bin)
-		}
 		scrubber = &redact.Scrubber{Client: redact.New(bin), RequireBinary: true}
 	}
 
@@ -213,6 +244,7 @@ func buildServerAndCacheFromEnv(cfg appConfig) (*prgateapp.Server, *prgateapp.Re
 		GitHub:                     ghClient,
 		Entitlements:               entChecker,
 		Runner:                     runner,
+		Notifier:                   notifier,
 		ReviewDispatcher:           reviewDispatcher,
 		RepoCache:                  repoCacheClient,
 		ReviewCallbackSecret:       reviewCallbackSecret,
@@ -236,7 +268,7 @@ func run(args []string) int {
 	fs.StringVar(&cfg.appID, "app-id", os.Getenv("DEVCOUNCIL_APP_ID"), "GitHub App ID")
 	fs.StringVar(&cfg.privateKeyFile, "private-key-file", os.Getenv("DEVCOUNCIL_APP_PRIVATE_KEY_FILE"), "Path to GitHub App RSA private key PEM file")
 	fs.StringVar(&cfg.githubAPIBase, "github-api-base", envOr("DEVCOUNCIL_GITHUB_API_BASE", prgateapp.DefaultGitHubAPIBase), "GitHub REST API base URL")
-	fs.StringVar(&cfg.relayURL, "relay-url", os.Getenv("DEVCOUNCIL_RELAY_URL"), "GitPulse Relay base URL for private-repo entitlement enforcement")
+	fs.StringVar(&cfg.relayURL, "relay-url", os.Getenv("DEVCOUNCIL_RELAY_URL"), "GitPulse Relay base URL for private-repo entitlement enforcement; with a relay secret set, failing pull_request gates also POST a scrubbed auto-fix intent to it")
 	fs.StringVar(&cfg.repoCacheURL, "repo-cache-url", os.Getenv("DEVCOUNCIL_REPOCACHE_URL"), "Optional sandboxed repo-cache service base URL for minting worker checkout leases")
 	fs.BoolVar(&cfg.enableManviReview, "enable-manvi-review", envBoolOr("DEVCOUNCIL_ENABLE_MANVI_REVIEW", false), "Enable metered Manvi work.review.pr dispatch via gitpulse-relay")
 	fs.StringVar(&cfg.relayReviewPath, "relay-review-path", envOr("DEVCOUNCIL_RELAY_REVIEW_PATH", prgateapp.DefaultReviewDispatchPath), "GitPulse Relay endpoint path for metered Manvi PR review dispatch")
@@ -244,9 +276,9 @@ func run(args []string) int {
 	fs.StringVar(&cfg.reviewSignersFile, "review-signers-file", os.Getenv("DEVCOUNCIL_REVIEW_SIGNERS_FILE"), "Path to JSON file of trusted Ed25519 public keys for verifying dc.ReviewRecord attestations")
 	fs.IntVar(&cfg.reviewSliceBudget, "review-slice-budget", envIntOr("DEVCOUNCIL_REVIEW_SLICE_BUDGET", prgateapp.DefaultReviewSliceBudget), "Token budget for InternalReviewSlice built via devmap slice-pr")
 	fs.StringVar(&cfg.devcouncilBin, "devcouncil-bin", os.Getenv("DEVCOUNCIL_BIN"), "Deprecated (ignored): PR gate now executes in-process")
-	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("DEVMAP_BIN"), "Path to pinned devmap binary")
-	fs.StringVar(&cfg.dcverifyBin, "dcverify-bin", os.Getenv("DCVERIFY_BIN"), "Path to pinned dcverify binary")
-	fs.StringVar(&cfg.dcredactBin, "dcredact-bin", os.Getenv("DCREDACT_BIN"), "Optional path to pinned dcredact binary")
+	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("DEVMAP_BIN"), "Absolute path to pinned devmap binary, or a bare name on PATH")
+	fs.StringVar(&cfg.dcverifyBin, "dcverify-bin", os.Getenv("DCVERIFY_BIN"), "Absolute path to pinned dcverify binary, or a bare name on PATH")
+	fs.StringVar(&cfg.dcredactBin, "dcredact-bin", os.Getenv("DCREDACT_BIN"), "Optional absolute path to pinned dcredact binary, or a bare name on PATH")
 	fs.BoolVar(&cfg.buildIndex, "build-index", true, "Run devmap build before blast")
 	fs.DurationVar(&cfg.gateTimeout, "timeout", 5*time.Minute, "Per-PR background verification timeout")
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")
@@ -261,6 +293,7 @@ func run(args []string) int {
 	fs.Int64Var(&cfg.snapshotCacheMaxBytes, "snapshot-cache-max-bytes", envInt64Or("DEVCOUNCIL_SNAPSHOT_CACHE_MAX_BYTES", prgateapp.DefaultSnapshotCacheMaxBytes), "Maximum disk budget in bytes for the BaseSHA snapshot LRU cache")
 	fs.IntVar(&cfg.verdictCacheMaxEntries, "verdict-cache-max-entries", envIntOr("DEVCOUNCIL_VERDICT_CACHE_MAX_ENTRIES", prgateapp.DefaultVerdictMaxEntries), "Maximum entries in the in-memory PR Gate verdict cache")
 	fs.DurationVar(&cfg.verdictCacheTTL, "verdict-cache-ttl", envDurationOr("DEVCOUNCIL_VERDICT_CACHE_TTL", prgateapp.DefaultVerdictTTL), "TTL for cached deterministic PR Gate verdicts")
+	fs.BoolVar(&cfg.enableAutoFixIntents, "enable-autofix-intents", envBoolOr("DEVCOUNCIL_ENABLE_AUTOFIX_INTENTS", false), "Opt in to POSTing a signed, scrubbed auto-fix intent to the relay for each failing pull_request gate (requires --relay-url and a relay secret)")
 	fs.BoolVar(&cfg.enableInlineReviewComments, "enable-inline-review-comments", false, "Opt in to native GitHub Pull Request Reviews (requests pull_requests: write; default false uses Check Run annotations)")
 
 	if err := fs.Parse(args); err != nil {

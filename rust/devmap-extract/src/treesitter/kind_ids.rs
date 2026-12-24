@@ -52,6 +52,10 @@ pub(crate) mod flag {
     pub(crate) const PROTO_DECL_NAME: u32 = 1 << 24;
     pub(crate) const MULTI_NAME_SPEC: u32 = 1 << 25;
 
+    /// A loop header whose `left` declares only when the source writes a
+    /// declaration token; see `loop_target_may_be_plain`.
+    pub(crate) const PLAIN_LOOP_TARGET: u32 = 1 << 26;
+
     pub(crate) const NAME_REF_ANY: u32 = NAME_REF_TYPE | NAME_REF_NAME;
     pub(crate) const WALK_INTERESTING: u32 = EXTRACT_NODE | NAME_REF_ANY | HERITAGE;
 }
@@ -66,6 +70,19 @@ pub(crate) mod flag {
 /// instead of being suppressed as a local declaration.
 pub(crate) fn assignment_declares_local(lang: &str) -> bool {
     matches!(lang, "python" | "ruby" | "php" | "shell" | "powershell")
+}
+
+/// Whether a `kind` loop header of `lang` can assign to a variable that already
+/// exists: Go `for i = range xs`, JavaScript/TypeScript `for (x of xs)`.
+///
+/// CFML shares the `for_in_statement` kind but is left out: its undeclared loop
+/// variable stays a binding, as before.
+pub(crate) fn loop_target_may_be_plain(lang: &str, kind: &str) -> bool {
+    match kind {
+        "range_clause" => lang == "go",
+        "for_in_statement" => matches!(lang, "javascript" | "typescript" | "tsx"),
+        _ => false,
+    }
 }
 
 pub(crate) struct KindTable {
@@ -139,7 +156,10 @@ impl KindTable {
                 | "property_identifier"
                 | "private_property_identifier"
                 | "field_identifier"
-                | "simple_identifier" => {
+                | "simple_identifier"
+                // Emitted only as an assignment target; every declaring use is
+                // refused in `maybe_push_name_reference_inner`.
+                | "shorthand_property_identifier_pattern" => {
                     f |= flag::NAME_REF_NAME;
                 }
                 _ => {}
@@ -294,6 +314,9 @@ impl KindTable {
             if is_assignment_left {
                 f |= flag::ASSIGNMENT_LEFT;
             }
+            if loop_target_may_be_plain(lang, kind) {
+                f |= flag::PLAIN_LOOP_TARGET;
+            }
             if kind == "closure_parameters" {
                 f |= flag::CLOSURE_PARAMETERS;
             }
@@ -390,6 +413,7 @@ fn specialized_extract_kinds(lang: &str) -> Option<&'static [&'static str]> {
             "function_signature_item",
             "struct_item",
             "enum_item",
+            "union_item",
             "trait_item",
             "type_item",
             "const_item",
@@ -399,6 +423,7 @@ fn specialized_extract_kinds(lang: &str) -> Option<&'static [&'static str]> {
             "call_expression",
             "let_declaration",
             "struct_expression",
+            "struct_pattern",
         ],
         "go" => &[
             "function_declaration",

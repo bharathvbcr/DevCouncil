@@ -236,7 +236,14 @@ use super::*;
 /// unresolved rows are stale.
 /// 41: a Swift name is vetoed as an SDK or prelude name only by a declaration
 /// its file can name, so stored Swift unresolved classes are stale.
-/// 42: members a `pnpm-workspace.yaml` lists, and workspace members whose
+/// 42 (recovered-ports line): a Rust field or return type that several crates declare names the one
+/// its own crate declares (`rust_names_same_type_in_crate`), and a member filed
+/// under the bare name by another crate's type is not this crate's
+/// (`rust_member_is_a_namesakes`), so stored Rust edges and unresolved rows are
+/// stale. The persisted resolver snapshot also changed for Go: neither the
+/// per-file surface digest nor the Go model's function signatures hold byte
+/// spans, so digests and models stored by an earlier epoch are not comparable.
+/// 42 (main line): members a `pnpm-workspace.yaml` lists, and workspace members whose
 /// `package.json` an ignore rule hides, link their package name to a directory,
 /// so imports of them bind; stored JS/TS edges and unresolved classes are stale.
 /// A TypeScript chain looks a method up on the file that declares its type, a
@@ -252,7 +259,18 @@ use super::*;
 /// unreachable file that another file decides was carried over, and nothing
 /// else in a stored generation says so: an unchanged repository would keep
 /// them.
-pub const RESOLUTION_REUSE_EPOCH: &str = "44";
+/// 45: Enforces Go package boundaries (requiring same-package or dot-import)
+/// and JS/TS ES-module boundaries (declining cross-module bare UniqueGlobal
+/// call leaks unless target is an ambient `.d.ts` or HTML script) in
+/// `bare_call_module_boundary_out_of_scope`. Stored Go and JS/TS edges and
+/// unresolved rows are stale.
+/// 46: Rust `resolve_member_reference` resolves `struct_pattern` and
+/// `Enum::Variant` type-path field references against `type_fields` (against
+/// extraction v149), so stored Rust edges and unresolved rows are stale.
+/// 47: a Rust type name belongs to the crate that wrote it, so bindings that
+/// crossed crates to a namesake are gone, and a Go file's surface digest no
+/// longer covers byte positions, so digests and models saved before it differ.
+pub const RESOLUTION_REUSE_EPOCH: &str = "47";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -2510,7 +2528,19 @@ impl Resolver {
                         self.inherited_method(family, &class_type, &call.callee_name)
                             .map(|(file, symbol, _)| (file, symbol))
                     })
-                    .flatten();
+                    .flatten()
+                    .filter(|(file, _)| {
+                        family != LangFamily::Rust
+                            || !self.rust_refuses_a_namesakes_member(
+                                ext,
+                                call.caller_symbol.as_deref(),
+                                recv,
+                                site_binding,
+                                &class_type,
+                                file,
+                                call.span.start_byte,
+                            )
+                    });
                     // Failing that, the one a Rust blanket impl
                     // supplies — see `rust_blanket_method` for its tier.
                     let blanket = (family == LangFamily::Rust
@@ -4220,19 +4250,22 @@ impl Resolver {
                         target_f,
                         target_identity,
                         true,
-                    ) && !self.plain_c_caller_declines_method(
-                        family,
-                        devmap_extract::model::code_language_of(&ext.language, &ext.engine),
-                        &call.callee_name,
-                        target_f,
-                        target_identity,
-                    ) && !self.rust_call_unique_rung_declines(
-                        family,
-                        &ext.file_path,
-                        &call.callee_name,
-                        target_f,
-                        Site::of(call.span.start_byte),
-                    ) {
+                    ) && !self.bare_call_module_boundary_out_of_scope(ext, family, target_f)
+                        && !self.plain_c_caller_declines_method(
+                            family,
+                            devmap_extract::model::code_language_of(&ext.language, &ext.engine),
+                            &call.callee_name,
+                            target_f,
+                            target_identity,
+                        )
+                        && !self.rust_call_unique_rung_declines(
+                            family,
+                            &ext.file_path,
+                            &call.callee_name,
+                            target_f,
+                            Site::of(call.span.start_byte),
+                        )
+                    {
                         match self.rust_item_visible_at(
                             family,
                             &ext.file_path,

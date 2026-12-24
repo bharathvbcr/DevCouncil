@@ -34,7 +34,7 @@ struct ExtractionV30Reader {
 /// v125 #425, v126 #424, v127 Rust path qualifiers).
 #[test]
 fn extraction_schema_version_is_not_moved_by_access_mode() {
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "148");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "154");
 }
 
 #[test]
@@ -481,4 +481,207 @@ func (c *Counter) Update() int {
         vec![Some(AccessMode::ReadWrite)],
         "Go compound `c.total += 1` must be ReadWrite"
     );
+}
+
+/// The recorded modes of every value reference to `name`, in source order.
+fn access_modes(path: &str, source: &str, name: &str) -> Vec<AccessMode> {
+    let mut references: Vec<_> = extract_file(path, source)
+        .references
+        .into_iter()
+        .filter(|r| r.name == name && r.kind == ReferenceKind::Name)
+        .collect();
+    references.sort_by_key(|r| r.span.start_byte);
+    references
+        .into_iter()
+        .map(|r| r.access_mode.expect("a value reference records its mode"))
+        .collect()
+}
+
+use AccessMode::{Read, ReadWrite, Write};
+
+#[test]
+fn rust_destructuring_assignment_targets_are_writes() {
+    let source = r#"
+static mut A: i32 = 0;
+static mut B: i32 = 0;
+struct State { count: i32, total: i32 }
+fn update(s: &mut State) {
+    unsafe {
+        (A, s.count) = (1, 2);
+        [s.total, (B, _)] = [3, (4, 5)];
+        let pair = (A, [B]);
+    }
+}
+"#;
+    let modes = |name| access_modes("src/lib.rs", source, name);
+    assert_eq!(modes("A"), [Write, Read]);
+    assert_eq!(modes("B"), [Write, Read]);
+    assert_eq!(modes("count"), [Write]);
+    assert_eq!(modes("total"), [Write]);
+}
+
+#[test]
+fn rust_destructuring_reads_on_the_right_side_stay_reads() {
+    let source = r#"
+struct State { count: i32, total: i32 }
+fn swap(s: &mut State, o: &State) {
+    (s.count, s.total) = (o.total, o.count);
+}
+"#;
+    assert_eq!(access_modes("src/lib.rs", source, "count"), [Write, Read]);
+    assert_eq!(access_modes("src/lib.rs", source, "total"), [Write, Read]);
+}
+
+#[test]
+fn rust_mut_borrows_are_read_writes() {
+    let source = r#"
+static mut COUNTER: i32 = 0;
+struct State { count: i32, inner: Inner }
+struct Inner { flag: bool }
+fn update(s: &mut State) {
+    bump(&mut s.count);
+    look(&s.count);
+    bump(&mut (s.count));
+    // The tuple is a temporary; its elements are only read.
+    pair(&mut (s.count, 1));
+    set(&mut s.inner.flag);
+    unsafe { bump(&mut COUNTER); }
+}
+"#;
+    let modes = |name| access_modes("src/lib.rs", source, name);
+    assert_eq!(modes("count"), [ReadWrite, Read, ReadWrite, Read]);
+    assert_eq!(modes("flag"), [ReadWrite]);
+    assert_eq!(modes("inner"), [Read]);
+    assert_eq!(modes("COUNTER"), [ReadWrite]);
+}
+
+#[test]
+fn python_destructuring_and_loop_targets_are_writes() {
+    let source = r#"
+A = 0
+B = 0
+C = 0
+
+def update(self, rows):
+    global A, B, C
+    (A, self.x) = 1, 2
+    [self.y, (B, *self.rest)] = rows
+    for C, self.z in rows:
+        print(C)
+    return A, [B]
+"#;
+    let modes = |name| access_modes("state.py", source, name);
+    assert_eq!(modes("A"), [Write, Read]);
+    assert_eq!(modes("B"), [Write, Read]);
+    assert_eq!(modes("C"), [Write, Read]);
+    for member in ["x", "y", "rest", "z"] {
+        assert_eq!(modes(member), [Write], "{member}");
+    }
+}
+
+#[test]
+fn a_python_loop_target_without_global_still_binds_a_local() {
+    let source = "C = 0\n\ndef f(rows):\n    for C in rows:\n        print(C)\n";
+    assert!(access_modes("state.py", source, "C").is_empty());
+}
+
+#[test]
+fn javascript_family_destructuring_assignment_targets_are_writes() {
+    let source = r#"
+let first = 0;
+let second = 0;
+let fallback = 0;
+let key = "k";
+let rest = [];
+function update(obj, arr) {
+    [first, obj.a, ...rest] = arr;
+    ({ first, renamed: second, nested: { deep: obj.b } } = obj);
+    ({ first = fallback, [key]: second = fallback } = obj);
+    return first + second;
+}
+"#;
+    for path in ["state.js", "state.ts", "state.tsx"] {
+        let modes = |name| access_modes(path, source, name);
+        assert_eq!(modes("first"), [Write, Write, Write, Read], "{path}");
+        assert_eq!(modes("second"), [Write, Write, Read], "{path}");
+        assert_eq!(modes("rest"), [Write], "{path}");
+        assert_eq!(modes("a"), [Write], "{path}");
+        assert_eq!(modes("b"), [Write], "{path}");
+        // A default value and a computed key are evaluated, not assigned.
+        assert_eq!(modes("fallback"), [Read, Read], "{path}");
+        assert_eq!(modes("key"), [Read], "{path}");
+    }
+}
+
+#[test]
+fn javascript_family_shorthand_declarations_emit_no_reference() {
+    let source = r#"
+let shared = 0;
+function parameter({ shared }) { return 1; }
+const arrow = ({ shared }) => 1;
+function declared(obj, rows) {
+    const { shared } = obj;
+    for (const { shared } of rows) { obj.use(); }
+    try { obj.use(); } catch ({ shared }) { obj.use(); }
+}
+"#;
+    for path in ["state.js", "state.ts", "state.tsx"] {
+        assert!(access_modes(path, source, "shared").is_empty(), "{path}");
+    }
+}
+
+#[test]
+fn javascript_family_loop_targets_without_a_declaration_are_writes() {
+    let source = r#"
+let item = 0;
+let name = "";
+function assigns(obj, rows) {
+    for (item of rows) { obj.use(item); }
+    for (obj.cursor in rows) { obj.use(); }
+    for ({ name } of rows) { obj.use(name); }
+}
+function declares(obj, rows) {
+    for (const item of rows) { obj.use(item); }
+    for (let { name } of rows) { obj.use(name); }
+}
+"#;
+    for path in ["state.js", "state.ts", "state.tsx"] {
+        let modes = |name| access_modes(path, source, name);
+        assert_eq!(modes("item"), [Write, Read], "{path}");
+        assert_eq!(modes("cursor"), [Write], "{path}");
+        assert_eq!(modes("name"), [Write, Read], "{path}");
+    }
+}
+
+#[test]
+fn go_range_targets_without_a_declaration_are_writes() {
+    let source = r#"
+package p
+
+var index int
+
+type State struct{ last int }
+
+func assigns(s *State, xs []int) int {
+	for index, s.last = range xs {
+		use(index)
+	}
+	return s.last
+}
+
+func declares(xs []int) {
+	for index := range xs {
+		use(index)
+	}
+}
+
+func local(xs []int) {
+	var index int
+	for index = range xs {
+		use(index)
+	}
+}
+"#;
+    assert_eq!(access_modes("main.go", source, "index"), [Write, Read]);
+    assert_eq!(access_modes("main.go", source, "last"), [Write, Read]);
 }
