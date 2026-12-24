@@ -14,6 +14,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 const (
@@ -572,6 +573,7 @@ func TestSecretPathsAreWithheld(t *testing.T) {
 }
 
 func TestAssembleFromRepoWithWarmFakeDevMap(t *testing.T) {
+	testsupport.RequireShellFakes(t)
 	// Create a real ephemeral git repository with two commits.
 	repo := t.TempDir()
 	runGit := func(args ...string) string {
@@ -862,6 +864,15 @@ func TestAssemblePopulatesGraphCompletenessAndRendersWarning(t *testing.T) {
 					Unavailable: []devmap.BlastUnavailable{{Kind: "change_unattributed"}},
 				},
 				signal: "blast:unattributed_mismatch",
+			},
+			{
+				name: "result_truncated",
+				blast: &devmap.Blast{
+					Change:     testBaseSHA + ".." + testHeadSHA,
+					Complete:   true,
+					Truncation: &devmap.BlastTruncation{ArraysTotal: 1, Arrays: []devmap.BlastTruncatedArray{{Pointer: "/seeds", Kept: 0, Total: 9}}},
+				},
+				signal: "blast:result_truncated",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

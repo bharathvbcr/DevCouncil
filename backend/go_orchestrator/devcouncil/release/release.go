@@ -838,6 +838,10 @@ type Sources struct {
 	NpmPublishPath      string
 	ReleaseWorkflowPath string
 	NotesDir            string
+	// SchemaVersionsPath and ReleaseTrainPath feed release-compat.json; see
+	// compat.go. Inspect reads them only when Options.CompatPath is set.
+	SchemaVersionsPath string
+	ReleaseTrainPath   string
 }
 
 // DefaultSources is where the gate reads from in a checkout rooted at root.
@@ -862,13 +866,20 @@ func DefaultSources(root string) Sources {
 		NpmPublishPath:      filepath.Join(root, ".github", "workflows", "npm-publish.yml"),
 		ReleaseWorkflowPath: filepath.Join(root, ".github", "workflows", "release.yml"),
 		NotesDir:            filepath.Join(root, "docs", "releases"),
+		SchemaVersionsPath:  filepath.Join(root, "protocols", "schema-versions", "v1.json"),
+		ReleaseTrainPath:    filepath.Join(root, "protocols", "release-train", "v1.json"),
 	}
 }
 
 // Options narrows or widens what Inspect checks.
 type Options struct {
-	Tag           string
-	ArtifactsDir  string
+	Tag          string
+	ArtifactsDir string
+	// CompatPath is the release-compat.json to hold to this checkout and to
+	// ArtifactsDir. Empty skips the check.
+	CompatPath string
+	// Commit is the commit being released, which CompatPath must name.
+	Commit        string
 	SkipWorkflows bool
 }
 
@@ -1083,12 +1094,7 @@ func Inspect(src Sources, opts Options) Result {
 		if missing := MissingArchives(opts.ArtifactsDir, RequiredArchives); len(missing) > 0 {
 			errs = append(errs, "required release archives missing: "+strings.Join(missing, ", "))
 		}
-		required := slices.Clone(RequiredInstallers)
-		for _, asset := range declaredInstallers {
-			if !slices.Contains(required, asset) {
-				required = append(required, asset)
-			}
-		}
+		required := withDeclaredInstallers(declaredInstallers)
 		if missing := MissingArchives(opts.ArtifactsDir, required); len(missing) > 0 {
 			errs = append(errs, "required release installers missing: "+strings.Join(missing, ", "))
 		}
@@ -1101,7 +1107,23 @@ func Inspect(src Sources, opts Options) Result {
 		}
 	}
 
+	if opts.CompatPath != "" {
+		errs = append(errs, ValidateCompatManifest(src, opts.CompatPath, opts.ArtifactsDir, opts.Tag, identity, opts.Commit)...)
+	}
+
 	return Result{Version: identity, Errors: errs}
+}
+
+// withDeclaredInstallers is every installer asset a release must carry:
+// RequiredInstallers plus the ones dist-workspace.toml declares.
+func withDeclaredInstallers(declared []string) []string {
+	required := slices.Clone(RequiredInstallers)
+	for _, asset := range declared {
+		if !slices.Contains(required, asset) {
+			required = append(required, asset)
+		}
+	}
+	return required
 }
 
 // formulaGaps holds the shipped crate's Homebrew formula key to the homebrew

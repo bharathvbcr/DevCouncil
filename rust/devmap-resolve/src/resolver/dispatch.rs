@@ -1111,7 +1111,12 @@ impl Resolver {
                 .iter()
                 .filter(|hit| self.rust_member_hit_is_visible_from(&ext.file_path, hit, class_type))
                 .collect();
-            if visible.is_empty() {
+            let first_file = &visible.first()?.0;
+            if visible.iter().all(|(path, _)| path == first_file)
+                && self.rust_refuses_a_namesakes_member(
+                    ext, scope, receiver, binding, class_type, first_file, site_pos,
+                )
+            {
                 return None;
             }
             if let Some(first) = visible
@@ -1332,6 +1337,49 @@ impl Resolver {
                 .external_imports
                 .get(&ext.file_path)
                 .is_some_and(|imports| imports.contains_key(class_type))
+    }
+
+    /// Whether the type of `receiver` may have come from a path rather than from
+    /// the bare name `class_type`: the binding or constructor spells one
+    /// (`beta::Engine::new()`), the value is another module's (`beta::make()`),
+    /// or the file writes `beta::Engine` somewhere. Such a receiver need not be
+    /// the `Engine` of the caller's crate.
+    pub(super) fn rust_receiver_type_may_be_foreign(
+        ext: &Extraction,
+        scope: Option<&str>,
+        receiver: &str,
+        binding: Option<&LocalBinding>,
+        class_type: &str,
+    ) -> bool {
+        let leaves_the_crate = |shape: &str| {
+            shape.contains("::")
+                && !["crate::", "self::", "super::"]
+                    .iter()
+                    .any(|root| shape.starts_with(root))
+        };
+        let scope = binding.and_then(|b| b.scope.as_deref()).or(scope);
+        leaves_the_crate(receiver)
+            || binding
+                .and_then(|b| b.initializer.as_deref())
+                .is_some_and(leaves_the_crate)
+            || Self::rust_receiver_written_type_path(ext, scope, receiver, binding, class_type)
+                .is_some_and(|path| path.contains("::"))
+            || Self::rust_file_qualifies_type(ext, class_type)
+    }
+
+    /// Whether `ext` spells a type `type_name` by path anywhere.
+    fn rust_file_qualifies_type(ext: &Extraction, type_name: &str) -> bool {
+        ext.references
+            .iter()
+            .filter(|written| written.kind == ReferenceKind::Type && written.name == type_name)
+            .any(|written| {
+                ext.references.iter().any(|qualifier| {
+                    qualifier.kind == ReferenceKind::TypeQualifier
+                        && ((qualifier.span.start_byte, qualifier.span.end_byte)
+                            == (written.span.start_byte, written.span.end_byte)
+                            || qualifier.span.end_byte + 2 == written.span.start_byte)
+                })
+            })
     }
 
     /// Extract the written Rust type path (bare like `Client` or qualified like

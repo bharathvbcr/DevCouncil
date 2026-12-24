@@ -31,7 +31,8 @@ pub(super) fn maybe_push_name_reference(
         | "property_identifier"
         | "private_property_identifier"
         | "field_identifier"
-        | "simple_identifier" => ReferenceKind::Name,
+        | "simple_identifier"
+        | "shorthand_property_identifier_pattern" => ReferenceKind::Name,
         _ => return,
     };
     maybe_push_name_reference_inner(
@@ -133,7 +134,7 @@ fn maybe_push_name_reference_inner(
     if defining
         && lang == "python"
         && ref_kind == ReferenceKind::Name
-        && python_is_assignment_target(node)
+        && python_is_rebinding_target(node)
     {
         let scope = enclosing_scope_node(node);
         if is_callable_node(scope) {
@@ -178,6 +179,16 @@ fn maybe_push_name_reference_inner(
         || (lang == "swift"
             && swift_leading_dot_member(node, source)
             && swift_leading_dot_context(node, source).is_none())
+    {
+        return;
+    }
+    // `{ a }` in a pattern names a variable only where the pattern is assigned
+    // to: `({ a } = obj)`, `for ({ a } of rows)`. Everywhere else it declares
+    // `a`, and not every declaring position is visible to `is_defining_name` (a
+    // JavaScript parameter pattern carries no field), so the shape is admitted
+    // by what it writes rather than by what it is not.
+    if node.kind() == "shorthand_property_identifier_pattern"
+        && classify_access_mode(node, ref_kind, source) != Some(AccessMode::Write)
     {
         return;
     }
@@ -307,13 +318,16 @@ fn maybe_push_name_reference_inner(
     });
 }
 
-/// Whether `node` sits on the `left` field of a Python `assignment` or
-/// `augmented_assignment` (optionally wrapped in binding/destructuring nodes).
-fn python_is_assignment_target(node: Node) -> bool {
+/// Whether `node` sits on the `left` field of a Python `assignment`,
+/// `augmented_assignment` or `for_statement` (optionally wrapped in
+/// binding/destructuring nodes).
+fn python_is_rebinding_target(node: Node) -> bool {
     let mut current = node;
     while let Some(parent) = bounded_parent(current) {
-        if matches!(parent.kind(), "assignment" | "augmented_assignment")
-            && field_contains(parent, "left", node)
+        if matches!(
+            parent.kind(),
+            "assignment" | "augmented_assignment" | "for_statement"
+        ) && field_contains(parent, "left", node)
         {
             return true;
         }
@@ -362,6 +376,42 @@ fn assignment_access_mode(parent: Node, source: &str) -> AccessMode {
     AccessMode::Write
 }
 
+/// Whether a loop header [`loop_target_may_be_plain`] admits is written with a
+/// declaration: Go `for i := range xs`, JavaScript `for (const x of xs)`.
+/// Without one, its `left` assigns to variables that already exist.
+fn loop_header_declares(header: Node) -> bool {
+    if header.kind() == "for_in_statement" {
+        return header.child_by_field_name("kind").is_some();
+    }
+    let mut cursor = header.walk();
+    let declares = header
+        .children(&mut cursor)
+        .any(|child| child.kind() == ":=");
+    declares
+}
+
+/// Whether `child` is a part of the destructuring pattern `parent` that is
+/// itself assigned when the pattern is: an element, a property's value, the
+/// left of a default. A property key and a default value are read.
+///
+/// Rust, and Swift for tuples, spell the pattern with the literal's own node
+/// kinds, so a `true` here says only that the climb may go on; the assignment
+/// above decides.
+fn is_destructured_part(parent: Node, child: Node) -> bool {
+    let is_field = |field: &str| {
+        parent
+            .child_by_field_name(field)
+            .is_some_and(|part| part.id() == child.id())
+    };
+    match parent.kind() {
+        "tuple_pattern" | "list_pattern" | "list_splat_pattern" | "array_pattern"
+        | "object_pattern" | "rest_pattern" | "tuple_expression" | "array_expression" => true,
+        "pair_pattern" => is_field("value"),
+        "assignment_pattern" | "object_assignment_pattern" => is_field("left"),
+        _ => false,
+    }
+}
+
 /// Classify whether a value-position `ReferenceKind::Name` occurrence is a
 /// read, a write, or a read-write access. Non-value references (types,
 /// heritage, qualifiers) return `None` (unrecorded).
@@ -374,7 +424,10 @@ pub(super) fn classify_access_mode(
         return None;
     }
     let mut expr = lift_member_access_expr(node);
-    for _ in 0..8 {
+    let mut destructured = false;
+    // Each property level of an object pattern is two nodes, so the bound
+    // leaves room for nested destructuring.
+    for _ in 0..16 {
         let Some(parent) = bounded_parent(expr) else {
             break;
         };
@@ -387,6 +440,32 @@ pub(super) fn classify_access_mode(
         ) {
             expr = parent;
             continue;
+        }
+        if is_destructured_part(parent, expr) {
+            destructured = true;
+            expr = parent;
+            continue;
+        }
+        // Rust `&mut place` hands out the right to read and write it. `&mut (a, b)`
+        // borrows a temporary built from reads of `a` and `b`.
+        if parent.kind() == "reference_expression" {
+            let mut cursor = parent.walk();
+            let mutable = parent
+                .children(&mut cursor)
+                .any(|child| child.kind() == "mutable_specifier");
+            if mutable && !destructured {
+                return Some(AccessMode::ReadWrite);
+            }
+            break;
+        }
+        // A declared loop variable is refused before this point, so what
+        // reaches a loop header's `left` is a place that already exists.
+        if matches!(
+            parent.kind(),
+            "range_clause" | "for_in_statement" | "for_statement" | "for_in_clause"
+        ) && field_contains(parent, "left", expr)
+        {
+            return Some(AccessMode::Write);
         }
         if matches!(
             parent.kind(),
@@ -564,7 +643,7 @@ pub(super) fn rust_macro_member_name(node: Node, lang: &str) -> bool {
     lang == "rust"
         && node.kind() == "identifier"
         && bounded_parent(node).is_some_and(|parent| parent.kind() == "token_tree")
-        && crate::parent_index::prev_sibling_of(node).is_some_and(|prev| prev.kind() == ".")
+        && node.prev_sibling().is_some_and(|prev| prev.kind() == ".")
 }
 
 /// Grammar keys with a language-specific arm in `extract_node`.
@@ -1150,7 +1229,7 @@ pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool
             return true;
         }
         if (next_flags & flag::ASSIGNMENT_LEFT) != 0 && field_contains(parent, "left", node) {
-            return true;
+            return (next_flags & flag::PLAIN_LOOP_TARGET) == 0 || loop_header_declares(parent);
         }
         if (next_flags & flag::CLOSURE_PARAMETERS) != 0 {
             return true;
@@ -1370,7 +1449,8 @@ pub(super) fn is_defining_name_fallback(node: Node, lang: Option<&str>) -> bool 
                     | "augmented_assignment_expression"
             ));
         if is_assignment_left && field_contains(parent, "left", node) {
-            return true;
+            return !lang.is_some_and(|lang| loop_target_may_be_plain(lang, parent.kind()))
+                || loop_header_declares(parent);
         }
         // A Rust closure parameter is a binding site. `closure_parameters`
         // has no fields, so neither the `pattern` test above nor the wrapper

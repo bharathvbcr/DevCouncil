@@ -441,6 +441,16 @@ func TestPartialCoverageAndUnexplainedIncompleteBlastRunEverything(t *testing.T)
 		wantEverything(t, BuildPlan(in), "partial_coverage")
 	})
 
+	t.Run("result_truncated", func(t *testing.T) {
+		in := inputs(withChanged("rust/ca/src/engine.rs"), withTests("rust/ca/src/engine.rs"))
+		in.Blast.Truncation = &devmap.BlastTruncation{ArraysTotal: 1, Arrays: []devmap.BlastTruncatedArray{{Pointer: "/tests", Kept: 1, Total: 9}}}
+		p := BuildPlan(in)
+		wantEverything(t, p, "result_truncated")
+		if p.Blast == nil || p.Blast.Complete {
+			t.Errorf("the plan recorded a cut blast as complete: %+v", p.Blast)
+		}
+	})
+
 	t.Run("unexplained_incomplete", func(t *testing.T) {
 		in := inputs(withChanged("rust/ca/src/engine.rs"), withTests("rust/ca/src/engine.rs"))
 		in.Blast.Complete = false
@@ -1127,4 +1137,42 @@ func TestMultiLanguageManifestsAndUnmappedChangesWidenToEverything(t *testing.T)
 		in.RepoRoot = root
 		wantEverything(t, BuildPlan(in), "no reached test")
 	})
+}
+
+func TestACapNoticeCarriesTheProducersReason(t *testing.T) {
+	depth, reached, found := 3, 25, 2
+	p := BuildPlan(inputs(withTests("rust/ca/src/engine.rs"), func(b *devmap.Blast) {
+		b.Complete = false
+		b.Unavailable = append(b.Unavailable,
+			devmap.BlastUnavailable{Kind: "impact_incomplete", Depth: &depth, Reached: &reached, Reason: "stopped at\ndepth 3", Raw: []byte(`{}`)},
+			devmap.BlastUnavailable{Kind: "affected_tests_incomplete", Found: &found, Reason: strings.Repeat("x", 5000), Raw: []byte(`{}`)},
+		)
+	}))
+	if p.Everything || len(p.Notices) != 2 {
+		t.Fatalf("everything=%t notices=%q; a reason must not widen the selection", p.Everything, p.Notices)
+	}
+	if want := "blast impact_incomplete (depth=3 reached=25 reason: stopped at depth 3): "; !strings.Contains(p.Notices[0], want) {
+		t.Errorf("notice %q does not contain %q", p.Notices[0], want)
+	}
+	if want := "blast affected_tests_incomplete (found=2 reason: xxx"; !strings.Contains(p.Notices[1], want) || len(p.Notices[1]) > 500 {
+		t.Errorf("notice (%d bytes) %.80q does not start with %q, or is unbounded", len(p.Notices[1]), p.Notices[1], want)
+	}
+}
+
+// A depth devmap would refuse is a usage error. Left to the blast it would fail
+// the blast, and the plan would quietly become everything.
+func TestPlanRefusesABlastDepthOutOfRange(t *testing.T) {
+	for _, depth := range []string{"-1", "65", "x"} {
+		out := filepath.Join(t.TempDir(), "plan.json")
+		var stdout, stderr bytes.Buffer
+		if code := run(context.Background(), []string{"plan", "--blast-depth", depth, "--out", out}, &stdout, &stderr); code != 2 {
+			t.Errorf("--blast-depth %s: exit %d, want 2", depth, code)
+		}
+		if _, err := os.Stat(out); !os.IsNotExist(err) {
+			t.Errorf("--blast-depth %s wrote a plan (stat err = %v)", depth, err)
+		}
+		if depth != "x" && !strings.Contains(stderr.String(), "--blast-depth must be in 0..64") {
+			t.Errorf("--blast-depth %s: stderr %q does not name the range", depth, stderr.String())
+		}
+	}
 }

@@ -33,7 +33,8 @@ const (
 	// BlastSignalHardFailure is a non-waivable completeness or attribution
 	// integrity failure: partial_coverage, file_not_indexed, file_renamed,
 	// deleted no_post_image_lines, basis_mismatch, content_unavailable,
-	// beyond_end_of_file, unexplained Complete==false, or any unknown kind/reason.
+	// beyond_end_of_file, unexplained Complete==false, a byte-budget cut
+	// (result_truncated), or any unknown kind/reason.
 	// Both prgate and dctestselect fail closed on this class.
 	BlastSignalHardFailure
 )
@@ -58,6 +59,9 @@ const (
 	BlastSignalKindBeyondEndOfFile       BlastSignalKind = "beyond_end_of_file"
 	BlastSignalKindUnknownUnattributed   BlastSignalKind = "unknown_unattributed"
 	BlastSignalKindIncompleteUnexplained BlastSignalKind = "incomplete_unexplained"
+	// BlastSignalKindResultTruncated: devmap cut lists out of the answer to fit
+	// a JSON byte budget (Blast.Truncation).
+	BlastSignalKindResultTruncated BlastSignalKind = "result_truncated"
 )
 
 // BlastSignal is one classified completeness finding from a DevMap blast.
@@ -69,6 +73,8 @@ type BlastSignal struct {
 	Status  string          // original status for no_post_image_lines
 	Depth   *int            // depth cap for impact_incomplete
 	Reached *int            // symbols reached for impact_incomplete
+	Found   *int            // tests found for affected_tests_incomplete
+	Reason  string          // producer's reason for an unavailable entry, as sent (see BlastReasonText)
 	Raw     json.RawMessage // raw unavailable entry when present
 }
 
@@ -106,8 +112,26 @@ func IsBenignUnattributed(u BlastUnattributed, hasSeeds bool) bool {
 
 // ClassifyCompleteness classifies this blast's completeness signals using the
 // canonical fail-closed policy.
+//
+// An answer cut to fit a byte budget adds result_truncated, a hard failure,
+// whatever the producer's own completeness words say. When the cut may have
+// reached the lists the cross-checks compare, a disagreement between them (or
+// complete=false with no cause left to read) is the cut's doing, and is not
+// reported as the producer contradicting itself.
 func (b *Blast) ClassifyCompleteness() BlastClassification {
-	return ClassifyBlastCompleteness(b.Complete, b.Unavailable, b.Unattributed, len(b.Seeds) > 0)
+	tr := b.Truncation
+	if tr == nil {
+		return ClassifyBlastCompleteness(b.Complete, b.Unavailable, b.Unattributed, len(b.Seeds) > 0)
+	}
+	comparable := !tr.Cut("/unavailable") && !tr.Cut("/unattributed") && !tr.Cut("/seeds")
+	cls := classifyBlastCompleteness(b.Complete, b.Unavailable, b.Unattributed, len(b.Seeds) > 0, comparable)
+	if !cls.UnattributedMismatch {
+		cls.Signals = append(cls.Signals, BlastSignal{
+			Class: BlastSignalHardFailure,
+			Kind:  BlastSignalKindResultTruncated,
+		})
+	}
+	return cls
 }
 
 // ClassifyBlastCompleteness classifies DevMap blast completeness signals using
@@ -125,6 +149,12 @@ func (b *Blast) ClassifyCompleteness() BlastClassification {
 //     beyond_end_of_file, unexplained !complete, and any unknown unavailable or
 //     unattributed kind -> BlastSignalHardFailure.
 func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, unattributed []BlastUnattributed, hasSeeds bool) BlastClassification {
+	return classifyBlastCompleteness(complete, unavailable, unattributed, hasSeeds, true)
+}
+
+// classifyBlastCompleteness is ClassifyBlastCompleteness with its checks of one
+// list against another made only when crossCheck says the lists are whole.
+func classifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, unattributed []BlastUnattributed, hasSeeds, crossCheck bool) BlastClassification {
 	hasChangeUnattrib := false
 	for _, u := range unavailable {
 		if u.Kind == "change_unattributed" {
@@ -139,7 +169,7 @@ func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, un
 			break
 		}
 	}
-	if hasChangeUnattrib != hasSignificantUnattrib {
+	if crossCheck && hasChangeUnattrib != hasSignificantUnattrib {
 		return BlastClassification{UnattributedMismatch: true}
 	}
 
@@ -154,6 +184,8 @@ func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, un
 				RawKind: u.Kind,
 				Depth:   u.Depth,
 				Reached: u.Reached,
+				Found:   u.Found,
+				Reason:  u.Reason,
 				Raw:     u.Raw,
 			})
 		case "affected_tests_incomplete":
@@ -163,6 +195,8 @@ func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, un
 				RawKind: u.Kind,
 				Depth:   u.Depth,
 				Reached: u.Reached,
+				Found:   u.Found,
+				Reason:  u.Reason,
 				Raw:     u.Raw,
 			})
 		case "owners_unavailable":
@@ -170,6 +204,8 @@ func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, un
 				Class:   BlastSignalOwnersUnavailable,
 				Kind:    BlastSignalKindOwnersUnavailable,
 				RawKind: u.Kind,
+				Found:   u.Found,
+				Reason:  u.Reason,
 				Raw:     u.Raw,
 			})
 		case "change_unattributed":
@@ -179,6 +215,8 @@ func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, un
 				Class:   BlastSignalHardFailure,
 				Kind:    BlastSignalKindPartialCoverage,
 				RawKind: u.Kind,
+				Found:   u.Found,
+				Reason:  u.Reason,
 				Raw:     u.Raw,
 			})
 		default:
@@ -186,6 +224,8 @@ func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, un
 				Class:   BlastSignalHardFailure,
 				Kind:    BlastSignalKindUnknownUnavailable,
 				RawKind: u.Kind,
+				Found:   u.Found,
+				Reason:  u.Reason,
 				Raw:     u.Raw,
 			})
 		}
@@ -276,7 +316,7 @@ func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, un
 	}
 
 	// Fail closed if DevMap reported Complete=false without any explained cause.
-	if !complete && len(unavailable) == 0 && !hasSignificantUnattrib {
+	if crossCheck && !complete && len(unavailable) == 0 && !hasSignificantUnattrib {
 		signals = append(signals, BlastSignal{
 			Class: BlastSignalHardFailure,
 			Kind:  BlastSignalKindIncompleteUnexplained,

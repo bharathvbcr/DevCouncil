@@ -1008,6 +1008,10 @@ pub const SWIFT_PROPERTY_REQUIREMENT: &str = "property requirement";
 /// synthesis are not flagged as dead.
 pub const RUST_DERIVED_FIELD: &str = "rust derived field";
 /// See [`RUST_DERIVED_FIELD`].
+pub const RUST_REPR_C_FIELD: &str = "rust repr(C) field";
+/// See [`RUST_DERIVED_FIELD`].
+pub const RUST_SERDE_FIELD: &str = "rust serde field";
+/// See [`RUST_DERIVED_FIELD`].
 pub const GO_TAGGED_FIELD: &str = "go tagged field";
 /// See [`RUST_DERIVED_FIELD`].
 pub const GO_EMBEDDED_FIELD: &str = "go embedded field";
@@ -1689,19 +1693,14 @@ impl ExtractedReference {
     /// is a `scoped_identifier` whose receiver lives on the mirrored
     /// `ExtractedCall` — so the call whose span contains this reference is
     /// consulted for it.
-    pub fn initializer_shape(&self, calls: &[ExtractedCall]) -> Option<String> {
+    pub fn initializer_shape(&self, calls: &CallIndex<'_>) -> Option<String> {
         match self.kind {
             ReferenceKind::Constructor => Some(format!("{}{{..}}", self.name)),
             ReferenceKind::Call => {
-                let receiver = self.receiver_expr.as_deref().or_else(|| {
-                    calls.iter().find_map(|call| {
-                        (call.callee_name == self.name
-                            && call.span.start_byte <= self.span.start_byte
-                            && call.span.end_byte >= self.span.end_byte)
-                            .then_some(call.receiver_expr.as_deref())
-                            .flatten()
-                    })
-                });
+                let receiver = self
+                    .receiver_expr
+                    .as_deref()
+                    .or_else(|| calls.receiver_of(self));
                 Some(match receiver {
                     // The module keyword, stored with a trailing `::` so it is
                     // not the value `self`. `self::new` stays a path, not
@@ -1714,6 +1713,166 @@ impl ExtractedReference {
             }
             _ => None,
         }
+    }
+}
+
+/// One file's calls, found by callee and position.
+///
+/// An initializer's reference is asked which call it begins. Looking through
+/// the file's calls for each one costs the square of a long run of
+/// `self.x = X()`, so they are sorted once, when the first is asked for.
+pub struct CallIndex<'a> {
+    calls: &'a [ExtractedCall],
+    by_callee: std::cell::OnceCell<std::collections::HashMap<&'a str, Vec<CallSlot>>>,
+}
+
+/// One call among those of its callee, which are in order of their starts.
+struct CallSlot {
+    start: usize,
+    end: usize,
+    /// Its place in the file's calls.
+    call: usize,
+    /// The nearest slot before this one that ends after it.
+    outer: Option<usize>,
+}
+
+impl<'a> CallIndex<'a> {
+    pub fn new(calls: &'a [ExtractedCall]) -> Self {
+        Self {
+            calls,
+            by_callee: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn slots(&self, callee: &str) -> &[CallSlot] {
+        let by_callee = self.by_callee.get_or_init(|| {
+            let mut found = std::collections::HashMap::<&str, Vec<CallSlot>>::new();
+            for (at, call) in self.calls.iter().enumerate() {
+                found.entry(&call.callee_name).or_default().push(CallSlot {
+                    start: call.span.start_byte,
+                    end: call.span.end_byte,
+                    call: at,
+                    outer: None,
+                });
+            }
+            for slots in found.values_mut() {
+                slots.sort_by_key(|slot| slot.start);
+                for at in 1..slots.len() {
+                    let mut outer = Some(at - 1);
+                    while let Some(before) = outer.filter(|&o| slots[o].end <= slots[at].end) {
+                        outer = slots[before].outer;
+                    }
+                    slots[at].outer = outer;
+                }
+            }
+            found
+        });
+        by_callee.get(callee).map_or(&[], Vec::as_slice)
+    }
+
+    /// The calls to what `reference` names whose span holds it, in no order.
+    fn around(&self, reference: &ExtractedReference) -> impl Iterator<Item = usize> + '_ {
+        let slots = self.slots(&reference.name);
+        let (start, end) = (reference.span.start_byte, reference.span.end_byte);
+        let mut next = slots
+            .partition_point(|slot| slot.start <= start)
+            .checked_sub(1);
+        std::iter::from_fn(move || loop {
+            let at = next?;
+            let slot = &slots[at];
+            if slot.end >= end {
+                next = at.checked_sub(1);
+                return Some(slot.call);
+            }
+            // Nothing between the two ends later than this one does.
+            next = slot.outer;
+        })
+    }
+
+    /// The receiver written on the call `reference` names, from the first call
+    /// in the file's order that has one.
+    fn receiver_of(&self, reference: &ExtractedReference) -> Option<&'a str> {
+        self.around(reference)
+            .filter(|&at| self.calls[at].receiver_expr.is_some())
+            .min()
+            .and_then(|at| self.calls[at].receiver_expr.as_deref())
+    }
+
+    /// Where the innermost call `reference` names ends.
+    pub fn end_of(&self, reference: &ExtractedReference) -> Option<usize> {
+        self.around(reference)
+            .map(|at| self.calls[at].span.end_byte)
+            .min()
+    }
+}
+
+#[cfg(test)]
+mod call_index_tests {
+    use super::*;
+
+    /// The index answers what a look through every call does, for spans that
+    /// nest, repeat, touch and cross.
+    #[test]
+    fn a_call_index_finds_what_a_look_through_every_call_finds() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % limit as u64) as usize
+        };
+        let mut answered = [0usize; 2];
+        for round in 0..400 {
+            let calls: Vec<ExtractedCall> = (0..below(30))
+                .map(|at| {
+                    let start_byte = below(40);
+                    ExtractedCall {
+                        caller_symbol: None,
+                        callee_name: ["f", "g"][below(2)].to_string(),
+                        receiver_expr: (below(3) > 0).then(|| format!("r{at}")),
+                        receiver_chain: None,
+                        receiver_kind: None,
+                        receiver_dom_type: None,
+                        span: Span {
+                            start_byte,
+                            end_byte: start_byte + below(25),
+                        },
+                    }
+                })
+                .collect();
+            let index = CallIndex::new(&calls);
+            for asked in 0..40 {
+                let start_byte = below(45);
+                let reference = ExtractedReference {
+                    name: ["f", "g", "h"][below(3)].to_string(),
+                    kind: ReferenceKind::Call,
+                    span: Span {
+                        start_byte,
+                        end_byte: start_byte + below(6),
+                    },
+                    enclosing_symbol: None,
+                    assigned_to: None,
+                    receiver_expr: None,
+                    access_mode: None,
+                };
+                let around = || {
+                    calls.iter().filter(|call| {
+                        call.callee_name == reference.name
+                            && call.span.start_byte <= reference.span.start_byte
+                            && call.span.end_byte >= reference.span.end_byte
+                    })
+                };
+                let receiver = around().find_map(|call| call.receiver_expr.as_deref());
+                let end = around().map(|call| call.span.end_byte).min();
+                assert_eq!(
+                    (index.receiver_of(&reference), index.end_of(&reference)),
+                    (receiver, end),
+                    "round {round}, question {asked}: {reference:?} in {calls:?}"
+                );
+                answered[usize::from(end.is_some())] += 1;
+            }
+        }
+        assert!(answered.iter().all(|&count| count > 1_000), "{answered:?}");
     }
 }
 
@@ -2337,6 +2496,9 @@ pub const RUST_MACRO_FACTS_VERSION: u32 = 3;
 /// a visibility prefix cannot turn a module into something else.
 pub fn rust_mod_declaration_name(raw_import: &str) -> Option<&str> {
     let mut rest = raw_import.trim_start();
+    if let Some(after_cfg) = rest.strip_prefix("#[cfg(test)]") {
+        rest = after_cfg.trim_start();
+    }
     if let Some(after_pub) = rest.strip_prefix("pub") {
         let after_pub_trimmed = after_pub.trim_start();
         rest = if after_pub_trimmed.starts_with('(') {
@@ -3719,158 +3881,6 @@ pub struct LocalBinding {
 }
 
 impl Extraction {
-    /// Drop payload-only fields (`clone_blocks`, and optionally `source_code`)
-    /// once the Stage 1 extraction payload has been spilled to its temporary
-    /// sidecar and before Stage 2 `Resolver` allocates.
-    ///
-    /// `literals` is retained until [`Self::shed_post_resolution_fields`]
-    /// because Stage 2 Python typing and contract resolution inspect it.
-    pub fn shed_pre_resolution_payload_fields(&mut self, keep_source_code: bool) {
-        let _ = std::mem::take(&mut self.clone_blocks);
-        if !keep_source_code && !(self.language == "go" && self.go_package.is_none()) {
-            self.source_code = None;
-        }
-    }
-
-    /// Drop heavy per-file arrays (`calls`, non-heritage `references`,
-    /// `local_bindings`, `literals`, `clone_blocks`, `rust_implicit_calls`,
-    /// `rust_try_conversions`, and `source_code`) immediately after a Stage 1
-    /// chunk is spilled to its temporary zstd sidecar.
-    ///
-    /// Retains all corpus-level metadata (`symbols`, `imports`, `exports`,
-    /// `routes`, `wiring`, `diagnostics`, `scope_locals`, `rust_scope_facts`,
-    /// `structural_shapes`, Go/JVM/Swift/C++/C#/PHP package tables, seam facts,
-    /// heritage references, and Go references) while reducing in-memory
-    /// `Extraction` size by ~90% so all full extractions never coexist in RAM.
-    /// Stage 2 reloads full per-file extractions in bounded chunks from the
-    /// Stage 1 sidecar during `index_extractions_streaming` and
-    /// `resolve_all_streaming_with_loader`.
-    pub fn shed_stage1_streamed_fields(&mut self) {
-        let _ = std::mem::take(&mut self.calls);
-        let _ = std::mem::take(&mut self.local_bindings);
-        let _ = std::mem::take(&mut self.literals);
-        let _ = std::mem::take(&mut self.clone_blocks);
-        let _ = std::mem::take(&mut self.rust_implicit_calls);
-        let _ = std::mem::take(&mut self.rust_try_conversions);
-        if self.language != "go" {
-            self.references.retain(|r| {
-                matches!(
-                    r.kind,
-                    ReferenceKind::Heritage | ReferenceKind::HeritageInterface
-                )
-            });
-            self.references.shrink_to_fit();
-        }
-        if !(self.language == "go" && self.go_package.is_none()) {
-            self.source_code = None;
-        }
-        // `liveness.rs` only inspects diagnostics starting with `"calls dropped"`.
-        self.diagnostics
-            .retain(|line| line.starts_with("calls dropped"));
-        self.diagnostics.shrink_to_fit();
-        // `liveness.rs` only checks file-level `scope_locals` where `scope == file_path`;
-        // Stage 2 `index_file_pass1` reloads full `Extraction`s from the Stage 1 sidecar.
-        let file_path = self.file_path.as_str();
-        self.scope_locals.retain(|(scope, _)| scope == file_path);
-        self.scope_locals.shrink_to_fit();
-        // Per-file typing tables only read in Pass 1 / Pass 2 / resolve_single_file
-        // (all of which receive the reloaded full Extraction from the Stage 1 sidecar).
-        let _ = std::mem::take(&mut self.scope_receivers);
-        let _ = std::mem::take(&mut self.kotlin_lambda_spans);
-        let _ = std::mem::take(&mut self.kotlin_fn_facts);
-        let _ = std::mem::take(&mut self.kotlin_call_type_args);
-        let _ = std::mem::take(&mut self.cpp_template_fn_facts);
-        let _ = std::mem::take(&mut self.cpp_call_type_args);
-        let _ = std::mem::take(&mut self.svelte_store_payloads);
-        let _ = std::mem::take(&mut self.swift_type_aliases);
-        let _ = std::mem::take(&mut self.go_method_params);
-        self.go_member_names = None;
-        self.go_facts = None;
-        let _ = std::mem::take(&mut self.js_objects);
-        let _ = std::mem::take(&mut self.jvm_decls);
-        let _ = std::mem::take(&mut self.package_scopes);
-        let _ = std::mem::take(&mut self.local_extents);
-        let _ = std::mem::take(&mut self.decl_gaps);
-        let _ = std::mem::take(&mut self.recovered_decl_ranges);
-        let _ = std::mem::take(&mut self.dynamic_dispatch);
-        let _ = std::mem::take(&mut self.tu_private_statics);
-        self.java_facts = None;
-        self.py_facts = None;
-        self.symbols.shrink_to_fit();
-        self.imports.shrink_to_fit();
-        self.exports.shrink_to_fit();
-    }
-
-    /// Drop heavy payload-only and Stage 2 resolution-only fields after Stage 2
-    /// resolution and `SeamIndexState::from_extractions` complete, freeing
-    /// their heap allocations before Stage 3 analysis and Stage 4 persistence.
-    ///
-    /// Retains fields still read by Stage 3 (`liveness`, `clustering`,
-    /// `dead_clusters`, `resolution_rate`, `clone_coverage`, `architecture`)
-    /// and Stage 4 (`symbols`, `wiring`, `routes`, `parse_outcome`, `engine`,
-    /// `content_hash`, `language`, `file_path`, `imports`, `exports`,
-    /// `references`, `go_package`, `jvm_package`, `go_build_constrained`,
-    /// `go_interface_methods`, plus only `calls dropped` diagnostics and
-    /// file-scoped `scope_locals`).
-    pub fn shed_post_resolution_fields(&mut self) {
-        let _ = std::mem::take(&mut self.calls);
-        let _ = std::mem::take(&mut self.literals);
-        let _ = std::mem::take(&mut self.clone_blocks);
-        self.source_code = None;
-
-        // `liveness.rs` only inspects diagnostics starting with `"calls dropped"`.
-        self.diagnostics
-            .retain(|line| line.starts_with("calls dropped"));
-        self.diagnostics.shrink_to_fit();
-
-        // `liveness.rs` only checks file-level `scope_locals` where `scope == file_path`.
-        let file_path = self.file_path.as_str();
-        self.scope_locals.retain(|(scope, _)| scope == file_path);
-        self.scope_locals.shrink_to_fit();
-
-        // Language-specific typing and resolution-only side tables.
-        let _ = std::mem::take(&mut self.scope_receivers);
-        let _ = std::mem::take(&mut self.kotlin_lambda_spans);
-        let _ = std::mem::take(&mut self.kotlin_fn_facts);
-        let _ = std::mem::take(&mut self.kotlin_call_type_args);
-        let _ = std::mem::take(&mut self.cpp_template_fn_facts);
-        let _ = std::mem::take(&mut self.cpp_call_type_args);
-        let _ = std::mem::take(&mut self.svelte_store_payloads);
-        let _ = std::mem::take(&mut self.swift_type_aliases);
-        let _ = std::mem::take(&mut self.go_method_params);
-        self.go_member_names = None;
-        self.go_facts = None;
-        let _ = std::mem::take(&mut self.rust_inline_modules);
-        self.rust_scope_facts = None;
-        let _ = std::mem::take(&mut self.rust_deref_targets);
-        let _ = std::mem::take(&mut self.rust_blanket_impl_params);
-        let _ = std::mem::take(&mut self.rust_implicit_calls);
-        let _ = std::mem::take(&mut self.rust_try_conversions);
-        let _ = std::mem::take(&mut self.local_bindings);
-        let _ = std::mem::take(&mut self.js_objects);
-        let _ = std::mem::take(&mut self.structural_shapes);
-        let _ = std::mem::take(&mut self.jvm_decls);
-        let _ = std::mem::take(&mut self.package_scopes);
-        let _ = std::mem::take(&mut self.local_extents);
-        let _ = std::mem::take(&mut self.decl_gaps);
-        let _ = std::mem::take(&mut self.recovered_decl_ranges);
-        let _ = std::mem::take(&mut self.dynamic_dispatch);
-        let _ = std::mem::take(&mut self.tu_private_statics);
-        self.java_facts = None;
-        let _ = std::mem::take(&mut self.cpp_usings);
-        let _ = std::mem::take(&mut self.cpp_namespace_scopes);
-        let _ = std::mem::take(&mut self.csharp_usings);
-        let _ = std::mem::take(&mut self.csharp_namespace_scopes);
-        self.csharp_project_root = None;
-        self.py_facts = None;
-        let _ = std::mem::take(&mut self.php_uses);
-        let _ = std::mem::take(&mut self.php_namespace_scopes);
-        let _ = std::mem::take(&mut self.process_invocations);
-        let _ = std::mem::take(&mut self.go_binary_hints);
-        let _ = std::mem::take(&mut self.embedded_assets);
-        let _ = std::mem::take(&mut self.http_client_calls);
-    }
-
     /// Whether `byte` falls inside any Kotlin `lambda_literal` span in this file.
     pub fn in_kotlin_lambda(&self, byte: usize) -> bool {
         self.kotlin_lambda_spans
@@ -4224,6 +4234,7 @@ impl Extraction {
     /// allocations immediately.
     pub fn into_liveness_projection(self) -> Self {
         let is_go = self.language == "go";
+        let is_rust = self.language == "rust";
         let is_c_family = matches!(self.language.as_str(), "c" | "cpp" | "objc" | "cuda");
         let symbols = self
             .symbols
@@ -4240,12 +4251,17 @@ impl Extraction {
             .imports
             .into_iter()
             .map(|mut imp| {
-                imp.raw_import = String::new();
+                if !(is_rust
+                    && (imp.raw_import.starts_with("#[cfg(test)] ")
+                        || imp.raw_import.contains("mod ")))
+                {
+                    imp.raw_import = String::new();
+                }
                 imp.path_load = None;
                 imp
             })
             .collect();
-        let exports = if is_c_family {
+        let exports = if is_c_family || is_rust {
             self.exports
         } else {
             Vec::new()

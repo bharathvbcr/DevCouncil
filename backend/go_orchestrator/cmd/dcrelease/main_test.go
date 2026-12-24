@@ -467,3 +467,93 @@ func TestTagWithArtifactsRequiresStandaloneBundlesAndChecksums(t *testing.T) {
 		t.Fatalf("expected OK with full asset set, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 }
+
+func TestCompatFlagUsageErrors(t *testing.T) {
+	const sha = "1d82b1cf63bbdeef76866bcbe1dace41d69eba58"
+	for want, argv := range map[string][]string{
+		"--compat needs --artifacts":          {"--compat", "release-compat.json"},
+		"--generate-compat needs --artifacts": {"--generate-compat", "release-compat.json", "--tag", "v0.2.0"},
+		"--commit needs --artifacts":          {"--commit", sha},
+		"--generate-compat needs --tag":       {"--generate-compat", "release-compat.json", "--artifacts", "a"},
+		"cannot be combined":                  {"--generate-compat", "release-compat.json", "--compat", "x", "--artifacts", "a", "--tag", "v0.2.0"},
+		"must name a file called":             {"--generate-compat", "package.json", "--artifacts", "a", "--tag", "v0.2.0"},
+		"--commit must be a 40-character":     {"--commit", "HEAD", "--artifacts", "a"},
+	} {
+		if code, _, stderr := runArgs(argv...); code != 2 || !strings.Contains(stderr, want) {
+			t.Errorf("%v: exit %d, stderr %q, want %q", argv, code, stderr, want)
+		}
+	}
+}
+
+func TestCompatPathsThatLeaveTheCheckoutAreRefused(t *testing.T) {
+	root := mkdirAll(t, filepath.Join(t.TempDir(), "repo"))
+	mkdirAll(t, filepath.Join(root, "art"))
+	outside := filepath.Join("..", "release-compat.json")
+	for _, flag := range []string{"--compat", "--generate-compat"} {
+		code, stdout, stderr := runArgs("--root", root, "--tag", "v0.2.0", "--artifacts", "art", flag, outside)
+		if code != 1 || stdout != "" || stderr != "FAIL: "+flag+" is outside the checkout\n" {
+			t.Errorf("%s: exit %d\nstdout %q\nstderr %q", flag, code, stdout, stderr)
+		}
+	}
+}
+
+func TestGenerateCompatWritesAManifestTheArtifactsGateThenHolds(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	art := mkdirAll(t, filepath.Join(root, "rust", "target", "dcrelease-test-compat-"+filepath.Base(t.TempDir())))
+	t.Cleanup(func() { os.RemoveAll(art) })
+	code, stdout, stderr := runArgs("--root", root)
+	fields := strings.Fields(stdout)
+	if code != 0 || len(fields) < 4 {
+		t.Fatalf("baseline run failed: exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	tag := "v" + fields[3]
+	const commit = "1d82b1cf63bbdeef76866bcbe1dace41d69eba58"
+	manifest := filepath.Join(art, "release-compat.json")
+	gate := func(extra ...string) (int, string, string) {
+		return runArgs(append([]string{"--root", root, "--tag", tag, "--artifacts", art}, extra...)...)
+	}
+
+	// An incomplete release writes nothing.
+	plantArchives(t, art)
+	if code, _, stderr := gate("--commit", commit, "--generate-compat", manifest); code != 1 || !strings.Contains(stderr, "installers missing") {
+		t.Fatalf("incomplete release: exit %d, stderr %q", code, stderr)
+	}
+	if _, err := os.Stat(manifest); !os.IsNotExist(err) {
+		t.Fatalf("a refused release left a manifest: %v", err)
+	}
+
+	names := []string{"devmap-cli-installer.sh", "devmap-cli-installer.ps1"}
+	for _, target := range []string{"linux_amd64", "linux_arm64", "darwin_arm64", "darwin_amd64"} {
+		base := "devcouncil_" + tag + "_" + target + ".tar.gz"
+		names = append(names, base, base+".sha256")
+	}
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(art, name), []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code, stdout, stderr := gate("--commit", commit, "--generate-compat", manifest); code != 0 || !strings.Contains(stdout, "OK: wrote "+manifest) {
+		t.Fatalf("generate: exit %d\nstdout %q\nstderr %q", code, stdout, stderr)
+	}
+	if code, _, stderr := gate("--commit", commit, "--compat", manifest); code != 0 {
+		t.Fatalf("--compat: exit %d, stderr %q", code, stderr)
+	}
+
+	// Without --compat the manifest beside the assets is still held to them,
+	// and without --commit it must name HEAD.
+	if _, err := exec.LookPath("git"); err == nil {
+		head := git(t, root, "rev-parse", "HEAD")
+		if code, _, stderr := gate(); code != 1 || !strings.Contains(stderr, "expected \""+head+"\"") {
+			t.Fatalf("wrong commit: exit %d, stderr %q", code, stderr)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(art, "devmap-cli-installer.sh"), []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := gate("--commit", commit); code != 1 || !strings.Contains(stderr, "sha256 mismatch") {
+		t.Fatalf("tampered asset: exit %d, stderr %q", code, stderr)
+	}
+}

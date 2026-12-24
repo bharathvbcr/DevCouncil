@@ -1,0 +1,44 @@
+{
+  "devmap": {
+    "path": "/home/runner/work/DevCouncil/DevCouncil/rust/target/release/devmap",
+    "version": "devmap 0.2.5 (store schema 47, code graph schema 2, extract schema 148, stack lease format 3, resolution reuse epoch 44, build 267984998e74)",
+    "sha256": "9e29ce5489162030acd7e1ce0409289a1591592d32a704590b62033a246df400",
+    "size_bytes": 111542080,
+    "mtime": "2026-12-24T08:47:28.432847+00:00"
+  },
+  "codegraph": {
+    "path": "/home/runner/work/_temp/parity-peers/extract/codegraph/codegraph-linux-x64/bin/codegraph",
+    "version": "1.6.0",
+    "sha256": "3184bbf582b5db7cffd07373017631fdc4392842860c2e3991be3f23b6fb3559",
+    "size_bytes": 1004,
+    "mtime": "2026-08-26T17:06:20+00:00"
+  },
+  "cbm": {
+    "path": "/home/runner/work/_temp/parity-peers/extract/codebase-memory-mcp/codebase-memory-mcp",
+    "version": "codebase-memory-mcp 0.10.8",
+    "sha256": "1175645cb30560e7e47d78611cd1bcb509478eaf6d4e51f72fe18327ee9c1351",
+    "size_bytes": 293213352,
+    "mtime": "2026-08-19T00:02:58+00:00"
+  },
+  "graphify": {
+    "path": "/home/runner/work/_temp/parity-peers/bin/graphify",
+    "version": "graphify 0.9.59",
+    "sha256": "e92c2d7d14a5bba2c0c90b2e10be6d4dcb95528eafad755b95ff623cc96f9f48",
+    "size_bytes": 305,
+    "mtime": "2026-12-24T08:47:36.352995+00:00"
+  },
+  "gitnexus": {
+    "path": "/home/runner/work/_temp/parity-peers/bin/gitnexus",
+    "version": "1.6.9",
+    "sha256": "56ee48adfcf1da2bc9c6a3f26301ebc6bbc9a2dab97c2f6d47cbb9476dc3bd72",
+    "size_bytes": 109,
+    "mtime": "2026-12-24T08:47:57.836401+00:00"
+  },
+  "gortex": {
+    "path": "/home/runner/work/_temp/parity-peers/bin/gortex",
+    "version": "gortex v0.64.3+56a1c29d",
+    "sha256": "e4a9faa95cfa5f8a925cbfcdfa9fd386541837c0d1d1699f9d3019adb183289d",
+    "size_bytes": 643,
+    "mtime": "2026-12-24T08:47:59.119434+00:00"
+  }
+}

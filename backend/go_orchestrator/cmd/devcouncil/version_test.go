@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/version"
 )
 
 func TestVersionCommandPrintsTheProductVersion(t *testing.T) {
@@ -18,7 +20,7 @@ func TestVersionCommandPrintsTheProductVersion(t *testing.T) {
 			t.Fatalf("%s exit %d, want 0", flag, code)
 		}
 		got := strings.TrimSpace(stdout.String())
-		want := "devcouncil " + Version
+		want := "devcouncil " + Version + " (build " + version.BuildID() + ")"
 		if got != want {
 			t.Fatalf("%s stdout = %q, want %q", flag, got, want)
 		}
@@ -46,6 +48,7 @@ func TestVersionCommandJSONOutput(t *testing.T) {
 			ID              string `json:"id"`
 			Component       string `json:"component"`
 			Version         string `json:"version"`
+			BuildID         string `json:"build_id"`
 			ProtocolVersion int    `json:"protocol_version"`
 		}
 		if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &payload); err != nil {
@@ -53,6 +56,9 @@ func TestVersionCommandJSONOutput(t *testing.T) {
 		}
 		if !payload.OK || payload.ID != "host" || payload.Component != "devcouncil" || payload.Version != Version || payload.ProtocolVersion != ProtocolVersion {
 			t.Fatalf("%v returned unexpected payload: %+v", args, payload)
+		}
+		if payload.BuildID == "" || payload.BuildID != version.BuildID() {
+			t.Fatalf("%v build_id = %q, want %q", args, payload.BuildID, version.BuildID())
 		}
 	}
 }

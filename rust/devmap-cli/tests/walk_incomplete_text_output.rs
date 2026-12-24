@@ -260,3 +260,117 @@ fn explore_emits_definition_caller_callee_and_unavailable_warnings() {
     let _ = std::fs::remove_dir_all(&blind);
     let _ = std::fs::remove_dir_all(&clean);
 }
+
+const ROUTE_SERVER_JS: &str = "import express from 'express';\n\
+     const app = express();\n\
+     function helper() { return { ok: true }; }\n\
+     function listItems(req, res) { return res.json(helper()); }\n\
+     app.get('/api/items', listItems);\n";
+
+/// `cypher` relationship rows say how far each edge can be trusted, in JSON
+/// and on the text line, and `api-impact` does not call a route nothing calls
+/// `none_observed` when the corpus behind the answer was only partly analysed.
+#[test]
+fn cypher_rows_carry_confidence_and_api_impact_is_unknown_over_a_partial_corpus() {
+    let partial = scratch("cypher-impact-partial");
+    write_partial_parse_repo(&partial);
+    std::fs::write(partial.join("server.js"), ROUTE_SERVER_JS).unwrap();
+    let _ = run_json(&partial, &["--json", "build", "."]);
+
+    let query = "MATCH (a)-[r:calls]->(b) RETURN a, b";
+    let cypher_json = run_json(&partial, &["--json", "cypher", query]);
+    let rows = cypher_json["rows"].as_array().expect("cypher rows");
+    assert!(
+        !rows.is_empty(),
+        "fixture must have call edges: {cypher_json}"
+    );
+    for row in rows {
+        assert!(
+            matches!(
+                row["confidence"].as_str(),
+                Some("extracted" | "inferred" | "ambiguous")
+            ),
+            "cypher row must carry a confidence label: {row}"
+        );
+        assert!(
+            row["resolution_kind"]
+                .as_str()
+                .is_some_and(|kind| !kind.is_empty()),
+            "cypher row must carry resolution_kind: {row}"
+        );
+        assert!(
+            matches!(
+                row["resolution_source"].as_str(),
+                Some("stored" | "reconstructed")
+            ),
+            "cypher row must carry resolution_source: {row}"
+        );
+    }
+
+    let cypher_text = run_text(&partial, &["cypher", query]);
+    for row in rows {
+        let line = format!(
+            "{}  -[calls]->  {}  [{}]",
+            row["a_id"].as_str().unwrap(),
+            row["b_id"].as_str().unwrap(),
+            row["confidence"].as_str().unwrap()
+        );
+        assert!(
+            cypher_text.contains(&line),
+            "cypher text must print the edge confidence ({line:?}):\n{cypher_text}"
+        );
+    }
+
+    // A node pattern has no edge, so no confidence on the row or the line.
+    let nodes_json = run_json(
+        &partial,
+        &["--json", "cypher", "MATCH (a) RETURN a LIMIT 5"],
+    );
+    for row in nodes_json["rows"].as_array().expect("node rows") {
+        assert!(row.get("confidence").is_none(), "{row}");
+    }
+
+    let impact_json = run_json(&partial, &["--json", "api-impact", "/api/items", "."]);
+    assert_eq!(impact_json["found"], true, "{impact_json}");
+    assert_eq!(
+        impact_json["consumers"].as_array().map(Vec::len),
+        Some(0),
+        "{impact_json}"
+    );
+    assert!(
+        impact_json["walk_incomplete"].is_string(),
+        "api-impact must disclose the partial analysis: {impact_json}"
+    );
+    assert_eq!(
+        impact_json["risk"], "unknown",
+        "zero consumers over a partial corpus is not none_observed: {impact_json}"
+    );
+    assert!(
+        impact_json["risk_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("corpus analysis is incomplete")),
+        "{impact_json}"
+    );
+    let impact_text = run_text(&partial, &["api-impact", "/api/items", "."]);
+    assert!(
+        impact_text.contains("risk: unknown"),
+        "api-impact text must show the unknown band:\n{impact_text}"
+    );
+
+    // Control: the same route over a cleanly analysed corpus keeps its band.
+    let clean = scratch("cypher-impact-clean");
+    std::fs::write(clean.join("server.js"), ROUTE_SERVER_JS).unwrap();
+    let _ = run_json(&clean, &["--json", "build", "."]);
+    let clean_impact = run_json(&clean, &["--json", "api-impact", "/api/items", "."]);
+    assert_eq!(clean_impact["risk"], "none_observed", "{clean_impact}");
+    let clean_cypher = run_text(&clean, &["cypher", query]);
+    assert!(
+        clean_cypher.contains("  [extracted]")
+            || clean_cypher.contains("  [inferred]")
+            || clean_cypher.contains("  [ambiguous]"),
+        "clean cypher text must still print the edge confidence:\n{clean_cypher}"
+    );
+
+    let _ = std::fs::remove_dir_all(&partial);
+    let _ = std::fs::remove_dir_all(&clean);
+}

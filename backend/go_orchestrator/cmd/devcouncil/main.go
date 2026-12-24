@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -24,6 +26,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/mcp"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/skills"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/version"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/durablelog"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
@@ -39,7 +42,7 @@ func main() {
 const ProtocolVersion = 1
 
 func versionJSON() string {
-	return fmt.Sprintf(`{"ok":true,"id":"host","component":"devcouncil","version":%q,"protocol_version":%d}`, Version, ProtocolVersion)
+	return fmt.Sprintf(`{"ok":true,"id":"host","component":"devcouncil","version":%q,"build_id":%q,"protocol_version":%d}`, Version, version.BuildID(), ProtocolVersion)
 }
 
 func isVersionArg(arg string) bool {
@@ -119,7 +122,7 @@ func runVersion(args []string) int {
 			return 0
 		}
 	}
-	console.Println("devcouncil " + Version)
+	console.Println("devcouncil " + Version + " (build " + version.BuildID() + ")")
 	return 0
 }
 
@@ -174,6 +177,11 @@ Usage:
   devcouncil skills scaffold [--skill NAME] [--project-root DIR] [--dry-run] [--check]
                                    --check writes nothing and exits 1 if any file is missing or differs
   devcouncil verify TASK_ID [--json] [--mode off|advisory|enforce] [--sandbox local] [--coverage PATH]
+                    [--evidence-contract PATH --evidence-bundle PATH --evidence-artifacts-root DIR
+                     --expected-contract-sha256 HEX --expected-capability-sha256 HEX
+                     --expected-run-id ID --expected-session-id ID --expected-epoch N]
+                                   The evidence flags go together: each automated acceptance criterion
+                                   must then be proved by the bundle as well as by the commands passing
   devcouncil pr-gate --base SHA [--head SHA] [--repo DIR] [--mode enforce|advisory|off]
                                    Deterministic static PR verification gate (JSON, Markdown, SARIF, annotations)
   devcouncil grep PATTERN [--json] [--path DIR] [--max N] [--ignore-case]
@@ -1064,6 +1072,60 @@ func runSkillsScaffold(args []string) int {
 	return 0
 }
 
+// verifyEvidenceFlagNames are verify's evidence flags. They are given together
+// or not at all.
+var verifyEvidenceFlagNames = []string{
+	"--evidence-contract", "--evidence-bundle", "--evidence-artifacts-root",
+	"--expected-contract-sha256", "--expected-capability-sha256",
+	"--expected-run-id", "--expected-session-id", "--expected-epoch",
+}
+
+// verifyEvidenceFlags holds the evidence flags verify was given, by name.
+type verifyEvidenceFlags map[string]string
+
+func (f verifyEvidenceFlags) known(name string) bool {
+	return slices.Contains(verifyEvidenceFlagNames, name)
+}
+
+func (f *verifyEvidenceFlags) set(name, value string) {
+	if *f == nil {
+		*f = verifyEvidenceFlags{}
+	}
+	(*f)[name] = value
+}
+
+// bundle is the bundle the flags name, nil when none was given. A partial set
+// is an error: run without the bundle, it would report a proof other than the
+// one asked for.
+func (f verifyEvidenceFlags) bundle() (*verify.EvidenceBundle, error) {
+	if len(f) == 0 {
+		return nil, nil
+	}
+	var missing []string
+	for _, name := range verifyEvidenceFlagNames {
+		if strings.TrimSpace(f[name]) == "" {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("an evidence bundle also needs %s", strings.Join(missing, ", "))
+	}
+	epoch, err := strconv.ParseUint(f["--expected-epoch"], 10, 64)
+	if err != nil || epoch == 0 {
+		return nil, fmt.Errorf("--expected-epoch must be a positive integer (got %q)", f["--expected-epoch"])
+	}
+	return &verify.EvidenceBundle{
+		ContractPath:             f["--evidence-contract"],
+		BundlePath:               f["--evidence-bundle"],
+		ArtifactsRoot:            f["--evidence-artifacts-root"],
+		ExpectedContractSHA256:   f["--expected-contract-sha256"],
+		ExpectedCapabilitySHA256: f["--expected-capability-sha256"],
+		ExpectedRunID:            f["--expected-run-id"],
+		ExpectedSessionID:        f["--expected-session-id"],
+		ExpectedEpoch:            epoch,
+	}, nil
+}
+
 func runVerify(args []string) int {
 	root := ""
 	jsonOut := false
@@ -1071,7 +1133,19 @@ func runVerify(args []string) int {
 	taskID := ""
 	modeFlag := ""
 	coveragePath := ""
+	var evidence verifyEvidenceFlags
 	for i := 0; i < len(args); i++ {
+		if evidence.known(args[i]) {
+			// A value that looks like a flag is the next flag: taking it would
+			// swallow it and hand dcverify an option where it expects a value.
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				console.Errorf("%s needs a value\n", args[i])
+				return 2
+			}
+			evidence.set(args[i], args[i+1])
+			i++
+			continue
+		}
 		switch args[i] {
 		case "--json":
 			jsonOut = true
@@ -1110,7 +1184,10 @@ func runVerify(args []string) int {
 			root = r
 		case "-h", "--help":
 			console.Errorln("usage: devcouncil verify TASK_ID [--json] [--mode off|advisory|enforce] " +
-				"[--sandbox local] [--coverage PATH]")
+				"[--sandbox local] [--coverage PATH] " +
+				"[--evidence-contract PATH --evidence-bundle PATH --evidence-artifacts-root DIR " +
+				"--expected-contract-sha256 HEX --expected-capability-sha256 HEX " +
+				"--expected-run-id ID --expected-session-id ID --expected-epoch N]")
 			return 0
 		default:
 			if strings.HasPrefix(args[i], "-") {
@@ -1129,7 +1206,12 @@ func runVerify(args []string) int {
 		console.Errorln("verify requires TASK_ID")
 		return 2
 	}
-	root, err := resolveRoot(root)
+	bundle, err := evidence.bundle()
+	if err != nil {
+		console.Errorf("verify: %v\n", err)
+		return 2
+	}
+	root, err = resolveRoot(root)
 	if err != nil {
 		console.Errorf("verify: %v\n", err)
 		return 2
@@ -1147,5 +1229,6 @@ func runVerify(args []string) int {
 		}
 		gate = verify.GateState{Mode: parsed, Origin: "flag"}
 	}
-	return verify.RunCLI(console.Context(), root, reg.Store, taskID, gate, sandbox, coveragePath, jsonOut)
+	return verify.RunCLIWithOptions(console.Context(), root, reg.Store, taskID, gate, sandbox, coveragePath, jsonOut,
+		verify.VerifyOptions{Evidence: bundle})
 }

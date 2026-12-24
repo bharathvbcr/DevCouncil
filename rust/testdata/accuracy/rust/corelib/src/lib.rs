@@ -1,23 +1,26 @@
 //! DevMap Rust construct fixture. Every construct is labelled `Cnn`; the
 //! expected symbols and edges are listed in ../../expected.tsv.
 
-pub mod shapes; // C19 mod.rs layout: shapes/mod.rs
-pub mod geo; // C19 2018 layout: geo.rs + geo/point.rs
-pub mod util;
-pub mod traits;
 pub mod asyncs;
+pub mod dead_tier_probes;
+#[cfg(test)]
+mod dead_tier_probes_tests;
+pub mod deadprobe;
+pub mod ffi;
+pub mod geo; // C19 2018 layout: geo.rs + geo/point.rs
+pub mod guards;
 pub mod macros;
 pub mod ops;
-pub mod ffi;
-pub mod deadprobe;
 pub mod probes2;
-pub mod guards;
+pub mod shapes; // C19 mod.rs layout: shapes/mod.rs
+pub mod traits;
+pub mod util;
 pub mod visibility; // C52 restricted visibility
 
 // C18 re-export chains
+pub use geo::*;
 pub use shapes::circle::reexported_c18; // plain pub use
-pub use util::renamed_src_c18b as renamed_c18b; // renamed pub use
-pub use geo::*; // glob re-export (exposes `point`)
+pub use util::renamed_src_c18b as renamed_c18b; // renamed pub use // glob re-export (exposes `point`)
 
 use std::cell::RefCell;
 use std::fmt::Display;
@@ -122,7 +125,11 @@ impl Item {
 }
 
 pub fn c10_caller(items: &[Item]) -> i32 {
-    let a: i32 = items.iter().filter(|i| i.keep_c10()).map(|i| i.score_c10()).sum();
+    let a: i32 = items
+        .iter()
+        .filter(|i| i.keep_c10())
+        .map(|i| i.score_c10())
+        .sum();
     let b: i32 = items.iter().map(Item::score_c10b).sum(); // path reference
     a + b
 }
@@ -137,7 +144,9 @@ impl Config {
     }
 }
 pub fn parse_c11(s: &str) -> Result<Config, String> {
-    s.parse::<u32>().map(|n| Config { n }).map_err(|e| e.to_string())
+    s.parse::<u32>()
+        .map(|n| Config { n })
+        .map_err(|e| e.to_string())
 }
 
 pub fn c11_caller(s: &str) -> Result<u32, String> {
@@ -284,7 +293,9 @@ pub fn hook_target_c29(x: u8) -> u8 {
     x
 }
 pub fn c29_caller() -> u8 {
-    let h = Hooks { cb_c29: Box::new(hook_target_c29) };
+    let h = Hooks {
+        cb_c29: Box::new(hook_target_c29),
+    };
     (h.cb_c29)(1)
 }
 

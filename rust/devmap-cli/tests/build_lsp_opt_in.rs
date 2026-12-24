@@ -198,6 +198,112 @@ fn build_json_server_rows_carry_the_lsp_drop_counters() {
     let _ = fs::remove_dir_all(&base);
 }
 
+/// `edges_added` and `sites_resolved` count work re-applied from the reuse
+/// cache as well as answers the server gave in this build, so the block also
+/// says how much of each was reused. A first build reuses nothing and reports
+/// zeros; after an edit to one of two files, the other file's edge and site
+/// are the reused ones, and the totals still include them.
+#[cfg(unix)]
+#[test]
+fn build_json_separates_reused_lsp_work_from_the_totals() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = tmp_dir("reused-work").canonicalize().unwrap();
+    let repo = base.join("repo");
+    let bin_dir = base.join("bin");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    let write = |name: &str, text: &str| fs::write(repo.join("src").join(name), text).unwrap();
+    write(
+        "engine.py",
+        "class Engine:\n    def run(self):\n        return 1\n",
+    );
+    write("kept.py", "def kept(e):\n    return e.run()\n");
+    write("edited.py", "def edited(e):\n    return e.run()\n");
+
+    // Answers every definition request with the name of `Engine.run`. Bodies
+    // are read with `dd bs=1`, which never reads past the frame.
+    let server = bin_dir.join("pyright");
+    fs::write(
+        &server,
+        r#"#!/bin/sh
+cr=$(printf '\r')
+reply() {
+  printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"
+}
+while IFS= read -r line; do
+  line=${line%"$cr"}
+  case $line in
+    Content-Length:*) len=${line#*: }; continue ;;
+    "") ;;
+    *) continue ;;
+  esac
+  body=$(dd bs=1 count="$len" 2>/dev/null)
+  id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case $body in
+    *'"method":"initialize"'*)
+      reply "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}}" ;;
+    *'"method":"textDocument/definition"'*)
+      reply "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"uri\":\"$ENGINE_URI\",\"range\":{\"start\":{\"line\":1,\"character\":8},\"end\":{\"line\":1,\"character\":11}}}}" ;;
+    *'"method":"shutdown"'*)
+      reply "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":null}" ;;
+    *'"method":"exit"'*) exit 0 ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let build = || {
+        let output = Command::new(bin())
+            .args(["--json", "build", "--lsp", "--db"])
+            .arg(base.join("devmap.sqlite"))
+            .arg(&repo)
+            .current_dir(&repo)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+            .env(
+                "ENGINE_URI",
+                format!("file://{}", repo.join("src").join("engine.py").display()),
+            )
+            .env("DEVMAP_AUTOSPAWN", "0")
+            .output()
+            .expect("spawn build --lsp");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stderr}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (value["lsp"].clone(), stderr)
+    };
+    let count = |lsp: &serde_json::Value, key: &str| {
+        lsp[key]
+            .as_u64()
+            .unwrap_or_else(|| panic!("the lsp block must carry `{key}` as a count: {lsp}"))
+    };
+
+    let (first, stderr) = build();
+    assert_eq!(count(&first, "edges_added"), 2, "{first}\n{stderr}");
+    assert_eq!(count(&first, "sites_resolved"), 2, "{first}\n{stderr}");
+    for key in ["reused_files", "reused_edges", "reused_sites"] {
+        assert_eq!(count(&first, key), 0, "{key}: {first}\n{stderr}");
+    }
+
+    write(
+        "edited.py",
+        "def edited(e):\n    # changed\n    return e.run()\n",
+    );
+    let (second, stderr) = build();
+    assert_eq!(count(&second, "edges_added"), 2, "{second}\n{stderr}");
+    assert_eq!(count(&second, "sites_resolved"), 2, "{second}\n{stderr}");
+    for key in ["reused_files", "reused_edges", "reused_sites"] {
+        assert_eq!(count(&second, key), 1, "{key}: {second}\n{stderr}");
+    }
+    assert_eq!(
+        second["servers"][0]["edges_added"].as_u64(),
+        Some(1),
+        "only the edited file was asked about again: {second}"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
 #[test]
 fn build_without_lsp_flag_omits_the_lsp_block() {
     let dir = tmp_dir("no-flag");

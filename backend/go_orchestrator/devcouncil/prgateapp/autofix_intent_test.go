@@ -420,6 +420,140 @@ func TestHTTPRelayNotifierScrubsBeforeHMACSigningAndFailsClosed(t *testing.T) {
 	})
 }
 
+func TestPullRequestEventIsCrossRepositoryFailsClosed(t *testing.T) {
+	base := RepositoryBody{ID: 42, FullName: "acme/widget"}
+	for _, tc := range []struct {
+		name string
+		base RepositoryBody
+		head *RepositoryBody
+		want bool
+	}{
+		{"same repository", base, &RepositoryBody{ID: 42, FullName: "acme/widget"}, false},
+		{"same id after rename", base, &RepositoryBody{ID: 42, FullName: "acme/old-name"}, false},
+		{"same name, no head id", base, &RepositoryBody{FullName: "ACME/Widget"}, false},
+		{"fork", base, &RepositoryBody{ID: 99, FullName: "outsider/widget"}, true},
+		{"fork id under the base name", base, &RepositoryBody{ID: 99, FullName: "acme/widget"}, true},
+		{"fork name, no head id", base, &RepositoryBody{FullName: "outsider/widget"}, true},
+		{"deleted head repository", base, nil, true},
+		{"head repository without identity", base, &RepositoryBody{}, true},
+		{"no comparable field", RepositoryBody{FullName: "acme/widget"}, &RepositoryBody{ID: 42}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := PullRequestEvent{
+				Repository:  tc.base,
+				PullRequest: PullRequestBody{Head: GitCommitRef{Repo: tc.head}},
+			}
+			if got := ev.IsCrossRepository(); got != tc.want {
+				t.Fatalf("IsCrossRepository() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDeletedHeadRepositoryWebhookEmitsCrossRepositoryIntent sends the
+// `"repo": null` GitHub reports for a deleted fork through the webhook handler.
+func TestDeletedHeadRepositoryWebhookEmitsCrossRepositoryIntent(t *testing.T) {
+	var payload map[string]any
+	if err := json.Unmarshal(makePRPayload(t, false, "public"), &payload); err != nil {
+		t.Fatal(err)
+	}
+	payload["pull_request"].(map[string]any)["head"].(map[string]any)["repo"] = nil
+	body, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rep := passingReport()
+	rep.Outcome = prgate.OutcomeFailure
+	rep.Summary.BlockingFindings = 1
+	gh := &fakeGitHub{}
+	srv := NewServer(ServerConfig{WebhookSecret: testSecret, GitHub: gh, Runner: &fakeRunner{report: rep}})
+	defer srv.Shutdown(context.Background())
+
+	rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "delivery-deleted-fork", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	waitIdle(t, srv)
+
+	finals := gh.finalCheckRuns()
+	if len(finals) != 1 {
+		t.Fatalf("expected 1 final check run, got %d", len(finals))
+	}
+	intent, found, err := ParseAutoFixIntentBlock(finals[0].Output.Summary)
+	if err != nil || !found {
+		t.Fatalf("expected an auto-fix intent (found=%v, err=%v)", found, err)
+	}
+	if !intent.IsCrossRepository {
+		t.Fatal("a PR whose head repository is null must be marked cross-repository")
+	}
+}
+
+// A relay that hangs or errors must cost the job nothing but the notification:
+// every Check Run is already published when the relay is first contacted, their
+// conclusions are what the gate decided, and a hung relay is cut off by the job
+// deadline.
+func TestUnhealthyRelayCannotFailOrOutliveTheJob(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		hang       bool
+		jobTimeout time.Duration
+	}{
+		{name: "hangs", hang: true, jobTimeout: 2 * time.Second},
+		{name: "errors", jobTimeout: time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := passingReport()
+			rep.Outcome = prgate.OutcomeFailure
+			rep.Summary.BlockingFindings = 1
+			gh := &fakeGitHub{}
+			release := make(chan struct{})
+			publishedFirst := make(chan int, 1)
+			relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				publishedFirst <- len(gh.allCompletedCheckRuns())
+				if tc.hang {
+					<-release
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer relaySrv.Close()
+			defer close(release)
+
+			srv := NewServer(ServerConfig{
+				WebhookSecret: testSecret,
+				GitHub:        gh,
+				Runner:        &fakeRunner{report: rep},
+				JobTimeout:    tc.jobTimeout,
+				Notifier:      &HTTPRelayNotifier{BaseURL: relaySrv.URL, ServiceToken: testAppSecret},
+			})
+			defer srv.Shutdown(context.Background())
+
+			body := makePRPayload(t, false, "public")
+			rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "delivery-relay-"+tc.name, "pull_request")
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("webhook status = %d, want 202", rec.Code)
+			}
+			waitCtx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+			defer cancel()
+			if err := srv.WaitIdle(waitCtx); err != nil {
+				t.Fatalf("job outlived its %s deadline waiting on the relay: %v", tc.jobTimeout, err)
+			}
+			select {
+			case n := <-publishedFirst:
+				if n != 3 {
+					t.Fatalf("the relay was contacted with %d of 3 Check Runs published", n)
+				}
+			default:
+				t.Fatal("the relay was never contacted, so this proves nothing")
+			}
+			finals := gh.finalCheckRuns()
+			if len(finals) == 0 || finals[0].Conclusion != "failure" {
+				t.Fatalf("final check runs = %+v, want the gate's own failure", finals)
+			}
+		})
+	}
+}
+
 func TestAppendAutoFixIntentSummaryTruncatesOnRuneBoundary(t *testing.T) {
 	intent := AutoFixIntent{Schema: AutoFixIntentSchema}
 	block, err := FormatAutoFixIntentBlock(intent)

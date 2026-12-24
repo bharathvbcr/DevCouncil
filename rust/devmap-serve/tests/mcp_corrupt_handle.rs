@@ -174,7 +174,7 @@ fn damage_full_text_index(db: &Path) -> Vec<u8> {
 
 /// The literal sites, which no search reads through the full-text index.
 fn damage_payload_literals(db: &Path) -> Vec<u8> {
-    damage_roots(db, "tbl_name = 'payload_literals'")
+    damage_roots(db, "tbl_name = 'literal_rows'")
 }
 
 /// A store whose one file carries many literal sites, so `payload_literals`

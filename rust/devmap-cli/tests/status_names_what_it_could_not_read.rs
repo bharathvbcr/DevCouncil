@@ -259,7 +259,7 @@ fn status_counts_stored_edges_whose_confidence_contradicts_their_evidence() {
         // is all of them — a closed row belongs to a generation status is not
         // reporting on.
         conn.execute(
-            "UPDATE edge_rows SET confidence = 0.2
+            "UPDATE edge_facts SET confidence = 0.2
              WHERE valid_to IS NULL
                AND edge_kind = 'Calls'
                AND resolution IN ('ImportScoped', 'SameFile', 'UniqueGlobal', 'ReceiverType')",
@@ -473,6 +473,33 @@ fn a_new_refusal_with_no_source_change_is_not_still_current() {
     assert_eq!(status["is_fresh"], true, "{status}");
 }
 
+/// Write a package whose `tsconfig.json` extends one under `node_modules/`, and
+/// return the extended config's path.
+///
+/// Only the manifest pass reads that config, so only it can refuse it. A
+/// manifest in the walked tree (a `go.mod`, say) is refused by source discovery
+/// first, which would leave the manifest half of the inventory untested; one
+/// under untracked build output is pruned by the path policy and never read.
+#[cfg(unix)]
+fn manifest_only_config(root: &Path, name: &str) -> PathBuf {
+    let package = root.join("packages").join(name);
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("tsconfig.json"),
+        format!(r#"{{ "extends": "../../node_modules/{name}/tsconfig.json" }}"#),
+    )
+    .unwrap();
+    let base = root.join("node_modules").join(name);
+    std::fs::create_dir_all(&base).unwrap();
+    let config = base.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@core/*": ["src/*"] } } }"#,
+    )
+    .unwrap();
+    config
+}
+
 /// A standing manifest refusal must not make every build cold.
 ///
 /// The warm path now walks the manifests and compares the whole inventory. A
@@ -486,15 +513,14 @@ fn a_new_refusal_with_no_source_change_is_not_still_current() {
 fn a_standing_manifest_refusal_keeps_the_warm_path_warm() {
     let root = fixture("warm-standing");
     std::fs::write(root.join("a.py"), "def a():\n    return 1\n").unwrap();
-    std::fs::create_dir_all(root.join("build/m")).unwrap();
-    std::fs::write(root.join("build/m/go.mod"), "module example.com/m\n").unwrap();
-    if !lock(&root.join("build/m/go.mod")) {
+    let manifest = manifest_only_config(&root, "m");
+    if !lock(&manifest) {
         return;
     }
     let first = json(&root, &["--json", "build", "."]);
     let second = json(&root, &["--json", "build", "."]);
     let status = json(&root, &["--json", "status"]);
-    unlock(&root.join("build/m/go.mod"));
+    unlock(&manifest);
     assert_eq!(
         first["discovery_refused_files"], 1,
         "fixture precondition: the refusal is recorded: {first}"
@@ -519,10 +545,7 @@ fn many_manifest_refusals_are_counted_in_full_and_sampled_honestly() {
     std::fs::write(root.join("a.py"), "def a():\n    return 1\n").unwrap();
     let mut locked = Vec::new();
     for index in 0..MANY {
-        let dir = root.join(format!("build/m{index:03}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let manifest = dir.join("go.mod");
-        std::fs::write(&manifest, format!("module example.com/m{index}\n")).unwrap();
+        let manifest = manifest_only_config(&root, &format!("m{index:03}"));
         if !lock(&manifest) {
             return;
         }

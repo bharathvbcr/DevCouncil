@@ -20,6 +20,15 @@ import (
 // that read added lines run regardless; only the diff∩coverage gate needs one,
 // and without it the report says so rather than reporting a diff as exercised.
 func RunCLI(ctx context.Context, root string, client *store.Client, taskID string, gate GateState, sandbox, coveragePath string, jsonOut bool) int {
+	return RunCLIWithOptions(ctx, root, client, taskID, gate, sandbox, coveragePath, jsonOut, VerifyOptions{})
+}
+
+// RunCLIWithOptions is RunCLI with the opt-in parts of a run.
+//
+// An evidence bundle records one run of one task, and criterion ids repeat
+// across tasks, so a bundle with no task id is refused with exit 2 rather than
+// applied to every ready task.
+func RunCLIWithOptions(ctx context.Context, root string, client *store.Client, taskID string, gate GateState, sandbox, coveragePath string, jsonOut bool, opts VerifyOptions) int {
 	if gate.Mode == "" {
 		gate.Mode = "off"
 	}
@@ -39,6 +48,10 @@ func RunCLI(ctx context.Context, root string, client *store.Client, taskID strin
 		// A usage error, like an unknown flag: nothing ran, nothing was
 		// recorded, and the operator asked for something this host cannot do.
 		writeJSON(map[string]any{"ok": false, "error": err.Error()})
+		return 2
+	}
+	if opts.Evidence != nil && taskID == "" {
+		writeJSON(map[string]any{"ok": false, "error": "an evidence bundle proves one task's criteria; name the task to verify"})
 		return 2
 	}
 	var taskIDs []string
@@ -62,7 +75,7 @@ func RunCLI(ctx context.Context, root string, client *store.Client, taskID strin
 	}
 
 	for _, id := range taskIDs {
-		mcp, gaps, err := VerifyTask(ctx, root, client, id, gate, sandbox, coveragePath)
+		mcp, gaps, err := VerifyTaskWithOptions(ctx, root, client, id, gate, sandbox, coveragePath, opts)
 		if err != nil {
 			if reason, notRun := notRunReason(err); notRun {
 				return reportNotRun(cli, reason, id, err.Error(), jsonOut)

@@ -847,8 +847,9 @@ func readSmall(p string, limit int64) ([]byte, error) {
 //
 // It fails closed (returning a non-nil error so callers fall back to
 // WorkingTreeSubject) whenever the devmap client is nil, the index is missing
-// or stale, devmap blast reports Unavailable, any non-comment Unattributed
-// range cannot be hashed from disk, or AST extraction is incomplete.
+// or stale, devmap blast reports Unavailable or was cut to fit a byte budget,
+// any non-comment Unattributed range cannot be hashed from disk, or AST
+// extraction is incomplete.
 func BlastASTSubject(ctx context.Context, root string, baseRef string, dm *devmap.Client) (string, error) {
 	if dm == nil {
 		return "", errors.New("devmap client unavailable for blast AST subject")
@@ -886,6 +887,10 @@ func BlastASTSubject(ctx context.Context, root string, baseRef string, dm *devma
 	}
 	if blast == nil {
 		return "", errors.New("devmap blast returned nil")
+	}
+	if blast.Truncation != nil {
+		// The hash would cover only the part of the cone that was kept.
+		return "", errors.New("devmap cut the blast answer to fit a byte budget (result_truncation)")
 	}
 	if len(blast.Unavailable) > 0 {
 		return "", fmt.Errorf("devmap blast reported %d unavailable coverage gap(s)", len(blast.Unavailable))

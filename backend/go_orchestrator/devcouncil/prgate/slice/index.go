@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
@@ -96,7 +97,7 @@ func BuildStructuralIndex(in IndexInput) StructuralIndex {
 
 	if in.Blast != nil {
 		idx.BlastAvailable = true
-		idx.Complete = in.Blast.Complete
+		idx.Complete = in.Blast.Complete && in.Blast.Truncation == nil
 		for _, cf := range in.Blast.ChangedFiles {
 			ensureFile(cf.Path, cf.Status, cf.RenamedFrom)
 		}
@@ -188,6 +189,9 @@ func BuildStructuralIndex(in IndexInput) StructuralIndex {
 				seenUnavail[u.Kind] = struct{}{}
 				idx.Unavailable = append(idx.Unavailable, u.Kind)
 			}
+		}
+		if in.Blast.Truncation != nil {
+			idx.Unavailable = append(idx.Unavailable, string(devmap.BlastSignalKindResultTruncated))
 		}
 	}
 

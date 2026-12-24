@@ -31,11 +31,11 @@ pub mod langcalls;
 pub(crate) mod langdecl;
 pub mod rustsig;
 pub mod swifttargets;
-// Takes a `tree_sitter::Node` for the same reason `langimports` does, and is
+// Takes a `crate::syntax::Node` for the same reason `langimports` does, and is
 // called from the same seam.
 #[cfg(feature = "parse")]
 pub mod langfields;
-// Every extractor here takes a `tree_sitter::Node`, and the only caller is
+// Every extractor here takes a `crate::syntax::Node`, and the only caller is
 // `treesitter::extract_treesitter`, which is itself behind the gate.
 #[cfg(feature = "parse")]
 pub mod langimports;
@@ -73,12 +73,14 @@ pub mod secret;
 /// the drift this module exists to prevent.
 pub use dc_proc as subprocess;
 pub use git_metadata::{git_metadata, GitMetadata};
+pub mod stat_identity;
+pub use stat_identity::{KnownHashes, StatIdentity};
 // Needs the grammars: a notebook's cells are reconstructed and then handed to
 // the real extractor, so this module is only meaningful with `parse` on.
 #[cfg(feature = "parse")]
 pub mod notebook;
 #[cfg(feature = "parse")]
-mod parent_index;
+pub mod syntax;
 // Python modules loaded by file path. Walks a parse tree, and its one caller is
 // `treesitter::extract_treesitter`.
 #[cfg(feature = "parse")]
@@ -161,9 +163,10 @@ pub use csproj::{
 };
 pub use gomod::{
     collect_go_modules, collect_project_manifests, collect_project_manifests_cancellable,
-    git_worktree_root, go_dirs_with_unindexed_files, is_resolution_input_name, owning_rust_crate,
-    parse_cargo_crate_names, parse_go_mod, AssetBundleMapping, GoModule, GradleSettings,
-    ProjectManifests, RustCrateManifest, RustDependency, RustDependencyPath, WorkspaceBinary,
+    collect_project_manifests_with_policy, git_worktree_root, go_dirs_with_unindexed_files,
+    is_resolution_input_name, owning_rust_crate, parse_cargo_crate_names, parse_go_mod,
+    AssetBundleMapping, GoModule, GradleSettings, ProjectManifests, RustCrateManifest,
+    RustDependency, RustDependencyPath, WorkspaceBinary,
 };
 pub use languages::{
     declared_language_ids, detect_language, is_default_index_excluded, is_ignored_path,
@@ -1715,7 +1718,7 @@ pub fn file_exact_hash(path: &str, source: &str) -> Option<u64> {
     let (_, ts_lang) = treesitter::grammar_for(lang)?;
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&ts_lang).ok()?;
-    let tree = parser.parse(source, None)?;
+    let tree = syntax::Tree::new(parser.parse(source, None)?);
     let root = tree.root_node();
     if root.has_error() {
         return None;
@@ -2357,14 +2360,25 @@ pub enum CandidateKind {
 /// cost before — and unlike `is_file()` it does not collapse a dangling link,
 /// a link loop and a link to a directory into the same silent `false`.
 pub fn candidate_kind(root: &Path, path: &Path) -> CandidateKind {
-    let link = match fs::symlink_metadata(path) {
-        Ok(link) => link,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return CandidateKind::Absent,
-        Err(error) => return CandidateKind::Undecidable(error.to_string()),
-    };
-    if !link.file_type().is_symlink() {
-        return kind_of(&link);
+    identified_candidate_kind(root, path).0
+}
+
+/// [`candidate_kind`], with the identity its one `lstat` read when the path is
+/// itself a regular file. A symlink has none: what it names can change without
+/// the link changing, so a file reached through one is always read.
+fn identified_candidate_kind(root: &Path, path: &Path) -> (CandidateKind, Option<StatIdentity>) {
+    match fs::symlink_metadata(path) {
+        Ok(link) if link.file_type().is_symlink() => (linked_candidate_kind(root, path), None),
+        Ok(entry) => {
+            let identity = entry.is_file().then(|| StatIdentity::of(&entry));
+            (kind_of(&entry), identity)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (CandidateKind::Absent, None),
+        Err(error) => (CandidateKind::Undecidable(error.to_string()), None),
     }
+}
+
+fn linked_candidate_kind(root: &Path, path: &Path) -> CandidateKind {
     // Both roots are canonicalised before the comparison. A lexical prefix test
     // answers "inside" for `../../elsewhere/secret.py` and for any root reached
     // through a symlink of its own, which on macOS is every path under
@@ -2501,6 +2515,16 @@ pub struct ScannedTreeHashes {
     pub hashes: Vec<(String, u64)>,
     /// Every candidate discovery admitted or refused.
     pub report: DiscoveryReport,
+    /// For each row of `hashes`, the identity that file had while the hash was
+    /// true of it. `None` for a symlinked source and for a file that moved
+    /// under the read.
+    pub identities: Vec<Option<StatIdentity>>,
+    /// Files whose bytes this scan read and hashed; the rest of `hashes` came
+    /// from the caller's [`KnownHashes`].
+    pub files_hashed: usize,
+    /// The wall clock before the scan's first `stat`: what `identities` must be
+    /// older than to be evidence later ([`StatIdentity::settled_before`]).
+    pub started: Option<stat_identity::FileTime>,
 }
 
 impl ScannedTreeHashes {
@@ -2724,6 +2748,16 @@ pub fn hash_source_streaming_with_limit(
     path: &Path,
     byte_limit: u64,
 ) -> std::io::Result<(u64, u64)> {
+    hash_source_identified(path, byte_limit).map(|(hash, bytes, _)| (hash, bytes))
+}
+
+/// [`hash_source_streaming_with_limit`], and the identity the file had from
+/// before its first byte was read until after its last. `None` when the two
+/// differ: the hash stands as it always did, but no identity names it.
+fn hash_source_identified(
+    path: &Path,
+    byte_limit: u64,
+) -> std::io::Result<(u64, u64, Option<StatIdentity>)> {
     use std::io::Read;
 
     const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
@@ -2814,7 +2848,9 @@ pub fn hash_source_streaming_with_limit(
         }
     }
 
-    Ok((fold_length(hash, total_bytes), total_bytes))
+    let identity = StatIdentity::of(&before);
+    let held = (identity == StatIdentity::of(&current)).then_some(identity);
+    Ok((fold_length(hash, total_bytes), total_bytes, held))
 }
 
 pub fn scan_tree(root: &Path) -> anyhow::Result<ScannedTree> {
@@ -2893,56 +2929,91 @@ pub struct ScannedTreeHashesAndManifests {
 pub fn scan_tree_hashes_and_manifests(
     root: &Path,
 ) -> anyhow::Result<ScannedTreeHashesAndManifests> {
-    scan_tree_hashes_and_manifests_inner(root, None, None, None)
+    scan_tree_hashes_and_manifests_with(root, HashScanOptions::default())
 }
 
-/// Progress-aware single-pass combined counterpart of [`scan_tree_with_progress`]
-/// and [`collect_project_manifests`], streaming file hashes in O(files) memory
-/// without retaining corpus bytes.
-pub fn scan_tree_hashes_and_manifests_with_progress(
+/// What a caller of [`scan_tree_hashes_and_manifests_with`] adds to the plain
+/// scan.
+#[derive(Clone, Copy, Default)]
+pub struct HashScanOptions<'a> {
+    pub progress: Option<&'a progress::FileProgress>,
+    /// Checked per entry and per file; set, the scan is [`BuildCancelled`].
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    /// Refuses with [`ScanBudgetExceeded`] once more source than this was read.
+    pub max_source_bytes: Option<u64>,
+    /// Hashes to use instead of reading a file that still has its identity.
+    /// Every path is still walked, classified and `stat`ed.
+    pub known: Option<&'a KnownHashes>,
+}
+
+/// [`scan_tree_hashes_and_manifests`] with [`HashScanOptions`].
+pub fn scan_tree_hashes_and_manifests_with(
     root: &Path,
-    progress: Option<&progress::FileProgress>,
+    options: HashScanOptions<'_>,
 ) -> anyhow::Result<ScannedTreeHashesAndManifests> {
-    scan_tree_hashes_and_manifests_inner(root, progress, None, None)
+    let started = stat_identity::wall_clock();
+    let (candidates, report, manifests) = walk_candidates_and_manifests(root, options.cancel)?;
+    let mut hashes = hash_candidates(candidates, report, options)?;
+    hashes.started = started;
+    Ok(ScannedTreeHashesAndManifests { hashes, manifests })
 }
 
-/// Cancellable single-pass source hash and project manifest traversal.
-pub fn scan_tree_hashes_and_manifests_cancellable(
-    root: &Path,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> anyhow::Result<ScannedTreeHashesAndManifests> {
-    scan_tree_hashes_and_manifests_inner(root, None, Some(cancel), None)
+/// A source the walk admitted, and its identity when the path is itself a
+/// regular file.
+struct Candidate {
+    relative: String,
+    absolute: PathBuf,
+    identity: Option<StatIdentity>,
 }
 
-/// Cancellable and byte-bounded single-pass source hash and project manifest
-/// traversal.
-pub fn scan_tree_hashes_and_manifests_bounded(
-    root: &Path,
-    cancel: &std::sync::atomic::AtomicBool,
-    max_source_bytes: u64,
-) -> anyhow::Result<ScannedTreeHashesAndManifests> {
-    scan_tree_hashes_and_manifests_inner(root, None, Some(cancel), Some(max_source_bytes))
-}
+type HashedCandidate = (String, u64, Option<StatIdentity>);
 
-fn hash_candidates_parallel(
-    candidates: Vec<(String, PathBuf)>,
+fn hash_candidates(
+    candidates: Vec<Candidate>,
     mut report: DiscoveryReport,
-    progress: Option<&progress::FileProgress>,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
-    max_source_bytes: Option<u64>,
+    options: HashScanOptions<'_>,
 ) -> anyhow::Result<ScannedTreeHashes> {
+    let HashScanOptions {
+        progress,
+        cancel,
+        max_source_bytes,
+        known,
+    } = options;
     if let Some(progress) = progress {
         progress.start(candidates.len());
     }
+    let mut hashed: Vec<HashedCandidate> = Vec::with_capacity(candidates.len());
+    let mut unknown = Vec::new();
+    for candidate in candidates {
+        let recorded = known
+            .zip(candidate.identity.as_ref())
+            .and_then(|(known, identity)| known.get(&candidate.relative, identity));
+        match recorded {
+            Some(hash) => {
+                hashed.push((candidate.relative, hash, candidate.identity));
+                if let Some(progress) = progress {
+                    progress.finish_file(true, false);
+                }
+            }
+            None => unknown.push(candidate),
+        }
+    }
+
     let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
     let bytes_read = std::sync::atomic::AtomicU64::new(0);
     let over_budget = || {
         max_source_bytes
             .is_some_and(|limit| bytes_read.load(std::sync::atomic::Ordering::Relaxed) > limit)
     };
-    let read: Vec<Result<(String, u64), (String, DiscoverySkipReason)>> = candidates
+    let files_hashed = unknown.len();
+    let read: Vec<Result<HashedCandidate, (String, DiscoverySkipReason)>> = unknown
         .into_par_iter()
-        .map(|(relative, absolute)| {
+        .map(|candidate| {
+            let Candidate {
+                relative,
+                absolute,
+                identity: walked,
+            } = candidate;
             if cancelled() || over_budget() {
                 return Err((
                     relative,
@@ -2953,10 +3024,13 @@ fn hash_candidates_parallel(
             }
             // Streamed through a fixed buffer: the same checks as
             // `read_source`, without ever holding the file's text.
-            let result = match hash_source_streaming(&absolute) {
-                Ok((hash, bytes)) => {
+            let result = match hash_source_identified(&absolute, MAX_SOURCE_BYTES) {
+                Ok((hash, bytes, read)) => {
                     bytes_read.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-                    Ok((relative, hash))
+                    // Only an identity that held from the walk to the end of
+                    // the read names these bytes.
+                    let identity = read.filter(|read| walked.as_ref() == Some(read));
+                    Ok((relative, hash, identity))
                 }
                 Err(error) => Err((
                     relative,
@@ -2977,24 +3051,31 @@ fn hash_candidates_parallel(
     if let Some(limit_bytes) = max_source_bytes.filter(|_| over_budget()) {
         return Err(ScanBudgetExceeded { limit_bytes }.into());
     }
-
-    let mut hashes = Vec::with_capacity(read.len());
     for outcome in read {
         match outcome {
-            Ok((relative, hash)) => {
-                report.yielded_paths.push(relative.clone());
-                hashes.push((relative, hash));
-            }
+            Ok(row) => hashed.push(row),
             Err(skip) => report.skipped_paths.push(skip),
         }
     }
 
-    hashes.sort_by(|left, right| left.0.cmp(&right.0));
-    report.yielded_paths.sort();
+    hashed.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut hashes = Vec::with_capacity(hashed.len());
+    let mut identities = Vec::with_capacity(hashed.len());
+    for (relative, hash, identity) in hashed {
+        report.yielded_paths.push(relative.clone());
+        hashes.push((relative, hash));
+        identities.push(identity);
+    }
     report
         .skipped_paths
         .sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(ScannedTreeHashes { hashes, report })
+    Ok(ScannedTreeHashes {
+        hashes,
+        report,
+        identities,
+        files_hashed,
+        started: None,
+    })
 }
 
 fn scan_tree_hashes_inner(
@@ -3002,22 +3083,30 @@ fn scan_tree_hashes_inner(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     max_source_bytes: Option<u64>,
 ) -> anyhow::Result<ScannedTreeHashes> {
+    let started = stat_identity::wall_clock();
     let (candidates, report) = walk_candidates(root, cancel)?;
-    hash_candidates_parallel(candidates, report, None, cancel, max_source_bytes)
+    let candidates = candidates
+        .into_iter()
+        .map(|(relative, absolute)| Candidate {
+            relative,
+            absolute,
+            identity: None,
+        })
+        .collect();
+    let mut hashes = hash_candidates(
+        candidates,
+        report,
+        HashScanOptions {
+            cancel,
+            max_source_bytes,
+            ..HashScanOptions::default()
+        },
+    )?;
+    hashes.started = started;
+    Ok(hashes)
 }
 
-fn scan_tree_hashes_and_manifests_inner(
-    root: &Path,
-    progress: Option<&progress::FileProgress>,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
-    max_source_bytes: Option<u64>,
-) -> anyhow::Result<ScannedTreeHashesAndManifests> {
-    let (candidates, report, manifests) = walk_candidates_and_manifests(root, cancel)?;
-    let hashes = hash_candidates_parallel(candidates, report, progress, cancel, max_source_bytes)?;
-    Ok(ScannedTreeHashesAndManifests { hashes, manifests })
-}
-
-type WalkedCandidatesAndManifests = (Vec<(String, PathBuf)>, DiscoveryReport, ProjectManifests);
+type WalkedCandidatesAndManifests = (Vec<Candidate>, DiscoveryReport, ProjectManifests);
 
 fn walk_candidates_and_manifests(
     root: &Path,
@@ -3063,40 +3152,16 @@ fn walk_candidates_and_manifests(
                     .map(|reason| (rel_key, reason))
             });
 
+        // A policy-excluded directory (VCS and DevMap state, `testdata/`,
+        // `vendor/grammars`, untracked build output, `DEVMAP_INDEX_EXCLUDES`)
+        // is pruned whole, for sources and manifests alike, as
+        // `walk_candidates` and `collect_project_manifests` prune it: a package
+        // whose sources are never indexed must not be reported as a project
+        // package. Not descending is what records it once, at the shallowest
+        // excluded ancestor.
         if let Some((rel_key, reason)) = policy_reason {
-            // VCS and DevMap state directories (.git, .jj, .devmap, etc.) hold
-            // neither source files nor project manifests, so prune immediately.
-            if matches!(reason, DiscoverySkipReason::NonSource) {
-                recover_lock(&pruned_writer).insert(rel_key, reason);
-                return false;
-            }
-            // Policy-excluded directories (e.g. testdata/, vendor/grammars) are
-            // recorded once at the shallowest excluded ancestor for the
-            // discovery report, while still descending for manifests unless
-            // tagged with CACHEDIR.TAG.
-            let parent_already_excluded = Path::new(&rel_key)
-                .parent()
-                .and_then(Path::to_str)
-                .filter(|parent| !parent.is_empty())
-                .is_some_and(|parent| policy_filter.evaluate_dir(parent).is_some());
-            if !parent_already_excluded {
-                recover_lock(&pruned_writer).insert(rel_key, reason);
-            }
-            return match is_cache_directory(entry.path()) {
-                Ok(tagged) => !tagged,
-                Err(error) => {
-                    if fs::read_dir(entry.path()).is_err() {
-                        return true;
-                    }
-                    if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
-                        recover_lock(&marker_error_writer).insert(
-                            relative.to_string_lossy().replace('\\', "/"),
-                            format!("CACHEDIR.TAG could not be examined: {error}"),
-                        );
-                    }
-                    false
-                }
-            };
+            recover_lock(&pruned_writer).insert(rel_key, reason);
+            return false;
         }
 
         match is_cache_directory(entry.path()) {
@@ -3126,7 +3191,7 @@ fn walk_candidates_and_manifests(
     .build_parallel();
 
     struct SharedWalkState {
-        candidates: Vec<(String, PathBuf)>,
+        candidates: Vec<Candidate>,
         skipped_paths: Vec<(String, DiscoverySkipReason)>,
         fatal: Option<ignore::Error>,
     }
@@ -3138,10 +3203,12 @@ fn walk_candidates_and_manifests(
     });
     let found = std::sync::Mutex::new(crate::gomod::Found::default());
 
+    let repo = safe_fs::RepoReader::new(root);
     walker.run(|| {
         let policy = std::sync::Arc::clone(&policy);
         let shared = &shared;
         let found = &found;
+        let repo = &repo;
         Box::new(move |result| {
             if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
                 return ignore::WalkState::Quit;
@@ -3174,7 +3241,7 @@ fn walk_candidates_and_manifests(
             };
 
             // Collect project manifests on the same pass.
-            crate::gomod::visit_manifest_entry(root, &entry, found);
+            crate::gomod::visit_manifest_entry(repo, &entry, found);
 
             // Real directories are never source candidates; skip `candidate_kind`.
             if entry.file_type().is_some_and(|kind| kind.is_dir()) {
@@ -3185,21 +3252,8 @@ fn walk_candidates_and_manifests(
             let Ok(rel) = p.strip_prefix(root) else {
                 return ignore::WalkState::Continue;
             };
-            // Entries inside a policy-excluded directory were already accounted
-            // for at the directory level in `pruned` (matching `walk_candidates`).
-            if let Some(parent_str) = rel
-                .parent()
-                .and_then(Path::to_str)
-                .filter(|parent| !parent.is_empty())
-            {
-                if let Ok(parent_key) = repo_relative_key(parent_str) {
-                    if policy.evaluate_dir(&parent_key).is_some() {
-                        return ignore::WalkState::Continue;
-                    }
-                }
-            }
-
-            let candidate = match candidate_kind(root, p) {
+            let (kind, identity) = identified_candidate_kind(root, p);
+            let candidate = match kind {
                 CandidateKind::File { bytes } => Ok(bytes),
                 CandidateKind::Refused(reason) => Err(reason),
                 CandidateKind::Undecidable(reason) => {
@@ -3276,9 +3330,11 @@ fn walk_candidates_and_manifests(
                 ));
                 return ignore::WalkState::Continue;
             }
-            recover_lock(shared)
-                .candidates
-                .push((rel_str, p.to_path_buf()));
+            recover_lock(shared).candidates.push(Candidate {
+                relative: rel_str,
+                absolute: p.to_path_buf(),
+                identity,
+            });
             ignore::WalkState::Continue
         })
     });
@@ -3314,7 +3370,7 @@ fn walk_candidates_and_manifests(
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let marker_errors = std::mem::take(&mut *recover_lock(&marker_errors));
-    let manifests = crate::gomod::finalize_project_manifests(root, found, marker_errors)?;
+    let manifests = crate::gomod::finalize_project_manifests(&repo, &policy, found, marker_errors)?;
 
     let report = DiscoveryReport {
         yielded_paths: Vec::new(),
@@ -4705,12 +4761,18 @@ mod ignore_walk_stability_tests {
         std::fs::write(root.join("cached/ignored.py"), "x = 1\n").unwrap();
         std::fs::write(root.join("cached/go.mod"), "module should.not/be/read\n").unwrap();
 
-        // Policy-excluded directory (`testdata/`) holding a broken manifest:
-        // source files under `testdata/` are excluded at the dir level, while
-        // the manifest refusal is still captured just like `collect_project_manifests`.
+        // Policy-excluded directory (`testdata/`) holding a broken manifest and
+        // a valid one: the whole subtree is out of scope for sources and
+        // manifests alike, so neither file is examined by either pass.
         std::fs::create_dir_all(root.join("testdata/broken")).unwrap();
         std::fs::write(root.join("testdata/broken/sample.py"), "def f(): pass\n").unwrap();
         std::fs::write(root.join("testdata/broken/go.mod"), "// no module line\n").unwrap();
+        std::fs::create_dir_all(root.join("testdata/valid")).unwrap();
+        std::fs::write(
+            root.join("testdata/valid/go.mod"),
+            "module example.com/fixture\n",
+        )
+        .unwrap();
 
         let separate_hashes = super::scan_tree_hashes(&root).expect("scan_tree_hashes");
         let separate_manifests =
@@ -4730,16 +4792,94 @@ mod ignore_walk_stability_tests {
         assert_eq!(combined.manifests.go_modules, separate_manifests.go_modules);
         assert_eq!(combined.manifests.refusals, separate_manifests.refusals);
         assert_eq!(combined.manifests.examined, separate_manifests.examined);
-        assert!(
+        for manifests in [&combined.manifests, &separate_manifests] {
+            assert!(
+                !manifests
+                    .refusals
+                    .iter()
+                    .any(|(path, _)| path.starts_with("testdata/")),
+                "a manifest under testdata/ is not a coverage gap: {:?}",
+                manifests.refusals
+            );
+            assert!(
+                !manifests
+                    .examined
+                    .iter()
+                    .any(|path| path.starts_with("testdata/")),
+                "no manifest under testdata/ may be read: {:?}",
+                manifests.examined
+            );
+            assert_eq!(
+                manifests
+                    .go_modules
+                    .iter()
+                    .map(|module| module.prefix.as_str())
+                    .collect::<Vec<_>>(),
+                ["example.com/app"]
+            );
+        }
+        // The exclusion is disclosed once, at the shallowest excluded ancestor.
+        assert_eq!(
             combined
-                .manifests
-                .refusals
-                .iter()
-                .any(|(path, _)| path == "testdata/broken/go.mod"),
-            "broken manifest under testdata/ must be detected in refusals: {:?}",
-            combined.manifests.refusals
+                .hashes
+                .report
+                .excluded_by_policy()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>(),
+            ["testdata"]
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Hashes the caller vouches for replace the read and nothing else: the
+    /// inventory, the refusals and the manifests are what the full scan finds.
+    #[test]
+    fn a_scan_with_known_hashes_differs_only_in_what_it_read() {
+        let root = scratch_repo("known-hashes");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(
+                root.join(format!("src/{name}.py")),
+                format!("x = '{name}'\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("src/latin1.py"), b"x = '\xff'\n").unwrap();
+        std::fs::write(root.join("go.mod"), "module example.com/app\n").unwrap();
+        let full = super::scan_tree_hashes_and_manifests(&root).unwrap();
+        assert_eq!(full.hashes.files_hashed, full.hashes.hashes.len() + 1);
+
+        let mut known = super::KnownHashes::default();
+        for ((path, hash), identity) in full.hashes.hashes.iter().zip(&full.hashes.identities) {
+            known.insert(path.clone(), identity.expect("a regular file"), *hash);
+        }
+        let scan = || {
+            let options = super::HashScanOptions {
+                known: Some(&known),
+                ..Default::default()
+            };
+            super::scan_tree_hashes_and_manifests_with(&root, options).unwrap()
+        };
+        let again = scan();
+        // A refused file has no hash to know, so it is asked again every time.
+        assert_eq!(again.hashes.files_hashed, 1);
+        assert_eq!(again.hashes.hashes, full.hashes.hashes);
+        assert_eq!(again.hashes.identities, full.hashes.identities);
+        assert_eq!(
+            again.hashes.report.yielded_paths,
+            full.hashes.report.yielded_paths
+        );
+        assert_eq!(
+            again.hashes.report.skipped_paths,
+            full.hashes.report.skipped_paths
+        );
+        assert_eq!(again.manifests, full.manifests);
+
+        std::fs::write(root.join("src/b.py"), "x = 'B'\n").unwrap();
+        let edited = scan();
+        assert_eq!(edited.hashes.files_hashed, 2);
+        assert_ne!(edited.hashes.hashes, full.hashes.hashes);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -176,6 +176,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     },
                     report.root_confinement.reason
                 );
+                if let Some(freshness) = &report.source_freshness {
+                    outln!("source freshness not verified: {}", freshness.reason);
+                }
                 for repo in &report.repos {
                     if repo.healthy {
                         match (repo.symbols, repo.edges) {
@@ -246,6 +249,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     report.all_repos_examined,
                     report.walk_incomplete.is_some()
                 );
+                if let Some(freshness) = &report.source_freshness {
+                    outln!("source freshness not verified: {}", freshness.reason);
+                }
                 for def in &report.defining_repos {
                     outln!(
                         "  defined  [{}] {}: {} ({})",

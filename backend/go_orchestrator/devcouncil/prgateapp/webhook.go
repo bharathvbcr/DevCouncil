@@ -86,18 +86,24 @@ type GitCommitRef struct {
 	Repo *RepositoryBody `json:"repo,omitempty"`
 }
 
-// IsCrossRepository reports whether the PR head originates from a fork
-// repository distinct from the base repository.
+// IsCrossRepository reports whether the PR head originates from a repository
+// distinct from the base repository. It fails closed: when the two cannot be
+// compared (GitHub sends a null head repo for a deleted fork) it returns true,
+// so consumers never treat head_ref as a pushable branch of the base repository.
 func (e PullRequestEvent) IsCrossRepository() bool {
-	if e.PullRequest.Head.Repo == nil {
-		return false
+	headRepo := e.PullRequest.Head.Repo
+	if headRepo == nil {
+		return true
 	}
-	if e.PullRequest.Head.Repo.ID != 0 && e.Repository.ID != 0 {
-		return e.PullRequest.Head.Repo.ID != e.Repository.ID
+	if headRepo.ID != 0 && e.Repository.ID != 0 {
+		return headRepo.ID != e.Repository.ID
 	}
-	headFull := strings.TrimSpace(e.PullRequest.Head.Repo.FullName)
+	headFull := strings.TrimSpace(headRepo.FullName)
 	baseFull := strings.TrimSpace(e.Repository.FullName)
-	return headFull != "" && baseFull != "" && !strings.EqualFold(headFull, baseFull)
+	if headFull != "" && baseFull != "" {
+		return !strings.EqualFold(headFull, baseFull)
+	}
+	return true
 }
 
 // RepositoryBody identifies the target repository and its visibility.

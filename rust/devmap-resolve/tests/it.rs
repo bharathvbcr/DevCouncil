@@ -235,6 +235,8 @@ mod rust_cargo_external_crate_roots;
 #[cfg(feature = "parse")]
 mod rust_cargo_external_roots;
 #[cfg(feature = "parse")]
+mod rust_crate_scoped_type_names;
+#[cfg(feature = "parse")]
 mod rust_deref_fields_and_weak_upgrades;
 #[cfg(feature = "parse")]
 mod rust_direct_value_and_prelude_guard;

@@ -3,7 +3,7 @@ use devmap_extract::model::*;
 use devmap_resolve::model::*;
 use devmap_store::{GenerationEdges, Store, StoredEdge, StoredSymbol};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::cancel::Cancel;
@@ -245,6 +245,9 @@ pub struct StoreQueryEngine<'a> {
     interleave: Option<Box<dyn Fn() + Send + Sync + 'a>>,
 }
 
+/// One answer's test-entry symbols, filled on first use.
+type TestSymbols = std::cell::OnceCell<std::collections::HashSet<String>>;
+
 struct DeferredAttributionGap {
     side: RadiusSide,
     reached: BTreeSet<(String, String)>,
@@ -348,6 +351,27 @@ impl<'a> StoreQueryEngine<'a> {
         }
     }
 
+    /// Apply an `access_modes` filter to stored edges, reading each edge's mode
+    /// from its source file's extraction. The third value discloses a spent
+    /// file budget. See [`crate::access::hydrate_and_narrow`].
+    fn narrow_by_access(
+        &self,
+        edges: Vec<ResolvedEdge>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
+    ) -> anyhow::Result<(
+        Vec<ResolvedEdge>,
+        Option<crate::access::AccessAccounting>,
+        Option<String>,
+    )> {
+        crate::access::hydrate_and_narrow(
+            edges,
+            access_modes,
+            crate::access::DEFAULT_HYDRATION_FILE_BUDGET,
+            &self.cancel,
+            |path| self.latest_extraction_for_path(path),
+        )
+    }
+
     fn generation_edges_with_id(
         &self,
     ) -> anyhow::Result<Option<(u32, std::sync::Arc<GenerationEdges>)>> {
@@ -368,6 +392,19 @@ impl<'a> StoreQueryEngine<'a> {
         } else {
             Ok(self.store.latest_test_entry_symbols()?)
         }
+    }
+
+    /// [`Self::latest_test_entry_symbols`], read at most once per answer: the
+    /// read walks every file's payload row.
+    fn test_symbols_once<'c>(
+        &self,
+        cell: &'c TestSymbols,
+    ) -> anyhow::Result<&'c std::collections::HashSet<String>> {
+        if let Some(symbols) = cell.get() {
+            return Ok(symbols);
+        }
+        let symbols = self.latest_test_entry_symbols()?;
+        Ok(cell.get_or_init(|| symbols))
     }
 
     /// Forward access query: inspect what symbols `target` (typically a function
@@ -495,6 +532,12 @@ impl<'a> StoreQueryEngine<'a> {
     pub fn with_cancel(mut self, cancel: Cancel) -> Self {
         self.cancel = cancel;
         self
+    }
+
+    /// The flag this engine answers under, for the query paths that live in
+    /// other modules and run their own long loops.
+    pub(crate) fn cancel(&self) -> &Cancel {
+        &self.cancel
     }
 
     /// The one exit of every public method that returns a [`Response`] or a
@@ -917,7 +960,8 @@ impl<'a> StoreQueryEngine<'a> {
                 .into_iter()
                 .map(stored_edge_to_resolved)
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            let (edges, mut access_accounting) = crate::access::narrow(edges, access_modes);
+            let (edges, mut access_accounting, hydration_note) =
+                self.narrow_by_access(edges, access_modes)?;
             let outbound_before_rung = edges.len();
             let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
             edges.sort_by(dependency_order);
@@ -951,7 +995,7 @@ impl<'a> StoreQueryEngine<'a> {
                 .as_ref()
                 .and_then(crate::access::unrecorded_reason);
             if let Some(accounting) = access_accounting.as_mut() {
-                accounting.truncated = response.truncated || coverage_gap.is_some();
+                accounting.truncated |= response.truncated || coverage_gap.is_some();
             }
             response.access_accounting = access_accounting;
             // Composed, not assigned: `budget_take` may already have set a reason
@@ -959,7 +1003,7 @@ impl<'a> StoreQueryEngine<'a> {
             // every qualification the answer holds, not the last one written.
             response.walk_incomplete = devmap_analyze::combine_reasons(
                 devmap_analyze::combine_reasons(response.walk_incomplete.take(), coverage_gap),
-                unrecorded_note,
+                devmap_analyze::combine_reasons(unrecorded_note, hydration_note),
             );
             Ok(response)
         })
@@ -1057,7 +1101,8 @@ impl<'a> StoreQueryEngine<'a> {
             self.cancel.check_every(checked)?;
             edges.push(stored_edge_to_resolved(index.stored_edge(id))?);
         }
-        let (edges, mut access_accounting) = crate::access::narrow(edges, access_modes);
+        let (edges, mut access_accounting, hydration_note) =
+            self.narrow_by_access(edges, access_modes)?;
         let outbound_before_rung = edges.len();
         let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
         edges.sort_by(dependency_order);
@@ -1125,7 +1170,7 @@ impl<'a> StoreQueryEngine<'a> {
             .as_ref()
             .and_then(crate::access::unrecorded_reason);
         if let Some(accounting) = access_accounting.as_mut() {
-            accounting.truncated =
+            accounting.truncated |=
                 response.truncated || coverage_gap.is_some() || call_blind.reason().is_some();
         }
         response.access_accounting = access_accounting;
@@ -1139,7 +1184,7 @@ impl<'a> StoreQueryEngine<'a> {
         if let Some(caveat) = call_blind.honesty_caveat() {
             response.add_honesty_caveat(caveat);
         }
-        if let Some(note) = unrecorded_note {
+        for note in unrecorded_note.into_iter().chain(hydration_note) {
             response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
                 crate::honesty::HonestyCategory::CoverageGap,
                 None,
@@ -1162,6 +1207,89 @@ impl<'a> StoreQueryEngine<'a> {
         access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         self.exit(|| self.traverse(req, true, min_rung, access_modes))
+    }
+
+    /// [`Self::impact`], with the direct accesses its token budget hid put back.
+    ///
+    /// The walk `devmap access` and `devmap writers` classify is budgeted, and
+    /// its budget ranks edges by confidence and path, not by what they do. A
+    /// field read from enough places crowds out its one writer, and the answer
+    /// to "who writes this" was then an empty list with a caveat beside it.
+    ///
+    /// When edges were hidden, the one-hop walk is taken again without a
+    /// budget and every hidden direct edge whose access mode can be read is
+    /// appended with that mode. Both walks resolve the target the same way, so
+    /// a namesake `impact` keeps apart is not merged in, and each appended edge
+    /// is one the first walk counted as hidden: it moves from `hidden` (and
+    /// from the depth-1 omissions) to `shown`, leaving `total` as it was. An
+    /// edge whose mode could not be read, because its file is past the
+    /// hydration budget or does not say, stays hidden. `tokens_used` stays the
+    /// budgeted walk's.
+    pub fn impact_with_direct_accesses(
+        &self,
+        req: Request<String>,
+    ) -> anyhow::Result<Response<ResolvedEdge>> {
+        self.exit(|| {
+            let generation = self.generation_edges_with_id()?.map(|(id, _)| id);
+            let direct = Request {
+                query: req.query.clone(),
+                token_budget: u32::MAX,
+                min_confidence: req.min_confidence,
+                max_depth: req.max_depth.min(1),
+            };
+            let mut response = self.traverse(req, true, None, None)?;
+            if response.hidden == 0 {
+                return Ok(response);
+            }
+            let key = |edge: &ResolvedEdge| {
+                (
+                    edge.source_file.clone(),
+                    edge.target_file.clone(),
+                    edge.source_symbol.clone(),
+                    edge.target_symbol.clone(),
+                    edge.edge_kind,
+                )
+            };
+            let mut seen: HashSet<_> = response.items.iter().map(key).collect();
+            let (references, mut found): (Vec<_>, Vec<_>) = self
+                .traverse(direct, true, None, None)?
+                .items
+                .into_iter()
+                .filter(|edge| {
+                    matches!(edge.edge_kind, EdgeKind::References | EdgeKind::TaintFlow)
+                        && seen.insert(key(edge))
+                })
+                .partition(|edge| edge.edge_kind == EdgeKind::References);
+            let (references, _, _) = self.narrow_by_access(
+                references,
+                Some(&[
+                    devmap_resolve::model::AccessMode::Read,
+                    devmap_resolve::model::AccessMode::Write,
+                    devmap_resolve::model::AccessMode::ReadWrite,
+                ]),
+            )?;
+            found.extend(references);
+            // Two walks over two generations do not describe one set of edges,
+            // so nothing can be moved between their counts.
+            if self.generation_edges_with_id()?.map(|(id, _)| id) != generation {
+                return Ok(response);
+            }
+            let moved = u32::try_from(found.len())
+                .unwrap_or(u32::MAX)
+                .min(response.hidden);
+            found.truncate(moved as usize);
+            response.items.extend(found);
+            response.shown += moved;
+            response.hidden -= moved;
+            response.truncated = response.hidden > 0;
+            if let Some(omitted) = response.honesty.omitted_by_depth.get_mut(&1) {
+                *omitted = omitted.saturating_sub(moved as usize);
+                if *omitted == 0 {
+                    response.honesty.omitted_by_depth.remove(&1);
+                }
+            }
+            Ok(response)
+        })
     }
 
     /// [`Self::impact`], with the reached symbols banded by distance.
@@ -2428,18 +2556,18 @@ path, or `file::symbol` for both `from` and `to`"
 
         let has_concrete_starts = wanted.iter().any(|(_, _, sf)| !sf.is_empty());
         if has_concrete_starts {
-            let mut sym_names = Vec::new();
+            let mut symbols: Vec<(String, String)> = Vec::new();
             let mut target_files = Vec::new();
             for (_, _, sym_files) in &wanted {
                 for (sym, file) in sym_files {
-                    sym_names.push(sym.clone());
+                    symbols.push((sym.clone(), file.clone()));
                     target_files.push(file.clone());
                 }
             }
             let manifests = self.store.package_manifests_for_generation(generation)?;
             let Some(export_map) = self
                 .store
-                .symbol_export_status_at_generation(generation, &sym_names)?
+                .symbol_export_status_at_generation(generation, &symbols)?
             else {
                 return Ok(NamesakeRead::GenerationGone);
             };
@@ -3172,9 +3300,12 @@ path, or `file::symbol` for both `from` and `to`"
             },
         );
         self.cancel.check()?;
-        let (mut traversed, mut access_accounting) =
-            indexed_traversed_edges(index, &walk, min_confidence, access_modes, &self.cancel)?;
+        let mut traversed = indexed_traversed_edges(index, &walk, min_confidence, &self.cancel)?;
         sort_traversed_edges_by_hop_depth(&mut traversed, &walk.node_depths, reverse);
+        // After the sort, so that a walk over more files than the hydration
+        // budget holds reads the nearest ones.
+        let (traversed, mut access_accounting, hydration_note) =
+            self.narrow_by_access(traversed, access_modes)?;
         let node_depths = compute_node_depths(&start, &traversed, reverse);
         // Before the budget, deliberately: a floor applied to the packed slice
         // would report a distribution of whatever happened to fit, and would
@@ -3239,7 +3370,7 @@ path, or `file::symbol` for both `from` and `to`"
                 honesty.push(caveat);
             }
         }
-        if let Some(note) = unrecorded_note {
+        for note in unrecorded_note.into_iter().chain(hydration_note) {
             honesty.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, note);
         }
         let incomplete = honesty.legacy_walk_incomplete();
@@ -3280,7 +3411,7 @@ path, or `file::symbol` for both `from` and `to`"
         let mut response = budget_take(stratified, req.token_budget, |_| EDGE_TOKENS);
         response.rungs = Some(rungs);
         if let Some(accounting) = access_accounting.as_mut() {
-            accounting.truncated = response.truncated || walk_stop_reason.is_some();
+            accounting.truncated |= response.truncated || walk_stop_reason.is_some();
         }
         response.access_accounting = access_accounting;
         // Two independent qualifications, composed rather than ranked.
@@ -6584,6 +6715,7 @@ path, or `file::symbol` for both `from` and `to`"
                     min_confidence,
                     crate::ask::AskShape::Hits,
                     scope,
+                    &TestSymbols::new(),
                 )?
                 .0)
         })
@@ -6621,24 +6753,30 @@ path, or `file::symbol` for both `from` and `to`"
     ) -> anyhow::Result<crate::evidence::EvidencePack> {
         self.exit(|| {
             let test_budget = token_budget / EVIDENCE_TEST_BUDGET_SHARE;
+            let test_cell = TestSymbols::new();
             let (response, qualified, ranked_files, resolved) = self.ask_ranked(
                 query,
                 token_budget - test_budget,
                 min_confidence,
                 crate::ask::AskShape::Evidence,
                 scope,
+                &test_cell,
             )?;
+            let no_tests = std::collections::HashSet::new();
             let (edges, test_symbols) = if response.items.is_empty() {
-                (None, std::collections::HashSet::new())
+                (None, &no_tests)
             } else {
-                (self.generation_edges()?, self.latest_test_entry_symbols()?)
+                (
+                    self.generation_edges()?,
+                    self.test_symbols_once(&test_cell)?,
+                )
             };
             let (related_tests, coverage_gap, outside_scope) = match edges.as_deref() {
                 Some(edges) => self.evidence_related_tests(
                     edges,
                     &response,
                     &qualified,
-                    &test_symbols,
+                    test_symbols,
                     test_budget,
                     min_confidence,
                     resolved.as_ref(),
@@ -6671,7 +6809,7 @@ path, or `file::symbol` for both `from` and `to`"
                 &qualified,
                 edges.as_deref(),
                 min_confidence,
-                &test_symbols,
+                test_symbols,
                 related_tests,
                 &self.cancel,
             )?;
@@ -6792,6 +6930,7 @@ path, or `file::symbol` for both `from` and `to`"
         min_confidence: f32,
         shape: crate::ask::AskShape,
         scope: Option<&crate::scope::SymbolScope>,
+        test_cell: &TestSymbols,
     ) -> anyhow::Result<(
         Response<SymbolHit>,
         Vec<String>,
@@ -6853,16 +6992,10 @@ path, or `file::symbol` for both `from` and `to`"
             let lex_handle = if run_lexical {
                 let root_path = PathBuf::from(hybrid_root.as_deref().unwrap_or_default());
                 let query_owned = query.to_string();
-                Some(thread_scope.spawn(move || {
-                    dc_grep::ranked_search(&dc_grep::RankedRequest {
-                        query: query_owned,
-                        root: root_path,
-                        path: String::new(),
-                        max_results: crate::hybrid::HYBRID_CANDIDATE_DEPTH,
-                        fallback_max_files: 0,
-                        fallback_max_duration_ms: 0,
-                    })
-                }))
+                Some(
+                    thread_scope
+                        .spawn(move || crate::hybrid::ranked_lexical(&root_path, &query_owned)),
+                )
             } else {
                 None
             };
@@ -6915,6 +7048,7 @@ path, or `file::symbol` for both `from` and `to`"
             scope,
             resolved.as_ref(),
             lex_result,
+            test_cell,
         )?;
         response.scope = resolved.as_ref().map(|resolved| resolved.report.clone());
         Ok((response, qualified, ranked_files, resolved))
@@ -6936,6 +7070,7 @@ path, or `file::symbol` for both `from` and `to`"
         symbol_scope: Option<&crate::scope::SymbolScope>,
         scope: Option<&crate::scope::ResolvedScope>,
         lex_result: Option<Result<dc_grep::RankedResponse, String>>,
+        test_cell: &TestSymbols,
     ) -> anyhow::Result<(
         Response<SymbolHit>,
         Vec<String>,
@@ -7016,7 +7151,7 @@ path, or `file::symbol` for both `from` and `to`"
             if page.scoped_symbols == 0 || page.candidates.is_empty() {
                 (Vec::new(), Vec::new(), 0u32, None)
             } else {
-                self.ask_symbol_candidates(min_confidence, page, probe_terms, scope)?
+                self.ask_symbol_candidates(min_confidence, page, probe_terms, scope, test_cell)?
             };
 
         if ordered.is_empty() && lex_files.is_empty() {
@@ -7066,12 +7201,12 @@ path, or `file::symbol` for both `from` and `to`"
         // `ask` keeps fused score order and needs no test set.
         let (ordered, ranked_files) = match shape {
             crate::ask::AskShape::Evidence => {
-                let test_symbols = self.latest_test_entry_symbols()?;
-                let ordered = crate::ask::implementation_first(&symbols, ordered, &test_symbols);
+                let test_symbols = self.test_symbols_once(test_cell)?;
+                let ordered = crate::ask::implementation_first(&symbols, ordered, test_symbols);
                 let ranked_files = crate::evidence::build_ranked_files(
                     &symbols,
                     &ordered,
-                    &test_symbols,
+                    test_symbols,
                     crate::evidence::EVIDENCE_MAX_RANKED_FILES,
                 );
                 (ordered, ranked_files)
@@ -7106,6 +7241,7 @@ path, or `file::symbol` for both `from` and `to`"
         page: devmap_store::AskFtsPage,
         probe_terms: &[String],
         scope: Option<&crate::scope::ResolvedScope>,
+        test_cell: &TestSymbols,
     ) -> anyhow::Result<(Vec<StoredSymbol>, Vec<(usize, f32)>, u32, Option<String>)> {
         const MIN_PROMOTED_NORM_PPR: f32 = 0.05;
         let generation = page.generation;
@@ -7242,7 +7378,7 @@ path, or `file::symbol` for both `from` and `to`"
         // `related_tests`) and secret paths (whose source is withheld and
         // which should only appear when matched directly by the query).
         if max_graph > 0.0 {
-            let test_symbols = self.latest_test_entry_symbols()?;
+            let test_symbols = self.test_symbols_once(test_cell)?;
             let mut promoted: Vec<(&str, f32)> = nodes
                 .iter()
                 .enumerate()

@@ -996,20 +996,49 @@ fn interned_unresolved_order(
         .then_with(|| cmp_str(interner, left.callee_name, right.callee_name))
 }
 
+/// Optional per-chunk sidecar writer invoked by [`InterningResolutionChunkSink`]
+/// so Stage 2 can keep resolved edges compactly interned in RAM while streaming
+/// `unresolved` references and `file_index_deps` directly to temporary disk
+/// sidecars.
+pub trait ResolutionSidecarWriter {
+    /// Truncate/reset any temporary sidecar streams when Stage 2 retries from
+    /// scratch (e.g., on resolution-reuse fallback).
+    fn reset_for_retry(&mut self) -> Result<(), String>;
+
+    /// Consume or stream `unresolved` and `index_deps` for a Stage 2 chunk.
+    /// Implementations may take `file.unresolved` to avoid cloning, while
+    /// leaving `file.edges` intact for [`InterningResolutionChunkSink`] to intern.
+    fn accept_chunk(&mut self, chunk: &mut [ChunkFileOutput<'_>]) -> Result<(), String>;
+}
+
+impl ResolutionSidecarWriter for () {
+    fn reset_for_retry(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn accept_chunk(&mut self, _chunk: &mut [ChunkFileOutput<'_>]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// [`ResolutionChunkSink`] that interns each Stage 2 chunk directly into
-/// compact [`InternedResolvedEdge`] and [`InternedUnresolvedReference`] vectors
-/// backed by a [`CorpusInterner`] and [`ResolutionPool`], avoiding both
-/// per-record heap `String` duplication and full-graph zstd sidecar round-trips.
-pub struct InterningResolutionChunkSink {
+/// compact [`InternedResolvedEdge`] (and optionally [`InternedUnresolvedReference`])
+/// vectors backed by a [`CorpusInterner`] and [`ResolutionPool`].
+///
+/// When constructed via [`Self::with_sidecar`], resolved `edges` remain
+/// compactly interned in RAM while `unresolved` references and `file_index_deps`
+/// are streamed straight into temporary disk sidecars via `S`.
+pub struct InterningResolutionChunkSink<S = ()> {
     interner: CorpusInterner,
     pool: ResolutionPool,
     edges: Vec<InternedResolvedEdge>,
     unresolved: Vec<InternedUnresolvedReference>,
     file_index_deps: Vec<(PathId, Vec<u64>)>,
     collect_deps: bool,
+    sidecar: Option<S>,
 }
 
-impl InterningResolutionChunkSink {
+impl InterningResolutionChunkSink<()> {
     pub fn new(collect_deps: bool) -> Self {
         Self {
             interner: CorpusInterner::new(),
@@ -1018,6 +1047,7 @@ impl InterningResolutionChunkSink {
             unresolved: Vec::new(),
             file_index_deps: Vec::new(),
             collect_deps,
+            sidecar: None,
         }
     }
 
@@ -1039,18 +1069,62 @@ impl InterningResolutionChunkSink {
     }
 }
 
-impl ResolutionChunkSink for InterningResolutionChunkSink {
+impl<S: ResolutionSidecarWriter> InterningResolutionChunkSink<S> {
+    /// Construct a streaming interning sink that retains interned `edges` in
+    /// RAM while forwarding `unresolved` references and `file_index_deps` to
+    /// `sidecar`.
+    pub fn with_sidecar(sidecar: S) -> Self {
+        Self {
+            interner: CorpusInterner::new(),
+            pool: ResolutionPool::new(),
+            edges: Vec::new(),
+            unresolved: Vec::new(),
+            file_index_deps: Vec::new(),
+            collect_deps: false,
+            sidecar: Some(sidecar),
+        }
+    }
+
+    /// Consume the sink and return the interned `edges` alongside the
+    /// populated sidecar writer so the caller can finalize its temp files.
+    pub fn into_parts_with_sidecar(
+        self,
+    ) -> (CorpusInterner, ResolutionPool, Vec<InternedResolvedEdge>, S) {
+        let sidecar = self
+            .sidecar
+            .expect("with_sidecar always populates the sidecar writer");
+        (self.interner, self.pool, self.edges, sidecar)
+    }
+}
+
+impl<S: ResolutionSidecarWriter> ResolutionChunkSink for InterningResolutionChunkSink<S> {
     fn reset_for_retry(&mut self) -> Result<(), String> {
         self.edges.clear();
         self.unresolved.clear();
         self.file_index_deps.clear();
+        if let Some(sidecar) = self.sidecar.as_mut() {
+            sidecar.reset_for_retry()?;
+        }
         Ok(())
     }
 
-    fn accept_chunk(&mut self, chunk: Vec<ChunkFileOutput<'_>>) -> Result<(), String> {
+    fn accept_chunk(&mut self, mut chunk: Vec<ChunkFileOutput<'_>>) -> Result<(), String> {
         let extra_edges: usize = chunk.iter().map(|f| f.edges.len()).sum();
-        let extra_unresolved: usize = chunk.iter().map(|f| f.unresolved.len()).sum();
         self.edges.reserve(extra_edges);
+        if let Some(sidecar) = self.sidecar.as_mut() {
+            sidecar.accept_chunk(&mut chunk)?;
+            for file in chunk {
+                for edge in &file.edges {
+                    self.edges.push(InternedResolvedEdge::from_resolved(
+                        edge,
+                        &mut self.interner,
+                        &mut self.pool,
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        let extra_unresolved: usize = chunk.iter().map(|f| f.unresolved.len()).sum();
         self.unresolved.reserve(extra_unresolved);
         for file in chunk {
             let path_id = self.interner.intern_path(file.file_path);

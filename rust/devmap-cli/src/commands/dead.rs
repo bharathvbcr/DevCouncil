@@ -183,15 +183,21 @@ fn emit_dead_row(row: &devmap_analyze::DeadSymbolReport) {
         Some(devmap_analyze::DeltaStatus::Expanded) => "[expanded] ",
         None => "",
     };
+    // "Only tests call this" and "nothing calls this" are different actions:
+    // delete the symbol with its tests, or delete the symbol.
+    let scope = match row.test_reachability {
+        Some(devmap_analyze::TestReachability::TestedOnly) => "  [test-only]",
+        Some(devmap_analyze::TestReachability::Unreferenced) | None => "",
+    };
     match row.exemption_reason.as_deref() {
         Some(reason) if !reason.is_empty() => outln!(
-            "{tag}{:.2}  {}::{}  ({reason})",
+            "{tag}{:.2}  {}::{}{scope}  ({reason})",
             row.confidence,
             row.file_path,
             row.symbol_name
         ),
         _ => outln!(
-            "{tag}{:.2}  {}::{}",
+            "{tag}{:.2}  {}::{}{scope}",
             row.confidence,
             row.file_path,
             row.symbol_name
@@ -285,12 +291,17 @@ fn dead_cluster_lines(
         } else {
             String::new()
         };
+        let test_callers = match cluster.test_caller_count {
+            Some(n) if n > 0 => format!(" ({n} test-only caller(s))"),
+            _ => String::new(),
+        };
         lines.push(format!(
-            "  {:.2}  {} symbols: {}{}",
+            "  {:.2}  {} symbols: {}{}{}",
             cluster.confidence,
             cluster.size,
             sample.join(", "),
-            tail
+            tail,
+            test_callers
         ));
     }
     if resp.dead_clusters_truncated > 0 {

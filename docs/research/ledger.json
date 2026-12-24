@@ -7,7 +7,7 @@
       "repository": "DevCouncil",
       "flag_name": "devmap build --lsp",
       "flag_kind": "cli_flag",
-      "status": "grandfathered",
+      "status": "iterate",
       "hypothesis_summary": "Running an opt-in language-server pass on sites left unresolved by tree-sitter syntax resolution increases call-graph edge recall without unacceptable latency or memory overhead.",
       "owning_loop": "devmap-resolve",
       "study_path": "docs/research/devmap-build-lsp.md",
@@ -15,7 +15,7 @@
       "aliases": [
         "DEVMAP_EXP_LSP"
       ],
-      "migration_notes": "Public CLI flags (--lsp, --lsp-timeout, --lsp-memory-mb, --lsp-max-files) remain backward-compatible while grandfathered. Do not promote to default-on until a committed precision/recall/cost evaluation justifies adoption."
+      "migration_notes": "Offline accuracy benchmark committed in benchmarks/results/lsp-accuracy/. Remains strictly opt-in (iterate) because rust-analyzer reduced judged precision on macro/cfg-gated probe sites (99.36% -> 94.01%) despite resolving 1/1 baseline-missed expected Rust edge."
     },
     {
       "study_id": "lappi-verify-advisory",
@@ -71,6 +71,29 @@
       "hypothesis_summary": "Gating selective offline SCIP index ingestion and receiver-prioritized bounded LSP enrichment behind DEVMAP_EXP_HYBRID_ENRICH=1 during devmap build raises 4-language devmap impact recall above 75% (precision >= 20%) and DevCouncil SCIP caller oracle F1 above graphify CLI (0.687) with <= 3 unverified cells while keeping query median wall < 0.500s.",
       "owning_loop": "devmap-resolve",
       "study_path": "docs/research/hybrid-enrich.md"
+    },
+    {
+      "study_id": "suspects-fusion",
+      "repository": "DevCouncil",
+      "flag_name": "DEVMAP_EXP_SUSPECTS_FUSION",
+      "flag_kind": "env",
+      "status": "active",
+      "hypothesis_summary": "Replacing hard SymptomAmbiguous zero-candidate refusals with bounded multi-target cone union (capped at 32) and fusing static cone rank with symptom-file git blame recency via deterministic integer RRF beats the git blame recency baseline on Hit@5 and MRR across the 8-repository external corpus.",
+      "owning_loop": "dc-regress",
+      "study_path": "docs/research/suspects-fusion.md"
+    },
+    {
+      "study_id": "impact-resolver",
+      "repository": "DevCouncil",
+      "flag_name": "DEVMAP_EXP_IMPACT_RESOLVER",
+      "flag_kind": "env",
+      "status": "drop",
+      "hypothesis_summary": "Extending tree-sitter receiver inference (chained builder calls, imported module/barrel attributes, same-file class/struct receivers) together with ranked namesake promotion and a configurable walk depth ceiling raises devmap impact micro recall to >=80% without regressing precision below rg.",
+      "owning_loop": "devmap-resolve",
+      "study_path": "docs/research/impact-resolver.md",
+      "aliases": [
+        "DEVMAP_EXP_IMPACT_MAX_DEPTH"
+      ]
     }
   ]
 }

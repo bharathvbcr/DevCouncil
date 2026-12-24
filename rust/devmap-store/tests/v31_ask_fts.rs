@@ -7,6 +7,9 @@
 //! - `ask_fts` damage triggers `full_text_damage` degraded open and `repair_fts` restores it
 //! - `MAX_ASK_FTS_DOCSTRING_TOKENS` bounds stored docstring tokens per symbol
 
+#[path = "support/v45_shape.rs"]
+mod v45_shape;
+
 use std::collections::HashSet;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -68,6 +71,7 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
     // Simulate a v31 database by dropping ask_fts and stamping user_version = 31.
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
         conn.execute_batch(
             "DROP TABLE ask_fts;
              UPDATE reader_compat SET min_reader_schema = 30;
@@ -78,7 +82,7 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
 
     // Re-opening as writer runs migrate_to_v32 (backfilling ask_fts) and every rung through migrate_to_v45.
     let store = Store::open(&db).unwrap();
-    assert_eq!(CURRENT_SCHEMA_VERSION, 45);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 47);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
 
     let conn = rusqlite::Connection::open(&db).unwrap();

@@ -3650,7 +3650,7 @@ pub(crate) fn dispatch_with_stacked(
         } => {
             if targets.is_empty() {
                 let single = target.unwrap_or_default();
-                let resp = engine.impact(Request {
+                let resp = engine.impact_with_direct_accesses(Request {
                     query: single.clone(),
                     token_budget: budget,
                     min_confidence: 0.0,
@@ -3673,7 +3673,7 @@ pub(crate) fn dispatch_with_stacked(
                 let mut reports = Vec::with_capacity(targets.len());
                 for sym in &targets {
                     cancel.check()?;
-                    let resp = engine.impact(Request {
+                    let resp = engine.impact_with_direct_accesses(Request {
                         query: sym.clone(),
                         token_budget: budget,
                         min_confidence: 0.0,
@@ -3716,7 +3716,7 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             limit,
         } => {
-            let resp = engine.impact(Request {
+            let resp = engine.impact_with_direct_accesses(Request {
                 query: target.clone(),
                 token_budget: budget,
                 min_confidence: 0.0,
@@ -4044,8 +4044,9 @@ pub(crate) fn dispatch_with_stacked(
             let impact = match stacked {
                 Some(stacked) => {
                     let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
-                    devmap_query::api_routes::api_impact(
+                    devmap_query::api_routes::api_impact_from_stacked(
                         &root,
+                        stacked,
                         &graph,
                         &route_scan_budget(cancel),
                         &route,
@@ -8350,7 +8351,7 @@ mod hardening_limit_tests {
         let changed = {
             let conn = rusqlite::Connection::open(&db).unwrap();
             conn.execute(
-                "UPDATE edge_rows SET confidence = 0.2
+                "UPDATE edge_facts SET confidence = 0.2
                  WHERE valid_to IS NULL
                    AND edge_kind = 'Calls'
                    AND resolution IN ('ImportScoped', 'SameFile', 'UniqueGlobal', 'ReceiverType')",
@@ -8867,6 +8868,129 @@ mod workspace_socket_tests {
         ] {
             let req: IpcRequest = serde_json::from_value(good.clone()).expect("deserialize");
             validate_request(&req).unwrap_or_else(|e| panic!("unexpected refusal for {good}: {e}"));
+        }
+    }
+
+    #[test]
+    fn ipc_deps_impact_and_neighbors_propagate_hydrated_access_modes() {
+        use devmap_extract::extract_file;
+        use devmap_extract::model::{
+            AccessMode, EdgeKind, ExtractedReference, ReferenceKind, Span,
+        };
+        use devmap_resolve::model::{Resolution, ResolutionResult, ResolvedEdge};
+        use std::sync::Arc;
+
+        let span = Span {
+            start_byte: 10,
+            end_byte: 15,
+        };
+        let mut ext = extract_file("src/worker.rs", "");
+        ext.references = vec![
+            ExtractedReference {
+                name: "count".to_string(),
+                kind: ReferenceKind::Name,
+                span: span.clone(),
+                enclosing_symbol: Some("src/worker.rs::mutate".to_string()),
+                assigned_to: None,
+                receiver_expr: Some("s".to_string()),
+                access_mode: Some(AccessMode::Write),
+            },
+            ExtractedReference {
+                name: "count".to_string(),
+                kind: ReferenceKind::Name,
+                span,
+                enclosing_symbol: Some("src/worker.rs::inspect".to_string()),
+                assigned_to: None,
+                receiver_expr: Some("s".to_string()),
+                access_mode: Some(AccessMode::Read),
+            },
+        ];
+
+        let mk_edge = |src_sym: &str| {
+            ResolvedEdge::resolved(
+                "src/worker.rs".to_string(),
+                "src/state.rs".to_string(),
+                src_sym.to_string(),
+                "src/state.rs::State.count".to_string(),
+                EdgeKind::References,
+                Arc::new(Resolution::SameFile {
+                    target_symbol: "src/state.rs::State.count".to_string(),
+                    target_file: "src/state.rs".to_string(),
+                }),
+                None,
+            )
+        };
+        let resolution = ResolutionResult {
+            edges: vec![
+                mk_edge("src/worker.rs::mutate"),
+                mk_edge("src/worker.rs::inspect"),
+            ],
+            unresolved: Vec::new(),
+            receiver_types: Default::default(),
+            reexport_chains: Default::default(),
+        };
+        let analysis = devmap_analyze::analyze(&[ext.clone()], &resolution);
+        let store = Store::open_in_memory().unwrap();
+        store
+            .save_generation(&[ext], &resolution, &analysis)
+            .unwrap();
+        let cancel = devmap_query::Cancel::new();
+        let unapplied = UnappliedEdits::default();
+
+        // deps with access_modes: ["write"]
+        let deps_req: IpcRequest = serde_json::from_value(json!({
+            "version": 1,
+            "cmd": "deps",
+            "target": "src/worker.rs",
+            "access_modes": ["write"]
+        }))
+        .unwrap();
+        let deps_val = dispatch(&store, deps_req, &cancel, &unapplied).unwrap();
+        assert_eq!(deps_val["items"].as_array().unwrap().len(), 1);
+        assert_eq!(deps_val["items"][0]["access_mode"], "write");
+        assert_eq!(deps_val["access_accounting"]["write"], 1);
+        assert_eq!(deps_val["access_accounting"]["read"], 1);
+
+        // impact with access_modes: ["write"]
+        let impact_req: IpcRequest = serde_json::from_value(json!({
+            "version": 1,
+            "cmd": "impact",
+            "target": "src/state.rs::State.count",
+            "access_modes": ["write"]
+        }))
+        .unwrap();
+        let impact_val = dispatch(&store, impact_req, &cancel, &unapplied).unwrap();
+        assert_eq!(impact_val["items"].as_array().unwrap().len(), 1);
+        assert_eq!(impact_val["items"][0]["access_mode"], "write");
+        assert_eq!(impact_val["access_accounting"]["write"], 1);
+        assert_eq!(impact_val["access_accounting"]["read"], 1);
+
+        // neighbors with access_modes: ["read"]
+        let neighbors_req: IpcRequest = serde_json::from_value(json!({
+            "version": 1,
+            "cmd": "neighbors",
+            "targets": ["src/state.rs::State.count"],
+            "access_modes": ["read"]
+        }))
+        .unwrap();
+        let neighbors_val = dispatch(&store, neighbors_req, &cancel, &unapplied).unwrap();
+        let callers = &neighbors_val["neighbors"][0]["callers"];
+        assert_eq!(callers["items"].as_array().unwrap().len(), 1);
+        assert_eq!(callers["items"][0]["access_mode"], "read");
+        assert_eq!(callers["access_accounting"]["read"], 1);
+        assert_eq!(callers["access_accounting"]["write"], 1);
+
+        // Unfiltered impact omits access_accounting and access_mode.
+        let plain_req: IpcRequest = serde_json::from_value(json!({
+            "version": 1,
+            "cmd": "impact",
+            "target": "src/state.rs::State.count"
+        }))
+        .unwrap();
+        let plain_val = dispatch(&store, plain_req, &cancel, &unapplied).unwrap();
+        assert!(plain_val.get("access_accounting").is_none());
+        for item in plain_val["items"].as_array().unwrap() {
+            assert!(item.get("access_mode").is_none());
         }
     }
 

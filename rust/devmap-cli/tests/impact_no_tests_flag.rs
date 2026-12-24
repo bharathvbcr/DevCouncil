@@ -147,3 +147,107 @@ fn a_walk_stopped_at_the_requested_depth_says_so_rather_than_incomplete() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `devmap dead` text must tell a symbol only tests reach from one nothing
+/// reaches: the first is deleted together with its tests, the second alone.
+#[test]
+fn dead_text_tags_rows_and_clusters_only_tests_reach() {
+    let root = std::env::temp_dir().join(format!(
+        "devmap-dead-test-tags-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        r#"
+pub fn entry() -> i32 {
+    1
+}
+
+fn truly_uncalled() -> i32 {
+    2
+}
+
+fn only_for_tests() -> i32 {
+    3
+}
+
+fn tested_cycle_a() -> i32 {
+    tested_cycle_b()
+}
+
+fn tested_cycle_b() -> i32 {
+    tested_cycle_a()
+}
+
+fn orphan_cycle_a() -> i32 {
+    orphan_cycle_b()
+}
+
+fn orphan_cycle_b() -> i32 {
+    orphan_cycle_a()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exercises_helpers() {
+        assert_eq!(only_for_tests() + tested_cycle_a(), 4);
+    }
+}
+"#,
+    )
+    .unwrap();
+    let built = run(&root, &["build", "."]);
+    assert!(
+        built.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let out = run(&root, &["dead"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        out.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = |needle: &str| {
+        text.lines()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("no line naming {needle}: {text}"))
+    };
+
+    assert!(
+        line("src/lib.rs::only_for_tests").contains("src/lib.rs::only_for_tests  [test-only]"),
+        "{text}"
+    );
+    assert!(
+        !line("src/lib.rs::truly_uncalled").contains("test-only"),
+        "{text}"
+    );
+    let cluster = |member: &str| {
+        text.lines()
+            .find(|line| line.contains("symbols:") && line.contains(member))
+            .unwrap_or_else(|| panic!("no cluster naming {member}: {text}"))
+    };
+    assert!(
+        cluster("tested_cycle_a").ends_with("(1 test-only caller(s))"),
+        "{text}"
+    );
+    assert!(!cluster("orphan_cycle_a").contains("test-only"), "{text}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

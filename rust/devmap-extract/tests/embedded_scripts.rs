@@ -1199,8 +1199,11 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v144 populates Extraction::dynamic_dispatch for Python getattr(receiver, name)(...) sites.
         // v145 classifies JS/TS $constructor(...) / *.$constructor(...) factory bindings as callable Function declarations.
         // v146 extracts Rust tuple-struct positional fields ("0", "1", ...) from ordered_field_declaration_list on struct_item nodes (skipping enum_variant tuple fields).
+        // v151 withdraws the declared type of a C# local declared with two types in sibling blocks and withholds HttpClientCallSite.url like a literal.
+        // v153 is main's v148 (Swift parameter types, Python self.field slots, framework route roots) together with the recovered-ports v148 to v151.
+        // v154 is v153 together with main's v149 (Rust macro field reads, struct-pattern fields, format-string captures, field markers).
         EXTRACTION_SCHEMA_VERSION,
-        "148",
+        "154",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

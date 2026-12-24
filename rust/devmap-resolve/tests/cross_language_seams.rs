@@ -319,3 +319,35 @@ def get_user_v2(id: int):
         "ambiguous HTTP route match must abstain: {ambig_edges:?}"
     );
 }
+
+/// A secret file's call URL is stored as a marker whose `<...>` form reads as a
+/// route parameter, so it must be skipped rather than matched.
+#[test]
+fn a_secret_files_withheld_http_call_never_wires_to_a_route() {
+    let server = extract_file(
+        "backend/routes.py",
+        r#"from fastapi import FastAPI
+app = FastAPI()
+
+@app.get("/health")
+def health():
+    return {}
+"#,
+    );
+    let source = r#"export function ping() {
+    return fetch('/health');
+}
+"#;
+    for (path, wired) in [("frontend/client.ts", true), ("secrets/client.ts", false)] {
+        let client = extract_file(path, source);
+        assert_eq!(client.http_client_calls.len(), 1, "{path}");
+        let edges = resolve_with_manifests(&[server.clone(), client], &ProjectManifests::default());
+        assert_eq!(
+            edges
+                .iter()
+                .any(|e| e.edge_kind == EdgeKind::WiredTo && e.source_file == path),
+            wired,
+            "{path}: {edges:?}"
+        );
+    }
+}

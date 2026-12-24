@@ -185,6 +185,10 @@ func TestWarmPRGateHelperProcess(t *testing.T) {
 				_, _ = os.Stdout.WriteString(`{"change":"abc..def","base_sha":"abc","head_sha":"def","complete":true,"findings":[],"degraded":[]}` + "\n")
 				os.Exit(0)
 			}
+			if mode == "cut-blast" && a == "blast" {
+				_, _ = os.Stdout.WriteString(`{"change":"abc..def","complete":true,"changed_files":[],"seeds":[],"impacted":[],"tests":[],"unattributed":[],"unavailable":[]}` + "\n")
+				os.Exit(0)
+			}
 		}
 		os.Exit(2)
 	}
@@ -237,23 +241,28 @@ func TestWarmPRGateHelperProcess(t *testing.T) {
 				time.Sleep(time.Hour)
 			}
 			if name == "devmap_blast" {
+				content := map[string]any{
+					"repository":    map[string]any{"root": root, "store": filepath.Join(root, "db.sqlite")},
+					"change":        "abc..def",
+					"complete":      true,
+					"changed_files": []any{},
+					"seeds":         []any{},
+					"impacted":      []any{},
+					"tests":         []any{},
+					"unattributed":  []any{},
+					"unavailable":   []any{},
+				}
+				if mode == "cut-blast" {
+					content["truncated"] = true
+					content["result_truncation"] = map[string]any{
+						"arrays":       []any{map[string]any{"pointer": "/seeds", "kept": 0, "total": 9}},
+						"budget_bytes": 65536, "original_bytes": 90000, "arrays_total": 1,
+					}
+				}
 				writeJSON(map[string]any{
 					"jsonrpc": "2.0",
 					"id":      id,
-					"result": map[string]any{
-						"isError": false,
-						"structuredContent": map[string]any{
-							"repository":    map[string]any{"root": root, "store": filepath.Join(root, "db.sqlite")},
-							"change":        "abc..def",
-							"complete":      true,
-							"changed_files": []any{},
-							"seeds":         []any{},
-							"impacted":      []any{},
-							"tests":         []any{},
-							"unattributed":  []any{},
-							"unavailable":   []any{},
-						},
-					},
+					"result":  map[string]any{"isError": false, "structuredContent": content},
 				})
 				continue
 			}

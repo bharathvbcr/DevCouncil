@@ -2337,6 +2337,12 @@ fn verify_and_install_staged_store(
         }
     }
 
+    // Never packed either: a device, an inode and a change time name files of
+    // the checkout that recorded them.
+    let _ = std::fs::remove_file(devmap_store::source_identities::source_identities_path(
+        db_path,
+    ));
+
     // Remote cache archives deliberately omit the local resolver snapshot
     // sidecar (`resolver-snapshot.bin.zst`); remove any stale local file so
     // the next build populates a fresh sidecar cleanly.
@@ -5993,6 +5999,8 @@ mod tests {
         // Place a local resolver snapshot sidecar beside the source store.
         let src_sidecar = devmap_store::resolver_snapshot_sidecar_path(&src_db).unwrap();
         std::fs::write(&src_sidecar, b"local resolver snapshot bytes").unwrap();
+        let identities = devmap_store::source_identities::source_identities_path;
+        std::fs::write(identities(&src_db), b"local identities").unwrap();
 
         let repo_hash = resolve_repo_hash(&src_repo, None).unwrap();
         let (archive, manifest, _digest) =
@@ -6005,11 +6013,14 @@ mod tests {
             "remote cache archive must exclude resolver-snapshot.bin.zst: {:?}",
             manifest.entries
         );
+        let suffix = devmap_store::source_identities::SOURCE_IDENTITIES_SUFFIX;
+        assert!(!manifest.entries.iter().any(|e| e.path.ends_with(suffix)));
 
         // Place a stale local sidecar at destination; unpack must sweep it.
         let dst_sidecar = devmap_store::resolver_snapshot_sidecar_path(&dst_db).unwrap();
         std::fs::create_dir_all(dst_sidecar.parent().unwrap()).unwrap();
         std::fs::write(&dst_sidecar, b"stale local resolver snapshot").unwrap();
+        std::fs::write(identities(&dst_db), b"stale identities").unwrap();
 
         unpack_bytes_into_store_opts(
             &dst_repo,
@@ -6027,6 +6038,7 @@ mod tests {
             !dst_sidecar.exists(),
             "cache unpack must remove stale local resolver-snapshot.bin.zst"
         );
+        assert!(!identities(&dst_db).exists());
 
         let _ = std::fs::remove_dir_all(&src_repo);
         let _ = std::fs::remove_dir_all(&dst_repo);

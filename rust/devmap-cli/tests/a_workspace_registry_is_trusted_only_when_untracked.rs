@@ -331,6 +331,20 @@ fn cli_workspace_list_and_federate_default_to_generation_only_and_honor_check_fr
         "GenerationOnly federate impact should not walk working tree: {impact_fast:#}"
     );
 
+    // None of the three passes the unwalked tree off as checked.
+    for fast in [&list_fast, &status_fast, &impact_fast] {
+        assert_eq!(
+            fast["source_freshness"]["verified_by_tree_walk"], false,
+            "{fast:#}"
+        );
+        assert!(
+            fast["source_freshness"]["reason"]
+                .as_str()
+                .is_some_and(|why| why.contains("--check-freshness")),
+            "{fast:#}"
+        );
+    }
+
     // Opt-in `--check-freshness` (`Freshness::WalkTree`): detects the unwatched
     // working-tree edit on all three commands.
     let list_walk = devmap(&host, &["workspace", "list", "--check-freshness"]);
@@ -365,6 +379,34 @@ fn cli_workspace_list_and_federate_default_to_generation_only_and_honor_check_fr
         !impact_walk["repos_degraded"].as_array().unwrap().is_empty(),
         "WalkTree federate impact must surface stale working tree: {impact_walk:#}"
     );
+    for walked in [&list_walk, &status_walk, &impact_walk] {
+        assert!(walked.get("source_freshness").is_none(), "{walked:#}");
+    }
+
+    // The human-readable output says the same.
+    for (args, disclosed) in [
+        (&["workspace", "list"][..], true),
+        (&["federate", "status"], true),
+        (&["federate", "impact", "RunLib"], true),
+        (&["workspace", "list", "--check-freshness"], false),
+        (&["federate", "status", "--check-freshness"], false),
+        (
+            &["federate", "impact", "RunLib", "--check-freshness"],
+            false,
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_devmap"))
+            .args(args)
+            .current_dir(&host)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            text.contains("source freshness not verified: "),
+            disclosed,
+            "{args:?}: {text}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&base);
 }

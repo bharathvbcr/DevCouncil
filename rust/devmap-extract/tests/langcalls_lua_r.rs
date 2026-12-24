@@ -18,6 +18,7 @@
 use devmap_extract::langcalls::{lua, r};
 use devmap_extract::languages::{capabilities_for_language, Capability};
 use devmap_extract::model::{ExtractedCall, ExtractedReference};
+use devmap_extract::syntax::{Node, Tree};
 use devmap_extract::{extract_file, Extraction};
 use tree_sitter::{Language, Parser};
 
@@ -27,11 +28,11 @@ fn drive(
     language: Language,
     path: &str,
     source: &str,
-    each: fn(tree_sitter::Node, &str, &str, &mut Vec<ExtractedCall>, &mut Vec<ExtractedReference>),
+    each: fn(Node, &str, &str, &mut Vec<ExtractedCall>, &mut Vec<ExtractedReference>),
 ) -> (Vec<ExtractedCall>, Vec<ExtractedReference>) {
     let mut parser = Parser::new();
     parser.set_language(&language).expect("grammar loads");
-    let tree = parser.parse(source, None).expect("source parses");
+    let tree = Tree::new(parser.parse(source, None).expect("source parses"));
     let mut calls = Vec::new();
     let mut references = Vec::new();
     let mut worklist = vec![tree.root_node()];
@@ -467,13 +468,7 @@ fn every_call_is_mirrored_by_a_reference_in_the_same_scope() {
             "m.lua",
             LUA_SHAPES,
             lua::extract_lua_call
-                as fn(
-                    tree_sitter::Node,
-                    &str,
-                    &str,
-                    &mut Vec<ExtractedCall>,
-                    &mut Vec<ExtractedReference>,
-                ),
+                as fn(Node, &str, &str, &mut Vec<ExtractedCall>, &mut Vec<ExtractedReference>),
         ),
         (
             Language::from(tree_sitter_r::LANGUAGE),

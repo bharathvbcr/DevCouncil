@@ -236,13 +236,41 @@ use super::*;
 /// unresolved rows are stale.
 /// 41: a Swift name is vetoed as an SDK or prelude name only by a declaration
 /// its file can name, so stored Swift unresolved classes are stale.
-/// 42: members a `pnpm-workspace.yaml` lists, and workspace members whose
+/// 42 (recovered-ports line): a Rust field or return type that several crates declare names the one
+/// its own crate declares (`rust_names_same_type_in_crate`), and a member filed
+/// under the bare name by another crate's type is not this crate's
+/// (`rust_member_is_a_namesakes`), so stored Rust edges and unresolved rows are
+/// stale. The persisted resolver snapshot also changed for Go: neither the
+/// per-file surface digest nor the Go model's function signatures hold byte
+/// spans, so digests and models stored by an earlier epoch are not comparable.
+/// 42 (main line): members a `pnpm-workspace.yaml` lists, and workspace members whose
 /// `package.json` an ignore rule hides, link their package name to a directory,
 /// so imports of them bind; stored JS/TS edges and unresolved classes are stale.
 /// A TypeScript chain looks a method up on the file that declares its type, a
 /// Swift array reaches the tree's array extensions and `Type.member` its type,
 /// and an annotated Python `self.field` types its receiver.
-pub const RESOLUTION_REUSE_EPOCH: &str = "42";
+/// 43: manifest discovery no longer enters the directories source discovery
+/// excludes (`testdata/`, `vendor/`, …), so contracts, modules, workspace
+/// binaries and asset bundles declared there stop feeding resolution. Nothing
+/// else in a stored generation changes with them, so stored contract nodes,
+/// their edges and Go package bindings are stale.
+/// 44: builds after an edit no longer store what a clean build would not. One
+/// that reassembled the graph lost every contract node, a dead verdict or an
+/// unreachable file that another file decides was carried over, and nothing
+/// else in a stored generation says so: an unchanged repository would keep
+/// them.
+/// 45: Enforces Go package boundaries (requiring same-package or dot-import)
+/// and JS/TS ES-module boundaries (declining cross-module bare UniqueGlobal
+/// call leaks unless target is an ambient `.d.ts` or HTML script) in
+/// `bare_call_module_boundary_out_of_scope`. Stored Go and JS/TS edges and
+/// unresolved rows are stale.
+/// 46: Rust `resolve_member_reference` resolves `struct_pattern` and
+/// `Enum::Variant` type-path field references against `type_fields` (against
+/// extraction v149), so stored Rust edges and unresolved rows are stale.
+/// 47: a Rust type name belongs to the crate that wrote it, so bindings that
+/// crossed crates to a namesake are gone, and a Go file's surface digest no
+/// longer covers byte positions, so digests and models saved before it differ.
+pub const RESOLUTION_REUSE_EPOCH: &str = "47";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -524,6 +552,23 @@ impl ResolutionEdgesSnapshot {
             reexport_chains: patch.reexport_chains,
             unresolved: Vec::new(),
         }
+    }
+
+    /// Put back the boundary node of every contract in `contracts`.
+    ///
+    /// A snapshot reassembled from per-file state holds the edges whose
+    /// source is a file and no others. A contract node is its own source, so
+    /// it is in no file's share, and a build that wrote such a snapshot back
+    /// as the whole graph closed every contract node the cold build had
+    /// written. An edge already present is not added twice.
+    pub fn restore_contract_nodes(&mut self, contracts: &[devmap_extract::ContractArtifact]) {
+        if contracts.is_empty() {
+            return;
+        }
+        let mut nodes = super::contracts::contract_node_edges(contracts);
+        nodes.sort_by(edge_order);
+        let held = std::mem::take(&mut self.edges);
+        self.edges = merge_sorted_edges(held.into_iter(), nodes.into_iter());
     }
 
     /// Move `edges` and `unresolved` into `result` after persisting `self`.
@@ -925,53 +970,6 @@ impl Resolver {
                     None::<
                         &mut dyn FnMut(std::ops::Range<usize>) -> Result<Vec<Extraction>, String>,
                     >,
-                    sink,
-                )
-            }
-            outcome => outcome,
-        }
-    }
-
-    /// Stream-resolve a corpus whose full per-file [`Extraction`]s were spilled
-    /// to a Stage 1 sidecar. `slim_extractions` supplies corpus-level seam
-    /// metadata while `load_chunk` materializes one bounded chunk of full
-    /// extractions at a time for parallel resolution and contract matching.
-    pub fn resolve_all_streaming_with_loader<F>(
-        &self,
-        slim_extractions: &[Extraction],
-        limits: ResolutionLimits,
-        reused: &BTreeMap<String, ReusedFileResolution>,
-        chunk_size: usize,
-        mut load_chunk: F,
-        sink: &mut dyn ResolutionChunkSink,
-    ) -> Result<StreamedResolutionSummary, StreamedResolutionError>
-    where
-        F: FnMut(std::ops::Range<usize>) -> Result<Vec<Extraction>, String>,
-    {
-        let bounded_chunk = chunk_size.max(1);
-        match self.resolve_streaming_pass(
-            slim_extractions,
-            StreamPassConfig {
-                limits,
-                degrade: false,
-                chunk_size: bounded_chunk,
-            },
-            reused,
-            Some(&mut load_chunk),
-            sink,
-        ) {
-            Err(StreamedResolutionError::Limit(_)) if limits.on_exceed == LimitPolicy::Degrade => {
-                sink.reset_for_retry()
-                    .map_err(StreamedResolutionError::Sink)?;
-                self.resolve_streaming_pass(
-                    slim_extractions,
-                    StreamPassConfig {
-                        limits,
-                        degrade: true,
-                        chunk_size: bounded_chunk,
-                    },
-                    reused,
-                    Some(&mut load_chunk),
                     sink,
                 )
             }
@@ -2530,7 +2528,19 @@ impl Resolver {
                         self.inherited_method(family, &class_type, &call.callee_name)
                             .map(|(file, symbol, _)| (file, symbol))
                     })
-                    .flatten();
+                    .flatten()
+                    .filter(|(file, _)| {
+                        family != LangFamily::Rust
+                            || !self.rust_refuses_a_namesakes_member(
+                                ext,
+                                call.caller_symbol.as_deref(),
+                                recv,
+                                site_binding,
+                                &class_type,
+                                file,
+                                call.span.start_byte,
+                            )
+                    });
                     // Failing that, the one a Rust blanket impl
                     // supplies — see `rust_blanket_method` for its tier.
                     let blanket = (family == LangFamily::Rust
@@ -4240,19 +4250,22 @@ impl Resolver {
                         target_f,
                         target_identity,
                         true,
-                    ) && !self.plain_c_caller_declines_method(
-                        family,
-                        devmap_extract::model::code_language_of(&ext.language, &ext.engine),
-                        &call.callee_name,
-                        target_f,
-                        target_identity,
-                    ) && !self.rust_call_unique_rung_declines(
-                        family,
-                        &ext.file_path,
-                        &call.callee_name,
-                        target_f,
-                        Site::of(call.span.start_byte),
-                    ) {
+                    ) && !self.bare_call_module_boundary_out_of_scope(ext, family, target_f)
+                        && !self.plain_c_caller_declines_method(
+                            family,
+                            devmap_extract::model::code_language_of(&ext.language, &ext.engine),
+                            &call.callee_name,
+                            target_f,
+                            target_identity,
+                        )
+                        && !self.rust_call_unique_rung_declines(
+                            family,
+                            &ext.file_path,
+                            &call.callee_name,
+                            target_f,
+                            Site::of(call.span.start_byte),
+                        )
+                    {
                         match self.rust_item_visible_at(
                             family,
                             &ext.file_path,
