@@ -10517,12 +10517,20 @@ mod tests {
         let res = resolver.resolve_all(&exts).unwrap();
         let mut analysis = devmap_analyze::analyze(&exts, &res);
         analysis.discovery_refused_files = refused;
+        // The stored inventory and the analysis's count are one measurement.
+        let discovery_refusals = refused.map(|count| {
+            assert_eq!(count, 0, "this fixture walks a tree with nothing to refuse");
+            Vec::new()
+        });
         store
             .save_generation_with_metadata(
                 &exts,
                 &res,
                 &analysis,
-                devmap_store::GenerationWriteOpts::default(),
+                devmap_store::GenerationWriteOpts {
+                    discovery_refusals,
+                    ..Default::default()
+                },
                 &git_head(anchor),
             )
             .unwrap();
@@ -19257,7 +19265,7 @@ mod tests {
         lease.base =
             file_record(&File::open(&base).unwrap(), sha256_file_hex(&base).unwrap()).unwrap();
         fs::write(
-            stack_lease_path(&lane.canonicalize().unwrap()),
+            stack_lease_path(lane.canonicalize().unwrap().as_path()),
             serde_json::to_vec_pretty(&lease).unwrap(),
         )
         .unwrap();
