@@ -203,7 +203,7 @@ func TestSeeingThroughAWordNeverWeakensARefusal(t *testing.T) {
 	// The dash of env is its option, and an operand is only an operand.
 	for _, line := range []string{"env - ls", "env -i - ls", "/usr/bin/env - A=1 ls", "exec - ls a", "cat -", "ls 'env' noglob", "bash x.sh -"} {
 		plain := gate.EvaluateCommand(line, nil)
-		if _, asPrograms, _ := lineReadings(line); plain.Severity == Hard {
+		if _, asPrograms, _ := lineReadings(line, nil); plain.Severity == Hard {
 			t.Errorf("%q: %+v, with the readings %q", line, plain, asPrograms)
 		}
 	}
@@ -347,7 +347,7 @@ func TestEverydayLinesKeepTheirAnswer(t *testing.T) {
 	if d := gate.EvaluateCommand("=git status", nil); refusesForWhatItDoes(d) {
 		t.Errorf("=git status: %+v", d)
 	}
-	if got, _, truncated := lineReadings("=git status"); truncated || !reflect.DeepEqual(got, []string{"git status", "=git status"}) {
+	if got, _, truncated := lineReadings("=git status", nil); truncated || !reflect.DeepEqual(got, []string{"git status", "=git status"}) {
 		t.Errorf("the readings of =git status are %q", got)
 	}
 }
@@ -384,7 +384,7 @@ func TestZshRunsWhatIsRead(t *testing.T) {
 		if (missing == nil) != tt.runs {
 			t.Errorf("%q ran tgt: %v, want %v (%s)", tt.line, missing == nil, tt.runs, out)
 		}
-		readings, _, _ := lineReadings(tt.line)
+		readings, _, _ := lineReadings(tt.line, nil)
 		read := slices.ContainsFunc(readings, func(reading string) bool {
 			for _, clause := range SplitCommandChain(reading) {
 				words := shellWords(clause)

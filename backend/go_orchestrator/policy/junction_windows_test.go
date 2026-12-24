@@ -42,6 +42,12 @@ func TestNormalizeRepoPathBlocksExternalJunction(t *testing.T) {
 	if rel, outsideRoot := NormalizeRepoPath(repo, "escape/newfile.txt"); !outsideRoot {
 		t.Fatalf("NormalizeRepoPath(escape/newfile.txt) = (%q, false), want outside=true", rel)
 	}
+	// So must a pattern behind it, and a name that is invalid but no pattern.
+	for _, raw := range []string{"escape/*.txt", "escape/?.txt", "a|b.txt", "a<b.txt"} {
+		if rel, outsideRoot := NormalizeRepoPath(repo, raw); !outsideRoot {
+			t.Fatalf("NormalizeRepoPath(%s) = (%q, false), want outside=true", raw, rel)
+		}
+	}
 	// The junction itself must be reported outside.
 	if rel, outsideRoot := NormalizeRepoPath(repo, "escape"); !outsideRoot {
 		t.Fatalf("NormalizeRepoPath(escape) = (%q, false), want outside=true", rel)
@@ -59,6 +65,9 @@ func TestNormalizeRepoPathBlocksExternalJunction(t *testing.T) {
 	}
 	if rel, outsideRoot := NormalizeRepoPath(repo, "dangling/payload.txt"); !outsideRoot {
 		t.Fatalf("NormalizeRepoPath(dangling/payload.txt) = (%q, false), want outside=true", rel)
+	}
+	if rel, outsideRoot := NormalizeRepoPath(repo, "dangling/*.txt"); !outsideRoot {
+		t.Fatalf("NormalizeRepoPath(dangling/*.txt) = (%q, false), want outside=true", rel)
 	}
 }
 
@@ -102,7 +111,7 @@ func TestProtectedHardLinkBlocksExternalHardLinkDespiteJunction(t *testing.T) {
 	// must NOT traverse the junction and count outside/ext.txt as in-repo.
 	createPolicyJunction(t, filepath.Join(repo, "j_out"), outside)
 
-	kind, reason := protectedHardLink(matching{m: GoMatcher}, repo, "alias.txt", false)
+	kind, reason := protectedHardLink(matching{m: GoMatcher}, repo, "alias.txt", false, nil)
 	if kind == hardLinkNone {
 		t.Fatalf("protectedHardLink returned hardLinkNone for externally hard-linked file with junction present (reason=%q)", reason)
 	}

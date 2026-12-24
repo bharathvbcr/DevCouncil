@@ -200,6 +200,9 @@ type FileGate struct {
 	// matcher that fails turns the decision into a denial under
 	// RulePathEngineUnavailable.
 	Matcher Matcher
+	// Time is the allowance of the command line that writes the file. Nil for a
+	// write that is asked about on its own.
+	Time *LineTime
 }
 
 // EvaluateFileChange walks DevCouncil's decision ladder in its original order.
@@ -381,7 +384,7 @@ func (g FileGate) preTaskDecision(mt matching, path, normalized string, outside,
 		// A hard link is another name the text rules cannot see: the path spells
 		// nothing protected and its inode is a secret's. See protectedHardLink
 		// for what is searched and what a search that cannot finish answers.
-		switch kind, other := protectedHardLink(mt, g.Root, normalized, internal); kind {
+		switch kind, other := protectedHardLink(mt, g.Root, normalized, internal, g.Time); kind {
 		case hardLinkSecret:
 			return deny(RuleSecretPath, "Path is a hard link to `"+other+"`, a secret or credential path, which is never writable.", normalized, taskID), true
 		case hardLinkRestricted:
@@ -443,7 +446,7 @@ const (
 // worktree, a package store), and those cannot be classified: it is refused,
 // with that reason, rather than read as clean. Past hardLinkWalkCap entries, or
 // with a directory it cannot read, a search that found nothing is refused too.
-func protectedHardLink(mt matching, root, rel string, internal bool) (hardLinkKind, string) {
+func protectedHardLink(mt matching, root, rel string, internal bool, limit *LineTime) (hardLinkKind, string) {
 	if root == "" || rel == "" {
 		return hardLinkNone, ""
 	}
@@ -501,6 +504,10 @@ func protectedHardLink(mt matching, root, rel string, internal bool) (hardLinkKi
 			seen++
 			if seen > hardLinkWalkCap {
 				incomplete = "more than " + strconv.Itoa(hardLinkWalkCap) + " entries"
+				return errStop
+			}
+			if limit.Up(slowLinks) {
+				incomplete = "the search took longer than it may"
 				return errStop
 			}
 			// Never follow symbolic links or Windows reparse points (junctions).
@@ -720,7 +727,7 @@ func (g FileGate) EvaluateRead(path string, task *dc.Task) (d Decision) {
 			"Path is another name for `"+disk+"`, a secret or credential path. Their contents would enter "+
 				"the model's context, which no later redaction can undo.", normalized, taskID)
 	}
-	switch kind, other := protectedHardLink(mt, g.Root, normalized, true); kind {
+	switch kind, other := protectedHardLink(mt, g.Root, normalized, true, g.Time); kind {
 	case hardLinkSecret:
 		return deny(RuleSecretRead,
 			"Path is a hard link to `"+other+"`, a secret or credential path. Their contents would enter "+
@@ -760,7 +767,9 @@ const (
 // error except "refused", and it is asked once per file of a result; its
 // answer is the one a FileGate with GoMatcher gives, which every Matcher is
 // required to equal.
-func ClassifyRead(root, path string) ReadClass {
+func ClassifyRead(root, path string) ReadClass { return classifyRead(root, path, nil) }
+
+func classifyRead(root, path string, limit *LineTime) ReadClass {
 	normalized, outside := NormalizeRepoPath(root, path)
 	if outside {
 		return ReadOutsideRoot
@@ -772,7 +781,8 @@ func ClassifyRead(root, path string) ReadClass {
 		return ReadSecretPath
 	}
 	mt := matching{m: GoMatcher}
-	if kind, _ := protectedHardLink(mt, root, normalized, true); kind == hardLinkSecret || kind == hardLinkUnknown {
+	// A search the line had no time for leaves the refusal to TimeRefusal.
+	if kind, _ := protectedHardLink(mt, root, normalized, true, limit); kind == hardLinkSecret || kind == hardLinkUnknown && !limit.Up(slowLinks) {
 		return ReadSecretPath
 	}
 	return ReadAllowed
@@ -1298,10 +1308,11 @@ func settlePath(raw string) (string, bool) {
 // always the first one. Git carries dangling symlinks in a tree, so a clone can
 // deliver this.
 // isMissingPathErr reports whether err means a path component does not exist
-// (ENOENT) or traverses through a non-directory (ENOTDIR), as opposed to a
-// permission error (EACCES) or other failure that prevents verification.
+// (ENOENT), traverses through a non-directory (ENOTDIR) or is a pattern where no
+// file can have such a name, as opposed to a permission error (EACCES) or other
+// failure that prevents verification.
 func isMissingPathErr(err error) bool {
-	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || isPatternNoFileCanHave(err)
 }
 
 func resolveExisting(p string) (string, bool) {

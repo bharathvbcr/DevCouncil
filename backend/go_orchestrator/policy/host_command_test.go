@@ -45,6 +45,15 @@ func hostRepo(t *testing.T) string {
 	return root
 }
 
+// starName is the name of a file that is a pattern too. Windows allows no `*`
+// in one.
+func starName() string {
+	if runtime.GOOS == "windows" {
+		return "a[1].rs"
+	}
+	return "a*.rs"
+}
+
 func hostTask() *dc.Task { return &dc.Task{ID: "host-scope"} }
 
 // judgeHost asks as a host plane does: the ordinary ladder first, the table
@@ -147,11 +156,11 @@ func TestHostShapes(t *testing.T) {
 		{"file restore", []string{"restore", "--source", hostOID + "^", "--", ":(literal)a.txt"}},
 		{"file restore", []string{"restore", "--", ":(literal)docs/*.md"}},
 		{"file removal", []string{"rm", "-r", "-q", "--", ":(literal)src/a"}},
-		{"file removal", []string{"rm", "-f", "--", ":(literal)src/a", ":(literal)-f *.rs"}},
+		{"file removal", []string{"rm", "-f", "--", ":(literal)src/a", ":(literal)-f " + starName()}},
 		{"file removal", []string{"clean", "-f", "-d", "-q", "--", ":(literal)src/a"}},
 		{"force push", []string{"push", "--force-with-lease", "--force-if-includes", "-u", "origin", "feature"}},
 		{"force push", []string{"push", "--force-with-lease", "--force-if-includes", "origin", "fix/main"}},
-		{"conflict side", []string{"checkout", "--ours", "--", ":(literal)a*.rs", ":(literal)b c"}},
+		{"conflict side", []string{"checkout", "--ours", "--", ":(literal)" + starName(), ":(literal)b c"}},
 		{"remote branch delete", []string{"push", "origin", "--delete", "feature"}},
 		{"setting", []string{"config", "--local", "pull.rebase", "interactive"}},
 		{"setting", []string{"config", "--local", "--unset-all", "user.name"}},
@@ -790,17 +799,19 @@ func TestAMarkedPathIsNeverAPattern(t *testing.T) {
 		}
 	}
 
+	star, question := ":(literal)"+starName(), ":(literal)c?.rs"
 	folder := filepath.Join(filepath.Dir(root), "work [2026]", "a*b")
 	if runtime.GOOS == "windows" {
+		question = ":(literal)c[2].rs"
 		folder = `C:\Users\Ann\work [2026]\wt`
 	} else {
 		folder += `\c`
 	}
 	for _, argv := range [][]string{
-		{"git", "checkout", "--ours", "--", ":(literal)a*.rs", ":(literal)b[1].rs", ":(literal)c?.rs"},
-		{"git", "checkout", "--theirs", "--", ":(literal)a*.rs"},
-		{"git", "rm", "-f", "--", ":(literal)a*.rs", ":(literal)b"},
-		{"git", "stash", "push", "-m", "m", "--", ":(literal)a*.rs", ":(literal)b"},
+		{"git", "checkout", "--ours", "--", star, ":(literal)b[1].rs", question},
+		{"git", "checkout", "--theirs", "--", star},
+		{"git", "rm", "-f", "--", star, ":(literal)b"},
+		{"git", "stash", "push", "-m", "m", "--", star, ":(literal)b"},
 		{"git", "hash-object", "-w", "--path=src/a[1]*.rs", "--stdin"},
 		{"git", "worktree", "add", "--detach", folder},
 		{"git", "worktree", "remove", folder},

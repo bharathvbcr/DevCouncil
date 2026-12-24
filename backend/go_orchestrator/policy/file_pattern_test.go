@@ -34,8 +34,7 @@ func TestAPatternThatRunsACommandIsRefused(t *testing.T) {
 // Patterns people use every day, in bash and zsh. None runs a command, so none
 // may be refused for one, and what they get is what they got.
 func TestEverydayPatternsAreNoCommands(t *testing.T) {
-	gate, limit := groupGate(t), wildcardTimeout
-	gate.gitTime = &limit
+	gate := groupGate(t)
 	for _, pattern := range []string{
 		// Choices of names (extglob, KSH_GLOB).
 		"!(node_modules)", "!(node_modules|dist)", "!(node_modules|dist|.env.example)", "@(vite.config.ts)", "@(vite.config.ts|vite.config.js)",
