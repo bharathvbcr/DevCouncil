@@ -242,12 +242,17 @@ use super::*;
 /// A TypeScript chain looks a method up on the file that declares its type, a
 /// Swift array reaches the tree's array extensions and `Type.member` its type,
 /// and an annotated Python `self.field` types its receiver.
-/// 43: Enforces Go package boundaries (requiring same-package or dot-import)
+/// 43: manifest discovery no longer enters the directories source discovery
+/// excludes (`testdata/`, `vendor/`, …), so contracts, modules, workspace
+/// binaries and asset bundles declared there stop feeding resolution. Nothing
+/// else in a stored generation changes with them, so stored contract nodes,
+/// their edges and Go package bindings are stale.
+/// 44: Enforces Go package boundaries (requiring same-package or dot-import)
 /// and JS/TS ES-module boundaries (declining cross-module bare UniqueGlobal
 /// call leaks unless target is an ambient `.d.ts` or HTML script) in
 /// `bare_call_module_boundary_out_of_scope`. Stored Go and JS/TS edges and
 /// unresolved rows are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "43";
+pub const RESOLUTION_REUSE_EPOCH: &str = "44";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

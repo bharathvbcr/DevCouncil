@@ -106,11 +106,16 @@ pub(crate) fn emit_suspects(report: &dc_regress::SuspectReport) {
     );
     for suspect in &report.suspects {
         let short: String = suspect.commit.chars().take(12).collect();
+        // Fused in from the symptom file's blame: no cone symbol, no distance.
+        let nearest = if suspect.touched.is_empty() {
+            "symptom file only".to_string()
+        } else {
+            format!("nearest {}", suspect.nearest_distance)
+        };
         outln!(
-            "  {short}  {:?}  score {}  nearest {}  {}",
+            "  {short}  {:?}  score {}  {nearest}  {}",
             suspect.evidence,
             suspect.score,
-            suspect.nearest_distance,
             suspect.author
         );
         for touch in suspect.touched.iter().take(5) {

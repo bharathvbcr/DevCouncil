@@ -356,6 +356,32 @@ pub struct Workspaces {
 /// patterns select; the root itself is a member only when a pattern selects
 /// `.`. Two members claiming one name are both dropped and reported.
 pub fn link_workspaces(manifests: &[(String, PackageManifest)]) -> Workspaces {
+    link_workspaces_excluding(manifests, |_| false, &BTreeSet::new())
+}
+
+/// The directory a pattern is confined to: its leading segments up to the first
+/// wildcard, joined to the workspace root's own directory.
+fn literal_base(root_dir: &str, pattern: &str) -> String {
+    let literal = pattern
+        .split('/')
+        .take_while(|segment| !segment.contains(['*', '?']))
+        .filter(|segment| !segment.is_empty() && *segment != ".");
+    std::iter::once(root_dir)
+        .filter(|dir| !dir.is_empty())
+        .chain(literal)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// [`link_workspaces`] for a manifest set collected without the directories
+/// `excluded` names. A pattern confined to one of them selects nothing because
+/// nothing there was read, which is not a gap in the manifest. Neither is one
+/// that selects only `excluded_members`, the member directories left out.
+pub(crate) fn link_workspaces_excluding(
+    manifests: &[(String, PackageManifest)],
+    excluded: impl Fn(&str) -> bool,
+    excluded_members: &BTreeSet<String>,
+) -> Workspaces {
     let dir_of = |path: &str| -> String {
         path.rsplit_once('/')
             .map(|(dir, _)| dir.to_string())
@@ -365,6 +391,17 @@ pub fn link_workspaces(manifests: &[(String, PackageManifest)]) -> Workspaces {
     let mut claims: BTreeMap<String, Vec<WorkspacePackage>> = BTreeMap::new();
     for (root_path, root) in manifests.iter().filter(|(_, m)| !m.workspaces.is_empty()) {
         let root_dir = dir_of(root_path);
+        // `dir` relative to this workspace root; `None` when it is outside it.
+        let relative_to_root = |dir: &str| -> Option<String> {
+            if root_dir.is_empty() {
+                Some(dir.to_string())
+            } else if dir == root_dir {
+                Some(String::new())
+            } else {
+                dir.strip_prefix(&format!("{root_dir}/"))
+                    .map(str::to_string)
+            }
+        };
         let (negated, positive): (Vec<&String>, Vec<&String>) = root
             .workspaces
             .iter()
@@ -387,16 +424,10 @@ pub fn link_workspaces(manifests: &[(String, PackageManifest)]) -> Workspaces {
             let mut matched_any = false;
             for (member_path, member) in manifests {
                 let member_dir = dir_of(member_path);
-                let relative = if root_dir.is_empty() {
-                    member_dir.as_str()
-                } else if member_dir == root_dir {
-                    ""
-                } else if let Some(rest) = member_dir.strip_prefix(&format!("{root_dir}/")) {
-                    rest
-                } else {
+                let Some(relative) = relative_to_root(&member_dir) else {
                     continue;
                 };
-                if !selected(relative, &one, &negatives) {
+                if !selected(&relative, &one, &negatives) {
                     continue;
                 }
                 matched_any = true;
@@ -413,7 +444,13 @@ pub fn link_workspaces(manifests: &[(String, PackageManifest)]) -> Workspaces {
                     }
                 }
             }
-            if !matched_any {
+            let selects_excluded = || {
+                excluded_members.iter().any(|dir| {
+                    relative_to_root(dir)
+                        .is_some_and(|relative| selected(&relative, &one, &negatives))
+                })
+            };
+            if !matched_any && !excluded(&literal_base(&root_dir, pattern)) && !selects_excluded() {
                 gaps.push((
                     root_path.clone(),
                     format!("workspace pattern {pattern:?} names no directory with a package.json"),
