@@ -400,10 +400,10 @@ fn a_damaged_search_index_migrates_and_can_be_repaired() {
             .unwrap();
         drop(conn);
         let (root, page) = (root as u64, page as u64);
-        use std::os::unix::fs::FileExt;
-        let file = fs::OpenOptions::new().write(true).open(&db).unwrap();
-        file.write_all_at(&vec![0xff; page as usize], (root - 1) * page)
-            .unwrap();
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = fs::OpenOptions::new().write(true).open(&db).unwrap();
+        file.seek(SeekFrom::Start((root - 1) * page)).unwrap();
+        file.write_all(&vec![0xff; page as usize]).unwrap();
     }
     let store = Store::open(&db).unwrap();
     assert!(!moved_rows(&db)[0].is_empty(), "the edges read either way");
