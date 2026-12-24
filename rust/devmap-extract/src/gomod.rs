@@ -918,7 +918,7 @@ pub(crate) fn visit_manifest_entry(
         return;
     }
     if file_name == crate::workspaces::PNPM_WORKSPACE {
-        let read = read_manifest(root, &rel_str, crate::tsconfig::MAX_CONFIG_BYTES);
+        let read = read_manifest(repo, &rel_str, crate::tsconfig::MAX_CONFIG_BYTES);
         let mut found = crate::recover_lock(found);
         found.examined.insert(rel_str.clone());
         match read {
@@ -1231,7 +1231,7 @@ pub(crate) fn finalize_project_manifests(
     rust_crates.sort_by(|left, right| left.dir.cmp(&right.dir));
     resolve_inherited_dependencies(&mut rust_crates, &rust_workspace_dependencies);
     package_manifests.sort_by(|left, right| left.0.cmp(&right.0));
-    read_ignored_members(root, &mut package_manifests, &mut examined, &mut refusals);
+    read_ignored_members(repo, &mut package_manifests, &mut examined, &mut refusals);
     let workspaces = crate::workspaces::link_workspaces(&package_manifests);
     refusals.extend(
         workspaces
@@ -1297,11 +1297,12 @@ pub(crate) fn finalize_project_manifests(
 /// stays out: the graph holds none of its sources. A `**` pattern is not
 /// expanded here, only matched against the manifests already read.
 fn read_ignored_members(
-    root: &Path,
+    repo: &RepoReader,
     manifests: &mut Vec<(String, crate::workspaces::PackageManifest)>,
     examined: &mut BTreeSet<String>,
     refusals: &mut Vec<(String, DiscoverySkipReason)>,
 ) {
+    let root = repo.root();
     let mut candidates = BTreeSet::new();
     for (path, manifest) in manifests.iter() {
         let base = path.rsplit_once('/').map_or("", |(dir, _)| dir);
@@ -1325,7 +1326,7 @@ fn read_ignored_members(
                 continue;
             }
         }
-        match read_manifest(root, &path, crate::tsconfig::MAX_CONFIG_BYTES) {
+        match read_manifest(repo, &path, crate::tsconfig::MAX_CONFIG_BYTES) {
             ManifestRead::Read(source) => match crate::workspaces::parse_package_json(&source) {
                 Ok(manifest) => manifests.push((path.clone(), manifest)),
                 Err(reason) => refuse(reason),
