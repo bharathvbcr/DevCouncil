@@ -68,9 +68,13 @@ enum Text {
     Identity,
     /// A string literal's value, or a text made from one.
     Value,
-    /// What code is called or wired by: a symbol, an import, a route, the key
-    /// of an object. It is structure even in a secret file, and loses only a
+    /// A path the code is wired by, the key of an object, or the index's own
+    /// words. It is structure even in a secret file, and loses only a
     /// credential shape.
+    Path,
+    /// What code is called, or why it counts as used. It is kept like a path,
+    /// unless it is written as an expression with a string literal in it: a
+    /// computed method name, a decorator's line.
     Name,
     /// Text kept as the source wrote it. The rule holds inside its string
     /// literals, and what is outside them is structure.
@@ -91,14 +95,14 @@ fn kind_of(list: &str, field: &str) -> Text {
         | ("http_client_calls", "url")
         | (_, "command_literal" | "docstring") => Text::Value,
         // Why a file was not read, in the index's own words.
-        ("engine" | "parse_outcome" | "diagnostics", _) => Text::Name,
-        ("js_objects", _) => Text::Name,
-        ("structural_shapes", field) if field != "return_type" => Text::Name,
+        ("engine" | "parse_outcome" | "diagnostics", _) => Text::Path,
+        ("js_objects", _) => Text::Path,
+        ("structural_shapes", field) if field != "return_type" => Text::Path,
         (
             _,
-            "name" | "qualified_name" | "callee_name" | "raw_import" | "module_specifier"
-            | "path_pattern" | "asset_path" | "target_symbol",
-        ) => Text::Name,
+            "raw_import" | "module_specifier" | "path_pattern" | "asset_path" | "target_symbol",
+        ) => Text::Path,
+        (_, "name" | "qualified_name" | "callee_name") | ("wiring", "details") => Text::Name,
         _ => Text::Source,
     }
 }
@@ -113,12 +117,18 @@ struct Rule<'a> {
 impl Rule<'_> {
     /// What is kept of `text`, or `None` for all of it.
     fn kept(&self, kind: Text, text: &str) -> Option<String> {
+        let kind = match kind {
+            Text::Name if text.contains(['(', '[']) && text.contains(['"', '\'', '`']) => {
+                Text::Source
+            }
+            kind => kind,
+        };
         let kept = match kind {
             Text::Identity => return None,
             Text::Value => kept_literal_value(self.secret, text),
             Text::Source if self.secret => withhold_string_contents(self.language, text),
             Text::Source => redact_string_contents(self.language, text),
-            Text::Name => Cow::Borrowed(text),
+            Text::Name | Text::Path => Cow::Borrowed(text),
         };
         let kept = if dc_redact::contains_secret(&kept) {
             Cow::Owned(dc_redact::redact_secrets(&kept))
@@ -212,7 +222,9 @@ impl Rule<'_> {
 pub fn withhold_secret_values(extraction: &mut Extraction, source: Option<&str>) {
     let secret = is_secret_path(&extraction.file_path);
     let shaped = || {
-        source.is_some_and(dc_redact::contains_secret)
+        // No credential is as short as most lines are.
+        let holds = |line: &str| line.len() >= 8 && dc_redact::contains_secret(line);
+        source.is_some_and(|source| source.lines().any(holds))
             || extraction
                 .literals
                 .iter()
@@ -510,7 +522,7 @@ pub fn show() {
         ("rb", "def f\n  open(<<~EOS\n    ~\n  EOS\n  ).run(1)\nend\n"),
         ("kt", "fun f() { with(open(\"~\")) { run() }; open(\"~\").apply { go() }; open(\"~\").let { it.run() } }"),
         ("ts", "open('~').create({ run() {}, get: () => 1 }); reg(open('~'), { go() {} });"),
-        ("ts", "const m = await import('~'); class K { [open('~').id]() {} }"),
+        ("ts", "class K { [open('~').id]() {} }"),
         ("py", "@reg.a['~']\ndef f(x=Depends(open('~'))):\n    return x\n"),
         ("rs", "fn f() { let v = json!({ \"body\": r#\"{\"password\":\"moon.~\"}\"#, \"b\": r\"C:\\\", \"c\": \"~.x\" }); }"),
         ("rs", "fn f() { emit!({ r#\"a \"k.~(1)\" b\"# => 1 }); }"),
@@ -567,7 +579,7 @@ pub fn show() {
     /// that has a credential shape is redacted.
     #[test]
     fn an_object_key_is_a_name_unless_it_is_shaped_like_a_credential() {
-        let written = "function g() { return { '~': f(), h: { '~': k } }; }\nexport const o = { '~': g, i: { '~': 1 } };\nuse({ '~': g });";
+        let written = "function g() { return { '~': f(), h: { '~': k } }; }\nexport const o = { '~': g, i: { '~': 1 } };\nuse({ '~': g });\nconst m = await import('~');";
         for path in ["secrets/a.ts", "src/a.ts"] {
             let source = written.replace('~', PLANTED[0]);
             let mut kept = crate::extract_file(path, &source);

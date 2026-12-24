@@ -1203,7 +1203,7 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v153 is main's v148 (Swift parameter types, Python self.field slots, framework route roots) together with the recovered-ports v148 to v151.
         // v154 is v153 together with main's v149 (Rust macro field reads, struct-pattern fields, format-string captures, field markers).
         EXTRACTION_SCHEMA_VERSION,
-        "154",
+        "155",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

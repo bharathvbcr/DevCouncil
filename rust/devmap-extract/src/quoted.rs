@@ -143,14 +143,11 @@ fn scan(language: &str, text: &str) -> Scan {
     let end = text.strip_suffix(CUT).map_or(text.len(), str::len);
     let mut insides: Vec<Range<usize>> = Vec::new();
     // Something outside the literals that could hide or shift one.
-    let mut odd = !known && {
-        let kinds = [b'"', b'\'', b'`'];
-        kinds.iter().filter(|kind| bytes.contains(kind)).count() > 1
-    };
+    let mut odd = !known && { b"\"'`".iter().filter(|kind| bytes.contains(kind)).count() > 1 };
     let mut at = 0;
     while at < end {
         // An identifier between backticks can hold any other quote.
-        if bytes[at] == b'`' && is_plain_quote(language, &bytes[..end], at) {
+        if bytes[at] == b'`' && matches!(language, "kotlin" | "swift") {
             match text[at + 1..end].find('`') {
                 Some(length) => at += length + 2,
                 None => {
@@ -253,7 +250,12 @@ fn is_plain_quote(language: &str, bytes: &[u8], at: usize) -> bool {
                 && bytes[start].is_ascii_digit()
                 && bytes.get(at + 1).is_some_and(u8::is_ascii_hexdigit)
         }
-        b'`' => matches!(language, "kotlin" | "swift"),
+        // Only these write a string between backticks. In the others one stands
+        // around an identifier, or around code the index quotes in a sentence.
+        b'`' => !matches!(
+            language,
+            "" | "go" | "javascript" | "php" | "ruby" | "svelte" | "tsx" | "typescript" | "vue"
+        ),
         _ => false,
     }
 }
@@ -453,10 +455,6 @@ mod tests {
             ("php", "open(<<<EOT\n@\nEOT)->run()", "open(<<#"),
             ("ruby", "open(<<~EOS\n  @\nEOS\n).run", "open(<<#"),
             ("ruby", "open(<<EOS\n@\nEOS\n).run", "open(<<#"),
-            ("shell", "cat <<-EOF @ EOF", "#"),
-            ("shell", "K=@", "#"),
-            ("nix", "(f ''@'').y", "#"),
-            ("make", "deploy: TOKEN = @", "#"),
             ("rust", "f(x // @\n, y).z", "f(x //#"),
             ("python", "f(x, # @\n y).z", "f(x, ##"),
             (
@@ -465,7 +463,6 @@ mod tests {
                 "`don't`.call(\"#\", '#')",
             ),
             ("haskell", "f' x \"@\"", "f'#"),
-            ("haskell", "f x \"@\"", "#"),
             ("scala", "f('s, \"it's @\").x", "f('#"),
         ] {
             // A verbatim string's `@` stands against its quote; the value never does.
@@ -483,6 +480,25 @@ mod tests {
         }
     }
 
+    /// A language whose strings this module doesn't know may write a value
+    /// without quotes.
+    #[test]
+    fn an_unknown_syntax_keeps_a_single_word_at_most() {
+        for (language, text) in [
+            ("shell", "K=@"),
+            ("shell", "cat <<-EOF @ EOF"),
+            ("nix", "(f ''@'').y"),
+            ("make", "deploy: TOKEN = @"),
+            ("haskell", "f x \"@\""),
+        ] {
+            let text = text.replace('@', V);
+            let kept = withhold_string_contents(language, &text).into_owned();
+            assert_eq!(kept, WITHHELD_LITERAL_VALUE, "{language}: {text}");
+            assert_eq!(withhold_string_contents(language, &kept), kept);
+        }
+        assert_eq!(withhold_string_contents("nix", "pkgs.lib"), "pkgs.lib");
+    }
+
     #[test]
     fn text_without_a_literal_is_returned_as_it_is() {
         for (language, text) in [
@@ -495,6 +511,7 @@ mod tests {
             ("ruby", "list << 1"),
             ("cpp", "out << name"),
             ("swift", "`don't`.call(x)"),
+            ("rust", "its restricted `pub(..)` visibility"),
         ] {
             assert!(matches!(
                 withhold_string_contents(language, text),
