@@ -59,7 +59,7 @@ impl Fixture {
         // 3.53.2's FTS integrity hook can hold stale segment metadata after
         // another connection optimizes the index; actual persistent search
         // is exercised separately below.
-        let inspect = Connection::open(self._scratch.0.join("store.sqlite")).unwrap();
+        let inspect = Connection::open(self._scratch.path().join("store.sqlite")).unwrap();
         let errors: i64 = inspect
             .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
                 row.get(0)
@@ -77,7 +77,7 @@ impl Fixture {
 fn a_persistent_search_reader_observes_renames_after_fts_pruning() {
     let fixture = Fixture::new();
     fixture.commit(&[("initial.py", "def old_symbol(): return 1\n")]);
-    let reader = Store::open_read_only(fixture._scratch.0.join("store.sqlite")).unwrap();
+    let reader = Store::open_read_only(fixture._scratch.path().join("store.sqlite")).unwrap();
     assert!(!reader.search_fts("old_symbol", 10).unwrap().is_empty());
     for round in 0..32 {
         let path = format!("new_{round}.py");
@@ -335,7 +335,7 @@ fn retiring_thousands_of_orphans_does_not_scan_the_ledger_once_per_orphan() {
         .query_row("SELECT count(*) FROM unresolved_rows", [], |row| row.get(0))
         .unwrap();
 
-    let database = fixture._scratch.0.join("store.sqlite");
+    let database = fixture._scratch.path().join("store.sqlite");
     let pruned = prune_within(database, 1, std::time::Duration::from_secs(10));
     assert_eq!(
         pruned,

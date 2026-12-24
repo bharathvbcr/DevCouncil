@@ -1308,7 +1308,6 @@ pub fn csr_generation_of_open_file(file: &std::fs::File) -> Result<u64> {
 mod tests {
     use super::*;
     use crate::Store;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn temp_test_dir(tag: &str) -> PathBuf {
         crate::testdir::create(&format!("seed-{tag}"))

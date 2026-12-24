@@ -10245,7 +10245,6 @@ mod tests {
     #[cfg(feature = "parse")]
     use std::process::Command;
     #[cfg(feature = "parse")]
-    use std::sync::atomic::{AtomicU64, Ordering};
     #[cfg(unix)]
     use std::sync::Arc;
 
