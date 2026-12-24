@@ -122,6 +122,33 @@ struct Rule<'a> {
     language: &'a str,
 }
 
+/// Whether `text` has a credential shape that is not a long name made of words.
+///
+/// Some shapes are a short prefix and a length, which a name can meet:
+/// `r8_receiver_with_import_of_same_named_class_in_same_file`. A random token
+/// of that length has a digit or a capital letter in it.
+fn holds_credential(text: &str) -> bool {
+    if !dc_redact::contains_secret(text) {
+        return false;
+    }
+    let part_of_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut rest = String::with_capacity(text.len());
+    for run in text.split_inclusive(|c| !part_of_name(c)) {
+        let name = run.trim_end_matches(|c| !part_of_name(c));
+        let words = name
+            .bytes()
+            .skip(3)
+            .all(|b| b.is_ascii_lowercase() || b == b'_');
+        if words && dc_redact::contains_secret(name) {
+            rest.push('x');
+            rest.push_str(&run[name.len()..]);
+        } else {
+            rest.push_str(run);
+        }
+    }
+    dc_redact::contains_secret(&rest)
+}
+
 impl Rule<'_> {
     /// What is kept of `text`, or `None` for all of it.
     fn kept(&self, kind: Text, text: &str) -> Option<String> {
@@ -145,7 +172,7 @@ impl Rule<'_> {
             Text::Source => redact_string_contents(self.language, text),
             Text::Name | Text::Path => Cow::Borrowed(text),
         };
-        let kept = if dc_redact::contains_secret(&kept) {
+        let kept = if holds_credential(&kept) {
             Cow::Owned(dc_redact::redact_secrets(&kept))
         } else {
             kept
@@ -669,6 +696,28 @@ pub fn show() {
             }
         }
         assert!(checked > 100 && pytest > 5, "{checked} {pytest}");
+    }
+
+    /// A long name can have the length and the prefix of a token.
+    #[test]
+    fn a_name_made_of_words_is_not_a_credential() {
+        let name = "r8_receiver_with_import_of_same_named_class_in_same_file";
+        assert!(dc_redact::contains_secret(name), "premise");
+        let source = format!(
+            "const K: &str = \"{}\";\nfn {name}() {{ open(K).run(); }}\nfn g() {{ {name}(); }}\n",
+            PLANTED[1]
+        );
+        let kept = crate::extract_file("src/a.rs", &source);
+        assert!(kept.symbols.iter().any(|s| s.name == name));
+        assert!(kept.calls.iter().any(|c| c.callee_name == name));
+        let caller = format!("src/a.rs::{name}");
+        assert!(kept
+            .calls
+            .iter()
+            .any(|c| c.caller_symbol.as_deref() == Some(&caller)));
+
+        let token = ["r8", "_", "Q7xK2mNp4RsTuVw3Yz8Ab5Cd9Ef1Gh6Jk0LmN"].concat();
+        assert!(holds_credential(&token) && holds_credential(&format!("{name} {token}")));
     }
 
     /// The key of an object names its member, in a secret file too, but a key

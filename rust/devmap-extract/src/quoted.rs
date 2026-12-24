@@ -31,8 +31,8 @@ enum Scan {
         open: bool,
     },
     /// A literal starts before this byte, and where it or a later one ends is
-    /// not certain.
-    Unsure { inside: usize },
+    /// not certain. `open` if one was not closed in the text.
+    Unsure { inside: usize, open: bool },
 }
 
 /// `text` with the inside of every string literal replaced by
@@ -48,7 +48,7 @@ pub fn withhold_string_contents<'a>(language: &str, text: &'a str) -> Cow<'a, st
     }
     match scan(language, text) {
         Scan::NoLiteral => Cow::Borrowed(text),
-        Scan::Unsure { inside } => withhold_from(text, inside),
+        Scan::Unsure { inside, .. } => withhold_from(text, inside),
         Scan::Literals { insides, .. } => replace(text, &insides, |inside, _| {
             // The module's own export list is a name, not a value.
             (!inside.is_empty() && inside != "__all__").then(|| WITHHELD_LITERAL_VALUE.to_string())
@@ -64,12 +64,16 @@ fn holds_bare_words(text: &str) -> bool {
         || text[quote..].starts_with("''")
 }
 
-/// `text` with every credential shape in it redacted. A literal that was cut, or
-/// whose end is not certain, is withheld: a cut credential has lost its shape.
+/// `text` with every credential shape in its literals redacted. A literal that
+/// was cut is withheld, and so is the rest of a text that has one where the
+/// literals are not certain: a cut credential has lost its shape. Where they are
+/// not certain and nothing was cut, the text is returned as it is, for the caller
+/// to search as a whole.
 pub(crate) fn redact_string_contents<'a>(language: &str, text: &'a str) -> Cow<'a, str> {
     match scan(language, text) {
         Scan::NoLiteral => Cow::Borrowed(text),
-        Scan::Unsure { inside } => withhold_from(text, inside),
+        Scan::Unsure { inside, open } if open || text.contains(CUT) => withhold_from(text, inside),
+        Scan::Unsure { .. } => Cow::Borrowed(text),
         Scan::Literals { insides, open } => replace(text, &insides, |inside, last| {
             if !inside.is_empty() && (inside.contains(CUT) || (open && last)) {
                 return Some(WITHHELD_LITERAL_VALUE.to_string());
@@ -175,7 +179,10 @@ fn scan(language: &str, text: &str) -> Scan {
         let Some(next) = literal.next else {
             // Never closed. Certain only if the text was cut inside it.
             if odd || !literal.sure || !cut {
-                return Scan::Unsure { inside: first };
+                return Scan::Unsure {
+                    inside: first,
+                    open: true,
+                };
             }
             insides.push(literal.inside);
             return Scan::Literals {
@@ -184,7 +191,10 @@ fn scan(language: &str, text: &str) -> Scan {
             };
         };
         if odd || !literal.sure {
-            return Scan::Unsure { inside: first };
+            return Scan::Unsure {
+                inside: first,
+                open: false,
+            };
         }
         insides.push(literal.inside);
         at = next;
@@ -193,6 +203,7 @@ fn scan(language: &str, text: &str) -> Scan {
         None => Scan::NoLiteral,
         Some(first) if odd => Scan::Unsure {
             inside: first.start,
+            open: false,
         },
         Some(_) => Scan::Literals {
             insides,
@@ -527,6 +538,13 @@ mod tests {
         let shaped = redact_string_contents("java", &format!("connect(\"{key}\").x")).into_owned();
         assert!(!shaped.contains(&key), "{shaped}");
         assert!(shaped.starts_with("connect(\"") && shaped.ends_with("\").x"));
+        // Not certain, but whole: kept, for its shape to be found outside.
+        for text in ["\"=,;{\".contains(x)", "f(\"a\\\"b\").x"] {
+            assert_eq!(redact_string_contents("rust", text), text);
+        }
+        // Not certain, and cut before a method was put after it.
+        let cut = format!("f(\"{{\", \"{}\u{2026}.run", &key[..12]);
+        assert!(!redact_string_contents("java", &cut).contains(&key[..12]));
         assert_eq!(
             redact_string_contents("java", "connect(\"plain\").x"),
             "connect(\"plain\").x"
