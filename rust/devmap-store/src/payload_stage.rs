@@ -19,7 +19,6 @@
 //! - Dropping `PayloadStagingDb` (whether on success, error, or panic) closes
 //!   the connection and removes the temporary SQLite file.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -53,7 +52,6 @@ struct PreparedStagedFile {
     route_count: i64,
     clone_block_count: i64,
     is_secret_file: bool,
-    has_insertable_literals: bool,
     nodes: Vec<PreparedNode>,
     clone_blocks: Vec<PreparedCloneBlock>,
     literals: Vec<PreparedLiteral>,
@@ -256,12 +254,15 @@ fn prepare_staged_file(ord: usize, extraction: &Extraction) -> Result<PreparedSt
         literals.push(PreparedLiteral {
             line: i64::from(lit.line),
             span_start: i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
-            value: lit.value.clone(),
+            value: if is_secret_file {
+                devmap_extract::secret::WITHHELD_LITERAL_VALUE.to_string()
+            } else {
+                lit.value.clone()
+            },
             qualified_name: lit.enclosing_qualified_name.clone(),
             symbol_name: lit.enclosing_name.clone(),
         });
     }
-    let has_insertable_literals = !literals.is_empty();
 
     let mut routes = Vec::with_capacity(extraction.routes.len());
     for (ord_in_file, route) in extraction.routes.iter().enumerate() {
@@ -318,7 +319,6 @@ fn prepare_staged_file(ord: usize, extraction: &Extraction) -> Result<PreparedSt
         route_count: extraction.routes.len() as i64,
         clone_block_count: extraction.clone_blocks.len() as i64,
         is_secret_file,
-        has_insertable_literals,
         nodes,
         clone_blocks,
         literals,
@@ -338,7 +338,6 @@ pub struct PayloadStagingDb {
     conn: Option<Connection>,
     next_ord: usize,
     clone_coverage: CloneCoverage,
-    any_insertable_literals: bool,
 }
 
 impl PayloadStagingDb {
@@ -380,8 +379,7 @@ impl PayloadStagingDb {
                  symbol_count INTEGER NOT NULL,
                  route_count INTEGER NOT NULL,
                  clone_block_count INTEGER NOT NULL,
-                 is_secret_file INTEGER NOT NULL,
-                 has_insertable_literals INTEGER NOT NULL
+                 is_secret_file INTEGER NOT NULL
              );
              CREATE TABLE staged_nodes (
                  ord INTEGER NOT NULL,
@@ -449,7 +447,6 @@ impl PayloadStagingDb {
             conn: Some(conn),
             next_ord: 0,
             clone_coverage: CloneCoverage::default(),
-            any_insertable_literals: false,
         })
     }
 
@@ -467,10 +464,6 @@ impl PayloadStagingDb {
 
     pub fn clone_coverage(&self) -> CloneCoverage {
         self.clone_coverage.clone()
-    }
-
-    pub fn has_insertable_literals(&self) -> bool {
-        self.any_insertable_literals
     }
 
     pub(crate) fn connection(&self) -> &Connection {
@@ -505,8 +498,8 @@ impl PayloadStagingDb {
                     (ord, file_path, content_hash, language, grammar_version, analyzer_version,
                      parse_outcome_json, engine_json, extraction_frame, entry_wiring_json,
                      payload_digest, route_sites_bytes, symbol_count, route_count,
-                     clone_block_count, is_secret_file, has_insertable_literals)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                     clone_block_count, is_secret_file)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             )?;
             let mut ins_node = tx.prepare_cached(
                 "INSERT INTO staged_nodes
@@ -541,7 +534,6 @@ impl PayloadStagingDb {
             for file in &prepared {
                 self.clone_coverage.signed_symbols += file.signed_symbols;
                 self.clone_coverage.unsigned_symbols += file.unsigned_symbols;
-                self.any_insertable_literals |= file.has_insertable_literals;
 
                 ins_payload.execute(params![
                     file.ord,
@@ -560,7 +552,6 @@ impl PayloadStagingDb {
                     file.route_count,
                     file.clone_block_count,
                     file.is_secret_file as i32,
-                    file.has_insertable_literals as i32,
                 ])?;
 
                 for node in &file.nodes {
@@ -766,31 +757,6 @@ impl PayloadStagingDb {
             }
         }
         results
-    }
-
-    /// Returns whether any staged file matching `!skip_paths.contains(path)`
-    /// has insertable literals.
-    pub(crate) fn has_insertable_literals_excluding(
-        &self,
-        skip_paths: &HashSet<String>,
-    ) -> Result<bool> {
-        if !self.any_insertable_literals {
-            return Ok(false);
-        }
-        if skip_paths.is_empty() {
-            return Ok(true);
-        }
-        let conn = self.connection();
-        let mut stmt = conn
-            .prepare("SELECT file_path FROM staged_payloads WHERE has_insertable_literals = 1")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let path: String = row.get(0)?;
-            if !skip_paths.contains(&path) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 }
 

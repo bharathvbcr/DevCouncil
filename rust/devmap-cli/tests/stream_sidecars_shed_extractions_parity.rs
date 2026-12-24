@@ -2,7 +2,7 @@
 //! active `PayloadStagingDb` + `InterningResolutionChunkSink` staged pipeline.
 //!
 //! Verifies:
-//! 1. `CURRENT_SCHEMA_VERSION == 45` and `MIN_READER_SCHEMA_VERSION == 30` are preserved.
+//! 1. `CURRENT_SCHEMA_VERSION == 47` and `MIN_READER_SCHEMA_VERSION == 30` are preserved.
 //! 2. `PayloadStagingDb`, `Extraction::into_index_projection`,
 //!    `Extraction::into_liveness_projection`,
 //!    `InterningResolutionChunkSink::with_sidecar(Stage2SidecarWriter::new(true))`,
@@ -17,8 +17,8 @@
 //! 4. End-to-end `devmap build --full --json` executes
 //!    `ScopedAttributionStreamBuilder`, `GenerationSummarySnapshotBuilder`,
 //!    `stage_delta_resolver_sidecar`, and `StreamedDeltaFileState` without falling
-//!    back to `GenerationSidecars::default()`, populates `delta_resolution_meta`,
-//!    `delta_file_state`, and `delta_bucket_deps`, and enables `delta_index_used`
+//!    back to `GenerationSidecars::default()`, populates `delta_resolution_meta`
+//!    and `delta_file_state`, and enables `delta_index_used`
 //!    on a subsequent 1-file edit.
 
 use std::collections::BTreeMap;
@@ -246,7 +246,7 @@ fn query_summary_snapshot_blobs(db: &Path) -> Vec<(i64, Vec<u8>)> {
 
 #[test]
 fn streaming_sidecars_and_staged_pipeline_match_in_memory_and_leave_no_orphans() {
-    assert_eq!(devmap_store::CURRENT_SCHEMA_VERSION, 45);
+    assert_eq!(devmap_store::CURRENT_SCHEMA_VERSION, 47);
     assert_eq!(devmap_store::MIN_READER_SCHEMA_VERSION, 30);
 
     let dir = TestTempDir::new("stream_sidecars_parity");
@@ -503,8 +503,8 @@ fn streaming_sidecars_and_staged_pipeline_match_in_memory_and_leave_no_orphans()
         "Stage 4 must stream delta_file_state from temp sidecar"
     );
     assert!(
-        stream_store.delta_bucket_deps_count().expect("bucket rows") > 0,
-        "streamed delta state must populate the invalidation index"
+        stream_store.delta_dependency_count().expect("dependencies") > 0,
+        "streamed delta state must record what each file depends on"
     );
     drop(stream_store);
     drop(staging_db);
@@ -635,7 +635,7 @@ fn streaming_sidecars_and_staged_pipeline_match_in_memory_and_leave_no_orphans()
         "CLI build generation_scoped_attribution_buckets must match in-memory baseline"
     );
 
-    // Verify delta_resolution_meta, delta_file_state, and delta_bucket_deps were populated.
+    // Verify delta_resolution_meta and delta_file_state were populated.
     {
         let conn = Connection::open(&cli_db).expect("open cli db");
         let meta_rows: i64 = conn
@@ -646,18 +646,11 @@ fn streaming_sidecars_and_staged_pipeline_match_in_memory_and_leave_no_orphans()
         let file_rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM delta_file_state", [], |r| r.get(0))
             .expect("count delta_file_state");
-        let bucket_dep_rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM delta_bucket_deps", [], |r| r.get(0))
-            .expect("count delta_bucket_deps");
         assert_eq!(meta_rows, 1, "delta_resolution_meta must be persisted");
         assert_eq!(
             file_rows,
             in_mem_extractions.len() as i64,
             "delta_file_state must contain every indexed file"
-        );
-        assert!(
-            bucket_dep_rows > 0,
-            "delta_bucket_deps must be populated via streamed delta_file_state"
         );
     }
 

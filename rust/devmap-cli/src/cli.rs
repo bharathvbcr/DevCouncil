@@ -1158,7 +1158,9 @@ pub(crate) enum Commands {
     #[command(name = "semantic-conflicts")]
     SemanticConflicts(commands::semantic_conflicts::Args),
 
-    /// Plan an N-by-N merge queue across branches/revisions or worktrees.
+    /// Plan an N-by-N merge queue across branches/revisions or worktrees. A
+    /// repository whose path contains `:` (`;` on Windows) gets a degraded plan:
+    /// its merges are not checked with `git merge-tree`.
     #[command(name = "merge-queue-plan")]
     MergeQueuePlan(commands::merge_queue_plan::Args),
 

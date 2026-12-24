@@ -397,6 +397,29 @@ fn golden_pr_triage_request_and_reply_vectors_match() {
 }
 
 #[test]
+fn a_store_path_that_climbs_out_of_the_held_out_folder_is_refused() {
+    assert!(Store::new(PathBuf::from("/x/heldout/../elsewhere")).is_err());
+    assert!(Store::new(PathBuf::from("/x/a/../heldout/records")).is_err());
+    assert!(Store::new(PathBuf::from("/x/heldout/records")).is_ok());
+}
+
+#[test]
+fn a_reply_that_names_a_key_twice_is_unparseable() {
+    for reply in [
+        r#"{"status":"error","status":"refused","schema_version":1,"refusal":{"kind":"busy"},"message":"m"}"#,
+        r#"{"status":"refused","schema_version":1,"refusal":{"kind":"busy","kind":"other"},"message":"m"}"#,
+    ] {
+        assert_eq!(
+            parse_reply(reply.as_bytes()),
+            Outcome::Unavailable {
+                reason: dc_lappi::UnavailableReason::ReplyUnparseable
+            },
+            "{reply}"
+        );
+    }
+}
+
+#[test]
 fn golden_not_asked_and_held_out_path_vectors_match() {
     let golden = parse_json(GOLDEN_V1_JSON);
 
@@ -475,6 +498,81 @@ mod unix_store_tests {
         );
         assert_eq!(store.status().stopped.as_deref(), Some("store_over_cap"));
         assert!(!dir.join("2026-10-06.jsonl").exists());
+    }
+
+    fn held_store(tmp: &TempDir) -> (PathBuf, Store) {
+        let dir = tmp.path().join("heldout").join("caller-records");
+        fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(dir.clone()).expect("open heldout store");
+        (dir, store)
+    }
+
+    fn assert_stopped(store: &Store, reason: &str) {
+        match store.append("2026-10-06", &record_line()).expect("append") {
+            Appended::Dropped(got) => assert_eq!(got, reason),
+            other => panic!("expected {reason}, got {other:?}"),
+        }
+        assert_eq!(store.status().stopped.as_deref(), Some(reason));
+    }
+
+    #[test]
+    fn a_day_file_that_is_a_link_is_neither_written_nor_given_a_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("day-link");
+        let (dir, store) = held_store(&tmp);
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::write(&elsewhere, "kept\n").unwrap();
+        fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("2026-10-06.jsonl")).unwrap();
+        assert_stopped(&store, "day_file_not_a_plain_file");
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "kept\n");
+        let mode = fs::metadata(&elsewhere).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+
+    #[test]
+    fn a_day_file_that_is_a_pipe_stops_recording_without_waiting() {
+        let tmp = TempDir::new("day-pipe");
+        let (dir, store) = held_store(&tmp);
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join("2026-10-06.jsonl"))
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success());
+        assert_stopped(&store, "day_file_not_a_plain_file");
+    }
+
+    #[test]
+    fn a_record_starts_on_its_own_line_after_a_short_write() {
+        let tmp = TempDir::new("half-line");
+        let (dir, store) = held_store(&tmp);
+        let day = dir.join("2026-10-06.jsonl");
+        fs::write(&day, "{\"half\":").unwrap();
+        let line = record_line();
+        assert_eq!(
+            store.append("2026-10-06", &line).expect("append"),
+            Appended::Written
+        );
+        assert_eq!(
+            store.append("2026-10-06", &line).expect("append"),
+            Appended::Written
+        );
+        let mut expected = b"{\"half\":\n".to_vec();
+        for _ in 0..2 {
+            expected.extend_from_slice(&line);
+            expected.push(b'\n');
+        }
+        assert_eq!(fs::read(&day).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_folder_of_too_many_files_says_so() {
+        let tmp = TempDir::new("many-files");
+        let (dir, store) = held_store(&tmp);
+        for n in 0..=4096 {
+            fs::File::create(dir.join(format!("stray-{n}"))).unwrap();
+        }
+        assert_stopped(&store, "store_too_many_files");
     }
 
     #[test]

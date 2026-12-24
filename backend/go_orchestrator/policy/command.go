@@ -204,10 +204,25 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 			// transcripts and the TUI.
 			fmt.Sprintf("<%d-byte command>", len(command)), taskID))
 	}
-	// Each reading of the line with its variables bound (expandBindings) is
-	// judged in full, and the most important refusal among them is the answer,
-	// ranked exactly as evaluate ranks clauses.
-	readings, truncated := expandBindings(command)
+	// Each reading of the line (lineReadings) is judged in full, and the most
+	// important refusal among them is the answer, ranked exactly as evaluate
+	// ranks clauses.
+	readings, asPrograms, truncated := lineReadings(command)
+	judge := func(decisions []Decision) []Decision {
+		for _, reading := range readings {
+			d := g.evaluate(reading, task, 0)
+			decisions = append(decisions, d)
+			if refusesForWhatItDoes(d) {
+				return decisions
+			}
+		}
+		for _, reading := range asPrograms {
+			if d, hard := g.evaluateUnpeeled(reading, task); hard {
+				decisions = append(decisions, d)
+			}
+		}
+		return decisions
+	}
 	if truncated {
 		// A reading past the caps was never judged, so the line is refused
 		// rather than judged on the readings that fit. That refusal is about
@@ -220,27 +235,12 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 				fmt.Sprint(maxBindingValues)+" values per name and "+fmt.Sprint(maxBindingVariants)+
 				" combinations), so some of what it would run was not examined. Split it into smaller loops or name the files.",
 			command, taskID))
-		decisions := []Decision{truncation}
-		for _, reading := range append([]string{command}, readings...) {
-			d := g.evaluate(reading, task, 0)
-			decisions = append(decisions, d)
-			if refusesForWhatItDoes(d) {
-				break
-			}
-		}
-		d, _ := mostImportant(decisions)
+		d, _ := mostImportant(judge([]Decision{truncation}))
 		return d
 	}
-	if len(readings) == 1 {
-		return g.evaluate(readings[0], task, 0)
-	}
-	decisions := make([]Decision, 0, len(readings))
-	for _, reading := range readings {
-		d := g.evaluate(reading, task, 0)
-		decisions = append(decisions, d)
-		if refusesForWhatItDoes(d) {
-			break
-		}
+	decisions := judge(nil)
+	if len(decisions) == 1 {
+		return decisions[0]
 	}
 	if d, refused := mostImportant(decisions); refused {
 		return d
@@ -256,7 +256,8 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 // backstop on cost, not a style rule.
 const maxCommandBytes = 128 << 10
 
-func (g CommandGate) evaluate(command string, task *dc.Task, depth int) Decision {
+// evaluateClauses judges each command of a line.
+func (g CommandGate) evaluateClauses(command string, task *dc.Task, depth int) Decision {
 	parts := SplitCommandChain(command)
 	if len(parts) > 1 {
 		// Every clause is judged, and the refusal reported is the most
@@ -1171,7 +1172,7 @@ func gitSafetyVariant(variant, taskID string, pushIsDryRun bool) (Decision, bool
 	// The refspec form (`git push origin +HEAD:master`) forces a
 	// non-fast-forward update without carrying --force.
 	if gitPushIsForce(variant) {
-		return deny(RuleCommandForcePush, "Force pushes are not allowed.", lowered, taskID), true
+		return deny(RuleCommandForcePush, "Force pushes are not allowed, nor is --mirror or --prune.", lowered, taskID), true
 	}
 	// Non-dry-run remote pushes are soft-denied so autonomous agents cannot
 	// push without an explicit human grant. The exemption needs a dry-run flag
@@ -1811,27 +1812,22 @@ func hasHeredoc(command string) bool {
 //
 // The word is dequoted before comparison, because sh removes quotes before it
 // decides what to run: `\eval`, `"eval"` and `'ev'al` all invoke the builtin.
-// Leading VAR=value assignments are stepped over for the same reason — they
-// precede the command word without being it.
+// Leading VAR=value assignments and reserved words (`{`, `then`) are stepped over
+// for the same reason — they precede the command word without being it.
 func reparsingCommandWord(command string) (string, bool) {
 	words := shellWords(command)
 	for i := 0; i < len(words); i++ {
 		word := words[i]
-		if word.quotedHead {
-			// The word begins inside quotes, so its first character is data
-			// rather than syntax: `">"` is a filename and `"FOO=1"` is a
-			// command named FOO=1, neither an operator nor an assignment. It
-			// can still *be* the command word — sh runs `"eval"` and `\eval`
-			// alike — so it is matched here before the scan stops.
-			if reparsingBuiltins[word.text] {
-				return word.text, true
-			}
-			return "", false
+		if reparsingBuiltins[word.text] {
+			return word.text, true
 		}
-		if isAssignmentWord(word.text) {
+		// A word that begins inside quotes is data rather than syntax there:
+		// `">"` is a filename and `"FOO=1"` is a command named FOO=1, neither an
+		// operator nor an assignment. It can still name a wrapper.
+		if !word.quotedHead && (isAssignmentWord(word.text) || shellReservedPrefixes[word.text]) {
 			continue
 		}
-		if operand, isRedirect := redirectionPrefix(word.text); isRedirect {
+		if operand, isRedirect := redirectionPrefix(word.text); isRedirect && !word.quotedHead {
 			// `> out eval …` puts the target in the next word; `2>out eval …`
 			// carries it in this one. Stepping over the wrong number of words
 			// is how `> out eval` read `>` as the command and stopped looking.
@@ -1840,14 +1836,18 @@ func reparsingCommandWord(command string) (string, bool) {
 			}
 			continue
 		}
-		// `command eval …` and `builtin eval …` reach the builtin through a
-		// wrapper, so the search continues past them rather than stopping on a
-		// word that is not itself the thing being run.
-		if word.text == "command" || word.text == "builtin" {
+		if n := zshPrefix(words, i); n > 0 {
+			i += n - 1
 			continue
 		}
-		if reparsingBuiltins[word.text] {
-			return word.text, true
+		// `command eval …` and `time eval …` reach the builtin through a wrapper,
+		// so the search continues past them and their options rather than
+		// stopping on a word that is not itself the thing being run.
+		if spec, ok := wrapperSpecs[wrapperName(word.text)]; ok {
+			if next := peelWrapper(words, i, spec, &commandPeel{}); next > 0 {
+				i = next - 1
+				continue
+			}
 		}
 		return "", false
 	}

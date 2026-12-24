@@ -1215,7 +1215,7 @@ pub fn load_resolver_snapshot_from_store(
 }
 
 /// Load the lightweight [`ResolutionMetaSnapshot`] and invalidated file paths
-/// for `mutated_buckets` from SQLite `store` using `delta_bucket_deps`.
+/// for `mutated_buckets` from SQLite `store` using the dependencies in `delta_file_state`.
 pub fn load_resolution_meta_from_store(
     store: &Store,
     mutated_buckets: &BTreeSet<u64>,

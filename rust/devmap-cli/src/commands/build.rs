@@ -605,13 +605,29 @@ fn run_build(
     progress
         .display
         .files("reading", std::sync::Arc::clone(&scan_progress));
+    // A file that still has the identity it was last hashed under is not read
+    // again. `--full` takes nothing on trust and reads every one.
+    let known_hashes = match store.latest_generation_id()? {
+        Some(generation) if !*full => store.known_source_hashes(generation, path),
+        _ => None,
+    };
     let scanned_combined = progress.timed("scan:read", || {
-        devmap_extract::scan_tree_hashes_and_manifests_with_progress(path, Some(&scan_progress))
+        devmap_extract::scan_tree_hashes_and_manifests_with(
+            path,
+            devmap_extract::HashScanOptions {
+                progress: Some(&scan_progress),
+                known: known_hashes.as_ref(),
+                ..Default::default()
+            },
+        )
     })?;
     let devmap_extract::ScannedTreeHashesAndManifests {
         hashes: scanned_hashes,
         manifests,
     } = scanned_combined;
+    let source_identities =
+        store.source_identities_record(path, &scanned_hashes, known_hashes.as_ref());
+    drop(known_hashes);
     let scan_snapshot = scan_progress.snapshot();
     progress.display.detail("checking content hashes");
     // Under `--json` none of the three listings below is printed: the same
@@ -676,6 +692,9 @@ fn run_build(
         }
     }
     let package_manifests = devmap_extract::PackageManifestSet::from_project_manifests(&manifests);
+    // Kept past `manifests` for the one caller that reassembles a whole
+    // resolution from per-file state and has to put the contract nodes back.
+    let contract_artifacts = manifests.contracts.clone();
     let manifest_refused: Vec<&(String, devmap_extract::model::DiscoverySkipReason)> = manifests
         .refusals
         .iter()
@@ -836,6 +855,9 @@ fn run_build(
             let head = current_git_head(path)
                 .unwrap_or_else(|_| devmap_store::UNAVAILABLE_HEAD.to_string());
             store.restamp_latest_head(&head)?;
+            if let Some(record) = source_identities.filter(|record| record.adds_evidence()) {
+                write_source_identities(progress, record, generation);
+            }
             let store = if let Some(staged) = staged_seed.take() {
                 drop(store);
                 staged.commit(progress, true)?
@@ -2148,6 +2170,9 @@ fn run_build(
             affected_paths.iter().cloned().collect();
         let (mut res_edges, _prev_wired_to) = load_resolution_edges_from_store(&store)
             .map_err(|err| anyhow::anyhow!("lazy full-corpus resolution load failed: {err}"))?;
+        // Per-file state holds no edge whose source is not a file, and what
+        // is assembled here is written back as the whole graph.
+        res_edges.restore_contract_nodes(&contract_artifacts);
         let (new_edges, new_unresolved, receiver_types, reexport_chains) = match resolution {
             BuildResolution::Owned(res) => (
                 std::mem::take(&mut res.edges),
@@ -2706,6 +2731,9 @@ fn run_build(
         }
     }
 
+    if let Some(record) = source_identities {
+        write_source_identities(progress, record, gen_id);
+    }
     let store = if let Some(staged) = staged_seed.take() {
         // The staged store holds this lane's own generation, so its CSR is
         // written from it, strictly, before placement; the donor's would be
@@ -3052,6 +3080,23 @@ fn parse_budget_json(counts: &devmap_extract::progress::BudgetRetryCounts) -> se
         "not_retried": counts.not_retried,
         "still_refused": counts.still_refused,
     })
+}
+
+/// Place the identities this build hashed under beside the store it committed to.
+/// Called with the writer lock held, after the commit. Losing it costs the next
+/// walk a full hash and nothing else, so a failure is said and the build stands.
+fn write_source_identities(
+    progress: &ProgressReporter,
+    record: devmap_store::source_identities::SourceIdentitiesRecord,
+    generation: u32,
+) {
+    let (path, bytes) = record.for_generation(generation);
+    if let Err(error) = devmap_query::write_atomic(&path, &bytes) {
+        progress.display.diagnostic(format_args!(
+            "source identities: {} was not written, so the next freshness check reads every file: {error}",
+            path.display()
+        ));
+    }
 }
 
 fn reclaim_note(vacuum: &devmap_store::VacuumOutcome) -> String {
