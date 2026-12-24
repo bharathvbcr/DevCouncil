@@ -187,7 +187,9 @@ fn written(text: &str) -> Cow<'_, str> {
 pub(crate) const PASSES: usize = 8;
 
 /// `text` after `judge` until that changes nothing more. What is stored is the
-/// same however often it is judged again, by a scrub or by a rebuild.
+/// same however often it is judged again, by a scrub or by a rebuild. With the
+/// marks as signs one judgement is enough for every text the tests know; the
+/// loop is there for one they don't.
 fn settled<'a>(
     language: &str,
     text: &'a str,
