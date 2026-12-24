@@ -67,3 +67,32 @@ func TestScrubAndContains(t *testing.T) {
 		t.Fatalf("Scrub altered benign text: got (%q, %v), want %q", got, err, benign)
 	}
 }
+
+// A header value can be a list of name=value parameters, the credential in any
+// of them and in quotes.
+func TestScrubAuthorizationParameters(t *testing.T) {
+	const marker = "[REDACTED:auth-header]"
+	secret := "wren" + "7fox"
+	cases := []struct{ name, in, want string }{
+		{"quoted", `Authorization: Token token="` + secret + `" status=401`, "Authorization: Token " + marker + " status=401"},
+		{"later", `Authorization: Digest username="bob", nc=1, response="` + secret + `"`, "Authorization: Digest " + marker},
+		{"later_unquoted", "Authorization: AWS4-HMAC-SHA256 Credential=bob/s3, Signature=" + secret + "\nHost: x", "Authorization: AWS4-HMAC-SHA256 " + marker + "\nHost: x"},
+		{"escaped", `{"h":"Authorization: Token token=\"` + secret + `\"","n":1}`, `{"h":"Authorization: Token ` + marker + `","n":1}`},
+		{"padding", `{"Authorization":"Basic ` + secret + `=","n":1}`, `{"Authorization":"Basic ` + marker + `","n":1}`},
+		{"next_field", "Authorization: Bearer " + secret + ", status=401", "Authorization: Bearer " + marker + ", status=401"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Scrub(tc.in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Errorf("Scrub(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			if Contains(got) {
+				t.Errorf("Contains(%q) = true after Scrub", got)
+			}
+		})
+	}
+}
