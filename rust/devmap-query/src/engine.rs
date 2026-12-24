@@ -5388,13 +5388,8 @@ path, or `file::symbol` for both `from` and `to`"
                     match self.suppression_matcher(allowlist, head_gen, files, true)? {
                         Err(not_applied) => SuppressionSummary::not_applied(not_applied),
                         Ok(mut matcher) => {
-                            // A directive on a member the group does not list
-                            // cannot be seen to match it.
-                            let every_member_listed =
-                                matching.iter().all(|group| group.members_omitted == 0);
                             matching.retain(|group| !matcher.check_clone(group));
-                            let whole_population = every_member_listed
-                                && options.include_tests
+                            let whole_population = options.include_tests
                                 && options.granularity == devmap_analyze::CloneGranularity::All
                                 && options.kind.is_none()
                                 && options.min_nodes == 0
@@ -5408,10 +5403,9 @@ path, or `file::symbol` for both `from` and `to`"
                                 && !summary.lsh_incomplete;
                             let unmatched_not_evaluated = (!whole_population).then(|| {
                                 "this query did not group every clone (it leaves out tests or \
-                                 blocks, is narrowed by a filter or --since, skipped an \
-                                 oversized bucket, or lists a large group's members only in \
-                                 part), so a suppression that matched nothing here may match a \
-                                 group or a member outside it; audit with tests included, \
+                                 blocks, is narrowed by a filter or --since, or skipped an \
+                                 oversized bucket), so a suppression that matched nothing here \
+                                 may match a group outside it; audit with tests included, \
                                  granularity `all` and no other filter"
                                     .to_string()
                             });

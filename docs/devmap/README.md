@@ -1006,18 +1006,11 @@ def on_load(): ...
 
 The comment has to open with `devmap:`; the kinds are `dead`, `unwired`,
 `clone` and `bloat`; `reason` is required and `expires="YYYY-MM-DD"` is
-optional. It attaches to the next declaration: only comments, attributes and
-decorators (multi-line ones included) may stand between the two, and a blank
-line detaches it. A block comment that shares its line with a declaration
-(`/* devmap: allow(..) */ function f() {}`) names that declaration, never the
-one below. A detached directive waives the whole file when it sits in the
-comment block that opens the file, so a file-wide waiver is followed by a blank
-line; `unwired` is always about the file. A directive with other code directly
-below it (an import, a macro call, a statement) is attached to nothing and is
-ignored, in the header too: it is never widened to the file. In a notebook the
-header is the first code cell's. A directive inside a string, a template or a
-heredoc is not a comment and is not read. Rules that cannot sit beside the code
-go in `.devmap/suppressions.toml`:
+optional. It attaches to the next declaration (a blank line detaches it), or to
+the whole file when it sits in the header before any declaration; `unwired` is
+always about the file. A directive inside a string, a template or a heredoc is
+not a comment and is not read. Rules that cannot sit beside the code go in
+`.devmap/suppressions.toml`:
 
 ```toml
 [[suppressions]]
@@ -1039,9 +1032,7 @@ findings and adds a `suppressions` object saying how many, by kind;
 reads another allowlist; `--audit-suppressions` reports the waivers that have
 expired, and — only when the query examined the whole population — the ones
 that match nothing. A narrowed, capped or filtered query says so in
-`unmatched_not_evaluated` instead of calling a rule stale. A finding that
-several waivers cover is reported under the first and counts as a match for
-each of them. A listed `reason` is cut at 240 characters. An expired waiver
+`unmatched_not_evaluated` instead of calling a rule stale. An expired waiver
 hides nothing. A waiver is never a liveness claim: it does not keep a symbol's
 callees alive, and `dead_clusters` and `unreachable_files` are not filtered.
 The MCP `devmap_diagnostics` check `graph_health` reads the graph artifact, has

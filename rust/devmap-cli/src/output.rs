@@ -464,14 +464,12 @@ pub(crate) fn suppression_lines(summary: Option<&devmap_query::SuppressionSummar
                 (None, Some(signature)) => format!("{} {signature}", item.file_path),
                 (None, None) => item.file_path.clone(),
             };
-            // The reason is text an author wrote in a comment or the
-            // allowlist, and the path and symbol are the repository's.
-            lines.push(sanitize_terminal_text(&format!(
+            lines.push(format!(
                 "  [{}] {what}: {} ({})",
                 item.kind.as_str(),
                 item.reason,
                 item.source_location.as_deref().unwrap_or("unknown source")
-            )));
+            ));
         }
         if summary.suppressed_items_hidden > 0 {
             lines.push(format!(
@@ -503,12 +501,12 @@ pub(crate) fn suppression_lines(summary: Option<&devmap_query::SuppressionSummar
                 .as_deref()
                 .map(|date| format!(", expires {date}"))
                 .unwrap_or_default();
-            lines.push(sanitize_terminal_text(&format!(
+            lines.push(format!(
                 "  [{}] {verdict} {target}: {} ({}{expires})",
                 entry.kind.as_str(),
                 entry.reason,
                 entry.source_location.as_deref().unwrap_or("unknown source")
-            )));
+            ));
         }
         if summary.stale_suppressions_hidden > 0 {
             lines.push(format!(
@@ -1560,47 +1558,5 @@ mod tests {
 
         let verbose = unresolved_namesakes_lines(&populated, true);
         assert_eq!(verbose.len(), 1 + 15, "{verbose:?}");
-    }
-
-    /// A reason is a comment's text. A newline in it would forge a line of the
-    /// report, and an escape byte would reach the terminal.
-    #[test]
-    fn suppression_lines_escape_what_the_author_wrote() {
-        use devmap_extract::model::SuppressionKind;
-        let summary = devmap_query::SuppressionSummary {
-            suppressed_count: 1,
-            suppressed_items: Some(vec![devmap_query::SuppressedItem {
-                kind: SuppressionKind::Dead,
-                file_path: "src/a.py".to_string(),
-                symbol_name: Some("on_load".to_string()),
-                signature: None,
-                reason: "ok\nsuppressed: 0 finding(s) hidden\u{1b}[2J".to_string(),
-                source: devmap_query::SuppressionSource::Inline,
-                source_location: Some("src/a.py:1".to_string()),
-            }]),
-            stale_suppressions: Some(vec![devmap_query::StaleSuppression {
-                kind: SuppressionKind::Dead,
-                source: devmap_query::SuppressionSource::Allowlist,
-                stale_reason: devmap_query::StaleReason::Expired,
-                file_path: Some("src/b.py".to_string()),
-                symbol: None,
-                signature: None,
-                reason: "lapsed\r\u{7}bell".to_string(),
-                expires: Some("2020-01-01".to_string()),
-                source_location: Some(".devmap/suppressions.toml#1".to_string()),
-            }]),
-            ..Default::default()
-        };
-        let lines = suppression_lines(Some(&summary));
-        assert_eq!(lines.len(), 4, "one line per entry: {lines:?}");
-        assert!(
-            lines.iter().all(|line| !line.chars().any(char::is_control)),
-            "{lines:?}"
-        );
-        assert!(
-            lines[1].contains("ok\\nsuppressed: 0 finding(s) hidden\\u{1b}[2J"),
-            "{lines:?}"
-        );
-        assert!(lines[3].contains("lapsed\\r\\u{7}bell"), "{lines:?}");
     }
 }

@@ -648,22 +648,11 @@ impl Staged {
             reference.span = shift_span(&reference.span)?;
             staged.references.push(reference);
         }
-        // A suppression directive is not taken from the re-parse: it numbered
-        // the directive's line from the top of the wrapper, and the outer run
-        // reads every directive once against the whole file and the recovered
-        // symbols. Merged here it would be a second copy on the wrong line,
-        // and one of the two would audit as matching nothing.
         staged.wiring = inner
             .wiring
             .into_iter()
-            .filter(|annotation| {
-                annotation.target_symbol != file_path
-                    && annotation.kind != crate::model::WiringKind::Suppress
-            })
+            .filter(|annotation| annotation.target_symbol != file_path)
             .collect();
-        staged
-            .diagnostics
-            .retain(|note| !note.starts_with(crate::wiring::DEVMAP_DIRECTIVE_WARNING_PREFIX));
         for mut binding in inner.local_bindings {
             binding.start_byte = shift(binding.start_byte)?;
             staged.local_bindings.push(binding);

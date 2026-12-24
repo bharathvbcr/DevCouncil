@@ -40,20 +40,6 @@ pub const LEGACY_SUPPRESSIONS_CONFIG: &str = ".devcouncil/suppressions.toml";
 /// The counts beside them are never capped.
 pub const SUPPRESSION_DETAIL_CAP: usize = 200;
 
-/// The most characters of an author's `reason` one answer repeats. A reason is
-/// free text from a comment or the allowlist, repeated once per listed entry;
-/// uncapped, a handful of long ones outgrow the answer they annotate.
-pub const SUPPRESSION_REASON_CAP: usize = 240;
-
-/// `reason` as an answer carries it: whole, or its first
-/// [`SUPPRESSION_REASON_CAP`] characters and an ellipsis.
-fn bounded_reason(reason: &str) -> String {
-    match reason.char_indices().nth(SUPPRESSION_REASON_CAP) {
-        None => reason.to_string(),
-        Some((cut, _)) => format!("{}\u{2026}", &reason[..cut]),
-    }
-}
-
 /// What a caller asked a `dead`, `clones`, `bloat` or `diagnostics` query to do
 /// about suppressions. The default asks for nothing, and a query given the
 /// default reads no directive and no allowlist and returns every finding.
@@ -333,73 +319,56 @@ impl SuppressionMatcher {
         }
     }
 
-    /// Every live inline directive of `kind` in `file_path` that `hits`, in
-    /// source order.
-    fn inline_hits(
+    /// The first live inline directive of `kind` in `file_path` that `hits`.
+    fn inline_hit(
         &self,
         kind: SuppressionKind,
         file_path: &str,
         hits: impl Fn(&InlineSuppression) -> bool,
-    ) -> Vec<usize> {
+    ) -> Option<usize> {
         self.inline_by_file
-            .get(file_path)
-            .into_iter()
-            .flatten()
+            .get(file_path)?
+            .iter()
             .copied()
-            .filter(|&index| {
+            .find(|&index| {
                 !self.inline_expired[index]
                     && self.inline[index].kind == kind
                     && hits(&self.inline[index])
             })
-            .collect()
     }
 
-    /// Every live allowlist rule of `kind` that `hits`, in file order.
-    fn rule_hits(
+    /// The first live allowlist rule of `kind` that `hits`.
+    fn rule_hit(
         &self,
         kind: SuppressionKind,
         hits: impl Fn(&AllowlistRule) -> bool,
-    ) -> Vec<usize> {
-        (0..self.rules.len())
-            .filter(|&index| {
-                !self.rules_expired[index]
-                    && self.rules[index].kind == kind
-                    && hits(&self.rules[index])
-            })
-            .collect()
+    ) -> Option<usize> {
+        (0..self.rules.len()).find(|&index| {
+            !self.rules_expired[index] && self.rules[index].kind == kind && hits(&self.rules[index])
+        })
     }
 
-    /// Record the hits, if either source produced one, as hiding the finding
+    /// Record the hit, if either source produced one, as hiding the finding
     /// `describe` builds.
-    ///
-    /// Every directive and every rule that hit is marked as matched: each of
-    /// them waives this finding, and an audit that called all but the first
-    /// `unmatched` would have its reader delete a waiver the finding still
-    /// rests on once the first one lapses or is removed. The finding is
-    /// reported once, under the first inline directive, or else the first rule.
     fn settle(
         &mut self,
-        inline: &[usize],
-        rules: &[usize],
+        inline: Option<usize>,
+        rule: Option<usize>,
         describe: impl FnOnce(String, SuppressionSource, String) -> SuppressedItem,
     ) -> bool {
-        for &index in inline {
+        let (reason, source, location) = if let Some(index) = inline {
             self.inline_matched[index] = true;
-        }
-        for &index in rules {
-            self.rules_matched[index] = true;
-        }
-        let (reason, source, location) = if let Some(&index) = inline.first() {
             let hit = &self.inline[index];
             (
-                bounded_reason(&hit.reason),
+                hit.reason.clone(),
                 SuppressionSource::Inline,
                 format!("{}:{}", hit.file_path, hit.line),
             )
-        } else if let Some(&index) = rules.first() {
+        } else if let Some(index) = rule {
+            self.rules_matched[index] = true;
             let hit = &self.rules[index];
             (
-                bounded_reason(&hit.reason),
+                hit.reason.clone(),
                 SuppressionSource::Allowlist,
                 hit.source_location.clone(),
             )
@@ -417,7 +386,7 @@ impl SuppressionMatcher {
     /// [`devmap_analyze::dead_row_identity`] gives the directive's target, not
     /// with a short name two methods in one file can share.
     pub fn check_dead(&mut self, row: &DeadSymbolReport) -> bool {
-        let inline = self.inline_hits(SuppressionKind::Dead, &row.file_path, |sup| {
+        let inline = self.inline_hit(SuppressionKind::Dead, &row.file_path, |sup| {
             sup.target_symbol.as_deref().is_none_or(|target| {
                 devmap_analyze::dead_row_identity(
                     target,
@@ -426,42 +395,50 @@ impl SuppressionMatcher {
                 ) == row.symbol_name
             })
         });
-        let rules = self.rule_hits(SuppressionKind::Dead, |rule| {
-            rule.path
-                .as_deref()
-                .is_none_or(|path| devmap_analyze::path_is_under(&row.file_path, path))
-                && rule
-                    .symbol
+        let rule = inline.is_none().then(|| {
+            self.rule_hit(SuppressionKind::Dead, |rule| {
+                rule.path
                     .as_deref()
-                    .is_none_or(|symbol| rule_symbol_matches(&row.symbol_name, symbol))
+                    .is_none_or(|path| devmap_analyze::path_is_under(&row.file_path, path))
+                    && rule
+                        .symbol
+                        .as_deref()
+                        .is_none_or(|symbol| rule_symbol_matches(&row.symbol_name, symbol))
+            })
         });
-        self.settle(&inline, &rules, |reason, source, location| SuppressedItem {
-            kind: SuppressionKind::Dead,
-            file_path: row.file_path.clone(),
-            symbol_name: Some(row.symbol_name.clone()),
-            signature: None,
-            reason,
-            source,
-            source_location: Some(location),
+        self.settle(inline, rule.flatten(), |reason, source, location| {
+            SuppressedItem {
+                kind: SuppressionKind::Dead,
+                file_path: row.file_path.clone(),
+                symbol_name: Some(row.symbol_name.clone()),
+                signature: None,
+                reason,
+                source,
+                source_location: Some(location),
+            }
         })
     }
 
     /// An unwired-file candidate.
     pub fn check_unwired(&mut self, file_path: &str) -> bool {
-        let inline = self.inline_hits(SuppressionKind::Unwired, file_path, |_| true);
-        let rules = self.rule_hits(SuppressionKind::Unwired, |rule| {
-            rule.path
-                .as_deref()
-                .is_some_and(|path| devmap_analyze::path_is_under(file_path, path))
+        let inline = self.inline_hit(SuppressionKind::Unwired, file_path, |_| true);
+        let rule = inline.is_none().then(|| {
+            self.rule_hit(SuppressionKind::Unwired, |rule| {
+                rule.path
+                    .as_deref()
+                    .is_some_and(|path| devmap_analyze::path_is_under(file_path, path))
+            })
         });
-        self.settle(&inline, &rules, |reason, source, location| SuppressedItem {
-            kind: SuppressionKind::Unwired,
-            file_path: file_path.to_string(),
-            symbol_name: None,
-            signature: None,
-            reason,
-            source,
-            source_location: Some(location),
+        self.settle(inline, rule.flatten(), |reason, source, location| {
+            SuppressedItem {
+                kind: SuppressionKind::Unwired,
+                file_path: file_path.to_string(),
+                symbol_name: None,
+                signature: None,
+                reason,
+                source,
+                source_location: Some(location),
+            }
         })
     }
 
@@ -469,96 +446,103 @@ impl SuppressionMatcher {
     /// rule names its signature or one of its members: saying one copy is
     /// intentional says the duplication is.
     pub fn check_clone(&mut self, group: &CloneGroup) -> bool {
-        // Every member's directive, not the first one found: each copy that
-        // says "intentional" is a waiver this group rests on.
-        let mut shown = None;
-        let mut inline = Vec::new();
-        for member in &group.members {
-            let hits = self.inline_hits(SuppressionKind::Clone, &member.file_path, |sup| {
+        let inline = group.members.iter().find_map(|member| {
+            self.inline_hit(SuppressionKind::Clone, &member.file_path, |sup| {
                 sup.target_symbol
                     .as_deref()
                     .is_none_or(|target| target == member.qualified_name)
-            });
-            if !hits.is_empty() && shown.is_none() {
-                shown = Some(member);
-            }
-            inline.extend(hits);
-        }
-        let rules = self.rule_hits(SuppressionKind::Clone, |rule| {
-            rule.signature.is_none_or(|sig| sig == group.signature)
-                && ((rule.path.is_none() && rule.symbol.is_none())
-                    || group.members.iter().any(|member| {
-                        rule.path.as_deref().is_none_or(|path| {
-                            devmap_analyze::path_is_under(&member.file_path, path)
-                        }) && rule.symbol.as_deref().is_none_or(|symbol| {
-                            member.symbol_name == symbol
-                                || rule_symbol_matches(&member.qualified_name, symbol)
-                        })
-                    }))
+            })
+            .map(|index| (index, member))
         });
-        let shown = shown.or(group.members.first());
+        let rule = inline.is_none().then(|| {
+            self.rule_hit(SuppressionKind::Clone, |rule| {
+                rule.signature.is_none_or(|sig| sig == group.signature)
+                    && ((rule.path.is_none() && rule.symbol.is_none())
+                        || group.members.iter().any(|member| {
+                            rule.path.as_deref().is_none_or(|path| {
+                                devmap_analyze::path_is_under(&member.file_path, path)
+                            }) && rule.symbol.as_deref().is_none_or(|symbol| {
+                                member.symbol_name == symbol
+                                    || rule_symbol_matches(&member.qualified_name, symbol)
+                            })
+                        }))
+            })
+        });
+        let shown = inline.map(|(_, member)| member).or(group.members.first());
         let file_path = shown.map(|m| m.file_path.clone()).unwrap_or_default();
         let symbol_name = shown.map(|m| m.symbol_name.clone());
         let signature = signature_text(group.signature);
-        self.settle(&inline, &rules, |reason, source, location| SuppressedItem {
-            kind: SuppressionKind::Clone,
-            file_path,
-            symbol_name,
-            signature: Some(signature),
-            reason,
-            source,
-            source_location: Some(location),
-        })
+        self.settle(
+            inline.map(|(index, _)| index),
+            rule.flatten(),
+            |reason, source, location| SuppressedItem {
+                kind: SuppressionKind::Clone,
+                file_path,
+                symbol_name,
+                signature: Some(signature),
+                reason,
+                source,
+                source_location: Some(location),
+            },
+        )
     }
 
     /// An oversized symbol.
     pub fn check_oversized_symbol(&mut self, symbol: &OversizedSymbol) -> bool {
-        let inline = self.inline_hits(SuppressionKind::Bloat, &symbol.file_path, |sup| {
+        let inline = self.inline_hit(SuppressionKind::Bloat, &symbol.file_path, |sup| {
             sup.target_symbol
                 .as_deref()
                 .is_none_or(|target| target == symbol.qualified_name)
         });
-        let rules = self.rule_hits(SuppressionKind::Bloat, |rule| {
-            rule.path
-                .as_deref()
-                .is_none_or(|path| devmap_analyze::path_is_under(&symbol.file_path, path))
-                && rule.symbol.as_deref().is_none_or(|wanted| {
-                    symbol.symbol_name == wanted
-                        || rule_symbol_matches(&symbol.qualified_name, wanted)
-                })
+        let rule = inline.is_none().then(|| {
+            self.rule_hit(SuppressionKind::Bloat, |rule| {
+                rule.path
+                    .as_deref()
+                    .is_none_or(|path| devmap_analyze::path_is_under(&symbol.file_path, path))
+                    && rule.symbol.as_deref().is_none_or(|wanted| {
+                        symbol.symbol_name == wanted
+                            || rule_symbol_matches(&symbol.qualified_name, wanted)
+                    })
+            })
         });
-        self.settle(&inline, &rules, |reason, source, location| SuppressedItem {
-            kind: SuppressionKind::Bloat,
-            file_path: symbol.file_path.clone(),
-            symbol_name: Some(symbol.symbol_name.clone()),
-            signature: None,
-            reason,
-            source,
-            source_location: Some(location),
+        self.settle(inline, rule.flatten(), |reason, source, location| {
+            SuppressedItem {
+                kind: SuppressionKind::Bloat,
+                file_path: symbol.file_path.clone(),
+                symbol_name: Some(symbol.symbol_name.clone()),
+                signature: None,
+                reason,
+                source,
+                source_location: Some(location),
+            }
         })
     }
 
     /// A god file. Only a file-scoped directive or a rule with no `symbol`
     /// speaks for a whole file.
     pub fn check_god_file(&mut self, file: &GodFile) -> bool {
-        let inline = self.inline_hits(SuppressionKind::Bloat, &file.file_path, |sup| {
+        let inline = self.inline_hit(SuppressionKind::Bloat, &file.file_path, |sup| {
             sup.target_symbol.is_none()
         });
-        let rules = self.rule_hits(SuppressionKind::Bloat, |rule| {
-            rule.symbol.is_none()
-                && rule
-                    .path
-                    .as_deref()
-                    .is_some_and(|path| devmap_analyze::path_is_under(&file.file_path, path))
+        let rule = inline.is_none().then(|| {
+            self.rule_hit(SuppressionKind::Bloat, |rule| {
+                rule.symbol.is_none()
+                    && rule
+                        .path
+                        .as_deref()
+                        .is_some_and(|path| devmap_analyze::path_is_under(&file.file_path, path))
+            })
         });
-        self.settle(&inline, &rules, |reason, source, location| SuppressedItem {
-            kind: SuppressionKind::Bloat,
-            file_path: file.file_path.clone(),
-            symbol_name: None,
-            signature: None,
-            reason,
-            source,
-            source_location: Some(location),
+        self.settle(inline, rule.flatten(), |reason, source, location| {
+            SuppressedItem {
+                kind: SuppressionKind::Bloat,
+                file_path: file.file_path.clone(),
+                symbol_name: None,
+                signature: None,
+                reason,
+                source,
+                source_location: Some(location),
+            }
         })
     }
 
@@ -599,7 +583,7 @@ impl SuppressionMatcher {
                     file_path: Some(sup.file_path.clone()),
                     symbol: sup.symbol_name.clone(),
                     signature: None,
-                    reason: bounded_reason(&sup.reason),
+                    reason: sup.reason.clone(),
                     expires: sup.expires.clone(),
                     source_location: Some(format!("{}:{}", sup.file_path, sup.line)),
                 });
@@ -619,7 +603,7 @@ impl SuppressionMatcher {
                     file_path: rule.path.clone(),
                     symbol: rule.symbol.clone(),
                     signature: rule.signature.map(signature_text),
-                    reason: bounded_reason(&rule.reason),
+                    reason: rule.reason.clone(),
                     expires: rule.expires.clone(),
                     source_location: Some(rule.source_location.clone()),
                 });
@@ -911,176 +895,6 @@ expires = "2020-01-01"
             .collect();
         assert_eq!(reasons, [StaleReason::Unmatched, StaleReason::Expired]);
         assert_eq!(full.unmatched_not_evaluated, None);
-    }
-
-    fn clone_member(file_path: &str, name: &str) -> devmap_analyze::CloneMember {
-        devmap_analyze::CloneMember {
-            repo: None,
-            file_path: file_path.to_string(),
-            symbol_name: name.to_string(),
-            qualified_name: format!("{file_path}::{name}"),
-            span_start: 0,
-            span_end: 10,
-            nodes: 64,
-            is_block: false,
-            block_kind: None,
-        }
-    }
-
-    fn unmatched(matcher: &SuppressionMatcher, kinds: &[SuppressionKind]) -> Vec<String> {
-        matcher
-            .stale_suppressions(kinds, true)
-            .into_iter()
-            .filter(|stale| stale.stale_reason == StaleReason::Unmatched)
-            .map(|stale| stale.source_location.unwrap_or_default())
-            .collect()
-    }
-
-    /// Every waiver that hits a finding is matched by it, not the first one
-    /// alone. The audit used to call the rest `unmatched`, and a reader who
-    /// deleted one on that word brought the finding back the day the first
-    /// waiver lapsed.
-    #[test]
-    fn every_waiver_that_hits_a_finding_is_matched_not_only_the_first() {
-        let rules = allowlist(
-            r#"
-[[suppressions]]
-kind = "dead"
-path = "src/a.rs"
-symbol = "kept"
-reason = "permanent: called through the plugin table"
-
-[[suppressions]]
-kind = "dead"
-path = "src"
-reason = "the whole tree, also permanent"
-
-[[suppressions]]
-kind = "dead"
-path = "src/a.rs"
-symbol = "nobody"
-reason = "matches nothing at all"
-"#,
-        );
-        let mut matcher = SuppressionMatcher::new_as_of(
-            vec![
-                // Expires soon; the permanent rules above outlive it.
-                inline(
-                    SuppressionKind::Dead,
-                    "src/a.rs",
-                    Some("kept"),
-                    Some("2026-12-31"),
-                ),
-                // File scope overlapping the symbol scope above.
-                inline(SuppressionKind::Dead, "src/a.rs", None, None),
-            ],
-            rules,
-            "2026-06-01",
-        );
-        assert!(matcher.check_dead(&dead("src/a.rs", "kept")));
-        assert_eq!(matcher.suppressed_count(), 1, "one finding, hidden once");
-        assert_eq!(matcher.suppressed.len(), 1);
-        assert_eq!(
-            matcher.suppressed[0].source,
-            SuppressionSource::Inline,
-            "the finding is reported under the first inline directive"
-        );
-        assert_eq!(
-            unmatched(&matcher, &[SuppressionKind::Dead]),
-            [".devmap/suppressions.toml#3"],
-            "only the rule that hit nothing"
-        );
-    }
-
-    #[test]
-    fn a_directive_on_each_clone_member_is_matched_by_the_group() {
-        let rules = allowlist(
-            r#"
-[[suppressions]]
-kind = "clone"
-signature = "0xabc"
-reason = "tracked by signature as well"
-
-[[suppressions]]
-kind = "clone"
-path = "src/other.rs"
-reason = "no member lives here"
-"#,
-        );
-        let second = InlineSuppression {
-            line: 40,
-            ..inline(SuppressionKind::Clone, "src/b.rs", Some("copy_b"), None)
-        };
-        let mut matcher = SuppressionMatcher::new_as_of(
-            vec![
-                inline(SuppressionKind::Clone, "src/a.rs", Some("copy_a"), None),
-                second,
-            ],
-            rules,
-            "2026-06-01",
-        );
-        let group = CloneGroup {
-            kind: devmap_analyze::CloneKind::Exact,
-            signature: 0xabc,
-            min_nodes: 64,
-            repo_count: 0,
-            members: vec![
-                clone_member("src/a.rs", "copy_a"),
-                clone_member("src/b.rs", "copy_b"),
-            ],
-            members_omitted: 0,
-            similarity: Some(1.0),
-            confidence: 1.0,
-            is_block: false,
-            delta_status: None,
-        };
-        assert!(matcher.check_clone(&group));
-        assert_eq!(matcher.suppressed_count(), 1);
-        assert_eq!(
-            matcher.suppressed[0].source_location.as_deref(),
-            Some("src/a.rs:5"),
-            "reported under the first member's directive"
-        );
-        assert_eq!(
-            unmatched(&matcher, &[SuppressionKind::Clone]),
-            [".devmap/suppressions.toml#2"],
-            "the second copy's directive and the signature rule both hit"
-        );
-    }
-
-    #[test]
-    fn a_long_reason_is_bounded_where_an_answer_repeats_it() {
-        let long = "é".repeat(SUPPRESSION_REASON_CAP * 40);
-        let lapsed = InlineSuppression {
-            reason: long.clone(),
-            ..inline(
-                SuppressionKind::Dead,
-                "src/a.rs",
-                Some("old"),
-                Some("2020-01-01"),
-            )
-        };
-        let live = InlineSuppression {
-            reason: long.clone(),
-            ..inline(SuppressionKind::Dead, "src/a.rs", Some("kept"), None)
-        };
-        let mut matcher = SuppressionMatcher::new_as_of(
-            vec![lapsed, live],
-            AllowlistConfig::default(),
-            "2026-06-01",
-        );
-        assert!(matcher.check_dead(&dead("src/a.rs", "kept")));
-        let listed = &matcher.suppressed[0].reason;
-        assert_eq!(listed.chars().count(), SUPPRESSION_REASON_CAP + 1);
-        assert!(listed.ends_with('\u{2026}'), "{listed}");
-        let stale = matcher.stale_suppressions(&[SuppressionKind::Dead], true);
-        assert_eq!(stale.len(), 1, "{stale:?}");
-        assert_eq!(stale[0].reason.chars().count(), SUPPRESSION_REASON_CAP + 1);
-        assert_eq!(bounded_reason("short and whole"), "short and whole");
-        assert_eq!(
-            bounded_reason(&"x".repeat(SUPPRESSION_REASON_CAP)).len(),
-            SUPPRESSION_REASON_CAP
-        );
     }
 
     #[test]

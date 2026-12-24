@@ -1795,16 +1795,9 @@ fn directive_site(
     while let Some(current) = node {
         let kind = current.kind();
         if kind.contains("comment") {
-            // The outermost comment node: a Rust `///` line is a `line_comment`
-            // holding a `doc_comment` that starts after the slashes, and read
-            // from the inner one the slashes are code before the comment.
-            let mut comment = current;
-            while let Some(parent) = comment.parent().filter(|p| p.kind().contains("comment")) {
-                comment = parent;
-            }
             return DirectiveSite::Comment {
-                start_byte: comment.start_byte(),
-                end_byte: comment.end_byte(),
+                start_byte: current.start_byte(),
+                end_byte: current.end_byte(),
             };
         }
         if kind.contains("string") || kind.contains("template") || kind.contains("heredoc") {
