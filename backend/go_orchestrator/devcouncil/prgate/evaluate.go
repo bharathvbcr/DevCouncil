@@ -66,8 +66,6 @@ func FixedGapMessage(gapType string) string {
 		return "Structural complexity, hotspot, or import cycle detected in changed files."
 	case "merge_tree_conflict":
 		return "3-way textual merge conflict detected against a sibling ref via git merge-tree."
-	case GapTypeExternalSAST:
-		return "External static analysis finding reported in a supplied SARIF file."
 	default:
 		return "Verification finding detected."
 	}
@@ -129,18 +127,6 @@ func FixedDegradedMessage(code string) string {
 		return "3-way git merge-tree check could not complete for one or more sibling refs."
 	case "merge_queue_plan_degraded":
 		return "DevMap merge-queue-plan degraded or could not verify; fall back to git merge-tree and FIFO ordering."
-	case DegradedSARIFUnreadable:
-		return "External SARIF input could not be read."
-	case DegradedSARIFTooLarge:
-		return "External SARIF input exceeded the size limit."
-	case DegradedSARIFParseFailed:
-		return "External SARIF input is not a valid SARIF document."
-	case DegradedSARIFUnsupportedVersion:
-		return "External SARIF input is not SARIF version 2.1.0."
-	case DegradedSARIFTooManyResults:
-		return "External SARIF input holds more results than the gate reads."
-	case DegradedSARIFRunIncomplete:
-		return "External SARIF input does not record a completed scan."
 	default:
 		return "Verification check degraded and could not run completely."
 	}
@@ -627,17 +613,6 @@ func Evaluate(in EvalInput) Report {
 			Message: FixedDegradedMessage("merge_queue_plan_degraded"),
 		})
 	}
-
-	sarifEval := evaluateSARIF(in.SARIFInputs, in.Range.ChangedFiles, mode)
-	for _, item := range sarifEval.Findings {
-		findings = append(findings, item)
-		if item.Blocking {
-			blockingCount++
-		} else {
-			advisoryCount++
-		}
-	}
-	degraded = append(degraded, sarifEval.Degraded...)
 	degraded = sortDegradedItems(degraded)
 
 	var notices []NoticeItem
@@ -721,7 +696,6 @@ func Evaluate(in EvalInput) Report {
 			})
 		}
 	}
-	notices = append(notices, sarifEval.Notices...)
 	notices = sortNoticeItems(notices)
 
 	gatesRun := append([]string(nil), in.Range.RigorApplied...)
@@ -748,9 +722,6 @@ func Evaluate(in EvalInput) Report {
 	}
 	if in.MergeQueuePlan != nil || in.MergeQueueErr != nil {
 		gatesRun = append(gatesRun, "devmap_merge_queue_plan")
-	}
-	if len(in.SARIFInputs) > 0 {
-		gatesRun = append(gatesRun, "external_sast")
 	}
 	sort.Strings(gatesRun)
 
@@ -847,7 +818,6 @@ func Evaluate(in EvalInput) Report {
 		breakingQ,
 		hasStructuralDiagnostics,
 		structEval,
-		sarifEval,
 	)
 
 	// Strict fail-closed outcome & exit-code mapping.
@@ -1103,7 +1073,6 @@ func buildPRGateChecks(
 	breakingQ *BreakingQualification,
 	hasStructuralDiagnostics bool,
 	structEval verify.StructuralEvalResult,
-	sarifEval sarifEvaluation,
 ) []CheckStatus {
 	byName := make(map[string]CheckStatus, len(in.Range.Checks)+7)
 	add := func(name, status, reason string) {
@@ -1249,12 +1218,6 @@ func buildPRGateChecks(
 		default:
 			add("merge_queue_plan", verify.CheckStatusPassed, "")
 		}
-	}
-
-	// 9. external_sast (opt-in when --sarif-input is provided)
-	if len(in.SARIFInputs) > 0 {
-		status, reason := sarifEval.checkStatus()
-		add("external_sast", status, reason)
 	}
 
 	out := make([]CheckStatus, 0, len(byName))

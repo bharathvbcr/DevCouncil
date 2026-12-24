@@ -125,9 +125,6 @@ type EvalInput struct {
 	// MergeQueueExternalScope documents the scope of external conflicts fed into
 	// MergeQueuePlan (e.g. "target_vs_siblings" for 1-by-N checks).
 	MergeQueueExternalScope string
-	// SARIFInputs holds the external SARIF 2.1.0 reports loaded for
-	// `--sarif-input`, including the error of each one that could not be used.
-	SARIFInputs []SARIFInputResult
 }
 
 // MergeTreeSiblingResult records the 3-way `git merge-tree` result against one sibling ref.
@@ -264,12 +261,8 @@ type BlastQualification struct {
 
 // FindingItem is one privacy-safe finding in the PR Gate report.
 type FindingItem struct {
-	ID      string `json:"id"`
-	GapType string `json:"gap_type"`
-	// Tool and RuleID name the external analyzer and its rule. They are set only
-	// on findings ingested from SARIF.
-	Tool             string `json:"tool,omitempty"`
-	RuleID           string `json:"rule_id,omitempty"`
+	ID               string `json:"id"`
+	GapType          string `json:"gap_type"`
 	Severity         string `json:"severity"`
 	Blocking         bool   `json:"blocking"`
 	HardSafety       bool   `json:"hard_safety"`

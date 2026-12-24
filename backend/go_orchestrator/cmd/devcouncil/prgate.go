@@ -47,7 +47,6 @@ func runPRGate(args []string) int {
                      [--precomputed-verify-json PATH]
                      [--format json|markdown|sarif|annotations]
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
-                     [--sarif-input PATH]...
                      [--annotations] [--build-index=true|false]
                      [--access-provenance=true|false]
                      [--strict-unattributed] [--full-suite-verified SHA]
@@ -91,7 +90,6 @@ Exit codes:
 		mergeTree                bool
 		mergeQueue               bool
 		siblingFlags             stringSliceFlag
-		sarifInputs              stringSliceFlag
 		coveragePath             string
 		enforceCoverage          bool
 		minCoverageRatio         float64
@@ -111,13 +109,6 @@ Exit codes:
 	fs.StringVar(&jsonOut, "json-out", "", "write devcouncil.pr_gate/v1 JSON report to PATH")
 	fs.StringVar(&markdownOut, "markdown-out", "", "write privacy-safe Markdown summary to PATH")
 	fs.StringVar(&sarifOut, "sarif-out", "", "write SARIF 2.1.0 report to PATH")
-	fs.Func("sarif-input", "ingest results from an external SARIF 2.1.0 report at PATH (repeatable; must be outside repository)", func(val string) error {
-		// An unset variable in a workflow must not silently drop the scan.
-		if strings.TrimSpace(val) == "" {
-			return errors.New("path is empty")
-		}
-		return sarifInputs.Set(val)
-	})
 	fs.BoolVar(&emitAnnotations, "annotations", false, "also print GitHub workflow annotations")
 	fs.BoolVar(&buildIndex, "build-index", true, "run devmap build before blast")
 	fs.BoolVar(&accessProvenance, "access-provenance", true, "run advisory DevMap access-provenance adapter for blast seeds")
@@ -214,14 +205,6 @@ Exit codes:
 				return prgate.ExitUsage
 			}
 		}
-		// A report committed by the pull request could stand in for a scan that
-		// never ran.
-		for _, p := range sarifInputs {
-			if err := ensurePathStrictlyOutsideRepo("--sarif-input", root, p); err != nil {
-				console.Errorf("pr-gate: %v\n", err)
-				return prgate.ExitUsage
-			}
-		}
 	}
 
 	_, exitCode := evaluateAndEmitPRGate(ctx, prGateEvalOptions{
@@ -249,7 +232,6 @@ Exit codes:
 		MergeTree:                mergeTree,
 		MergeQueue:               mergeQueue,
 		Siblings:                 []string(siblingFlags),
-		SARIFInputs:              []string(sarifInputs),
 		EnforceCoverage:          enforceCoverage,
 		MinCoverageRatio:         minCoverageRatio,
 	})

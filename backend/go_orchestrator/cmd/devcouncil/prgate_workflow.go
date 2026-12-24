@@ -68,9 +68,6 @@ type prGateEvalOptions struct {
 	MergeQueue bool
 	// Siblings lists optional sibling refs/SHAs for MergeTree and MergeQueue.
 	Siblings []string
-
-	// SARIFInputs lists external SARIF 2.1.0 report files to ingest.
-	SARIFInputs []string
 }
 
 func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.Report, int) {
@@ -189,7 +186,6 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		StrictUnattributed:       opts.StrictUnattributed,
 		FullSuiteVerifiedSHA:     opts.FullSuiteVerifiedSHA,
 		CheckCollisions:          opts.CheckCollisions,
-		SARIFInputs:              opts.SARIFInputs,
 		PrecomputedRange:         precomputedRange,
 		ExtraEval:                extraEval,
 	})
@@ -998,7 +994,7 @@ func isPathWithinRoot(root, candidate string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
 }
 
-func ensurePathStrictlyOutsideRepo(flagName, root, candidate string) error {
+func ensurePathStrictlyOutsideRepo(root, candidate string) error {
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
 		return fmt.Errorf("resolve repository root %q: %w", root, err)
@@ -1006,11 +1002,11 @@ func ensurePathStrictlyOutsideRepo(flagName, root, candidate string) error {
 	absRoot = filepath.Clean(absRoot)
 	absCand, err := filepath.Abs(candidate)
 	if err != nil {
-		return fmt.Errorf("resolve %s %q: %w", flagName, candidate, err)
+		return fmt.Errorf("resolve --precomputed-verify-json %q: %w", candidate, err)
 	}
 	absCand = filepath.Clean(absCand)
 	if isPathWithinRoot(absRoot, absCand) {
-		return fmt.Errorf("refusing %s %q inside repository under analysis", flagName, candidate)
+		return fmt.Errorf("refusing --precomputed-verify-json %q inside repository under analysis", candidate)
 	}
 	resolvedRoot, rootErr := filepath.EvalSymlinks(absRoot)
 	if rootErr != nil {
@@ -1019,12 +1015,12 @@ func ensurePathStrictlyOutsideRepo(flagName, root, candidate string) error {
 		resolvedRoot = filepath.Clean(resolvedRoot)
 	}
 	if isPathWithinRoot(resolvedRoot, absCand) {
-		return fmt.Errorf("refusing %s %q inside repository under analysis", flagName, candidate)
+		return fmt.Errorf("refusing --precomputed-verify-json %q inside repository under analysis", candidate)
 	}
 	if resolvedCand, candErr := filepath.EvalSymlinks(absCand); candErr == nil {
 		resolvedCand = filepath.Clean(resolvedCand)
 		if isPathWithinRoot(absRoot, resolvedCand) || isPathWithinRoot(resolvedRoot, resolvedCand) {
-			return fmt.Errorf("refusing %s %q inside repository under analysis", flagName, candidate)
+			return fmt.Errorf("refusing --precomputed-verify-json %q inside repository under analysis", candidate)
 		}
 	}
 	return nil
@@ -1042,14 +1038,14 @@ func loadPrecomputedVerifyHandoff(
 	if trimmed == "" {
 		return verify.RangeResult{}, errors.New("--precomputed-verify-json path is empty")
 	}
-	if err := ensurePathStrictlyOutsideRepo("--precomputed-verify-json", root, trimmed); err != nil {
+	if err := ensurePathStrictlyOutsideRepo(root, trimmed); err != nil {
 		return verify.RangeResult{}, err
 	}
 	resolvedPath, err := resolveRealPath(trimmed)
 	if err != nil {
 		return verify.RangeResult{}, fmt.Errorf("resolve --precomputed-verify-json %q: %w", rawPath, err)
 	}
-	if err := ensurePathStrictlyOutsideRepo("--precomputed-verify-json", root, resolvedPath); err != nil {
+	if err := ensurePathStrictlyOutsideRepo(root, resolvedPath); err != nil {
 		return verify.RangeResult{}, err
 	}
 	info, err := os.Stat(resolvedPath)
