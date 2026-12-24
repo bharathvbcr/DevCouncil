@@ -111,6 +111,23 @@ fn dependency_names_are_told_apart_from_the_packages_they_stand_for() {
     );
 }
 
+/// A refusal is stored, so it names the line that is not TOML and does not
+/// quote it.
+#[test]
+fn a_parse_refusal_does_not_quote_the_manifest() {
+    let source = "[package]\nname = \"x\"\ntoken = zebra-moon-417 oops\n";
+    for reason in [
+        parse_cargo_manifest("", source).unwrap_err(),
+        devmap_extract::pyproject::parse_pyproject_roots("", source).unwrap_err(),
+    ] {
+        assert!(
+            reason.contains("could not be parsed as TOML at line 3"),
+            "{reason}"
+        );
+        assert!(!reason.contains("zebra"), "{reason}");
+    }
+}
+
 /// A virtual workspace names no crate and is not an error; invalid TOML is.
 /// The two used to be one `None`.
 #[test]
