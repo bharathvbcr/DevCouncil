@@ -48,13 +48,22 @@ fn commit(store: &Store, extractions: &[Extraction]) {
         .unwrap();
 }
 
+/// A value with its type. rusqlite prints text as a list of its bytes, in which
+/// nothing a test looks for is ever found.
+fn cell(value: rusqlite::types::ValueRef<'_>) -> String {
+    match value.as_str() {
+        Ok(text) => format!("Text({text:?})"),
+        Err(_) => format!("{value:?}"),
+    }
+}
+
 fn rows(conn: &Connection, sql: &str) -> Vec<String> {
     let mut stmt = conn.prepare(sql).unwrap();
     let columns = stmt.column_count();
     let rows = stmt
         .query_map([], |row| {
             (0..columns)
-                .map(|at| Ok(format!("{:?}", row.get_ref(at)?)))
+                .map(|at| Ok(cell(row.get_ref(at)?)))
                 .collect::<Result<Vec<_>, _>>()
                 .map(|cells| cells.join("|"))
         })
@@ -128,7 +137,7 @@ fn a_v45_store_migrates_in_place_and_answers_as_it_did() {
     let store = Store::open(&db).unwrap();
     assert_eq!(moved_rows(&db), fresh);
     let conn = Connection::open(&db).unwrap();
-    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["Text([111, 107])"]);
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), [r#"Text("ok")"#]);
     assert!(rows(&conn, "PRAGMA foreign_key_check").is_empty());
 
     // It is a store the writer can go on with, and the next generation is the
@@ -203,7 +212,7 @@ fn assert_whole_then_upgrades(db: &Path, before: &[Vec<String>]) {
     assert_eq!(schema_version(db), CURRENT_SCHEMA_VERSION);
     assert_eq!(moved_rows(db), before);
     let conn = Connection::open(db).unwrap();
-    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["Text([111, 107])"]);
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), [r#"Text("ok")"#]);
 }
 
 #[test]
@@ -734,9 +743,6 @@ fn an_older_reader_finds_a_symbols_literals_without_a_scan() {
             .any(|step| step.contains("idx_literal_rows_owner")),
         "{plan:#?}"
     );
-    assert!(
-        !plan.iter().any(|step| step.contains("SCAN l")),
-        "{plan:#?}"
-    );
+    assert!(!plan.iter().any(|step| step.contains("SCAN")), "{plan:#?}");
     let _ = fs::remove_dir_all(&dir);
 }
