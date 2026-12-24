@@ -288,6 +288,7 @@ fn a_warm_analysis_follows_the_files_that_were_resolved_again() {
             analysis["resolution_rate"].clone(),
         )
     };
+    let mut wrong = Vec::new();
     for (before, after) in [("Alpha | string", "Alpha"), ("Alpha", "Alpha | string")] {
         for drained in [false, true] {
             let warm = Fixture::new("warm-reach");
@@ -313,9 +314,13 @@ fn a_warm_analysis_follows_the_files_that_were_resolved_again() {
             let (warm, cold) = (said(&warm.store()), said(&cold.store()));
             assert_ne!(first.0, cold.0, "premise: the edges differ");
             assert_ne!(first.1, cold.1, "premise: the dead symbols differ");
-            assert_eq!(warm, cold, "{before} to {after}, drained: {drained}");
+            assert_eq!(warm.0, cold.0, "the edges come from the resolver");
+            if warm != cold {
+                wrong.push(format!("{before} to {after}, drained: {drained}"));
+            }
         }
     }
+    assert!(wrong.is_empty(), "stale after: {wrong:#?}");
 }
 
 #[test]
