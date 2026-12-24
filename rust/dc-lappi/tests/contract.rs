@@ -443,6 +443,16 @@ fn golden_not_asked_and_held_out_path_vectors_match() {
     }
 }
 
+/// Held by the test that starts a process and by the one that needs a socket
+/// nobody listens on. Between its fork and its exec a child holds a copy of
+/// every descriptor, so a listener dropped in that moment still accepts, and
+/// the client sees a connection closed without a reply instead of a refusal.
+#[cfg(unix)]
+fn no_process_starts_beside_a_dropped_listener() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ALONE.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
 // The store needs Unix file modes and `/dev/urandom`; elsewhere every append
 // is refused, so the cap vectors have nothing to run against.
 #[cfg(unix)]
@@ -534,6 +544,7 @@ mod unix_store_tests {
     fn a_day_file_that_is_a_pipe_stops_recording_without_waiting() {
         let tmp = TempDir::new("day-pipe");
         let (dir, store) = held_store(&tmp);
+        let _alone = no_process_starts_beside_a_dropped_listener();
         let made = std::process::Command::new("mkfifo")
             .arg(dir.join("2026-10-06.jsonl"))
             .status()
@@ -667,15 +678,18 @@ mod unix_socket_tests {
         );
 
         // Stale socket
-        let stale = tmp.path().join("stale.sock");
-        let listener = UnixListener::bind(&stale).unwrap();
-        drop(listener);
-        assert_eq!(
-            ask(&stale, b"{}", Duration::from_millis(200)),
-            Outcome::Unavailable {
-                reason: UnavailableReason::ConnectRefused
-            }
-        );
+        {
+            let _alone = no_process_starts_beside_a_dropped_listener();
+            let stale = tmp.path().join("stale.sock");
+            let listener = UnixListener::bind(&stale).unwrap();
+            drop(listener);
+            assert_eq!(
+                ask(&stale, b"{}", Duration::from_millis(200)),
+                Outcome::Unavailable {
+                    reason: UnavailableReason::ConnectRefused
+                }
+            );
+        }
 
         // Overloaded accept-time reply without reading request
         let overloaded = tmp.path().join("overloaded.sock");
