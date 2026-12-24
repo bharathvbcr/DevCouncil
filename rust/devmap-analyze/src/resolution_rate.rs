@@ -18,7 +18,7 @@
 
 use devmap_extract::model::{EdgeKind, Extraction};
 use devmap_extract::wiring::is_vendored_path;
-use devmap_resolve::interned::{ResolutionView, UnresolvedClassRef, UnresolvedRef};
+use devmap_resolve::interned::{EdgeRef, ResolutionView, UnresolvedClassRef, UnresolvedRef};
 use devmap_resolve::model::{Resolution, ResolutionResult, UnresolvedClass};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -294,15 +294,60 @@ fn is_attribution(kind: EdgeKind) -> bool {
     )
 }
 
+/// The call one edge of a candidate fan-out belongs to; see [`fanout_site`].
+pub(crate) type FanoutSite<'a> = (
+    &'a str,
+    &'a str,
+    EdgeKind,
+    &'a str,
+    &'a str,
+    Option<&'a (String, String)>,
+    usize,
+);
+
+/// Which ambiguous site `edge` fans out from; `None` when the edge names one
+/// target and so is its own site.
+///
+/// Read from the edge's content. The candidates of one site share a single
+/// `Arc<Resolution>` when the resolver emits them, but not once they have been
+/// through the store, so the address counted one call as many after a reload.
+pub(crate) fn fanout_site<'a>(edge: &EdgeRef<'a>) -> Option<FanoutSite<'a>> {
+    let (via, name, candidates) = match edge.resolution? {
+        Resolution::AmbiguousGlobal { candidates, .. } => ("", "", candidates),
+        Resolution::LanguageServerDispatch {
+            candidates,
+            server,
+            server_version,
+        }
+        | Resolution::ScipDispatch {
+            candidates,
+            indexer: server,
+            indexer_version: server_version,
+        } => (server.as_str(), server_version.as_str(), candidates),
+        Resolution::Dispatch {
+            candidates,
+            via_file,
+            via_symbol,
+        } => (via_file.as_str(), via_symbol.as_str(), candidates),
+        _ => return None,
+    };
+    Some((
+        edge.source_file,
+        edge.source_symbol,
+        edge.edge_kind,
+        via,
+        name,
+        candidates.first(),
+        candidates.len(),
+    ))
+}
+
 /// Count *sites*, not edges.
 ///
-/// One ambiguous call with N candidates fans out into N edges that share a
-/// single `Arc<Resolution>` — the crate says so where it declares the field.
-/// Counting those N as N resolutions would make a repository look better
-/// resolved the more ambiguity it has, which inverts the number's meaning: an
-/// ambiguity is a partial failure, not N successes. Deduplicating on the shared
-/// allocation's address is exact for this, because the fan-out is the only
-/// thing that shares one.
+/// One ambiguous call with N candidates fans out into N edges. Counting those N
+/// as N resolutions would make a repository look better resolved the more
+/// ambiguity it has, which inverts the number's meaning: an ambiguity is a
+/// partial failure, not N successes. [`fanout_site`] says which edges are one.
 ///
 /// A non-ambiguous edge is its own site and is counted directly.
 fn resolved_sites_by_language<'a, R: ResolutionView>(
@@ -312,7 +357,7 @@ fn resolved_sites_by_language<'a, R: ResolutionView>(
     let mut total = 0usize;
     let mut vendored = 0usize;
     let mut by_language: BTreeMap<String, usize> = BTreeMap::new();
-    let mut seen_fanouts: HashSet<*const Resolution> = HashSet::new();
+    let mut seen_fanouts: HashSet<FanoutSite<'_>> = HashSet::new();
 
     for edge in resolution.edges_iter() {
         if !is_attribution(edge.edge_kind) {
@@ -325,16 +370,9 @@ fn resolved_sites_by_language<'a, R: ResolutionView>(
                 // counting it here as well would double it.
                 continue;
             }
-            if matches!(
-                *resolution,
-                Resolution::AmbiguousGlobal { .. }
-                    | Resolution::LanguageServerDispatch { .. }
-                    | Resolution::ScipDispatch { .. }
-                    | Resolution::Dispatch { .. }
-            ) && !seen_fanouts.insert(std::ptr::from_ref(resolution))
-            {
-                continue;
-            }
+        }
+        if fanout_site(&edge).is_some_and(|site| !seen_fanouts.insert(site)) {
+            continue;
         }
         total += 1;
         if is_vendored_path(edge.source_file) {
@@ -657,5 +695,54 @@ mod tests {
         let d_norm = tax.d_norm(10).expect("calculated d_norm");
         assert!((d_norm - (2.0 / 14.0)).abs() < 1e-6);
         assert_eq!(tax.d_norm_permille(10), Some(142));
+    }
+
+    /// Edges reloaded from the store no longer share one allocation per site.
+    #[test]
+    fn a_fan_out_is_one_site_whether_or_not_its_edges_share_an_allocation() {
+        use devmap_resolve::model::ResolvedEdge;
+        use std::sync::Arc;
+        let dispatch = || Resolution::Dispatch {
+            candidates: vec![
+                ("a.go".to_string(), "A.Run".to_string()),
+                ("b.go".to_string(), "B.Run".to_string()),
+            ]
+            .into(),
+            via_file: "i.go".to_string(),
+            via_symbol: "Runner.Run".to_string(),
+        };
+        let edge = |caller: &str, file: &str, symbol: &str, resolution: Arc<Resolution>| {
+            ResolvedEdge::resolved(
+                "m.go".to_string(),
+                file.to_string(),
+                caller.to_string(),
+                symbol.to_string(),
+                EdgeKind::Calls,
+                resolution,
+                None,
+            )
+        };
+        let rate = |edges| {
+            let resolution = ResolutionResult {
+                edges,
+                unresolved: Vec::new(),
+                receiver_types: BTreeMap::new(),
+                reexport_chains: BTreeMap::new(),
+            };
+            resolution_rate(&[], &resolution).resolved_sites
+        };
+        let one = Arc::new(dispatch());
+        let shared = vec![
+            edge("main", "a.go", "A.Run", Arc::clone(&one)),
+            edge("main", "b.go", "B.Run", one),
+        ];
+        let mut reloaded = vec![
+            edge("main", "a.go", "A.Run", Arc::new(dispatch())),
+            edge("main", "b.go", "B.Run", Arc::new(dispatch())),
+        ];
+        assert_eq!(rate(shared), 1);
+        assert_eq!(rate(reloaded.clone()), 1);
+        reloaded.push(edge("other", "a.go", "A.Run", Arc::new(dispatch())));
+        assert_eq!(rate(reloaded), 2, "a second caller is a second site");
     }
 }
