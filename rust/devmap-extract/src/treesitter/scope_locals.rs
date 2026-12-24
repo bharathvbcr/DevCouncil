@@ -9,8 +9,12 @@ pub(super) fn scope_locals_len() -> usize {
 }
 
 pub(crate) fn is_callable_node(node: Node) -> bool {
+    node.is_callable()
+}
+
+pub(crate) fn is_callable_kind(kind: &str) -> bool {
     matches!(
-        node.kind(),
+        kind,
         "function_definition"
             | "function_declaration"
             | "method_definition"
@@ -815,7 +819,7 @@ pub(super) fn collect_site_bindings<'tree>(
     calls: &[ExtractedCall],
     references: &[ExtractedReference],
     imports: &[ExtractedImport],
-    site_nodes: &HashMap<(usize, usize), Node<'tree>, crate::parent_index::NodeIdBuildHasher>,
+    site_nodes: &HashMap<(usize, usize), Node<'tree>, crate::syntax::NodeIdBuildHasher>,
 ) -> Vec<LocalBinding> {
     let fixtures = python_fixture_names(root, source, imports);
     let mut declared_types = binding_declared_types(references);
@@ -828,7 +832,7 @@ pub(super) fn collect_site_bindings<'tree>(
         filter_kotlin_compound_initializers(root, source, &mut initializers);
     }
     let mut sites = BTreeSet::new();
-    let mut parameters: HashMap<usize, BTreeSet<String>> = HashMap::new();
+    let mut parameters: HashMap<u64, BTreeSet<String>> = HashMap::new();
     // Rust only; built lazily per block, so it costs nothing elsewhere.
     let mut binders = crate::rustlocal::Binders::new(source);
     // JS/TS/TSX only; built lazily per block to avoid O(N^2) scans on large blocks.
@@ -1344,6 +1348,7 @@ pub(super) fn binding_initializers(
 ) -> HashMap<String, Vec<(usize, String)>> {
     // (start, end of the expression it begins, shape) per bound name.
     let mut candidates: HashMap<String, Vec<(usize, usize, String)>> = HashMap::new();
+    let calls = CallIndex::new(calls);
     for reference in references {
         let Some(bound) = reference.assigned_to.as_ref() else {
             continue;
@@ -1351,22 +1356,13 @@ pub(super) fn binding_initializers(
         if bound.is_empty() {
             continue;
         }
-        let Some(shape) = reference.initializer_shape(calls) else {
+        let Some(shape) = reference.initializer_shape(&calls) else {
             continue;
         };
         if is_transparent_svelte_rune_shape(&shape) {
             continue;
         }
-        let extent_end = calls
-            .iter()
-            .filter(|call| {
-                call.callee_name == reference.name
-                    && call.span.start_byte <= reference.span.start_byte
-                    && call.span.end_byte >= reference.span.end_byte
-            })
-            .map(|call| call.span.end_byte)
-            .min()
-            .unwrap_or(reference.span.end_byte);
+        let extent_end = calls.end_of(reference).unwrap_or(reference.span.end_byte);
         candidates.entry(bound.clone()).or_default().push((
             reference.span.start_byte,
             extent_end,
@@ -1375,23 +1371,27 @@ pub(super) fn binding_initializers(
     }
     candidates
         .into_iter()
-        .map(|(name, found)| {
-            let mut outermost: Vec<(usize, String)> = found
-                .iter()
-                .filter(|(start, end, _)| {
-                    !found.iter().any(|(other_start, other_end, _)| {
-                        // An argument of another candidate's call.
-                        (other_start < start && start < other_end)
-                            // The outer link of a chain rooted at another
-                            // candidate: `PipeDrain::new(r).expect(..)` starts
-                            // where `PipeDrain::new` starts and contains it.
-                            // The value is typed by the root, and the outer
-                            // link's shape names a method of an expression.
-                            || (other_start == start && other_end < end)
-                    })
-                })
-                .map(|(start, _, shape)| (*start, shape.clone()))
-                .collect();
+        .map(|(name, mut found)| {
+            found.sort_by_key(|&(start, end, _)| (start, end));
+            let mut outermost: Vec<(usize, String)> = Vec::new();
+            // Where the last of the candidates starting earlier ends.
+            let mut reach = 0;
+            for together in found.chunk_by(|left, right| left.0 == right.0) {
+                let (start, shortest, _) = together[0];
+                // Otherwise an argument of another candidate's call.
+                if reach <= start {
+                    // The outer link of a chain rooted at another candidate:
+                    // `PipeDrain::new(r).expect(..)` starts where
+                    // `PipeDrain::new` starts and contains it. The value is
+                    // typed by the root, and the outer link's shape names a
+                    // method of an expression.
+                    let roots = together.iter().take_while(|(_, end, _)| *end == shortest);
+                    outermost.extend(roots.map(|(_, _, shape)| (start, shape.clone())));
+                }
+                reach = together
+                    .iter()
+                    .fold(reach, |reach, found| reach.max(found.1));
+            }
             outermost.sort();
             outermost.dedup();
             (name, outermost)
@@ -1418,27 +1418,24 @@ pub(super) fn collapse_initializers_to_statements(
         // earliest; a candidate whose statement the tree cannot name stands
         // alone.
         let mut current: Option<usize> = None;
-        assignments.retain(|(start, _)| {
-            let statement = statement_start(root, *start);
+        assignments.retain_mut(|(start, shape)| {
+            let first = root.descendant_for_byte_range(*start, *start);
+            let statement = first.map(|first| statement_of(root, first).start_byte());
             let repeats = statement.is_some() && statement == current;
             current = statement;
-            !repeats
-        });
-        for (start, shape) in assignments.iter_mut() {
-            if !shape.starts_with("await ") && initializer_is_awaited(root, *start) {
+            if !repeats && !shape.starts_with("await ") && first.is_some_and(initializer_is_awaited)
+            {
                 *shape = format!("await {shape}");
             }
-        }
+            !repeats
+        });
     }
 }
 
-/// Whether the initializer reference starting at `start` is the directly
+/// Whether the initializer reference `node` starts is the directly
 /// awaited expression of a `variable_declarator` or `assignment_expression`
 /// (`const s = await loadSvc()`, `this.s = await loadSvc()`).
-fn initializer_is_awaited(root: Node, start: usize) -> bool {
-    let Some(mut node) = root.descendant_for_byte_range(start, start) else {
-        return false;
-    };
+fn initializer_is_awaited(mut node: Node) -> bool {
     for _ in 0..12 {
         let Some(parent) = bounded_parent(node) else {
             return false;
@@ -1633,15 +1630,15 @@ fn kotlin_rhs_is_direct_initializer(rhs: Node, source: &str, local_fns: &BTreeSe
     false
 }
 
-/// Start byte of the statement holding the byte at `start`: the highest
-/// ancestor below a block, a callable, or the file.
-pub(super) fn statement_start(root: Node, start: usize) -> Option<usize> {
-    statement_node(root, start).map(|statement| statement.start_byte())
+/// The statement holding the byte at `start`. See [`statement_of`].
+pub(super) fn statement_node(root: Node, start: usize) -> Option<Node> {
+    let first = root.descendant_for_byte_range(start, start)?;
+    Some(statement_of(root, first))
 }
 
-/// The statement holding the byte at `start`, as [`statement_start`] finds it.
-pub(super) fn statement_node(root: Node, start: usize) -> Option<Node> {
-    let mut node = root.descendant_for_byte_range(start, start)?;
+/// The statement holding `node`: its highest ancestor below a block, a
+/// callable, or the file.
+fn statement_of<'tree>(root: Node<'tree>, mut node: Node<'tree>) -> Node<'tree> {
     while let Some(parent) = bounded_parent(node) {
         if parent.id() == root.id()
             || is_callable_node(parent)
@@ -1658,11 +1655,11 @@ pub(super) fn statement_node(root: Node, start: usize) -> Option<Node> {
                     | "declaration_list"
             )
         {
-            return Some(node);
+            return node;
         }
         node = parent;
     }
-    Some(node)
+    node
 }
 
 /// Whether a use inside the statement that assigns `name` at `start` reads the
@@ -1743,17 +1740,16 @@ pub(super) fn initializer_at(
 ) -> Option<String> {
     let assignments = initializers.get(name)?;
     let use_start = use_node.start_byte();
+    // In source order, as [`binding_initializers`] leaves them.
+    let before = &assignments[..assignments.partition_point(|(start, _)| *start < use_start)];
     let mut region = bounded_parent(use_node);
     while let Some(node) = region {
         let is_scope = node.id() == scope.id();
         if is_scope || is_callable_node(node) || node.kind() == "func_literal" {
             let mut seen: Option<&str> = None;
             let mut settled = false;
-            for (start, shape) in assignments
-                .iter()
-                .rev()
-                .filter(|(start, _)| *start >= node.start_byte() && *start < use_start)
-            {
+            let inside = before.iter().rev();
+            for (start, shape) in inside.take_while(|(start, _)| *start >= node.start_byte()) {
                 if reassigns_from_itself(shape, name)
                     || use_reads_the_earlier_binding(node, *start, use_node)
                 {
@@ -4191,7 +4187,7 @@ fn js_pattern_binds_name(pattern: Node, source: &str, name: &str) -> bool {
 /// in source order so repeated lookups across thousands of sites stay linear.
 #[derive(Default)]
 struct JsBlockIndex<'tree> {
-    blocks: HashMap<usize, HashMap<String, Vec<(usize, Node<'tree>)>>>,
+    blocks: HashMap<u64, HashMap<String, Vec<(usize, Node<'tree>)>>>,
 }
 
 impl<'tree> JsBlockIndex<'tree> {
@@ -5075,7 +5071,7 @@ pub(super) fn stamp_js_dom_receiver_types<'tree>(
     root: Node<'tree>,
     source: &str,
     imports: &[ExtractedImport],
-    site_nodes: &HashMap<(usize, usize), Node<'tree>, crate::parent_index::NodeIdBuildHasher>,
+    site_nodes: &HashMap<(usize, usize), Node<'tree>, crate::syntax::NodeIdBuildHasher>,
     calls: &mut [ExtractedCall],
 ) {
     if !js_source_may_have_dom_roots(source) {

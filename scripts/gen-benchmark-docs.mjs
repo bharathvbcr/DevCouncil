@@ -1072,10 +1072,17 @@ function summarize1119InstructionRatios(run1119) {
   };
 }
 
+/**
+ * The newest session that the summary blocks may call a noise-gated,
+ * SCIP-verified six-tool run. A refresh by `refresh-parity-matrix.mjs` times
+ * the same tools, but in two rounds without a noise floor, and it may lack a
+ * stage that a peer did not finish. It feeds the parity matrix only.
+ */
 function findLatestSixToolRun(runs) {
   return runs.find(
     (r) =>
       r.run_id !== "20260914-v0.2.2" &&
+      !r.run_id.endsWith("-parity-refresh") &&
       !isPreGateCompetitionRun(r.run_id, r.run_date) &&
       r.tools &&
       r.tools.devmap &&

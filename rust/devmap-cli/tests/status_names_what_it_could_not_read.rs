@@ -259,7 +259,7 @@ fn status_counts_stored_edges_whose_confidence_contradicts_their_evidence() {
         // is all of them — a closed row belongs to a generation status is not
         // reporting on.
         conn.execute(
-            "UPDATE edge_rows SET confidence = 0.2
+            "UPDATE edge_facts SET confidence = 0.2
              WHERE valid_to IS NULL
                AND edge_kind = 'Calls'
                AND resolution IN ('ImportScoped', 'SameFile', 'UniqueGlobal', 'ReceiverType')",

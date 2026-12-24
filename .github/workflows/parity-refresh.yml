@@ -107,6 +107,18 @@ jobs:
             --max-load "${REFRESH_MAX_LOAD}" \
             --date "${RUN_DATE}"
 
+      # Half an hour of measuring is not lost with the runner when a later step
+      # fails, and the raw rows say why a peer has no value.
+      - name: Keep the measured run
+        if: ${{ always() && env.RUN_ID != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ env.RUN_ID }}
+          path: |
+            benchmarks/results/competition/${{ env.RUN_ID }}
+            docs/parity
+          if-no-files-found: error
+
       - name: Validate refreshed parity matrix and docs-drift gates
         shell: bash
         run: |

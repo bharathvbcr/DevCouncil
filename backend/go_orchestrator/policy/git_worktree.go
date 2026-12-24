@@ -19,14 +19,21 @@ import (
 const (
 	maxGitMetadataBytes      = 4096
 	maxRelocationClimbDepth  = 4
-	worktreeRepairTimeout    = 10 * time.Second
 	minRelativePathsGitMajor = 2
 	minRelativePathsGitMinor = 48
 )
 
+// worktreeRepairTimeout bounds one repair of a relocated worktree, and
+// gitVersionTimeout the question which git it is.
 var (
-	gitRelativePathsOnce sync.Once
-	gitRelativePathsOK   bool
+	worktreeRepairTimeout = 10 * time.Second
+	gitVersionTimeout     = 5 * time.Second
+)
+
+var (
+	gitRelativePathsMu    sync.Mutex
+	gitRelativePathsKnown bool
+	gitRelativePathsOK    bool
 )
 
 func parseGitVersion(line string) (major, minor, patch int, ok bool) {
@@ -66,22 +73,26 @@ func versionSupportsRelativeWorktreePaths(major, minor int) bool {
 	return major > minRelativePathsGitMajor || (major == minRelativePathsGitMajor && minor >= minRelativePathsGitMinor)
 }
 
+// gitSupportsRelativeWorktreePaths asks git for its version once. No answer
+// means no, for this call only: the next one asks again.
 func gitSupportsRelativeWorktreePaths() bool {
-	gitRelativePathsOnce.Do(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "git", "--version")
-		proc.ConfigureGroup(cmd)
-		out := &proc.CappedBuffer{Limit: maxGitMetadataBytes}
-		cmd.Stdout = out
-		if err, timedOut := proc.RunBounded(ctx, cmd.Run); err != nil || timedOut || out.Overflowed() {
-			return
-		}
-		maj, min, _, ok := parseGitVersion(string(out.Bytes()))
-		if ok && versionSupportsRelativeWorktreePaths(maj, min) {
-			gitRelativePathsOK = true
-		}
-	})
+	gitRelativePathsMu.Lock()
+	defer gitRelativePathsMu.Unlock()
+	if gitRelativePathsKnown {
+		return gitRelativePathsOK
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), gitVersionTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "--version")
+	proc.ConfigureGroup(cmd)
+	out := &proc.CappedBuffer{Limit: maxGitMetadataBytes}
+	cmd.Stdout = out
+	if err, timedOut := proc.RunBounded(ctx, cmd.Run); err != nil || timedOut || out.Overflowed() {
+		return false
+	}
+	maj, min, _, ok := parseGitVersion(out.String())
+	gitRelativePathsKnown = ok
+	gitRelativePathsOK = ok && versionSupportsRelativeWorktreePaths(maj, min)
 	return gitRelativePathsOK
 }
 
@@ -172,7 +183,7 @@ func readWorktreeIdentity(dir string, allowRepair bool) (gitWorktreeIdentity, os
 		if !ok {
 			return gitWorktreeIdentity{}, nil, false
 		}
-		targetRaw, hasPrefix := strings.CutPrefix(raw, "gitdir: ")
+		targetRaw, hasPrefix := gitFilePointer(raw)
 		if !hasPrefix {
 			return gitWorktreeIdentity{}, nil, false
 		}
@@ -411,7 +422,7 @@ func tryRepairRelocatedWorktree(candPath, knownCommonDir string) bool {
 	if !ok {
 		return false
 	}
-	targetRaw, hasPrefix := strings.CutPrefix(raw, "gitdir: ")
+	targetRaw, hasPrefix := gitFilePointer(raw)
 	if !hasPrefix {
 		return false
 	}
@@ -467,10 +478,8 @@ func tryRepairRelocatedWorktree(candPath, knownCommonDir string) bool {
 		"GIT_CONFIG_GLOBAL="+emptyCfg,
 		"GIT_TERMINAL_PROMPT=0",
 	)
-	if err, timedOut := proc.RunBounded(ctx, cmd.Run); err != nil || timedOut {
-		return false
-	}
-	return true
+	err, timedOut := proc.RunBounded(ctx, cmd.Run)
+	return err == nil && !timedOut
 }
 
 // isRegisteredMember enforces bidirectional verification between the common Git
@@ -500,6 +509,18 @@ func isRegisteredMember(id gitWorktreeIdentity, dotInfo os.FileInfo) bool {
 		return false
 	}
 	return holder == id.checkout
+}
+
+// gitFilePointer is what raw, the text of a `.git` file, names. A `.git` file that
+// ends in "." or ".." names no worktree; git writes none.
+func gitFilePointer(raw string) (string, bool) {
+	named, ok := strings.CutPrefix(raw, "gitdir: ")
+	if !ok {
+		return "", false
+	}
+	written := strings.TrimRight(normalizeSlashes(strings.TrimRight(named, "\r\n")), "/")
+	last := written[strings.LastIndex(written, "/")+1:]
+	return named, last != "." && last != ".."
 }
 
 func resolveMetadataTarget(base, raw string) (string, bool) {

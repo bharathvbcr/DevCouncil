@@ -1,6 +1,6 @@
 {
   "schema_version": 4,
-  "updated_date": "2026-12-21",
+  "updated_date": "2026-12-24",
   "tools": [
     {
       "id": "devmap",
@@ -144,34 +144,34 @@
       "tool_id": "devmap",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "1.96 s cold (n=1), 0.40 s 1-file edit (min of 6 rounds) on devcouncil_scripts (schema 45, 73 files)",
+      "summary": "24.64 s cold (min of 5), 5.41 s 1-file edit (min of 10) on DevCouncil (schema 47, 4,955 files); slower there than CodeGraph's 0.74 s edit (min of 2, same run). The peer cells come from another run on devcouncil_scripts (73 files), where DevMap with the previous store layout took 1.96 s cold and 405.9 ms per edit",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-24",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261224-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261224-parity-refresh/summary.json"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "56.8 ms CLI symbol search median on devcouncil_scripts (schema 45; min 55.4, max 58.4 ms, 6 samples)",
+      "summary": "65.1 ms CLI symbol search median on DevCouncil (schema 47; min 60.9, max 68.0 ms, 20 samples). The peer cells come from another run on devcouncil_scripts, where DevMap with the previous store layout took 56.8 ms",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-24",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261224-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261224-parity-refresh/summary.json"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "store_size",
       "status": "verified",
-      "summary": "18 MiB SQLite store on devcouncil_scripts (schema 45)",
+      "summary": "444 MiB SQLite store on DevCouncil (schema 47, 4,955 files); larger there than CodeGraph's 324 MiB and Graphify's 213 MiB (same run). The peer cells come from another run on devcouncil_scripts (73 files), where DevMap with the previous store layout took 18 MiB",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-24",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261224-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261224-parity-refresh/summary.json"
     },
     {
       "tool_id": "devmap",
@@ -187,12 +187,12 @@
       "tool_id": "devmap",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Single native devmap binary; 52 MiB cold peak RSS on an 846-file fixture (schema 45), rising with repository size",
+      "summary": "Single native devmap binary; 1,754 MiB cold peak RSS on DevCouncil (schema 47, 4,955 files), rising with repository size: the previous store layout took 52 MiB on an 846-file fixture",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-24",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
+      "source_ref": "benchmarks/results/competition/20261224-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261224-parity-refresh/summary.json"
     },
     {
       "tool_id": "devmap",
