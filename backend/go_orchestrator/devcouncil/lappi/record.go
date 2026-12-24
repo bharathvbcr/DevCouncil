@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -80,11 +81,15 @@ type Writer struct {
 	logOnce sync.Once
 }
 
-// NewWriter returns a writer for root/devcouncil. root must be absolute and
-// carry a held-out segment; anything else is refused before a byte is written.
+// NewWriter returns a writer for root/devcouncil. root must be absolute, carry a
+// held-out segment and have no `..`, which could lead back out of that segment;
+// anything else is refused before a byte is written.
 func NewWriter(root string, logTo io.Writer) (*Writer, error) {
 	if !filepath.IsAbs(root) {
 		return nil, fmt.Errorf("lappi: caller-record root %q is not absolute", root)
+	}
+	if slices.Contains(strings.Split(filepath.ToSlash(root), "/"), "..") {
+		return nil, fmt.Errorf("lappi: caller-record root %q has a `..` in it", root)
 	}
 	if !hasHeldOutSegment(root) {
 		return nil, fmt.Errorf("lappi: caller-record root %q has no held-out segment %v", root, heldOutMarkers)
