@@ -437,8 +437,14 @@ redacted afterwards.
 - **DevMap.** `dc_glob::secret_paths` carries the same list (a test fails
   when it drifts from the Go one). Extraction withholds a secret file's
   literal values, docstrings and string-made references before they reach
-  the cache or the store, and any literal shaped like a `dc_redact`
-  credential is stored redacted wherever it appears. Each generation write
+  the cache or the store, and any text shaped like a `dc_redact` credential is
+  stored redacted wherever it appears. `devmap_extract::secret` decides this
+  for every text of an extraction, at any depth: what isn't listed there as a
+  name or a path keeps only what stands outside string literals and comments,
+  and in a language whose quotes the module doesn't know, only a single word.
+  Names stay in a secret file, because they are what the index is for: symbols,
+  object keys, import, route and asset paths, headings and labels. An ordinary
+  string in an ordinary file stays too. Each generation write
   scrubs `generation_literals` and `file_payloads` rows for secret paths, so
   a store written before this is cleaned on its next build. `literals`,
   `search`, `ask` (with `--evidence`), `explore` and `skeleton` mark such

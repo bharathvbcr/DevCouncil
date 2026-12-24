@@ -1369,17 +1369,21 @@ impl Resolver {
 
     /// Whether `ext` spells a type `type_name` by path anywhere.
     fn rust_file_qualifies_type(ext: &Extraction, type_name: &str) -> bool {
-        ext.references
+        let written: BTreeSet<(usize, usize)> = ext
+            .references
             .iter()
             .filter(|written| written.kind == ReferenceKind::Type && written.name == type_name)
-            .any(|written| {
-                ext.references.iter().any(|qualifier| {
-                    qualifier.kind == ReferenceKind::TypeQualifier
-                        && ((qualifier.span.start_byte, qualifier.span.end_byte)
-                            == (written.span.start_byte, written.span.end_byte)
-                            || qualifier.span.end_byte + 2 == written.span.start_byte)
-                })
-            })
+            .map(|written| (written.span.start_byte, written.span.end_byte))
+            .collect();
+        if written.is_empty() {
+            return false;
+        }
+        let starts: BTreeSet<usize> = written.iter().map(|&(start, _)| start).collect();
+        ext.references.iter().any(|qualifier| {
+            qualifier.kind == ReferenceKind::TypeQualifier
+                && (written.contains(&(qualifier.span.start_byte, qualifier.span.end_byte))
+                    || starts.contains(&(qualifier.span.end_byte + 2)))
+        })
     }
 
     /// Extract the written Rust type path (bare like `Client` or qualified like

@@ -1,7 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use devmap_analyze::AnalysisSummary;
@@ -22,22 +21,11 @@ struct TestDir(PathBuf);
 
 impl TestDir {
     fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("devmap-{prefix}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
+        Self(crate::testdir::create(&format!("access-{prefix}")))
     }
 
     fn path(&self) -> &Path {
         &self.0
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -92,7 +80,7 @@ fn schema_constants_remain_unchanged() {
     // store schema; the pins track the numbers this tree carries.
     assert_eq!(CURRENT_SCHEMA_VERSION, 47);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "154");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "155");
 }
 
 #[test]

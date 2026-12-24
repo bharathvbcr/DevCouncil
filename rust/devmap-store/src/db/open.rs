@@ -424,6 +424,24 @@ impl Store {
             .store(scoped, std::sync::atomic::Ordering::Release);
     }
 
+    /// Whether the open per-file digests count exactly the live edge and
+    /// unresolved rows. A write scoped to the files a build re-resolved carries
+    /// every other row on that count, and refuses without it.
+    pub fn digests_account_for_live_rows(&self) -> Result<bool> {
+        let conn = super::lock_conn(&self.conn)?;
+        conn.query_row(
+            "SELECT edges = (SELECT COUNT(*) FROM edge_facts)
+                          - (SELECT COUNT(*) FROM edge_facts WHERE valid_to IS NOT NULL)
+                AND unresolved = (SELECT COUNT(*) FROM ledger_rows)
+                          - (SELECT COUNT(*) FROM ledger_rows WHERE valid_to IS NOT NULL)
+               FROM (SELECT COALESCE(SUM(edge_rows), 0) AS edges,
+                            COALESCE(SUM(unresolved_rows), 0) AS unresolved
+                       FROM digest_rows WHERE valid_to IS NULL)",
+            [],
+            |row| row.get(0),
+        )
+    }
+
     /// Number of `delta_file_state` rows decoded on this handle.
     pub fn delta_file_state_rows_decoded(&self) -> u64 {
         self.delta_file_state_rows_decoded

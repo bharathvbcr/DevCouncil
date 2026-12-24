@@ -49,6 +49,7 @@ pub mod lean;
 /// walks a parse tree is behind `parse`.
 pub mod markup;
 pub mod model;
+pub mod quoted;
 pub mod route_sites;
 
 /// Which characters are escaped wherever outside text is shown to an agent or
@@ -1738,7 +1739,7 @@ pub fn extract_file_with_budget(
     budget: std::time::Duration,
 ) -> Extraction {
     let mut extraction = extract_file_unfiltered(path, source, budget);
-    secret::withhold_secret_values(&mut extraction);
+    secret::withhold_secret_values(&mut extraction, Some(source));
     extraction
 }
 

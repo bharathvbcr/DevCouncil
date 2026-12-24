@@ -14,8 +14,6 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use devmap_analyze::analyze;
 use devmap_extract::extract_file;
@@ -23,19 +21,7 @@ use devmap_resolve::Resolver;
 use devmap_store::Store;
 
 fn tmp_dir(label: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "devmap-fault-{label}-{}-{stamp}-{seq}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    testdir::create(&format!("fault-{label}"))
 }
 
 /// Commit `rounds` generations, churning one file so each is genuinely new.
@@ -392,3 +378,5 @@ fn the_edge_cache_is_invalidated_by_a_new_generation() {
          serving the previous generation's cached set"
     );
 }
+
+include!("../../testsupport/scratch.rs");

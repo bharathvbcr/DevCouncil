@@ -14,8 +14,8 @@ mod support;
 
 use support::{
     classify_startup, daemon_exit_report, finalize_pass_flag, graph_proves_equivalence,
-    require_ipc_probe, retry_file_operation, AdmissionTimeout, ProbeAdmission, StartBarrier,
-    StartupDecision, DAEMON_EXIT_LOG_TAIL_BYTES,
+    index_history, require_ipc_probe, retry_file_operation, AdmissionTimeout, ProbeAdmission,
+    StartBarrier, StartupDecision, DAEMON_EXIT_LOG_TAIL_BYTES,
 };
 
 fn windows_error(code: i32) -> io::Error {
@@ -291,4 +291,45 @@ fn a_dead_daemon_is_reported_with_its_own_exit_and_log() {
         report.ends_with(&"x".repeat(DAEMON_EXIT_LOG_TAIL_BYTES)),
         "one long line keeps its window"
     );
+}
+
+/// The history a failure prints is read from a real store: a column read as the
+/// wrong type would replace it with an error just when it is needed.
+#[test]
+fn the_index_history_reads_a_real_store() {
+    let dir = std::env::temp_dir().join(format!("dm-history-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let tree = dir.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    let db = dir.join("devmap.sqlite");
+    for name in ["first_name", "second_name"] {
+        std::fs::write(
+            tree.join("agent0.py"),
+            format!("def {name}():\n    return 1\n"),
+        )
+        .unwrap();
+        let built = std::process::Command::new(env!("CARGO_BIN_EXE_devmap"))
+            .env("DEVMAP_AUTOSPAWN", "0")
+            .args(["--json", "build", "--db"])
+            .arg(&db)
+            .arg(&tree)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+    }
+    let rows = index_history(&rusqlite::Connection::open(&db).unwrap()).unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows[0].contains("second_name") && rows[0].contains("to=None"),
+        "{rows:?}"
+    );
+    assert!(
+        rows[1].contains("first_name") && !rows[1].contains("to=None"),
+        "{rows:?}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }

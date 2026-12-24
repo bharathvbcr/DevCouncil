@@ -186,14 +186,15 @@ fn written_return(callable: Node, source: &str) -> Option<String> {
         node
     };
     let text = node.text(source)?;
-    // TypeScript's `type_annotation` keeps its colon; Python string
-    // annotations keep their quotes.
-    let text = text
-        .trim()
-        .trim_start_matches(':')
-        .trim()
-        .trim_matches(|c| c == '"' || c == '\'')
-        .trim();
+    // TypeScript's `type_annotation` keeps its colon, and a quoted type there is
+    // a string literal type: a value, which keeps its quotes and names nothing.
+    // Python quotes a type's name, so its quotes come off.
+    let text = text.trim().trim_start_matches(':').trim();
+    let text = if node.kind() == "type_annotation" {
+        text
+    } else {
+        text.trim_matches(|c| c == '"' || c == '\'').trim()
+    };
     (!text.is_empty() && text.len() <= MAX_RETURN_TYPE_BYTES).then(|| text.to_string())
 }
 

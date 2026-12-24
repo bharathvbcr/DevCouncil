@@ -19,7 +19,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::Connection;
 use serde_json::Value;
@@ -30,18 +29,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let base = std::env::temp_dir().join(format!(
-            "devmap-seed-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&base).unwrap();
-        let base = base.canonicalize().unwrap();
+        let base = crate::testdir::create("seed").canonicalize().unwrap();
         let fixture = Self { base };
         let main = fixture.main();
         fs::create_dir_all(main.join("src")).unwrap();
@@ -105,12 +93,6 @@ impl Fixture {
     fn build_main(&self) {
         let out = self.devmap(&self.main(), &["build", "--manifest"]);
         assert!(out.status.success(), "{}", stderr(&out));
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.base);
     }
 }
 
