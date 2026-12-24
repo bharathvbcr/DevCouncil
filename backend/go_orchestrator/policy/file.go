@@ -1298,10 +1298,11 @@ func settlePath(raw string) (string, bool) {
 // always the first one. Git carries dangling symlinks in a tree, so a clone can
 // deliver this.
 // isMissingPathErr reports whether err means a path component does not exist
-// (ENOENT) or traverses through a non-directory (ENOTDIR), as opposed to a
-// permission error (EACCES) or other failure that prevents verification.
+// (ENOENT), traverses through a non-directory (ENOTDIR) or is a pattern where no
+// file can have such a name, as opposed to a permission error (EACCES) or other
+// failure that prevents verification.
 func isMissingPathErr(err error) bool {
-	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || isPatternNoFileCanHave(err)
 }
 
 func resolveExisting(p string) (string, bool) {
