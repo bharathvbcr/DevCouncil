@@ -446,17 +446,23 @@ fn a_build_on_an_unpacked_store_finds_what_a_fresh_one_does() {
 
 /// Make the store look like one an earlier extractor wrote.
 fn age(root: &Path) {
+    age_to(root, 148);
+}
+
+/// [`age`] to an extractor of choice. One that knew the mark left its own.
+fn age_to(root: &Path, extractor: i32) {
     let conn = Connection::open(store_of(root)).unwrap();
     let aged = conn
         .execute(
             "UPDATE file_payloads
                 SET analyzer_version = substr(analyzer_version, 1, instr(analyzer_version, ':'))
-                                       || 'extract-v148'",
-            [],
+                                       || 'extract-v' || ?1",
+            [extractor],
         )
         .unwrap();
     assert!(aged > 0);
-    conn.pragma_update(None, "application_id", 0).unwrap();
+    let mark = if extractor < 155 { 0 } else { extractor };
+    conn.pragma_update(None, "application_id", mark).unwrap();
 }
 
 /// What `status` says of text that may be left over.
@@ -523,12 +529,26 @@ fn a_packed_store_holds_no_literal() {
 
 #[test]
 fn the_first_build_after_an_earlier_extractor_leaves_nothing_it_stored() {
+    // 155 was handed out twice: main's withheld less than the one that marked
+    // its stores.
+    for extractor in [148, 155] {
+        leaves_nothing_of(extractor);
+    }
+}
+
+fn leaves_nothing_of(extractor: i32) {
     let (root, words) = project("aged");
-    age(&root);
+    age_to(&root, extractor);
     // Two caches of what a resolver read, as a build with a language server
     // leaves them.
-    let caches = ["resolution-reuse-47-zst2", "lsp-reuse-47-zst1"].map(|name| {
-        let cache = root.join(".devmap").join(name);
+    let state = root.join(".devmap");
+    let caches = [
+        state.join("resolution-reuse-47-zst2"),
+        state.join("lsp-reuse-47-zst1"),
+        devmap_store::reuse_cache::reuse_dir(&root),
+        devmap_store::reuse_cache::lsp_reuse_dir(&root),
+    ]
+    .map(|cache| {
         fs::create_dir_all(&cache).unwrap();
         let blob = zstd::stream::encode_all(words[0].as_bytes(), 1).unwrap();
         fs::write(cache.join("0.json.zst"), blob).unwrap();

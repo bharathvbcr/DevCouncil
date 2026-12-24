@@ -22,7 +22,7 @@ use std::path::Path;
 /// The first extraction number that stores no text a later rule withholds.
 /// Raise it together with `EXTRACTION_SCHEMA_VERSION` when a rule withholds
 /// more than the one before.
-const CLEAN_SINCE_EXTRACTION: i32 = 155;
+const CLEAN_SINCE_EXTRACTION: i32 = 156;
 
 /// What a build exports into the state directory.
 const EXPORTS_OF_A_BUILD: [&str; 3] = [
