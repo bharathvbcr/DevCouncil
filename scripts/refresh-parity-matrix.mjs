@@ -372,6 +372,20 @@ export function refreshParityMatrixData(currentData, inputs) {
         c.manifest_ref !== manifestRef
     );
 
+  // The peers' own cells may keep figures from elsewhere, so a peer that beat
+  // DevMap in this run is named in DevMap's cell.
+  const aheadInRun = (stage, field, show) => {
+    const measured = competitionManifest.metrics.filter(
+      (m) => m.corpus === primaryCorpus && m.stage === stage && typeof m[field] === "number"
+    );
+    const own = measured.find((m) => m.tool === "devmap");
+    if (!own) return [];
+    return measured
+      .filter((m) => m.tool !== "devmap" && m[field] < own[field])
+      .sort((a, b) => a[field] - b[field])
+      .map((m) => `${competitionManifest.tools[m.tool]?.label ?? m.tool} ${show(m[field])}`);
+  };
+
   for (const { benchKey, toolInfo, toolId } of measuredTools) {
     const isDevmap = toolId === "devmap";
     const acc = competitionManifest.accuracy?.[benchKey] ?? competitionManifest.accuracy?.[toolId];
@@ -380,19 +394,21 @@ export function refreshParityMatrixData(currentData, inputs) {
       currentSchema: isDevmap ? currentSchema : undefined,
     };
 
-    const write = (dimensionId, summary) => {
+    const write = (dimensionId, summary, ahead = []) => {
       const cell = findCell(toolId, dimensionId);
       if (!cell || !summary) return;
       if (!refreshMayWrite(cell, run)) {
         onKept?.(cell);
         return;
       }
+      const notes = [];
+      if (isDevmap && ahead.length > 0) notes.push(`ahead of DevMap in this run: ${ahead.join(", ")}`);
+      if (isDevmap && peersMeasuredElsewhere(dimensionId)) {
+        notes.push("peer figures in this row are from other runs");
+      }
       Object.assign(cell, {
         status: "verified",
-        summary:
-          isDevmap && peersMeasuredElsewhere(dimensionId)
-            ? `${summary}; peer figures in this row are from other runs`
-            : summary,
+        summary: [summary, ...notes].join("; "),
         pinned_version: normalizeVersion(toolInfo.version),
         verified_date: competitionManifest.run_date,
         source_type: "reproduced_run",
@@ -412,7 +428,11 @@ export function refreshParityMatrixData(currentData, inputs) {
         benchKey,
         competitionManifest.repeat_count,
         isDevmap ? `schema ${currentSchema}${filesNote}` : toolInfo.interface ?? ""
-      )
+      ),
+      [
+        ...aheadInRun("cold", "min", (v) => `${v.toFixed(2)} s cold`),
+        ...aheadInRun("edit", "min", (v) => `${v.toFixed(2)} s 1-file edit`),
+      ]
     );
     write(
       "query_latency",
@@ -421,7 +441,8 @@ export function refreshParityMatrixData(currentData, inputs) {
         primaryCorpus,
         benchKey,
         isDevmap ? `schema ${currentSchema}, CLI` : toolInfo.interface ?? "CLI"
-      )
+      ),
+      aheadInRun("query_search", "median", (v) => `${v.toFixed(1)} ms search median`)
     );
 
     const cold = competitionManifest.metrics.find(
@@ -434,7 +455,8 @@ export function refreshParityMatrixData(currentData, inputs) {
         "store_size",
         isDevmap
           ? `${size} MiB SQLite store on ${primaryCorpus} (schema ${currentSchema})`
-          : `${size} MiB on ${primaryCorpus}`
+          : `${size} MiB on ${primaryCorpus}`,
+        aheadInRun("cold", "store_mib", (v) => `${Math.round(v)} MiB`)
       );
     }
     if (typeof cold?.peak_rss_mib === "number") {
@@ -448,7 +470,8 @@ export function refreshParityMatrixData(currentData, inputs) {
       const rss = Math.round(cold.peak_rss_mib).toLocaleString("en-US");
       write(
         "install_footprint",
-        `${packaging}; ${rss} MiB cold peak RSS on ${primaryCorpus}${isDevmap ? ` (schema ${currentSchema})` : ""}`
+        `${packaging}; ${rss} MiB cold peak RSS on ${primaryCorpus}${isDevmap ? ` (schema ${currentSchema})` : ""}`,
+        aheadInRun("cold", "peak_rss_mib", (v) => `${Math.round(v).toLocaleString("en-US")} MiB`)
       );
     }
   }

@@ -271,6 +271,23 @@ test("a DevMap figure says when the peers beside it come from other runs", () =>
   );
 });
 
+test("a DevMap figure names every peer that beat it in the same run", () => {
+  const cells = MEASURED.map((d) => measuredCell("devmap", d, EARLIER_REFRESH_REF, "old"));
+  const after = refresh(matrixWith(cells));
+  // In the sample run only CodeGraph is faster, at an edit, and three peers have
+  // a smaller store than DevMap's 140 MiB.
+  assert.match(
+    cellOf(after, "devmap", "index_build_incremental_time").summary,
+    /; ahead of DevMap in this run: CodeGraph 0\.49 s 1-file edit(;|$)/
+  );
+  assert.match(
+    cellOf(after, "devmap", "store_size").summary,
+    /; ahead of DevMap in this run: Graphify 51 MiB, codebase-memory-mcp 62 MiB, CodeGraph 75 MiB(;|$)/
+  );
+  assert.doesNotMatch(cellOf(after, "devmap", "query_latency").summary, /ahead of DevMap/);
+  assert.doesNotMatch(cellOf(after, "devmap", "install_footprint").summary, /ahead of DevMap/);
+});
+
 test("a refreshed matrix is valid and carries the live tool count", () => {
   const after = refresh(checkedInData);
   assert.equal(after.updated_date, "2027-01-01");
