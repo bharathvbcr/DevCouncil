@@ -1023,14 +1023,18 @@ pub fn show() {
     /// A Rust test can hold a Python file, whose quotes are lifetimes to Rust.
     #[test]
     fn a_decorator_quoted_in_another_language_loses_its_values() {
-        let source = "const S: &str = \"@app.get('~')\\n\\\n@Get('/x', \\\"~\\\")\\n\\\ndef a(): pass\\n\";\n";
-        let source = source.replace('~', PLANTED[3]);
-        let mut json = serde_json::to_value(crate::extract_file("secrets/a.rs", &source)).unwrap();
-        json["source_code"] = serde_json::Value::Null;
-        let wired = json["wiring"].as_array().map_or(0, Vec::len);
-        assert!(wired >= 2, "premise: {json}");
-        assert!(!json.to_string().contains(PLANTED[3]), "{json}");
-        assert!(!withhold_secret_values_json("secrets/a.rs", &mut json));
+        // A file's wiring holds its first decorator only.
+        for line in ["@app.get('~')\\n\\", "@app.route('/x', \\\"~\\\")\\n\\"] {
+            let source = format!("const S: &str = \"\\n\\\n{line}\ndef a(): pass\\n\";\n");
+            let source = source.replace('~', PLANTED[3]);
+            let extraction = crate::extract_file("secrets/a.rs", &source);
+            let mut json = serde_json::to_value(extraction).unwrap();
+            json["source_code"] = serde_json::Value::Null;
+            let wired = json["wiring"].to_string();
+            assert!(wired.contains("FrameworkDecorator"), "premise: {json}");
+            assert!(!json.to_string().contains(PLANTED[3]), "{json}");
+            assert!(!withhold_secret_values_json("secrets/a.rs", &mut json));
+        }
     }
 
     fn kept_language(extension: &str) -> &'static str {
