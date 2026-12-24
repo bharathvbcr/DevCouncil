@@ -1348,6 +1348,7 @@ pub(super) fn binding_initializers(
 ) -> HashMap<String, Vec<(usize, String)>> {
     // (start, end of the expression it begins, shape) per bound name.
     let mut candidates: HashMap<String, Vec<(usize, usize, String)>> = HashMap::new();
+    let calls = CallIndex::new(calls);
     for reference in references {
         let Some(bound) = reference.assigned_to.as_ref() else {
             continue;
@@ -1355,22 +1356,13 @@ pub(super) fn binding_initializers(
         if bound.is_empty() {
             continue;
         }
-        let Some(shape) = reference.initializer_shape(calls) else {
+        let Some(shape) = reference.initializer_shape(&calls) else {
             continue;
         };
         if is_transparent_svelte_rune_shape(&shape) {
             continue;
         }
-        let extent_end = calls
-            .iter()
-            .filter(|call| {
-                call.callee_name == reference.name
-                    && call.span.start_byte <= reference.span.start_byte
-                    && call.span.end_byte >= reference.span.end_byte
-            })
-            .map(|call| call.span.end_byte)
-            .min()
-            .unwrap_or(reference.span.end_byte);
+        let extent_end = calls.end_of(reference).unwrap_or(reference.span.end_byte);
         candidates.entry(bound.clone()).or_default().push((
             reference.span.start_byte,
             extent_end,
@@ -1379,23 +1371,27 @@ pub(super) fn binding_initializers(
     }
     candidates
         .into_iter()
-        .map(|(name, found)| {
-            let mut outermost: Vec<(usize, String)> = found
-                .iter()
-                .filter(|(start, end, _)| {
-                    !found.iter().any(|(other_start, other_end, _)| {
-                        // An argument of another candidate's call.
-                        (other_start < start && start < other_end)
-                            // The outer link of a chain rooted at another
-                            // candidate: `PipeDrain::new(r).expect(..)` starts
-                            // where `PipeDrain::new` starts and contains it.
-                            // The value is typed by the root, and the outer
-                            // link's shape names a method of an expression.
-                            || (other_start == start && other_end < end)
-                    })
-                })
-                .map(|(start, _, shape)| (*start, shape.clone()))
-                .collect();
+        .map(|(name, mut found)| {
+            found.sort_by_key(|&(start, end, _)| (start, end));
+            let mut outermost: Vec<(usize, String)> = Vec::new();
+            // Where the last of the candidates starting earlier ends.
+            let mut reach = 0;
+            for together in found.chunk_by(|left, right| left.0 == right.0) {
+                let (start, shortest, _) = together[0];
+                // Otherwise an argument of another candidate's call.
+                if reach <= start {
+                    // The outer link of a chain rooted at another candidate:
+                    // `PipeDrain::new(r).expect(..)` starts where
+                    // `PipeDrain::new` starts and contains it. The value is
+                    // typed by the root, and the outer link's shape names a
+                    // method of an expression.
+                    let roots = together.iter().take_while(|(_, end, _)| *end == shortest);
+                    outermost.extend(roots.map(|(_, _, shape)| (start, shape.clone())));
+                }
+                reach = together
+                    .iter()
+                    .fold(reach, |reach, found| reach.max(found.1));
+            }
             outermost.sort();
             outermost.dedup();
             (name, outermost)
@@ -1744,17 +1740,16 @@ pub(super) fn initializer_at(
 ) -> Option<String> {
     let assignments = initializers.get(name)?;
     let use_start = use_node.start_byte();
+    // In source order, as [`binding_initializers`] leaves them.
+    let before = &assignments[..assignments.partition_point(|(start, _)| *start < use_start)];
     let mut region = bounded_parent(use_node);
     while let Some(node) = region {
         let is_scope = node.id() == scope.id();
         if is_scope || is_callable_node(node) || node.kind() == "func_literal" {
             let mut seen: Option<&str> = None;
             let mut settled = false;
-            for (start, shape) in assignments
-                .iter()
-                .rev()
-                .filter(|(start, _)| *start >= node.start_byte() && *start < use_start)
-            {
+            let inside = before.iter().rev();
+            for (start, shape) in inside.take_while(|(start, _)| *start >= node.start_byte()) {
                 if reassigns_from_itself(shape, name)
                     || use_reads_the_earlier_binding(node, *start, use_node)
                 {
