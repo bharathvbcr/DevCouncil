@@ -790,7 +790,7 @@ pub fn show() {
         ("py", "from a import (  # ~\n    b)\nimport c  # ~\n"),
         ("js", "const a = require(connect('~').path);\n"),
         ("js", "const a = require(b /* ~ */ + c);\n"),
-        ("js", "const a = require(\"a\" + connect('~') + \"b\");\nimport('a' + '~' + \"b\");\n"),
+        ("js", "const a = require(\"a\" + connect(\"~\") + \"b\");\nimport('a' + '~' + 'b');\n"),
         (
             "ts",
             "import { a /* ~ */ } from './a';\nexport { b /* ~ */ } from './b';\n",
@@ -991,7 +991,7 @@ pub fn show() {
                 } else {
                     body.split(", ").collect()
                 };
-                for part in parts {
+                for part in parts.into_iter().filter(|part| !part.is_empty()) {
                     let (name, of) = part.split_once(": ").unwrap_or((part, "Unread"));
                     let name = name.rsplit(' ').next().unwrap_or(name);
                     entry.0.push((name.to_string(), of.to_string()));
