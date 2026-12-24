@@ -177,6 +177,49 @@ func TestEvaluateStructuralDiagnosticsScopingAndGapTypes(t *testing.T) {
 	}
 }
 
+// DevMap holds confidence in 32 bits, so its unconfirmed tier, 0.4, reaches Go
+// as 0.4000000059604645. The long values below are the ones devmap prints.
+func TestEvaluateStructuralDiagnosticsUnconfirmedTierDoesNotBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		confidence string
+		blocking   bool
+		severity   string
+	}{
+		{"coverage capped", "0.3499999940395355", false, "medium"},
+		{"unconfirmed, 32-bit", "0.4000000059604645", false, "medium"},
+		{"unconfirmed, exact", "0.4", false, "medium"},
+		{"isolated cycle", "0.5", true, "high"},
+		{"only dead callers", "0.699999988079071", true, "high"},
+		{"confirmed", "0.8999999761581421", true, "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"resolution":"Resolved","dead":{"resolution":"Resolved",` +
+				`"items":[{"file_path":"pkg/changed.go","symbol_name":"f","confidence":` + tc.confidence + `}],` +
+				`"dead_clusters":[{"cluster_id":1,"size":2,"members":["pkg/changed.go::a","pkg/changed.go::b"],"confidence":` + tc.confidence + `}]}}`
+			var diag devmap.Diagnostics
+			if err := json.Unmarshal([]byte(raw), &diag); err != nil {
+				t.Fatal(err)
+			}
+			res := EvaluateStructuralDiagnostics("T-1", &diag, nil, []string{"pkg/changed.go"}, "enforce")
+			seen := map[string]bool{}
+			for _, g := range res.Gaps {
+				if g.GapType != "dead_symbol" && g.GapType != "stranded_code" {
+					continue
+				}
+				seen[g.GapType] = true
+				if g.Blocking != tc.blocking || g.Severity != tc.severity {
+					t.Errorf("%s at %s: blocking=%v severity=%s, want blocking=%v severity=%s",
+						g.GapType, tc.confidence, g.Blocking, g.Severity, tc.blocking, tc.severity)
+				}
+			}
+			if !seen["dead_symbol"] || !seen["stranded_code"] {
+				t.Fatalf("both findings must still be reported, got %+v", res.Gaps)
+			}
+		})
+	}
+}
+
 func TestEvaluateStructuralDiagnosticsFailsClosedOnIncomplete(t *testing.T) {
 	// 1. Error fails closed.
 	errRes := EvaluateStructuralDiagnostics("T-1", nil, errors.New("devmap crashed"), []string{"pkg/a.go"}, "enforce")
