@@ -768,15 +768,12 @@ impl Store {
         state: PayloadState,
         extraction: &Extraction,
         route_sites: Option<&devmap_extract::route_sites::ScannedRouteSites>,
-        spilled: Option<&crate::reuse_cache::SpilledFilePayload>,
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
-        let clone_blocks_slice: &[devmap_extract::model::ExtractedCloneBlock] = spilled
-            .map(|s| s.clone_blocks.as_slice())
-            .unwrap_or(extraction.clone_blocks.as_slice());
-        let literals_slice: &[devmap_extract::model::ExtractedLiteral] = spilled
-            .map(|s| s.literals.as_slice())
-            .unwrap_or(extraction.literals.as_slice());
+        let clone_blocks_slice: &[devmap_extract::model::ExtractedCloneBlock] =
+            extraction.clone_blocks.as_slice();
+        let literals_slice: &[devmap_extract::model::ExtractedLiteral] =
+            extraction.literals.as_slice();
         if state == PayloadState::Reused {
             let stored_nodes: i64 = tx
                 .prepare_cached("SELECT COUNT(*) FROM payload_nodes WHERE payload_id = ?1")?
@@ -840,9 +837,7 @@ impl Store {
         let mut ask_fts_chunk: Vec<(i64, String, String, String)> =
             Vec::with_capacity(FTS_CHUNK_SIZE);
         let mut ask_body_fts_chunk: Vec<(i64, String)> = Vec::with_capacity(FTS_CHUNK_SIZE);
-        let source_code = spilled
-            .map(|s| s.source_code.as_deref())
-            .unwrap_or(extraction.source_code.as_deref());
+        let source_code = extraction.source_code.as_deref();
         let (is_secret_file, has_non_file_symbols) = {
             let _charge = charge(&mut spent.fts);
             (
@@ -1174,37 +1169,10 @@ impl Store {
         )
     }
 
-    /// [`Self::save_generation_timed_with_policy`] with optional temporary
-    /// sidecars streamed directly into SQLite during Stage 4 persistence.
-    #[cfg(feature = "parse")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn save_generation_timed_with_policy_and_sidecars(
-        &self,
-        extractions: &[Extraction],
-        resolution: &ResolutionResult,
-        analysis: &AnalysisSummary,
-        opts: GenerationWriteOpts,
-        sidecars: GenerationSidecars,
-        head_sha: &str,
-        excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
-        policy_rule_set: Option<&str>,
-    ) -> Result<(u32, WriteBreakdown)> {
-        self.save_generation_tuned_with_policy(
-            extractions,
-            resolution,
-            analysis,
-            opts,
-            sidecars,
-            head_sha,
-            &PayloadTuning::default(),
-            excluded_by_policy,
-            policy_rule_set,
-        )
-    }
-
     /// [`ResolutionView`]-generic variant of [`Self::save_generation_timed_with_policy`],
     /// allowing interned resolution results to persist without materializing
-    /// owned `String` copies of every edge and unresolved call.
+    /// owned `String` copies of every edge and unresolved call, and accepting
+    /// optional Stage 2-4 [`GenerationSidecars`].
     #[cfg(feature = "parse")]
     #[allow(clippy::too_many_arguments)]
     pub fn save_generation_view_with_policy<R: ResolutionView + Sync>(
@@ -1213,6 +1181,7 @@ impl Store {
         resolution: &R,
         analysis: &AnalysisSummary,
         opts: GenerationWriteOpts,
+        sidecars: GenerationSidecars,
         head_sha: &str,
         excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
         policy_rule_set: Option<&str>,
@@ -1222,7 +1191,7 @@ impl Store {
             resolution,
             analysis,
             opts,
-            GenerationSidecars::default(),
+            sidecars,
             head_sha,
             &PayloadTuning::default(),
             excluded_by_policy,
@@ -1236,7 +1205,8 @@ impl Store {
     /// `ask_body_fts`, `payload_clone_blocks`, `payload_literals`,
     /// `payload_routes`, and `payload_route_sites` sequentially out of a
     /// [`crate::payload_stage::PayloadStagingDb`] while `extractions` holds
-    /// only lightweight liveness projections.
+    /// only lightweight liveness projections, paired with Stage 2-4
+    /// [`GenerationSidecars`].
     #[cfg(feature = "parse")]
     #[allow(clippy::too_many_arguments)]
     pub fn save_generation_staged_with_policy<R: ResolutionView + Sync>(
@@ -1245,6 +1215,7 @@ impl Store {
         resolution: &R,
         analysis: &AnalysisSummary,
         opts: GenerationWriteOpts,
+        sidecars: GenerationSidecars,
         head_sha: &str,
         excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
         policy_rule_set: Option<&str>,
@@ -1255,7 +1226,7 @@ impl Store {
             resolution,
             analysis,
             opts,
-            GenerationSidecars::default(),
+            sidecars,
             head_sha,
             &PayloadTuning::default(),
             excluded_by_policy,
@@ -1813,160 +1784,7 @@ impl Store {
             })
             .collect();
 
-        if let Some(ref spilled_sidecar) = sidecars.streamed_extraction_payloads {
-            let rebuild_literals_index = {
-                let _charge = charge(&mut spent.literals);
-                let inserting_literals = spilled_sidecar.has_insertable_literals()
-                    || fresh.iter().any(|extraction| {
-                        extraction
-                            .literals
-                            .iter()
-                            .any(|lit| !lit.value.is_empty() && !lit.value.as_bytes().contains(&0))
-                    });
-                if inserting_literals {
-                    let literals_table_empty: bool = tx.query_row(
-                        "SELECT NOT EXISTS(SELECT 1 FROM payload_literals)",
-                        [],
-                        |row| row.get(0),
-                    )?;
-                    if literals_table_empty {
-                        tx.prepare_cached(LITERAL_INSERT_SQL)?.discard();
-                        tx.execute_batch("DROP INDEX IF EXISTS idx_payload_literals_value")?;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            };
-            let mut spilled_file = std::fs::File::open(spilled_sidecar.path()).map_err(|err| {
-                refusal(format!(
-                    "open Stage 1 payload sidecar {}: {err}",
-                    spilled_sidecar.path().display()
-                ))
-            })?;
-            let loop_result = std::thread::scope(|scope| -> Result<()> {
-                let (pref_tx, pref_rx) =
-                    mpsc::sync_channel::<Result<Option<crate::reuse_cache::SpilledFilePayload>>>(2);
-                let fresh_paths: Vec<&str> =
-                    fresh.iter().map(|ext| ext.file_path.as_str()).collect();
-                scope.spawn(move || {
-                    for path in fresh_paths {
-                        let item = spilled_sidecar
-                            .read_payload_for(&mut spilled_file, path)
-                            .map_err(refusal);
-                        if pref_tx.send(item).is_err() {
-                            return;
-                        }
-                    }
-                });
-                for extraction in fresh.iter().copied() {
-                    let spilled_opt = {
-                        let _charge = charge(&mut spent.serialize);
-                        pref_rx
-                            .recv()
-                            .map_err(|_| refusal("Stage 1 payload reader thread stopped early"))??
-                    };
-                    let (documents, spilled_ref) = if let Some(mut spilled) = spilled_opt {
-                        let docs = PayloadJson {
-                            parse_outcome: std::mem::take(&mut spilled.parse_outcome),
-                            engine: std::mem::take(&mut spilled.engine),
-                            extraction: std::mem::take(&mut spilled.extraction_frame),
-                            extraction_json_bytes: spilled.extraction_json_bytes,
-                            entry_wiring: std::mem::take(&mut spilled.entry_wiring),
-                            digest: spilled.digest,
-                            route_sites: spilled.route_sites.take(),
-                        };
-                        (docs, Some(spilled))
-                    } else {
-                        let _charge = charge(&mut spent.serialize);
-                        ((tuning.serialize)(extraction)?, None)
-                    };
-                    let content_hash = extraction.content_hash as i64;
-                    let PayloadJson {
-                        parse_outcome: parse_json,
-                        engine: engine_json,
-                        extraction: extraction_frame,
-                        extraction_json_bytes: _,
-                        entry_wiring,
-                        digest,
-                        route_sites,
-                    } = documents;
-                    let route_sites_bytes = route_sites
-                        .as_ref()
-                        .map(|s| i64::try_from(s.source_bytes).unwrap_or(i64::MAX));
-                    let file_id =
-                        Self::ensure_path_id_cached(&tx, &mut path_ids, &extraction.file_path)?;
-                    let identity = devmap_extract::cache::CacheKey::for_extraction(extraction);
-                    let (payload_id, payload_state) = {
-                        let _charge = charge(&mut spent.payloads);
-                        Self::ensure_payload_id(
-                            &tx,
-                            StoredPayload {
-                                file_id,
-                                content_hash,
-                                language: &extraction.language,
-                                grammar_version: &identity.grammar_version,
-                                analyzer_version: &identity.analyzer_version,
-                                parse_outcome_json: &parse_json,
-                                engine_json: &engine_json,
-                                extraction_frame: &extraction_frame,
-                                entry_wiring_json: &entry_wiring,
-                                payload_digest: &digest,
-                                route_sites_bytes,
-                            },
-                        )?
-                    };
-                    Self::write_payload_rows(
-                        &tx,
-                        payload_id,
-                        payload_state,
-                        extraction,
-                        route_sites.as_ref(),
-                        spilled_ref.as_ref(),
-                        spent,
-                    )?;
-                    drop(spilled_ref);
-                    {
-                        let _charge = charge(&mut spent.file_rows);
-                        member_files.insert(file_id);
-                        match open_rows.get(&file_id) {
-                            Some((_, open_payload)) if *open_payload == payload_id => {}
-                            existing => {
-                                if let Some((row_id, _)) = existing {
-                                    tx.prepare_cached(
-                                        "UPDATE file_rows SET valid_to = ?2
-                                          WHERE row_id = ?1 AND valid_to IS NULL",
-                                    )?
-                                    .execute(params![row_id, gen_id])?;
-                                }
-                                tx.prepare_cached(
-                                    "INSERT INTO file_rows (file_id, payload_id, valid_from)
-                                     VALUES (?1, ?2, ?3)",
-                                )?
-                                .execute(params![file_id, payload_id, gen_id])?;
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            });
-            if rebuild_literals_index {
-                let _charge = charge(&mut spent.literals);
-                let _ = tx
-                    .prepare_cached(LITERAL_INSERT_SQL)
-                    .map(|stmt| stmt.discard());
-                if loop_result.is_ok() {
-                    tx.execute_batch(
-                        "CREATE INDEX IF NOT EXISTS idx_payload_literals_value
-                            ON payload_literals (value)",
-                    )?;
-                }
-            }
-            loop_result?;
-            crate::db::release_freed_heap_pages();
-        } else if let Some(stage) = staged {
+        if let Some(stage) = staged {
             Self::write_staged_payloads_tx(
                 &tx,
                 stage,
@@ -2138,7 +1956,6 @@ impl Store {
                                 payload_state,
                                 extraction,
                                 route_sites.as_ref(),
-                                None,
                                 spent,
                             )?;
                             // This file's membership as a delta: nothing when its open
@@ -3038,8 +2855,13 @@ impl Store {
         }
         // A resolution budget that degraded candidate lists. Read off the
         // ledger rows this write is about to store, so the gap and the rows it
-        // describes are one fact.
-        for budget in resolution.budget_gaps_view() {
+        // describes are one fact. A streamed ledger is not in `resolution`, whose
+        // own list is then empty; its sidecar counted the same rows.
+        let budget_gaps = match &sidecars.streamed_unresolved {
+            Some(streamed) => streamed.analysis_summary().budget_gaps.clone(),
+            None => resolution.budget_gaps_view(),
+        };
+        for budget in budget_gaps {
             gap_rows.push((
                 crate::coverage::GAP_RESOLUTION_BUDGET.to_string(),
                 format!("resolve:{}", budget.limit),
@@ -3409,7 +3231,7 @@ impl Store {
         let mut unresolved_changed = true;
         {
             let _charge = charge(&mut spent.unresolved);
-            if can_try_scoped_digests {
+            if can_try_scoped_digests && sidecars.streamed_unresolved.is_none() {
                 let expected_live_unresolved: u64 = stored_unresolved_digests
                     .values()
                     .map(|digest| digest.rows)
@@ -5623,6 +5445,7 @@ impl Store {
                     live_unresolved_for_scoped = Some(Self::load_live_unresolved_in_tx(&tx)?);
                 }
                 if let Some(ref streamed_unresolved) = sidecars.streamed_unresolved {
+                    fast_path_stats.streamed_attribution_and_summary = true;
                     let live_sym_refs: std::collections::HashSet<&str> =
                         live_symbol_names.iter().map(String::as_str).collect();
                     let mut scoped_builder =
@@ -6122,6 +5945,12 @@ impl Store {
                 sidecars.resolver_snapshot_file.as_deref(),
             )
             .map_err(refusal)?;
+        if sidecars.resolver_snapshot_file.is_some() && staged_resolver_sidecar.is_some() {
+            fast_path_stats.streamed_resolver_snapshot_sidecar = true;
+        }
+        if opts.delta_state.is_some() && sidecars.streamed_delta_file_state.is_some() {
+            fast_path_stats.streamed_delta_file_state = true;
+        }
 
         Self::persist_delta_state_in_tx(
             &tx,
