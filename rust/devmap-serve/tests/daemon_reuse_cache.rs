@@ -257,6 +257,72 @@ fn warm_daemon_reuses_workspace_state_and_incremental_analysis() {
     );
 }
 
+/// An edit can change what another file reaches and nothing in the edited file
+/// itself. The warm analysis has to say what a cold one says of the new edges.
+#[test]
+fn a_warm_analysis_follows_the_files_that_were_resolved_again() {
+    let write = |fixture: &Fixture, returned: &str| {
+        for (name, source) in [
+            (
+                "models.ts",
+                "export class Alpha {\n  run() { return 1; }\n}\n".to_string(),
+            ),
+            (
+                "factory.ts",
+                format!("import { Alpha } from './models';\nexport function make(): {returned} {\n  return new Alpha();\n}\n"),
+            ),
+            (
+                "caller.ts",
+                "import { make } from './factory';\nexport function go() {\n  const x = make();\n  return x.run();\n}\n".to_string(),
+            ),
+        ] {
+            fs::write(fixture.root.join(name), source).unwrap();
+        }
+    };
+    let full = || devmap_serve::DaemonBuildRequest { full: true };
+    let said = |store: &Store| {
+        let analysis = serde_json::to_value(store.latest_analysis().unwrap()).unwrap();
+        (
+            store.latest_edges_for_test().unwrap(),
+            analysis["dead_symbols"].clone(),
+            analysis["resolution_rate"].clone(),
+        )
+    };
+    let mut wrong = Vec::new();
+    for (before, after) in [("Alpha | string", "Alpha"), ("Alpha", "Alpha | string")] {
+        for drained in [false, true] {
+            let warm = Fixture::new("warm-reach");
+            write(&warm, before);
+            let daemon = warm.daemon();
+            daemon.run_incremental_build(full()).unwrap();
+            let first = said(&warm.store());
+
+            write(&warm, after);
+            if drained {
+                warm.enqueue("factory.ts");
+                assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+            } else {
+                daemon
+                    .run_incremental_build(devmap_serve::DaemonBuildRequest { full: false })
+                    .unwrap();
+            }
+            assert!(daemon.warm_cache().stats().hits >= 1, "premise: warm");
+
+            let cold = Fixture::new("cold-reach");
+            write(&cold, after);
+            cold.daemon().run_incremental_build(full()).unwrap();
+            let (warm, cold) = (said(&warm.store()), said(&cold.store()));
+            assert_ne!(first.0, cold.0, "premise: the edges differ");
+            assert_ne!(first.1, cold.1, "premise: the dead symbols differ");
+            assert_eq!(warm.0, cold.0, "the edges come from the resolver");
+            if warm != cold {
+                wrong.push(format!("{before} to {after}, drained: {drained}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "stale after: {wrong:#?}");
+}
+
 #[test]
 fn warm_daemon_enforces_memory_cap_and_idle_eviction() {
     // 1. Tight memory cap (1 byte) refuses retention and counts eviction.

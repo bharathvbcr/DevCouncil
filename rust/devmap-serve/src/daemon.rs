@@ -586,6 +586,17 @@ fn refusal_lies_in_excluded_dir(root: &Path, policy: &PathPolicy, rel_path: &str
                 .is_ok_and(|metadata| metadata.is_dir()))
 }
 
+/// The files an analysis has to look at after an edit: the edited ones, and
+/// every one that was resolved again. An edit can move an edge in a file it did
+/// not touch, by changing what a function there returns.
+fn with_resolved_files(
+    mut edited: std::collections::BTreeSet<String>,
+    produced: &std::collections::BTreeMap<String, devmap_resolve::resolver::ReusedFileResolution>,
+) -> std::collections::BTreeSet<String> {
+    edited.extend(produced.keys().cloned());
+    edited
+}
+
 impl Daemon {
     pub fn new(store: Store, root: std::path::PathBuf) -> Self {
         let ipc_path = default_ipc_path_for(&root);
@@ -2293,6 +2304,7 @@ impl Daemon {
             drop(reused_lsp_files);
         }
 
+        let analyzed = with_resolved_files(scope_affected, &produced);
         let (mut analysis, architecture, precomputed_intel, symbol_sizes) =
             if let Some(prev) = warm_entry.take() {
                 let inc =
@@ -2304,7 +2316,7 @@ impl Daemon {
                         new_resolution: &resolution,
                         discovery,
                         packages: Some(&package_manifests),
-                        affected_files: &scope_affected,
+                        affected_files: &analyzed,
                         deleted_files: &scope_deleted,
                         full: full_resolve_scope,
                         manifest_changed,
@@ -2323,7 +2335,7 @@ impl Daemon {
                         &prev.resolution,
                         &resolution,
                         &inc.summary,
-                        &scope_affected,
+                        &analyzed,
                         &scope_deleted,
                         inc.communities_changed || full_resolve_scope || manifest_changed,
                     );
@@ -2332,12 +2344,7 @@ impl Daemon {
                 let symbol_sizes = if full_resolve_scope {
                     build_symbol_sizes(&extractions)
                 } else {
-                    update_symbol_sizes(
-                        &prev.symbol_sizes,
-                        &extractions,
-                        &scope_affected,
-                        &scope_deleted,
-                    )
+                    update_symbol_sizes(&prev.symbol_sizes, &extractions, &analyzed, &scope_deleted)
                 };
                 let precomputed_intel = if full_resolve_scope {
                     devmap_analyze::compute_precomputed_intel(
@@ -2353,7 +2360,7 @@ impl Daemon {
                         &prev.symbol_sizes,
                         &symbol_sizes,
                         &live_files,
-                        &scope_affected,
+                        &analyzed,
                         &scope_deleted,
                     )
                 };
@@ -2860,6 +2867,7 @@ impl Daemon {
         let resolve_seconds = resolve_started.elapsed().as_secs_f64();
 
         let analyze_started = std::time::Instant::now();
+        let analyzed = with_resolved_files(affected_set.clone(), &produced);
         let (mut analysis, architecture, precomputed_intel, symbol_sizes, incremental_analysis) =
             if let Some(prev) = warm_entry.take() {
                 let inc =
@@ -2871,7 +2879,7 @@ impl Daemon {
                         new_resolution: &resolution,
                         discovery,
                         packages: Some(&package_manifests),
-                        affected_files: &affected_set,
+                        affected_files: &analyzed,
                         deleted_files: &deleted_set,
                         full: full_scope,
                         manifest_changed,
@@ -2890,7 +2898,7 @@ impl Daemon {
                         &prev.resolution,
                         &resolution,
                         &inc.summary,
-                        &affected_set,
+                        &analyzed,
                         &deleted_set,
                         inc.communities_changed || full_scope || manifest_changed,
                     );
@@ -2899,12 +2907,7 @@ impl Daemon {
                 let symbol_sizes = if full_scope {
                     build_symbol_sizes(&extractions)
                 } else {
-                    update_symbol_sizes(
-                        &prev.symbol_sizes,
-                        &extractions,
-                        &affected_set,
-                        &deleted_set,
-                    )
+                    update_symbol_sizes(&prev.symbol_sizes, &extractions, &analyzed, &deleted_set)
                 };
                 let precomputed_intel = if full_scope {
                     devmap_analyze::compute_precomputed_intel(
@@ -2920,7 +2923,7 @@ impl Daemon {
                         &prev.symbol_sizes,
                         &symbol_sizes,
                         &live_files,
-                        &affected_set,
+                        &analyzed,
                         &deleted_set,
                     )
                 };
