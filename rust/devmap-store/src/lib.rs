@@ -4,6 +4,7 @@ pub mod coverage;
 pub mod csr;
 pub mod db;
 pub mod delta;
+pub mod disk_space;
 pub mod edge_index;
 pub mod index_state;
 // The extraction and resolution-reuse caches belong to the *build* path: they

@@ -382,7 +382,8 @@ impl Store {
 
     /// How long a TRUNCATE checkpoint waits for a reader before falling back to
     /// PASSIVE. See [`Store::checkpoint_wal`] for why it is not zero.
-    const CHECKPOINT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+    pub(super) const CHECKPOINT_BUSY_TIMEOUT: std::time::Duration =
+        std::time::Duration::from_millis(250);
 
     /// Reclaim free pages, cheaply where the database allows it.
     ///

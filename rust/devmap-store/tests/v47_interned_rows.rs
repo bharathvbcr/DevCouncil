@@ -282,6 +282,134 @@ fn an_upgrade_that_runs_out_of_room_leaves_the_v45_store_whole() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Refused before the first write: a full disk hurts every other program on it,
+/// and the log a failed upgrade wrote stays until its last reader is gone.
+#[test]
+fn an_upgrade_without_room_for_it_is_refused_before_it_writes() {
+    let dir = scratch("no-room");
+    let db = dir.join("store.sqlite");
+    let before = large_v45_store(&db);
+    let bytes = fs::read(&db).unwrap();
+    let size = bytes.len() as u64;
+    let need = devmap_store::disk_space::upgrade_needs(size);
+    assert!(need > size, "the store is copied into the log");
+
+    let refused = devmap_store::disk_space::with_free_bytes(Some(need - 1), || Store::open(&db));
+    let error = refused.err().expect("the upgrade is refused").to_string();
+    for part in ["free", "schema 45", "store.sqlite"] {
+        assert!(error.contains(part), "{part:?} is not in: {error}");
+    }
+    assert!(fs::read(&db).unwrap() == bytes, "the store was written to");
+    let log = dir.join("store.sqlite-wal");
+    assert_eq!(fs::metadata(&log).map_or(0, |meta| meta.len()), 0);
+
+    assert_eq!(schema_version(&db), 45);
+    drop(
+        devmap_store::disk_space::with_free_bytes(Some(need), || Store::open(&db))
+            .expect("exactly enough is enough"),
+    );
+    assert_eq!(moved_rows(&db), before);
+    // A store at this schema needs no room to be opened.
+    drop(devmap_store::disk_space::with_free_bytes(Some(0), || Store::open(&db)).unwrap());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A filesystem that does not say how much is free cannot be checked. The
+/// upgrade goes on, because its one transaction leaves the old store whole.
+#[test]
+fn an_upgrade_goes_on_where_free_space_is_unknown() {
+    let dir = scratch("unknown-room");
+    let db = dir.join("store.sqlite");
+    let before = large_v45_store(&db);
+    drop(devmap_store::disk_space::with_free_bytes(None, || Store::open(&db)).unwrap());
+    assert_eq!(schema_version(&db), CURRENT_SCHEMA_VERSION);
+    assert_eq!(moved_rows(&db), before);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The pages the old tables held are moved after the commit. Moving them inside
+/// it wrote them to the log beside everything the upgrade had already written.
+#[test]
+fn an_upgrade_returns_its_free_pages_after_the_commit() {
+    let dir = scratch("reclaim");
+    let db = dir.join("store.sqlite");
+    large_v45_store(&db);
+    // Text the old tables held inline, so that most of the store is given back.
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60000)
+             INSERT INTO payload_literals
+                 (payload_id, line, span_start, value, qualified_name, symbol_name)
+             SELECT (SELECT MIN(payload_id) FROM file_payloads), i, 9000000 + i,
+                    printf('same-%0400d', 0), 'app.py::filler', 'filler'
+               FROM n;",
+        )
+        .unwrap();
+    }
+    let size = fs::metadata(&db).unwrap().len();
+    // An idle reader: its connection is open and reads nothing. While it is
+    // there the log is not removed, so its length is what the upgrade left.
+    let reader = Connection::open(&db).unwrap();
+    assert_eq!(rows(&reader, "PRAGMA user_version"), ["Integer(45)"]);
+    drop(Store::open(&db).expect("the store upgrades"));
+    let log = fs::metadata(dir.join("store.sqlite-wal")).map_or(0, |meta| meta.len());
+    assert_eq!(log, 0, "the upgrade left its log behind");
+    let after = fs::metadata(&db).unwrap().len();
+    assert!(after < size / 2, "{size} bytes before, {after} after");
+    assert_eq!(rows(&reader, "PRAGMA freelist_count"), ["Integer(0)"]);
+    drop(reader);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// While a reader keeps the log from being emptied, moving the freed pages only
+/// makes it longer. The upgrade leaves them for a later build.
+#[test]
+fn an_upgrade_under_a_reader_does_not_lengthen_the_log_to_free_pages() {
+    let dir = scratch("reclaim-under-reader");
+    let db = dir.join("store.sqlite");
+    let before = large_v45_store(&db);
+    let reader = Connection::open(&db).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    assert_eq!(rows(&reader, "PRAGMA user_version"), ["Integer(45)"]);
+    let store = Store::open(&db).expect("the store upgrades beside a reader");
+    let free = |conn: &Connection| -> i64 {
+        conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap()
+    };
+    let conn = Connection::open(&db).unwrap();
+    assert!(free(&conn) > 0, "the pages were moved under a reader");
+    assert_eq!(rows(&reader, "PRAGMA user_version"), ["Integer(45)"]);
+    reader.execute_batch("COMMIT").unwrap();
+    drop((reader, conn, store));
+    assert_eq!(moved_rows(&db), before);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A failed upgrade hands its log back although a reader is still attached.
+#[cfg(unix)]
+#[test]
+fn a_failed_upgrade_does_not_leave_its_log_behind() {
+    let dir = scratch("failed-log");
+    let db = dir.join("store.sqlite");
+    let before = large_v45_store(&db);
+    let reader = Connection::open(&db).unwrap();
+    assert_eq!(rows(&reader, "PRAGMA user_version"), ["Integer(45)"]);
+    let output = Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 2048 && exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap())
+        .args(UPGRADE_ARGS)
+        .env(UPGRADE_DB, &db)
+        .output()
+        .expect("spawn the upgrading process");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("REFUSED"));
+    let log = fs::metadata(dir.join("store.sqlite-wal")).map_or(0, |meta| meta.len());
+    assert_eq!(log, 0, "the failed upgrade left {log} bytes of log");
+    drop(reader);
+    assert_whole_then_upgrades(&db, &before);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Reasons outlive the rows that named them until a prune. With no row left to
 /// fill the symbol dictionary first, the reasons are what it starts with.
 #[test]
