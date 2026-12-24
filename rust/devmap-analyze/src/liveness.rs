@@ -3542,6 +3542,46 @@ fn rust_cfg_test_mod_files(extractions: &[Extraction]) -> HashSet<String> {
     result
 }
 
+/// The symbols of one file, as a `pub use` of a module written in it finds them.
+struct InlineModuleSymbols<'a> {
+    by_name: HashMap<&'a str, Vec<&'a ExtractedSymbol>>,
+    /// Exported symbols by each module path they sit under.
+    exported_under: HashMap<&'a str, Vec<&'a ExtractedSymbol>>,
+}
+
+impl<'a> InlineModuleSymbols<'a> {
+    fn of(ext: &'a Extraction) -> Self {
+        let file_prefix = format!("{}::", ext.file_path);
+        let mut found = Self {
+            by_name: HashMap::new(),
+            exported_under: HashMap::new(),
+        };
+        for sym in &ext.symbols {
+            if sym.kind == SymbolKind::File {
+                continue;
+            }
+            let Some(rel_qname) = sym.qualified_name.strip_prefix(&file_prefix) else {
+                continue;
+            };
+            found
+                .by_name
+                .entry(sym.name.as_str())
+                .or_default()
+                .push(sym);
+            if sym.is_exported {
+                for (at, _) in rel_qname.match_indices("::") {
+                    found
+                        .exported_under
+                        .entry(&rel_qname[..at])
+                        .or_default()
+                        .push(sym);
+                }
+            }
+        }
+        found
+    }
+}
+
 /// Qualified names of Rust symbols re-exported via `pub use ...;` (named or
 /// glob), either from another file via an `Imports` edge or from an inline
 /// `mod` in the same file.
@@ -3576,6 +3616,11 @@ fn rust_reexported_symbols<R: ResolutionView>(
         if ext.exports.is_empty() {
             continue;
         }
+        // `pub use` leaves are not capped, so none of them may cost a look
+        // through every symbol, and a repeated one costs nothing.
+        let mut seen: HashSet<(&str, Option<&str>)> = HashSet::new();
+        let mut globbed: HashSet<&str> = HashSet::new();
+        let mut inline: Option<InlineModuleSymbols> = None;
         for exp in &ext.exports {
             let Some(spec) = exp.module_specifier.as_deref() else {
                 continue;
@@ -3585,6 +3630,9 @@ fn rust_reexported_symbols<R: ResolutionView>(
             } else {
                 Some(exp.local_name.as_deref().unwrap_or(&exp.exported_name))
             };
+            if !seen.insert((spec, target_name)) {
+                continue;
+            }
             // 1. Cross-file `pub use` re-export via resolved `Imports` edges
             // whose target file matches `spec`.
             let first = spec.trim_start_matches("::").split("::").next();
@@ -3618,6 +3666,9 @@ fn rust_reexported_symbols<R: ResolutionView>(
                         }
                         continue;
                     }
+                    if !globbed.insert(tf) {
+                        continue;
+                    }
                     for sym in &target_ext.symbols {
                         if sym.kind != SymbolKind::File && sym.is_exported {
                             reexported.insert(sym.qualified_name.clone());
@@ -3631,34 +3682,13 @@ fn rust_reexported_symbols<R: ResolutionView>(
                     .strip_prefix("self::")
                     .or_else(|| spec.strip_prefix("crate::"))
                     .unwrap_or(spec);
-                for sym in &ext.symbols {
-                    if sym.kind == SymbolKind::File {
-                        continue;
-                    }
-                    let Some(rel_qname) = sym
-                        .qualified_name
-                        .strip_prefix(&format!("{}::", ext.file_path))
-                    else {
-                        continue;
-                    };
-                    let matches_item = match target_name {
-                        Some(name) => {
-                            sym.name == name
-                                || rel_qname == name
-                                || rel_qname
-                                    .strip_prefix(&format!("{inline_mod_prefix}::"))
-                                    .is_some_and(|rest| rest == name)
-                        }
-                        None => {
-                            rel_qname
-                                .strip_prefix(&format!("{inline_mod_prefix}::"))
-                                .is_some()
-                                && sym.is_exported
-                        }
-                    };
-                    if matches_item {
-                        reexported.insert(sym.qualified_name.clone());
-                    }
+                let inline = inline.get_or_insert_with(|| InlineModuleSymbols::of(ext));
+                let matched = match target_name {
+                    Some(name) => inline.by_name.get(name),
+                    None => inline.exported_under.get(inline_mod_prefix),
+                };
+                for sym in matched.into_iter().flatten() {
+                    reexported.insert(sym.qualified_name.clone());
                 }
             }
         }

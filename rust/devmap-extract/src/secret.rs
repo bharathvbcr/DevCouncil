@@ -61,6 +61,43 @@ fn kept_literal_value(secret: bool, value: &str) -> Cow<'_, str> {
     }
 }
 
+/// Whether an expression kept as source text quotes a string. The text is cut at
+/// a length, so an opening quote alone is enough; a Rust lifetime reads as one.
+fn quotes_a_string(text: &str) -> bool {
+    text.contains(['"', '\'', '`'])
+}
+
+/// [`kept_literal_value`] for an expression kept as source text. One that quotes
+/// nothing is structure and stays.
+fn withhold_quoted(secret: bool, text: &mut Option<String>) {
+    let Some(written) = text.as_deref().filter(|text| quotes_a_string(text)) else {
+        return;
+    };
+    let kept = kept_literal_value(secret, written);
+    if kept != written {
+        let kept = kept.into_owned();
+        *text = Some(kept);
+    }
+}
+
+/// [`withhold_quoted`] for `field` of every row in `rows` of a secret file's
+/// stored payload. Returns whether anything changed.
+fn withhold_quoted_json(payload: &mut serde_json::Value, rows: &str, field: &str) -> bool {
+    let mut changed = false;
+    let rows = payload.get_mut(rows).and_then(|v| v.as_array_mut());
+    for text in rows
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row.get_mut(field))
+    {
+        if text.as_str().is_some_and(quotes_a_string) {
+            *text = serde_json::Value::from(WITHHELD_LITERAL_VALUE);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Replaces the credential values an extraction carries.
 ///
 /// Every literal, and the URL of every HTTP client call, passes through
@@ -68,7 +105,8 @@ fn kept_literal_value(secret: bool, value: &str) -> Cow<'_, str> {
 /// a runtime entry name — have the literal as their `name`, so they follow
 /// it: dropped from a secret file, and dropped elsewhere when the name carries
 /// a credential shape (an AWS key id is identifier-shaped). A secret file also
-/// loses its docstrings, which are its own prose. Symbols, spans, calls and
+/// loses its docstrings, which are its own prose. A receiver or an initializer
+/// that quotes a string follows the literal rule as well. Symbols, spans, calls and
 /// the other references are kept: they say where code is, not what a
 /// credential is.
 pub fn withhold_secret_values(extraction: &mut Extraction) {
@@ -88,6 +126,20 @@ pub fn withhold_secret_values(extraction: &mut Extraction) {
             let kept = kept.into_owned();
             site.url = kept;
         }
+    }
+    for call in extraction
+        .calls
+        .iter_mut()
+        .chain(&mut extraction.rust_implicit_calls)
+        .chain(&mut extraction.rust_try_conversions)
+    {
+        withhold_quoted(secret, &mut call.receiver_expr);
+    }
+    for reference in &mut extraction.references {
+        withhold_quoted(secret, &mut reference.receiver_expr);
+    }
+    for binding in &mut extraction.local_bindings {
+        withhold_quoted(secret, &mut binding.initializer);
     }
     extraction.references.retain(|reference| {
         !matches!(
@@ -139,6 +191,15 @@ pub fn withhold_secret_values_json(path: &str, payload: &mut serde_json::Value) 
             }
         }
     }
+    for rows in [
+        "calls",
+        "rust_implicit_calls",
+        "rust_try_conversions",
+        "references",
+    ] {
+        changed |= withhold_quoted_json(payload, rows, "receiver_expr");
+    }
+    changed |= withhold_quoted_json(payload, "local_bindings", "initializer");
     if let Some(symbols) = payload.get_mut("symbols").and_then(|v| v.as_array_mut()) {
         for symbol in symbols {
             if let Some(docstring) = symbol.get_mut("docstring") {
@@ -292,6 +353,54 @@ def slack():
 
         let mut ordinary = serde_json::to_value(crate::extract_file("src/db.py", SOURCE)).unwrap();
         assert!(!withhold_secret_values_json("src/db.py", &mut ordinary));
+    }
+
+    /// The literal rule holds for expressions kept as source text.
+    #[test]
+    fn expression_text_follows_the_literal_rule() {
+        let source = r#"
+pub fn show() {
+    println!("{}", connect("hunter2").status);
+    let host = "hunter2".to_string().len();
+    let plain = pool.first.status;
+    println!("{}", pool.second.status);
+}
+"#;
+        let mut raw = crate::extract_file("src/db.rs", source);
+        let holds = |extraction: &Extraction| {
+            extraction
+                .references
+                .iter()
+                .filter_map(|r| r.receiver_expr.as_deref())
+                .any(|receiver| receiver.contains("hunter2"))
+        };
+        assert!(holds(&raw), "premise: the macro read keeps its receiver");
+        raw.file_path = "secrets/db.rs".to_string();
+        raw.source_code = None;
+        let mut json = serde_json::to_value(&raw).unwrap();
+        assert!(withhold_secret_values_json(&raw.file_path, &mut json));
+        assert!(!withhold_secret_values_json(&raw.file_path, &mut json));
+        withhold_secret_values(&mut raw);
+        let structured = serde_json::to_value(&raw).unwrap();
+        for field in ["calls", "references", "local_bindings"] {
+            assert_eq!(json.get(field), structured.get(field), "{field}");
+        }
+        assert_eq!(carries_planted(&json.to_string()), None);
+        assert!(
+            raw.references
+                .iter()
+                .any(|r| r.receiver_expr.as_deref() == Some("pool.second")),
+            "a receiver that quotes nothing is structure and stays"
+        );
+
+        let shaped = source.replace("hunter2", PLANTED[0]);
+        let mut ordinary = crate::extract_file("src/db.rs", &shaped).for_durable_store();
+        ordinary.source_code = None;
+        let stored = serde_json::to_string(&ordinary).unwrap();
+        assert!(
+            !stored.contains(PLANTED[0]),
+            "a credential shape is redacted"
+        );
     }
 
     /// A made-up password, assembled at run time so that no credential-shaped
