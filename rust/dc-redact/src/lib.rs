@@ -1351,7 +1351,108 @@ struct ContextPattern {
     name: &'static str,
     /// Bytes of a match the redaction keeps visible.
     keep: usize,
+    /// Bytes of which a match holds at least one. A line with none of them is
+    /// not searched.
+    needs: ByteSet,
     spans: ContextSpanFn,
+}
+
+/// A set of bytes: the ASCII ones by value, every other byte as one.
+#[derive(Clone, Copy)]
+struct ByteSet {
+    ascii: u128,
+    other: bool,
+}
+
+impl ByteSet {
+    const fn of(bytes: &[u8]) -> Self {
+        let mut set = ByteSet {
+            ascii: 0,
+            other: false,
+        };
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at].is_ascii() {
+                set.ascii |= 1 << bytes[at];
+            } else {
+                set.other = true;
+            }
+            at += 1;
+        }
+        set
+    }
+
+    fn meets(self, other: ByteSet) -> bool {
+        self.ascii & other.ascii != 0 || (self.other && other.other)
+    }
+}
+
+/// Which of [`SECRET_PATTERNS`] a line could match, from its bytes and length
+/// alone: bit `n` is row `n`.
+///
+/// Every literal and string-made name in a build is scanned against the whole
+/// table, nearly all of them short words that hold no `-`, `_` or digit any
+/// prefix starts with. A pattern left out here would have found nothing: its
+/// prefix has a byte the line lacks, or its shortest token is longer than the
+/// line.
+struct PatternGate {
+    /// By ASCII byte: the patterns whose prefix does not contain it.
+    without: [u128; 128],
+    /// Every byte some prefix contains.
+    prefix_bytes: u128,
+    /// By line length: the patterns a line that long has room for. A longer
+    /// line has room for all of them.
+    room: [u128; 128],
+}
+
+static PATTERN_GATE: PatternGate = PatternGate::build();
+
+impl PatternGate {
+    const fn build() -> Self {
+        assert!(SECRET_PATTERNS.len() <= u128::BITS as usize);
+        let mut gate = PatternGate {
+            without: [u128::MAX; 128],
+            prefix_bytes: 0,
+            room: [0; 128],
+        };
+        let mut row = 0;
+        while row < SECRET_PATTERNS.len() {
+            let pattern = &SECRET_PATTERNS[row];
+            let prefix = pattern.prefix.as_bytes();
+            // The PEM rows match in either case and state no token length, so
+            // only their dashes are asked for.
+            let pem = prefix[0] == b'-';
+            let mut at = 0;
+            while at < prefix.len() {
+                let byte = prefix[at];
+                assert!(byte.is_ascii());
+                if !pem || byte == b'-' {
+                    gate.without[byte as usize] &= !(1 << row);
+                    gate.prefix_bytes |= 1 << byte;
+                }
+                at += 1;
+            }
+            let shortest = if pem { prefix.len() } else { pattern.min_len };
+            assert!(shortest < gate.room.len());
+            let mut len = shortest;
+            while len < gate.room.len() {
+                gate.room[len] |= 1 << row;
+                len += 1;
+            }
+            row += 1;
+        }
+        gate
+    }
+
+    fn rows(&self, line: &str, bytes: ByteSet) -> u128 {
+        let mut rows = self.room[line.len().min(self.room.len() - 1)];
+        let mut absent = self.prefix_bytes & !bytes.ascii;
+        while rows != 0 && absent != 0 {
+            rows &= self.without[absent.trailing_zeros() as usize];
+            absent &= absent - 1;
+        }
+        rows
+    }
 }
 
 /// Searched after [`SECRET_PATTERNS`], so a vendor-shaped value is named by its
@@ -1360,66 +1461,80 @@ const CONTEXT_PATTERNS: &[ContextPattern] = &[
     ContextPattern {
         name: "private key block",
         keep: "-----BEGIN".len(),
+        needs: ByteSet::of(b"-"),
         spans: pem_partial_block_spans,
     },
     ContextPattern {
         name: "json web token",
         keep: 3,
+        needs: ByteSet::of(b"."),
         spans: jwt_spans,
     },
     ContextPattern {
         name: "discord bot token",
         keep: 0,
+        needs: ByteSet::of(b"."),
         spans: discord_bot_token_spans,
     },
     ContextPattern {
         name: "telegram bot token",
         keep: 0,
+        needs: ByteSet::of(b":"),
         spans: telegram_bot_token_spans,
     },
     ContextPattern {
         name: "http authorization credential",
         keep: 0,
+        needs: ByteSet::of(b" \t"),
         spans: auth_scheme_spans,
     },
     ContextPattern {
         name: "http cookie credential",
         keep: 0,
+        needs: ByteSet::of(b":"),
         spans: cookie_header_spans,
     },
     ContextPattern {
         name: "http auth header",
         keep: 0,
+        needs: ByteSet::of(b":="),
         spans: auth_header_spans,
     },
     ContextPattern {
         name: "password in a url",
         keep: 0,
+        needs: ByteSet::of(b":"),
         spans: url_password_spans,
     },
     ContextPattern {
         name: "gitlab incoming email token",
         keep: 0,
+        needs: ByteSet::of(b"+"),
         spans: gitlab_incoming_email_spans,
     },
     ContextPattern {
         name: "password on a command line",
         keep: 0,
+        // A second word, which any Unicode white space can start.
+        needs: ByteSet::of(b" \t\n\x0b\x0c\r\x80"),
         spans: cli_password_spans,
     },
     ContextPattern {
         name: "http authorization header",
         keep: 0,
+        needs: ByteSet::of(b":="),
         spans: strict_authorization_header_spans,
     },
     ContextPattern {
         name: "http cookie header",
         keep: 0,
+        needs: ByteSet::of(b":"),
         spans: strict_cookie_header_spans,
     },
     ContextPattern {
         name: "credential assigned to a named key",
         keep: 0,
+        needs: ByteSet::of(b":="),
         spans: assignment_spans,
     },
 ];
@@ -2448,11 +2563,18 @@ fn detections_at<'a>(
     boundary: &'a dyn Fn(usize) -> bool,
     options: ScanOptions,
 ) -> impl Iterator<Item = (&'static str, std::ops::Range<usize>, usize)> + 'a {
-    let prefixed = SECRET_PATTERNS.iter().flat_map(move |p| {
+    let bytes = ByteSet::of(line.as_bytes());
+    let rows = PATTERN_GATE.rows(line, bytes);
+    let possible = (0..SECRET_PATTERNS.len()).filter(move |row| (rows >> row) & 1 == 1);
+    let prefixed = possible.flat_map(move |row| {
+        let p = &SECRET_PATTERNS[row];
         p.spans(line, boundary)
             .map(move |s| (p.name, s, p.prefix.len()))
     });
-    let contextual = CONTEXT_PATTERNS.iter().flat_map(move |p| {
+    let contextual = CONTEXT_PATTERNS
+        .iter()
+        .filter(move |p| p.needs.meets(bytes));
+    let contextual = contextual.flat_map(move |p| {
         (p.spans)(line, boundary, options)
             .into_iter()
             .map(move |s| (p.name, s, p.keep))
@@ -7131,6 +7253,131 @@ mod redaction_tests {
         }
     }
 
+    /// [`detections_at`] with no gate: every row of both tables, on every line.
+    fn ungated(
+        line: &str,
+        boundary: &dyn Fn(usize) -> bool,
+        options: ScanOptions,
+    ) -> Vec<(&'static str, std::ops::Range<usize>, usize)> {
+        let prefixed = SECRET_PATTERNS.iter().flat_map(|p| {
+            let spans = p.spans(line, boundary);
+            spans.map(move |s| (p.name, s, p.prefix.len()))
+        });
+        let contextual = CONTEXT_PATTERNS.iter().flat_map(|p| {
+            let spans = (p.spans)(line, boundary, options).into_iter();
+            spans.map(move |s| (p.name, s, p.keep))
+        });
+        prefixed.chain(contextual).collect()
+    }
+
+    /// Scans `line` in both profiles with the gate and without, and returns the
+    /// rows that matched.
+    fn assert_the_gate_skips_nothing(line: &str) -> std::collections::BTreeSet<&'static str> {
+        let mut found = std::collections::BTreeSet::new();
+        for mode in [RedactionMode::HighConfidence, RedactionMode::StrictEgress] {
+            let options = ScanOptions::default().with_mode(mode);
+            for everywhere in [false, true] {
+                let boundary = |_: usize| everywhere;
+                let gated: Vec<_> = detections_at(line, &boundary, options).collect();
+                let all = ungated(line, &boundary, options);
+                assert_eq!(gated, all, "{mode:?}: {line:?}");
+                found.extend(gated.into_iter().map(|(name, ..)| name));
+            }
+            // What a row says it needs, it needs: without those bytes it
+            // finds nothing, however much else of the line is there.
+            for p in CONTEXT_PATTERNS {
+                let needed = |c: char| {
+                    let mut bytes = [0; 4];
+                    ByteSet::of(c.encode_utf8(&mut bytes).as_bytes()).meets(p.needs)
+                };
+                let without = line.replace(needed, "x");
+                let spans = (p.spans)(&without, &|_| true, options);
+                assert!(spans.is_empty(), "{mode:?}, {}: {without:?}", p.name);
+            }
+        }
+        found
+    }
+
+    /// The gate only skips rows that find nothing, on lines built to sit at the
+    /// edge of every row: its prefix, bodies around its floor, one byte changed,
+    /// and the contexts the second table reads. Under strict egress too, whose
+    /// detectors excuse less and read whole headers.
+    #[test]
+    fn a_gated_scan_finds_exactly_what_an_ungated_one_does() {
+        let frames = [
+            ("", ""),
+            ("x = '", "'"),
+            ("password: ", ""),
+            ("Authorization: Bearer ", ""),
+            ("AUTHORIZATION\tDIGEST response=", ""),
+            ("Cookie: session=", "; b=c"),
+            ("Authorization: ", ""),
+            ("authorization = token ", ""),
+            ("authorization ", ""),
+            ("{\"Authorization\": ", " }"),
+            (r#"{\"authorization\": \""#, r#"\"}"#),
+            ("Set-Cookie: a=", ""),
+            (r"\r\nCookie: a=", r"\r\n"),
+            ("cookie a=", ""),
+            ("x-api-key=", ""),
+            ("https://user:", "@host/p"),
+            ("incoming+group-1-", "-issue-2@example.com"),
+            ("mysql -p", " db"),
+            ("sshpass\u{a0}-p\u{a0}", ""),
+            ("curl\u{2003}-u\u{2003}me:", ""),
+            ("password\u{b}", ""),
+            ("123456789:", ""),
+            ("bot12345678:AAH", ""),
+            (
+                fixture("-----be¦gin rsa private key-----"),
+                fixture("-----e¦nd rsa private key-----"),
+            ),
+            ("é", "é"),
+        ];
+        const ALPHABET: &[u8] = b"Zq7fK2mB9xWc4LrT0vNa8eYd3HgJ5pSu6RiQ1oPt-_.abcdef0123456789";
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % below
+        };
+        let mut found = std::collections::BTreeSet::new();
+        let mut check = |line: &str| {
+            found.extend(assert_the_gate_skips_nothing(line));
+        };
+        let jwt = fixture("eyJhbGciOiJIUzI1NiJ9.ey¦JzdWIiOiIxMjM0In0.");
+        let floors = SECRET_PATTERNS.iter().map(|p| (p.prefix, p.min_len));
+        for (prefix, floor) in floors.chain([("", 35), (jwt, 60)]) {
+            for frame in frames {
+                for extra in [-1i32, 0, 1, 40] {
+                    let body = (floor as i32 + extra - prefix.len() as i32).max(0) as usize;
+                    let body: String = (0..body)
+                        .map(|_| ALPHABET[next(ALPHABET.len())] as char)
+                        .collect();
+                    let line = format!("{}{prefix}{body}{}", frame.0, frame.1);
+                    check(&line);
+                    let at = next(line.len());
+                    if line.is_char_boundary(at) && line.is_char_boundary(at + 1) {
+                        check(&format!("{}{}", &line[..at], &line[at + 1..]));
+                        check(&format!("{}{}{}", &line[..at], "K", &line[at + 1..]));
+                    }
+                }
+            }
+        }
+        for line in include_str!("../tests/corpus_golden.tsv").lines() {
+            check(line);
+        }
+        assert!(
+            found.len() > 60,
+            "only {} rows ever matched: {found:?}",
+            found.len()
+        );
+        for strict in ["http authorization header", "http cookie header"] {
+            assert!(found.contains(strict), "{strict} never matched: {found:?}");
+        }
+    }
+
     /// The table's own invariant: a key is longer than its prefix, so the
     /// body check never slices a token shorter than the prefix it starts with.
     #[test]
@@ -7896,6 +8143,9 @@ mod redaction_tests {
     /// Strict redaction hides `needle`, every strict entry point agrees the
     /// input carried a secret, and the output is stable when redacted again.
     fn assert_strict_withholds(label: &str, input: &str, needle: &str) -> String {
+        input.lines().for_each(|line| {
+            assert_the_gate_skips_nothing(line);
+        });
         let out = redact_secrets_with_mode(input, STRICT);
         assert!(!out.contains(needle), "{label}: leaked in {out:?}");
         assert!(

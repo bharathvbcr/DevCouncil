@@ -2,7 +2,8 @@
 //!
 //! `impact` lists the unresolved call sites that name its target
 //! (`Store::unresolved_sites_naming`, `WHERE u.callee_name IN (…)`). Schema v21
-//! dropped the only index on `unresolved_rows.callee_name` on the grounds that
+//! dropped the only index on `unresolved_rows.callee_name` (`callee_id` of
+//! `ledger_rows` since v47, under the same index name) on the grounds that
 //! no production statement filtered on it; this reader came later, and
 //! `EXPLAIN QUERY PLAN` shows it scanning the whole ledger on every call.
 //!
@@ -71,7 +72,7 @@ fn run(
     Connection::open(without)?.execute_batch("DROP INDEX IF EXISTS idx_unresolved_rows_callee")?;
     let built = Instant::now();
     Connection::open(with)?.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_unresolved_rows_callee ON unresolved_rows(callee_name)",
+        "CREATE INDEX IF NOT EXISTS idx_unresolved_rows_callee ON ledger_rows(callee_id)",
     )?;
     let index_build = built.elapsed();
     let (size_without, size_with) = (
