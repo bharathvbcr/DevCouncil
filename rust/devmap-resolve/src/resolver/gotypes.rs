@@ -521,7 +521,7 @@ impl Resolver {
                 if matches!(alias.as_deref(), Some("_") | Some(".")) {
                     continue;
                 }
-                let resolved = self.resolve_go_import(spec);
+                let resolved = self.resolve_go_import(file, spec);
                 let repo_key = resolved
                     .iter()
                     .find_map(|target| self.go_pkg_of_file(target));
