@@ -78,7 +78,12 @@ fn opens_in_source() -> BTreeMap<String, usize> {
     rust_files(&src, &mut files);
     let mut sites = BTreeMap::new();
     for file in files {
-        let name = file.strip_prefix(&src).unwrap().to_string_lossy();
+        // The list names its files with `/` on every system.
+        let name = file
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
         let text = std::fs::read_to_string(&file).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         let mut function = "";

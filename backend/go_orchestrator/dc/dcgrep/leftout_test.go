@@ -3,7 +3,6 @@ package dcgrep
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -35,10 +34,7 @@ func TestTheRealSearchersLeftOutBreakdownIsAccepted(t *testing.T) {
 		"locked.txt":   "secret\n",
 	})
 	lockedPath := filepath.Join(root, "locked.txt")
-	if err := os.Chmod(lockedPath, 0o000); err != nil {
-		t.Fatalf("chmod locked.txt: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(lockedPath, 0o644) })
+	makeUnopenable(t, lockedPath)
 
 	built, err := realClient(t, root).Index(context.Background(), IndexRequest{})
 	if err != nil {
