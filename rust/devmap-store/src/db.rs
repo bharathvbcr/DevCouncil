@@ -472,6 +472,42 @@ fn unsupported_schema_error(store: &str, found: i32) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(UnsupportedSchema::new(store, found)))
 }
 
+/// Typed refusal to upgrade a store whose disk has no room for it, so that a
+/// caller does not answer it with another large write to the same disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoRoomForUpgrade {
+    /// Free bytes asked for.
+    pub needed: u64,
+    /// Free bytes there were.
+    pub free: u64,
+    message: String,
+}
+
+impl NoRoomForUpgrade {
+    /// The refusal of `store`, found at schema `found`.
+    pub fn new(store: &str, found: i32, needed: u64, free: u64) -> Self {
+        Self {
+            needed,
+            free,
+            message: format!(
+                "devmap store {store} is at schema {found}, and upgrading it to schema \
+                 {CURRENT_SCHEMA_VERSION} asks for {} MiB of free space on its disk; {} MiB \
+                 are free. The store was not upgraded; make room and run `devmap build` again",
+                needed.div_ceil(1 << 20),
+                free >> 20
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for NoRoomForUpgrade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NoRoomForUpgrade {}
+
 /// Typed refusal when one or more declared indexes are missing from a store.
 ///
 /// Carried inside `rusqlite::Error::ToSqlConversionFailure` so existing

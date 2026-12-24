@@ -469,7 +469,10 @@ fn run_build(
     // A staged `--seed-from` stays off `cli.db()` until this worktree's own
     // generation commits, and always writes consumer artifacts (`repo_map.json`
     // and `code_graph.json`) so a seeded worktree never lacks a manifest (`F2`).
-    let mut staged_seed = seed.as_ref().and_then(|seed| seed.stage(cli, progress));
+    let mut staged_seed = match &seed {
+        Some(seed) => seed.stage(cli, progress)?,
+        None => None,
+    };
     let include_code_graph = *write_manifest || staged_seed.is_some();
     let emit_artifacts = include_code_graph || *write_repo_map;
     // `build_ms` starts here, once the lock is held, so it means the same on
