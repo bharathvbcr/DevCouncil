@@ -1319,7 +1319,8 @@ func isNextCount(after []string) bool {
 // "web | "). hasGenericJSTestPassSummary takes "pass N" at any position, so
 // the only "fail N" ignored here is one inside a sentence, with a word on both
 // sides of it: "simulating fail 3 of the retry loop". A second count after it
-// ("Summary fail 1 pass 3", "web fail 1 of 2") makes it a total again.
+// ("Summary fail 1 pass 3", "web fail 1 of 2") makes it a total again, and so do
+// the words failedCount knows ("Tests fail 2 in 3s"), except a lone "of".
 func failCountLine(t string) int {
 	const form = "fail "
 	total := 0
@@ -1342,7 +1343,7 @@ func failCountLine(t string) int {
 			prev, _ := utf8.DecodeLastRuneInString(before)
 			next, _ := utf8.DecodeRuneInString(fields[1])
 			// Unicode classes the marker "ℹ" as a letter.
-			if unicode.IsLetter(prev) && prev != 'ℹ' && unicode.IsLetter(next) && !isNextCount(fields[1:]) {
+			if unicode.IsLetter(prev) && prev != 'ℹ' && unicode.IsLetter(next) && !isNextCount(fields[1:]) && (fields[1] == "of" || !endsFailedCount(fields[1:])) {
 				continue
 			}
 		}

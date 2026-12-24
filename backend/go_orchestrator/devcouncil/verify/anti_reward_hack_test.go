@@ -504,7 +504,7 @@ func TestInspectTestRunnerOutcomeRejectsMixedPassAndFailMarkers(t *testing.T) {
 			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "✗ 1 pass\n✗ 1 fail\n", OutputCaptured: true},
 		},
 	}
-	for _, line := range []string{"web fail 1 of 2", "Summary fail 1 error 0", "Summary fail 1 error=0", "✓ web fail 1 of 2"} {
+	for _, line := range []string{"web fail 1 of 2", "Summary fail 1 error 0", "Summary fail 1 error=0", "✓ web fail 1 of 2", "Tests fail 2 in 3s"} {
 		mixedCases = append(mixedCases, struct {
 			name string
 			cmd  string
