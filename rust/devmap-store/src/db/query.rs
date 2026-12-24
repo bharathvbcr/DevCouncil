@@ -106,6 +106,16 @@ impl Store {
         Self::all_symbols_in(&snapshot, gen)
     }
 
+    /// [`Self::all_symbols`] of a generation the caller already holds. `None`
+    /// when the store no longer does.
+    pub fn all_symbols_in_generation(&self, generation: u32) -> Result<Option<Vec<StoredSymbol>>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        Self::all_symbols_in(&snapshot, generation).map(Some)
+    }
+
     /// Semantic ranking needs all symbols, qualified by the same snapshot's
     /// source root and analysis. No lock is held while the caller ranks them.
     pub fn all_symbols_page(&self) -> Result<Option<SearchPage>> {

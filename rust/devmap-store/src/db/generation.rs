@@ -1580,6 +1580,36 @@ impl Store {
         Ok(Some(rows))
     }
 
+    /// The symbols `generation` holds for `path`, in the order
+    /// [`Self::all_symbols`] lists them. `None` when the store no longer holds
+    /// `generation`; an empty list is a file it does not index or that declares
+    /// nothing.
+    pub fn symbols_for_file_in_generation(
+        &self,
+        generation: u32,
+        path: &str,
+    ) -> Result<Option<Vec<StoredSymbol>>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT n.name, n.qualified_name, n.kind, p.path,
+                    n.span_start, n.span_end, n.is_exported, f.content_hash
+             FROM paths p
+             JOIN file_rows r ON r.file_id = p.id
+              AND r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+             JOIN payload_nodes n ON n.payload_id = r.payload_id
+             JOIN file_payloads f ON f.payload_id = r.payload_id
+             WHERE p.path = ?2
+             ORDER BY r.row_id, n.ord_in_file",
+        )?;
+        let rows = stmt
+            .query_map(params![generation, path], stored_symbol_from_row)?
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(rows))
+    }
+
     /// Symbols declared across a batch of `paths` in the latest generation.
     ///
     /// `None` when the store holds no generation. An empty `rows_by_path` with
