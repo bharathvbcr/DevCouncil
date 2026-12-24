@@ -1,0 +1,625 @@
+//! What a store says of a program is how it is built, not what its string
+//! literals say. An exported archive holds none of them, and a store that an
+//! earlier extractor wrote is cleaned by the first build after it: rows,
+//! compressed documents, full-text terms and freed pages alike.
+//!
+//! Every place a literal can stand has a word of its own, so a word that is
+//! found names the place it came from. The search ignores case, because the
+//! full-text indexes keep lower-case terms.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags};
+use serde_json::Value;
+
+/// `@place@` is replaced by that place's word.
+const SOURCES: &[(&str, &str)] = &[
+    (
+        "app.py",
+        r#""""@pymodule@"""
+import requests, subprocess
+KEY = "@pyconst@"
+class C:
+    """@pyclass@"""
+    url = "@pyattr@"
+    def f(self, p="@pydefault@"):
+        """@pydoc@"""
+        connect("@pyrecv@").status()
+        table["@pysub@"].run()
+        getattr(connect("@pydyn@"), "@pyprefix@_" + p)()
+        requests.get("https://example.invalid/@pyurl@")
+        requests.get("/api/x?q=@pyquery@")
+        subprocess.run(["@pycmd@", "x"])
+        f"{p}@pyfstr@".join(b)
+        raise ValueError("@pyerror@")
+"#,
+    ),
+    (
+        "app.js",
+        r##"const KEY = "@jsconst@";
+export function f(p = "@jsdefault@") {
+  connect("@jsrecv@").status(); table["@jssub@"].run(); (`@jstpl@${p}`).trim();
+  fetch("/api/x?q=@jsquery@").then(r => r.json());
+  document.querySelector("#@jsselector@").focus();
+  el.addEventListener("@jsevent@", go); throw new Error("@jserror@");
+}
+app.get("/x", auth("@jsmiddle@"), f);
+register(connect("@jsobject@").create({ run() { f(); } }));
+"##,
+    ),
+    (
+        "app.go",
+        r#"package p
+
+import "os/exec"
+
+const Bin = "@goconst@"
+
+// F is @gocomment@.
+func F() {
+	connect("@gorecv@").Status()
+	table["@gosub@"].Run()
+	exec.Command("@gocmd@", "a").Run()
+	exec.LookPath("@golook@")
+	panic("@goerror@")
+}
+"#,
+    ),
+    (
+        "app.rs",
+        r##"const KEY: &str = "@rsconst@";
+/// @rsdoc@
+pub fn f<'a>(x: &'a str) {
+    connect("@rsrecv@").status();
+    table["@rssub@"].run();
+    Command::new("@rscmd@").spawn();
+    r#"@rsraw@"#.len();
+    panic!("@rserror@");
+}
+"##,
+    ),
+    (
+        "App.java",
+        r#"class App {
+  static final String K = "@javaconst@";
+  void f() {
+    var a = connect("@javarecv@").status();
+    new Conn("@javactor@").open();
+    throw new E("@javaerror@");
+  }
+}
+"#,
+    ),
+    (
+        "App.kt",
+        r#"class App {
+  val k = "@ktconst@"
+  fun f(p: String = "@ktdefault@") {
+    connect("@ktrecv@").status()
+    with(connect("@ktwith@")) { run() }
+  }
+}
+"#,
+    ),
+    (
+        "App.cs",
+        r#"class App {
+  const string K = "@csconst@";
+  void F() { Connect("@csrecv@").Status(); new Conn("@csctor@").Open(); }
+}
+"#,
+    ),
+    (
+        "app.php",
+        r#"<?php class App {
+  const K = "@phpconst@";
+  function f($p = '@phpdefault@') { connect('@phprecv@')->status(); $t['@phpsub@']->run(); }
+}
+"#,
+    ),
+    (
+        "app.rb",
+        r#"class App
+  K = "@rbconst@"
+  def f(p = '@rbdefault@')
+    connect("@rbrecv@").status
+    %w(@rbwords@ b).each(&:x)
+  end
+end
+"#,
+    ),
+    (
+        "app.swift",
+        r#"class App {
+  let k = "@swiftconst@"
+  func f(p: String = "@swiftdefault@") { connect("@swiftrecv@").status() }
+}
+"#,
+    ),
+    (
+        "app.lua",
+        r#"local K = "@luaconst@"
+function f() connect("@luarecv@"):status(); g([[@lualong@]]) end
+"#,
+    ),
+];
+
+fn word(place: &str) -> String {
+    format!("qz{place}9k")
+}
+
+/// `text` with its places filled in, and their words.
+fn filled(text: &str) -> (String, Vec<String>) {
+    let mut out = String::new();
+    let mut words = Vec::new();
+    for (at, part) in text.split('@').enumerate() {
+        if at % 2 == 1 {
+            words.push(word(part));
+            out.push_str(&word(part));
+        } else {
+            out.push_str(part);
+        }
+    }
+    (out, words)
+}
+
+fn scratch(tag: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "devmap-withheld-{tag}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(root)
+        .output()
+        .expect("run git");
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+fn devmap(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_devmap"))
+        .arg("--root")
+        .arg(root)
+        .args(args)
+        .current_dir(root)
+        .env_remove("DEVMAP_HOME")
+        .env_remove("DEVMAP_CACHE_ENCRYPTION_KEY")
+        .env_remove("DEVMAP_CACHE_SIGNING_KEY")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env("DEVMAP_AUTOSPAWN", "0")
+        .env("RAYON_NUM_THREADS", "2")
+        .output()
+        .expect("run devmap")
+}
+
+fn succeed(root: &Path, args: &[&str]) -> String {
+    let out = devmap(root, args);
+    assert!(
+        out.status.success(),
+        "devmap {args:?} failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn store_of(root: &Path) -> PathBuf {
+    root.join(".devmap/codeintel/devmap.sqlite")
+}
+
+/// A committed project with a word in every place, built once.
+fn project(tag: &str) -> (PathBuf, Vec<String>) {
+    let root = scratch(tag);
+    fs::write(root.join(".gitignore"), ".devmap/\n").unwrap();
+    let mut words = Vec::new();
+    for (path, text) in SOURCES {
+        let (text, mut here) = filled(text);
+        fs::write(root.join(path), text).unwrap();
+        words.append(&mut here);
+    }
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "x"]);
+    succeed(&root, &["build", "--manifest"]);
+    (root, words)
+}
+
+/// Every `(word, place)` found in the files under `dir`.
+fn found(dir: &Path, words: &[String]) -> BTreeSet<(String, String)> {
+    let mut hits = BTreeSet::new();
+    let mut look = |place: &str, bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes).to_lowercase();
+        for word in words {
+            if text.contains(word) {
+                hits.insert((word.clone(), place.to_string()));
+            }
+        }
+    };
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(at) = pending.pop() {
+        for entry in fs::read_dir(&at).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            look(&path.display().to_string(), &fs::read(&path).unwrap());
+            if path.extension().is_some_and(|kind| kind == "sqlite") {
+                look_into_store(&path, &mut look);
+            }
+        }
+    }
+    hits
+}
+
+fn look_into_store(path: &Path, look: &mut impl FnMut(&str, &[u8])) {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for table in &tables {
+        let mut rows = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+        let columns: Vec<String> = rows.column_names().map(str::to_string).collect();
+        let mut rows = rows.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for (at, column) in columns.iter().enumerate() {
+                let place = format!("{table}.{column}");
+                match row.get_ref(at).unwrap() {
+                    ValueRef::Text(text) => look(&place, text),
+                    ValueRef::Blob(blob) => {
+                        look(&place, blob);
+                        if let Ok(text) = devmap_store::inflate_json_frame(blob, "a stored value") {
+                            look(&place, text.as_bytes());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for index in tables.iter().filter(|table| table.ends_with("_fts")) {
+        conn.execute_batch(&format!(
+            "CREATE VIRTUAL TABLE temp.terms USING fts5vocab(main, {index}, row)"
+        ))
+        .unwrap();
+        let terms: Vec<String> = conn
+            .prepare("SELECT term FROM temp.terms")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        look(&format!("the terms of {index}"), terms.join(" ").as_bytes());
+        conn.execute_batch("DROP TABLE temp.terms").unwrap();
+    }
+}
+
+/// The latest generation's edges and dead-code verdicts, by name.
+fn graph(root: &Path) -> Vec<String> {
+    let conn = Connection::open(store_of(root)).unwrap();
+    let mut rows: Vec<String> = [
+        "SELECT s.text || ' ' || edge_kind || ' ' || COALESCE(resolution, '') || ' '
+                || confidence || ' ' || t.text
+           FROM edge_facts
+           JOIN symbol_texts s ON s.id = source_id
+           JOIN symbol_texts t ON t.id = target_id
+          WHERE valid_to IS NULL",
+        "SELECT file_path || ' ' || symbol_name || ' ' || confidence || ' ' || is_exempt
+           FROM generation_dead_symbols
+          WHERE generation_id = (SELECT MAX(id) FROM generations)",
+    ]
+    .iter()
+    .flat_map(|sql| {
+        let mut rows = conn.prepare(sql).unwrap();
+        let rows = rows.query_map([], |row| row.get(0)).unwrap();
+        rows.collect::<Result<Vec<String>, _>>().unwrap()
+    })
+    .collect();
+    rows.sort();
+    rows
+}
+
+/// A stripped document no longer says all that its file does. The next build
+/// must read the file again, or what a literal led to is lost for good.
+#[test]
+fn a_build_on_an_unpacked_store_finds_what_a_fresh_one_does() {
+    let (root, _) = project("rebuilt");
+    fs::write(
+        root.join("jobs.py"),
+        "class Jobs:\n    def run_mail(self):\n        return 1\n\n    \
+         def run_disk(self):\n        return 2\n\n    def start(self, kind):\n        \
+         return getattr(self, \"run_\" + kind)()\n",
+    )
+    .unwrap();
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "y"]);
+    succeed(&root, &["build", "--manifest"]);
+    let archive = root.join("packed.tar.gz");
+    let archive = archive.to_str().unwrap();
+    succeed(
+        &root,
+        &["cache", "pack", "--allow-plaintext", "--out", archive],
+    );
+    let copies = scratch("rebuilt-copies");
+    let [unpacked, fresh] = ["unpacked", "fresh"].map(|name| {
+        let copy = copies.join(name);
+        git(&root, &["clone", "-q", ".", copy.to_str().unwrap()]);
+        copy
+    });
+    succeed(
+        &unpacked,
+        &[
+            "cache",
+            "unpack",
+            "--in",
+            archive,
+            "--allow-plaintext",
+            "--allow-foreign-repo",
+        ],
+    );
+    // Answered from as it is: its rows were made from the whole documents.
+    let status: Value = serde_json::from_str(&succeed(&unpacked, &["status", "--json"])).unwrap();
+    assert_eq!(status["analyzer_freshness"], true, "{status}");
+    assert_eq!(graph(&unpacked), graph(&root));
+
+    for copy in [&unpacked, &fresh] {
+        fs::write(copy.join("more.py"), "def more():\n    return 1\n").unwrap();
+        succeed(copy, &["build", "--manifest"]);
+    }
+    let expected = graph(&fresh);
+    assert!(
+        expected.iter().any(|row| row.contains("Dispatch")),
+        "nothing here depends on a literal: {expected:#?}"
+    );
+    assert_eq!(graph(&unpacked), expected);
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&copies);
+}
+
+/// Make the store look like one an earlier extractor wrote.
+fn age(root: &Path) {
+    let conn = Connection::open(store_of(root)).unwrap();
+    let aged = conn
+        .execute(
+            "UPDATE file_payloads
+                SET analyzer_version = substr(analyzer_version, 1, instr(analyzer_version, ':'))
+                                       || 'extract-v148'",
+            [],
+        )
+        .unwrap();
+    assert!(aged > 0);
+    conn.pragma_update(None, "application_id", 0).unwrap();
+}
+
+/// What `status` says of text that may be left over.
+fn older_text_pending(root: &Path) -> Value {
+    let status: Value = serde_json::from_str(&succeed(root, &["status", "--json"])).unwrap();
+    status["older_text_pending"].clone()
+}
+
+#[test]
+fn a_packed_store_holds_no_literal() {
+    let (root, words) = project("pack");
+    let before = found(&root.join(".devmap"), &words);
+    let places: BTreeSet<_> = before.iter().map(|(word, _)| word).collect();
+    assert!(
+        places.len() > 40,
+        "too few places are searched: {before:#?}"
+    );
+
+    let archive = root.join("packed.tar.gz");
+    let packed: Value = serde_json::from_str(&succeed(
+        &root,
+        &[
+            "--json",
+            "cache",
+            "pack",
+            "--allow-plaintext",
+            "--out",
+            archive.to_str().unwrap(),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(packed["literals_stripped"], true, "{packed}");
+
+    let other = scratch("unpacked");
+    git(
+        &root,
+        &["clone", "-q", ".", other.join("clone").to_str().unwrap()],
+    );
+    let other = other.join("clone");
+    succeed(
+        &other,
+        &[
+            "--json",
+            "cache",
+            "unpack",
+            "--in",
+            archive.to_str().unwrap(),
+            "--allow-plaintext",
+            "--allow-foreign-repo",
+        ],
+    );
+    let after = found(&other.join(".devmap"), &words);
+    assert!(after.is_empty(), "the archive still holds {after:#?}");
+
+    // What is left is a store: it answers, and builds on.
+    let hits = succeed(&other, &["search", "App", "--json"]);
+    assert!(hits.contains("App.java"), "{hits}");
+    fs::write(other.join("more.py"), "def more():\n    return f()\n").unwrap();
+    succeed(&other, &["build", "--manifest"]);
+    assert!(succeed(&other, &["search", "more", "--json"]).contains("more.py"));
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&other);
+}
+
+#[test]
+fn the_first_build_after_an_earlier_extractor_leaves_nothing_it_stored() {
+    let (root, words) = project("aged");
+    age(&root);
+    assert!(!found(&root.join(".devmap"), &words).is_empty());
+    let pending_before = older_text_pending(&root);
+
+    // Gone from the source, so the store has no reason to hold any of it.
+    for (path, _) in SOURCES {
+        fs::write(root.join(path), "").unwrap();
+    }
+    fs::write(root.join("left.py"), "def left():\n    return 1\n").unwrap();
+    succeed(&root, &["build", "--manifest"]);
+    let after = found(&root.join(".devmap"), &words);
+    assert!(after.is_empty(), "the store still holds {after:#?}");
+    assert_eq!(pending_before, true);
+    assert_eq!(older_text_pending(&root), false);
+    assert!(succeed(&root, &["search", "left", "--json"]).contains("left.py"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A lane shares its base with others and cannot clean it.
+#[test]
+fn a_store_that_was_not_cleaned_is_no_base_for_a_lane() {
+    let (root, _) = project("lane");
+    let lane = scratch("lane-worktree").join("lane");
+    git(
+        &root,
+        &["worktree", "add", "-q", "--detach", lane.to_str().unwrap()],
+    );
+    age(&root);
+    let args = ["seed", "--stacked", "--from", root.to_str().unwrap()];
+    let refused = devmap(&lane, &args);
+    let said = String::from_utf8_lossy(&refused.stderr).into_owned()
+        + &String::from_utf8_lossy(&refused.stdout);
+    assert!(!refused.status.success(), "{said}");
+    assert!(said.contains("run `devmap build`"), "{said}");
+    succeed(&root, &["build", "--manifest"]);
+    succeed(&lane, &args);
+
+    // What the lane itself wrote with an earlier extractor goes as well.
+    fs::write(
+        lane.join("app.py"),
+        "def f():\n    connect(\"qzlane9k\").status()\n",
+    )
+    .unwrap();
+    succeed(&lane, &["seed", "--sync-delta"]);
+    let delta = lane.join(".devmap/codeintel/delta.sqlite");
+    let words = ["qzlane9k".to_string()];
+    let state = lane.join(".devmap");
+    assert!(!found(&state, &words).is_empty(), "the lane has a delta");
+    Connection::open(&delta)
+        .unwrap()
+        .execute(
+            "UPDATE delta_meta SET value = '148' WHERE key = 'extraction_schema_version'",
+            [],
+        )
+        .unwrap();
+    fs::write(lane.join("app.py"), "def f():\n    return 1\n").unwrap();
+    succeed(&lane, &args);
+    let after = found(&state, &words);
+    assert!(after.is_empty(), "the lane still holds {after:#?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Worktrees share one file of declarations read from other commits. No build
+/// visits it, so its first user after a change empties it.
+#[test]
+fn the_shared_cache_of_declarations_is_emptied_too() {
+    let (root, _) = project("shared-cache");
+    fs::write(root.join("app.lua"), "function f() return 1 end\n").unwrap();
+    git(&root, &["commit", "-qam", "y"]);
+    let shared = root.join(".git/devmap/breaking-cache.sqlite");
+    fs::create_dir_all(shared.parent().unwrap()).unwrap();
+    let store = devmap_store::Store::open(&shared).unwrap();
+    assert!(store
+        .put_breaking_file_decls("app.lua", "0", "treesitter", "[\"qzshared9k\"]")
+        .unwrap());
+    drop(store);
+    let words = ["qzshared9k".to_string()];
+    let place = root.join(".git/devmap");
+    let check = || {
+        let worktree = scratch("shared-cache-worktree").join("w");
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        succeed(&worktree, &["build"]);
+        succeed(
+            &worktree,
+            &[
+                "breaking-check",
+                "--base",
+                "HEAD~1",
+                "--head",
+                "HEAD",
+                "--json",
+            ],
+        );
+    };
+    check();
+    assert!(!found(&place, &words).is_empty(), "a clean cache is kept");
+    Connection::open(&shared)
+        .unwrap()
+        .pragma_update(None, "application_id", 0)
+        .unwrap();
+    check();
+    let after = found(&place, &words);
+    assert!(after.is_empty(), "the shared cache still holds {after:#?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The body index is filled from the source itself, where no extraction rule
+/// has been.
+#[test]
+fn a_credential_in_an_ordinary_file_is_not_a_search_term() {
+    let root = scratch("credential");
+    // Split, so that this file holds nothing a scanner takes for one.
+    let credential = ["AKIA", "Q7XK2MNP4RSTUVW3"].concat();
+    fs::write(root.join(".gitignore"), ".devmap/\n").unwrap();
+    fs::write(
+        root.join("app.py"),
+        format!("def f():\n    plainword = \"{credential}\"\n    return plainword\n"),
+    )
+    .unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "x"]);
+    succeed(&root, &["build", "--manifest"]);
+    let state = root.join(".devmap");
+    let after = found(&state, &[credential.to_lowercase()]);
+    assert!(after.is_empty(), "{after:#?}");
+    assert!(
+        !found(&state, &["plainword".to_string()]).is_empty(),
+        "the rest of the body is still indexed"
+    );
+    let _ = fs::remove_dir_all(&root);
+}

@@ -187,6 +187,7 @@ mod unify_cli_footers_and_daemon_routing;
 mod userprofile_home_fallback;
 mod walk_incomplete_text_output;
 mod wire_budget_and_status_summary;
+mod withheld_text_leaves_the_store;
 mod worktree_stress_support;
 
 /// Files that keep a process of their own, and why (see the file's header).
