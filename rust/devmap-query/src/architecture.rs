@@ -5,10 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use devmap_store::architecture::{
-    build_subsystem_summary, infer_layer, layer_rank, normalize_go_package_subsystem,
-    parent_subsystem_of, subsystem_depth, subsystem_id_for_path, StoredArchitecture,
-    StoredFileSubsystem, StoredLayer, StoredSubsystem, StoredSubsystemEdge,
-    MAX_SAMPLE_SUBSYSTEM_EDGES,
+    build_subsystem_summary, infer_layer, layer_rank, parent_subsystem_of, subsystem_depth,
+    subsystem_id_for_path, StoredArchitecture, StoredFileSubsystem, StoredLayer, StoredSubsystem,
+    StoredSubsystemEdge, MAX_SAMPLE_SUBSYSTEM_EDGES,
 };
 use devmap_store::{
     DeltaArchitectureOverrides, DeltaEdgeRecord, DeltaSymbolRecord, GenerationEdges,
@@ -141,9 +140,6 @@ struct MergedArchitectureStructure {
     layers: Vec<StoredLayer>,
     subsystems: Vec<StoredSubsystem>,
     merged_files: BTreeMap<String, StoredFileSubsystem>,
-    /// Base subsystems whose every base file is dirty or tombstoned: none of
-    /// their base outbound edges survive.
-    rewritten_base_subs: BTreeSet<String>,
     base_edges: Vec<StoredSubsystemEdge>,
 }
 
@@ -168,19 +164,12 @@ fn merge_architecture_structure(
     // Start from base files minus any dirty/tombstoned paths.
     let mut merged_files: BTreeMap<String, StoredFileSubsystem> = BTreeMap::new();
     let mut base_file_counts: BTreeMap<String, u32> = BTreeMap::new();
-    let mut clean_base_subs: BTreeSet<String> = BTreeSet::new();
     for f in base.files {
         *base_file_counts.entry(f.subsystem_id.clone()).or_default() += 1;
         if !dirty_set.contains(f.file_path.as_str()) {
-            clean_base_subs.insert(f.subsystem_id.clone());
             merged_files.insert(f.file_path.clone(), f);
         }
     }
-    let rewritten_base_subs: BTreeSet<String> = base_file_counts
-        .keys()
-        .filter(|sub_id| !clean_base_subs.contains(*sub_id))
-        .cloned()
-        .collect();
 
     // Track delta symbol counts per subsystem for dirty non-tombstoned files.
     let mut delta_symbol_counts_by_sub: BTreeMap<String, u32> = BTreeMap::new();
@@ -214,10 +203,6 @@ fn merge_architecture_structure(
             .or_default()
             .push(file);
     }
-    // A delta row carries the layer inferred from its one file. The layer is a
-    // property of the subsystem, inferred below from every merged file, so
-    // files of a subsystem whose layer was re-inferred are restamped with it.
-    let mut file_layer_updates: Vec<(String, &'static str)> = Vec::new();
 
     // Materialize intermediate ancestor directories so every non-root `parent_id`
     // references an existing subsystem row, matching `derive_generation_architecture`.
@@ -248,11 +233,6 @@ fn merge_architecture_structure(
                 .map(|b| b.layer_name.as_str())
                 .unwrap_or(inferred_layer)
         } else {
-            for file in sub_files {
-                if file.layer_name != inferred_layer {
-                    file_layer_updates.push((file.file_path.clone(), inferred_layer));
-                }
-            }
             inferred_layer
         };
         let rank = if untouched_non_empty && base_sub_map.contains_key(sub_id) {
@@ -335,19 +315,11 @@ fn merge_architecture_structure(
             .then_with(|| a.layer_name.cmp(&b.layer_name))
     });
 
-    drop(files_by_sub);
-    for (file_path, layer_name) in file_layer_updates {
-        if let Some(file) = merged_files.get_mut(&file_path) {
-            file.layer_name = layer_name.to_string();
-        }
-    }
-
     MergedArchitectureStructure {
         generation_id: base.generation_id,
         layers,
         subsystems,
         merged_files,
-        rewritten_base_subs,
         base_edges: base.edges,
     }
 }
@@ -372,18 +344,8 @@ pub fn merge_architecture_with_resolved_edges(
     }
 
     let structure = merge_architecture_structure(base, overrides);
-    // Subsystems owning at least one live file; a Go `package:*` target counts
-    // only when its package directory is one of them.
-    let live_subs: BTreeSet<&str> = structure
-        .merged_files
-        .values()
-        .map(|f| f.subsystem_id.as_str())
-        .collect();
     let mut edge_acc: BTreeMap<(String, String), (u32, BTreeSet<String>)> = BTreeMap::new();
     for id in 0..resolved_edges.len() as u32 {
-        if !devmap_analyze::is_architectural_edge_kind(resolved_edges.kind(id)) {
-            continue;
-        }
         let src_file = resolved_edges.source_file(id);
         let dst_file = resolved_edges.target_file(id);
         let Some(src_sub) = structure
@@ -393,16 +355,12 @@ pub fn merge_architecture_with_resolved_edges(
         else {
             continue;
         };
-        let go_sub;
-        let dst_sub = match structure.merged_files.get(dst_file) {
-            Some(file) => file.subsystem_id.as_str(),
-            None => match normalize_go_package_subsystem(dst_file) {
-                Some(sub) if live_subs.contains(sub.as_str()) => {
-                    go_sub = sub;
-                    go_sub.as_str()
-                }
-                _ => continue,
-            },
+        let Some(dst_sub) = structure
+            .merged_files
+            .get(dst_file)
+            .map(|f| f.subsystem_id.as_str())
+        else {
+            continue;
         };
         if src_sub == dst_sub {
             continue;
@@ -483,16 +441,6 @@ pub fn merge_architecture_with_delta(
     for edge in structure.base_edges {
         if !active_subs.contains(edge.source_subsystem.as_str())
             || !active_subs.contains(edge.target_subsystem.as_str())
-        {
-            continue;
-        }
-        // Every base file of the source subsystem was rewritten, so none of
-        // its base outbound edges survive and the delta rows below replace
-        // them all. Subtracting only the dirty samples would keep whatever
-        // the sample cap hid and count those edges twice.
-        if structure
-            .rewritten_base_subs
-            .contains(&edge.source_subsystem)
         {
             continue;
         }
@@ -1710,295 +1658,5 @@ mod tests {
         assert_eq!(edge.sample_edges_omitted, 6);
         assert!(report.walk_incomplete.is_some());
         assert!(!report.honesty.is_empty());
-    }
-
-    #[test]
-    fn merge_with_resolved_edges_normalizes_go_package_targets_and_excludes_references() {
-        use devmap_store::{GenerationEdges, StoredEdge};
-        use std::sync::Arc;
-
-        let base = StoredArchitecture {
-            generation_id: 1,
-            layers: vec![StoredLayer {
-                layer_name: "core".to_string(),
-                rank: 3,
-                subsystem_count: 2,
-                file_count: 2,
-            }],
-            subsystems: vec![
-                StoredSubsystem {
-                    subsystem_id: "backend/go_orchestrator/devcouncil".to_string(),
-                    name: "backend/go_orchestrator/devcouncil".to_string(),
-                    layer_name: "core".to_string(),
-                    parent_id: Some("backend/go_orchestrator".to_string()),
-                    depth: 2,
-                    summary: "devcouncil".to_string(),
-                    cohesion_score: 0.0,
-                    file_count: 1,
-                    symbol_count: 2,
-                    entry_points: Vec::new(),
-                },
-                StoredSubsystem {
-                    subsystem_id: "backend/go_orchestrator/policy".to_string(),
-                    name: "backend/go_orchestrator/policy".to_string(),
-                    layer_name: "core".to_string(),
-                    parent_id: Some("backend/go_orchestrator".to_string()),
-                    depth: 2,
-                    summary: "policy".to_string(),
-                    cohesion_score: 0.0,
-                    file_count: 1,
-                    symbol_count: 2,
-                    entry_points: Vec::new(),
-                },
-            ],
-            files: vec![
-                StoredFileSubsystem {
-                    file_path: "backend/go_orchestrator/devcouncil/main.go".to_string(),
-                    subsystem_id: "backend/go_orchestrator/devcouncil".to_string(),
-                    layer_name: "core".to_string(),
-                    is_entry_point: false,
-                },
-                StoredFileSubsystem {
-                    file_path: "backend/go_orchestrator/policy/eval.go".to_string(),
-                    subsystem_id: "backend/go_orchestrator/policy".to_string(),
-                    layer_name: "core".to_string(),
-                    is_entry_point: false,
-                },
-            ],
-            edges: Vec::new(),
-        };
-
-        let overrides = DeltaArchitectureOverrides {
-            file_subsystems: vec![DeltaFileSubsystemRecord {
-                path: "backend/go_orchestrator/devcouncil/main.go".to_string(),
-                subsystem_id: "backend/go_orchestrator/devcouncil".to_string(),
-                layer_name: "core".to_string(),
-                is_entry_point: false,
-                symbol_count: 3,
-            }],
-            subsystem_edges: Vec::new(),
-            tombstoned_paths: Vec::new(),
-            dirty_paths: vec!["backend/go_orchestrator/devcouncil/main.go".to_string()],
-        };
-
-        let resolved = GenerationEdges::build(
-            Arc::new(vec![
-                StoredEdge {
-                    source_file: "backend/go_orchestrator/devcouncil/main.go".to_string(),
-                    target_file: "package:backend/go_orchestrator/policy/policy".to_string(),
-                    source_symbol: "backend/go_orchestrator/devcouncil/main.go".to_string(),
-                    target_symbol: "package:backend/go_orchestrator/policy/policy".to_string(),
-                    edge_kind: "Imports".to_string(),
-                    confidence: 0.95,
-                    resolution: None,
-                },
-                StoredEdge {
-                    source_file: "backend/go_orchestrator/devcouncil/main.go".to_string(),
-                    target_file: "backend/go_orchestrator/policy/eval.go".to_string(),
-                    source_symbol: "backend/go_orchestrator/devcouncil/main.go::Run".to_string(),
-                    target_symbol: "backend/go_orchestrator/policy/eval.go::Eval".to_string(),
-                    edge_kind: "References".to_string(),
-                    confidence: 0.9,
-                    resolution: None,
-                },
-            ]),
-            None,
-        )
-        .expect("build generation edges");
-
-        let merged = merge_architecture_with_resolved_edges(base, &overrides, &resolved);
-        assert_eq!(merged.edges.len(), 1);
-        assert_eq!(
-            merged.edges[0].source_subsystem,
-            "backend/go_orchestrator/devcouncil"
-        );
-        assert_eq!(
-            merged.edges[0].target_subsystem,
-            "backend/go_orchestrator/policy"
-        );
-        assert_eq!(
-            merged.edges[0].edge_count, 1,
-            "Go package:* Imports should be counted and References excluded"
-        );
-    }
-
-    #[test]
-    fn delta_overlay_editing_file_with_over_eight_edges_produces_exact_counts() {
-        use devmap_store::{GenerationEdges, StoredEdge};
-        use std::sync::Arc;
-
-        // Base has 12 cross-subsystem edges from `api/handler.ts` -> `store/f{0..12}.ts`
-        // with `sample_edges` capped at MAX_SAMPLE_SUBSYSTEM_EDGES (8).
-        let mut base_files = vec![StoredFileSubsystem {
-            file_path: "api/handler.ts".to_string(),
-            subsystem_id: "api".to_string(),
-            layer_name: "api".to_string(),
-            is_entry_point: true,
-        }];
-        let mut base_samples = Vec::new();
-        let mut delta_sub_edges = Vec::new();
-        let mut resolved_edges = Vec::new();
-        for i in 0..12 {
-            let target = format!("store/f{i}.ts");
-            base_files.push(StoredFileSubsystem {
-                file_path: target.clone(),
-                subsystem_id: "store".to_string(),
-                layer_name: "data".to_string(),
-                is_entry_point: false,
-            });
-            if i < MAX_SAMPLE_SUBSYSTEM_EDGES {
-                base_samples.push(format!("api/handler.ts -> {target}"));
-            }
-            delta_sub_edges.push(DeltaSubsystemEdgeRecord {
-                path: "api/handler.ts".to_string(),
-                source_subsystem: "api".to_string(),
-                target_subsystem: "store".to_string(),
-                source_file: "api/handler.ts".to_string(),
-                target_file: target.clone(),
-            });
-            resolved_edges.push(StoredEdge {
-                source_file: "api/handler.ts".to_string(),
-                target_file: target,
-                source_symbol: "api/handler.ts".to_string(),
-                target_symbol: format!("store/f{i}.ts"),
-                edge_kind: "Imports".to_string(),
-                confidence: 0.95,
-                resolution: None,
-            });
-        }
-
-        let base = StoredArchitecture {
-            generation_id: 1,
-            layers: vec![
-                StoredLayer {
-                    layer_name: "api".to_string(),
-                    rank: 2,
-                    subsystem_count: 1,
-                    file_count: 1,
-                },
-                StoredLayer {
-                    layer_name: "data".to_string(),
-                    rank: 4,
-                    subsystem_count: 1,
-                    file_count: 12,
-                },
-            ],
-            subsystems: vec![
-                StoredSubsystem {
-                    subsystem_id: "api".to_string(),
-                    name: "api".to_string(),
-                    layer_name: "api".to_string(),
-                    parent_id: None,
-                    depth: 0,
-                    summary: "api".to_string(),
-                    cohesion_score: 0.0,
-                    file_count: 1,
-                    symbol_count: 1,
-                    entry_points: vec!["api/handler.ts".to_string()],
-                },
-                StoredSubsystem {
-                    subsystem_id: "store".to_string(),
-                    name: "store".to_string(),
-                    layer_name: "data".to_string(),
-                    parent_id: None,
-                    depth: 0,
-                    summary: "store".to_string(),
-                    cohesion_score: 0.0,
-                    file_count: 12,
-                    symbol_count: 12,
-                    entry_points: Vec::new(),
-                },
-            ],
-            files: base_files,
-            edges: vec![StoredSubsystemEdge {
-                source_subsystem: "api".to_string(),
-                target_subsystem: "store".to_string(),
-                edge_count: 12,
-                sample_edges: base_samples,
-            }],
-        };
-
-        let overrides = DeltaArchitectureOverrides {
-            file_subsystems: vec![DeltaFileSubsystemRecord {
-                path: "api/handler.ts".to_string(),
-                subsystem_id: "api".to_string(),
-                layer_name: "api".to_string(),
-                is_entry_point: true,
-                symbol_count: 2,
-            }],
-            subsystem_edges: delta_sub_edges,
-            tombstoned_paths: Vec::new(),
-            dirty_paths: vec!["api/handler.ts".to_string()],
-        };
-
-        // 1. Fallback merge_architecture_with_delta must produce exact count 12 (not 16).
-        let merged_fallback = merge_architecture_with_delta(base.clone(), &overrides, &[], &[]);
-        assert_eq!(merged_fallback.edges.len(), 1);
-        assert_eq!(merged_fallback.edges[0].edge_count, 12);
-
-        // 2. Primary merge_architecture_with_resolved_edges must also produce exact count 12.
-        let gen_edges = GenerationEdges::build(Arc::new(resolved_edges), None).unwrap();
-        let merged_resolved = merge_architecture_with_resolved_edges(base, &overrides, &gen_edges);
-        assert_eq!(merged_resolved.edges.len(), 1);
-        assert_eq!(merged_resolved.edges[0].edge_count, 12);
-    }
-
-    #[test]
-    fn delta_overlay_infers_subsystem_scoped_layer_across_merged_files() {
-        let base = StoredArchitecture {
-            generation_id: 1,
-            layers: vec![StoredLayer {
-                layer_name: "core".to_string(),
-                rank: 3,
-                subsystem_count: 1,
-                file_count: 1,
-            }],
-            subsystems: vec![StoredSubsystem {
-                subsystem_id: "src".to_string(),
-                name: "src".to_string(),
-                layer_name: "core".to_string(),
-                parent_id: None,
-                depth: 0,
-                summary: "src".to_string(),
-                cohesion_score: 0.0,
-                file_count: 1,
-                symbol_count: 1,
-                entry_points: Vec::new(),
-            }],
-            files: vec![StoredFileSubsystem {
-                file_path: "src/main.ts".to_string(),
-                subsystem_id: "src".to_string(),
-                layer_name: "core".to_string(),
-                is_entry_point: false,
-            }],
-            edges: Vec::new(),
-        };
-
-        // Delta adds `src/App.svelte` into subsystem `src`.
-        let overrides = DeltaArchitectureOverrides {
-            file_subsystems: vec![DeltaFileSubsystemRecord {
-                path: "src/App.svelte".to_string(),
-                subsystem_id: "src".to_string(),
-                layer_name: "ui".to_string(),
-                is_entry_point: true,
-                symbol_count: 2,
-            }],
-            subsystem_edges: Vec::new(),
-            tombstoned_paths: Vec::new(),
-            dirty_paths: vec!["src/App.svelte".to_string()],
-        };
-
-        let merged = merge_architecture_with_delta(base, &overrides, &[], &[]);
-        let src_sub = merged
-            .subsystems
-            .iter()
-            .find(|s| s.subsystem_id == "src")
-            .unwrap();
-        assert_eq!(src_sub.layer_name, "ui");
-        assert!(
-            merged.files.iter().all(|f| f.layer_name == "ui"),
-            "all files in `src` should inherit subsystem-scoped `ui` layer: {:?}",
-            merged.files
-        );
     }
 }

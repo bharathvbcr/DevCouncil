@@ -81,38 +81,6 @@ pub fn subsystem_id_for_path(path: &str) -> String {
     }
 }
 
-/// Owning subsystem of a synthetic Go `package:<dir>/<pkg>` edge target, or
-/// `None` when `target_file` is not such a target.
-///
-/// The resolver points Go package imports at a package node rather than at a
-/// file, so a plain file lookup never finds them.
-pub fn normalize_go_package_subsystem(target_file: &str) -> Option<String> {
-    let go_dir = devmap_analyze::normalize_go_package_target(target_file)?;
-    let normalized = go_dir.replace('\\', "/");
-    let trimmed = normalized.trim_start_matches("./").trim_matches('/');
-    if trimmed.is_empty() || trimmed == "." {
-        Some(".".to_string())
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-/// Subsystem an edge target belongs to: the package directory for a synthetic
-/// Go `package:*` target, the parent directory for a file.
-fn target_subsystem_id(target_file: &str) -> String {
-    normalize_go_package_subsystem(target_file)
-        .unwrap_or_else(|| subsystem_id_for_path(target_file))
-}
-
-/// Whether a resolved edge can contribute a cross-subsystem edge to the cold
-/// derivation: an architectural kind whose endpoints sit in different
-/// subsystems. The incremental paths compare exactly these edges, so they
-/// take the full derivation whenever the cold result could differ.
-fn is_cross_subsystem_candidate(edge_kind: EdgeKind, source_file: &str, target_file: &str) -> bool {
-    devmap_analyze::is_architectural_edge_kind(edge_kind)
-        && subsystem_id_for_path(source_file) != target_subsystem_id(target_file)
-}
-
 /// Immediate parent subsystem in the directory hierarchy, if any.
 pub fn parent_subsystem_of(subsystem_id: &str) -> Option<String> {
     if subsystem_id == "." || subsystem_id.is_empty() {
@@ -235,14 +203,12 @@ pub fn derive_generation_architecture_view<R: ResolutionView>(
         file_to_subsystem.insert(ext.file_path.clone(), sub_id.clone());
         sub_files.entry(sub_id).or_default().push(ext);
     }
-    // Subsystems that own at least one indexed file. Ancestors materialized
-    // below own none and are never edge endpoints.
-    let live_subsystems: BTreeSet<String> = sub_files.keys().cloned().collect();
 
     // Materialize intermediate ancestor directories so every non-root `parent_id`
     // references an existing subsystem row in `generation_subsystems`.
-    for leaf_id in &live_subsystems {
-        let mut cursor = parent_subsystem_of(leaf_id);
+    let leaf_ids: Vec<String> = sub_files.keys().cloned().collect();
+    for leaf_id in leaf_ids {
+        let mut cursor = parent_subsystem_of(&leaf_id);
         while let Some(parent_id) = cursor {
             sub_files.entry(parent_id.clone()).or_default();
             cursor = parent_subsystem_of(&parent_id);
@@ -343,30 +309,14 @@ pub fn derive_generation_architecture_view<R: ResolutionView>(
             .then_with(|| a.layer_name.cmp(&b.layer_name))
     });
 
-    // Cross-subsystem edges from resolved architectural edges (`Imports`,
-    // `Calls`, `Implements`, `Extends`, `WiredTo`); `References` and
-    // containment edges are not dependencies between subsystems.
+    // Cross-subsystem edges from resolved edges.
     let mut edge_counts: BTreeMap<(String, String), (u32, BTreeSet<String>)> = BTreeMap::new();
     for edge in resolution.edges_iter() {
-        if !devmap_analyze::is_architectural_edge_kind(edge.edge_kind) {
-            continue;
-        }
         let Some(src_sub) = file_to_subsystem.get(edge.source_file) else {
             continue;
         };
-        // A Go package import targets `package:<dir>/<pkg>`, not a file: map
-        // it to the package directory, and drop it when that directory holds
-        // no indexed file (an external or unindexed package).
-        let go_sub;
-        let dst_sub = match file_to_subsystem.get(edge.target_file) {
-            Some(sub) => sub,
-            None => match normalize_go_package_subsystem(edge.target_file) {
-                Some(sub) if live_subsystems.contains(&sub) => {
-                    go_sub = sub;
-                    &go_sub
-                }
-                _ => continue,
-            },
+        let Some(dst_sub) = file_to_subsystem.get(edge.target_file) else {
+            continue;
         };
         if src_sub == dst_sub {
             continue;
@@ -457,7 +407,7 @@ pub fn derive_generation_architecture_incremental_view<R: ResolutionView>(
         .filter(|e| {
             affected_files.contains(&e.source_file) || affected_files.contains(&e.target_file)
         })
-        .filter(|e| is_cross_subsystem_candidate(e.edge_kind, &e.source_file, &e.target_file))
+        .filter(|e| subsystem_id_for_path(&e.source_file) != subsystem_id_for_path(&e.target_file))
         .map(|e| (e.source_file.as_str(), e.target_file.as_str()))
         .collect();
     prev_cross_edges.sort_unstable();
@@ -466,7 +416,7 @@ pub fn derive_generation_architecture_incremental_view<R: ResolutionView>(
         .filter(|e| {
             affected_files.contains(e.source_file) || affected_files.contains(e.target_file)
         })
-        .filter(|e| is_cross_subsystem_candidate(e.edge_kind, e.source_file, e.target_file))
+        .filter(|e| subsystem_id_for_path(e.source_file) != subsystem_id_for_path(e.target_file))
         .map(|e| (e.source_file, e.target_file))
         .collect();
     new_cross_edges.sort_unstable();
@@ -642,7 +592,7 @@ pub fn try_derive_generation_architecture_incremental(
                 || affected_files.contains(&e.source_file)
                 || affected_files.contains(&e.target_file)
         })
-        .filter(|e| is_cross_subsystem_candidate(e.edge_kind, &e.source_file, &e.target_file))
+        .filter(|e| subsystem_id_for_path(&e.source_file) != subsystem_id_for_path(&e.target_file))
         .map(|e| (e.source_file.as_str(), e.target_file.as_str()))
         .collect();
     prev_cross_edges.sort_unstable();
@@ -654,7 +604,7 @@ pub fn try_derive_generation_architecture_incremental(
                 || affected_files.contains(&e.source_file)
                 || affected_files.contains(&e.target_file)
         })
-        .filter(|e| is_cross_subsystem_candidate(e.edge_kind, &e.source_file, &e.target_file))
+        .filter(|e| subsystem_id_for_path(&e.source_file) != subsystem_id_for_path(&e.target_file))
         .map(|e| (e.source_file.as_str(), e.target_file.as_str()))
         .collect();
     new_cross_edges.sort_unstable();
@@ -1316,307 +1266,6 @@ mod tests {
                     persisted_ids.contains(parent.as_str()),
                     "persisted dangling parent_id `{parent}` for `{}`",
                     sub.subsystem_id
-                );
-            }
-        }
-    }
-
-    fn resolved_edge(
-        source_file: &str,
-        target_file: &str,
-        edge_kind: devmap_extract::model::EdgeKind,
-    ) -> devmap_resolve::model::ResolvedEdge {
-        devmap_resolve::model::ResolvedEdge {
-            source_symbol: source_file.to_string(),
-            source_file: source_file.to_string(),
-            target_symbol: target_file.to_string(),
-            target_file: target_file.to_string(),
-            edge_kind,
-            confidence: devmap_extract::model::Confidence(0.95),
-            resolution: None,
-            details: None,
-            evidence: None,
-            access_mode: None,
-        }
-    }
-
-    fn go_fixture_extractions() -> Vec<devmap_extract::model::Extraction> {
-        vec![
-            extract_file(
-                "backend/go_orchestrator/devcouncil/main.go",
-                "package devcouncil\nfunc Run() {}\n",
-            ),
-            extract_file(
-                "backend/go_orchestrator/policy/eval.go",
-                "package policy\nfunc Eval() {}\n",
-            ),
-            extract_file(
-                "svc/internal/runner/run.go",
-                "package runner\nfunc Exec() {}\n",
-            ),
-            // The package name differs from its directory name.
-            extract_file(
-                "svc/internal/store/db.go",
-                "package storage\nfunc Save() {}\n",
-            ),
-        ]
-    }
-
-    #[test]
-    fn derive_generation_architecture_maps_go_package_targets_and_skips_references() {
-        use devmap_extract::model::EdgeKind;
-
-        const MAIN: &str = "backend/go_orchestrator/devcouncil/main.go";
-        const EVAL: &str = "backend/go_orchestrator/policy/eval.go";
-        const RUN: &str = "svc/internal/runner/run.go";
-
-        let extractions = go_fixture_extractions();
-        let mut resolver = Resolver::new();
-        resolver.index_extractions(&extractions);
-        let mut resolution = resolver.resolve_all(&extractions).expect("resolve");
-        resolution.edges = vec![
-            // Go package imports target a `package:<dir>/<pkg>` node.
-            resolved_edge(
-                MAIN,
-                "package:backend/go_orchestrator/policy/policy",
-                EdgeKind::Imports,
-            ),
-            resolved_edge(RUN, "package:svc/internal/store/storage", EdgeKind::Imports),
-            // A package whose directory holds no indexed file must not appear.
-            resolved_edge(RUN, "package:external/missing/missing", EdgeKind::Imports),
-            // A file's membership of its own package is not a dependency.
-            resolved_edge(
-                RUN,
-                "package:svc/internal/runner/runner",
-                EdgeKind::MemberOf,
-            ),
-            resolved_edge(MAIN, EVAL, EdgeKind::Calls),
-            // References are not architectural edges.
-            resolved_edge(MAIN, EVAL, EdgeKind::References),
-        ];
-        let analysis = analyze(&extractions, &resolution);
-
-        let arch = super::derive_generation_architecture(1, &extractions, &resolution, &analysis);
-
-        let pairs: Vec<(&str, &str, u32)> = arch
-            .edges
-            .iter()
-            .map(|e| {
-                (
-                    e.source_subsystem.as_str(),
-                    e.target_subsystem.as_str(),
-                    e.edge_count,
-                )
-            })
-            .collect();
-        assert_eq!(
-            pairs,
-            vec![
-                (
-                    "backend/go_orchestrator/devcouncil",
-                    "backend/go_orchestrator/policy",
-                    // One package import and one call; the reference is excluded.
-                    2
-                ),
-                ("svc/internal/runner", "svc/internal/store", 1),
-            ]
-        );
-        // `svc/internal` exists only as a materialized ancestor with no files,
-        // so a package target naming it is dropped like any unindexed package.
-        resolution.edges = vec![resolved_edge(
-            MAIN,
-            "package:svc/internal/internal",
-            EdgeKind::Imports,
-        )];
-        let arch = super::derive_generation_architecture(1, &extractions, &resolution, &analysis);
-        assert!(arch.edges.is_empty(), "{:?}", arch.edges);
-    }
-
-    #[test]
-    fn derive_generation_architecture_counts_a_real_go_package_import() {
-        // End to end through the resolver: the importer names the package by
-        // its import path, the resolver emits `package:<dir>/<name>` with the
-        // declared package name, and the architecture view maps it back to the
-        // package directory.
-        let extractions = vec![
-            extract_file(
-                "svc/internal/runner/run.go",
-                "package runner\n\nimport \"example.com/m/svc/internal/store\"\n\nfunc Exec() { storage.Save() }\n",
-            ),
-            extract_file(
-                "svc/internal/store/db.go",
-                "package storage\n\nfunc Save() {}\n",
-            ),
-        ];
-        let mut resolver = Resolver::new();
-        resolver.index_extractions(&extractions);
-        let resolution = resolver.resolve_all(&extractions).expect("resolve");
-        assert!(
-            resolution
-                .edges
-                .iter()
-                .any(|e| e.target_file == "package:svc/internal/store/storage"),
-            "resolver should emit the Go package node"
-        );
-        let analysis = analyze(&extractions, &resolution);
-
-        let arch = super::derive_generation_architecture(1, &extractions, &resolution, &analysis);
-
-        let edge = arch
-            .edges
-            .iter()
-            .find(|e| {
-                e.source_subsystem == "svc/internal/runner"
-                    && e.target_subsystem == "svc/internal/store"
-            })
-            .expect("Go package import should produce a subsystem edge");
-        assert!(edge
-            .sample_edges
-            .iter()
-            .any(|s| s == "svc/internal/runner/run.go -> package:svc/internal/store/storage"));
-    }
-
-    #[test]
-    fn incremental_architecture_matches_cold_for_go_package_and_edge_kind_changes() {
-        use devmap_extract::model::EdgeKind;
-        use devmap_resolve::model::ResolvedEdge;
-        use std::collections::BTreeSet;
-
-        const MAIN: &str = "backend/go_orchestrator/devcouncil/main.go";
-        const EVAL: &str = "backend/go_orchestrator/policy/eval.go";
-        const RUN: &str = "svc/internal/runner/run.go";
-        const STORE_PKG: &str = "package:svc/internal/store/storage";
-
-        let extractions = go_fixture_extractions();
-        let mut resolver = Resolver::new();
-        resolver.index_extractions(&extractions);
-        let base_resolution = resolver.resolve_all(&extractions).expect("resolve");
-        let analysis = analyze(&extractions, &base_resolution);
-
-        struct Scenario {
-            name: &'static str,
-            prev_edges: Vec<ResolvedEdge>,
-            new_edges: Vec<ResolvedEdge>,
-            affected: &'static str,
-            /// Whether the incremental path may keep the previous edges.
-            reuse_expected: bool,
-        }
-        let scenario = |name, prev_edges, new_edges, affected, reuse_expected| Scenario {
-            name,
-            prev_edges,
-            new_edges,
-            affected,
-            reuse_expected,
-        };
-        let scenarios = vec![
-            scenario(
-                "go package import added",
-                vec![],
-                vec![resolved_edge(RUN, STORE_PKG, EdgeKind::Imports)],
-                RUN,
-                false,
-            ),
-            scenario(
-                "go package import removed",
-                vec![resolved_edge(RUN, STORE_PKG, EdgeKind::Imports)],
-                vec![],
-                RUN,
-                false,
-            ),
-            scenario(
-                "reference becomes a call between the same files",
-                vec![resolved_edge(MAIN, EVAL, EdgeKind::References)],
-                vec![resolved_edge(MAIN, EVAL, EdgeKind::Calls)],
-                MAIN,
-                false,
-            ),
-            scenario(
-                "only a reference is added",
-                vec![resolved_edge(MAIN, EVAL, EdgeKind::Calls)],
-                vec![
-                    resolved_edge(MAIN, EVAL, EdgeKind::Calls),
-                    resolved_edge(MAIN, EVAL, EdgeKind::References),
-                ],
-                MAIN,
-                true,
-            ),
-            scenario(
-                "go package import unchanged",
-                vec![resolved_edge(RUN, STORE_PKG, EdgeKind::Imports)],
-                vec![
-                    resolved_edge(RUN, STORE_PKG, EdgeKind::Imports),
-                    resolved_edge(
-                        RUN,
-                        "package:svc/internal/runner/runner",
-                        EdgeKind::MemberOf,
-                    ),
-                ],
-                RUN,
-                true,
-            ),
-        ];
-
-        for Scenario {
-            name,
-            prev_edges,
-            new_edges,
-            affected,
-            reuse_expected,
-        } in scenarios
-        {
-            let mut prev_resolution = base_resolution.clone();
-            prev_resolution.edges = prev_edges;
-            let mut new_resolution = base_resolution.clone();
-            new_resolution.edges = new_edges;
-            let affected_files: BTreeSet<String> = [affected.to_string()].into();
-            let deleted_files = BTreeSet::new();
-
-            let prev_arch =
-                super::derive_generation_architecture(1, &extractions, &prev_resolution, &analysis);
-            let cold =
-                super::derive_generation_architecture(2, &extractions, &new_resolution, &analysis);
-            let cold_json = serde_json::to_value(&cold).unwrap();
-
-            let via_view = super::derive_generation_architecture_incremental_view(
-                2,
-                &prev_arch,
-                &extractions,
-                &extractions,
-                &prev_resolution,
-                &new_resolution,
-                &analysis,
-                &affected_files,
-                &deleted_files,
-                false,
-            );
-            assert_eq!(
-                serde_json::to_value(&via_view).unwrap(),
-                cold_json,
-                "incremental view diverged from cold: {name}"
-            );
-
-            let tried = super::try_derive_generation_architecture_incremental(
-                2,
-                &prev_arch,
-                &extractions,
-                &extractions,
-                &prev_resolution,
-                &new_resolution,
-                extractions.len(),
-                &affected_files,
-                &deleted_files,
-                false,
-            );
-            assert_eq!(
-                tried.is_some(),
-                reuse_expected,
-                "unexpected incremental reuse decision: {name}"
-            );
-            if let Some(tried) = tried {
-                assert_eq!(
-                    serde_json::to_value(&tried).unwrap(),
-                    cold_json,
-                    "incremental result diverged from cold: {name}"
                 );
             }
         }

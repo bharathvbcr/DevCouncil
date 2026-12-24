@@ -18358,15 +18358,6 @@ mod tests {
         worktree_root: &Path,
         rel_paths: &[&str],
     ) -> crate::ArchitectureReport {
-        full_build_architecture_report_with_go_modules(worktree_root, rel_paths, &[])
-    }
-
-    #[cfg(feature = "parse")]
-    fn full_build_architecture_report_with_go_modules(
-        worktree_root: &Path,
-        rel_paths: &[&str],
-        go_modules: &[devmap_extract::GoModule],
-    ) -> crate::ArchitectureReport {
         let extractions: Vec<Extraction> = rel_paths
             .iter()
             .map(|rel| {
@@ -18375,7 +18366,6 @@ mod tests {
             })
             .collect();
         let mut resolver = devmap_resolve::Resolver::new();
-        resolver.index_go_modules(go_modules);
         resolver.index_extractions(&extractions);
         let resolution = resolver.resolve_all(&extractions).unwrap();
         let analysis = devmap_analyze::analyze(&extractions, &resolution);
@@ -18454,7 +18444,7 @@ mod tests {
         sig
     }
 
-    /// A dirty Go file's package import reaches the architecture view as the
+    /// A dirty Go file's package import becomes the
     /// same `package:<dir>/<pkg>` edge a full build writes, named after the
     /// package the files declare and not after the directory.
     #[cfg(feature = "parse")]
@@ -18483,39 +18473,13 @@ mod tests {
 
         let lane = add_lane(&anchor, &root, "lane-go-pkg");
         provision_stacked_worktree(&anchor, &lane).unwrap();
-        let architecture = |lane: &Path| {
-            let mut stacked = StackedStore::open(lane).unwrap();
-            stacked.sync_worktree().unwrap();
-            let report = crate::StoreQueryEngine::new(&stacked.base)
-                .with_stacked(Some(&stacked))
-                .architecture(&crate::ArchitectureQuery {
-                    budget: 50_000,
-                    ..Default::default()
-                })
-                .expect("live go architecture");
-            report
-        };
-        let samples = |report: &crate::ArchitectureReport| -> Vec<String> {
-            report
-                .edges
-                .iter()
-                .filter(|e| e.source_subsystem == "api" && e.target_subsystem == "internal/store")
-                .flat_map(|e| e.sample_edges.clone())
-                .collect()
-        };
-
         // 1. Only the importer is dirty: the package name is read from the
         //    base generation.
         fs::write(lane.join("api/handler.go"), HANDLER_SRC).unwrap();
-        let live = architecture(&lane);
-        let full = full_build_architecture_report(&lane, &files);
-        assert_eq!(edge_signature(&live), edge_signature(&full));
-        assert_eq!(samples(&live), samples(&full));
-        assert!(
-            samples(&live).iter().any(|s| s == PACKAGE_SAMPLE),
-            "expected the declared package name in {:?}",
-            samples(&live)
-        );
+        let live = live_go_package_edges(&lane);
+        let full = full_build_go_package_edges(&lane, &files, &[]);
+        assert_eq!(live, full);
+        assert_eq!(live, [PACKAGE_SAMPLE]);
 
         // 2. The imported package's file is dirty too: the name is read from
         //    its overlay extraction.
@@ -18524,30 +18488,63 @@ mod tests {
             format!("{DB_SRC}\nfunc Count() int {{ return 1 }}\n"),
         )
         .unwrap();
-        let live = architecture(&lane);
-        let full = full_build_architecture_report(&lane, &files);
-        assert_eq!(edge_signature(&live), edge_signature(&full));
-        assert_eq!(samples(&live), samples(&full));
-        assert!(
-            samples(&live).iter().any(|s| s == PACKAGE_SAMPLE),
-            "expected the declared package name in {:?}",
-            samples(&live)
-        );
+        let live = live_go_package_edges(&lane);
+        let full = full_build_go_package_edges(&lane, &files, &[]);
+        assert_eq!(live, full);
+        assert_eq!(live, [PACKAGE_SAMPLE]);
         let _ = remove_readonly_tree(&root);
     }
 
+    /// `<importer> -> package:<dir>/<name>` for every Go package import, sorted.
     #[cfg(feature = "parse")]
-    fn live_architecture_report(lane: &Path) -> crate::ArchitectureReport {
+    fn go_package_edges<'a>(edges: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<String> {
+        let mut out: Vec<String> = edges
+            .filter(|(_, target)| target.starts_with("package:"))
+            .map(|(source, target)| format!("{source} -> {target}"))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[cfg(feature = "parse")]
+    fn live_go_package_edges(lane: &Path) -> Vec<String> {
         let mut stacked = StackedStore::open(lane).unwrap();
         stacked.sync_worktree().unwrap();
-        let report = crate::StoreQueryEngine::new(&stacked.base)
-            .with_stacked(Some(&stacked))
-            .architecture(&crate::ArchitectureQuery {
-                budget: 50_000,
-                ..Default::default()
+        let (_, edges) = stacked
+            .generation_edges_with_id(&crate::cancel::Cancel::new())
+            .unwrap()
+            .unwrap();
+        go_package_edges(
+            (0..edges.len() as u32)
+                .filter(|&i| edges.kind(i) == EdgeKind::Imports)
+                .map(|i| (edges.source_file(i), edges.target_file(i))),
+        )
+    }
+
+    #[cfg(feature = "parse")]
+    fn full_build_go_package_edges(
+        worktree_root: &Path,
+        rel_paths: &[&str],
+        go_modules: &[devmap_extract::GoModule],
+    ) -> Vec<String> {
+        let extractions: Vec<Extraction> = rel_paths
+            .iter()
+            .map(|rel| {
+                let src = fs::read_to_string(worktree_root.join(rel)).unwrap();
+                devmap_extract::extract_file(rel, &src)
             })
-            .expect("live go architecture");
-        report
+            .collect();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_go_modules(go_modules);
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        go_package_edges(
+            resolution
+                .edges
+                .iter()
+                .filter(|e| e.edge_kind == EdgeKind::Imports)
+                .map(|e| (e.source_file.as_str(), e.target_file.as_str())),
+        )
     }
 
     /// Top-level Go packages have a one-segment directory, which a full build
@@ -18598,10 +18595,10 @@ mod tests {
 
         let lane = add_lane(&anchor, &root, "lane-go-top-level");
         provision_stacked_worktree(&anchor, &lane).unwrap();
-        let expected = vec![
-            ("api".to_string(), "store".to_string(), 1),
-            ("api".to_string(), "util".to_string(), 1),
-            ("web2".to_string(), "store".to_string(), 1),
+        let expected = [
+            "api/handler.go -> package:store/store",
+            "api/handler.go -> package:util/util",
+            "web2/w.go -> package:store/store",
         ];
 
         // 1. A comment-only edit keeps every import the base had resolved.
@@ -18610,10 +18607,10 @@ mod tests {
             format!("{HANDLER_SRC}// touched\n"),
         )
         .unwrap();
-        let live = live_architecture_report(&lane);
-        let full = full_build_architecture_report(&lane, &files);
-        assert_eq!(edge_signature(&full), expected);
-        assert_eq!(edge_signature(&live), edge_signature(&full));
+        let live = live_go_package_edges(&lane);
+        let full = full_build_go_package_edges(&lane, &files, &[]);
+        assert_eq!(full, expected);
+        assert_eq!(live, full);
 
         // 2. An import the lane adds under the same module prefix resolves,
         //    and one it removes goes away. A standard-library import whose
@@ -18623,17 +18620,17 @@ mod tests {
             "package api\n\nimport (\n\t_ \"example.com/app/cfg\"\n\t_ \"example.com/app/store\"\n\t_ \"text/util\"\n)\n\nfunc Handle() int { return 0 }\n",
         )
         .unwrap();
-        let live = live_architecture_report(&lane);
-        let full = full_build_architecture_report(&lane, &files);
+        let live = live_go_package_edges(&lane);
+        let full = full_build_go_package_edges(&lane, &files, &[]);
         assert_eq!(
-            edge_signature(&full),
-            vec![
-                ("api".to_string(), "cfg".to_string(), 1),
-                ("api".to_string(), "store".to_string(), 1),
-                ("web2".to_string(), "store".to_string(), 1),
+            full,
+            [
+                "api/handler.go -> package:cfg/cfg",
+                "api/handler.go -> package:store/store",
+                "web2/w.go -> package:store/store",
             ]
         );
-        assert_eq!(edge_signature(&live), edge_signature(&full));
+        assert_eq!(live, full);
         let _ = remove_readonly_tree(&root);
     }
 
@@ -18678,15 +18675,6 @@ mod tests {
 
         let lane = add_lane(&anchor, &root, "lane-go-nested-module");
         provision_stacked_worktree(&anchor, &lane).unwrap();
-        let samples = |report: &crate::ArchitectureReport| -> Vec<String> {
-            let mut samples: Vec<String> = report
-                .edges
-                .iter()
-                .flat_map(|e| e.sample_edges.clone())
-                .collect();
-            samples.sort();
-            samples
-        };
 
         // 1. A comment-only edit keeps the import the base had resolved.
         fs::write(
@@ -18694,14 +18682,13 @@ mod tests {
             format!("{HANDLER_SRC}// touched\n"),
         )
         .unwrap();
-        let live = live_architecture_report(&lane);
-        let full = full_build_architecture_report_with_go_modules(&lane, &files, &go_modules);
+        let live = live_go_package_edges(&lane);
+        let full = full_build_go_package_edges(&lane, &files, &go_modules);
         assert_eq!(
-            samples(&full),
-            vec!["services/svc/api/handler.go -> package:services/svc/store/store".to_string()]
+            full,
+            ["services/svc/api/handler.go -> package:services/svc/store/store"]
         );
-        assert_eq!(edge_signature(&live), edge_signature(&full));
-        assert_eq!(samples(&live), samples(&full));
+        assert_eq!(live, full);
 
         // 2. A sibling package the lane starts importing resolves through the
         //    prefix the surviving import witnesses.
@@ -18710,11 +18697,10 @@ mod tests {
             "package api\n\nimport (\n\t_ \"example.com/svc/queue\"\n\t_ \"example.com/svc/store\"\n)\n\nfunc Handle() int { return 0 }\n",
         )
         .unwrap();
-        let live = live_architecture_report(&lane);
-        let full = full_build_architecture_report_with_go_modules(&lane, &files, &go_modules);
-        assert_eq!(samples(&full).len(), 2, "{:?}", samples(&full));
-        assert_eq!(edge_signature(&live), edge_signature(&full));
-        assert_eq!(samples(&live), samples(&full));
+        let live = live_go_package_edges(&lane);
+        let full = full_build_go_package_edges(&lane, &files, &go_modules);
+        assert_eq!(full.len(), 2, "{full:?}");
+        assert_eq!(live, full);
         let _ = remove_readonly_tree(&root);
     }
 

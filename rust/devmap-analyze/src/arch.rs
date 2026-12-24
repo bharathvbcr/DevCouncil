@@ -213,12 +213,8 @@ impl FromStr for SubsystemGranularity {
 ///
 /// Lower rank sits closer to external entry points (`ui`/`cli`/`api`); higher
 /// rank sits closer to storage, infrastructure, or tests.
-///
-/// `file_paths` are the files known to belong to the subsystem. They are
-/// evidence only: with none, the answer rests on the subsystem path alone.
 pub fn infer_layer(subsystem_id: &str, file_paths: &[&str]) -> (&'static str, i32) {
-    let normalized_sub = normalize_path(subsystem_id).to_ascii_lowercase();
-    let lower_area = format!("/{normalized_sub}/");
+    let lower_area = format!("/{}/", subsystem_id.replace('\\', "/").to_ascii_lowercase());
     let has_seg = |needle: &str| lower_area.contains(needle);
 
     if has_seg("/test/")
@@ -233,40 +229,13 @@ pub fn infer_layer(subsystem_id: &str, file_paths: &[&str]) -> (&'static str, i3
     {
         return ("tests", 6);
     }
-
-    // CI and repository automation directories are infrastructure, whatever
-    // they contain: `.github/workflows` is not a `workflows` service.
-    let under = |root: &str| {
-        normalized_sub == root
-            || normalized_sub
-                .strip_prefix(root)
-                .is_some_and(|rest| rest.starts_with('/'))
-    };
-    if CI_ROOTS.iter().any(|root| under(root)) {
-        return ("infra", 5);
-    }
-
-    // A Go or Rust tree is not a frontend: its `components` directory holds
-    // backend building blocks, and its `src/lib` is a library module.
-    let is_backend = BACKEND_ROOTS.iter().any(|root| under(root))
-        || has_seg("/backend/")
-        || has_seg("/go_orchestrator/")
-        || (!file_paths.is_empty() && file_paths.iter().all(|p| is_backend_systems_file(p)));
-    // Component files (`.svelte`, `.tsx`, `.jsx`, `.vue`) mark a subsystem as
-    // UI wherever it lives, and so does a `src/lib` tree of web sources (the
-    // SvelteKit layout), ahead of the generic `/src/` and `/lib/` rules below.
-    let has_frontend_ui_file = file_paths.iter().any(|p| is_frontend_ui_file(p));
-    let is_frontend_lib_root =
-        !is_backend && under("src/lib") && file_paths.iter().any(|p| is_web_source_file(p));
-    if has_frontend_ui_file
-        || is_frontend_lib_root
-        || has_seg("/ui/")
+    if has_seg("/ui/")
         || has_seg("/web/")
         || has_seg("/frontend/")
+        || has_seg("/components/")
         || has_seg("/pages/")
         || has_seg("/views/")
         || has_seg("/app/")
-        || (!is_backend && has_seg("/components/"))
     {
         return ("ui", 0);
     }
@@ -331,7 +300,6 @@ pub fn infer_layer(subsystem_id: &str, file_paths: &[&str]) -> (&'static str, i3
         || has_seg("/src/")
         || has_seg("/pkg/")
         || has_seg("/internal/")
-        || (is_backend && has_seg("/components/"))
         || has_seg("/extract/")
         || has_seg("/resolve/")
         || has_seg("/analyze/")
@@ -342,37 +310,6 @@ pub fn infer_layer(subsystem_id: &str, file_paths: &[&str]) -> (&'static str, i3
         return ("core", 3);
     }
     ("other", 7)
-}
-
-/// Directories that hold CI and repository automation.
-const CI_ROOTS: &[&str] = &[".github", ".gitlab", ".circleci", ".buildkite"];
-
-/// Top-level directories that conventionally hold Go or Rust backend code.
-const BACKEND_ROOTS: &[&str] = &["backend", "rust", "crates", "src-tauri", "go"];
-
-fn has_extension(path: &str, extensions: &[&str]) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower
-        .rsplit_once('.')
-        .is_some_and(|(_, ext)| extensions.contains(&ext))
-}
-
-fn is_frontend_ui_file(path: &str) -> bool {
-    has_extension(path, &["svelte", "tsx", "jsx", "vue"])
-}
-
-fn is_web_source_file(path: &str) -> bool {
-    has_extension(
-        path,
-        &[
-            "svelte", "tsx", "jsx", "vue", "ts", "mts", "cts", "js", "mjs", "cjs", "css", "scss",
-            "html",
-        ],
-    )
-}
-
-fn is_backend_systems_file(path: &str) -> bool {
-    has_extension(path, &["go", "rs"])
 }
 
 /// Deterministic layer rank for a known layer name.
@@ -765,18 +702,7 @@ fn resolve_layer_for_subsystem<'a>(
     if let Some(layer) = context.subsystem_layers.get(subsystem) {
         return layer.as_str();
     }
-    // The edge's own file is the only evidence at hand for the subsystem's
-    // contents. A synthetic Go `package:*` target is not a file, but it does
-    // say the subsystem holds Go source, so it stands in as one.
-    let go_package_file = file_path
-        .and_then(normalize_go_package_target)
-        .map(|dir| format!("{dir}/pkg.go"));
-    let evidence: Vec<&str> = go_package_file
-        .as_deref()
-        .or(file_path)
-        .into_iter()
-        .collect();
-    let inferred = infer_layer(subsystem, &evidence).0;
+    let inferred = infer_layer(subsystem, &[]).0;
     if inferred != "other" {
         return inferred;
     }
@@ -785,7 +711,7 @@ fn resolve_layer_for_subsystem<'a>(
         if let Some(layer) = context.subsystem_layers.get(&dir_sub) {
             return layer.as_str();
         }
-        return infer_layer(&dir_sub, &evidence).0;
+        return infer_layer(&dir_sub, &[]).0;
     }
     inferred
 }
@@ -823,9 +749,6 @@ pub fn resolve_subsystem_with_context(
                     return pkg_layer.to_string();
                 }
             }
-            // No file evidence here: under layer granularity the layer is the
-            // subsystem, so two files of one directory must not be split by
-            // their own extensions.
             infer_layer(&dir_sub, &[]).0.to_string()
         }
     }
@@ -1817,181 +1740,6 @@ action = "deny"
         assert_eq!(
             capped.boundary_violations_total,
             uncapped.boundary_violations_total
-        );
-    }
-
-    #[test]
-    fn infer_layer_handles_ci_dirs_frontend_files_and_backend_components() {
-        // CI automation is infrastructure, not a `workflows` service.
-        assert_eq!(
-            infer_layer(".github/workflows", &[".github/workflows/rust.yml"]),
-            ("infra", 5)
-        );
-        assert_eq!(infer_layer(".github/workflows", &[]), ("infra", 5));
-        assert_eq!(infer_layer(".github", &[]), ("infra", 5));
-        assert_eq!(infer_layer(".gitlab/ci", &[]), ("infra", 5));
-        assert_eq!(infer_layer(".circleci", &[]), ("infra", 5));
-        assert_eq!(infer_layer(".buildkite/hooks", &[]), ("infra", 5));
-        // Only the dot-directory itself: a sibling with the same prefix and an
-        // ordinary `workflows` directory keep their layers.
-        assert_eq!(infer_layer(".githubx/workflows", &[]), ("service", 3));
-        assert_eq!(infer_layer("app/workflows", &[]), ("ui", 0));
-        assert_eq!(infer_layer("pkg/workflows", &[]), ("service", 3));
-
-        // A Go or Rust `components` directory is not UI.
-        assert_eq!(
-            infer_layer(
-                "backend/go_orchestrator/devcouncil/components",
-                &[
-                    "backend/go_orchestrator/devcouncil/components/build.go",
-                    "backend/go_orchestrator/devcouncil/components/cli.go",
-                ]
-            ),
-            ("core", 3)
-        );
-        assert_eq!(
-            infer_layer("backend/go_orchestrator/devcouncil/components", &[]),
-            ("core", 3)
-        );
-        assert_eq!(
-            infer_layer(
-                "crates/engine/components",
-                &["crates/engine/components/mod.rs"]
-            ),
-            ("service", 3)
-        );
-        assert_eq!(
-            infer_layer(
-                "crates/runtime/components",
-                &["crates/runtime/components/mod.rs"]
-            ),
-            ("core", 3)
-        );
-        assert_eq!(
-            infer_layer("engine/components", &["engine/components/pool.go"]),
-            ("service", 3)
-        );
-        // A frontend `components` directory still is.
-        assert_eq!(infer_layer("web/components", &[]), ("ui", 0));
-        assert_eq!(
-            infer_layer("src/components", &["src/components/Button.tsx"]),
-            ("ui", 0)
-        );
-
-        // Component files mark their subsystem as UI.
-        assert_eq!(
-            infer_layer("src", &["src/App.svelte", "src/main.ts"]),
-            ("ui", 0)
-        );
-        assert_eq!(infer_layer("src", &["src/App.tsx"]), ("ui", 0));
-        assert_eq!(infer_layer("src", &["src/App.jsx"]), ("ui", 0));
-        assert_eq!(infer_layer("src", &["src/App.vue"]), ("ui", 0));
-        // A `src/lib` tree of web sources is the frontend library root.
-        assert_eq!(
-            infer_layer("src/lib/stores", &["src/lib/stores/repoStore.ts"]),
-            ("ui", 0)
-        );
-        assert_eq!(
-            infer_layer("src/lib/tools", &["src/lib/tools/check.ts"]),
-            ("ui", 0)
-        );
-        assert_eq!(
-            infer_layer("src/lib/storage", &["src/lib/storage/cache.ts"]),
-            ("ui", 0)
-        );
-
-        // Without web sources `src/lib` keeps its path-based layer.
-        assert_eq!(infer_layer("src/lib", &["src/lib/mod.rs"]), ("core", 3));
-        assert_eq!(infer_layer("src", &["src/lib.rs"]), ("core", 3));
-        assert_eq!(infer_layer("src/lib/storage", &[]), ("data", 4));
-        assert_eq!(
-            infer_layer("src/lib/storage", &["src/lib/storage/cache.py"]),
-            ("data", 4)
-        );
-        assert_eq!(
-            infer_layer("src/lib/storage", &["src/lib/storage/cache.rs"]),
-            ("data", 4)
-        );
-        // Tests still win over file evidence.
-        assert_eq!(
-            infer_layer("src/tests", &["src/tests/App.test.tsx"]),
-            ("tests", 6)
-        );
-    }
-
-    #[test]
-    fn frontend_imports_do_not_trip_the_default_layer_direction() {
-        // A Svelte app: the root component and `src/lib` stores import
-        // `src/lib/components` and `src/lib/ui`. None of it is a deeper layer
-        // reaching up into UI.
-        let edges = vec![
-            edge(
-                "src/App.svelte",
-                "src/lib/components/Sidebar.svelte",
-                EdgeKind::Imports,
-                1.0,
-            ),
-            edge(
-                "src/App.svelte",
-                "src/lib/ui/formatError.ts",
-                EdgeKind::Imports,
-                1.0,
-            ),
-            edge(
-                "src/lib/stores/repoStore.ts",
-                "src/lib/components/ToastContainer.svelte",
-                EdgeKind::Imports,
-                1.0,
-            ),
-            edge(
-                "src/lib/delivery/timeline.ts",
-                "src/lib/ui/previewList.ts",
-                EdgeKind::Imports,
-                1.0,
-            ),
-            edge(
-                "src/lib/tools/runner.ts",
-                "src/lib/ui/formatError.ts",
-                EdgeKind::Imports,
-                1.0,
-            ),
-        ];
-        let analysis = analyze_architecture(&edges, None, 0.9, 30);
-        assert_eq!(
-            analysis.boundary_violations_total, 0,
-            "frontend imports must not be layer violations: {:?}",
-            analysis.boundary_violations
-        );
-        assert!(analysis.passed());
-
-        // A Go service importing a Go `components` package is not a deeper
-        // layer depending on UI either.
-        let go_edges = vec![edge(
-            "backend/svc/internal/run.go",
-            "package:backend/svc/components/components",
-            EdgeKind::Imports,
-            1.0,
-        )];
-        let analysis = analyze_architecture(&go_edges, None, 0.9, 30);
-        assert_eq!(
-            analysis.boundary_violations_total, 0,
-            "{:?}",
-            analysis.boundary_violations
-        );
-
-        // Nor outside a backend root: the package target itself says the
-        // `components` directory holds Go source.
-        let go_edges = vec![edge(
-            "svc/internal/run.go",
-            "package:svc/components/components",
-            EdgeKind::Imports,
-            1.0,
-        )];
-        let analysis = analyze_architecture(&go_edges, None, 0.9, 30);
-        assert_eq!(
-            analysis.boundary_violations_total, 0,
-            "{:?}",
-            analysis.boundary_violations
         );
     }
 }
