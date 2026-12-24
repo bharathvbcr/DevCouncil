@@ -958,9 +958,10 @@ fn cursor_post_tool_use_navigation_emits_additional_context_json() {
     let ctx = value["additional_context"]
         .as_str()
         .unwrap_or_else(|| panic!("missing additional_context: {value}"));
+    // The payload names a file, so the answer about it stands in for the directive.
     assert!(
-        ctx.contains("Ask DevMap") || ctx.contains("devmap"),
-        "first-nav directive missing: {ctx}"
+        ctx.starts_with("DevMap has ") && ctx.contains("a.rs: "),
+        "first-nav context missing: {ctx}"
     );
     assert!(value.get("permission").is_none(), "{value}");
     let _ = std::fs::remove_dir_all(&root);
