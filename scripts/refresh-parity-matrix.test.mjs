@@ -12,7 +12,6 @@ import {
   PINNED_PEERS,
   buildCanonicalManifest,
   normalizeVersion,
-  parseLinkedGrammarCount,
   refreshParityMatrixData,
   renderCompetitionReport,
 } from "./refresh-parity-matrix.mjs";
@@ -120,102 +119,171 @@ test("normalizeVersion extracts clean version tokens from CLI banners", () => {
   assert.equal(normalizeVersion("0.64.3"), "0.64.3");
 });
 
-test("parseLinkedGrammarCount reads grammar count from rust/fuzz/README.md", () => {
-  const fuzzReadme = fs.readFileSync(path.join(REPO_ROOT, "rust", "fuzz", "README.md"), "utf8");
-  assert.equal(parseLinkedGrammarCount(fuzzReadme), 33);
+const RUN_DIR = "benchmarks/results/competition/20270101-parity-refresh";
+const RUN_REF = `${RUN_DIR}/summary.json`;
+const GATED_REF = "benchmarks/results/competition/20261221-sixtool/summary.json";
+const EARLIER_REFRESH_REF = "benchmarks/results/competition/20261221-parity-refresh/summary.json";
+const PEERS = ["codegraph", "codebase-memory-mcp", "graphify", "gitnexus", "gortex"];
+const MEASURED = ["index_build_incremental_time", "query_latency", "store_size", "install_footprint"];
+
+const cellOf = (doc, tool, dimension) =>
+  doc.cells.find((c) => c.tool_id === tool && c.dimension_id === dimension);
+
+/** The checked-in matrix with some cells replaced, so no live figure is pinned here. */
+function matrixWith(cells) {
+  const doc = structuredClone(checkedInData);
+  for (const cell of cells) {
+    const at = doc.cells.findIndex(
+      (c) => c.tool_id === cell.tool_id && c.dimension_id === cell.dimension_id
+    );
+    assert.ok(at >= 0, `${cell.tool_id} ${cell.dimension_id} is no cell of the matrix`);
+    doc.cells[at] = cell;
+  }
+  return doc;
+}
+
+function measuredCell(tool, dimension, manifestRef, summary) {
+  return {
+    tool_id: tool,
+    dimension_id: dimension,
+    status: "verified",
+    summary,
+    pinned_version: "0.0.1",
+    verified_date: "2026-12-21",
+    source_type: "reproduced_run",
+    source_ref: manifestRef.replace("summary.json", "REPORT.md"),
+    manifest_ref: manifestRef,
+  };
+}
+
+function refresh(currentData, { manifest = makeSampleManifest(), onKept } = {}) {
+  return refreshParityMatrixData(currentData, {
+    competitionManifest: { ...manifest, run_date: "2027-01-01" },
+    competitionRunDirRel: RUN_DIR,
+    schemas: { devmapStoreCurrent: 47, devmapStoreMinReader: 30 },
+    mcpToolCount: 39,
+    updatedDate: "2027-01-01",
+    onKept,
+  });
+}
+
+test("a refresh leaves every cell alone that it did not measure", () => {
+  const before = structuredClone(checkedInData);
+  const after = refresh(before);
+  const untouched = (doc) =>
+    doc.cells.filter(
+      (c) =>
+        !MEASURED.includes(c.dimension_id) &&
+        !(c.tool_id === "devmap" && c.dimension_id === "mcp_tool_coverage")
+    );
+  assert.ok(untouched(before).length > 0);
+  assert.deepEqual(untouched(after), untouched(before));
 });
 
-test("refreshParityMatrixData updates DevMap self-cells and all 5 local_graph peers with 0 stale cells", () => {
-  const manifest = makeSampleManifest();
-  const scipSummary = JSON.parse(
-    fs.readFileSync(
-      path.join(REPO_ROOT, "benchmarks", "results", "competition", "20261218-scip-accuracy", "summary.json"),
-      "utf8"
-    )
+test("a refresh keeps a peer figure from another run, and reports it", () => {
+  const cells = PEERS.flatMap((peer) =>
+    MEASURED.map((d) => measuredCell(peer, d, GATED_REF, "gated figure"))
   );
-  const accuracySummary = JSON.parse(
-    fs.readFileSync(
-      path.join(REPO_ROOT, "benchmarks", "results", "accuracy", "20261216-multirepo", "summary.json"),
-      "utf8"
-    )
-  );
-
-  const updated = refreshParityMatrixData(structuredClone(checkedInData), {
-    competitionManifest: manifest,
-    competitionRunDirRel: "benchmarks/results/competition/20261221-parity-refresh",
-    scipSummary,
-    scipRunDirRel: "benchmarks/results/competition/20261218-scip-accuracy",
-    accuracySummary,
-    accuracyRunDirRel: "benchmarks/results/accuracy/20261216-multirepo",
-    schemas: { devmapStoreCurrent: 45, devmapStoreMinReader: 30 },
-    mcpToolCount: 39,
-    linkedGrammars: 33,
-    updatedDate: "2026-12-21",
-  });
-
-  assert.equal(updated.updated_date, "2026-12-21");
-
-  const stale = findStaleCells(updated, { maxAgeDays: 90, asOfDate: "2026-12-21" });
-  assert.equal(stale.length, 0, `expected 0 stale cells, got ${stale.length}`);
-
-  const devmapMcp = updated.cells.find(
-    (c) => c.tool_id === "devmap" && c.dimension_id === "mcp_tool_coverage"
-  );
-  assert.ok(devmapMcp.summary.includes("39 native MCP tools"));
-
-  const devmapLangs = updated.cells.find(
-    (c) => c.tool_id === "devmap" && c.dimension_id === "languages_covered"
-  );
-  assert.ok(devmapLangs.summary.includes("33 linked"));
-
-  const devmapIndex = updated.cells.find(
-    (c) => c.tool_id === "devmap" && c.dimension_id === "index_build_incremental_time"
-  );
-  assert.ok(devmapIndex.summary.includes("schema 45"));
-  assert.equal(
-    devmapIndex.manifest_ref,
-    "benchmarks/results/competition/20261221-parity-refresh/summary.json"
-  );
-
-  const devmapScip = updated.cells.find(
-    (c) => c.tool_id === "devmap" && c.dimension_id === "symbol_reference_accuracy"
-  );
-  assert.equal(
-    devmapScip.manifest_ref,
-    "benchmarks/results/competition/20261218-scip-accuracy/summary.json"
-  );
-  assert.equal(devmapScip.verified_date, "2026-12-18");
-
-  const devmapImpact = updated.cells.find(
-    (c) => c.tool_id === "devmap" && c.dimension_id === "impact_affected_test_recall"
-  );
-  assert.equal(
-    devmapImpact.manifest_ref,
-    "benchmarks/results/accuracy/20261216-multirepo/summary.json"
-  );
-  assert.equal(devmapImpact.verified_date, "2026-12-17");
-
-  // Every reproduced_run cell has manifest_ref and fresh verified_date
-  for (const peer of ["codegraph", "codebase-memory-mcp", "graphify", "gitnexus", "gortex"]) {
-    const idxCell = updated.cells.find(
-      (c) => c.tool_id === peer && c.dimension_id === "index_build_incremental_time"
-    );
-    assert.equal(idxCell.status, "verified");
-    assert.equal(idxCell.verified_date, "2026-12-21");
-    assert.equal(
-      idxCell.manifest_ref,
-      "benchmarks/results/competition/20261221-parity-refresh/summary.json"
-    );
+  const kept = [];
+  const after = refresh(matrixWith(cells), { onKept: (cell) => kept.push(cell) });
+  for (const cell of cells) {
+    assert.deepEqual(cellOf(after, cell.tool_id, cell.dimension_id), cell);
   }
+  assert.deepEqual(
+    kept.filter((c) => c.tool_id !== "devmap").map((c) => `${c.tool_id} ${c.dimension_id}`).sort(),
+    cells.map((c) => `${c.tool_id} ${c.dimension_id}`).sort()
+  );
+});
 
-  // Structural validation passes without repoRoot (since sample run dir is synthetic)
-  const errs = validateParityMatrix(updated, {
+test("a refresh renews figures of an earlier refresh and fills unverified cells", () => {
+  const cells = MEASURED.map((d) => measuredCell("codegraph", d, EARLIER_REFRESH_REF, "old figure"));
+  cells.push({
+    tool_id: "gortex",
+    dimension_id: "query_latency",
+    status: "unverified",
+    verification_path: "competition_bench",
+    blocker_reason: "never measured",
+  });
+  const after = refresh(matrixWith(cells));
+  for (const { tool_id, dimension_id } of cells) {
+    const cell = cellOf(after, tool_id, dimension_id);
+    assert.equal(cell.status, "verified");
+    assert.equal(cell.manifest_ref, RUN_REF);
+    assert.equal(cell.verified_date, "2027-01-01");
+    assert.equal(cell.blocker_reason, undefined);
+    assert.equal(cell.verification_path, undefined);
+  }
+});
+
+test("an unverified cell stays unverified when a check of that tool failed", () => {
+  const cell = {
+    tool_id: "gortex",
+    dimension_id: "query_latency",
+    status: "unverified",
+    verification_path: "competition_bench",
+    blocker_reason: "never measured",
+  };
+  const manifest = makeSampleManifest();
+  manifest.accuracy.gortex.defs_passed = 4;
+  const after = refresh(matrixWith([cell]), { manifest });
+  assert.deepEqual(cellOf(after, "gortex", "query_latency"), cell);
+});
+
+test("a DevMap figure of another run is replaced only when its store schema is outdated", () => {
+  const cells = [
+    measuredCell("devmap", "index_build_incremental_time", GATED_REF, "1.96 s cold (schema 45, 73 files)"),
+    measuredCell("devmap", "query_latency", GATED_REF, "56.8 ms (schema 47)"),
+    measuredCell("devmap", "store_size", GATED_REF, "18 MiB"),
+  ];
+  const after = refresh(matrixWith(cells));
+  const build = cellOf(after, "devmap", "index_build_incremental_time");
+  assert.equal(build.manifest_ref, RUN_REF);
+  assert.match(build.summary, /schema 47, 2,150 files/);
+  assert.deepEqual(cellOf(after, "devmap", "query_latency"), cells[1]);
+  assert.deepEqual(cellOf(after, "devmap", "store_size"), cells[2]);
+});
+
+test("each stage names its own number of rounds", () => {
+  const manifest = makeSampleManifest();
+  for (const m of manifest.metrics) {
+    if (m.tool === "devmap") m.n = m.stage === "cold" ? 5 : 10;
+  }
+  const after = refresh(
+    matrixWith([measuredCell("devmap", "index_build_incremental_time", EARLIER_REFRESH_REF, "old")]),
+    { manifest }
+  );
+  assert.match(
+    cellOf(after, "devmap", "index_build_incremental_time").summary,
+    /^2\.10 s cold \(min of 5\), 0\.08 s unchanged refresh \(min of 10\), 0\.55 s 1-file edit \(min of 10\) on DevCouncil/
+  );
+});
+
+test("a DevMap figure says when the peers beside it come from other runs", () => {
+  const row = (peerRef) => [
+    measuredCell("devmap", "store_size", EARLIER_REFRESH_REF, "old"),
+    ...PEERS.map((peer) => measuredCell(peer, "store_size", peerRef, "old")),
+  ];
+  const note = /peer figures in this row are from other runs$/;
+  assert.match(cellOf(refresh(matrixWith(row(GATED_REF))), "devmap", "store_size").summary, note);
+  assert.doesNotMatch(
+    cellOf(refresh(matrixWith(row(EARLIER_REFRESH_REF))), "devmap", "store_size").summary,
+    note
+  );
+});
+
+test("a refreshed matrix is valid and carries the live tool count", () => {
+  const after = refresh(checkedInData);
+  assert.equal(after.updated_date, "2027-01-01");
+  assert.match(cellOf(after, "devmap", "mcp_tool_coverage").summary, /^39 native MCP tools/);
+  assert.equal(findStaleCells(after, { maxAgeDays: 90, asOfDate: "2027-01-01" }).length, 0);
+  // Without repoRoot, because the run directory of the sample does not exist.
+  const errors = validateParityMatrix(after, {
     repoRoot: null,
     failOnStale: true,
     maxAgeDays: 90,
-    asOfDate: "2026-12-21",
+    asOfDate: "2027-01-01",
   });
-  assert.deepEqual(errs, []);
+  assert.deepEqual(errors, []);
 });
 
 test("renderCompetitionReport outputs reproducible markdown with binary digests and metrics", () => {

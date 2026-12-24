@@ -128,20 +128,6 @@ export function normalizeVersion(raw) {
 }
 
 /**
- * Parses the count of linked tree-sitter grammars from rust/fuzz/README.md.
- * @param {string} fuzzReadmeText
- * @returns {number}
- */
-export function parseLinkedGrammarCount(fuzzReadmeText) {
-  const match = /\ball\s+(\d+)\s+linked\s+C\/C\+\+\s+grammars\b/i.exec(fuzzReadmeText) ??
-    /\ball\s+(\d+)\s+tree-sitter\s+C\/C\+\+\s+grammars\b/i.exec(fuzzReadmeText);
-  if (!match) {
-    throw new Error("Could not parse linked tree-sitter grammar count from rust/fuzz/README.md");
-  }
-  return Number(match[1]);
-}
-
-/**
  * Builds and validates a canonical v1 competition manifest object.
  * @param {{
  *   runId: string,
@@ -291,14 +277,14 @@ function buildTimingSummary(metrics, corpusName, toolKey, repeatCount, extraNote
   const refresh = find("refresh");
   const edit = find("edit");
   const parts = [];
-  if (cold) parts.push(`${cold.min.toFixed(2)} s cold`);
-  if (refresh) parts.push(`${refresh.min.toFixed(2)} s unchanged refresh`);
-  if (edit) parts.push(`${edit.min.toFixed(2)} s 1-file edit`);
+  // Cold builds, refreshes and edits run a different number of rounds, and
+  // DevMap's rounds add up over every peer's session, so each names its own.
+  const timed = (m, what) => `${m.min.toFixed(2)} s ${what} (min of ${m.n ?? repeatCount})`;
+  if (cold) parts.push(timed(cold, "cold"));
+  if (refresh) parts.push(timed(refresh, "unchanged refresh"));
+  if (edit) parts.push(timed(edit, "1-file edit"));
   if (parts.length === 0) return null;
-  const noteParts = [];
-  if (extraNote) noteParts.push(extraNote);
-  noteParts.push(`min of ${cold?.n ?? repeatCount}`);
-  return `${parts.join(", ")} on ${corpusName} (${noteParts.join("; ")})`;
+  return `${parts.join(", ")} on ${corpusName}${extraNote ? ` (${extraNote})` : ""}`;
 }
 
 /**
@@ -315,44 +301,47 @@ function buildQuerySummary(metrics, corpusName, toolKey, extraNote = "") {
   return `${parts.join(", ")} on ${corpusName}${suffix}`;
 }
 
+const PARITY_REFRESH_REF = /-parity-refresh\/summary\.json$/;
+
+/**
+ * Whether a refresh may write this cell. A refresh is two ungated rounds, so
+ * it fills a cell nobody has verified and renews its own earlier figures. A
+ * figure from any other run or document stays, whatever its date: only a new
+ * run of the same kind replaces it. The exception is a DevMap figure measured
+ * on a store schema that is no longer the current one, because check-docs-drift
+ * refuses it.
+ *
+ * @param {Record<string, any>} cell
+ * @param {{ allChecksPassed: boolean, currentSchema?: number }} run
+ */
+function refreshMayWrite(cell, { allChecksPassed, currentSchema }) {
+  if (cell.status !== "verified") return allChecksPassed;
+  if (PARITY_REFRESH_REF.test(cell.manifest_ref ?? "")) return true;
+  if (currentSchema === undefined || cell.source_type !== "reproduced_run") return false;
+  const measuredOn = /\bschema (\d+)/.exec(cell.summary ?? "");
+  return measuredOn !== null && Number(measuredOn[1]) !== currentSchema;
+}
+
 /**
  * Pure updater that refreshes docs/parity/devmap.json from a new competition
- * run manifest, live DevMap repo sources, 20261218-scip-accuracy, and
- * 20261216-multirepo.
+ * run manifest and the live MCP tool list. It writes only what the run
+ * measured: build and query time, store size and peak memory. Languages,
+ * caller accuracy and affected-test recall come from runs of their own.
  *
  * @param {Record<string, any>} currentData
  * @param {{
  *   competitionManifest: Record<string, any>,
  *   competitionRunDirRel: string,
- *   scipSummary?: Record<string, any> | null,
- *   scipRunDirRel?: string,
- *   scipDate?: string,
- *   accuracySummary?: Record<string, any> | null,
- *   accuracyRunDirRel?: string,
- *   accuracyDate?: string,
  *   schemas: { devmapStoreCurrent: number, devmapStoreMinReader: number },
  *   mcpToolCount: number,
- *   linkedGrammars: number,
  *   updatedDate: string,
+ *   onKept?: (cell: Record<string, any>) => void,
  * }} inputs
  * @returns {Record<string, any>}
  */
 export function refreshParityMatrixData(currentData, inputs) {
   const doc = structuredClone(currentData);
-  const {
-    competitionManifest,
-    competitionRunDirRel,
-    scipSummary,
-    scipRunDirRel = "benchmarks/results/competition/20261218-scip-accuracy",
-    scipDate = "2026-12-18",
-    accuracySummary,
-    accuracyRunDirRel = "benchmarks/results/accuracy/20261216-multirepo",
-    accuracyDate = "2026-12-17",
-    schemas,
-    mcpToolCount,
-    linkedGrammars,
-    updatedDate,
-  } = inputs;
+  const { competitionManifest, competitionRunDirRel, schemas, mcpToolCount, updatedDate, onKept } = inputs;
 
   if (!isValidIsoDate(updatedDate)) {
     throw new Error(`Invalid updatedDate: ${updatedDate}`);
@@ -363,324 +352,120 @@ export function refreshParityMatrixData(currentData, inputs) {
   const findCell = (toolId, dimId) =>
     doc.cells.find((c) => c.tool_id === toolId && c.dimension_id === dimId);
 
-  const reportRef = `${competitionRunDirRel}/REPORT.md`;
-  const manifestRef = `${competitionRunDirRel}/summary.json`;
-  const runDate = competitionManifest.run_date;
   const primaryCorpus = competitionManifest.corpora?.[0]?.name ?? "DevCouncil";
   const primaryFiles = competitionManifest.corpora?.[0]?.files;
-  const devmapTool = competitionManifest.tools?.devmap;
-  const devmapVersion = devmapTool ? normalizeVersion(devmapTool.version) : "0.2.5";
+  const currentSchema = schemas.devmapStoreCurrent;
 
-  // 1. DevMap self-cells
-  const devmapLangs = findCell("devmap", "languages_covered");
-  if (devmapLangs) {
-    Object.assign(devmapLangs, {
-      status: "verified",
-      summary: `${linkedGrammars} linked tree-sitter C/C++ grammars (Rust, Go, TypeScript, Python, Swift, and 28 additional languages)`,
-      pinned_version: devmapVersion,
-      verified_date: updatedDate,
-      source_type: "public_doc",
-      source_ref: "rust/fuzz/README.md",
-    });
-    delete devmapLangs.manifest_ref;
-    delete devmapLangs.verification_path;
-    delete devmapLangs.blocker_reason;
-  }
+  const manifestRef = `${competitionRunDirRel}/summary.json`;
 
-  if (scipSummary) {
-    const cli = scipSummary.cells?.["devcouncil/devmap/cli"];
-    const direct = cli?.by_stratum?.direct;
-    const iface = cli?.by_stratum?.interface;
-    const scipCell = findCell("devmap", "symbol_reference_accuracy");
-    if (scipCell && cli) {
-      const directStr = direct
-        ? `${direct.precision.toFixed(3)}/${direct.recall.toFixed(3)}/${direct.f1.toFixed(3)} direct`
-        : "";
-      const ifaceStr = iface
-        ? `${iface.precision.toFixed(3)}/${iface.recall.toFixed(3)}/${iface.f1.toFixed(3)} interface`
-        : "";
-      const unverified = cli.unverified_cells ?? 0;
-      Object.assign(scipCell, {
-        status: "verified",
-        summary: `SCIP-verified caller accuracy (CLI & MCP): ${directStr}, ${ifaceStr} P/R/F1 (${unverified} unverified cells on DevCouncil oracle)`,
-        pinned_version: devmapVersion,
-        verified_date: scipDate,
-        source_type: "reproduced_run",
-        source_ref: `${scipRunDirRel}/REPORT.md`,
-        manifest_ref: `${scipRunDirRel}/summary.json`,
-      });
-    }
-  }
-
-  if (accuracySummary) {
-    const impact = accuracySummary.blast_radius?.overall?.devmap_impact;
-    const blast = accuracySummary.blast_radius?.overall?.devmap_blast;
-    const cases = accuracySummary.blast_radius?.cases ?? 113;
-    const impactCell = findCell("devmap", "impact_affected_test_recall");
-    if (impactCell && impact && blast) {
-      const impactRecall = (impact.micro_recall * 100).toFixed(1);
-      const walkInc = (impact.walk_incomplete_rate * 100).toFixed(1);
-      const blastRecall = (blast.micro_recall * 100).toFixed(1);
-      Object.assign(impactCell, {
-        status: "verified",
-        summary: `devmap impact ${impactRecall}% micro recall (${walkInc}% walk_incomplete); devmap blast ${blastRecall}% recall across ${cases} breaking PRs (ripgrep, zap, zod)`,
-        pinned_version: devmapVersion,
-        verified_date: accuracyDate,
-        source_type: "reproduced_run",
-        source_ref: `${accuracyRunDirRel}/REPORT.md`,
-        manifest_ref: `${accuracyRunDirRel}/summary.json`,
-      });
-    }
-  }
-
-  const devmapMcp = findCell("devmap", "mcp_tool_coverage");
-  if (devmapMcp) {
-    Object.assign(devmapMcp, {
-      status: "verified",
-      summary: `${mcpToolCount} native MCP tools served via devmap mcp over stdio`,
-      pinned_version: devmapVersion,
-      verified_date: updatedDate,
-      source_type: "public_doc",
-      source_ref: "docs/STACK.md",
-    });
-    delete devmapMcp.manifest_ref;
-  }
-
-  const devmapEmbed = findCell("devmap", "embeddability");
-  if (devmapEmbed) {
-    devmapEmbed.pinned_version = devmapVersion;
-    devmapEmbed.verified_date = updatedDate;
-  }
-
-  // DevMap benchmark-backed cells from the new schema-45 run
-  if (devmapTool) {
-    const schemaNote = primaryFiles
-      ? `schema ${schemas.devmapStoreCurrent}, ${primaryFiles.toLocaleString("en-US")} files`
-      : `schema ${schemas.devmapStoreCurrent}`;
-    const timingSummary = buildTimingSummary(
-      competitionManifest.metrics,
-      primaryCorpus,
-      "devmap",
-      competitionManifest.repeat_count,
-      schemaNote
+  // DevMap comes last, because its cells say whether the peers beside them
+  // were measured in this run.
+  const measuredTools = Object.entries(competitionManifest.tools)
+    .map(([benchKey, toolInfo]) => ({ benchKey, toolInfo, toolId: BENCH_KEY_TO_TOOL_ID[benchKey] ?? benchKey }))
+    .sort((a, b) => Number(a.toolId === "devmap") - Number(b.toolId === "devmap"));
+  const peersMeasuredElsewhere = (dimensionId) =>
+    doc.cells.some(
+      (c) =>
+        c.tool_id !== "devmap" &&
+        c.dimension_id === dimensionId &&
+        c.source_type === "reproduced_run" &&
+        c.manifest_ref !== manifestRef
     );
-    if (timingSummary) {
-      const cell = findCell("devmap", "index_build_incremental_time");
-      if (cell) {
-        Object.assign(cell, {
-          status: "verified",
-          summary: timingSummary,
-          pinned_version: devmapVersion,
-          verified_date: runDate,
-          source_type: "reproduced_run",
-          source_ref: reportRef,
-          manifest_ref: manifestRef,
-        });
-      }
-    }
 
-    const querySummary = buildQuerySummary(
-      competitionManifest.metrics,
-      primaryCorpus,
-      "devmap",
-      `schema ${schemas.devmapStoreCurrent}, CLI`
-    );
-    if (querySummary) {
-      const cell = findCell("devmap", "query_latency");
-      if (cell) {
-        Object.assign(cell, {
-          status: "verified",
-          summary: querySummary,
-          pinned_version: devmapVersion,
-          verified_date: runDate,
-          source_type: "reproduced_run",
-          source_ref: reportRef,
-          manifest_ref: manifestRef,
-        });
-      }
-    }
-
-    const coldDevmap = competitionManifest.metrics.find(
-      (m) => m.corpus === primaryCorpus && m.tool === "devmap" && m.stage === "cold"
-    );
-    if (coldDevmap && typeof coldDevmap.store_mib === "number") {
-      const cell = findCell("devmap", "store_size");
-      if (cell) {
-        const fmtStore =
-          coldDevmap.store_mib > 0 && coldDevmap.store_mib < 1
-            ? coldDevmap.store_mib.toFixed(1)
-            : `${Math.round(coldDevmap.store_mib)}`;
-        Object.assign(cell, {
-          status: "verified",
-          summary: `${fmtStore} MiB SQLite store on ${primaryCorpus} (schema ${schemas.devmapStoreCurrent})`,
-          pinned_version: devmapVersion,
-          verified_date: runDate,
-          source_type: "reproduced_run",
-          source_ref: reportRef,
-          manifest_ref: manifestRef,
-        });
-      }
-    }
-
-    if (coldDevmap && typeof coldDevmap.peak_rss_mib === "number") {
-      const cell = findCell("devmap", "install_footprint");
-      if (cell) {
-        Object.assign(cell, {
-          status: "verified",
-          summary: `Single native devmap binary; ${Math.round(coldDevmap.peak_rss_mib).toLocaleString("en-US")} MiB cold peak RSS on ${primaryCorpus} (schema ${schemas.devmapStoreCurrent})`,
-          pinned_version: devmapVersion,
-          verified_date: runDate,
-          source_type: "reproduced_run",
-          source_ref: reportRef,
-          manifest_ref: manifestRef,
-        });
-      }
-    }
-  }
-
-  // 2. Refresh all 5 local_graph peers from the new competition manifest
-  for (const [benchKey, toolInfo] of Object.entries(competitionManifest.tools)) {
-    const toolId = BENCH_KEY_TO_TOOL_ID[benchKey];
-    if (!toolId || toolId === "devmap") continue;
-    const pinnedVersion = normalizeVersion(toolInfo.version);
+  for (const { benchKey, toolInfo, toolId } of measuredTools) {
+    const isDevmap = toolId === "devmap";
     const acc = competitionManifest.accuracy?.[benchKey] ?? competitionManifest.accuracy?.[toolId];
+    const run = {
+      allChecksPassed: Boolean(acc) && acc.defs_total > 0 && acc.defs_passed === acc.defs_total,
+      currentSchema: isDevmap ? currentSchema : undefined,
+    };
 
-    // languages_covered
-    const langCell = findCell(toolId, "languages_covered");
-    if (langCell) {
-      const langs = Array.isArray(acc?.languages) && acc.languages.length > 0
-        ? acc.languages.join(", ")
-        : "Rust, Go, TypeScript, and Python";
-      Object.assign(langCell, {
+    const write = (dimensionId, summary) => {
+      const cell = findCell(toolId, dimensionId);
+      if (!cell || !summary) return;
+      if (!refreshMayWrite(cell, run)) {
+        onKept?.(cell);
+        return;
+      }
+      Object.assign(cell, {
         status: "verified",
-        summary: `${langs} benchmarked on ${primaryCorpus} (${toolInfo.interface ?? "CLI"})`,
-        pinned_version: pinnedVersion,
-        verified_date: runDate,
+        summary:
+          isDevmap && peersMeasuredElsewhere(dimensionId)
+            ? `${summary}; peer figures in this row are from other runs`
+            : summary,
+        pinned_version: normalizeVersion(toolInfo.version),
+        verified_date: competitionManifest.run_date,
         source_type: "reproduced_run",
-        source_ref: reportRef,
+        source_ref: `${competitionRunDirRel}/REPORT.md`,
         manifest_ref: manifestRef,
       });
-      delete langCell.verification_path;
-      delete langCell.blocker_reason;
-    }
+      delete cell.verification_path;
+      delete cell.blocker_reason;
+    };
 
-    // symbol_reference_accuracy
-    const symCell = findCell(toolId, "symbol_reference_accuracy");
-    if (symCell) {
-      const accSummary = acc
-        ? `${acc.defs_passed}/${acc.defs_total} fixture definitions, ${acc.edit_passed}/${acc.edit_total} edit visibility checks on ${primaryCorpus}`
-        : `Benchmarked on ${primaryCorpus} fixture suite`;
-      Object.assign(symCell, {
-        status: "verified",
-        summary: accSummary,
-        pinned_version: pinnedVersion,
-        verified_date: runDate,
-        source_type: "reproduced_run",
-        source_ref: reportRef,
-        manifest_ref: manifestRef,
-      });
-      delete symCell.verification_path;
-      delete symCell.blocker_reason;
-    }
-
-    // index_build_incremental_time
-    const timingSummary = buildTimingSummary(
-      competitionManifest.metrics,
-      primaryCorpus,
-      benchKey,
-      competitionManifest.repeat_count,
-      toolInfo.interface ?? ""
+    const filesNote = primaryFiles ? `, ${primaryFiles.toLocaleString("en-US")} files` : "";
+    write(
+      "index_build_incremental_time",
+      buildTimingSummary(
+        competitionManifest.metrics,
+        primaryCorpus,
+        benchKey,
+        competitionManifest.repeat_count,
+        isDevmap ? `schema ${currentSchema}${filesNote}` : toolInfo.interface ?? ""
+      )
     );
-    if (timingSummary) {
-      const cell = findCell(toolId, "index_build_incremental_time");
-      if (cell) {
-        Object.assign(cell, {
-          status: "verified",
-          summary: timingSummary,
-          pinned_version: pinnedVersion,
-          verified_date: runDate,
-          source_type: "reproduced_run",
-          source_ref: reportRef,
-          manifest_ref: manifestRef,
-        });
-        delete cell.verification_path;
-        delete cell.blocker_reason;
-      }
-    }
-
-    // query_latency
-    const querySummary = buildQuerySummary(
-      competitionManifest.metrics,
-      primaryCorpus,
-      benchKey,
-      toolInfo.interface ?? "CLI"
+    write(
+      "query_latency",
+      buildQuerySummary(
+        competitionManifest.metrics,
+        primaryCorpus,
+        benchKey,
+        isDevmap ? `schema ${currentSchema}, CLI` : toolInfo.interface ?? "CLI"
+      )
     );
-    if (querySummary) {
-      const cell = findCell(toolId, "query_latency");
-      if (cell) {
-        Object.assign(cell, {
-          status: "verified",
-          summary: querySummary,
-          pinned_version: pinnedVersion,
-          verified_date: runDate,
-          source_type: "reproduced_run",
-          source_ref: reportRef,
-          manifest_ref: manifestRef,
-        });
-        delete cell.verification_path;
-        delete cell.blocker_reason;
-      }
-    }
 
-    // store_size
-    const coldMetric = competitionManifest.metrics.find(
+    const cold = competitionManifest.metrics.find(
       (m) => m.corpus === primaryCorpus && m.tool === benchKey && m.stage === "cold"
     );
-    if (coldMetric && typeof coldMetric.store_mib === "number") {
-      const cell = findCell(toolId, "store_size");
-      if (cell) {
-        const fmtStore =
-          coldMetric.store_mib > 0 && coldMetric.store_mib < 1
-            ? coldMetric.store_mib.toFixed(1)
-            : `${Math.round(coldMetric.store_mib)}`;
-        Object.assign(cell, {
-          status: "verified",
-          summary: `${fmtStore} MiB on ${primaryCorpus}`,
-          pinned_version: pinnedVersion,
-          verified_date: runDate,
-          source_type: "reproduced_run",
-          source_ref: reportRef,
-          manifest_ref: manifestRef,
-        });
-        delete cell.verification_path;
-        delete cell.blocker_reason;
-      }
+    if (typeof cold?.store_mib === "number") {
+      const size =
+        cold.store_mib > 0 && cold.store_mib < 1 ? cold.store_mib.toFixed(1) : `${Math.round(cold.store_mib)}`;
+      write(
+        "store_size",
+        isDevmap
+          ? `${size} MiB SQLite store on ${primaryCorpus} (schema ${currentSchema})`
+          : `${size} MiB on ${primaryCorpus}`
+      );
     }
-
-    // install_footprint: update reproduced_run cells (preserve public_doc cells for daemon/non-CLI-comparable peers)
-    const footprintCell = findCell(toolId, "install_footprint");
-    if (
-      footprintCell &&
-      footprintCell.source_type === "reproduced_run" &&
-      coldMetric &&
-      typeof coldMetric.peak_rss_mib === "number"
-    ) {
-      const packaging =
-        toolId === "graphify"
+    if (typeof cold?.peak_rss_mib === "number") {
+      const packaging = isDevmap
+        ? "Single native devmap binary"
+        : toolId === "graphify"
           ? "Python package (venv)"
           : toolId === "gitnexus"
             ? "Node.js CLI package"
             : "Standalone native binary";
-      Object.assign(footprintCell, {
-        status: "verified",
-        summary: `${packaging}; ${Math.round(coldMetric.peak_rss_mib).toLocaleString("en-US")} MiB cold peak RSS on ${primaryCorpus}`,
-        pinned_version: pinnedVersion,
-        verified_date: runDate,
-        source_type: "reproduced_run",
-        source_ref: reportRef,
-        manifest_ref: manifestRef,
-      });
+      const rss = Math.round(cold.peak_rss_mib).toLocaleString("en-US");
+      write(
+        "install_footprint",
+        `${packaging}; ${rss} MiB cold peak RSS on ${primaryCorpus}${isDevmap ? ` (schema ${currentSchema})` : ""}`
+      );
     }
+  }
+
+  // The tool count is read from the server's own list, not from the run.
+  const devmapMcp = findCell("devmap", "mcp_tool_coverage");
+  if (devmapMcp) {
+    const devmapTool = competitionManifest.tools.devmap;
+    Object.assign(devmapMcp, {
+      status: "verified",
+      summary: `${mcpToolCount} native MCP tools served via devmap mcp over stdio`,
+      verified_date: updatedDate,
+      source_type: "public_doc",
+      source_ref: "docs/STACK.md",
+    });
+    if (devmapTool) devmapMcp.pinned_version = normalizeVersion(devmapTool.version);
+    delete devmapMcp.manifest_ref;
   }
 
   return doc;
@@ -1320,39 +1105,27 @@ export function applyParityRefresh({
   const competitionManifest = JSON.parse(fs.readFileSync(path.join(absRunDir, "summary.json"), "utf8"));
   validateManifest(competitionManifest, runDirRel);
 
-  const scipRunDirRel = "benchmarks/results/competition/20261218-scip-accuracy";
-  const scipSummary = JSON.parse(
-    fs.readFileSync(path.join(repoRoot, scipRunDirRel, "summary.json"), "utf8")
-  );
-  const accuracyRunDirRel = "benchmarks/results/accuracy/20261216-multirepo";
-  const accuracySummary = JSON.parse(
-    fs.readFileSync(path.join(repoRoot, accuracyRunDirRel, "summary.json"), "utf8")
-  );
-
   const schemas = readSchemaVersions(repoRoot);
   const mcpToolCount = countMcpTools(repoRoot);
-  const linkedGrammars = parseLinkedGrammarCount(
-    fs.readFileSync(path.join(repoRoot, "rust", "fuzz", "README.md"), "utf8")
-  );
 
   const dataPath = path.join(repoRoot, "docs", "parity", "devmap.json");
   const currentData = JSON.parse(fs.readFileSync(dataPath, "utf8"));
   const effectiveDate = updatedDate ?? competitionManifest.run_date;
 
+  /** @type {Record<string, any>[]} */
+  const kept = [];
   const updatedData = refreshParityMatrixData(currentData, {
     competitionManifest,
     competitionRunDirRel: runDirRel,
-    scipSummary,
-    scipRunDirRel,
-    scipDate: "2026-12-18",
-    accuracySummary,
-    accuracyRunDirRel,
-    accuracyDate: "2026-12-17",
     schemas,
     mcpToolCount,
-    linkedGrammars,
     updatedDate: effectiveDate,
+    onKept: (cell) => kept.push(cell),
   });
+  for (const cell of kept) {
+    const reason = cell.status === "verified" ? cell.manifest_ref ?? cell.source_ref : "a check of this tool failed in the run";
+    console.log(`[apply] kept ${cell.tool_id} ${cell.dimension_id}: ${reason}`);
+  }
 
   if (!dryRun) {
     fs.writeFileSync(dataPath, JSON.stringify(updatedData, null, 2) + "\n", "utf8");
