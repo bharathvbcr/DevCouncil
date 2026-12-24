@@ -254,7 +254,7 @@ test("each stage names its own number of rounds", () => {
   );
   assert.match(
     cellOf(after, "devmap", "index_build_incremental_time").summary,
-    /^2\.10 s cold \(min of 5\), 0\.08 s unchanged refresh \(min of 10\), 0\.55 s 1-file edit \(min of 10\) on DevCouncil/
+    /^2\.10 s cold \(min of 5\), 0\.08 s undo of an edit \(min of 10\), 0\.55 s 1-file edit \(min of 10\) on DevCouncil/
   );
 });
 

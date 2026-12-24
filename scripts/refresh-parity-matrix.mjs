@@ -226,7 +226,7 @@ export function renderCompetitionReport(manifest) {
   }
 
   lines.push("", "## Timing, Query Latency, Store Size & Peak RSS", "");
-  lines.push("| Corpus | Tool | Cold Build | Unchanged Refresh | 1-File Edit | Query Search | Store (MiB) | Peak RSS (MiB) |");
+  lines.push("| Corpus | Tool | Cold Build | Undo of an Edit | 1-File Edit | Query Search | Store (MiB) | Peak RSS (MiB) |");
   lines.push("|---|---|---|---|---|---|---:|---:|");
   for (const c of manifest.corpora) {
     for (const [toolKey, info] of Object.entries(manifest.tools)) {
@@ -281,7 +281,7 @@ function buildTimingSummary(metrics, corpusName, toolKey, repeatCount, extraNote
   // DevMap's rounds add up over every peer's session, so each names its own.
   const timed = (m, what) => `${m.min.toFixed(2)} s ${what} (min of ${m.n ?? repeatCount})`;
   if (cold) parts.push(timed(cold, "cold"));
-  if (refresh) parts.push(timed(refresh, "unchanged refresh"));
+  if (refresh) parts.push(timed(refresh, "undo of an edit"));
   if (edit) parts.push(timed(edit, "1-file edit"));
   if (parts.length === 0) return null;
   return `${parts.join(", ")} on ${corpusName}${extraNote ? ` (${extraNote})` : ""}`;
