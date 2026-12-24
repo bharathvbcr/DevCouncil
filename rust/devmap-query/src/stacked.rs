@@ -1181,18 +1181,21 @@ fn file_record(file: &File, sha256: String) -> Result<FileRecord> {
 }
 
 /// Refuse `file` unless it matches the admitted file: fast-path on identical
-/// `(len, mtime_ns, ctime_ns, ino, dev, ino_hi)`. When host device or inode
-/// changed (such as after a filesystem copy, archive unpack, or VM rebuild),
-/// verify byte length and `sha256` content digest before admitting. Same-inode
-/// metadata changes (such as an in-place rename swap) and any length or
-/// content mismatch fail closed.
+/// `(len, mtime_ns, ctime_ns, ino, dev, ino_hi)`. When the device, the inode or
+/// the modification time changed (such as after a filesystem copy, archive
+/// unpack, or VM rebuild), verify byte length and `sha256` content digest before
+/// admitting. The inode alone does not tell a new file from the admitted one: a
+/// filesystem may give a replacement the number of a file deleted before it. A
+/// changed `ctime` with nothing else (a rename swap, a mode change) and any
+/// length or content mismatch fail closed.
 fn check_identity(file: &File, record: &FileRecord, what: &str, lease_path: &Path) -> Result<()> {
     let now = file_record(file, record.sha256.clone())?;
     if now == *record {
         return Ok(());
     }
     let same_inode = now.dev == record.dev && now.ino == record.ino && now.ino_hi == record.ino_hi;
-    if !same_inode && now.len == record.len {
+    let rewritten = !same_inode || now.mtime_ns != record.mtime_ns;
+    if rewritten && now.len == record.len {
         let actual_sha = sha256_of_open_file(file)?;
         if actual_sha == record.sha256 {
             return Ok(());
@@ -10336,6 +10339,43 @@ mod tests {
         let round: FileRecord =
             serde_json::from_str(&serde_json::to_string(&wide).unwrap()).unwrap();
         assert_eq!(round, wide);
+    }
+
+    /// A replaced base can get the inode number of one deleted before it, so the
+    /// lane sees its old inode with new times. Its bytes decide, as they do for
+    /// another inode. Writing the file in place makes that state on purpose.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn a_base_rewritten_under_its_inode_is_judged_by_its_bytes() {
+        let root = temp_repo_dir("same-inode");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let lane = add_lane(&anchor, &root, "lane");
+        let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
+        let base = lease.base_sqlite_path();
+        let honest = fs::read(&base).unwrap();
+        let rewrite = |bytes: &[u8]| {
+            set_file_writable(&base).unwrap();
+            fs::write(&base, bytes).unwrap();
+            set_file_readonly(&base).unwrap();
+            let now = file_record(&File::open(&base).unwrap(), lease.base.sha256.clone()).unwrap();
+            assert_eq!((now.ino, now.dev), (lease.base.ino, lease.base.dev));
+            assert_ne!(now.mtime_ns, lease.base.mtime_ns);
+        };
+        rewrite(&honest);
+        StackedStore::open(&lane).expect("the admitted bytes open under a reused inode");
+
+        let mut changed = honest.clone();
+        *changed.last_mut().unwrap() ^= 0xff;
+        rewrite(&changed);
+        let err = StackedStore::open(&lane)
+            .map(|_| ())
+            .expect_err("changed bytes were opened");
+        assert!(
+            format!("{err:#}").contains("replaced or modified"),
+            "{err:#}"
+        );
+        let _ = remove_readonly_tree(&root);
     }
 
     #[cfg(feature = "parse")]
