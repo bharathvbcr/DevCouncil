@@ -3,32 +3,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 struct ScratchArea(PathBuf);
 
 impl ScratchArea {
     fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "devmap-mq-plan-cli-{label}-{}-{stamp}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create scratch folder");
-        Self(root)
-    }
-}
-
-impl Drop for ScratchArea {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        Self(crate::testdir::create(&format!("mq-plan-{label}")))
     }
 }
 

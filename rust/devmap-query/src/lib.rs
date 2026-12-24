@@ -5,6 +5,9 @@
 // across several builders.
 #![recursion_limit = "512"]
 
+#[cfg(test)]
+include!("../../testsupport/scratch.rs");
+
 pub mod access;
 pub mod access_report;
 pub mod api_routes;

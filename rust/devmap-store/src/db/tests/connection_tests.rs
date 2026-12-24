@@ -5,13 +5,7 @@ use crate::schema::declared_index_names;
 use rusqlite::params;
 
 fn scratch(label: &str) -> std::path::PathBuf {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("devmap-{label}-{}-{unique}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("scratch dir");
-    dir
+    crate::testdir::create(label)
 }
 
 /// The reclaim cap is a byte budget, so it means the same at any page size.

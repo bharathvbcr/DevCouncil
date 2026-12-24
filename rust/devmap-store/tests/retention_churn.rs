@@ -9,48 +9,24 @@ use devmap_extract::extract_file;
 use devmap_resolve::Resolver;
 use devmap_store::Store;
 use rusqlite::Connection;
-use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Fixture {
     store: Store,
     inspect: Connection,
     // Fields drop in declaration order: close both connections before
     // removing the directory, including on platforms that lock open files.
-    _scratch: Scratch,
-}
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("retained failing store at {}", self.0.display());
-            return;
-        }
-        fs::remove_dir_all(&self.0).unwrap();
-    }
+    _scratch: testdir::TestDir,
 }
 
 impl Fixture {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "devmap-retention-churn-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).unwrap();
-        let database = root.join("store.sqlite");
+        let scratch = testdir::TestDir::new("retention-churn");
+        let database = scratch.path().join("store.sqlite");
         Self {
             store: Store::open(&database).unwrap(),
             inspect: Connection::open(&database).unwrap(),
-            _scratch: Scratch(root),
+            _scratch: scratch,
         }
     }
 
@@ -642,3 +618,5 @@ fn a_prune_that_deletes_closed_ledger_rows_retires_the_texts_and_paths_only_they
     assert_eq!(paths_left, 8 - orphan_paths);
     fixture.assert_integrity();
 }
+
+include!("../../testsupport/scratch.rs");
