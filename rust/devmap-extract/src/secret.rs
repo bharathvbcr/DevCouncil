@@ -115,7 +115,7 @@ fn kind_of(list: &str, field: &str) -> Text {
         | (
             "structural_shapes",
             "name" | "context_name" | "type_name" | "members" | "member" | "base" | "callee"
-            | "expr" | "init" | "Call" | "Ident",
+            | "expr" | "init" | "Call" | "Object" | "Ident",
         ) => Text::Path,
         (
             "go_facts",
@@ -265,6 +265,26 @@ fn holds_credential(text: &str) -> bool {
     dc_redact::contains_secret(&rest)
 }
 
+/// A sentence of the index with the code it quotes replaced, unless that is a
+/// name. Such code can hold the quotes the sentence puts around it, so all from
+/// the first quote to the last one is taken for it.
+fn withhold_quoted_code(text: &str) -> Cow<'_, str> {
+    let Some(first) = text.find(QUOTES) else {
+        return Cow::Borrowed(text);
+    };
+    let last = text.rfind(QUOTES).filter(|last| *last > first);
+    let code = &text[first + 1..last.unwrap_or(text.len())];
+    let name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '$');
+    if code == WITHHELD_LITERAL_VALUE || code.chars().all(name) {
+        return Cow::Borrowed(text);
+    }
+    let after = last.map_or("", |last| &text[last..]);
+    Cow::Owned(format!(
+        "{}{WITHHELD_LITERAL_VALUE}{after}",
+        &text[..=first]
+    ))
+}
+
 /// Whether the module an import names is written as an expression and not as
 /// the one word it is otherwise.
 fn is_expression(specifier: &str) -> bool {
@@ -285,7 +305,7 @@ impl Rule<'_> {
         }
         let kind = match kind {
             Text::Name if text.contains(['(', '[']) && text.contains(QUOTES) => Text::Source,
-            Text::Reason if text.contains(QUOTES) => Text::Source,
+            Text::Reason if !self.secret => Text::Source,
             Text::Statement if !self.secret || READS_IMPORTS.contains(&self.language) => {
                 Text::Source
             }
@@ -298,9 +318,8 @@ impl Rule<'_> {
             Text::Value | Text::Unlisted => kept_literal_value(self.secret, text),
             Text::Source if self.secret => withhold_string_contents(self.language, text),
             Text::Source => redact_string_contents(self.language, text),
-            Text::Name | Text::Path | Text::Reason | Text::Specifier | Text::Statement => {
-                Cow::Borrowed(text)
-            }
+            Text::Reason => withhold_quoted_code(text),
+            Text::Name | Text::Path | Text::Specifier | Text::Statement => Cow::Borrowed(text),
         };
         let kept = if holds_credential(&kept) {
             Cow::Owned(dc_redact::redact_secrets(&kept))
@@ -775,7 +794,7 @@ pub fn show() {
         ("cs", "using /* ~ */ A.B;\nclass C {}\n"),
         ("go", "package p\nimport ( a \"b/a\" /* ~ */ )\n"),
         ("c", "#include \"a.h\" /* ~ */\n"),
-        ("rs", "#[cfg(feature = \"~\")]\nmod a;\n#[path = \"~.rs\"]\nmod d; // ~\nuse /* ~ */ b::c; // ~\n"),
+        ("rs", "#[cfg(feature = \"~\")]\nmod a;\n#[cfg_attr(x, doc = \"~\")]\nmod d; // ~\nuse /* ~ */ b::c; // ~\n"),
         ("lua", "local a = require('a' --[[ ~ ]])\n"),
         ("dart", "import 'a.dart' /* ~ */ as a;\n"),
         ("nix", "{ a = import ./a.nix \"~\"; }\n"),
@@ -1022,6 +1041,33 @@ pub fn show() {
         }
         assert!(found.is_empty(), "{}", found.join("\n"));
         assert!(planted > 500, "{planted}");
+    }
+
+    #[test]
+    fn a_reason_keeps_the_name_it_quotes_and_no_other_code() {
+        let w = WITHHELD_LITERAL_VALUE;
+        for (reason, kept) in [
+            (
+                "passed to `app.use` — it runs",
+                "passed to `app.use` — it runs",
+            ),
+            ("test harness invokes it", "test harness invokes it"),
+            (
+                "passed to `f(\"~\").g` — it runs",
+                "passed to `#` — it runs",
+            ),
+            (
+                "passed to `sql`~`.run` — it runs",
+                "passed to `#` — it runs",
+            ),
+            ("the module's `f('~')`", "the module'#`"),
+            ("its line is `f(~", "its line is `#"),
+        ] {
+            let kept = kept.replace('#', w);
+            let once = withhold_quoted_code(&reason.replace('~', PLANTED[3])).into_owned();
+            assert_eq!(once, kept);
+            assert_eq!(withhold_quoted_code(&once), once);
+        }
     }
 
     /// A symbol is named alike in every field that names it, whatever its name or
