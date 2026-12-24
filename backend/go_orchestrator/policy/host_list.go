@@ -40,7 +40,8 @@ const (
 var hostFolderCap = 1_000_000
 
 // hostTreeOutputCap is how many bytes of changed file names are read before the
-// change is refused as too large: a list that was cut short is not judged.
+// change is refused as too large: a list that was cut short is not judged. It
+// is about a million paths, many more than hostRequestTimeout leaves time for.
 var hostTreeOutputCap = 64 << 20
 
 // hostPathListed is the first refusal the enterprise's or the task's list has

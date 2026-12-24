@@ -73,7 +73,8 @@ func skipNextNonRedirect(args []shellWord, idx int) int {
 // gitPushIsForce reports whether any `git push` invocation in command forces a
 // non-fast-forward update via `-f` (standalone or in a short-flag cluster),
 // `--force`, `--force-with-lease[=...]`, `--force-if-includes`, or a positional
-// refspec prefixed with `+`.
+// refspec prefixed with `+`, or makes the remote's branches equal to the ones
+// here with `--mirror` or `--prune`.
 func gitPushIsForce(command string) bool {
 	return eachGitSubcommand(command, func(sub string, args []shellWord) bool {
 		if sub != "push" {
@@ -156,7 +157,12 @@ func isGitPushForceLongFlag(name string) bool {
 	if len(name) >= len("--force-i") && strings.HasPrefix("--force-if-includes", name) {
 		return true
 	}
-	return false
+	// These delete what the remote has and this repository does not, and a mirror
+	// overwrites the rest. Shorter than this, `--pr` is `--progress` as well.
+	if len(name) >= len("--m") && strings.HasPrefix("--mirror", name) {
+		return true
+	}
+	return len(name) >= len("--pru") && strings.HasPrefix("--prune", name)
 }
 
 func isGitPushValuedLongOption(name string) bool {
