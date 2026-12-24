@@ -7,7 +7,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use devmap_serve::mcp::{
     handle_line, serve_streams, to_ipc_command, tool_specs, StoreSlot, ToolSet,
@@ -45,17 +44,7 @@ fn file_uri(path: &std::path::Path) -> String {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "devmap-mcp-scope-{name}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    root
+    testdir::create(&format!("mcp-{name}"))
 }
 
 fn seed_empty_generation(store: &Store) {
@@ -2971,3 +2960,5 @@ async fn pinned_and_db_slots_reject_cross_repository_repo_path() {
     let _ = std::fs::remove_dir_all(&repo_a);
     let _ = std::fs::remove_dir_all(&repo_b);
 }
+
+include!("../../testsupport/scratch.rs");

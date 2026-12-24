@@ -29,14 +29,7 @@ mod class_a_declined_is_not_success {
     use devmap_store::{Store, VacuumAction};
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "devmap-gate-a-{name}-{}.sqlite",
-            std::process::id()
-        ));
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
-        path
+        crate::testdir::create(&format!("gate-a-{name}")).join("store.sqlite")
     }
 
     /// A reclaim that declined must say so, not report a successful no-op.
@@ -110,9 +103,7 @@ mod class_a_declined_is_not_success {
     /// which is why two whole languages went missing while parity stayed green.
     #[test]
     fn a_refused_file_is_recorded_with_its_reason() {
-        let root = std::env::temp_dir().join(format!("devmap-gate-a-disc-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create scratch root");
+        let root = crate::testdir::create("gate-a-disc");
         std::fs::write(root.join("keep.py"), "def f():\n    return 1\n").expect("write source");
         std::fs::write(root.join("image.png"), [0x89u8, 0x50, 0x4e, 0x47]).expect("write binary");
 
@@ -240,11 +231,7 @@ mod class_d_identity_is_validated {
     /// the working tree and can disagree.
     #[test]
     fn the_head_a_generation_was_built_at_is_recoverable() {
-        let path =
-            std::env::temp_dir().join(format!("devmap-gate-d-head-{}.sqlite", std::process::id()));
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
+        let path = crate::testdir::create("gate-d-head").join("store.sqlite");
 
         let store = Store::open(&path).expect("open scratch store");
         assert_eq!(
@@ -275,11 +262,7 @@ mod class_d_identity_is_validated {
 
     #[test]
     fn a_future_schema_is_refused_rather_than_misread() {
-        let path =
-            std::env::temp_dir().join(format!("devmap-gate-d-{}.sqlite", std::process::id()));
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
+        let path = crate::testdir::create("gate-d").join("store.sqlite");
 
         {
             let conn = rusqlite::Connection::open(&path).expect("create store");

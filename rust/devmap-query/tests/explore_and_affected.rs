@@ -19,17 +19,12 @@ use devmap_store::{GenerationWriteOpts, Store};
 use std::path::{Path, PathBuf};
 
 /// A scratch directory named for the test using it.
-///
-/// No `tempfile` dev-dependency exists in this workspace and this does not add
-/// one; the convention here is a process-scoped path under the system temp dir,
-/// with the test name in it because these run in parallel in one process.
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("devmap-explore-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
     // macOS `temp_dir()` is a symlink (`/var` -> `/private/var`); the recorded
     // repo root is always canonical, so the fixture's must be too.
-    dir.canonicalize().unwrap()
+    crate::testdir::create(&format!("explore-{name}"))
+        .canonicalize()
+        .unwrap()
 }
 
 const CORE: &str =

@@ -31,8 +31,8 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use support::{
     classify_startup, daemon_exit_report, finalize_pass_flag, graph_proves_equivalence,
-    require_ipc_probe, retry_file_operation, ProbeAdmission, StartBarrier, StartupDecision,
-    DAEMON_EXIT_LOG_TAIL_BYTES,
+    index_history, require_ipc_probe, retry_file_operation, ProbeAdmission, StartBarrier,
+    StartupDecision, DAEMON_EXIT_LOG_TAIL_BYTES,
 };
 
 #[cfg(windows)]
@@ -627,7 +627,7 @@ fn execute(
                  {last}; files now: {}; index history:\n{}\ndaemon log tail:\n{}\n\
                  watcher events tail:\n{}",
                 agent_files(&roots[i]),
-                index_history(&dbs[i]),
+                index_history_text(&dbs[i]),
                 log_tail(&daemon_logs[i], 8192),
                 log_tail(&events_log(&daemon_logs[i]), 65536)
             )
@@ -810,34 +810,9 @@ fn agent_files(root: &Path) -> String {
         .join(", ")
 }
 
-/// What the index held for the files the editors touch, newest first: each row's
-/// generations, content hash and names. It tells a drain that kept a file's old
-/// state from one that took the file for deleted.
-fn index_history(db: &Path) -> String {
-    let rows = open_readonly(db).and_then(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT p.path, r.valid_from, r.valid_to, f.content_hash, \
-                    (SELECT group_concat(n.name) FROM payload_nodes n \
-                      WHERE n.payload_id = r.payload_id) \
-             FROM file_rows r \
-             JOIN paths p ON p.id = r.file_id \
-             JOIN file_payloads f ON f.payload_id = r.payload_id \
-             WHERE p.path GLOB 'agent*' OR p.path GLOB 'renamed*' OR p.path GLOB 'deleted*' \
-             ORDER BY r.valid_from DESC, p.path LIMIT 24",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(format!(
-                "{} from={} to={:?} hash={} names={:?}",
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?
-            ))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    });
-    match rows {
+/// [`index_history`] of the store at `db`, or why there is none.
+fn index_history_text(db: &Path) -> String {
+    match open_readonly(db).and_then(|conn| Ok(index_history(&conn)?)) {
         Ok(rows) => rows.join("\n"),
         Err(error) => format!("(the index could not be read: {error:#})"),
     }

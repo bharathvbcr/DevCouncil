@@ -18,7 +18,9 @@ environment instead of the host's:
   GOMODCACHE, GOPATH, GOROOT, GOFLAGS, GOTOOLCHAIN, GOENV, CARGO_HOME,
   CARGO_TARGET_DIR, RUSTUP_HOME, RUSTUP_TOOLCHAIN, NVM_DIR, NODE_PATH,
   PYENV_ROOT, VIRTUAL_ENV, JAVA_HOME, XDG_CACHE_HOME, XDG_CONFIG_HOME,
-  XDG_DATA_HOME, XDG_RUNTIME_DIR, DEVELOPER_DIR, SDKROOT. None is a credential.
+  XDG_DATA_HOME, XDG_RUNTIME_DIR, DEVELOPER_DIR, SDKROOT. On Windows also
+  USERPROFILE and LOCALAPPDATA, which stand for HOME there, and names match in
+  any case. None is a credential.
 - **Per-repo extension**: `verify.env_allow: [NAME, NAME]` in
   `.devcouncil/config.yaml` (inline list or comma-separated scalar). A block
   list is an error, not an empty list.
@@ -36,8 +38,9 @@ environment instead of the host's:
 - **Evidence**: each run records `env_scrub`, `env_allow_extra`,
   `env_allow_refused` and `env_allow_error` in its environment record. Names
   only, never values.
-- **Not covered**: HOME is passed, so files under it (`~/.aws`, `~/.ssh`,
-  keychains) stay readable. Only containers would close that, which is why the
+- **Not covered**: HOME is passed (on Windows USERPROFILE and LOCALAPPDATA), so
+  files under it (`~/.aws`, `~/.ssh`, `~/.gitconfig`, keychains) stay readable
+  to every verification command, a project's own tests included. Only containers would close that, which is why the
   container design remains approved but parked. The rigor gates and other
   spawns `verify.Run` makes are unchanged.
 
