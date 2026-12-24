@@ -4241,8 +4241,10 @@ impl StackedStore {
     }
 
     /// A unified `GenerationEdges` adjacency: the base's edges that the delta did
-    /// not mask, plus the delta files' own `Contains`, `Calls` and `Imports` edges,
-    /// so every `StoreQueryEngine` traversal (`impact`, `trace`, `neighbors`,
+    /// not mask, plus the edges of the delta files and of the unmodified files that
+    /// import them: `Contains`, `Calls` and `Imports`, and the cross-file
+    /// `References`, `Extends` and `Implements` a bounded neighbourhood resolves
+    /// (see `resolve_neighborhood_edges`), so every `StoreQueryEngine` traversal (`impact`, `trace`, `neighbors`,
     /// `explore`, `affected_tests`, `dependencies`, `ask`) sees worktree edits and
     /// deletions. The merged index is cached until the overlay is rebuilt.
     ///
@@ -4295,18 +4297,24 @@ impl StackedStore {
         let Some((generation, index)) = self.generation_edges_with_id(cancel)? else {
             return Ok(None);
         };
-        let mut edges = Vec::new();
-        let mut inbound_edges = 0usize;
-        for id in 0..index.len() as u32 {
-            if !index.admits(id, min_confidence) {
-                continue;
-            }
-            if index.source_file(id) == file.path {
-                edges.push(index.stored_edge(id));
-            } else if index.target_file(id) == file.path {
-                inbound_edges += 1;
-            }
-        }
+        // The per-file runs hold exactly this file's edge ids, ascending, so a
+        // dirty lane answers without visiting every edge in the generation.
+        let run = |reverse: bool| -> &[u32] {
+            index
+                .files(reverse)
+                .find(|(candidate, _)| *candidate == file.path)
+                .map_or(&[], |(_, ids)| ids)
+        };
+        let mut edges: Vec<_> = run(false)
+            .iter()
+            .filter(|&&id| index.admits(id, min_confidence))
+            .map(|&id| index.stored_edge(id))
+            .collect();
+        // An intra-file edge sits in both runs; it is already in `edges`.
+        let inbound_edges = run(true)
+            .iter()
+            .filter(|&&id| index.admits(id, min_confidence) && index.source_file(id) != file.path)
+            .count();
         edges.sort_by(|a, b| {
             b.confidence
                 .total_cmp(&a.confidence)
@@ -6905,6 +6913,481 @@ fn collect_candidates_for_name(
     Ok((candidates, base_exhaustive))
 }
 
+/// Default number of neighbour files one dirty or affected file may pull into
+/// the neighbourhood resolver.
+const DEFAULT_NEIGHBORHOOD_CAP: usize = 64;
+
+/// How many per-file caps one merge may load in total. The neighbourhood
+/// resolver indexes the union of every file's neighbours once, so this bounds
+/// the extraction decodes a merge adds on top of the affected set.
+const NEIGHBORHOOD_MERGE_BUDGET_FACTOR: usize = 32;
+
+#[cfg(test)]
+thread_local! {
+    /// Paths of base extractions decoded as resolver neighbours during
+    /// `resolve_neighborhood_edges`, recorded so tests can verify each one is
+    /// decoded once per merge.
+    static STACKED_NEIGHBORHOOD_DECODES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Cross-file `References`, `Extends` and `Implements` edges of the dirty and
+/// affected files, keyed by source file. See [`resolve_neighborhood_edges`].
+#[derive(Default)]
+struct NeighborhoodEdges {
+    by_source: HashMap<String, Vec<StoredEdge>>,
+}
+
+/// Whether a file of `other` can declare what a reference in a `caller` file
+/// names. Mirrors the resolver: a family admits itself, and Kotlin and Java
+/// bridge through qualified members.
+fn neighborhood_family_compatible(caller: LangFamily, other: LangFamily) -> bool {
+    caller.admits(other)
+        || matches!(
+            (caller, other),
+            (LangFamily::Kotlin, LangFamily::Java) | (LangFamily::Java, LangFamily::Kotlin)
+        )
+}
+
+/// Whether `reference` can produce a `References`, `Extends` or `Implements`
+/// edge, or type a receiver that one hangs off.
+fn reference_names_code(reference: &devmap_extract::model::ExtractedReference) -> bool {
+    use devmap_extract::model::{is_receiver_slot, ReferenceKind, OPAQUE_BASE};
+    !(is_receiver_slot(reference)
+        || matches!(
+            reference.kind,
+            ReferenceKind::Selector | ReferenceKind::EntryName
+        )
+        || (reference.kind == ReferenceKind::Heritage && reference.name == OPAQUE_BASE))
+}
+
+/// The keys [`specifier_matches_path`] can match `path` under: its extensionless
+/// last segment, plus the parent directory name of a `mod`, `index` or
+/// `__init__` file.
+fn path_import_keys(path: &str) -> Vec<&str> {
+    let no_ext = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
+    let (dir, stem) = no_ext.rsplit_once('/').unwrap_or(("", no_ext));
+    let mut keys = vec![stem];
+    if matches!(stem, "mod" | "index" | "__init__") {
+        let dir_name = dir.rsplit('/').next().unwrap_or(dir);
+        if !dir_name.is_empty() {
+            keys.push(dir_name);
+        }
+    }
+    keys
+}
+
+/// The keys under which a file matching `specifier` is filed by
+/// [`path_import_keys`]: the last segment of each spelling
+/// [`specifier_matches_path`] normalises it to.
+fn specifier_import_keys(specifier: &str) -> Vec<&str> {
+    let s = specifier.trim().trim_matches('/');
+    let mut keys = Vec::with_capacity(2);
+    let slash_tail = s.rsplit("::").next().unwrap_or(s);
+    let slash_tail = slash_tail.rsplit('/').next().unwrap_or(slash_tail);
+    if !slash_tail.is_empty() {
+        keys.push(slash_tail);
+    }
+    if s.contains('.') && !s.contains('/') && !s.contains("::") {
+        let dot_tail = s.rsplit('.').next().unwrap_or(s);
+        if !dot_tail.is_empty() && !keys.contains(&dot_tail) {
+            keys.push(dot_tail);
+        }
+    }
+    keys
+}
+
+/// Every live file that declares a symbol whose bare name is `name` in a
+/// family `caller_family` can reference, or `None` when the base lookup hit its
+/// ceiling and the set cannot be enumerated.
+fn live_definers_of(
+    name: &str,
+    caller_family: LangFamily,
+    dirty_definers: &HashMap<&str, BTreeSet<&str>>,
+    overlay: &WorktreeOverlay,
+    base: &Store,
+    lookups: &mut BTreeMap<String, (Vec<StoredSymbol>, bool)>,
+    cancel: &crate::cancel::Cancel,
+) -> Result<Option<BTreeSet<String>>> {
+    let family_of = |path: &str| {
+        LangFamily::from_lang(devmap_extract::languages::detect_language(Path::new(path)))
+    };
+    let mut definers: BTreeSet<String> = BTreeSet::new();
+    if let Some(paths) = dirty_definers.get(name) {
+        for &path in paths {
+            if neighborhood_family_compatible(caller_family, family_of(path)) {
+                definers.insert(path.to_string());
+            }
+        }
+    }
+    if !lookups.contains_key(name) {
+        cancel.check()?;
+        lookups.insert(name.to_string(), base_symbols_for_callee(base, name)?);
+    }
+    let (base_rows, base_exhaustive) = &lookups[name];
+    if !*base_exhaustive {
+        return Ok(None);
+    }
+    for sym in base_rows {
+        let p = Path::new(&sym.path);
+        if overlay.is_file_tombstoned(p)
+            || overlay.modified_files.contains_key(p)
+            || overlay.added_extractions.contains_key(&sym.path)
+            || overlay.is_symbol_tombstoned(&sym.qualified_name)
+            || !neighborhood_family_compatible(caller_family, family_of(&sym.path))
+        {
+            continue;
+        }
+        if sym.name == name || bare_tail(&sym.qualified_name) == Some(name) {
+            definers.insert(sym.path.clone());
+        }
+    }
+    Ok(Some(definers))
+}
+
+/// Cross-file `References`, `Extends` and `Implements` edges for `targets` (the
+/// merge's dirty files and affected base importers), resolved by the real
+/// `devmap_resolve::Resolver` over a bounded neighbourhood.
+///
+/// The per-file lane in [`resolve_delta_stored_edges_with_affected`] indexes one
+/// file at a time, so it can only see intra-file uses; `Calls` and `Imports`
+/// cross files there through their own heuristics and stay owned by that lane.
+/// This pass covers the remaining kinds. Each target picks at most
+/// `neighborhood_cap` neighbours, the union is decoded once and indexed into a
+/// single resolver, and only the targets that chose a neighbour are resolved
+/// against it. That second resolve of a target is the cost of the pass; the
+/// union is capped at `NEIGHBORHOOD_MERGE_BUDGET_FACTOR` caps per merge, and
+/// targets past the budget abstain.
+///
+/// Neighbours are picked in a fixed order:
+/// 1. live files an import specifier of the target matches (so barrels and
+///    package `__init__` files are present);
+/// 2. for each name the target references, every live file declaring it. A
+///    name whose declaring files do not all fit under the cap is skipped whole:
+///    a partial set could only produce edges the filter below rejects.
+///
+/// A resolver over part of the corpus can mistake a name for unique or an
+/// import for unambiguous, so an edge is kept only when every live file
+/// declaring the target's name, and every live file declaring a type that
+/// qualifies it, was indexed. Anything else abstains, which is what the merged
+/// index did for every such edge before this pass. The check reads the edge's
+/// endpoints, not the inference behind it: a receiver typed through a call
+/// whose callee has a namesake outside the neighbourhood is not caught.
+///
+/// Project manifests (`tsconfig.json` paths, `go.mod` module roots) are not
+/// indexed here, so uses reached only through a path alias or a module-mapped
+/// import abstain rather than resolve.
+#[allow(clippy::too_many_arguments)]
+fn resolve_neighborhood_edges(
+    targets: &[(&str, &Extraction)],
+    overlay: &WorktreeOverlay,
+    affected_extractions: &BTreeMap<String, Extraction>,
+    base: &Store,
+    live_files: &HashSet<&str>,
+    lookups: &mut BTreeMap<String, (Vec<StoredSymbol>, bool)>,
+    neighborhood_cap: usize,
+    cancel: &crate::cancel::Cancel,
+) -> Result<NeighborhoodEdges> {
+    cancel.check()?;
+    let mut result = NeighborhoodEdges::default();
+    if neighborhood_cap == 0 {
+        return Ok(result);
+    }
+    let family_of = |path: &str| {
+        LangFamily::from_lang(devmap_extract::languages::detect_language(Path::new(path)))
+    };
+    // Only files that name something outside themselves can gain an edge here.
+    let targets: Vec<(&str, &Extraction, LangFamily)> = targets
+        .iter()
+        .filter_map(|&(path, ext)| {
+            let family = family_of(path);
+            (family.admits(family) && ext.references.iter().any(reference_names_code))
+                .then_some((path, ext, family))
+        })
+        .collect();
+    if targets.is_empty() {
+        return Ok(result);
+    }
+
+    // Bare name -> dirty files declaring it, built once for the merge.
+    let mut dirty_definers: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    for (path, ext) in &overlay.added_extractions {
+        for s in &ext.symbols {
+            if s.kind == SymbolKind::File {
+                continue;
+            }
+            if !s.name.is_empty() {
+                dirty_definers
+                    .entry(s.name.as_str())
+                    .or_default()
+                    .insert(path.as_str());
+            }
+            if let Some(tail) = bare_tail(&s.qualified_name) {
+                dirty_definers
+                    .entry(tail)
+                    .or_default()
+                    .insert(path.as_str());
+            }
+        }
+    }
+    // Import key -> live files, built once so a specifier is matched against a
+    // handful of candidates instead of every path in the base.
+    let mut files_by_import_key: HashMap<&str, Vec<&str>> = HashMap::new();
+    if targets.iter().any(|(_, ext, _)| !ext.imports.is_empty()) {
+        for (idx, &path) in live_files.iter().enumerate() {
+            cancel.check_every(idx)?;
+            for key in path_import_keys(path) {
+                files_by_import_key.entry(key).or_default().push(path);
+            }
+        }
+        for paths in files_by_import_key.values_mut() {
+            paths.sort_unstable();
+        }
+    }
+
+    // The files each target chose, in the order it chose them.
+    let mut picks: Vec<Vec<String>> = Vec::with_capacity(targets.len());
+    let mut definers_memo: HashMap<(LangFamily, String), Option<BTreeSet<String>>> = HashMap::new();
+
+    for &(rel_path, ext, family) in &targets {
+        cancel.check()?;
+        // Files this target chose, whether or not another target chose them first.
+        let mut chosen: HashSet<&str> = HashSet::new();
+
+        let mut specs: BTreeSet<String> = BTreeSet::new();
+        for imp in &ext.imports {
+            let spec = imp.module_specifier.trim();
+            if spec.is_empty() {
+                continue;
+            }
+            specs.insert(spec.to_string());
+            for (_, imported) in imp.binding_pairs() {
+                let imported = imported.trim();
+                if !imported.is_empty() {
+                    specs.insert(format!("{spec}::{imported}"));
+                    specs.insert(format!("{spec}/{imported}"));
+                }
+            }
+        }
+        'specs: for spec in &specs {
+            for key in specifier_import_keys(spec) {
+                let Some(paths) = files_by_import_key.get(key) else {
+                    continue;
+                };
+                for &path in paths {
+                    if path == rel_path
+                        || chosen.contains(path)
+                        || !specifier_matches_path(spec, path)
+                    {
+                        continue;
+                    }
+                    if chosen.len() >= neighborhood_cap {
+                        break 'specs;
+                    }
+                    chosen.insert(path);
+                }
+            }
+        }
+
+        let mut names: BTreeSet<&str> = BTreeSet::new();
+        for reference in ext.references.iter().filter(|r| reference_names_code(r)) {
+            for text in [
+                Some(reference.name.as_str()),
+                reference.receiver_expr.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let text = text.trim();
+                if text.is_empty() || matches!(text, "self" | "this" | "Self" | "super" | "cls") {
+                    continue;
+                }
+                names.insert(text);
+                if let Some(tail) = bare_tail(text) {
+                    names.insert(tail);
+                }
+            }
+        }
+        // Chosen files must outlive `definers_memo` borrows, so collect owned
+        // paths for the name pass and merge them afterwards.
+        let mut chosen_by_name: BTreeSet<String> = BTreeSet::new();
+        for (name_idx, name) in names.into_iter().enumerate() {
+            cancel.check_every(name_idx)?;
+            let memo_key = (family, name.to_string());
+            if !definers_memo.contains_key(&memo_key) {
+                let definers = live_definers_of(
+                    name,
+                    family,
+                    &dirty_definers,
+                    overlay,
+                    base,
+                    lookups,
+                    cancel,
+                )?;
+                definers_memo.insert(memo_key.clone(), definers);
+            }
+            let Some(definers) = &definers_memo[&memo_key] else {
+                continue;
+            };
+            let fresh: Vec<&String> = definers
+                .iter()
+                .filter(|p| {
+                    p.as_str() != rel_path
+                        && !chosen.contains(p.as_str())
+                        && !chosen_by_name.contains(p.as_str())
+                })
+                .collect();
+            if chosen.len() + chosen_by_name.len() + fresh.len() > neighborhood_cap {
+                continue;
+            }
+            chosen_by_name.extend(fresh.into_iter().cloned());
+        }
+
+        let mut picked: Vec<String> = chosen.into_iter().map(str::to_string).collect();
+        picked.sort_unstable();
+        picked.extend(chosen_by_name);
+        picks.push(picked);
+    }
+
+    // A target that chose nothing has nowhere to cross to, so only the others
+    // are resolved. They go first: the resolver is asked for exactly that prefix.
+    let active: Vec<(&str, &Extraction)> = targets
+        .iter()
+        .zip(&picks)
+        .filter(|(_, picked)| !picked.is_empty())
+        .map(|(&(path, ext, _), _)| (path, ext))
+        .collect();
+    if active.is_empty() {
+        return Ok(result);
+    }
+    let mut indexed: HashSet<String> = active.iter().map(|(path, _)| (*path).to_string()).collect();
+    let merge_budget = neighborhood_cap.saturating_mul(NEIGHBORHOOD_MERGE_BUDGET_FACTOR);
+    let mut wanted: Vec<String> = Vec::new();
+    let mut wanted_set: HashSet<&str> = HashSet::new();
+    'picks: for picked in &picks {
+        for path in picked {
+            if indexed.contains(path) || wanted_set.contains(path.as_str()) {
+                continue;
+            }
+            if wanted.len() >= merge_budget {
+                break 'picks;
+            }
+            wanted_set.insert(path.as_str());
+            wanted.push(path.clone());
+        }
+    }
+
+    let mut corpus: Vec<Extraction> = Vec::with_capacity(active.len() + wanted.len());
+    for &(_, ext) in &active {
+        corpus.push(ext.clone());
+    }
+    for (idx, path) in wanted.into_iter().enumerate() {
+        cancel.check_every(idx)?;
+        if let Some(ext) = overlay
+            .added_extractions
+            .get(&path)
+            .or_else(|| affected_extractions.get(&path))
+        {
+            corpus.push(ext.clone());
+            indexed.insert(path);
+            continue;
+        }
+        if !live_files.contains(path.as_str()) {
+            continue;
+        }
+        cancel.check()?;
+        #[cfg(test)]
+        STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow_mut().push(path.clone()));
+        if let Some(ext) = base.latest_extraction_for_path(&path)? {
+            corpus.push(ext);
+            indexed.insert(path);
+        }
+    }
+
+    cancel.check()?;
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&corpus);
+    cancel.check()?;
+    // A tripped resolution budget abstains: these edges are additive, and the
+    // per-file lane still reports everything it did before.
+    let active_paths: HashSet<&str> = active.iter().map(|(path, _)| *path).collect();
+    let Ok(resolved) = resolver.resolve_all(&corpus[..active.len()]) else {
+        return Ok(result);
+    };
+    cancel.check()?;
+
+    for (edge_idx, edge) in resolved.edges.iter().enumerate() {
+        cancel.check_every(edge_idx)?;
+        if !matches!(
+            edge.edge_kind,
+            EdgeKind::References | EdgeKind::Extends | EdgeKind::Implements
+        ) || edge.source_file == edge.target_file
+            || !active_paths.contains(edge.source_file.as_str())
+            || !indexed.contains(&edge.target_file)
+            || overlay.is_file_tombstoned(Path::new(&edge.target_file))
+            || overlay.is_symbol_tombstoned(&edge.target_symbol)
+        {
+            continue;
+        }
+        // The member itself and every type it hangs off: `Thing.area` is only
+        // as trustworthy as the choice of `Thing`.
+        let family = family_of(&edge.source_file);
+        let segments: Vec<&str> = qual_tail(&edge.target_symbol)
+            .split('.')
+            .map(|segment| segment.trim().trim_start_matches(['-', '+']))
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        let Some((&member, owners)) = segments.split_last() else {
+            continue;
+        };
+        let mut covered = true;
+        for (segment, is_member) in owners
+            .iter()
+            .map(|&owner| (owner, false))
+            .chain(std::iter::once((member, true)))
+        {
+            let memo_key = (family, segment.to_string());
+            if !definers_memo.contains_key(&memo_key) {
+                let definers = live_definers_of(
+                    segment,
+                    family,
+                    &dirty_definers,
+                    overlay,
+                    base,
+                    lookups,
+                    cancel,
+                )?;
+                definers_memo.insert(memo_key.clone(), definers);
+            }
+            covered = definers_memo[&memo_key].as_ref().is_some_and(|definers| {
+                definers.iter().all(|p| indexed.contains(p))
+                    && (!is_member || definers.contains(&edge.target_file))
+            });
+            if !covered {
+                break;
+            }
+        }
+        if !covered {
+            continue;
+        }
+        let res_kind = edge.resolution.as_ref().map(|res| res.kind());
+        result
+            .by_source
+            .entry(edge.source_file.clone())
+            .or_default()
+            .push(StoredEdge {
+                source_file: edge.source_file.clone(),
+                target_file: edge.target_file.clone(),
+                source_symbol: edge.source_symbol.clone(),
+                target_symbol: edge.target_symbol.clone(),
+                edge_kind: format!("{:?}", edge.edge_kind),
+                confidence: edge.confidence.persist_real() as f32,
+                resolution: res_kind.map(|kind| kind.label().to_string()),
+            });
+    }
+    Ok(result)
+}
+
 /// The edges one dirty file contributes to the merged index (standalone helper
 /// with no affected base extractions).
 #[cfg(all(test, feature = "parse"))]
@@ -6932,6 +7415,16 @@ fn resolve_delta_stored_edges(
             live_files.insert(bp.as_str());
         }
     }
+    let neighborhood = resolve_neighborhood_edges(
+        &[(rel_path, ext)],
+        overlay,
+        &empty_affected,
+        base,
+        &live_files,
+        lookups,
+        DEFAULT_NEIGHBORHOOD_CAP,
+        cancel,
+    )?;
     resolve_delta_stored_edges_with_affected(
         rel_path,
         ext,
@@ -6941,6 +7434,7 @@ fn resolve_delta_stored_edges(
         &live_files,
         base_scope_paths,
         lookups,
+        &neighborhood,
         cancel,
     )
 }
@@ -6949,6 +7443,10 @@ fn resolve_delta_stored_edges(
 ///
 /// `base_scope_paths` is every path the base indexes, read once per merge by the
 /// caller. `lookups` memoises [`base_symbols_for_callee`] across the merge.
+/// `neighborhood` holds the
+/// cross-file `References`, `Extends` and `Implements` edges
+/// [`resolve_neighborhood_edges`] resolved for the merge; this file's are
+/// appended after its own.
 #[allow(clippy::too_many_arguments)]
 fn resolve_delta_stored_edges_with_affected(
     rel_path: &str,
@@ -6959,6 +7457,7 @@ fn resolve_delta_stored_edges_with_affected(
     live_files: &HashSet<&str>,
     base_scope_paths: &[String],
     lookups: &mut BTreeMap<String, (Vec<StoredSymbol>, bool)>,
+    neighborhood: &NeighborhoodEdges,
     cancel: &crate::cancel::Cancel,
 ) -> Result<Vec<StoredEdge>> {
     cancel.check()?;
@@ -7441,6 +7940,12 @@ fn resolve_delta_stored_edges_with_affected(
         }
     }
 
+    // 4. Cross-file `References`, `Extends` and `Implements`, resolved once per
+    //    merge over this file's bounded neighbourhood.
+    if let Some(edges) = neighborhood.by_source.get(rel_path) {
+        out.extend(edges.iter().cloned());
+    }
+
     Ok(out)
 }
 
@@ -7559,6 +8064,27 @@ fn merge_generation_edges(
     overlay: &WorktreeOverlay,
     base: &Store,
     generation: u32,
+    cancel: &crate::cancel::Cancel,
+) -> Result<GenerationEdges> {
+    merge_generation_edges_with_cap(
+        root,
+        base_index,
+        overlay,
+        base,
+        generation,
+        DEFAULT_NEIGHBORHOOD_CAP,
+        cancel,
+    )
+}
+
+/// [`merge_generation_edges`] with an explicit per-file neighbour cap.
+fn merge_generation_edges_with_cap(
+    root: &Path,
+    base_index: &GenerationEdges,
+    overlay: &WorktreeOverlay,
+    base: &Store,
+    generation: u32,
+    neighborhood_cap: usize,
     cancel: &crate::cancel::Cancel,
 ) -> Result<GenerationEdges> {
     cancel.check()?;
@@ -7868,6 +8394,26 @@ fn merge_generation_edges(
     }
 
     let mut lookups = BTreeMap::new();
+    let mut neighborhood_targets: Vec<(&str, &Extraction)> =
+        Vec::with_capacity(dirty_keys.len() + affected_extractions.len());
+    for rel_path in &dirty_keys {
+        if let Some(ext) = overlay.added_extractions.get(*rel_path) {
+            neighborhood_targets.push((rel_path.as_str(), ext));
+        }
+    }
+    for (rel_path, ext) in &affected_extractions {
+        neighborhood_targets.push((rel_path.as_str(), ext));
+    }
+    let neighborhood = resolve_neighborhood_edges(
+        &neighborhood_targets,
+        overlay,
+        &affected_extractions,
+        base,
+        &live_files,
+        &mut lookups,
+        neighborhood_cap,
+        cancel,
+    )?;
     for rel_path in dirty_keys {
         cancel.check()?;
         let Some(ext) = overlay.added_extractions.get(rel_path) else {
@@ -7882,6 +8428,7 @@ fn merge_generation_edges(
             &live_files,
             &base_scope_paths,
             &mut lookups,
+            &neighborhood,
             cancel,
         )? {
             if seen.insert(key_of(&edge)) {
@@ -7900,6 +8447,7 @@ fn merge_generation_edges(
             &live_files,
             &base_scope_paths,
             &mut lookups,
+            &neighborhood,
             cancel,
         )? {
             if seen.insert(key_of(&edge)) {
@@ -15341,6 +15889,90 @@ mod tests {
 
     #[cfg(feature = "parse")]
     #[test]
+    fn file_edges_uses_adjacency_runs_without_counting_self_edges_as_inbound() {
+        let root = temp_repo_dir("file-edges-adjacency");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        fs::write(
+            anchor.join("src/callee.rs"),
+            "pub fn target_helper() -> i32 { 7 }\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("src/caller.rs"),
+            "use crate::callee::target_helper;\npub fn entry() -> i32 { target_helper() }\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/callee.rs", "src/caller.rs"]);
+
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+        fs::write(
+            lane.join("src/caller.rs"),
+            concat!(
+                "use crate::callee::target_helper;\n",
+                "fn local_step() -> i32 { 1 }\n",
+                "pub fn entry() -> i32 { local_step() + target_helper() }\n",
+            ),
+        )
+        .unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+        assert!(stacked.has_delta_changes());
+        let cancel = crate::cancel::Cancel::new();
+
+        let caller = stacked
+            .file_edges("src/caller.rs", 0.0, &cancel)
+            .unwrap()
+            .expect("caller file edges");
+        assert!(
+            caller
+                .edges
+                .iter()
+                .any(|e| e.target_file == "src/caller.rs" && e.edge_kind == "Calls"),
+            "the fixture must hold an intra-file edge, reported outbound: {:#?}",
+            caller.edges
+        );
+        assert_eq!(
+            caller.inbound_edges, 0,
+            "intra-file edges must not be counted as inbound"
+        );
+        let callee = stacked
+            .file_edges("src/callee.rs", 0.0, &cancel)
+            .unwrap()
+            .expect("callee file edges");
+        assert!(
+            callee.inbound_edges >= 1,
+            "callee.rs must count the call from caller.rs"
+        );
+
+        // The runs must select exactly what a scan of every edge selects.
+        let (_, index) = stacked.generation_edges_with_id(&cancel).unwrap().unwrap();
+        for path in ["src/caller.rs", "src/callee.rs"] {
+            for min_confidence in [0.0, 0.9, 1.0] {
+                let answer = stacked
+                    .file_edges(path, min_confidence, &cancel)
+                    .unwrap()
+                    .unwrap();
+                let admitted =
+                    || (0..index.len() as u32).filter(|&id| index.admits(id, min_confidence));
+                let outbound = admitted().filter(|&id| index.source_file(id) == path);
+                let inbound = admitted()
+                    .filter(|&id| index.source_file(id) != path && index.target_file(id) == path);
+                assert_eq!(answer.edges.len(), outbound.count(), "{path}");
+                assert!(answer.edges.iter().all(|e| e.source_file == path));
+                assert_eq!(answer.inbound_edges, inbound.count(), "{path}");
+            }
+        }
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
     fn single_file_unique_global_is_dropped_when_base_declares_namesake() {
         let root = temp_repo_dir("unique-global-shadow");
         let anchor = root.join("anchor");
@@ -15698,6 +16330,568 @@ mod tests {
 
         stacked.clear_reverted_file("src/limits.rs").unwrap();
         assert_overlay_matches_fresh(&lane, &stacked, "step 6: single-file clear");
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// The merged edges of `stacked` under an explicit neighbour cap.
+    #[cfg(feature = "parse")]
+    fn merged_edges_with_cap(stacked: &StackedStore, cap: usize) -> Vec<StoredEdge> {
+        let (generation, base_index) = stacked
+            .base_store()
+            .generation_edges_with_id()
+            .unwrap()
+            .unwrap();
+        merge_generation_edges_with_cap(
+            &stacked.worktree_root,
+            &base_index,
+            stacked.overlay(),
+            stacked.base_store(),
+            generation,
+            cap,
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap()
+        .stored_edges()
+    }
+
+    /// `(target file, source symbol, target symbol, kind)` of the cross-file
+    /// `References`, `Extends` and `Implements` edges leaving `file`.
+    #[cfg(feature = "parse")]
+    fn cross_file_use_edges(
+        edges: &[StoredEdge],
+        file: &str,
+    ) -> BTreeSet<(String, String, String, String)> {
+        edges
+            .iter()
+            .filter(|e| {
+                e.source_file == file
+                    && e.target_file != file
+                    && matches!(
+                        e.edge_kind.as_str(),
+                        "References" | "Extends" | "Implements"
+                    )
+            })
+            .map(|e| {
+                (
+                    e.target_file.clone(),
+                    e.source_symbol.clone(),
+                    e.target_symbol.clone(),
+                    e.edge_kind.clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn dirty_file_neighborhood_references_match_cold_resolver_parity() {
+        let root = temp_repo_dir("neighborhood-ref-parity");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("pkg")).unwrap();
+        fs::create_dir_all(anchor.join("src")).unwrap();
+
+        let py_models = concat!(
+            "class GatesConfig:\n",
+            "    @property\n",
+            "    def enabled(self) -> bool:\n",
+            "        return True\n",
+        );
+        let py_cmd = "def baseline():\n    return 1\n";
+        let py_use_v1 = "def run():\n    return 0\n";
+        let rs_models = concat!(
+            "pub struct Item;\n",
+            "impl Item {\n",
+            "    pub fn score(&self) -> i32 { 42 }\n",
+            "}\n",
+        );
+        let rs_use_v1 = "pub fn run_rs() -> i32 { 0 }\n";
+
+        fs::write(anchor.join("pkg/models.py"), py_models).unwrap();
+        fs::write(anchor.join("pkg/cmd.py"), py_cmd).unwrap();
+        fs::write(anchor.join("pkg/use.py"), py_use_v1).unwrap();
+        fs::write(anchor.join("src/models.rs"), rs_models).unwrap();
+        fs::write(anchor.join("src/use_item.rs"), rs_use_v1).unwrap();
+
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(
+            &anchor,
+            &[
+                "pkg/models.py",
+                "pkg/cmd.py",
+                "pkg/use.py",
+                "src/models.rs",
+                "src/use_item.rs",
+            ],
+        );
+
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        let py_use_v2 = concat!(
+            "from pkg.models import GatesConfig\n",
+            "from pkg import cmd\n",
+            "\n",
+            "def run():\n",
+            "    cfg = GatesConfig()\n",
+            "    flag = cfg.enabled\n",
+            "    fn_ref = cmd.baseline\n",
+            "    return (flag, fn_ref)\n",
+        );
+        let rs_use_v2 = concat!(
+            "use crate::models::Item;\n",
+            "\n",
+            "pub fn run_rs(items: Vec<Item>) -> Vec<i32> {\n",
+            "    items.iter().map(Item::score).collect()\n",
+            "}\n",
+        );
+        fs::write(lane.join("pkg/use.py"), py_use_v2).unwrap();
+        fs::write(lane.join("src/use_item.rs"), rs_use_v2).unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        STACKED_MERGE_FULL_FALLBACKS.with(|c| c.set(0));
+        let (_, merged) = stacked
+            .generation_edges_with_id(&crate::cancel::Cancel::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            STACKED_MERGE_FULL_FALLBACKS.with(|c| c.get()),
+            0,
+            "the delta lane, not the full fallback, must answer"
+        );
+        let stacked_refs_for = |file: &str| -> BTreeSet<(String, String, String, String)> {
+            merged
+                .stored_edges()
+                .into_iter()
+                .filter(|e| e.source_file == file && e.edge_kind == "References")
+                .map(|e| {
+                    (
+                        e.source_file,
+                        e.target_file,
+                        e.source_symbol,
+                        e.target_symbol,
+                    )
+                })
+                .collect()
+        };
+
+        // Cold `devmap_resolve::Resolver` run over the exact same post-edit files.
+        let cold_extractions = vec![
+            devmap_extract::extract_file("pkg/models.py", py_models),
+            devmap_extract::extract_file("pkg/cmd.py", py_cmd),
+            devmap_extract::extract_file("pkg/use.py", py_use_v2),
+            devmap_extract::extract_file("src/models.rs", rs_models),
+            devmap_extract::extract_file("src/use_item.rs", rs_use_v2),
+        ];
+        let mut cold_resolver = devmap_resolve::Resolver::new();
+        cold_resolver.index_extractions(&cold_extractions);
+        let cold_res = cold_resolver.resolve_all(&cold_extractions).unwrap();
+        let cold_refs_for = |file: &str| -> BTreeSet<(String, String, String, String)> {
+            cold_res
+                .edges
+                .iter()
+                .filter(|e| e.source_file == file && e.edge_kind == EdgeKind::References)
+                .map(|e| {
+                    (
+                        e.source_file.clone(),
+                        e.target_file.clone(),
+                        e.source_symbol.clone(),
+                        e.target_symbol.clone(),
+                    )
+                })
+                .collect()
+        };
+
+        for file in ["pkg/use.py", "src/use_item.rs"] {
+            let cold = cold_refs_for(file);
+            assert!(
+                cold.iter()
+                    .any(|(_, target_file, _, _)| target_file != file),
+                "cold build should emit cross-file References from {file}: {cold:#?}"
+            );
+            assert_eq!(
+                stacked_refs_for(file),
+                cold,
+                "stacked References from {file} must match the cold resolver"
+            );
+        }
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn two_dirty_files_refactor_and_tombstone_safety() {
+        let root = temp_repo_dir("two-dirty-refactor");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+
+        fs::write(
+            anchor.join("src/models.rs"),
+            "pub struct OldModel;\nimpl OldModel { pub fn old_score(&self) -> i32 { 1 } }\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("src/removed.rs"),
+            "pub struct Gone;\nimpl Gone { pub fn ping(&self) -> i32 { 2 } }\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("src/consumer.rs"),
+            "use crate::models::OldModel;\nuse crate::removed::Gone;\npub fn f(m: Vec<OldModel>, g: Vec<Gone>) { let _ = m.iter().map(OldModel::old_score); let _ = g.iter().map(Gone::ping); }\n",
+        )
+        .unwrap();
+
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(
+            &anchor,
+            &["src/models.rs", "src/removed.rs", "src/consumer.rs"],
+        );
+
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        // Refactor across two dirty files + tombstone `src/removed.rs`.
+        fs::write(
+            lane.join("src/models.rs"),
+            "pub struct NewModel;\nimpl NewModel { pub fn new_score(&self) -> i32 { 9 } }\n",
+        )
+        .unwrap();
+        fs::remove_file(lane.join("src/removed.rs")).unwrap();
+        fs::write(
+            lane.join("src/consumer.rs"),
+            "use crate::models::NewModel;\npub fn f(m: Vec<NewModel>) -> Vec<i32> { m.iter().map(NewModel::new_score).collect() }\n",
+        )
+        .unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        // Through the delta lane directly: three files with two dirty would
+        // otherwise be free to take the full-resolver fallback.
+        let edges = merged_edges_with_cap(&stacked, DEFAULT_NEIGHBORHOOD_CAP);
+        assert!(
+            edges.iter().any(|e| e.source_file == "src/consumer.rs"
+                && e.target_file == "src/models.rs"
+                && e.edge_kind == "References"
+                && e.target_symbol.contains("new_score")),
+            "dirty consumer must resolve updated dirty neighbor symbol: {edges:#?}"
+        );
+        assert!(
+            !edges.iter().any(|e| e.target_file == "src/removed.rs"
+                || e.target_symbol.contains("OldModel")
+                || e.target_symbol.contains("Gone")),
+            "tombstoned file and replaced base symbols must never leak: {edges:#?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn unmodified_importer_of_dirty_file_keeps_cross_file_use_edges() {
+        let (root, _anchor, lane) = lane_over(
+            "neighborhood-importer",
+            &[
+                (
+                    "src/base.ts",
+                    "export class Base { ping(): number { return 1; } }\nexport interface Shape { area(): number; }\n",
+                ),
+                (
+                    "src/dep.ts",
+                    "export function helper(): number { return 1; }\n",
+                ),
+                (
+                    "src/importer.ts",
+                    concat!(
+                        "import { helper } from './dep';\n",
+                        "import { Base, Shape } from './base';\n",
+                        "export class Impl extends Base implements Shape {\n",
+                        "  area(): number { return helper(); }\n",
+                        "}\n",
+                        "export function measure(s: Shape): number { return s.area(); }\n",
+                    ),
+                ),
+                ("src/f1.ts", "export function f1(): number { return 1; }\n"),
+                ("src/f2.ts", "export function f2(): number { return 2; }\n"),
+                ("src/f3.ts", "export function f3(): number { return 3; }\n"),
+                ("src/f4.ts", "export function f4(): number { return 4; }\n"),
+            ],
+        );
+        fs::write(
+            lane.join("src/dep.ts"),
+            "export function helper(): number { return 2; }\n",
+        )
+        .unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        let base_edges = stacked
+            .base_store()
+            .generation_edges_with_id()
+            .unwrap()
+            .unwrap()
+            .1
+            .stored_edges();
+        let want = cross_file_use_edges(&base_edges, "src/importer.ts");
+        for kind in ["References", "Extends", "Implements"] {
+            assert!(
+                want.iter().any(|(_, _, _, k)| k == kind),
+                "base index should hold a cross-file {kind} edge from the importer: {want:#?}"
+            );
+        }
+
+        STACKED_MERGE_AFFECTED_DECODES.with(|d| d.borrow_mut().clear());
+        STACKED_MERGE_FULL_FALLBACKS.with(|c| c.set(0));
+        let merged = merged_edges_with_cap(&stacked, DEFAULT_NEIGHBORHOOD_CAP);
+        assert_eq!(STACKED_MERGE_FULL_FALLBACKS.with(|c| c.get()), 0);
+        assert!(
+            STACKED_MERGE_AFFECTED_DECODES
+                .with(|d| d.borrow().iter().any(|p| p == "src/importer.ts")),
+            "the importer must be re-resolved as an affected base file"
+        );
+        assert_eq!(
+            cross_file_use_edges(&merged, "src/importer.ts"),
+            want,
+            "an unmodified importer must keep its cross-file use edges"
+        );
+
+        // With the neighbourhood disabled the same merge loses them, which is
+        // the gap this pass closes.
+        let without = merged_edges_with_cap(&stacked, 0);
+        assert!(
+            cross_file_use_edges(&without, "src/importer.ts").is_empty(),
+            "a zero cap must leave the per-file lane alone"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn shared_base_neighbor_is_decoded_once_per_merge() {
+        let (root, _anchor, lane) = lane_over(
+            "neighborhood-shared",
+            &[
+                ("src/shared.ts", "export interface Shared { id: number; }\n"),
+                (
+                    "src/one.ts",
+                    "export function one(): number { return 1; }\n",
+                ),
+                (
+                    "src/two.ts",
+                    "export function two(): number { return 2; }\n",
+                ),
+                ("src/f1.ts", "export function f1(): number { return 1; }\n"),
+                ("src/f2.ts", "export function f2(): number { return 2; }\n"),
+            ],
+        );
+        fs::write(
+            lane.join("src/one.ts"),
+            "import { Shared } from './shared';\nexport function one(s: Shared): number { return s.id; }\n",
+        )
+        .unwrap();
+        fs::write(
+            lane.join("src/two.ts"),
+            "import { Shared } from './shared';\nexport function two(s: Shared): number { return s.id + 1; }\n",
+        )
+        .unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow_mut().clear());
+        let merged = merged_edges_with_cap(&stacked, DEFAULT_NEIGHBORHOOD_CAP);
+        let decodes = STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow().clone());
+        assert_eq!(
+            decodes,
+            vec!["src/shared.ts".to_string()],
+            "two dirty files sharing a base neighbour must decode it once"
+        );
+        for file in ["src/one.ts", "src/two.ts"] {
+            assert!(
+                merged.iter().any(|e| e.source_file == file
+                    && e.target_file == "src/shared.ts"
+                    && e.edge_kind == "References"
+                    && e.target_symbol == "src/shared.ts::Shared"),
+                "{file} must reference the shared base type: {merged:#?}"
+            );
+        }
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn neighborhood_abstains_when_cap_hides_a_namesake() {
+        let (root, _anchor, lane) = lane_over(
+            "neighborhood-truncated",
+            &[
+                ("src/a.ts", "export interface Thing { a: number; }\n"),
+                ("lib/b.ts", "export interface Thing { b: number; }\n"),
+                (
+                    "src/use.ts",
+                    "export function use(): number { return 0; }\n",
+                ),
+                ("src/f1.ts", "export function f1(): number { return 1; }\n"),
+            ],
+        );
+        fs::write(
+            lane.join("src/use.ts"),
+            "import { Thing } from './a';\nexport function use(t: Thing): number { return t.a; }\n",
+        )
+        .unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        // Both declaring files fit: the import picks `src/a.ts`.
+        let full = merged_edges_with_cap(&stacked, DEFAULT_NEIGHBORHOOD_CAP);
+        let targets: BTreeSet<String> = cross_file_use_edges(&full, "src/use.ts")
+            .into_iter()
+            .map(|(_, _, target, _)| target)
+            .collect();
+        assert_eq!(
+            targets,
+            BTreeSet::from([
+                "src/a.ts::Thing".to_string(),
+                "src/a.ts::Thing.a".to_string()
+            ]),
+            "the imported declaration must win over its namesake"
+        );
+
+        // One neighbour: only `src/a.ts` is indexed, so `Thing` looks unique to
+        // the resolver. `lib/b.ts` also declares it and was never seen, so
+        // neither the type edge nor the member edge hanging off it is trusted.
+        STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow_mut().clear());
+        let capped = merged_edges_with_cap(&stacked, 1);
+        assert_eq!(
+            STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow().clone()),
+            vec!["src/a.ts".to_string()]
+        );
+        assert!(
+            cross_file_use_edges(&capped, "src/use.ts").is_empty(),
+            "a name with an unindexed namesake must abstain: {capped:#?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn neighborhood_cap_bounds_base_decodes_and_honors_cancel() {
+        let root = temp_repo_dir("neighborhood-cap");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+
+        let mut base_paths = Vec::new();
+        for i in 0..24 {
+            let rel = format!("src/mod_{i:02}.rs");
+            fs::write(
+                anchor.join(&rel),
+                format!("pub struct T{i:02};\nimpl T{i:02} {{ pub fn f{i:02}(&self) -> i32 {{ {i} }} }}\n"),
+            )
+            .unwrap();
+            base_paths.push(rel);
+        }
+        fs::write(anchor.join("src/fanout.rs"), "pub fn run() {}\n").unwrap();
+        base_paths.push("src/fanout.rs".to_string());
+
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        let path_refs: Vec<&str> = base_paths.iter().map(String::as_str).collect();
+        index_tree(&anchor, &path_refs);
+
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        let mut fanout_src = String::new();
+        for i in 0..24 {
+            fanout_src.push_str(&format!("use crate::mod_{i:02}::T{i:02};\n"));
+        }
+        fanout_src.push_str("pub fn run(");
+        for i in 0..24 {
+            fanout_src.push_str(&format!("v{i:02}: T{i:02}, "));
+        }
+        fanout_src.push_str(") -> i32 {\n    let mut s = 0;\n");
+        for i in 0..24 {
+            fanout_src.push_str(&format!("    s += v{i:02}.f{i:02}();\n"));
+        }
+        fanout_src.push_str("    s\n}\n");
+        fs::write(lane.join("src/fanout.rs"), &fanout_src).unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        let referenced_modules = |edges: &[StoredEdge]| -> BTreeSet<String> {
+            cross_file_use_edges(edges, "src/fanout.rs")
+                .into_iter()
+                .map(|(target_file, _, _, _)| target_file)
+                .collect()
+        };
+
+        // Uncapped in practice: every module is a neighbour, each decoded once.
+        STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow_mut().clear());
+        let full = merged_edges_with_cap(&stacked, DEFAULT_NEIGHBORHOOD_CAP);
+        let mut decodes = STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow().clone());
+        decodes.sort();
+        assert_eq!(decodes, base_paths[..24].to_vec());
+        assert_eq!(referenced_modules(&full).len(), 24);
+
+        // A cap of four decodes four base files, and only those gain edges.
+        STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow_mut().clear());
+        let capped = merged_edges_with_cap(&stacked, 4);
+        let decodes: BTreeSet<String> =
+            STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow().iter().cloned().collect());
+        assert_eq!(decodes.len(), 4, "cap of 4 must bound the neighbourhood");
+        let capped_modules = referenced_modules(&capped);
+        assert!(!capped_modules.is_empty());
+        assert!(
+            capped_modules.is_subset(&decodes),
+            "edges may only reach indexed neighbours: {capped_modules:?} vs {decodes:?}"
+        );
+
+        // A cancelled token aborts the merge instead of returning a partial index.
+        let (generation, base_index) = stacked
+            .base_store()
+            .generation_edges_with_id()
+            .unwrap()
+            .unwrap();
+        let aborted = crate::cancel::Cancel::new();
+        aborted.cancel();
+        assert!(merge_generation_edges_with_cap(
+            &stacked.worktree_root,
+            &base_index,
+            stacked.overlay(),
+            stacked.base_store(),
+            generation,
+            4,
+            &aborted,
+        )
+        .is_err());
+        let mut lookups = BTreeMap::new();
+        let ext = stacked
+            .overlay()
+            .added_extractions
+            .get("src/fanout.rs")
+            .unwrap();
+        let live: HashSet<&str> = base_paths.iter().map(String::as_str).collect();
+        assert!(resolve_neighborhood_edges(
+            &[("src/fanout.rs", ext)],
+            stacked.overlay(),
+            &BTreeMap::new(),
+            stacked.base_store(),
+            &live,
+            &mut lookups,
+            4,
+            &aborted,
+        )
+        .is_err());
 
         let _ = remove_readonly_tree(&root);
     }

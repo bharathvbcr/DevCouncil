@@ -88,7 +88,8 @@ pub(crate) fn user_home_dir() -> Option<PathBuf> {
     )
 }
 
-fn resolve_home_from_vars(
+/// [`user_home_dir`] over given values, so a test needs no environment change.
+pub(crate) fn resolve_home_from_vars(
     home: Option<&std::ffi::OsStr>,
     userprofile: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
@@ -1280,14 +1281,38 @@ fn collect_hook_commands(value: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
-/// Split a shell command string into words the way a POSIX shell would for
-/// quoting: single quotes are literal, double quotes allow backslash escapes,
-/// a backslash outside quotes escapes the next character, and unquoted `;|&()`
-/// and whitespace separate words. A leading PowerShell call-operator form
-/// (`& '...'` with `''` apostrophe escaping) is also recognized so doctor and
-/// installation checks parse PowerShell hooks cleanly. Expansion is not
-/// performed: `$VAR` stays text, which is what lets the caller see it.
+/// Split a shell command string into words for the host platform's quoting
+/// rules; see [`shell_words_with`].
 fn shell_words(command: &str) -> Vec<String> {
+    host_shell_words(command, cfg!(windows))
+}
+
+/// [`shell_words`] with the platform named. A command that launches a POSIX
+/// shell (`bash -lc "\"…\" hook"`) escapes with backslashes on every platform.
+fn host_shell_words(command: &str, windows: bool) -> Vec<String> {
+    let words = shell_words_with(command, windows);
+    if windows && words.first().is_some_and(|word| is_posix_shell(word)) {
+        return shell_words_with(command, false);
+    }
+    words
+}
+
+fn is_posix_shell(word: &str) -> bool {
+    Path::new(word)
+        .file_name()
+        .is_some_and(|name| matches!(name.to_str(), Some("sh" | "bash" | "zsh" | "dash" | "ksh")))
+}
+
+/// Split a shell command string into words: single quotes are literal, and
+/// unquoted `;|&()` and whitespace separate words. With `windows` false,
+/// backslashes escape as in a POSIX shell, both inside double quotes and
+/// outside quotes. With `windows` true they are literal path separators, as in
+/// the `cmd.exe` and PowerShell hook commands written on Windows. A leading
+/// PowerShell call-operator form (`& '...'` with `''` apostrophe escaping) is
+/// also recognized so doctor and installation checks parse PowerShell hooks
+/// cleanly. Expansion is not performed: `$VAR` stays text, which is what lets
+/// the caller see it.
+fn shell_words_with(command: &str, windows: bool) -> Vec<String> {
     let mut words = Vec::new();
     let mut tail = command;
     if let Some(after_amp) = command.trim_start().strip_prefix('&') {
@@ -1335,7 +1360,7 @@ fn shell_words(command: &str) -> Vec<String> {
                 while let Some(q) = chars.next() {
                     match q {
                         '"' => break,
-                        '\\' => {
+                        '\\' if !windows => {
                             if let Some(next) = chars.next() {
                                 if !matches!(next, '"' | '\\' | '$' | '`') {
                                     current.push('\\');
@@ -1347,7 +1372,7 @@ fn shell_words(command: &str) -> Vec<String> {
                     }
                 }
             }
-            '\\' => {
+            '\\' if !windows => {
                 in_word = true;
                 if let Some(next) = chars.next() {
                     current.push(next);
@@ -1408,15 +1433,15 @@ fn expand_launch_words(words: &[String], depth: u8) -> Vec<String> {
         return out;
     }
     for (i, word) in words.iter().enumerate() {
-        let shell = Path::new(word).file_name().is_some_and(|name| {
-            matches!(name.to_str(), Some("sh" | "bash" | "zsh" | "dash" | "ksh"))
-        });
-        if !shell {
+        if !is_posix_shell(word) {
             continue;
         }
         if let Some(flag) = words[i + 1..].iter().position(|w| is_command_flag(w)) {
             if let Some(payload) = words.get(i + 1 + flag + 1) {
-                out.extend(expand_launch_words(&shell_words(payload), depth + 1));
+                out.extend(expand_launch_words(
+                    &shell_words_with(payload, false),
+                    depth + 1,
+                ));
             }
         }
     }
@@ -2933,6 +2958,10 @@ mod tests {
             Some(PathBuf::from("C:\\Users\\alice"))
         );
         assert_eq!(resolve_home_from_vars(None, None), None);
+        assert_eq!(
+            resolve_home_from_vars(Some(OsStr::new("")), Some(OsStr::new(""))),
+            None
+        );
     }
 
     #[test]
@@ -3187,12 +3216,35 @@ mod tests {
             [r"C:\Users\R&D\devmap.exe", "hook", "post-tool-use"]
         );
         assert_eq!(
-            shell_words("'/opt/O'\\''Brien/devmap' hook session-end"),
+            shell_words_with("'/opt/O'\\''Brien/devmap' hook session-end", false),
             ["/opt/O'Brien/devmap", "hook", "session-end"]
         );
         assert_eq!(
             shell_words("& './devmap' hook session-start"),
             ["./devmap", "hook", "session-start"]
+        );
+    }
+
+    #[test]
+    fn shell_words_windows_preserves_backslashes_in_double_quoted_paths() {
+        for path in [
+            r"C:\Users\R&D\bin\devmap.exe",
+            r"\\server\share\devmap.exe",
+            r"C:\$dir\devmap.exe",
+            r"C:\Program Files\devmap\devmap.exe",
+        ] {
+            assert_eq!(
+                shell_words_with(&format!("\"{path}\" hook session-start"), true),
+                [path, "hook", "session-start"]
+            );
+        }
+        assert_eq!(
+            host_shell_words(r#"bash -lc "\"C:/tools/devmap.exe\" hook x""#, true),
+            vec!["bash", "-lc", "\"C:/tools/devmap.exe\" hook x"]
+        );
+        assert_eq!(
+            shell_words_with(r"C:\tools\devmap.exe hook x", true),
+            [r"C:\tools\devmap.exe", "hook", "x"]
         );
     }
 

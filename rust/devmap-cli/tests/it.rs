@@ -183,6 +183,7 @@ mod the_workspace_registry_stays_with_the_repository;
 mod tsconfig_path_mapping;
 mod unchanged_skip;
 mod unify_cli_footers_and_daemon_routing;
+mod userprofile_home_fallback;
 mod walk_incomplete_text_output;
 mod wire_budget_and_status_summary;
 mod worktree_stress_support;
