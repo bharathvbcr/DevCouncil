@@ -7253,13 +7253,12 @@ fn resolve_go_import_targets(
     affected_extractions: &BTreeMap<String, Extraction>,
     base: &Store,
 ) -> Result<BTreeSet<String>> {
-    let mut targets = BTreeSet::new();
     let spec = go_import_spec(specifier);
     if spec.is_empty() || spec == "C" {
-        return Ok(targets);
+        return Ok(BTreeSet::new());
     }
     let Some(dir) = resolve_go_import_dir(spec, go.dirs(live_files), hints) else {
-        return Ok(targets);
+        return Ok(BTreeSet::new());
     };
     let dir = dir.to_string();
     go_dir_targets(
