@@ -445,20 +445,22 @@ jobs:
             TestProtectedHardLinkBlocksExternalHardLinkDespiteJunction
             TestAPatternIsJudgedByWhatItCanReach
             TestAPatternNoFileCanHaveIsNotEveryInvalidName
+            TestWindowsJunctionResolveAndDetect
+            TestWindowsOpenNoFollowJunctionSwapRace
           )
           set +e
-          out="$(go test ./policy/ -count=1 -run "^($(IFS='|'; echo "${names[*]}"))\$" -v 2>&1)"
+          out="$(go test ./policy/ ./safefile/ -count=1 -run "^($(IFS='|'; echo "${names[*]}"))\$" -v 2>&1)"
           status="$?"
           set -e
           echo "$out"
           if [ "$status" -ne 0 ]; then
             echo "::error::a junction or file pattern test failed"; exit 1
           fi
-          if echo "$out" | grep -q -- '--- SKIP'; then
+          if grep -q -- '--- SKIP' <<<"$out"; then
             echo "::error::a junction or file pattern test skipped; nothing was checked"; exit 1
           fi
           for name in "${names[@]}"; do
-            echo "$out" | grep -qE -- "^--- PASS: $name " || {
+            grep -qE -- "^--- PASS: $name " <<<"$out" || {
               echo "::error::$name did not run"; exit 1; }
           done
 
