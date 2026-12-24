@@ -624,8 +624,10 @@ fn execute(
             }
             bail!(
                 "worktree {i} did not converge after round {cycle} within 120 s; last poll: \
-                 {last}; files now: {}; daemon log tail:\n{}\nwatcher events tail:\n{}",
+                 {last}; files now: {}; index history:\n{}\ndaemon log tail:\n{}\n\
+                 watcher events tail:\n{}",
                 agent_files(&roots[i]),
+                index_history(&dbs[i]),
                 log_tail(&daemon_logs[i], 8192),
                 log_tail(&events_log(&daemon_logs[i]), 65536)
             )
@@ -806,6 +808,39 @@ fn agent_files(root: &Path) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// What the index held for the files the editors touch, newest first: each row's
+/// generations, content hash and names. It tells a drain that kept a file's old
+/// state from one that took the file for deleted.
+fn index_history(db: &Path) -> String {
+    let rows = open_readonly(db).and_then(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT p.path, r.valid_from, r.valid_to, f.content_hash, \
+                    (SELECT group_concat(n.name) FROM payload_nodes n \
+                      WHERE n.payload_id = r.payload_id) \
+             FROM file_rows r \
+             JOIN paths p ON p.id = r.file_id \
+             JOIN file_payloads f ON f.payload_id = r.payload_id \
+             WHERE p.path GLOB 'agent*' OR p.path GLOB 'renamed*' OR p.path GLOB 'deleted*' \
+             ORDER BY r.valid_from DESC, p.path LIMIT 24",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(format!(
+                "{} from={} to={:?} hash={} names={:?}",
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    });
+    match rows {
+        Ok(rows) => rows.join("\n"),
+        Err(error) => format!("(the index could not be read: {error:#})"),
+    }
 }
 
 fn log_tail(log_path: &Path, bytes: u64) -> String {
