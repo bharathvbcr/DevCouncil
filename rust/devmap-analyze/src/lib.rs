@@ -152,16 +152,17 @@ pub fn analyze_with_packages_view<R: ResolutionView>(
     )
 }
 
-/// Streaming variant of [`analyze_with_packages`] that consumes a compact
+/// Streaming variant of [`analyze_with_packages_view`] that consumes a compact
 /// [`devmap_resolve::UnresolvedAnalysisSummary`] instead of requiring the full
 /// `resolution.unresolved` vector in heap memory.
-pub fn analyze_with_packages_streaming(
+pub fn analyze_with_packages_streaming<R: ResolutionView>(
     extractions: &[Extraction],
-    resolution: &ResolutionResult,
+    resolution: &R,
     unresolved_summary: &devmap_resolve::UnresolvedAnalysisSummary,
     site_byte_lookup: Option<liveness::SiteByteLookup<'_>>,
     discovery: DiscoveryCoverage,
     packages: Option<&devmap_extract::PackageManifestSet>,
+    precomputed_clone_coverage: Option<CloneCoverage>,
 ) -> AnalysisSummary {
     analyze_with_packages_inner(
         extractions,
@@ -170,7 +171,7 @@ pub fn analyze_with_packages_streaming(
         site_byte_lookup,
         discovery,
         packages,
-        None,
+        precomputed_clone_coverage,
     )
 }
 

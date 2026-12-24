@@ -278,9 +278,12 @@ jobs:
       # a data race in `Provenance()` — one reader's caller could rewrite the
       # next reader's provenance through an aliased pointer — and `go test`
       # was green on it. `-race` was the only thing that saw it.
+      #
+      # The gate package needs 450 to 600 s here on macOS, so Go's default limit
+      # of 10 minutes per package stopped it with no test failed.
       - name: Race detector
         working-directory: backend/go_orchestrator
-        run: go test ./... -count=1 -race
+        run: go test ./... -count=1 -race -timeout 20m
 
       # Known vulnerabilities in the module graph this host builds with. The
       # tool is installed at a pinned version, not `latest`. The pin moves with
@@ -426,7 +429,8 @@ jobs:
         run: go vet ./...
       - name: Test
         working-directory: backend/go_orchestrator
-        run: go test ./... -count=1
+        # The policy package has taken 439 s on Windows; the default limit is 600 s.
+        run: go test ./... -count=1 -timeout 20m
 
   # Known advisories in the Cargo.lock the kernel and the dc-* crates ship with.
   supply-chain:

@@ -16,7 +16,9 @@ mod breaking_cache;
 mod delta_reuse;
 #[cfg(feature = "parse")]
 pub(crate) use delta_reuse::{
-    encode_raw_deps_blob, encode_zst_bincode, release_freed_heap_pages, unique_temp_path,
+    create_private_temp, encode_raw_deps_blob, encode_zst_bincode, release_freed_heap_pages,
+    sweep_orphaned_build_temps, unique_temp_path, STAGE2_DELTA_STATE_TEMP_PREFIX,
+    STAGE2_UNRESOLVED_TEMP_PREFIX,
 };
 #[cfg(feature = "parse")]
 pub use delta_reuse::{
@@ -38,8 +40,6 @@ mod open;
 mod pending;
 mod query;
 mod write;
-#[cfg(feature = "parse")]
-pub(crate) use write::serialize_payload;
 
 /// A refusal this store raises itself — a future schema, a read-only file, a
 /// NUL in a search query, a Python-era database handed to `--db` — carried in
@@ -2628,9 +2628,9 @@ pub struct GenerationWriteOpts {
 }
 
 /// Optional temporary sidecar handles passed alongside [`GenerationWriteOpts`]
-/// on streaming cold/full builds so Stage 4 streams `file_payloads`,
-/// `unresolved_rows`, `delta_file_state`, and `resolver_snapshot_blob` directly
-/// from disk without keeping full-corpus buffers in RAM.
+/// on streaming cold/full builds so Stage 4 streams `unresolved_rows`,
+/// `delta_file_state`, and `resolver_snapshot_blob` directly from disk without
+/// keeping full-corpus buffers in RAM.
 #[derive(Debug, Clone, Default)]
 pub struct GenerationSidecars {
     /// Optional temporary file holding the pre-compressed `resolver_snapshot_blob`
@@ -2640,13 +2640,6 @@ pub struct GenerationSidecars {
     /// deps_blob, unresolved_blob)` chunks for streaming `delta_file_state`
     /// inserts.
     pub streamed_delta_file_state: Option<std::sync::Arc<StreamedDeltaFileState>>,
-    /// Optional Stage 1 extraction payload sidecar holding pre-serialized
-    /// `file_payloads` documents plus `literals`, `clone_blocks`, and
-    /// `source_code` so Stage 4 streams them directly into SQLite after
-    /// in-memory `Extraction` structs have shed those fields.
-    #[cfg(feature = "parse")]
-    pub streamed_extraction_payloads:
-        Option<std::sync::Arc<crate::reuse_cache::SpilledExtractionPayloads>>,
     /// Optional Stage 2 unresolved sidecar streamed directly into
     /// `unresolved_rows`, `generation_scoped_attribution_buckets`, and
     /// `generation_summary_snapshots` without materializing
@@ -2679,6 +2672,19 @@ pub struct PersistFastPathStats {
     /// `generation_packages`, `generation_package_members`, and
     /// `generation_package_deps` were carried forward from the prior generation.
     pub packages_carried: bool,
+    /// `generation_scoped_attribution_buckets` and `generation_summary_snapshots`
+    /// were streamed via `ScopedAttributionStreamBuilder` and
+    /// `GenerationSummarySnapshotBuilder` from `streamed_unresolved`.
+    #[serde(default)]
+    pub streamed_attribution_and_summary: bool,
+    /// `resolver-snapshot.bin.zst` was staged from a temp file via
+    /// `GenerationSidecars::resolver_snapshot_file` instead of a heap buffer.
+    #[serde(default)]
+    pub streamed_resolver_snapshot_sidecar: bool,
+    /// `delta_file_state` and `delta_bucket_deps` were streamed from
+    /// `GenerationSidecars::streamed_delta_file_state`.
+    #[serde(default)]
+    pub streamed_delta_file_state: bool,
 }
 
 /// What one generation write spent, charged to the relation that spent it.

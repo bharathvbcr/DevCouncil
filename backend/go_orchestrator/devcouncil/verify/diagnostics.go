@@ -218,7 +218,7 @@ func EvaluateStructuralDiagnostics(
 			continue
 		}
 		out.Report.DeadSymbols++
-		confident := sym.Confidence > 0.4
+		confident := aboveUnconfirmedTier(sym.Confidence)
 		severity := "medium"
 		if confident {
 			severity = "high"
@@ -267,7 +267,7 @@ func EvaluateStructuralDiagnostics(
 			continue
 		}
 		out.Report.StrandedClusters++
-		confident := cluster.Confidence > 0.4
+		confident := aboveUnconfirmedTier(cluster.Confidence)
 		severity := "medium"
 		if confident {
 			severity = "high"
@@ -386,6 +386,17 @@ func EvaluateStructuralDiagnostics(
 	}
 
 	return out
+}
+
+// unconfirmedDeadTier is the confidence DevMap gives a dead-code row it could
+// not confirm (UNPROVEN_TIER_CONFIDENCE and DEAD_CLUSTER_QUALIFIED_CONFIDENCE
+// in rust/devmap-analyze). Rows at or below it are reported but never block.
+const unconfirmedDeadTier float32 = 0.4
+
+// aboveUnconfirmedTier compares in 32 bits because DevMap does: its 0.4 decodes
+// into a float64 as 0.4000000059604645, which is greater than the float64 0.4.
+func aboveUnconfirmedTier(confidence float64) bool {
+	return float32(confidence) > unconfirmedDeadTier
 }
 
 func normalizeScopePaths(paths []string) []string {

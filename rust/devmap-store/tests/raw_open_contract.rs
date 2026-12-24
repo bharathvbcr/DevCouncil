@@ -34,6 +34,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "the directory holding the .csr file, to sync it",
     ),
     (
+        "db/delta_reuse.rs::create_private_temp",
+        1,
+        "creates a new file under a name no database has",
+    ),
+    (
         "db/delta_reuse.rs::for_each_chunk",
         1,
         "a temporary blob this process spilled",
@@ -100,8 +105,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "db/write.rs::save_generation_tx",
-        2,
-        ".devcouncil/boundaries.toml, and a payload file this process spilled",
+        1,
+        ".devcouncil/boundaries.toml",
     ),
     (
         "reuse_cache.rs::check_delta_sidecars_eligible",
@@ -119,19 +124,9 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "the resolution cache's fingerprint file",
     ),
     (
-        "reuse_cache.rs::load_extractions_chunk",
-        1,
-        "the resolution cache's extraction file",
-    ),
-    (
         "reuse_cache.rs::load_resolution_reuse_with_path",
         1,
         "the resolution cache's receipt file",
-    ),
-    (
-        "reuse_cache.rs::lookup_call_site_bytes_batch",
-        1,
-        "the resolution cache's extraction file",
     ),
     (
         "reuse_cache.rs::open_sidecar_zst_reader",
@@ -235,7 +230,12 @@ fn opens_in_source() -> BTreeMap<String, usize> {
     rust_files(&src, &mut files);
     let mut sites = BTreeMap::new();
     for file in files {
-        let name = file.strip_prefix(&src).unwrap().to_string_lossy();
+        // The list names its files with `/` on every system.
+        let name = file
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
         let text = std::fs::read_to_string(&file).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         let mut function = "";
