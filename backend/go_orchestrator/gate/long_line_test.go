@@ -35,7 +35,8 @@ func longLine(command, word, separator, last string) string {
 // line there can be has to be answered soon, whatever is in it. The limits are
 // far above what each line takes, for a busy machine, and below what it took
 // when a pattern was matched by trying every way to spend its `*` and when each
-// command of a line asked git by itself.
+// command of a line asked git by itself. The race detector slows this code
+// several times over, so only a run without it holds the limits as written.
 func TestTheLongestLineIsJudgedSoon(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Mkdir(filepath.Join(root, "secrets"), 0o755); err != nil {
@@ -91,8 +92,8 @@ func TestTheLongestLineIsJudgedSoon(t *testing.T) {
 		if strings.HasSuffix(c.line, aimed) && d.Rule != policy.RuleSecretPath {
 			t.Errorf("%s: a pattern aimed at .env: got %s %s, want path.secret", c.name, d.Action, d.Rule)
 		}
-		if took > c.limit {
-			t.Errorf("%s: %d bytes took %s, more than %s", c.name, len(c.line), took, c.limit)
+		if limit := c.limit * raceSlowdown; took > limit {
+			t.Errorf("%s: %d bytes took %s, more than %s", c.name, len(c.line), took, limit)
 		}
 	}
 }

@@ -466,8 +466,10 @@ fn a_drain_over_an_unchanged_tree_with_a_standing_manifest_refusal_restamps() {
 
     let root = scratch("manifest-restamp");
     std::fs::write(root.join("lib.py"), LIB).unwrap();
-    std::fs::create_dir_all(root.join("build/m")).unwrap();
-    let manifest = root.join("build/m/go.mod");
+    // Not under `build/`: an untracked build-output directory is pruned by the
+    // path policy, so a manifest there is never read and cannot be refused.
+    std::fs::create_dir_all(root.join("mods/m")).unwrap();
+    let manifest = root.join("mods/m/go.mod");
     std::fs::write(&manifest, "module example.com/m\n").unwrap();
     std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::File::open(&manifest).is_ok() {
@@ -498,7 +500,7 @@ fn a_drain_over_an_unchanged_tree_with_a_standing_manifest_refusal_restamps() {
             .iter()
             .map(|refusal| refusal.path.as_str())
             .collect::<Vec<_>>(),
-        vec!["build/m/go.mod"],
+        vec!["mods/m/go.mod"],
         "fixture precondition: the first drain records the refusal"
     );
     assert_eq!(
