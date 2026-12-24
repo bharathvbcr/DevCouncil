@@ -1,11 +1,12 @@
 name: Labeler
 
 # Labels pull requests from the paths they change, using .github/labeler.yml.
-# pull_request_target runs with a write token even for fork pull requests, so
-# this workflow never checks out or runs pull request code: the action reads the
-# changed file list through the API and the config from the base branch.
+# GitHub blocks pull_request_target in public repositories since 2026-12-02, so
+# this uses pull_request. A fork's pull request gets a read-only token there and
+# could not be labelled, so the job is skipped for forks. Nothing is checked out:
+# the action reads the changed file list and the config through the API.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
 
 permissions:
@@ -19,6 +20,7 @@ concurrency:
 jobs:
   label:
     name: Label pull request
+    if: github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
