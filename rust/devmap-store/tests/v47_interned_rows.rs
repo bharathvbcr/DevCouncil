@@ -7,7 +7,9 @@ use devmap_analyze::analyze;
 use devmap_extract::{extract_file, Extraction, SymbolKind};
 use devmap_resolve::Resolver;
 use devmap_store::payload_stage::PayloadStagingDb;
-use devmap_store::{GenerationSidecars, GenerationWriteOpts, Store, CURRENT_SCHEMA_VERSION};
+use devmap_store::{
+    GenerationSidecars, GenerationWriteOpts, Store, VacuumAction, CURRENT_SCHEMA_VERSION,
+};
 use rusqlite::Connection;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -844,7 +846,7 @@ fn stripping_a_snapshot_leaves_no_byte_of_any_literal() {
             .any(|at| at == planted.as_bytes())
     };
     assert!(holds(&db), "the value must be there to strip");
-    devmap_store::seed::strip_staged_literals(&db).unwrap();
+    devmap_store::strip::strip_staged_literals(&db).unwrap();
     assert_absent(&db, planted, "the stripped snapshot");
     assert!(literal_values(&db).is_empty());
     let conn = Connection::open(&db).unwrap();
@@ -872,8 +874,119 @@ fn stripping_refuses_a_literal_relation_it_did_not_empty() {
         )
         .unwrap();
     }
-    let error = devmap_store::seed::strip_staged_literals(&db).unwrap_err();
+    let error = devmap_store::strip::strip_staged_literals(&db).unwrap_err();
     assert!(error.to_string().contains("payload_literals"), "{error:#}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Every table is decided on before it can leave the machine.
+#[test]
+fn stripping_refuses_a_table_nobody_decided_on() {
+    let dir = scratch("strip-undecided");
+    let db = dir.join("store.sqlite");
+    drop(Store::open(&db).unwrap());
+    devmap_store::strip::strip_staged_literals(&db).expect("the schema's own tables are known");
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE added_later (said TEXT)")
+        .unwrap();
+    let error = devmap_store::strip::strip_staged_literals(&db).unwrap_err();
+    assert!(error.to_string().contains("added_later"), "{error:#}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A closed store of two generations that no longer says it was cleaned, with
+/// `LEFTOVER` in it where nothing names it.
+fn store_with_leftovers(db: &Path) {
+    {
+        let store = Store::open(db).unwrap();
+        commit(&store, &extractions(0));
+        commit(&store, &extractions(1));
+    }
+    let conn = Connection::open(db).unwrap();
+    conn.execute("INSERT INTO symbol_texts (text) VALUES (?1)", [LEFTOVER])
+        .unwrap();
+    conn.pragma_update(None, "application_id", 0).unwrap();
+}
+
+const LEFTOVER: &str = "zq9-left-over-5e1c";
+
+/// A new store has nothing older in it. One that may have is cleaned once, and
+/// the bytes go with the rows.
+#[test]
+fn older_text_is_taken_out_once() {
+    let dir = scratch("older-text");
+    let db = dir.join("store.sqlite");
+    assert!(!Store::open(&db).unwrap().may_hold_older_text().unwrap());
+    store_with_leftovers(&db);
+    let store = Store::open(&db).unwrap();
+    assert!(store.may_hold_older_text().unwrap());
+    assert!(store.freelist_needs_vacuum_without_checkpoint().unwrap());
+    let cleaned = store.vacuum_if_needed().unwrap();
+    assert_eq!(cleaned.action, VacuumAction::CleanedOlderText);
+    assert_absent(&db, LEFTOVER, "the cleaned store");
+    assert_eq!(store.generation_count().unwrap(), 1);
+    assert!(!store.may_hold_older_text().unwrap());
+    assert_eq!(
+        store.vacuum_if_needed().unwrap().action,
+        VacuumAction::Declined
+    );
+    // Still a store to write to.
+    commit(&store, &extractions(2));
+    assert!(!store.may_hold_older_text().unwrap());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Without room for the rewrite the build goes on, and the store keeps saying
+/// that it was not cleaned.
+#[test]
+fn a_clean_up_without_room_is_left_for_later_and_said_to_be() {
+    let dir = scratch("older-text-no-room");
+    let db = dir.join("store.sqlite");
+    store_with_leftovers(&db);
+    let store = Store::open(&db).unwrap();
+    let kept = devmap_store::disk_space::with_free_bytes(
+        |_| Some(0),
+        || {
+            assert!(store
+                .take_out_older_text()
+                .unwrap()
+                .unwrap()
+                .contains("free"));
+            store.vacuum_if_needed().unwrap()
+        },
+    );
+    assert_ne!(kept.action, VacuumAction::CleanedOlderText);
+    assert!(store.may_hold_older_text().unwrap());
+    assert_eq!(store.generation_count().unwrap(), 2, "nothing was given up");
+    assert_eq!(store.take_out_older_text().unwrap(), None);
+    assert!(!store.may_hold_older_text().unwrap());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The stamp is about the past. An earlier version that writes to a cleaned
+/// store does not renew it, and what it wrote is found by its number.
+#[test]
+fn a_cleaned_store_an_earlier_version_wrote_to_is_not_clean() {
+    let dir = scratch("older-text-again");
+    let db = dir.join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+    commit(&store, &extractions(0));
+    assert!(!store.may_hold_older_text().unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "UPDATE file_payloads SET analyzer_version = '0.2.5:extract-v148'
+          WHERE payload_id = (SELECT MIN(payload_id) FROM file_payloads)",
+    )
+    .unwrap();
+    assert!(store.may_hold_older_text().unwrap());
+    // It is in the latest generation: only a build can replace it.
+    assert!(store
+        .take_out_older_text()
+        .unwrap()
+        .unwrap()
+        .contains("earlier extractor"));
+    assert!(store.may_hold_older_text().unwrap());
     let _ = fs::remove_dir_all(&dir);
 }
 

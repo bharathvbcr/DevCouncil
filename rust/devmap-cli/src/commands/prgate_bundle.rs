@@ -343,7 +343,13 @@ pub(crate) fn open_breaking_cache_store(
         let cache_dir = common.join("devmap");
         std::fs::create_dir_all(&cache_dir).ok()?;
         let cache_path = cache_dir.join("breaking-cache.sqlite");
-        devmap_store::Store::open(&cache_path).ok()
+        let cache = devmap_store::Store::open(&cache_path).ok()?;
+        // No build ever visits this file, and its rows are not keyed by the
+        // extractor that made them: the clean-up empties it after a change.
+        if cache.may_hold_older_text().ok()? && cache.take_out_older_text().ok()?.is_some() {
+            return None;
+        }
+        Some(cache)
     };
     match read_store {
         ReadStore::Plain(store) => {

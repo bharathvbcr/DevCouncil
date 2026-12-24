@@ -702,6 +702,13 @@ fn render_status_text(payload: &serde_json::Value) -> String {
         lines.push("search_index: damaged".to_string());
     }
 
+    if payload["older_text_pending"].as_bool().unwrap_or(false) {
+        lines.push(
+            "older_text: may still hold text an earlier version stored; run `devmap build`"
+                .to_string(),
+        );
+    }
+
     if let Some(reason) = payload["degraded_reason"]
         .as_str()
         .map(str::trim)
@@ -1035,6 +1042,9 @@ pub(crate) fn store_status_fields_with_options(
         // per call: a reader must not parse prose to learn that `search` will
         // fail.
         "search_index_damaged": status.search_index_damaged,
+        // Whether text an earlier extractor stored, and this one withholds,
+        // may still be in the file. A build takes it out.
+        "older_text_pending": store.may_hold_older_text()?,
         "delta": status.source_delta.as_ref().map(devmap_serve::source_delta_json),
         "quarantined_count": status.quarantined_count,
         // K1(g): naming the stuck paths is what makes a degraded status

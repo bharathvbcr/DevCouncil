@@ -989,6 +989,14 @@ fn publish_base_snapshot_with(source_root: &Path, reuse: bool) -> Result<(PathBu
     let key = {
         let store = Store::open_read_only(&source_db)
             .with_context(|| format!("cannot read donor store {}", source_db.display()))?;
+        if store.may_hold_older_text()? {
+            bail!(
+                "donor store {} may hold text an earlier version stored and this one withholds; \
+                 run `devmap build` in {} first",
+                source_db.display(),
+                source_canon.display()
+            );
+        }
         let generation_id = store.latest_generation_id()?.ok_or_else(|| {
             anyhow::anyhow!(
                 "donor store {} has no indexed generation",
@@ -2055,6 +2063,18 @@ pub fn provision_stacked_worktree_with_gc(
     if let Err(err) = placed {
         return Err(err.context(restack_hint(&lease_path)));
     }
+    // The next sync makes the delta again, from the files. One that another
+    // extractor wrote may hold text this one withholds.
+    let delta_path = stack_delta_path(&wt_canon);
+    if delta_path.exists() {
+        let written_by = DeltaStore::open_existing(delta_path.clone())
+            .ok()
+            .flatten()
+            .and_then(|delta| delta.extraction_schema_version().ok().flatten());
+        if written_by.as_deref() != Some(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION) {
+            discard_staged(&delta_path);
+        }
+    }
     let gc = gc_policy.map(|policy| {
         let policy = GcBasesPolicy {
             protected_key: Some(key.clone()),
@@ -2928,6 +2948,15 @@ fn open_lane_base(wt_canon: &Path, repo_root_override: Option<String>) -> Result
                 )
             })?;
     check_lease_matches_base(&base, &lease, &lease_path, wt_canon)?;
+    // A sealed file cannot be cleaned; the lane needs one made after the donor
+    // was. The old one goes when no lane leases it.
+    if base.may_hold_older_text()? {
+        bail!(
+            "the lane's base snapshot {} was made from an index that may hold text an earlier \
+             version stored and this one withholds; {hint}",
+            base_sqlite_path.display()
+        );
+    }
     Ok(LaneBase {
         lease,
         lease_path,

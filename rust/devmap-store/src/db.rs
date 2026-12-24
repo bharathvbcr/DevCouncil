@@ -13,6 +13,7 @@ use rusqlite::{params_from_iter, Connection, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod breaking_cache;
+mod clean;
 mod delta_reuse;
 #[cfg(feature = "parse")]
 pub(crate) use delta_reuse::{
@@ -3054,6 +3055,9 @@ pub enum VacuumAction {
     /// Whole-file rewrite that also converts a legacy store to incremental
     /// mode, so this is the last time that store pays for one.
     FullConverting,
+    /// Whole-file rewrite that took out what earlier extractors had stored.
+    /// Once per store and withholding rule.
+    CleanedOlderText,
 }
 
 impl std::fmt::Display for VacuumAction {
@@ -3062,6 +3066,7 @@ impl std::fmt::Display for VacuumAction {
             Self::Declined => write!(f, "declined"),
             Self::Incremental { requested } => write!(f, "incremental(<={requested} pages)"),
             Self::FullConverting => write!(f, "full+convert"),
+            Self::CleanedOlderText => write!(f, "full, older text taken out"),
         }
     }
 }

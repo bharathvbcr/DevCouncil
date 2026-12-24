@@ -137,7 +137,7 @@ fn seed_scrubbing_removes_all_docstring_tokens_from_ask_fts() {
         assert_eq!(before.candidates.len(), 1);
     }
 
-    devmap_store::seed::strip_staged_literals(&db).unwrap();
+    devmap_store::strip::strip_staged_literals(&db).unwrap();
 
     // After scrubbing: docstring tokens are gone from ask_fts, while symbol
     // names remain searchable.

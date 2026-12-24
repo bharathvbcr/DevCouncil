@@ -27,7 +27,7 @@ use clap::Subcommand;
 use devmap_extract::paths::{csr_path_for_store, state_dir};
 use devmap_resolve::resolver::{resolution_reuse_dir_name, RESOLUTION_REUSE_EPOCH};
 use devmap_store::seed::{self, SQLITE_SIDECARS};
-use devmap_store::{current_git_head, Store, CURRENT_SCHEMA_VERSION};
+use devmap_store::{current_git_head, strip, Store, CURRENT_SCHEMA_VERSION};
 use sha2::{Digest, Sha256};
 
 use crate::cache_archive::{
@@ -142,8 +142,8 @@ pub(crate) enum CacheAction {
         /// Optional explicit 64-hex repository hash (defaults to SHA-256 of canonical repo root).
         #[arg(long)]
         repo_hash: Option<String>,
-        /// Include indexed string literals (`payload_literals` / `generation_literals`) in the archive.
-        /// By default literals are stripped so possible secrets in source literals are never exported.
+        /// Include what string literals say, and the resolver's caches, in the archive.
+        /// By default both are left out so possible secrets in source literals are never exported.
         #[arg(long, default_value_t = false)]
         include_literals: bool,
         /// Allow writing an unencrypted local-only `.tar.gz` when `DEVMAP_CACHE_ENCRYPTION_KEY` is unset.
@@ -1650,9 +1650,23 @@ fn pack_store_to_file_inner(
         .with_context(|| format!("failed to snapshot store {}", db_path.display()))?;
 
     // Strip indexed string literals by default (C9) so raw source strings /
-    // possible secrets are not exported into remote cache bundles.
+    // possible secrets are not exported into remote cache bundles. What an
+    // earlier extractor stored goes first: it may have kept a literal in a form
+    // the strip cannot tell from a name.
     if !include_literals {
-        seed::strip_staged_literals(&staged_db)?;
+        {
+            let staged = Store::open_existing(&staged_db)?
+                .ok_or_else(|| anyhow!("staged store snapshot vanished"))?;
+            if staged.may_hold_older_text()? {
+                if let Some(why) = staged.take_out_older_text()? {
+                    bail!(
+                        "refusing to pack an index that may hold text an earlier version stored \
+                         and this one withholds ({why}); run `devmap build` and pack again"
+                    );
+                }
+            }
+        }
+        strip::strip_staged_literals(&staged_db)?;
     }
 
     // Validate the snapshot opens cleanly at CURRENT_SCHEMA_VERSION
@@ -1684,9 +1698,12 @@ fn pack_store_to_file_inner(
 
     let max_uncompressed_bytes = resolve_max_uncompressed_bytes()?;
 
-    // Optional resolution-reuse-* cache files in the state dir (regular files only).
+    // Optional resolution-reuse-* cache files in the state dir (regular files
+    // only). They hold what the resolver read, literals included, and are
+    // written again by the first build that wants them.
     let sdir = state_dir(root);
-    if let Ok(read_dir) = std::fs::read_dir(&sdir) {
+    let reuse_parent = include_literals.then(|| std::fs::read_dir(&sdir));
+    if let Some(Ok(read_dir)) = reuse_parent {
         let mut reuse_dirs: Vec<(String, PathBuf)> = Vec::new();
         for entry in read_dir.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -5291,7 +5308,7 @@ mod tests {
             &src_repo,
             &src_db,
             &repo_hash,
-            false,
+            true,
             Some(&enc_key),
             false,
             CacheContainerFormat::Dmc2,
@@ -5601,7 +5618,7 @@ mod tests {
 
         let repo_hash = resolve_repo_hash(&src_repo, None).unwrap();
         let (dmc1, manifest, _digest) =
-            pack_store_to_bytes(&src_repo, &src_db, &repo_hash).unwrap();
+            pack_store_to_bytes_opts(&src_repo, &src_db, &repo_hash, true).unwrap();
 
         assert_eq!(
             manifest.resolution_reuse_epoch.as_deref(),
@@ -5620,6 +5637,12 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.path == format!("{reuse_dir_name}/file_a.json.zst")));
+        // It holds what the resolver read, so an archive without literals has none.
+        let (_, stripped, _) = pack_store_to_bytes(&src_repo, &src_db, &repo_hash).unwrap();
+        assert!(!stripped
+            .entries
+            .iter()
+            .any(|e| e.path.starts_with(&reuse_dir_name)));
         assert!(
             !manifest
                 .entries
@@ -5950,7 +5973,7 @@ mod tests {
 
         let repo_hash = resolve_repo_hash(&src_repo, None).unwrap();
         let (dmc1, manifest, _digest) =
-            pack_store_to_bytes(&src_repo, &src_db, &repo_hash).unwrap();
+            pack_store_to_bytes_opts(&src_repo, &src_db, &repo_hash, true).unwrap();
         assert!(is_dmc1_container(&dmc1));
         assert!(
             dmc1.len() < 16 * 1024 * 1024,

@@ -1208,7 +1208,7 @@ impl Store {
     /// key it by generation: the resolver stamp is read from that generation's
     /// row and the epoch it is compared with is compiled in.
     fn payload_is_current_locked(&self, conn: &rusqlite::Connection) -> Result<bool> {
-        Ok(Self::extraction_is_current_on(conn)?
+        Ok(Self::extraction_is_whole_on(conn)?
             && self.resolver_stamp_on(conn)? == ResolverStamp::Current)
     }
 
@@ -1329,7 +1329,28 @@ impl Store {
         Self::extraction_is_current_on(&conn)
     }
 
+    /// [`Self::extraction_is_whole_on`] for a reader. The rows of a stripped
+    /// store were computed before its documents were, so it is answered from as
+    /// it is.
     fn extraction_is_current_on(conn: &rusqlite::Connection) -> Result<bool> {
+        Self::extraction_has_the_current_identity(conn, |analyzer| {
+            analyzer
+                .strip_suffix(crate::strip::STRIPPED)
+                .unwrap_or(analyzer)
+        })
+    }
+
+    /// Whether every stored document is what this binary extracts from its
+    /// file. Not so for one that was stripped for an archive: a build that
+    /// resolves from it would lose the edges its literals led to.
+    fn extraction_is_whole_on(conn: &rusqlite::Connection) -> Result<bool> {
+        Self::extraction_has_the_current_identity(conn, |analyzer| analyzer)
+    }
+
+    fn extraction_has_the_current_identity(
+        conn: &rusqlite::Connection,
+        identity: fn(&str) -> &str,
+    ) -> Result<bool> {
         let mut stmt = conn.prepare(
             // Three short columns of a row that also holds the file's document:
             // the index answers without reading one page per file.
@@ -1358,7 +1379,7 @@ impl Store {
             // A NULL version predates these columns: unknown identity is not a
             // matching one.
             if grammar.as_deref() != Some(current_grammar.as_str())
-                || analyzer.as_deref() != Some(current_analyzer.as_str())
+                || analyzer.as_deref().map(identity) != Some(current_analyzer.as_str())
             {
                 return Ok(false);
             }
@@ -2941,7 +2962,7 @@ generation {latest}; run `devmap status` to re-verify",
             return Ok(None);
         }
         let conn = lock_conn(&self.conn)?;
-        if !Self::extraction_is_current_on(&conn)? {
+        if !Self::extraction_is_whole_on(&conn)? {
             return Ok(Some(
                 "stored extraction payload is obsolete; rebuild with the current analyzer"
                     .to_string(),

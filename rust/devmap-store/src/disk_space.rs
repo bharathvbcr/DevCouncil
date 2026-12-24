@@ -20,6 +20,12 @@ pub fn upgrade_needs(size: u64) -> u64 {
     size.saturating_add(size.saturating_mul(2).min(RESERVE))
 }
 
+/// Free bytes a rewrite of a `size` byte store asks for: SQLite writes the new
+/// file once beside the old one and once more to the log.
+pub fn rewrite_needs(size: u64) -> u64 {
+    upgrade_needs(size).saturating_add(size)
+}
+
 /// Bytes this process may still write to the filesystem holding `dir`, or
 /// `None` where the filesystem does not say.
 pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
@@ -139,6 +145,8 @@ mod tests {
         assert_eq!(upgrade_needs(1 << 20), 3 << 20);
         assert_eq!(upgrade_needs(10 << 30), 12 << 30);
         assert_eq!(upgrade_needs(u64::MAX), u64::MAX);
+        assert_eq!(rewrite_needs(10 << 30), 22 << 30);
+        assert_eq!(rewrite_needs(u64::MAX), u64::MAX);
     }
 
     #[cfg(any(unix, windows))]

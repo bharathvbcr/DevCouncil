@@ -302,9 +302,12 @@ fn rows<'a>(
 /// that is not a secret path is left untouched: its literals' credential shapes
 /// are redacted when the file is next extracted, and at query time until then.
 pub fn withhold_secret_values_json(path: &str, payload: &mut serde_json::Value) -> bool {
-    if !is_secret_path(path) {
-        return false;
-    }
+    is_secret_path(path) && withhold_values_json(path, payload)
+}
+
+/// [`withhold_secret_values_json`] whatever `path` says: every file is taken
+/// for a secret one, for a copy of the index that is to hold no literals.
+pub fn withhold_values_json(path: &str, payload: &mut serde_json::Value) -> bool {
     let language = payload
         .get("language")
         .and_then(|language| language.as_str())
