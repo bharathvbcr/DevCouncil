@@ -31,6 +31,8 @@ use rusqlite::Connection;
 
 #[path = "support/v27_shape.rs"]
 mod v27_shape;
+#[path = "support/v45_shape.rs"]
+mod v45_shape;
 
 fn tmp_dir(label: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -257,6 +259,7 @@ fn a_v27_store_migrates_with_every_generation_reading_the_same_rows() {
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V39_TO_V38).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V34_TO_V33).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V33_TO_V32).unwrap();
@@ -360,6 +363,7 @@ fn a_migration_that_fails_part_way_leaves_the_v27_store_untouched() {
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V39_TO_V38).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V34_TO_V33).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V33_TO_V32).unwrap();
@@ -1209,7 +1213,7 @@ fn a_reused_payload_missing_its_rows_gets_them_back() {
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch(
-            "DELETE FROM nodes_fts; DELETE FROM payload_nodes; DELETE FROM payload_literals;",
+            "DELETE FROM nodes_fts; DELETE FROM payload_nodes; DELETE FROM literal_rows;",
         )
         .unwrap();
     }

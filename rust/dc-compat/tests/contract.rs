@@ -2,34 +2,38 @@
 //! stale/mixed-schema rejections, neutral temp dir isolation, bounded timeouts,
 //! and embedded manifest parity with compiled crate constants and `v1.json`.
 
+#[cfg(unix)]
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 
-use dc_compat::{
-    manifest_digest, BinaryTarget, CheckRequest, CheckResponse, CompatStatus, ManifestSchemas,
-    EMBEDDED_MANIFEST_JSON, PROTOCOL_VERSION,
-};
+use dc_compat::{manifest_digest, ManifestSchemas, EMBEDDED_MANIFEST_JSON, PROTOCOL_VERSION};
+#[cfg(unix)]
+use dc_compat::{BinaryTarget, CheckRequest, CheckResponse, CompatStatus};
 use serde_json::{json, Value};
 
 fn dc_compat_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_dc-compat"))
 }
 
+/// A companion binary stood in for by a shell script.
+#[cfg(unix)]
 fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     let script = format!("#!/bin/sh\n{body}\n");
     std::fs::write(&path, script).expect("write stub");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod");
-    }
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).expect("chmod");
     path
 }
 
+#[cfg(unix)]
 fn run_cli_check(req: &CheckRequest) -> CheckResponse {
     let mut child = Command::new(dc_compat_bin())
         .arg("check")

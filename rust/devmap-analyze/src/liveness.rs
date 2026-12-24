@@ -2301,7 +2301,7 @@ pub(crate) fn unresolved_namesake_names<R: ResolutionView>(resolution: &R) -> Ha
 /// The one predicate for "this ledger row may be a call to a symbol of its
 /// name", shared by the veto and by the site evidence an unconfirmed row
 /// carries — so the count a reader sees is the count that demoted the row.
-fn is_namesake_veto_row(row: &UnresolvedRef<'_>) -> bool {
+pub(crate) fn is_namesake_veto_row(row: &UnresolvedRef<'_>) -> bool {
     matches!(
         row.kind,
         UnresolvedKind::Call | UnresolvedKind::Reference | UnresolvedKind::Route
@@ -3393,7 +3393,7 @@ fn record_ambiguous(set: &mut HashSet<(String, String)>, file: &str, symbol: &st
 /// none of them (S2). A bare-name site with in-repo namesakes is carried by its
 /// ledger row — `Resolution::AmbiguousGlobal` with the complete candidate list
 /// — and never by edges, so liveness reads the ambiguity from the ledger.
-fn ambiguous_ledger_rows<R: ResolutionView>(
+pub(crate) fn ambiguous_ledger_rows<R: ResolutionView>(
     resolution: &R,
 ) -> impl Iterator<Item = (UnresolvedRef<'_>, &[(String, String)])> {
     resolution.unresolved_iter().filter_map(|row| {

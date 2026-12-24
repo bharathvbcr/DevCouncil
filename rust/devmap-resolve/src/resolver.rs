@@ -1705,7 +1705,7 @@ fn hits_import_binding(
 }
 
 mod contracts;
-pub use contracts::{contract_node_id, CONTRACT_NODE_PREFIX};
+pub use contracts::{contract_node_edges, contract_node_id, CONTRACT_NODE_PREFIX};
 
 mod value_types;
 

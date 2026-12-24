@@ -36,6 +36,36 @@ pub fn contract_node_id(rel_path: &str) -> String {
     format!("{CONTRACT_NODE_PREFIX}{rel_path}")
 }
 
+/// The self-`Defines` edge that stands for the contract node `node_id`.
+fn contract_node_edge(node_id: &str) -> ResolvedEdge {
+    ResolvedEdge::resolved(
+        node_id.to_string(),
+        node_id.to_string(),
+        node_id.to_string(),
+        node_id.to_string(),
+        EdgeKind::Defines,
+        Arc::new(Resolution::Structural {
+            target_symbol: node_id.to_string(),
+            target_file: node_id.to_string(),
+        }),
+        Some("Shared protocol/schema contract boundary node".to_string()),
+    )
+}
+
+/// The boundary node of every contract in `contracts`, as a full resolve
+/// emits them.
+///
+/// Their source is the node itself, not a file, so they are in no file's
+/// share of a resolution: whoever reassembles one from per-file state calls
+/// this to put them back
+/// ([`super::ResolutionEdgesSnapshot::restore_contract_nodes`]).
+pub fn contract_node_edges(contracts: &[devmap_extract::ContractArtifact]) -> Vec<ResolvedEdge> {
+    contracts
+        .iter()
+        .map(|contract| contract_node_edge(&contract_node_id(&contract.path)))
+        .collect()
+}
+
 impl Resolver {
     /// Emit synthetic structural contract nodes and deterministic `DependsOn`
     /// edges from source/test files whose static string literals reference a
@@ -126,20 +156,7 @@ impl<'a> ContractMatcher<'a> {
     }
 
     pub(super) fn emit_synthetic_nodes(&self, edges: &mut Vec<ResolvedEdge>) {
-        for node_id in &self.synthetic_nodes {
-            edges.push(ResolvedEdge::resolved(
-                node_id.clone(),
-                node_id.clone(),
-                node_id.clone(),
-                node_id.clone(),
-                EdgeKind::Defines,
-                Arc::new(Resolution::Structural {
-                    target_symbol: node_id.clone(),
-                    target_file: node_id.clone(),
-                }),
-                Some("Shared protocol/schema contract boundary node".to_string()),
-            ));
-        }
+        edges.extend(self.synthetic_nodes.iter().map(|id| contract_node_edge(id)));
     }
 
     pub(super) fn emit_for_file(&self, ext: &Extraction, edges: &mut Vec<ResolvedEdge>) {
