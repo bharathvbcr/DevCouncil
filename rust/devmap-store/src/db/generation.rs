@@ -1227,7 +1227,11 @@ impl Store {
     /// no external SQLite write has mutated `generations.analysis_json` since the
     /// last verified commit). In-memory stores have no file/WAL watermark to
     /// detect direct SQL mutations and fall back to `generations.analysis_json`.
-    fn analysis_meta_trusted(&self, conn: &rusqlite::Connection, generation: u32) -> Result<bool> {
+    pub(super) fn analysis_meta_trusted(
+        &self,
+        conn: &rusqlite::Connection,
+        generation: u32,
+    ) -> Result<bool> {
         if self.db_path.is_none() {
             return Ok(false);
         }
@@ -3529,7 +3533,7 @@ generation {latest}; run `devmap status` to re-verify",
     ///
     /// Read before the rows a held answer is computed from, so a commit that
     /// lands in between can only make the answer look older than it is.
-    fn connection_stamp(conn: &rusqlite::Connection) -> Result<ConnectionStamp> {
+    pub(super) fn connection_stamp(conn: &rusqlite::Connection) -> Result<ConnectionStamp> {
         Ok(ConnectionStamp {
             data_version: conn.query_row("PRAGMA data_version", [], |row| row.get(0))?,
             changes: conn.total_changes(),

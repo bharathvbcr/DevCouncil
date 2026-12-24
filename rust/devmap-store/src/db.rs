@@ -1555,6 +1555,9 @@ struct GenerationChecks {
     /// Parsed `resolution_rate` from `generations.analysis_json`, populated
     /// during single-pass `status` analysis parsing.
     resolution_rate: Option<Keyed<Option<devmap_analyze::ResolutionRate>>>,
+    /// The analysis document without its two unbounded arrays, as JSON text.
+    /// See `Store::bounded_analysis_in`.
+    bounded_analysis: Option<Keyed<std::sync::Arc<str>>>,
 }
 
 /// Process-local memo of the last [`Store::status`] source check.
@@ -4325,3 +4328,8 @@ mod symbol_identity_tests;
 #[cfg(feature = "parse")]
 #[path = "db/tests/ledger_read_plan_tests.rs"]
 mod ledger_read_plan_tests;
+
+#[cfg(test)]
+#[cfg(feature = "parse")]
+#[path = "db/tests/scoped_read_tests.rs"]
+mod scoped_read_tests;
