@@ -26,9 +26,14 @@ const noFollowFlags = syscall.FILE_FLAG_OPEN_REPARSE_POINT | syscall.O_CLOEXEC
 // Windows directory junctions unresolved in filepath.EvalSymlinks, so callers
 // performing containment or canonicalization checks must use ResolvePath.
 func ResolvePath(path string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return "", err
+	resolved, evalErr := filepath.EvalSymlinks(path)
+	if errors.Is(evalErr, syscall.ENOTDIR) {
+		// EvalSymlinks takes a junction for a file, so a path through one ends
+		// here too. Windows follows it when it opens the path, and the handle
+		// names the real target.
+		resolved = path
+	} else if evalErr != nil {
+		return "", evalErr
 	}
 	name, err := syscall.UTF16PtrFromString(resolved)
 	if err != nil {
@@ -44,6 +49,9 @@ func ResolvePath(path string) (string, error) {
 		0,
 	)
 	if err != nil {
+		if evalErr != nil {
+			return "", evalErr
+		}
 		return "", err
 	}
 	defer syscall.CloseHandle(handle)
