@@ -5587,3 +5587,115 @@ fn an_edit_that_moves_what_another_file_binds_matches_a_cold_build() {
         ],
     );
 }
+
+/// A workspace whose member `pk/a` has its `package.json` behind an ignore
+/// rule: discovery never admits the file, the manifest pass reads it anyway.
+fn write_ignored_member_workspace(root: &std::path::Path, member_manifest: &str) {
+    std::fs::create_dir_all(root.join("pk/a/src")).unwrap();
+    std::fs::create_dir_all(root.join("pk/b/src")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        "{\"name\":\"root\",\"private\":true,\"workspaces\":[\"pk/*\"]}",
+    )
+    .unwrap();
+    std::fs::write(root.join(".gitignore"), "pk/a/package.json\n").unwrap();
+    std::fs::write(root.join("pk/a/package.json"), member_manifest).unwrap();
+    for file in ["i", "j", "sub_i", "sub_j"] {
+        std::fs::write(
+            root.join(format!("pk/a/src/{file}.ts")),
+            "export function fa() { return 1; }\nexport function fs() { return 2; }\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.join("pk/b/package.json"),
+        "{\"name\":\"@x/b\",\"main\":\"src/i.ts\",\"dependencies\":{\"@x/a\":\"*\"}}",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pk/b/src/i.ts"),
+        "import { fa } from \"@x/a\";\nimport { fs } from \"@x/a/sub\";\n\
+         export function fb() { return fa() + fs(); }\n",
+    )
+    .unwrap();
+    if !root.join(".git").exists() {
+        let init = Command::new("git")
+            .args(["init", "-q", "."])
+            .current_dir(root)
+            .output()
+            .expect("git init");
+        assert!(init.status.success(), "git init failed");
+    }
+}
+
+/// No file hash covers a manifest discovery never admits, and the package
+/// fingerprint holds a member's name and directory, not its entry points. An
+/// edit of `main` or of an `exports` target in such a manifest must still stop
+/// the build from answering "unchanged" over edges bound through the old one.
+#[test]
+fn an_edit_of_an_ignored_member_manifest_is_not_an_unchanged_tree() {
+    let manifest = |main: &str, sub: &str| {
+        format!(
+            "{{\"name\":\"@x/a\",\"exports\":{{\".\":\"./src/{main}.ts\",\"./sub\":\"./src/{sub}.ts\"}}}}"
+        )
+    };
+    let calls = |root: &std::path::Path| -> Vec<String> {
+        graph(root)
+            .into_iter()
+            .filter(|row| row.starts_with("pk/b/src/i.ts::fb>") && row.contains(":Calls:"))
+            .collect()
+    };
+    let root = scratch("ignored-member");
+    write_ignored_member_workspace(&root, &manifest("i", "sub_i"));
+    build(&root);
+    let first = calls(&root);
+    assert!(
+        first.iter().any(|row| row.contains(">pk/a/src/i.ts::fa:"))
+            && first
+                .iter()
+                .any(|row| row.contains(">pk/a/src/sub_i.ts::fs:")),
+        "the ignored member's manifest links its entry points: {first:?}"
+    );
+    let again = build_json(&root);
+    assert_eq!(
+        again["unchanged"].as_bool(),
+        Some(true),
+        "an untouched tree with an ignored member is still unchanged: {again}"
+    );
+
+    // The package entry point.
+    std::fs::write(root.join("pk/a/package.json"), manifest("j", "sub_i")).unwrap();
+    let out = build_json(&root);
+    assert_ne!(
+        out["unchanged"].as_bool(),
+        Some(true),
+        "`main` moved: {out}"
+    );
+    let moved = calls(&root);
+    assert!(
+        moved.iter().any(|row| row.contains(">pk/a/src/j.ts::fa:")),
+        "the call follows the new entry point: {moved:?}"
+    );
+    let settled = build_json(&root);
+    assert_eq!(settled["unchanged"].as_bool(), Some(true), "{settled}");
+    assert_matches_cold(&root);
+
+    // An `exports` subpath target.
+    std::fs::write(root.join("pk/a/package.json"), manifest("j", "sub_j")).unwrap();
+    let out = build_json(&root);
+    assert_ne!(
+        out["unchanged"].as_bool(),
+        Some(true),
+        "a subpath moved: {out}"
+    );
+    let moved = calls(&root);
+    assert!(
+        moved
+            .iter()
+            .any(|row| row.contains(">pk/a/src/sub_j.ts::fs:")),
+        "the call follows the new subpath target: {moved:?}"
+    );
+    assert_matches_cold(&root);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

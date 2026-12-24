@@ -1977,6 +1977,9 @@ impl Daemon {
                     devmap_store::DiscoveryInventory {
                         refusals: inventory.into_iter().map(row).collect(),
                         over_limit: carried_over_limit.into_iter().map(row).collect(),
+                        // Read by this pass, never carried: no watcher reports
+                        // a file an ignore rule hides.
+                        unindexed_manifests: devmap_store::unindexed_manifest_inventory(&manifests),
                     },
                     None,
                 )
@@ -2434,6 +2437,7 @@ impl Daemon {
                 // discovery even when it did not re-walk it.
                 discovery_refusals: Some(inventory.refusals),
                 over_limit: Some(inventory.over_limit),
+                unindexed_manifests: Some(inventory.unindexed_manifests),
                 package_manifests: Some(package_manifests),
                 architecture: Some(architecture.clone()),
                 precomputed_intel: Some(precomputed_intel.clone()),
@@ -2988,6 +2992,7 @@ impl Daemon {
                 build_started: Some(build_started),
                 discovery_refusals: Some(inventory.refusals),
                 over_limit: Some(inventory.over_limit),
+                unindexed_manifests: Some(inventory.unindexed_manifests),
                 package_manifests: Some(package_manifests),
                 architecture: Some(architecture.clone()),
                 precomputed_intel: Some(precomputed_intel.clone()),

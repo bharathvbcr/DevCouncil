@@ -317,6 +317,7 @@ fn b3_measure_one_file_edit(n: usize) -> B3WriteSet {
                     repo_root: None,
                     discovery_refusals: None,
                     over_limit: None,
+                    unindexed_manifests: None,
                     package_manifests: None,
                     architecture: Some(devmap_store::derive_generation_architecture(
                         0,
