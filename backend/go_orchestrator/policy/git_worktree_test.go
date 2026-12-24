@@ -412,8 +412,9 @@ func TestParseGitVersionAndRelativePathsSupport(t *testing.T) {
 }
 
 func TestRelocatedLegacyWorktreeRepairsBoundedAndRejectsForgedPointers(t *testing.T) {
-	outer := t.TempDir()
+	outer := longTempDir(t)
 	oldParent := filepath.Join(outer, "old-mount")
+	written := filepath.ToSlash(oldParent) // git writes `/` everywhere
 	newParent := filepath.Join(outer, "new-mount")
 	oldMain := filepath.Join(oldParent, "repo")
 	oldWt := filepath.Join(oldParent, "wt-legacy")
@@ -449,8 +450,8 @@ func TestRelocatedLegacyWorktreeRepairsBoundedAndRejectsForgedPointers(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(beforeDotGit), oldParent) {
-		t.Fatalf("expected legacy absolute gitdir pointer containing %q, got %q", oldParent, string(beforeDotGit))
+	if !strings.Contains(string(beforeDotGit), written) {
+		t.Fatalf("expected legacy absolute gitdir pointer containing %q, got %q", written, string(beforeDotGit))
 	}
 
 	// Relocate entire parent directory to a new mount path.
@@ -498,7 +499,7 @@ func TestRelocatedLegacyWorktreeRepairsBoundedAndRejectsForgedPointers(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(afterDotGit), oldParent) {
+	if strings.Contains(string(afterDotGit), written) {
 		t.Fatalf("expected stale pointer to be repaired, still got %q", string(afterDotGit))
 	}
 	if gitSupportsRelativeWorktreePaths() {

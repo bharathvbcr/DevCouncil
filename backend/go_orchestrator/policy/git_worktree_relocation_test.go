@@ -20,8 +20,19 @@ func runPolicyTestGit(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// longTempDir is t.TempDir() as git writes it: Windows may hand out its short
+// name (`RUNNER~1`).
+func longTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func TestSameRegisteredWorktreeRepairsRelocatedLegacyWorktree(t *testing.T) {
-	tmp := t.TempDir()
+	tmp := longTempDir(t)
 	volA := filepath.Join(tmp, "vol-a")
 	volB := filepath.Join(tmp, "vol-b")
 	repoA := filepath.Join(volA, "repo")
@@ -53,7 +64,7 @@ func TestSameRegisteredWorktreeRepairsRelocatedLegacyWorktree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(rawBefore), volA) {
+	if !strings.Contains(string(rawBefore), filepath.ToSlash(volA)) { // git writes `/` everywhere
 		t.Fatalf("expected stale absolute gitdir pointing to %s, got %q", volA, string(rawBefore))
 	}
 
