@@ -7,8 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -1241,13 +1243,74 @@ func hasBunTestPassSummary(text string) bool {
 	return false
 }
 
-// isPassingTestLine reports whether a trimmed runner line is the report of one
+// hasPassMark reports whether a trimmed runner line starts with the mark of one
 // passed test, whose title is free text: "(pass) retries after 2 fail attempts"
-// is not a failure count. The list is closed on purpose. Every line it matches
-// is hidden from the failed-count checks, so looser starts such as "ok " or
-// "PASS " stay out.
-func isPassingTestLine(t string) bool {
+// is not a failure count.
+func hasPassMark(t string) bool {
 	return strings.HasPrefix(t, "(pass) ") || strings.HasPrefix(t, "✓ ") || strings.HasPrefix(t, "✔ ")
+}
+
+var failedCountRe = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?:^|[ \t,;()=])([0-9]+)[ \t,;()=]+(fail|failed|failing)(?:$|[ \t,;()=])`)
+})
+
+// failedCount returns the N of the "N fail", "N failed" and "N failing" counts
+// on a trimmed runner line. Behind a pass mark, a count inside a sentence, with
+// a word on both sides of it, belongs to the test's title ("✓ reports 2 failed
+// uploads"), unless the line counts passed tests as well. Any other count there
+// is a failure like on a line with no mark, so a title that ends in one
+// ("✓ retries after 2 failed") is refused rather than trusted.
+func failedCount(t string) int {
+	total := positiveCountBeforeWord(t, "fail") + positiveCountBeforeWord(t, "failed") + positiveCountBeforeWord(t, "failing")
+	if total == 0 || !hasPassMark(t) ||
+		positiveCountBeforeWord(t, "pass")+positiveCountBeforeWord(t, "passed")+positiveCountBeforeWord(t, "passing") > 0 {
+		return total
+	}
+	total = 0
+	for pos := 0; pos < len(t); {
+		m := failedCountRe().FindStringSubmatchIndex(t[pos:])
+		if m == nil {
+			break
+		}
+		before, n := t[:pos+m[2]], t[pos+m[2]:pos+m[3]]
+		pos += m[5]
+		prev, _ := utf8.DecodeLastRuneInString(strings.TrimRight(before, " \t"))
+		after := strings.TrimLeft(t[pos:], " \t")
+		next, _ := utf8.DecodeRuneInString(after)
+		if unicode.IsLetter(prev) && unicode.IsLetter(next) && !endsFailedCount(strings.Fields(after)) {
+			continue
+		}
+		if count, ok := parseNonNegInt(n); ok {
+			total += count
+		}
+	}
+	return total
+}
+
+// endsFailedCount reports whether the words right after "N failed" read as part
+// of a total ("1 failed in 3s", "1 failed tests") and not of a sentence.
+func endsFailedCount(after []string) bool {
+	if isNextCount(after) {
+		return true
+	}
+	switch strings.ToLower(strings.TrimRight(after[0], ",:;.")) {
+	case "in", "of", "out", "and", "overall", "altogether", "test", "suite", "suites", "file", "files", "spec", "specs":
+		return true
+	}
+	return false
+}
+
+// isNextCount reports whether the words after a failure count go on with
+// another count: "pass 3", "error 0", "error=0", or the total in "1 of 2".
+func isNextCount(after []string) bool {
+	if isCountLabel(after[0]) || strings.ContainsAny(after[0], "=:") {
+		return true
+	}
+	if len(after) < 2 {
+		return false
+	}
+	_, ok := parseNonNegInt(strings.TrimRight(after[1], ",;)"))
+	return ok
 }
 
 // failCountLine returns the N of the "fail N" counts on a runner line: "ℹ fail N"
@@ -1256,7 +1319,8 @@ func isPassingTestLine(t string) bool {
 // "web | "). hasGenericJSTestPassSummary takes "pass N" at any position, so
 // the only "fail N" ignored here is one inside a sentence, with a word on both
 // sides of it: "simulating fail 3 of the retry loop". A second count after it
-// ("Summary fail 1 pass 3") makes it a total again.
+// ("Summary fail 1 pass 3", "web fail 1 of 2") makes it a total again, and so do
+// the words failedCount knows ("Tests fail 2 in 3s"), except a lone "of".
 func failCountLine(t string) int {
 	const form = "fail "
 	total := 0
@@ -1279,7 +1343,7 @@ func failCountLine(t string) int {
 			prev, _ := utf8.DecodeLastRuneInString(before)
 			next, _ := utf8.DecodeRuneInString(fields[1])
 			// Unicode classes the marker "ℹ" as a letter.
-			if unicode.IsLetter(prev) && prev != 'ℹ' && unicode.IsLetter(next) && !isCountLabel(fields[1]) {
+			if unicode.IsLetter(prev) && prev != 'ℹ' && unicode.IsLetter(next) && !isNextCount(fields[1:]) && (fields[1] == "of" || !endsFailedCount(fields[1:])) {
 				continue
 			}
 		}
@@ -1299,10 +1363,7 @@ func isCountLabel(word string) bool {
 func hasBunTestFailSummary(text string) bool {
 	for _, line := range strings.Split(text, "\n") {
 		t := strings.TrimSpace(line)
-		if isPassingTestLine(t) {
-			continue
-		}
-		if positiveCountBeforeWord(t, "fail") > 0 || positiveCountBeforeWord(t, "failed") > 0 {
+		if failedCount(t) > 0 {
 			return true
 		}
 	}
@@ -1331,12 +1392,6 @@ func hasGenericJSTestFailSummary(text string) bool {
 	}
 	for _, line := range strings.Split(text, "\n") {
 		t := strings.TrimSpace(line)
-		if isPassingTestLine(t) {
-			continue
-		}
-		if positiveCountBeforeWord(t, "failed") > 0 || positiveCountBeforeWord(t, "failing") > 0 || positiveCountBeforeWord(t, "fail") > 0 {
-			return true
-		}
 		if failCountLine(t) > 0 {
 			return true
 		}

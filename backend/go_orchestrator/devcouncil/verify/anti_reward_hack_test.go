@@ -504,6 +504,48 @@ func TestInspectTestRunnerOutcomeRejectsMixedPassAndFailMarkers(t *testing.T) {
 			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "✗ 1 pass\n✗ 1 fail\n", OutputCaptured: true},
 		},
 	}
+	for _, line := range []string{"web fail 1 of 2", "Summary fail 1 error 0", "Summary fail 1 error=0", "✓ web fail 1 of 2", "Tests fail 2 in 3s"} {
+		mixedCases = append(mixedCases, struct {
+			name string
+			cmd  string
+			out  verify.CommandOutcome
+		}{
+			name: "npm test " + line,
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: line + "\nweb pass 1\n", OutputCaptured: true},
+		})
+	}
+	// A pass mark in front of a line does not hide the failures it reports.
+	for _, mark := range []string{"✓ ", "✔ ", "(pass) "} {
+		for _, summary := range []string{
+			"1 passed, 1 failed", "1 failed", "1 failed, 1 passed (12ms)", "1 pass 1 fail", "1 pass | 1 fail |",
+			"1 failed tests", "suite done: 1 failed", "Tests 1 failed in 3s", "finished with 1 failed of 2",
+			"suite ran 1 passed and 1 failed overall", "suite 1 failed overall", "suite 1 failed error 0", "suite 1 failed error=0",
+		} {
+			for _, cmd := range []string{"bun test", "npm test"} {
+				mixedCases = append(mixedCases, struct {
+					name string
+					cmd  string
+					out  verify.CommandOutcome
+				}{
+					name: cmd + " " + mark + summary,
+					cmd:  cmd,
+					out:  verify.CommandOutcome{ExitCode: 0, Stdout: mark + summary + "\n 1 pass\n 1 passed\n", OutputCaptured: true},
+				})
+			}
+		}
+		for _, summary := range []string{"1 passing, 1 failing", "pass 1 fail 1", "fail 1"} {
+			mixedCases = append(mixedCases, struct {
+				name string
+				cmd  string
+				out  verify.CommandOutcome
+			}{
+				name: "npm test " + mark + summary,
+				cmd:  "npm test",
+				out:  verify.CommandOutcome{ExitCode: 0, Stdout: mark + summary + "\n 1 passed\n", OutputCaptured: true},
+			})
+		}
+	}
 
 	for _, tc := range mixedCases {
 		t.Run(tc.name, func(t *testing.T) {
