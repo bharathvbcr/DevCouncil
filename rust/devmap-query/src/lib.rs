@@ -13,6 +13,7 @@ pub mod access_report;
 pub mod api_routes;
 pub mod arch_check;
 pub mod architecture;
+mod artifact_load;
 pub mod artifacts;
 pub mod ast;
 pub mod block_layout;
