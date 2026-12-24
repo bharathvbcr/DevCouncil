@@ -98,11 +98,18 @@ fn kind_of(list: &str, field: &str) -> Text {
         ("engine" | "parse_outcome" | "diagnostics", _) => Text::Path,
         ("js_objects", _) => Text::Path,
         ("structural_shapes", field) if field != "return_type" => Text::Path,
-        (
-            _,
-            "raw_import" | "module_specifier" | "path_pattern" | "asset_path" | "target_symbol",
-        ) => Text::Path,
-        (_, "name" | "qualified_name" | "callee_name") | ("wiring", "details") => Text::Name,
+        (_, "raw_import" | "module_specifier" | "path_pattern" | "asset_path") => Text::Path,
+        ("wiring", "details") => Text::Name,
+        // A symbol's name is written in many fields and joined on across them,
+        // so all of them follow one rule.
+        (_, "symbol" | "scope" | "scope_locals" | "owner") => Text::Name,
+        (_, field)
+            if ["name", "names", "_symbol"]
+                .iter()
+                .any(|end| field.ends_with(end)) =>
+        {
+            Text::Name
+        }
         _ => Text::Source,
     }
 }
@@ -111,12 +118,20 @@ fn kind_of(list: &str, field: &str) -> Text {
 /// the language its expressions are written in.
 struct Rule<'a> {
     secret: bool,
+    path: &'a str,
     language: &'a str,
 }
 
 impl Rule<'_> {
     /// What is kept of `text`, or `None` for all of it.
     fn kept(&self, kind: Text, text: &str) -> Option<String> {
+        // A qualified name starts with the file's path, which can hold a quote.
+        if let (Text::Name, Some(name)) = (&kind, text.strip_prefix(self.path)) {
+            if !name.is_empty() && !self.path.is_empty() {
+                let kept = self.kept(Text::Name, name)?;
+                return Some(format!("{}{kept}", self.path));
+            }
+        }
         let kind = match kind {
             Text::Name if text.contains(['(', '[']) && text.contains(['"', '\'', '`']) => {
                 Text::Source
@@ -167,6 +182,18 @@ impl Rule<'_> {
     /// also loses its docstrings, which are its own prose.
     fn extraction(&self, payload: &mut serde_json::Value) -> bool {
         let mut changed = false;
+        // A decorator's line is source text whether or not it quotes something.
+        for note in rows(payload, "wiring") {
+            if note.get("kind").and_then(|kind| kind.as_str()) != Some("FrameworkDecorator") {
+                continue;
+            }
+            if let Some(serde_json::Value::String(line)) = note.get_mut("details") {
+                if let Some(kept) = self.kept(Text::Source, line) {
+                    *line = kept;
+                    changed = true;
+                }
+            }
+        }
         if let Some(references) = payload.get_mut("references").and_then(|v| v.as_array_mut()) {
             let before = references.len();
             references.retain(|reference| {
@@ -235,14 +262,22 @@ pub fn withhold_secret_values(extraction: &mut Extraction, source: Option<&str>)
     }
     // The file's own text, which no durable copy keeps.
     let source_code = extraction.source_code.take();
-    let language = extraction.language.clone();
+    let (path, language) = (extraction.file_path.clone(), extraction.language.clone());
     let rule = Rule {
         secret,
+        path: &path,
         language: &language,
     };
     let mut stored = serde_json::to_value(&*extraction).expect("an extraction is stored as JSON");
     if rule.extraction(&mut stored) {
-        *extraction = serde_json::from_value(stored).expect("an extraction is read back from JSON");
+        let before = std::mem::replace(
+            extraction,
+            serde_json::from_value(stored).expect("an extraction is read back from JSON"),
+        );
+        // The one field that is only kept in memory. No symbol is dropped.
+        for (symbol, before) in extraction.symbols.iter_mut().zip(before.symbols) {
+            symbol.declaration_hash = before.declaration_hash;
+        }
     }
     extraction.source_code = source_code;
 }
@@ -277,6 +312,7 @@ pub fn withhold_secret_values_json(path: &str, payload: &mut serde_json::Value) 
         .to_string();
     Rule {
         secret: true,
+        path,
         language: &language,
     }
     .extraction(payload)
@@ -529,6 +565,8 @@ pub fn show() {
         ("ts", "function f(/* ~ */ x: number, // ~\n y: string) { open(/* ~ */ x).run(); }"),
         ("py", "def f(x,  # ~\n      y):\n    return open(x,  # ~\n      y).run()\n"),
         ("rs", "fn f(x: u8 /* ~ */) { open(x /* ~ */).run(); }"),
+        ("ts", "class K { @dec() [open('~').id]() { this.x(); } }"),
+        ("py", "@app.get(x)  # ~\ndef f():\n    return g()\n"),
         ("nix", "{ f }: (f ''~'').y z\n"),
         ("mk", "deploy: TOKEN = ~\n\techo ~\n"),
         ("hs", "f = open \"~\" 1 -- ~\n"),
@@ -573,6 +611,50 @@ pub fn show() {
             }
         }
         assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+
+    /// A symbol is named alike in every field that names it, whatever its name or
+    /// its file's path is made of, so a caller still finds its symbol.
+    #[test]
+    fn a_symbol_keeps_one_name_in_every_field() {
+        let mut checked = 0;
+        for (extension, written) in WRITTEN {
+            let source = written.replace('~', PLANTED[0]);
+            for directory in ["secrets/it's (a) \"b", "secrets/a b", "src/it's"] {
+                let path = format!("{directory}/a.{extension}");
+                let limit = std::time::Duration::from_secs(30);
+                let raw = crate::extract_file_unfiltered(&path, &source, limit);
+                let kept = crate::extract_file(&path, &source);
+                let known = |extraction: &Extraction, name: &str| {
+                    extraction.symbols.iter().any(|s| s.qualified_name == name)
+                };
+                let callers = raw.calls.iter().zip(&kept.calls);
+                let callers = callers.map(|(a, b)| (&a.caller_symbol, &b.caller_symbol));
+                let parents = raw.symbols.iter().zip(&kept.symbols);
+                for (a, b) in
+                    callers.chain(parents.map(|(a, b)| (&a.parent_symbol, &b.parent_symbol)))
+                {
+                    if let (Some(a), Some(b)) = (a, b) {
+                        assert_eq!(known(&raw, a), known(&kept, b), "{path}: {a} => {b}");
+                        checked += usize::from(known(&raw, a));
+                    }
+                }
+                for (a, b) in raw.wiring.iter().zip(&kept.wiring) {
+                    let (a, b) = (&a.target_symbol, &b.target_symbol);
+                    assert_eq!(known(&raw, a), known(&kept, b), "{path}: {a} => {b}");
+                }
+                let hashes = |extraction: &Extraction| -> Vec<_> {
+                    extraction
+                        .symbols
+                        .iter()
+                        .map(|s| s.declaration_hash)
+                        .collect()
+                };
+                assert_eq!(hashes(&raw), hashes(&kept), "{path}");
+                assert_eq!(raw.symbols.len(), kept.symbols.len());
+            }
+        }
+        assert!(checked > 100, "{checked}");
     }
 
     /// The key of an object names its member, in a secret file too, but a key
