@@ -1744,23 +1744,8 @@ impl Store {
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
-    pub(super) fn edges_for_file_in(
-        snapshot: &Connection,
-        gen: u32,
-        path: &str,
-        min_confidence: f32,
-        side: EdgeSide,
-    ) -> Result<Vec<StoredEdge>> {
-        let Some(file_id) = snapshot
-            .query_row(
-                "SELECT id FROM paths WHERE path = ?1",
-                params![path],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-        else {
-            return Ok(Vec::new());
-        };
+    /// [`Self::edges_for_file_in`]'s statement: generation, file id, floor.
+    pub(super) fn edges_for_file_sql(side: EdgeSide) -> String {
         // One indexed column per arm. `source = ? OR target = ?` is one
         // statement SQLite answers by walking every edge of the generation
         // through the paths join. The second arm leaves out the edges the first
@@ -1778,7 +1763,7 @@ impl Store {
                  WHERE generation_id = ?1 AND target_file_id = ?2 AND source_file_id <> ?2"
             }
         };
-        let mut stmt = snapshot.prepare(&format!(
+        format!(
             "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
                     e.edge_kind, e.confidence, e.resolution
              FROM ({arms}) e
@@ -1787,7 +1772,27 @@ impl Store {
              WHERE CAST(ROUND(e.confidence * 1000) AS INTEGER) >= CAST(ROUND(?3 * 1000) AS INTEGER)
              ORDER BY e.confidence DESC, sp.path, tp.path,
                       e.source_symbol, e.target_symbol, e.edge_kind, e.ordinal"
-        ))?;
+        )
+    }
+
+    pub(super) fn edges_for_file_in(
+        snapshot: &Connection,
+        gen: u32,
+        path: &str,
+        min_confidence: f32,
+        side: EdgeSide,
+    ) -> Result<Vec<StoredEdge>> {
+        let Some(file_id) = snapshot
+            .query_row(
+                "SELECT id FROM paths WHERE path = ?1",
+                params![path],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = snapshot.prepare(&Self::edges_for_file_sql(side))?;
         let rows = stmt.query_map(params![gen, file_id, min_confidence], |row| {
             Ok(StoredEdge {
                 source_file: row.get(0)?,

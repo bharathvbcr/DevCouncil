@@ -107,6 +107,40 @@ fn one_files_edges_are_the_edges_with_an_endpoint_in_it() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Either side of one file is a lookup, never a walk of the generation's edges.
+#[test]
+fn one_files_edges_are_looked_up_by_each_endpoint() {
+    let (store, _, latest, dir) = two_generations("plan");
+    let conn = lock_conn(&store.conn).unwrap();
+    for (side, lookups) in [(EdgeSide::Outbound, 1), (EdgeSide::Either, 2)] {
+        let plan: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                Store::edges_for_file_sql(side)
+            ))
+            .unwrap()
+            .query_map(params![latest, 1, 0.0], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap();
+        let by_file = plan
+            .iter()
+            .filter(|step| {
+                step.starts_with("SEARCH")
+                    && (step.contains("(source_file_id=?") || step.contains("(target_file_id=?"))
+            })
+            .count();
+        assert_eq!(by_file, lookups, "{side:?}: {plan:#?}");
+        assert!(
+            !plan.iter().any(|step| step.starts_with("SCAN f")),
+            "{side:?}: {plan:#?}"
+        );
+    }
+    drop(conn);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn the_bounded_analysis_is_what_sqlite_leaves_of_the_document() {
     let (store, _, latest, dir) = two_generations("analysis");

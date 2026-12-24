@@ -1132,6 +1132,65 @@ mod tests {
     /// so every caller past `BLAST_LAYER_NODE_SAMPLE = 50` (including paths
     /// starting with `src/` and `zapcore/`) is returned with
     /// `WalkCompleteness::Complete`.
+    /// A graph over a plain store reads the files it is asked about, and each
+    /// holds what a read of the whole generation puts in it.
+    #[test]
+    fn a_files_symbols_are_read_when_it_is_asked_for_and_are_all_of_them() {
+        use dc_regress::CodeGraph;
+        let extractions = vec![
+            devmap_extract::extract_file(
+                "src/a.py",
+                "def one():\n    return two()\n\nclass Box:\n    def two(self):\n        return 1\n",
+            ),
+            devmap_extract::extract_file("src/b.py", "def three():\n    return 3\n"),
+        ];
+        let save = |store: &devmap_store::Store, files: &[devmap_extract::Extraction]| {
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(files);
+            let resolution = resolver.resolve_all(files).unwrap();
+            let analysis = devmap_analyze::analyze(files, &resolution);
+            store
+                .save_generation(files, &resolution, &analysis)
+                .unwrap()
+        };
+        let store = devmap_store::Store::open_in_memory().unwrap();
+        save(&store, &extractions);
+        let whole = super::FileTable::of(store.all_symbols().unwrap());
+
+        let graph = super::StoreGraph::new(&store, std::path::Path::new(".")).unwrap();
+        let read = || match &graph.symbols {
+            super::SymbolSource::Pinned { files, .. } => {
+                let mut names: Vec<String> = files.lock().unwrap().keys().cloned().collect();
+                names.sort();
+                names
+            }
+            super::SymbolSource::Read(_) => panic!("a plain store is read a file at a time"),
+        };
+        assert!(read().is_empty());
+        assert_eq!(graph.symbols_in("src/a.py").0, whole.by_file["src/a.py"]);
+        assert_eq!(graph.symbols_in("src/a.py").0.len(), 3);
+        assert_eq!(read(), ["src/a.py"]);
+        assert!(graph.is_known_symbol("src/b.py"));
+        assert!(graph.is_known_symbol("src/b.py::three"));
+        assert!(!graph.is_known_symbol("src/b.py::four"));
+        assert!(graph.symbols_in("src/absent.py").0.is_empty());
+
+        // The generation goes away under a graph: a file read before still
+        // answers, one that was not says why instead of "declares nothing".
+        let graph = super::StoreGraph::new(&store, std::path::Path::new(".")).unwrap();
+        graph.symbols_in("src/a.py");
+        save(&store, &extractions[..1]);
+        save(&store, &extractions[..1]);
+        store.prune_generations_except_latest(1).unwrap();
+        assert_eq!(graph.symbols_in("src/a.py").0.len(), 3);
+        let (symbols, basis) = graph.symbols_in("src/b.py");
+        assert!(symbols.is_empty());
+        assert!(
+            matches!(&basis, dc_regress::BlobIdentity::Unreadable { reason } if reason.contains("was pruned")),
+            "{basis:?}"
+        );
+    }
+
     #[test]
     fn impacted_returns_all_callers_past_50_per_band_with_complete_walk() {
         let seed = "core/hub.rs::hub";
