@@ -479,6 +479,58 @@ fn stored_edges_that_disagree_with_a_fresh_resolution_are_replaced_not_carried()
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+/// Two calls swap receivers and every unresolved name stays. `ext` is an import,
+/// so `ext.gone()` is known to mean something else; `thing` is anything, so
+/// `thing.gone()` may be the `gone` nothing else calls, which is then no longer
+/// confidently dead. The file declaring it is not edited and no edge reaches it.
+#[test]
+fn a_dead_verdict_follows_the_receiver_of_an_unbound_call_elsewhere() {
+    let root = scratch("dead-verdict-receiver");
+    let cold_root = scratch("dead-verdict-receiver-cold");
+    write_independent_tree(&root);
+    std::fs::create_dir_all(root.join("web")).unwrap();
+    let app = |first: &str, second: &str| {
+        format!(
+            "import * as ext from 'ext';\n\nexport function run(thing) {{\n  {first}.other();\n  {second}.gone();\n}}\n"
+        )
+    };
+    std::fs::write(
+        root.join("web/lib.ts"),
+        "export const kept = 1;\n\nfunction gone() {\n  return kept;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("web/app.ts"), app("thing", "ext")).unwrap();
+    build(&root);
+
+    let verdict = |rows: &[String]| {
+        rows.iter()
+            .find(|row| row.starts_with("web/lib.ts::gone "))
+            .unwrap_or_else(|| panic!("no dead row for gone: {rows:?}"))
+            .clone()
+    };
+    let confident = verdict(&dead(&root));
+    assert!(confident.contains(" 0.900 "), "{confident}");
+
+    for (what, first, second, still) in [
+        ("a call that may be it appears", "ext", "thing", false),
+        ("and goes away again", "thing", "ext", true),
+    ] {
+        std::fs::write(root.join("web/app.ts"), app(first, second)).unwrap();
+        let out = build_json(&root);
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(true),
+            "{what}: {out}"
+        );
+        let cold = cold_generation(&root, &cold_root).2;
+        assert_eq!(verdict(&cold) == confident, still, "{what}: {cold:?}");
+        assert_eq!(dead(&root), cold, "{what}");
+    }
+
+    let _ = std::fs::remove_dir_all(&cold_root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// What decides a dead verdict can sit in a file other than the one declaring
 /// the symbol, and move with no edge, no unresolved reference and no declaration.
 ///
