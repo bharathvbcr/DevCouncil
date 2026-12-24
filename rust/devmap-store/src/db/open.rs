@@ -1,6 +1,6 @@
 use super::{
-    refusal, sidecar_links, GenerationChecks, LazyWalk, ReaderMemory, SidecarLinks, Store,
-    WriterLock, WriterLockWait,
+    integrity::FtsVouch, refusal, sidecar_links, GenerationChecks, LazyWalk, ReaderMemory,
+    SidecarLinks, Store, WriterLock, WriterLockWait,
 };
 use crate::schema::CURRENT_SCHEMA_VERSION;
 use rusqlite::{Connection, Result, TransactionBehavior};
@@ -389,6 +389,7 @@ impl Store {
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
             fts_deep_check_calls: std::sync::atomic::AtomicU64::new(0),
+            fts_vouch: Mutex::new(FtsVouch::Unasked),
             store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
@@ -635,7 +636,7 @@ impl Store {
             Self::validate_schema(&conn)?;
             None
         };
-        Ok(Self {
+        let store = Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
             summary_snapshot: Mutex::new(None),
@@ -658,13 +659,25 @@ impl Store {
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
             fts_deep_check_calls: std::sync::atomic::AtomicU64::new(0),
+            fts_vouch: Mutex::new(FtsVouch::Unasked),
             store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
             scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
-        })
+        };
+        if !read_only && stamped != 0 && stamped != CURRENT_SCHEMA_VERSION {
+            // The migration has committed. A check that could not run leaves the
+            // index unvouched for, which the next reader or build looks into.
+            if let Err(error) = store.vouch_for_a_migrated_index() {
+                store.withhold_fts_vouch();
+                eprintln!(
+                    "devmap-store: could not check the search index after migrating: {error}"
+                );
+            }
+        }
+        Ok(store)
     }
 
     /// Take the store's writer lock for the creation of a store that does not
@@ -1583,6 +1596,7 @@ impl Store {
             repo_root_override,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
             fts_deep_check_calls: std::sync::atomic::AtomicU64::new(0),
+            fts_vouch: Mutex::new(FtsVouch::Unasked),
             store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
@@ -1620,6 +1634,7 @@ impl Store {
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
             fts_deep_check_calls: std::sync::atomic::AtomicU64::new(0),
+            fts_vouch: Mutex::new(FtsVouch::Unasked),
             store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),

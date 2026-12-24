@@ -401,6 +401,7 @@ fn warm_build_and_daemon_clean_contaminated_testdata_packages_via_fingerprint() 
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
 fn git(repo: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")

@@ -235,6 +235,12 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                  install a matching or newer devmap binary",
                 devmap_store::CURRENT_SCHEMA_VERSION
             )
+        } else if devmap_store::SKIPPED_SCHEMA_VERSIONS.contains(&version) {
+            format!(
+                "store schema is {version}, this binary speaks {}. {}",
+                devmap_store::CURRENT_SCHEMA_VERSION,
+                devmap_store::RecoveryAction::replace_unreleased_store(version).summary
+            )
         } else if migratable {
             format!(
                 "store schema is {version}, this binary speaks {}; \
