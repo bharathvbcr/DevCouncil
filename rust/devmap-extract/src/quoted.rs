@@ -276,7 +276,8 @@ fn is_plain_quote(language: &str, bytes: &[u8], at: usize) -> bool {
 /// One string literal.
 struct Literal {
     inside: Range<usize>,
-    /// Where the text goes on after it, or `None` if it is never closed.
+    /// Where the text goes on after it, or `None` if it is never closed. The end
+    /// of the text for one whose own end can't be told.
     next: Option<usize>,
     /// Whether its end is certain.
     sure: bool,
@@ -366,7 +367,7 @@ fn here_document(bytes: &[u8], at: usize) -> Option<Literal> {
     let starts = |b: &u8| b.is_ascii_alphabetic() || b"<~-_\"'`".contains(b);
     (bytes[at..].starts_with(b"<<") && bytes.get(at + 2).is_some_and(starts)).then(|| Literal {
         inside: at + 2..bytes.len(),
-        next: None,
+        next: Some(bytes.len()),
         sure: false,
     })
 }
@@ -384,9 +385,12 @@ fn comment(language: &str, bytes: &[u8], at: usize) -> Option<Literal> {
     let sign = sign
         .iter()
         .find(|s| bytes[at..].starts_with(s.as_bytes()))?;
+    let inside = at + sign.len()..bytes.len();
+    // A block comment that is not closed was cut.
+    let closed = *sign != "/*" || bytes[inside.clone()].windows(2).any(|two| two == b"*/");
     Some(Literal {
-        inside: at + sign.len()..bytes.len(),
-        next: None,
+        next: closed.then_some(inside.end),
+        inside,
         sure: false,
     })
 }
@@ -416,7 +420,7 @@ fn percent_literal(text: &str, end: usize, at: usize) -> Option<Literal> {
     let open = *bytes.get(at + 1 + letter)?;
     (open.is_ascii_punctuation() && open != b'_').then(|| Literal {
         inside: at + 2 + letter..end,
-        next: None,
+        next: Some(end),
         sure: false,
     })
 }
@@ -544,6 +548,25 @@ mod tests {
         for text in ["\"=,;{\".contains(x)", "f(\"a\\\"b\").x"] {
             assert_eq!(redact_string_contents("rust", text), text);
         }
+        // A comment, a here-document and a shift hide the end of nothing.
+        for (language, text) in [
+            ("rust", "use a::{ // why\n b}"),
+            ("java", "foo(/* x */ y).z"),
+            ("typescript", "import(/* x */ \"./a\")"),
+            ("python", "f(a, # why\n b).c"),
+            ("ruby", "(list <<item).size"),
+            ("ruby", "f(%w[a b]).size"),
+            ("php", "open(<<<EOT\na\nEOT)->run()"),
+        ] {
+            assert_eq!(redact_string_contents(language, text), text);
+            let cut = format!("{text}\u{2026}");
+            let kept = redact_string_contents(language, &cut);
+            assert!(kept.ends_with(WITHHELD_CUT_LITERAL), "{language}: {kept}");
+        }
+        assert_eq!(
+            redact_string_contents("java", "foo(/* x"),
+            format!("foo(/*{WITHHELD_CUT_LITERAL}")
+        );
         // Not certain, and cut before a method was put after it.
         let cut = format!("f(\"{{\", \"{}\u{2026}.run", &key[..12]);
         assert!(!redact_string_contents("java", &cut).contains(&key[..12]));

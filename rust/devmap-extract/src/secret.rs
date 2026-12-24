@@ -797,7 +797,9 @@ pub fn show() {
         ),
         ("rb", "require 'a' # ~\nrequire_relative('b') if ENV['~']\n"),
         ("php", "<?php use A\\B /* ~ */; require 'c.php' . '~';\n"),
+        ("js", "import(/* ~ */ \"./a\");\nrequire(//~\n './b');\n"),
         ("java", "import /* ~ */ a.B;\nclass C {}\n"),
+        ("java", "import static /* ~ */ a.B.c;\nclass C {}\n"),
         ("kt", "import a.b /* ~ */ as c\nclass C\n"),
         ("scala", "import a.b /* ~ */\nclass C\n"),
         ("swift", "import /* ~ */ Db\n"),
@@ -894,6 +896,38 @@ pub fn show() {
         let kept = crate::extract_file("secrets/a.java", source);
         assert_eq!(raw.imports.len(), 2, "premise");
         assert_eq!(json(&raw), json(&kept));
+    }
+
+    /// A comment inside a statement or a receiver cuts nothing off in an
+    /// ordinary file, also not in one that holds a credential shape.
+    #[test]
+    fn an_ordinary_file_keeps_the_text_after_a_comment() {
+        let shape = PLANTED[0];
+        let source = format!("import(/* why */ \"./a\");\nconst k = \"{shape}\";\n");
+        let js = crate::extract_file("src/a.js", &source);
+        assert_eq!(js.imports.len(), 1);
+        assert_eq!(js.imports[0].module_specifier, "./a");
+        assert_eq!(js.imports[0].raw_import, "import(/* why */ \"./a\")");
+        let source = format!("use a::{{ // why\n    b}};\nconst K: &str = \"{shape}\";\n");
+        let rust = crate::extract_file("src/a.rs", &source);
+        assert!(
+            rust.imports[0].raw_import.contains("b}"),
+            "{:?}",
+            rust.imports
+        );
+        let source = format!(
+            "import static /* why */ a.B.c;\nclass C {{ String k = \"{shape}\"; void f() {{ g(/* x */ y).z(); }} }}\n"
+        );
+        let java = crate::extract_file("src/C.java", &source);
+        assert_eq!(java.imports[0].raw_import, "import static /* why */ a.B.c;");
+        let call = java.calls.iter().find(|call| call.callee_name == "z");
+        assert_eq!(
+            call.and_then(|call| call.receiver_expr.as_deref()),
+            Some("g(/* x */ y)")
+        );
+
+        let js = crate::extract_file("secrets/a.js", "import(/* why */ \"./a\");\n");
+        assert_eq!(js.imports[0].module_specifier, "./a");
     }
 
     fn kept_language(extension: &str) -> &'static str {
