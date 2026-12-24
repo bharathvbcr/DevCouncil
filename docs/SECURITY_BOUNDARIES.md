@@ -437,8 +437,8 @@ redacted afterwards.
 - **DevMap.** `dc_glob::secret_paths` carries the same list (a test fails
   when it drifts from the Go one). Extraction withholds a secret file's
   literal values, docstrings and string-made references before they reach
-  the cache or the store, and any text shaped like a `dc_redact` credential is
-  stored redacted wherever it appears. `devmap_extract::secret` decides this
+  the cache or the store. In every file, texts taken from the source lose what
+  is shaped like a `dc_redact` credential. `devmap_extract::secret` decides this
   for every text of an extraction, at any depth. Names and paths stay in a
   secret file, because they are what the index is for: symbols, object keys,
   import, route and asset paths, headings and labels. Source text keeps only
@@ -450,32 +450,32 @@ redacted afterwards.
   Known limits: an ordinary string in an ordinary file stays, a regular
   expression's text counts as code, and a token made of a known prefix and
   lowercase words only is taken for a name. Each generation write
-  scrubs `generation_literals` and `file_payloads` rows for secret paths, so
-  a store written before this is cleaned on its next build. `literals`,
+  scrubs `generation_literals` and `file_payloads` rows for secret paths.
+  Rebuild a store written by an older version before relying on this.
+  `literals`,
   `search`, `ask` (with `--evidence`), `explore` and `skeleton` mark such
-  items `withheld: secret_path` and return no source for them. A store that
-  has not been rebuilt still matches a `literals` query against its stored
-  values. The query matches anywhere in a value, not only at its start, so
-  until the next build the match count can be probed with any piece of a
-  stale value.
+  items `withheld: secret_path` and return no source for them.
   The first build with an extractor that withholds more than the one before
-  also cleans the rest of the file: it keeps the latest generation only,
-  sweeps the text dictionaries, merges the full-text indexes and rewrites the
-  store, so freed pages go as well. That takes free space of about twice the
-  store, and once its size on the disk of the temporary folder. Without it, or while another process is reading, the build says that
-  the clean-up waits, `devmap status --json` has `older_text_pending: true`
-  with the reason in `older_text_waits_for` (`null` in both means that it could
-  not tell), no lane is based on the store, and the next build tries again.
-  `repo_map.json`, `code_graph.json` and `code_graph.compact.json` repeat what
-  the store said, so those that exist are written again first; one that cannot
-  be written has the clean-up wait. A code graph of DevMap beside a
-  `repo_map.json` of another program cannot be written and is deleted.
-  `map.html`, `graph.html`, `graph.graphml`, links, files in a linked directory
-  and files that another program wrote are left alone. The build names both. A
-  new index beside such files goes through the same clean-up, and a worktree
-  that takes over another one's index deletes its own earlier exports. The copy of a store in an archive made earlier, in a backup or in
-  a lane's sealed base is not reached, nor is a file exported elsewhere: delete
-  those, and seed the lanes again.
+  also cleans the rest of the file: it keeps the latest generation only, sweeps
+  the text dictionaries, merges the full-text indexes and rewrites the store,
+  so freed pages go as well. That takes free space of about twice the store,
+  and once its size on the disk of the temporary folder. Without it, or while
+  another process is reading, the build says that the clean-up waits, `devmap
+  status --json` has `older_text_pending: true` with the reason in
+  `older_text_waits_for` (`null` in both means that it could not tell), no lane
+  is based on the store, and the next build tries again. `repo_map.json`,
+  `code_graph.json` and `code_graph.compact.json` repeat what the store said,
+  so those that exist are written again first; one that cannot be written has
+  the clean-up wait. A code graph of DevMap beside a `repo_map.json` of another
+  program cannot be written and is deleted. `map.html`, `graph.html`,
+  `graph.graphml`, links, files in a linked directory and files that another
+  program wrote are left alone. The build names both. A new index beside such
+  files goes through the same clean-up. `devmap build --seed-from` and `devmap
+  seed --stacked` replace the worktree's own earlier exports without naming
+  them; a plain `devmap seed` and `devmap cache unpack` leave them, so delete
+  them before. The copy of a store in an
+  archive made earlier, in a backup or in a lane's sealed base is not reached,
+  nor is a file exported elsewhere: delete those, and seed the lanes again.
 
 ## Verification
 

@@ -309,6 +309,15 @@ impl Rule<'_> {
             Text::Statement if !self.secret || READS_IMPORTS.contains(&self.language) => {
                 Text::Source
             }
+            // What is left of an expression may start inside one of its literals,
+            // and nothing then tells the outside from the inside.
+            Text::Specifier | Text::Statement
+                if self.secret
+                    && !READS_IMPORTS.contains(&self.language)
+                    && text.contains(QUOTES) =>
+            {
+                Text::Unlisted
+            }
             Text::Specifier | Text::Statement if is_expression(text) => Text::Source,
             Text::Unlisted if !self.secret => Text::Source,
             kind => kind,
@@ -784,6 +793,7 @@ pub fn show() {
         ("py", "from a import (  # ~\n    b)\nimport c  # ~\n"),
         ("js", "const a = require(connect('~').path);\n"),
         ("js", "const a = require(b /* ~ */ + c);\n"),
+        ("js", "const a = require(\"a\" + connect(\"~\") + \"b\");\nimport('a' + '~' + 'b');\n"),
         (
             "ts",
             "import { a /* ~ */ } from './a';\nexport { b /* ~ */ } from './b';\n",
@@ -900,31 +910,58 @@ pub fn show() {
 
     /// The items of the model's source: for each struct and enum, what it holds
     /// as (field or variant, type), and for an enum, whether it can be a word.
+    /// What this reader can't read is held as a field of the type `Unread`.
     type Items = std::collections::BTreeMap<String, (Vec<(String, String)>, bool)>;
 
     fn items_of(source: &str) -> Items {
         let mut items = Items::new();
         let (mut current, mut snake) = (None::<(String, bool)>, false);
+        let (mut attribute, mut renamed) = (false, false);
         for line in source.lines() {
             let line = line.split("//").next().unwrap_or_default();
             let item = ["pub struct ", "pub enum "]
                 .iter()
                 .find_map(|start| line.strip_prefix(start));
             if let Some(name) = item.and_then(|rest| rest.strip_suffix(" {")) {
-                items.entry(name.to_string()).or_default();
+                let entry = items.entry(name.to_string()).or_default();
+                if renamed {
+                    entry.0.push((name.to_string(), "Unread".to_string()));
+                }
                 current = Some((name.to_string(), snake));
                 continue;
             }
             let text = line.trim();
-            if text.starts_with('#') {
-                snake |= current.is_none() && text.contains("rename_all = \"snake_case\"");
+            attribute |= text.starts_with('#');
+            if attribute {
+                attribute = !text.ends_with(']');
+                let snake_case = text.contains("rename_all = \"snake_case\"");
+                let other = [
+                    "rename",
+                    "flatten",
+                    "untagged",
+                    "tag = ",
+                    "(serialize_with",
+                    "(with = ",
+                    " with = ",
+                ];
+                let other = !snake_case && other.iter().any(|name| text.contains(name));
+                match &current {
+                    Some((item, _)) if other => {
+                        let entry = items.get_mut(item).unwrap();
+                        entry.0.push((text.to_string(), "Unread".to_string()));
+                    }
+                    Some(_) => {}
+                    None => (snake, renamed) = (snake | snake_case, renamed | other),
+                }
                 continue;
             }
             if line == "}" {
                 current = None;
             }
             let Some((item, snake_case)) = &current else {
-                snake &= text.is_empty();
+                if !text.is_empty() {
+                    (snake, renamed) = (false, false);
+                }
                 continue;
             };
             let entry = items.get_mut(item).unwrap();
@@ -957,7 +994,8 @@ pub fn show() {
                 } else {
                     body.split(", ").collect()
                 };
-                for (name, of) in parts.iter().filter_map(|part| part.split_once(": ")) {
+                for part in parts.into_iter().filter(|part| !part.is_empty()) {
+                    let (name, of) = part.split_once(": ").unwrap_or((part, "Unread"));
                     let name = name.rsplit(' ').next().unwrap_or(name);
                     entry.0.push((name.to_string(), of.to_string()));
                 }
@@ -968,7 +1006,9 @@ pub fn show() {
 
     /// Every field that can hold a text, wherever it is nested, is named by
     /// [`kind_of`]. This reads the model's source, so a field added later fails
-    /// here before a secret file loses it.
+    /// here before a secret file loses it. So does one whose type or spelling in
+    /// the stored form this can't tell: a word it missed would be withheld, and
+    /// the extraction could not be read back.
     #[test]
     fn every_text_of_the_model_is_listed() {
         let mut items = items_of(include_str!("model.rs"));
@@ -978,8 +1018,17 @@ pub fn show() {
                 .map(str::to_string)
                 .collect()
         };
+        // Types that hold no text, or only what is written beside them.
+        let plain = [
+            "String",
+            "Option",
+            "Vec",
+            "Box",
+            "JvmModifiers",
+            "SHINGLE_SKETCH_LEN",
+        ];
         let (mut seen, mut missing) = (std::collections::BTreeSet::new(), Vec::new());
-        let mut texts = 0;
+        let (mut unread, mut texts) = (Vec::new(), 0);
         let mut open: Vec<(String, String)> = Vec::new();
         for (field, of) in &items["Extraction"].0 {
             open.push((field.clone(), format!("{field}: {of}")));
@@ -992,6 +1041,10 @@ pub fn show() {
             for word in words(of) {
                 let item = items.get(&word);
                 let text = word == "String" || item.is_some_and(|item| item.1);
+                let named = word.starts_with(char::is_uppercase);
+                if named && item.is_none() && !plain.contains(&word.as_str()) {
+                    unread.push(format!("{list}: {entry}"));
+                }
                 // The source itself, which is never stored.
                 if text && field != "source_code" {
                     texts += 1;
@@ -1006,8 +1059,46 @@ pub fn show() {
         }
         missing.sort();
         missing.dedup();
+        assert!(unread.is_empty(), "can't tell what these hold: {unread:#?}");
         assert!(missing.is_empty(), "name these in kind_of: {missing:#?}");
         assert!(texts > 150, "the model's source was not read: {texts}");
+    }
+
+    /// What the reading of the model's source above can't tell is not passed over.
+    #[test]
+    fn a_field_the_reader_of_the_model_cannot_tell_is_reported() {
+        let unread = |source: &str| {
+            let items = items_of(source);
+            items
+                .values()
+                .flat_map(|item| &item.0)
+                .any(|(_, of)| of == "Unread")
+        };
+        let field =
+            |attribute: &str| format!("pub struct A {{\n    {attribute}\n    pub b: B,\n}}\n");
+        assert!(!unread(&field(
+            "#[serde(default, skip_serializing_if = \"x\")]"
+        )));
+        assert!(!unread(&field(
+            "#[serde(\n        default,\n        deserialize_with = \"x\"\n    )]"
+        )));
+        for attribute in [
+            "rename = \"c\"",
+            "flatten",
+            "with = \"x\"",
+            "serialize_with = \"x\"",
+        ] {
+            assert!(
+                unread(&field(&format!("#[serde({attribute})]"))),
+                "{attribute}"
+            );
+        }
+        assert!(unread("pub struct A {\n    pub b:\n        B,\n}\n"));
+        let of =
+            |case: &str| format!("#[serde(rename_all = \"{case}\")]\npub enum A {{\n    B,\n}}\n");
+        assert!(!unread(&of("snake_case")) && unread(&of("kebab-case")));
+        let next = format!("{}\npub struct C {{\n    pub d: D,\n}}\n", of("snake_case"));
+        assert_eq!(items_of(&next)["C"].0, [("d".to_string(), "D".to_string())]);
     }
 
     /// A field nobody has named is withheld whatever it is called and wherever
