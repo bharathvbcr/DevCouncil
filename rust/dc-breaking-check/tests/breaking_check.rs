@@ -5,6 +5,9 @@
 //! - Buffer evaluation beyond the legacy 16-file cap
 //! - Fail-closed store schema drift refusal
 
+#[path = "../../devmap-store/tests/support/v45_shape.rs"]
+mod v45_shape;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -67,6 +70,7 @@ fn seed_generation_with_edges(
     drop(store);
 
     let conn = rusqlite::Connection::open(store_path).expect("raw sqlite open");
+    conn.execute_batch(v45_shape::PLANT_BY_V45_NAMES).unwrap();
     conn.execute(
         "INSERT INTO generations (created_at, head_sha, analysis_json)
          VALUES (1.0, ?1, '{}')",

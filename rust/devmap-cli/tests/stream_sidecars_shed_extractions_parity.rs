@@ -2,7 +2,7 @@
 //! `Extraction` field shedding.
 //!
 //! Verifies:
-//! 1. `CURRENT_SCHEMA_VERSION == 45` and `MIN_READER_SCHEMA_VERSION == 30` are preserved.
+//! 1. `CURRENT_SCHEMA_VERSION == 47` and `MIN_READER_SCHEMA_VERSION == 30` are preserved.
 //! 2. `SpilledExtractionPayloadsBuilder`, `shed_stage1_streamed_fields`,
 //!    `Resolver::index_extractions_streaming`, `DiskResolutionChunkSink::new_streaming`,
 //!    `Resolver::resolve_all_streaming_with_loader`, `encode_resolver_snapshot_zst_to_temp_file`,
@@ -168,7 +168,7 @@ fn normalize_volatile(v: &mut serde_json::Value) {
 
 #[test]
 fn streaming_sidecars_and_early_shedding_match_in_memory_and_leave_no_orphans() {
-    assert_eq!(devmap_store::CURRENT_SCHEMA_VERSION, 45);
+    assert_eq!(devmap_store::CURRENT_SCHEMA_VERSION, 47);
     assert_eq!(devmap_store::MIN_READER_SCHEMA_VERSION, 30);
 
     let dir = TestTempDir::new("stream_sidecars_parity");
@@ -373,8 +373,8 @@ fn streaming_sidecars_and_early_shedding_match_in_memory_and_leave_no_orphans() 
         )
         .expect("save stream generation");
     assert!(
-        stream_store.delta_bucket_deps_count().expect("bucket rows") > 0,
-        "streamed delta state must populate the invalidation index"
+        stream_store.delta_dependency_count().expect("dependencies") > 0,
+        "streamed delta state must record what each file depends on"
     );
     drop(stream_store);
 

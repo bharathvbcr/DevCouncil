@@ -151,13 +151,17 @@ fn store_with_a_stale_edge(label: &str) -> Fixture {
         "fixture precondition: the daemon's own generation is current"
     );
 
+    fixture.exec(
+        "INSERT OR IGNORE INTO symbol_texts (text) VALUES ('other.py::g'), ('lib.py::helper')",
+    );
     let added = fixture.exec(
-        "INSERT INTO edge_rows
-           (source_file_id, target_file_id, source_symbol, target_symbol,
+        "INSERT INTO edge_facts
+           (source_file_id, target_file_id, source_id, target_id,
             edge_kind, confidence, resolution, candidate_total, valid_from, valid_to)
          SELECT (SELECT id FROM paths WHERE path = 'other.py'),
                 (SELECT id FROM paths WHERE path = 'lib.py'),
-                'other.py::g', 'lib.py::helper', 'Calls', 0.9,
+                (SELECT id FROM symbol_texts WHERE text = 'other.py::g'),
+                (SELECT id FROM symbol_texts WHERE text = 'lib.py::helper'), 'Calls', 0.9,
                 'UniqueGlobal', NULL, max(id), NULL
          FROM generations",
     );
