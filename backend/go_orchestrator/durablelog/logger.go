@@ -275,7 +275,9 @@ func (h *handler) Handle(_ context.Context, r slog.Record) error {
 		b.WriteByte(' ')
 		b.WriteString(oneLine(a.Key))
 		b.WriteByte('=')
-		b.WriteString(quoteValue(valueString(a.Value)))
+		// Before quoting, which escapes the quotes the rules find a value by. The
+		// pass over the whole record then covers values their key gives away.
+		b.WriteString(quoteValue(Redact(valueString(a.Value))))
 	}
 	for _, a := range h.attrs {
 		emit(a)

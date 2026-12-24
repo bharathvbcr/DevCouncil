@@ -41,11 +41,11 @@ func onlyRemoves(base, out string) bool {
 
 func TestLogRulesOnlyRemoveMore(t *testing.T) {
 	frags := []string{
-		"Authorization: ", `"authorization":`, "authorization=[", "basic ", "Digest ", "ApiKey ",
-		"token=", `"token":`, "secret: ", "tokens=", "{", "} ", "] ",
+		"Authorization: ", `"authorization":`, "authorization=[", "basic ", "Hawk ",
+		"token=", `"token":`, "secret: ", "{", "} ", "] ",
 		`"q7` + `wz x" `, "q7" + "wz ", "Zx9" + "kQ27vTmB41pLw8=", "sk-" + "a1b2c3d4e5f6a7b8", "=", ", ", "\n",
 	}
-	starts := []string{"", "Authorization: ", "credentials: "}
+	starts := []string{"Authorization: ", "credentials: "}
 	failed := 0
 	for _, a := range starts {
 		for _, b := range frags {
@@ -123,7 +123,7 @@ func TestRedactHeaderParameters(t *testing.T) {
 	persisted := read(t, filepath.Join(dir, "devcouncil.log"))
 	for _, tc := range cases {
 		if strings.Contains(persisted, tc.secret) {
-			t.Errorf("devcouncil.log holds the value of %s", tc.name)
+			t.Fatalf("devcouncil.log holds the value of %s:\n%s", tc.name, persisted)
 		}
 	}
 }

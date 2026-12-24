@@ -28,6 +28,17 @@ type fallbackRule struct {
 	findSpans   func(string) []fallbackSpan
 }
 
+// AuthParams matches the name=value parameters an Authorization scheme can take
+// (RFC 9110, 11.4): username="bob", response="x". A quote right after "=" that
+// is followed by a delimiter ends the text around the header (a padded token at
+// the end of a JSON string), so it opens no value.
+const AuthParams = authParam + `(?:[ \t]*,[ \t]*` + authParam + `)*`
+
+const authParam = `[A-Za-z][A-Za-z0-9_-]*=(?:` + AuthQuoted + "|[^\\s\"',;=\\\\`][^\\s\"',;\\\\`]*)"
+
+// AuthQuoted matches one quoted parameter value; a cut one may lack its end.
+const AuthQuoted = `\\*"[^\s"',;:&)}\]\\][^"\r\n]*"?|\\*'[^\s"',;:&)}\]\\][^'\r\n]*'?`
+
 // fallbackRules holds high-confidence secret token and contextual secret
 // patterns for pure-Go defense-in-depth egress scrubbing. Patterns are ordered
 // longest/most-specific prefix first, followed by JWT/JWE decoding and
@@ -37,7 +48,7 @@ type fallbackRule struct {
 // re-trigger any rule or break JSON/Markdown/SARIF structure.
 var fallbackRules = sync.OnceValue(func() []fallbackRule {
 	urlCredsRe := regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]{1,20}://[^/\s:@"'` + "`" + `]+:)([^/\s@"'` + "`" + `<>]+)(@)`)
-	authHeaderRe := regexp.MustCompile(`(?i)((?:["']?Authorization["']?\s*[:=]\s*["']?)(?:Bearer|Basic|Token|Digest|Negotiate|AWS4-HMAC-SHA256)\s+)([^\s"',;\r\n\\` + "`" + `]+)`)
+	authHeaderRe := regexp.MustCompile(`(?i)((?:["']?Authorization["']?\s*[:=]\s*["']?)(?:Bearer|Basic|Token|Digest|Negotiate|AWS4-HMAC-SHA256)\s+)(` + AuthParams + `|[^\s"',;\r\n\\` + "`" + `]+)`)
 	cookieJSONRe := regexp.MustCompile(`(?i)(["'](?:Set-)?Cookie["']\s*:\s*")((?:[^"\\\r\n]|\\.)+)(")`)
 	cookieInlineRe := regexp.MustCompile(`(?i)((?:^|[^A-Za-z0-9_-])(?:Set-)?Cookie\s*:\s*)([^\r\n"'\\` + "`" + `]+)`)
 	cliFlagQuotedRe := regexp.MustCompile(`(?i)((?:^|[\s"'` + "`" + `])--(?:password|passwd|secret|client-secret|api-key|apikey|token|access-token|refresh-token|auth-token|oauth-token|oauth2-bearer)=["'])([^"'\r\n\\]+)(["'])`)
