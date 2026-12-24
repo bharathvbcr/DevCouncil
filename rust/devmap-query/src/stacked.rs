@@ -1091,10 +1091,13 @@ fn publish_base_snapshot_with(source_root: &Path, reuse: bool) -> Result<(PathBu
     let final_dir = base_blob_dir(&common_git_dir, &manifest.base_sqlite_sha256);
     if fs::symlink_metadata(&final_dir).is_ok() {
         if reuse {
-            if let Ok(existing) = verify_base_dir(&final_dir, &key) {
-                let _ = remove_readonly_tree(&stage_dir);
-                let _ = write_donor_blob_pointer(&common_git_dir, &key, &final_dir, &existing);
-                return Ok((final_dir, existing));
+            match verify_base_dir(&final_dir, &key) {
+                Ok(existing) => {
+                    let _ = remove_readonly_tree(&stage_dir);
+                    let _ = write_donor_blob_pointer(&common_git_dir, &key, &final_dir, &existing);
+                    return Ok((final_dir, existing));
+                }
+                Err(why) => note_replaced_base(&why),
             }
         }
         remove_readonly_tree(&final_dir)
@@ -1191,7 +1194,10 @@ fn file_record(file: &File, sha256: String) -> Result<FileRecord> {
 /// admitting. The inode alone does not tell a new file from the admitted one: a
 /// filesystem may give a replacement the number of a file deleted before it. A
 /// changed `ctime` with nothing else (a rename swap, a mode change) and any
-/// length or content mismatch fail closed.
+/// length or content mismatch fail closed, as does a file that changes while it
+/// is being hashed. This protects against accidents, not against intent: the
+/// lease it compares against is plain JSON, and whoever can rewrite it and the
+/// file can present a store of their choosing.
 fn check_identity(file: &File, record: &FileRecord, what: &str, lease_path: &Path) -> Result<()> {
     let now = file_record(file, record.sha256.clone())?;
     if now == *record {
@@ -1200,7 +1206,13 @@ fn check_identity(file: &File, record: &FileRecord, what: &str, lease_path: &Pat
     let same_inode = now.dev == record.dev && now.ino == record.ino && now.ino_hi == record.ino_hi;
     let rewritten = !same_inode || now.mtime_ns != record.mtime_ns;
     if rewritten && now.len == record.len {
-        let actual_sha = sha256_of_open_file(file)?;
+        let Some(actual_sha) = sha256_while_unchanged(file, &now)? else {
+            bail!(
+                "the lane's {what} was replaced or modified after it was admitted \
+                 (it changed while it was being hashed); {}",
+                restack_hint(lease_path)
+            );
+        };
         if actual_sha == record.sha256 {
             return Ok(());
         }
@@ -1529,16 +1541,17 @@ fn base_numbers_notice(base: &Store, lease: &StackLease, worktree_root: &Path) -
 /// when a cache entry is reused (`verify_base_dir`), and recomputed at admission
 /// (`admit_shared_blob`), which holds the blob to its key (generation, HEAD,
 /// root, epoch) and to that sha256.
-/// After that the lane's file is held to the lease only by its stat tuple
-/// (`check_identity`), at open and at `materialize_seeded_store`, which
-/// re-hashes the CSR sidecar (`verify_csr_content`) but not the base. Ruling
-/// ft-3abcc3b9 (c), 2026-11-10: the stat identity pins the base bytes;
-/// `base.sha256` is recorded at admission and advisory after it, so open does
-/// not recompute it (it cannot inside the hook's 400 ms budget). Drop the field
-/// at the next STACK_FORMAT_VERSION bump; do not bump for it alone. Agreement
-/// between lease and store is consistency, not authentication: whoever can
-/// rewrite both the lease and a sealed store can still present a store of
-/// their choosing.
+/// After that the lane's file is held to the lease by its stat tuple
+/// (`check_identity`), at open and at `materialize_seeded_store`, which also
+/// re-hashes the CSR sidecar (`verify_csr_content`). Those two hash a file again
+/// only when its length is unchanged and its inode, device or modification time
+/// is not (a copy, an archive unpack, a VM rebuild), and then admit it only if
+/// it still has the recorded sha256. A file with the admitted stat tuple is not
+/// read, which is what the hook's 400 ms budget needs (ruling ft-3abcc3b9 (c),
+/// 2026-11-10: the stat identity pins the base bytes). Only provisioning always
+/// hashes. Agreement between lease and store is consistency, not
+/// authentication: whoever can rewrite both the lease and a sealed store can
+/// still present a store of their choosing.
 ///
 /// The root is compared by [`same_root`], which does not need the donor's path
 /// to exist: the lane's base is its own clone and must open after the donor is
@@ -1681,17 +1694,26 @@ fn verified_record(
     if hashed == Some(&before) {
         return Ok(before);
     }
-    let actual =
-        sha256_of_open_file(file).with_context(|| format!("while hashing {name} of {what}"))?;
+    let Some(actual) = sha256_while_unchanged(file, &before)
+        .with_context(|| format!("while hashing {name} of {what}"))?
+    else {
+        bail!("{name} of {what} changed while it was being hashed");
+    };
     if actual != expected {
         bail!(
             "{name} of {what} fails its sha256 check: published as {expected} but it hashes to {actual}"
         );
     }
-    if file_record(file, actual)? != before {
-        bail!("{name} of {what} changed while it was being hashed");
-    }
     Ok(before)
+}
+
+/// The sha256 of `file`'s bytes, or `None` when its identity is no longer
+/// `before` once they have been read: bytes changed during the read would give
+/// a sha256 of a file that never existed, or of one no longer there.
+fn sha256_while_unchanged(file: &File, before: &FileRecord) -> Result<Option<String>> {
+    let actual = sha256_of_open_file(file)?;
+    let after = file_record(file, before.sha256.clone())?;
+    Ok((after == *before).then_some(actual))
 }
 
 /// The records the donor's pointer names, and the blob they are in; nothing here
@@ -1745,8 +1767,11 @@ fn hash_pointed_base(common_git_dir: &Path, source_repo_root: &str) -> Option<Ad
 /// when it carries the donor's own key. That reads the whole base once per
 /// provision; `hashed` carries that reading when it was done before the bases lock
 /// was taken ([`hash_pointed_base`]). The resulting [`FileRecord`]s pin the exact
-/// inode/device/size/timestamps of the shared immutable blob so every
-/// subsequent query open validates descriptor identity in O(1) without rehashing.
+/// inode/device/size/timestamps of the shared immutable blob, so a later open of
+/// an unchanged blob validates descriptor identity in O(1) without rehashing
+/// (see [`check_identity`] for a changed one). Like that check, this protects
+/// against accidents, not against intent: whoever can rewrite what it compares
+/// against can present a store of their choosing.
 fn admit_shared_blob(
     entry: &Path,
     key: &BaseKey,
@@ -2136,6 +2161,7 @@ pub fn provision_stacked_worktree_with_gc(
             Err(first) => {
                 // The cached blob failed admission (corrupt or stale): replace it
                 // once under the bases lock and admit the fresh blob.
+                note_replaced_base(&first);
                 let (entry, verified) = publish_base_snapshot_with(&source_canon, false)?;
                 let fresh_key = BaseKey::of_manifest(&verified)?;
                 let admitted = admit_shared_blob(&entry, &fresh_key, &verified, None)
@@ -9560,6 +9586,16 @@ fn retire_stale_lease(worktree_root: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// A cached base blob was refused and another is being put in its place: the
+/// disk or something on it damaged it, which someone should hear of. On stderr,
+/// never stdout, where a protocol may run.
+fn note_replaced_base(why: &anyhow::Error) {
+    let notice = format!("replacing a cached base blob that was refused: {why:#}");
+    eprintln!("devmap: {notice}");
+    #[cfg(test)]
+    REPLACED_BASES.with(|said| said.borrow_mut().push(notice));
+}
+
 /// A materialize placed `target_db` but `retired` failed. The lane is still
 /// consistent, a store beside a stale lease that the next
 /// `open_if_leased_for_sync` retires, so this is reported and not returned.
@@ -9607,6 +9643,12 @@ fn remove_lease_and_base(lease_path: &Path, stack: &Path) -> Result<()> {
 thread_local! {
     /// Bytes this thread hashed (while holding the bases lock, without it).
     static HASHED_BYTES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// Run once by this thread's next hash, after the bytes are read.
+    static AFTER_READ_FOR_HASH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// The cached base blobs this thread said it was replacing.
+    static REPLACED_BASES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Streaming sha256 of an open file, 64 KiB at a time, from offset 0.
@@ -9633,6 +9675,10 @@ fn sha256_of_open_file(file: &File) -> Result<String> {
             (locked, free + offset)
         });
     });
+    #[cfg(test)]
+    if let Some(hook) = AFTER_READ_FOR_HASH.with(std::cell::RefCell::take) {
+        hook();
+    }
     Ok(crate::digest::hex(&hasher.finalize()))
 }
 
@@ -10570,7 +10616,6 @@ mod tests {
     use super::*;
     #[cfg(feature = "parse")]
     use std::process::Command;
-    #[cfg(feature = "parse")]
     #[cfg(unix)]
     use std::sync::Arc;
 
@@ -19324,6 +19369,96 @@ mod tests {
         let full = full_build_go_package_edges(&lane, &files, &go_modules);
         assert_eq!(full.len(), 2, "{full:?}");
         assert_eq!(live, full);
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A changed file is judged by what it holds while it is hashed: another
+    /// length, a truncation and a rewrite under the hash are all refused.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn a_base_that_changes_length_or_under_its_hash_is_refused() {
+        let root = temp_repo_dir("changing-base");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let lane = add_lane(&anchor, &root, "lane");
+        let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
+        let base = lease.base_sqlite_path();
+        let lease_path = stack_lease_path(&lane.canonicalize().unwrap());
+        let honest = fs::read(&base).unwrap();
+        // The new modification time is set, not waited for.
+        fn rewrite(base: &Path, bytes: &[u8], mtime_s: u64) {
+            set_file_writable(base).unwrap();
+            fs::write(base, bytes).unwrap();
+            File::options()
+                .write(true)
+                .open(base)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(mtime_s))
+                .unwrap();
+            set_file_readonly(base).unwrap();
+        }
+        let check = || {
+            check_identity(
+                &File::open(&base).unwrap(),
+                &lease.base,
+                "base snapshot",
+                &lease_path,
+            )
+            .map_err(|e| format!("{e:#}"))
+        };
+        rewrite(&base, &honest, 1_000);
+        check().expect("the admitted bytes under a new modification time");
+
+        let longer = [honest.as_slice(), b"x"].concat();
+        for (what, bytes) in [
+            ("longer", longer.as_slice()),
+            ("truncated", &honest[..honest.len() / 2]),
+            ("empty", &honest[..0]),
+        ] {
+            rewrite(&base, bytes, 2_000);
+            let err = check().expect_err(what);
+            assert!(err.contains("replaced or modified"), "{what}: {err}");
+        }
+
+        // The bytes read are the admitted ones, and by the time they are hashed
+        // the file holds others.
+        rewrite(&base, &honest, 3_000);
+        let mut changed = honest.clone();
+        *changed.last_mut().unwrap() ^= 0xff;
+        let target = base.clone();
+        AFTER_READ_FOR_HASH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || rewrite(&target, &changed, 4_000)));
+        });
+        let err = check().expect_err("a base rewritten while it was hashed was admitted");
+        assert!(err.contains("changed while it was being hashed"), "{err}");
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A damaged cache entry is replaced, and the replacement is said aloud.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn replacing_a_damaged_cache_entry_is_said() {
+        let root = temp_repo_dir("replaced-base");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let first = add_lane(&anchor, &root, "lane-1");
+        let second = add_lane(&anchor, &root, "lane-2");
+        let lease = provision_stacked_worktree(&anchor, &first).unwrap();
+        assert!(REPLACED_BASES.with(|said| said.borrow().is_empty()));
+
+        let base = lease.base_sqlite_path();
+        let mut bytes = fs::read(&base).unwrap();
+        *bytes.last_mut().unwrap() ^= 0xff;
+        make_tree_writable(base.parent().unwrap());
+        set_file_writable(&base).unwrap();
+        fs::write(&base, &bytes).unwrap();
+        set_file_readonly(&base).unwrap();
+        provision_stacked_worktree(&anchor, &second).unwrap();
+        let said = REPLACED_BASES.with(std::cell::RefCell::take);
+        assert!(
+            said.len() == 1 && said[0].contains("replacing a cached base blob"),
+            "{said:?}"
+        );
         let _ = remove_readonly_tree(&root);
     }
 
