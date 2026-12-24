@@ -836,14 +836,12 @@ pub(super) fn collect_site_bindings<'tree>(
     // Rust only; built lazily per block, so it costs nothing elsewhere.
     let mut binders = crate::rustlocal::Binders::new(source);
     // JS/TS/TSX only; built lazily per block to avoid O(N^2) scans on large blocks.
-    // Skip entirely when the file has no JS_ELEMENT_SLOT collection declarations.
+    // Skip entirely when the file annotates no name: an element's collection is
+    // one it declares, or a field of a name whose type another file declares.
     let has_js_elements = matches!(lang, "javascript" | "typescript" | "tsx")
-        && references.iter().any(|r| {
-            r.kind == ReferenceKind::Type
-                && r.assigned_to
-                    .as_deref()
-                    .is_some_and(|s| s.ends_with(crate::model::JS_ELEMENT_SLOT))
-        });
+        && references
+            .iter()
+            .any(|r| r.kind == ReferenceKind::Type && r.assigned_to.is_some());
     let mut js_blocks = JsBlockIndex::default();
     let is_js_ts = matches!(lang, "javascript" | "typescript" | "tsx");
     let has_js_dom_roots = is_js_ts && js_source_may_have_dom_roots(source);
@@ -4124,7 +4122,7 @@ pub(super) fn ts_new_collection_element(mut node: Node, source: &str) -> Option<
     ts_unwrap_nominal_element_type(elem, source)
 }
 
-/// Extract the collection receiver name (`nodes` or `this.nodes`) from a JS/TS
+/// Extract the collection receiver name (`nodes`, `this.nodes` or `model.nodes`) from a JS/TS
 /// collection expression, unwrapping parentheses, non-null assertions,
 /// single-spread copies (`[...nodes]`), and element-preserving array methods
 /// (`.filter`, `.slice`, `.sort`, `.reverse`, `.toSorted`, `.toReversed`).
@@ -4169,12 +4167,21 @@ fn js_collection_receiver_name(mut node: Node, source: &str) -> Option<String> {
         "member_expression" => {
             let obj = node.child_by_field_name("object")?;
             let prop = node.child_by_field_name("property")?;
-            if obj.kind() == "this" && is_js_property_ident_kind(prop.kind()) {
-                let field = get_node_text(prop, source);
-                is_js_property_ident(&field).then(|| format!("this.{field}"))
-            } else {
-                None
+            if !is_js_property_ident_kind(prop.kind()) {
+                return None;
             }
+            let field = get_node_text(prop, source);
+            let owner = match obj.kind() {
+                "this" => "this".to_string(),
+                // `model.nodes`: a field of whatever `model` is declared as,
+                // which the resolver reads across files. One level only.
+                "identifier" => {
+                    let name = get_node_text(obj, source);
+                    is_user_ident(&name).then_some(name)?
+                }
+                _ => return None,
+            };
+            is_js_property_ident(&field).then(|| format!("{owner}.{field}"))
         }
         _ => None,
     }
@@ -4318,6 +4325,11 @@ fn js_for_in_is_of(for_node: Node) -> bool {
 /// Verify that `coll` (a bare identifier referenced at `binder`) is not lexically
 /// shadowed by an untyped/non-collection local or parameter, nor declared only
 /// inside an anonymous callable whose bindings are not indexed in the outer scope.
+///
+/// For a field of a name (`model.nodes`) the question is asked of `model`, and
+/// the binding that answers has to state a type of its own: the resolver types
+/// `model` by name within the function, so one bound by a loop, by a callback or
+/// to a value nobody annotated would be read as an outer namesake.
 fn js_ts_collection_binding_valid_at<'tree>(
     binder: Node<'tree>,
     source: &str,
@@ -4327,6 +4339,10 @@ fn js_ts_collection_binding_valid_at<'tree>(
     if coll.starts_with("this.") {
         return true;
     }
+    let (coll, of_field) = match coll.split_once('.') {
+        Some((root, _)) => (root, true),
+        None => (coll, false),
+    };
     let mut current = bounded_parent(binder);
     for _ in 0..64 {
         let Some(node) = current else {
@@ -4353,6 +4369,12 @@ fn js_ts_collection_binding_valid_at<'tree>(
                     if js_node_in_anonymous_callable(decl, source) {
                         return false;
                     }
+                    if of_field {
+                        return decl.child_by_field_name("type").is_some()
+                            || decl
+                                .child_by_field_name("value")
+                                .is_some_and(|value| value.kind() == "new_expression");
+                    }
                     let has_elem = decl
                         .child_by_field_name("type")
                         .and_then(|ty| ts_type_annotation_collection_element(ty, source))
@@ -4375,6 +4397,9 @@ fn js_ts_collection_binding_valid_at<'tree>(
                 {
                     if !is_simple || callable_binding_name(node, source).is_none() {
                         return false;
+                    }
+                    if of_field {
+                        return param_node.child_by_field_name("type").is_some();
                     }
                     return param_node
                         .child_by_field_name("type")
