@@ -1172,7 +1172,7 @@ func gitSafetyVariant(variant, taskID string, pushIsDryRun bool) (Decision, bool
 	// The refspec form (`git push origin +HEAD:master`) forces a
 	// non-fast-forward update without carrying --force.
 	if gitPushIsForce(variant) {
-		return deny(RuleCommandForcePush, "Force pushes are not allowed.", lowered, taskID), true
+		return deny(RuleCommandForcePush, "Force pushes are not allowed, nor is --mirror or --prune.", lowered, taskID), true
 	}
 	// Non-dry-run remote pushes are soft-denied so autonomous agents cannot
 	// push without an explicit human grant. The exemption needs a dry-run flag
