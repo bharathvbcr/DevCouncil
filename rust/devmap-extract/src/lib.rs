@@ -1739,7 +1739,7 @@ pub fn extract_file_with_budget(
     budget: std::time::Duration,
 ) -> Extraction {
     let mut extraction = extract_file_unfiltered(path, source, budget);
-    secret::withhold_secret_values(&mut extraction);
+    secret::withhold_secret_values(&mut extraction, Some(source));
     extraction
 }
 

@@ -16,10 +16,7 @@
 
 use std::borrow::Cow;
 
-use crate::model::{
-    Extraction, JsObjectPart, ReferenceKind, StructuralProperty, StructuralShapeFact,
-    StructuralValueExpr, WiringKind,
-};
+use crate::model::Extraction;
 use crate::quoted::{redact_string_contents, withhold_string_contents};
 
 /// The `withheld` marker a query answer carries for an item whose value or
@@ -65,7 +62,48 @@ fn kept_literal_value(secret: bool, value: &str) -> Cow<'_, str> {
     }
 }
 
-/// How one file's values are kept: by whether its path is a secret one, and by
+/// What a text of an extraction is, which decides how much of it is kept.
+enum Text {
+    /// Which file this is about, or a fixed word of the index. Kept.
+    Identity,
+    /// A string literal's value, or a text made from one.
+    Value,
+    /// What code is called or wired by: a symbol, an import, a route, the key
+    /// of an object. It is structure even in a secret file, and loses only a
+    /// credential shape.
+    Name,
+    /// Text kept as the source wrote it. The rule holds inside its string
+    /// literals, and what is outside them is structure.
+    Source,
+}
+
+/// What the text at `field` is, somewhere under the extraction's `list`.
+///
+/// Whatever is not named here is [`Text::Source`], the strictest kind that
+/// still leaves an identifier as it is. So a field added later, at any depth,
+/// is withheld until it is listed as something else.
+fn kind_of(list: &str, field: &str) -> Text {
+    match (list, field) {
+        (_, "file_path" | "language" | "content_hash" | "declaration_hash" | "kind") => {
+            Text::Identity
+        }
+        ("literals" | "go_binary_hints", "value")
+        | ("http_client_calls", "url")
+        | (_, "command_literal" | "docstring") => Text::Value,
+        // Why a file was not read, in the index's own words.
+        ("engine" | "parse_outcome" | "diagnostics", _) => Text::Name,
+        ("js_objects", _) => Text::Name,
+        ("structural_shapes", field) if field != "return_type" => Text::Name,
+        (
+            _,
+            "name" | "qualified_name" | "callee_name" | "raw_import" | "module_specifier"
+            | "path_pattern" | "asset_path" | "target_symbol",
+        ) => Text::Name,
+        _ => Text::Source,
+    }
+}
+
+/// How one file's texts are kept: by whether its path is a secret one, and by
 /// the language its expressions are written in.
 struct Rule<'a> {
     secret: bool,
@@ -73,396 +111,128 @@ struct Rule<'a> {
 }
 
 impl Rule<'_> {
-    /// A string literal's value, or a text made from one.
-    fn value(&self, value: &mut String) {
-        if let Cow::Owned(kept) = kept_literal_value(self.secret, value) {
-            *value = kept;
-        } else if self.secret && value != WITHHELD_LITERAL_VALUE {
-            *value = WITHHELD_LITERAL_VALUE.to_string();
-        }
-    }
-
-    /// An expression kept as the source wrote it: the rule holds inside its
-    /// string literals, and what is outside them is structure.
-    fn expression(&self, text: &mut String) {
-        let kept = if self.secret {
-            withhold_string_contents(self.language, text)
-        } else {
-            redact_string_contents(self.language, text)
+    /// What is kept of `text`, or `None` for all of it.
+    fn kept(&self, kind: Text, text: &str) -> Option<String> {
+        let kept = match kind {
+            Text::Identity => return None,
+            Text::Value => kept_literal_value(self.secret, text),
+            Text::Source if self.secret => withhold_string_contents(self.language, text),
+            Text::Source => redact_string_contents(self.language, text),
+            Text::Name => Cow::Borrowed(text),
         };
-        if let Cow::Owned(kept) = kept {
-            *text = kept;
-        }
+        let kept = if dc_redact::contains_secret(&kept) {
+            Cow::Owned(dc_redact::redact_secrets(&kept))
+        } else {
+            kept
+        };
+        (kept != text).then(|| kept.into_owned())
     }
 
-    /// A path the code is wired by (an import, a route, an embedded file), or
-    /// the key of an object, by which code names its member. It is structure
-    /// even in a secret file, and loses only a credential shape.
-    fn path(&self, text: &mut String) {
-        if dc_redact::contains_secret(text) {
-            *text = dc_redact::redact_secrets(text);
-        }
-    }
-}
-
-impl Rule<'_> {
-    fn object_part(&self, part: &mut JsObjectPart) {
-        match part {
-            JsObjectPart::Inline(name)
-            | JsObjectPart::Opaque(name)
-            | JsObjectPart::Spread(name) => {
-                self.path(name);
-            }
-            JsObjectPart::Forward { key, value } => {
-                self.path(key);
-                self.path(value);
-            }
-            JsObjectPart::Unknown => {}
-        }
-    }
-
-    fn property(&self, property: &mut StructuralProperty) {
-        match property {
-            StructuralProperty::Inline { key } | StructuralProperty::Opaque { key } => {
-                self.path(key);
-            }
-            StructuralProperty::Call { key, callee: other }
-            | StructuralProperty::Forward { key, value: other } => {
-                self.path(key);
-                self.path(other);
-            }
-            StructuralProperty::Member { key, base, member } => {
-                [key, base, member].into_iter().for_each(|t| self.path(t));
-            }
-            StructuralProperty::Nested { key, properties } => {
-                self.path(key);
-                properties.iter_mut().for_each(|p| self.property(p));
-            }
-            StructuralProperty::Spread { expr } => self.path(expr),
-            StructuralProperty::Unknown => {}
-        }
-    }
-
-    fn shape_value(&self, value: &mut StructuralValueExpr) {
+    /// Applies the rule to every text under `value`. Returns whether one changed.
+    fn texts(&self, list: &str, field: &str, value: &mut serde_json::Value) -> bool {
         match value {
-            StructuralValueExpr::Call(name) | StructuralValueExpr::Ident(name) => self.path(name),
-            StructuralValueExpr::DestructuredCall {
-                callee: base,
-                member,
+            serde_json::Value::String(text) => {
+                let kept = self.kept(kind_of(list, field), text);
+                kept.map(|kept| *text = kept).is_some()
             }
-            | StructuralValueExpr::Member { base, member } => {
-                self.path(base);
-                self.path(member);
-            }
-            StructuralValueExpr::Object(properties) => {
-                properties.iter_mut().for_each(|p| self.property(p));
-            }
-            StructuralValueExpr::Opaque => {}
-        }
-    }
-
-    fn shape(&self, shape: &mut StructuralShapeFact) {
-        match shape {
-            StructuralShapeFact::Factory {
-                name,
-                start_byte: _,
-                return_type,
-                properties,
-                local_inits,
-            } => {
-                self.path(name);
-                return_type.iter_mut().for_each(|t| self.expression(t));
-                properties.iter_mut().for_each(|p| self.property(p));
-                for local in local_inits {
-                    self.path(&mut local.name);
-                    self.shape_value(&mut local.init);
-                }
-            }
-            StructuralShapeFact::TypeAlias {
-                name,
-                start_byte: _,
-                members,
-            } => {
-                self.path(name);
-                members.iter_mut().for_each(|t| self.path(t));
-            }
-            StructuralShapeFact::ContextProvider {
-                context_name,
-                start_byte: _,
-                value,
-            } => {
-                self.path(context_name);
-                self.shape_value(value);
-            }
-            StructuralShapeFact::ContextType {
-                context_name,
-                start_byte: _,
-                type_name,
-            } => {
-                self.path(context_name);
-                self.path(type_name);
-            }
-        }
-    }
-
-    /// [`Self::shape`] and [`Self::object_part`] over the stored form, where every
-    /// text is one of those names.
-    fn names_json(&self, value: &mut serde_json::Value) -> bool {
-        match value {
-            serde_json::Value::String(_) => apply_text(value, |t| self.path(t)),
-            serde_json::Value::Array(items) => items
-                .iter_mut()
-                .fold(false, |changed, item| self.names_json(item) | changed),
+            serde_json::Value::Array(items) => items.iter_mut().fold(false, |changed, item| {
+                self.texts(list, field, item) | changed
+            }),
             serde_json::Value::Object(fields) => {
                 fields.iter_mut().fold(false, |changed, (key, item)| {
-                    let here = if key == "return_type" {
-                        apply_text(item, |t| self.expression(t))
-                    } else {
-                        self.names_json(item)
-                    };
-                    here | changed
+                    let list = if list.is_empty() { key.as_str() } else { list };
+                    self.texts(list, key, item) | changed
                 })
             }
             _ => false,
         }
     }
+
+    /// Applies the rule to an extraction as stored. Returns whether it changed.
+    ///
+    /// The references made from string text (a selector string, an
+    /// identifier-shaped literal read as a runtime entry name) have the literal
+    /// as their `name`, so they follow it: dropped from a secret file, and
+    /// dropped elsewhere when the name carries a credential shape. A secret file
+    /// also loses its docstrings, which are its own prose.
+    fn extraction(&self, payload: &mut serde_json::Value) -> bool {
+        let mut changed = false;
+        if let Some(references) = payload.get_mut("references").and_then(|v| v.as_array_mut()) {
+            let before = references.len();
+            references.retain(|reference| {
+                let text = |field| reference.get(field).and_then(|value| value.as_str());
+                !matches!(text("kind"), Some("EntryName" | "Selector"))
+                    || !(self.secret || text("name").is_some_and(dc_redact::contains_secret))
+            });
+            changed |= references.len() != before;
+        }
+        let names: Vec<String> = rows(payload, "symbols")
+            .filter_map(|symbol| symbol.get("name")?.as_str().map(str::to_string))
+            .collect();
+        for site in rows(payload, "dynamic_dispatch") {
+            // The prefix of a method this file declares is a name the index
+            // holds anyway. Without its prefix the site stays, as one that can
+            // call anything.
+            let keep = site
+                .get("name_prefix")
+                .and_then(|prefix| prefix.as_str())
+                .is_none_or(|prefix| {
+                    !dc_redact::contains_secret(prefix)
+                        && (!self.secret
+                            || prefix.is_empty()
+                            || names.iter().any(|name| name.starts_with(prefix)))
+                });
+            if let (false, Some(site)) = (keep, site.as_object_mut()) {
+                site.remove("name_prefix");
+                site.remove("name_is_literal");
+                changed = true;
+            }
+        }
+        if self.secret {
+            for symbol in rows(payload, "symbols") {
+                if let Some(docstring) = symbol.get_mut("docstring").filter(|d| !d.is_null()) {
+                    *docstring = serde_json::Value::Null;
+                    changed = true;
+                }
+            }
+        }
+        self.texts("", "", payload) | changed
+    }
 }
 
 /// Replaces the credential values an extraction carries.
 ///
-/// Every string literal, and every text made from one, passes through
-/// [`literal_value_for`]. An expression kept as source text follows the same
-/// rule inside its string literals. The references made
-/// from string text — a selector string, an identifier-shaped literal read as
-/// a runtime entry name — have the literal as their `name`, so they follow
-/// it: dropped from a secret file, and dropped elsewhere when the name carries
-/// a credential shape (an AWS key id is identifier-shaped). A secret file also
-/// loses its docstrings, which are its own prose. Symbols, spans, calls and
-/// the other references are kept: they say where code is, not what a
-/// credential is.
+/// Every text in it is decided by [`kind_of`], over the extraction as it is
+/// stored, so no field can be forgotten. Symbols, spans, calls and references
+/// are kept: they say where code is, not what a credential is.
 ///
-/// Every field is named here on purpose, without `..`: a new one does not
-/// compile until it is decided whether it can carry a value.
-pub fn withhold_secret_values(extraction: &mut Extraction) {
-    let Extraction {
-        file_path,
-        language,
-        symbols,
-        imports,
-        calls,
-        references,
-        diagnostics,
-        routes,
-        rust_implicit_calls,
-        rust_try_conversions,
-        local_bindings,
-        literals,
-        dynamic_dispatch,
-        process_invocations,
-        go_binary_hints,
-        embedded_assets,
-        http_client_calls,
-        exports,
-        wiring,
-        kotlin_fn_facts,
-        kotlin_call_type_args,
-        cpp_call_type_args,
-        svelte_store_payloads,
-        swift_type_aliases,
-        jvm_decls,
-        js_objects,
-        structural_shapes,
-        // The file's own text, which no durable copy keeps.
-        source_code: _,
-        // Names, types, spans and flags.
-        content_hash: _,
-        engine: _,
-        parse_outcome: _,
-        go_package: _,
-        jvm_package: _,
-        scope_receivers: _,
-        kotlin_lambda_spans: _,
-        cpp_template_fn_facts: _,
-        go_build_constrained: _,
-        go_interface_methods: _,
-        go_method_params: _,
-        go_member_names: _,
-        go_facts: _,
-        scope_locals: _,
-        rust_inline_modules: _,
-        rust_scope_facts: _,
-        rust_deref_targets: _,
-        rust_blanket_impl_params: _,
-        package_scopes: _,
-        local_extents: _,
-        decl_gaps: _,
-        recovered_decl_ranges: _,
-        tu_private_statics: _,
-        java_facts: _,
-        cpp_usings: _,
-        cpp_namespace_scopes: _,
-        cpp_using_extracted: _,
-        csharp_usings: _,
-        csharp_namespace_scopes: _,
-        csharp_using_extracted: _,
-        py_facts: _,
-        csharp_project_root: _,
-        php_uses: _,
-        php_namespace_scopes: _,
-        clone_blocks: _,
-    } = extraction;
-    let rule = Rule {
-        secret: is_secret_path(file_path),
-        language: language.as_str(),
+/// `source` is the file's text where the caller has it. Without a credential
+/// shape in the source or in a literal, an ordinary file has nothing to redact,
+/// and only that is checked.
+pub fn withhold_secret_values(extraction: &mut Extraction, source: Option<&str>) {
+    let secret = is_secret_path(&extraction.file_path);
+    let shaped = || {
+        source.is_some_and(dc_redact::contains_secret)
+            || extraction
+                .literals
+                .iter()
+                .any(|literal| dc_redact::contains_secret(&literal.value))
     };
-    for literal in literals {
-        rule.value(&mut literal.value);
+    if !secret && !shaped() {
+        return;
     }
-    // An HTTP client call's URL is a string literal the file writes, and can
-    // carry a credential (`?password=`, `user:pass@host`).
-    for site in http_client_calls {
-        rule.value(&mut site.url);
+    // The file's own text, which no durable copy keeps.
+    let source_code = extraction.source_code.take();
+    let language = extraction.language.clone();
+    let rule = Rule {
+        secret,
+        language: &language,
+    };
+    let mut stored = serde_json::to_value(&*extraction).expect("an extraction is stored as JSON");
+    if rule.extraction(&mut stored) {
+        *extraction = serde_json::from_value(stored).expect("an extraction is read back from JSON");
     }
-    for hint in go_binary_hints {
-        rule.value(&mut hint.value);
-    }
-    for site in process_invocations {
-        site.command_literal.iter_mut().for_each(|t| rule.value(t));
-        site.command_expr
-            .iter_mut()
-            .for_each(|t| rule.expression(t));
-    }
-    for call in calls
-        .iter_mut()
-        .chain(rust_implicit_calls)
-        .chain(rust_try_conversions)
-    {
-        call.receiver_expr
-            .iter_mut()
-            .for_each(|t| rule.expression(t));
-    }
-    for binding in local_bindings {
-        let texts = [
-            &mut binding.initializer,
-            &mut binding.declared_type,
-            &mut binding.element_of,
-        ];
-        for text in texts.into_iter().flatten() {
-            rule.expression(text);
-        }
-        if let Some((callee, _)) = &mut binding.lambda_param_of {
-            rule.expression(callee);
-        }
-    }
-    for middleware in routes
-        .iter_mut()
-        .flat_map(|route| route.middleware.iter_mut().flatten())
-    {
-        rule.expression(&mut middleware.expression);
-    }
-    for route in routes {
-        rule.path(&mut route.path_pattern);
-    }
-    for import in imports {
-        rule.path(&mut import.raw_import);
-        rule.path(&mut import.module_specifier);
-    }
-    for export in exports {
-        export
-            .module_specifier
-            .iter_mut()
-            .for_each(|t| rule.path(t));
-    }
-    for asset in embedded_assets {
-        rule.path(&mut asset.asset_path);
-    }
-    for object in js_objects {
-        rule.path(&mut object.name);
-        object.alias_of.iter_mut().for_each(|t| rule.path(t));
-        object.parts.iter_mut().for_each(|p| rule.object_part(p));
-    }
-    structural_shapes.iter_mut().for_each(|s| rule.shape(s));
-    // A decorator is kept as its whole line. Other details are the index's own
-    // words about names and paths.
-    for note in wiring {
-        if note.kind == WiringKind::FrameworkDecorator {
-            rule.expression(&mut note.details);
-        } else {
-            rule.path(&mut note.details);
-        }
-    }
-    // A type can be written with a string literal type, or a literal argument.
-    let types = kotlin_call_type_args
-        .iter_mut()
-        .flat_map(|args| &mut args.type_args)
-        .chain(
-            cpp_call_type_args
-                .iter_mut()
-                .flat_map(|args| &mut args.type_args),
-        )
-        .chain(
-            kotlin_fn_facts
-                .iter_mut()
-                .flat_map(|fact| fact.lambda_param_types.iter_mut().flatten()),
-        )
-        .chain(
-            svelte_store_payloads
-                .iter_mut()
-                .map(|payload| &mut payload.payload_type),
-        )
-        .chain(
-            swift_type_aliases
-                .iter_mut()
-                .filter_map(|alias| alias.target.as_mut()),
-        )
-        .chain(
-            jvm_decls
-                .iter_mut()
-                .filter_map(|decl| decl.alias_target.as_mut()),
-        );
-    for text in types {
-        rule.expression(text);
-    }
-    for message in diagnostics {
-        rule.path(message);
-    }
-    for site in dynamic_dispatch {
-        site.receiver.iter_mut().for_each(|t| rule.expression(t));
-        // The prefix of a method this file declares is a name the index holds
-        // anyway. Without its prefix the site stays, as one that can call
-        // anything.
-        let keep = site.name_prefix.as_deref().is_none_or(|prefix| {
-            !dc_redact::contains_secret(prefix)
-                && (!rule.secret
-                    || prefix.is_empty()
-                    || symbols.iter().any(|s| s.name.starts_with(prefix)))
-        });
-        if !keep {
-            site.name_prefix = None;
-            site.name_is_literal = false;
-        }
-    }
-    references.retain(|reference| {
-        !matches!(
-            reference.kind,
-            ReferenceKind::EntryName | ReferenceKind::Selector
-        ) || !(rule.secret || dc_redact::contains_secret(&reference.name))
-    });
-    for reference in references {
-        reference
-            .receiver_expr
-            .iter_mut()
-            .for_each(|t| rule.expression(t));
-    }
-    for symbol in symbols {
-        if rule.secret {
-            symbol.docstring = None;
-        }
-        let texts = [&mut symbol.signature, &mut symbol.return_type];
-        for text in texts.into_iter().flatten() {
-            rule.expression(text);
-        }
-    }
+    extraction.source_code = source_code;
 }
 
 /// The rows of `payload` under `name`, or none.
@@ -477,31 +247,13 @@ fn rows<'a>(
         .flatten()
 }
 
-/// Applies `rule` to the text at `field` of `row`. Returns whether it changed.
-fn apply_json(row: &mut serde_json::Value, field: &str, rule: impl FnOnce(&mut String)) -> bool {
-    row.get_mut(field)
-        .is_some_and(|value| apply_text(value, rule))
-}
-
-/// Applies `rule` to `value` if it is a text. Returns whether it changed.
-fn apply_text(value: &mut serde_json::Value, rule: impl FnOnce(&mut String)) -> bool {
-    let serde_json::Value::String(text) = value else {
-        return false;
-    };
-    let before = text.clone();
-    rule(text);
-    *text != before
-}
-
 /// [`withhold_secret_values`] for a secret file's payload as stored JSON.
 ///
 /// For the store's own scrub of payload rows written before values were
-/// withheld. Those rows may come from an older payload schema this build
-/// cannot deserialize into an [`Extraction`], so the same rules are applied
-/// to the JSON itself — a test holds the two forms to one output.
-/// Returns whether anything changed. A file that is not a secret path is left
-/// untouched: its literals' credential shapes are redacted when the file is
-/// next extracted, and at query time until then.
+/// withheld, which may come from an older payload schema this build cannot
+/// deserialize into an [`Extraction`]. Returns whether anything changed. A file
+/// that is not a secret path is left untouched: its literals' credential shapes
+/// are redacted when the file is next extracted, and at query time until then.
 pub fn withhold_secret_values_json(path: &str, payload: &mut serde_json::Value) -> bool {
     if !is_secret_path(path) {
         return false;
@@ -511,126 +263,11 @@ pub fn withhold_secret_values_json(path: &str, payload: &mut serde_json::Value) 
         .and_then(|language| language.as_str())
         .unwrap_or_default()
         .to_string();
-    let rule = Rule {
+    Rule {
         secret: true,
         language: &language,
-    };
-    let mut changed = false;
-    for (name, field) in [
-        ("literals", "value"),
-        ("http_client_calls", "url"),
-        ("go_binary_hints", "value"),
-        ("process_invocations", "command_literal"),
-    ] {
-        for row in rows(payload, name) {
-            changed |= apply_json(row, field, |t| rule.value(t));
-        }
     }
-    for (name, field) in [
-        ("process_invocations", "command_expr"),
-        ("calls", "receiver_expr"),
-        ("rust_implicit_calls", "receiver_expr"),
-        ("rust_try_conversions", "receiver_expr"),
-        ("references", "receiver_expr"),
-        ("local_bindings", "initializer"),
-        ("local_bindings", "declared_type"),
-        ("local_bindings", "element_of"),
-        ("dynamic_dispatch", "receiver"),
-        ("symbols", "signature"),
-        ("symbols", "return_type"),
-        ("svelte_store_payloads", "payload_type"),
-        ("swift_type_aliases", "target"),
-        ("jvm_decls", "alias_target"),
-    ] {
-        for row in rows(payload, name) {
-            changed |= apply_json(row, field, |t| rule.expression(t));
-        }
-    }
-    for (name, field) in [
-        ("routes", "path_pattern"),
-        ("imports", "raw_import"),
-        ("imports", "module_specifier"),
-        ("exports", "module_specifier"),
-        ("embedded_assets", "asset_path"),
-    ] {
-        for row in rows(payload, name) {
-            changed |= apply_json(row, field, |t| rule.path(t));
-        }
-    }
-    for route in rows(payload, "routes") {
-        for middleware in rows(route, "middleware") {
-            changed |= apply_json(middleware, "expression", |t| rule.expression(t));
-        }
-    }
-    for binding in rows(payload, "local_bindings") {
-        if let Some(callee) = rows(binding, "lambda_param_of").next() {
-            changed |= apply_text(callee, |t| rule.expression(t));
-        }
-    }
-    for name in ["js_objects", "structural_shapes"] {
-        for row in rows(payload, name) {
-            changed |= rule.names_json(row);
-        }
-    }
-    for note in rows(payload, "wiring") {
-        let decorator =
-            note.get("kind").and_then(|kind| kind.as_str()) == Some("FrameworkDecorator");
-        changed |= apply_json(note, "details", |t| {
-            if decorator {
-                rule.expression(t);
-            } else {
-                rule.path(t);
-            }
-        });
-    }
-    for message in rows(payload, "diagnostics") {
-        changed |= apply_text(message, |t| rule.path(t));
-    }
-    for (name, field) in [
-        ("kotlin_call_type_args", "type_args"),
-        ("cpp_call_type_args", "type_args"),
-        ("kotlin_fn_facts", "lambda_param_types"),
-    ] {
-        for row in rows(payload, name) {
-            for text in rows(row, field) {
-                changed |= apply_text(text, |t| rule.expression(t));
-            }
-        }
-    }
-    let names: Vec<String> = rows(payload, "symbols")
-        .filter_map(|symbol| symbol.get("name")?.as_str().map(str::to_string))
-        .collect();
-    for site in rows(payload, "dynamic_dispatch") {
-        let keep = site
-            .get("name_prefix")
-            .and_then(|prefix| prefix.as_str())
-            .is_none_or(|prefix| {
-                !dc_redact::contains_secret(prefix)
-                    && (prefix.is_empty() || names.iter().any(|name| name.starts_with(prefix)))
-            });
-        if let (false, Some(site)) = (keep, site.as_object_mut()) {
-            site.remove("name_prefix");
-            site.remove("name_is_literal");
-            changed = true;
-        }
-    }
-    for symbol in rows(payload, "symbols") {
-        if let Some(docstring) = symbol.get_mut("docstring").filter(|d| !d.is_null()) {
-            *docstring = serde_json::Value::Null;
-            changed = true;
-        }
-    }
-    if let Some(references) = payload.get_mut("references").and_then(|v| v.as_array_mut()) {
-        let before = references.len();
-        references.retain(|reference| {
-            !matches!(
-                reference.get("kind").and_then(|kind| kind.as_str()),
-                Some("EntryName" | "Selector")
-            )
-        });
-        changed |= references.len() != before;
-    }
-    changed
+    .extraction(payload)
 }
 
 #[cfg(all(test, feature = "parse"))]
@@ -749,7 +386,7 @@ def slack():
             !withhold_secret_values_json(&raw.file_path, &mut json),
             "idempotent"
         );
-        withhold_secret_values(&mut raw);
+        withhold_secret_values(&mut raw, None);
         let structured = serde_json::to_value(&raw).unwrap();
         let empty = serde_json::Value::Array(Vec::new());
         for field in ["literals", "symbols", "references"] {
@@ -790,7 +427,7 @@ pub fn show() {
         let mut json = serde_json::to_value(&raw).unwrap();
         assert!(withhold_secret_values_json(&raw.file_path, &mut json));
         assert!(!withhold_secret_values_json(&raw.file_path, &mut json));
-        withhold_secret_values(&mut raw);
+        withhold_secret_values(&mut raw, None);
         let structured = serde_json::to_value(&raw).unwrap();
         for field in ["calls", "references", "local_bindings"] {
             assert_eq!(json.get(field), structured.get(field), "{field}");
@@ -871,6 +508,18 @@ pub fn show() {
         ("kt", "typealias T = K\nfun g() { listOf<K>(open(\"~\")).map { it.run(\"~\") } }"),
         ("php", "<?php function f() { open(<<<EOT\n~\nEOT)->run(); }"),
         ("rb", "def f\n  open(<<~EOS\n    ~\n  EOS\n  ).run(1)\nend\n"),
+        ("kt", "fun f() { with(open(\"~\")) { run() }; open(\"~\").apply { go() }; open(\"~\").let { it.run() } }"),
+        ("ts", "open('~').create({ run() {}, get: () => 1 }); reg(open('~'), { go() {} });"),
+        ("ts", "const m = await import('~'); class K { [open('~').id]() {} }"),
+        ("py", "@reg.a['~']\ndef f(x=Depends(open('~'))):\n    return x\n"),
+        ("rs", "fn f() { let v = json!({ \"body\": r#\"{\"password\":\"moon.~\"}\"#, \"b\": r\"C:\\\", \"c\": \"~.x\" }); }"),
+        ("rs", "fn f() { emit!({ r#\"a \"k.~(1)\" b\"# => 1 }); }"),
+        ("ts", "function f(/* ~ */ x: number, // ~\n y: string) { open(/* ~ */ x).run(); }"),
+        ("py", "def f(x,  # ~\n      y):\n    return open(x,  # ~\n      y).run()\n"),
+        ("rs", "fn f(x: u8 /* ~ */) { open(x /* ~ */).run(); }"),
+        ("nix", "{ f }: (f ''~'').y z\n"),
+        ("mk", "deploy: TOKEN = ~\n\techo ~\n"),
+        ("hs", "f = open \"~\" 1 -- ~\n"),
         ("sh", "f() { K='~' run \"~\"; }\n"),
     ];
 
@@ -905,7 +554,7 @@ pub fn show() {
                 let mut scrubbed = serde_json::to_value(&raw).unwrap();
                 if withhold_secret_values_json(&path, &mut scrubbed) {
                     assert!(!withhold_secret_values_json(&path, &mut scrubbed), "{path}");
-                    withhold_secret_values(&mut raw);
+                    withhold_secret_values(&mut raw, None);
                     let raw = serde_json::to_value(&raw).unwrap();
                     assert_eq!(scrubbed, raw, "{path}: {source}");
                 }
@@ -1005,7 +654,7 @@ pub fn show() {
         let mut json = serde_json::to_value(&raw).unwrap();
         assert!(withhold_secret_values_json(&raw.file_path, &mut json));
         assert!(!withhold_secret_values_json(&raw.file_path, &mut json));
-        withhold_secret_values(&mut raw);
+        withhold_secret_values(&mut raw, None);
         assert_eq!(
             json["http_client_calls"],
             serde_json::to_value(&raw).unwrap()["http_client_calls"]

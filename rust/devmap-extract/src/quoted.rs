@@ -43,6 +43,9 @@ enum Scan {
 ///
 /// `language` is an [`crate::Extraction`]'s; pass `""` when it is not known.
 pub fn withhold_string_contents<'a>(language: &str, text: &'a str) -> Cow<'a, str> {
+    if !language.is_empty() && !KNOWN.contains(&language) && holds_bare_words(text) {
+        return withhold_from(text, 0);
+    }
     match scan(language, text) {
         Scan::NoLiteral => Cow::Borrowed(text),
         Scan::Unsure { inside } => withhold_from(text, inside),
@@ -53,25 +56,27 @@ pub fn withhold_string_contents<'a>(language: &str, text: &'a str) -> Cow<'a, st
     }
 }
 
-/// `text` with every credential shape in it redacted. A literal that was cut is
-/// withheld: a cut credential no longer has its shape.
+/// Whether `text` says something before its first quote that could be a value
+/// written without quotes, or quotes in a way of its own (`''..''`).
+fn holds_bare_words(text: &str) -> bool {
+    let quote = text.find(['"', '\'', '`']).unwrap_or(text.len());
+    text[..quote].contains(|c: char| c.is_whitespace() || c == '=')
+        || text[quote..].starts_with("''")
+}
+
+/// `text` with every credential shape in it redacted. A literal that was cut, or
+/// whose end is not certain, is withheld: a cut credential has lost its shape.
 pub(crate) fn redact_string_contents<'a>(language: &str, text: &'a str) -> Cow<'a, str> {
-    let cut = text.ends_with(CUT);
-    let kept = match scan(language, text) {
-        Scan::NoLiteral => return Cow::Borrowed(text),
-        Scan::Unsure { inside } if cut => return withhold_from(text, inside),
-        Scan::Unsure { .. } => Cow::Borrowed(text),
+    match scan(language, text) {
+        Scan::NoLiteral => Cow::Borrowed(text),
+        Scan::Unsure { inside } => withhold_from(text, inside),
         Scan::Literals { insides, open } => replace(text, &insides, |inside, last| {
-            if open && last && !inside.is_empty() {
+            if !inside.is_empty() && (inside.contains(CUT) || (open && last)) {
                 return Some(WITHHELD_LITERAL_VALUE.to_string());
             }
             dc_redact::contains_secret(inside).then(|| dc_redact::redact_secrets(inside))
         }),
-    };
-    if dc_redact::contains_secret(&kept) {
-        return Cow::Owned(dc_redact::redact_secrets(&kept));
     }
-    kept
 }
 
 /// `text` up to `inside`, then the marker. The literal stays open, so no
@@ -123,7 +128,6 @@ const KNOWN: &[&str] = &[
     "python",
     "ruby",
     "rust",
-    "shell",
     "svelte",
     "swift",
     "tsx",
@@ -162,10 +166,8 @@ fn scan(language: &str, text: &str) -> Scan {
             }
             b'[' if matches!(language, "lua" | "luau" | "") => long_bracket(text, end, at),
             b'%' if matches!(language, "ruby" | "") => percent_literal(text, end, at),
-            b'<' if matches!(language, "php" | "ruby" | "shell" | "") => {
-                here_document(&bytes[..end], at)
-            }
-            _ => None,
+            b'<' if matches!(language, "php" | "ruby" | "") => here_document(&bytes[..end], at),
+            _ => comment(language, &bytes[..end], at),
         };
         let Some(literal) = found else {
             odd |= is_odd(language, &bytes[..end], at);
@@ -354,6 +356,26 @@ fn here_document(bytes: &[u8], at: usize) -> Option<Literal> {
     })
 }
 
+/// A comment, which says what its writer liked. It is taken to go on to the end:
+/// the text is flattened, and has lost the line end that closes most of them.
+fn comment(language: &str, bytes: &[u8], at: usize) -> Option<Literal> {
+    let sign = match language {
+        "python" | "ruby" => &["#"][..],
+        "lua" | "luau" => &["--"],
+        "php" => &["//", "/*", "#"],
+        "" => &["//", "/*", "--"],
+        _ => &["//", "/*"],
+    };
+    let sign = sign
+        .iter()
+        .find(|s| bytes[at..].starts_with(s.as_bytes()))?;
+    Some(Literal {
+        inside: at + sign.len()..bytes.len(),
+        next: None,
+        sure: false,
+    })
+}
+
 /// Lua's `[[..]]` and `[=[..]=]`.
 fn long_bracket(text: &str, end: usize, at: usize) -> Option<Literal> {
     let rest = &text.as_bytes()[at + 1..end];
@@ -420,8 +442,7 @@ mod tests {
             ("rust", "f(r\"C:\\\", \"@\").x", "f(r\"#"),
             ("javascript", "f(/\"/, \"@\").x", "f(/\"#"),
             ("ruby", "f(/\"/, \"@\").x", "f(/\"#"),
-            ("java", "f(/* don't */ \"it's @\").x", "f(/* don'#"),
-            ("shell", "\"$(g \"@\")\"", "\"#"),
+            ("java", "f(/* don't */ \"it's @\").x", "f(/*#"),
             ("ruby", "f(%q(@)).x", "f(%q(#"),
             ("ruby", "f(?\", \"@\").x", "f(?\"#"),
             ("kotlin", "f(\"${g(\"@\")}\").x", "f(\"#"),
@@ -432,13 +453,19 @@ mod tests {
             ("php", "open(<<<EOT\n@\nEOT)->run()", "open(<<#"),
             ("ruby", "open(<<~EOS\n  @\nEOS\n).run", "open(<<#"),
             ("ruby", "open(<<EOS\n@\nEOS\n).run", "open(<<#"),
-            ("shell", "cat <<-EOF @ EOF", "cat <<#"),
+            ("shell", "cat <<-EOF @ EOF", "#"),
+            ("shell", "K=@", "#"),
+            ("nix", "(f ''@'').y", "#"),
+            ("make", "deploy: TOKEN = @", "#"),
+            ("rust", "f(x // @\n, y).z", "f(x //#"),
+            ("python", "f(x, # @\n y).z", "f(x, ##"),
             (
                 "kotlin",
                 "`don't`.call(\"it's @\", 'x')",
                 "`don't`.call(\"#\", '#')",
             ),
             ("haskell", "f' x \"@\"", "f'#"),
+            ("haskell", "f x \"@\"", "#"),
             ("scala", "f('s, \"it's @\").x", "f('#"),
         ] {
             // A verbatim string's `@` stands against its quote; the value never does.

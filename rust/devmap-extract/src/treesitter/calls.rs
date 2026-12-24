@@ -738,6 +738,29 @@ fn macro_token_body_for_fields(raw: &str) -> Option<String> {
     (inner.contains('.') && !inner.trim().is_empty()).then(|| inner.to_string())
 }
 
+/// Where the raw string that starts at `at` ends (`r".."`, `br#".."#`,
+/// `cr##".."##`), or `None` if none starts there. It has no escapes, and holds
+/// bare quotes, so reading it as an ordinary string would take its text for code.
+fn rust_raw_string_end(chars: &[char], at: usize) -> Option<usize> {
+    let prefix = match chars.get(at..)? {
+        ['r', ..] => 1,
+        ['b' | 'c', 'r', ..] => 2,
+        _ => return None,
+    };
+    let after = &chars[at + prefix..];
+    let hashes = after.iter().take_while(|c| **c == '#').count();
+    if after.get(hashes) != Some(&'"') {
+        return None;
+    }
+    let body = at + prefix + hashes + 1;
+    let close = (body..chars.len()).find(|&i| {
+        chars[i] == '"'
+            && chars.len() - i > hashes
+            && chars[i + 1..=i + hashes].iter().all(|c| *c == '#')
+    });
+    Some(close.map_or(chars.len(), |i| i + 1 + hashes))
+}
+
 /// Conservative token-tree fallback for `recv.field` reads inside macros whose
 /// body is not a valid Rust argument list (such as `serde_json::json!({ ... })`).
 /// Skips comments, string/char literals, method calls (`recv.field(` or
@@ -819,6 +842,12 @@ fn scan_rust_token_tree_field_reads(source: &str) -> Vec<(String, String)> {
             }
             after_dot = prev_ident.is_some();
             i += 1;
+            continue;
+        }
+        if let Some(end) = rust_raw_string_end(&chars, i) {
+            prev_ident = None;
+            after_dot = false;
+            i = end;
             continue;
         }
         if ch.is_ascii_alphabetic() || ch == '_' {
@@ -1767,6 +1796,15 @@ pub(super) fn scan_rust_token_tree_calls(source: &str) -> Vec<(String, Option<St
             {
                 index += 1;
             }
+            continue;
+        }
+        if let Some(end) = rust_raw_string_end(&chars, index) {
+            pending_callee = None;
+            pending_receiver = None;
+            after_dot = false;
+            after_path = false;
+            after_bang = false;
+            index = end;
             continue;
         }
         if ch.is_ascii_alphabetic() || ch == '_' {
