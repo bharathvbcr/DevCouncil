@@ -1381,75 +1381,36 @@ impl Resolver {
         self.field_type_through(file, scope, &owner, &slot(field))
     }
 
-    /// The containers a Rust receiver may read a value out of, as (container,
-    /// method, slots that say what it holds): `self.store.lock.unwrap` is
-    /// `(self.store, lock, mutex)`, `self.items[0]` is `(self.items, get,
-    /// element or map value)`. See `devmap_extract::model::rust_container_slots`.
-    ///
-    /// `self.last.unwrap` reads two ways, `last()` of a collection and the
-    /// `Option` field `last`; the declarations tell which.
-    fn rust_container_accesses(
-        receiver: &str,
-    ) -> impl Iterator<Item = (&str, &str, &'static [&'static str])> {
-        use devmap_extract::model::rust_container_slots;
-        let is_chain =
-            |chain: &str| !chain.is_empty() && chain.split('.').all(Self::is_plain_ident);
-        // A range yields a slice, not an element.
-        let indexed = receiver
-            .strip_suffix(']')
-            .and_then(|text| text.split_once('['))
-            .filter(|(chain, index)| is_chain(chain) && !index.contains(".."))
-            .and_then(|(chain, _)| Some((chain, "get", rust_container_slots("[]", false)?)));
-        let opened = receiver
-            .strip_suffix(".unwrap")
-            .or_else(|| receiver.strip_suffix(".expect"))
-            .or_else(|| receiver.strip_suffix('?'));
-        let access = Some(opened.unwrap_or(receiver)).filter(|access| is_chain(access));
-        let called =
-            access
-                .and_then(|access| access.rsplit_once('.'))
-                .and_then(|(chain, method)| {
-                    Some((
-                        chain,
-                        method,
-                        rust_container_slots(method, opened.is_some())?,
-                    ))
-                });
-        let itself = access
-            .and_then(|access| Some((access, "", rust_container_slots("", opened.is_some())?)));
-        [indexed, called, itself].into_iter().flatten()
-    }
-
     /// The written type of the value a Rust receiver reads out of a standard
     /// container (`self.store.lock().unwrap()`, `ctx.items[0]`), from the slot
     /// the container's declaration filed
     /// (`devmap_extract::model::RUST_CONTAINER_SLOTS`, `RUST_ELEMENT_SLOT`).
     ///
     /// `binding` is the root's own, when the call site knows it. A bare name
-    /// answers only when that binding states the container (`declared_type`) or
-    /// `root_is_typed` says the extractor checked it: a slot is filed by name
-    /// within the function, and a local shadowing the parameter has none.
+    /// answers with what that binding holds (`LocalBinding::holds`), or, where
+    /// `root_is_parameter` says the extractor checked that the name is the
+    /// function's own parameter, with the slot the parameter filed.
     fn rust_container_value(
         &self,
         file: &str,
         scope: Option<&str>,
         receiver: &str,
         binding: Option<&LocalBinding>,
-        root_is_typed: bool,
+        root_is_parameter: bool,
     ) -> Option<String> {
-        Self::rust_container_accesses(receiver).find_map(|access| {
-            self.rust_container_holds(file, scope, access, binding, root_is_typed)
+        devmap_extract::model::rust_container_accesses(receiver).find_map(|access| {
+            self.rust_container_holds(file, scope, access, binding, root_is_parameter)
         })
     }
 
-    /// One reading of [`Self::rust_container_accesses`], looked up.
+    /// One reading of [`devmap_extract::model::rust_container_accesses`], looked up.
     fn rust_container_holds(
         &self,
         file: &str,
         scope: Option<&str>,
         (chain, method, slots): (&str, &str, &'static [&'static str]),
         binding: Option<&LocalBinding>,
-        root_is_typed: bool,
+        root_is_parameter: bool,
     ) -> Option<String> {
         use devmap_extract::model::RUST_CONTAINER_SLOTS;
         // The container is the standard one only if no indexed type of that
@@ -1468,20 +1429,12 @@ impl Resolver {
         };
         let mut slots = slots.iter().filter(|slot| is_standard(slot));
         if Self::is_plain_ident(chain) {
-            if !root_is_typed {
-                let declared = binding
+            if !root_is_parameter {
+                let (filed, held) = binding
                     .filter(|binding| binding.name == chain)?
-                    .declared_type
-                    .as_deref()?;
-                let states_a_container = declared == "Vec"
-                    || declared == "VecDeque"
-                    || declared.ends_with("Set")
-                    || RUST_CONTAINER_SLOTS
-                        .iter()
-                        .any(|(container, _)| *container == declared);
-                if !states_a_container {
-                    return None;
-                }
+                    .holds
+                    .as_ref()?;
+                return slots.any(|slot| slot == filed).then(|| held.clone());
             }
             return slots.find_map(|slot| {
                 self.lookup_declared_type_name(file, scope, &format!("{chain}{slot}"))
@@ -1513,9 +1466,9 @@ impl Resolver {
         scope: Option<&str>,
         receiver: &str,
         binding: Option<&LocalBinding>,
-        root_is_typed: bool,
+        root_is_parameter: bool,
     ) -> Option<String> {
-        let held = self.rust_container_value(file, scope, receiver, binding, root_is_typed)?;
+        let held = self.rust_container_value(file, scope, receiver, binding, root_is_parameter)?;
         Self::admissible_nominal_type_for(Some(LangFamily::Rust), &held)
     }
 

@@ -273,6 +273,7 @@ fn local_binding_optional_fields_serialize_when_set() {
         element_of: None,
         lambda_param_of: None,
         dom_type: None,
+        holds: None,
     };
     let json = serde_json::to_value(&binding).expect("serialize");
     assert_eq!(json["declared_type"], "Engine");
@@ -288,6 +289,7 @@ fn local_binding_optional_fields_serialize_when_set() {
         element_of: None,
         lambda_param_of: None,
         dom_type: None,
+        holds: None,
     };
     let sparse_json = serde_json::to_value(&sparse).expect("serialize");
     assert!(sparse_json.get("declared_type").is_none());

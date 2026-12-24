@@ -844,6 +844,7 @@ pub(super) fn collect_site_bindings<'tree>(
             .any(|r| r.kind == ReferenceKind::Type && r.assigned_to.is_some());
     let mut js_blocks = JsBlockIndex::default();
     let is_js_ts = matches!(lang, "javascript" | "typescript" | "tsx");
+    let is_rust = lang == "rust";
     let has_js_dom_roots = is_js_ts && js_source_may_have_dom_roots(source);
     let document_imported = has_js_dom_roots && js_file_imports_name(imports, "document");
     fn dotted_root(recv: &str) -> Option<&str> {
@@ -904,8 +905,31 @@ pub(super) fn collect_site_bindings<'tree>(
                     let root = dotted_root(r.receiver_expr.as_deref()?)?;
                     Some((&r.span, root, false))
                 }),
+        )
+        .map(|(span, name, is_name)| (span, name, is_name, false))
+        // The root of a Rust chain that reads a value out of a container
+        // (`o.inner.lock().unwrap().put()`), where a shadowing binder makes it
+        // another value than the parameter of its name.
+        .chain(
+            calls
+                .iter()
+                .map(|call| (&call.span, call.receiver_expr.as_deref()))
+                .chain(
+                    references
+                        .iter()
+                        .filter(|r| r.kind == ReferenceKind::Name)
+                        .map(|r| (&r.span, r.receiver_expr.as_deref())),
+                )
+                .filter(move |_| is_rust)
+                .filter_map(|(span, receiver)| {
+                    let receiver = receiver?;
+                    let root = dotted_root(receiver).filter(|root| *root != "self")?;
+                    crate::model::rust_container_accesses(receiver)
+                        .any(|(container, ..)| container != root)
+                        .then_some((span, root, false, true))
+                }),
         );
-    for (span, name, is_name_reference) in inputs {
+    for (span, name, is_name_reference, rust_chain_root) in inputs {
         if walk_deadline_passed() {
             break;
         }
@@ -974,6 +998,7 @@ pub(super) fn collect_site_bindings<'tree>(
                             element_of,
                             lambda_param_of: None,
                             dom_type: None,
+                            holds: None,
                         });
                         break;
                     }
@@ -992,6 +1017,15 @@ pub(super) fn collect_site_bindings<'tree>(
                     if names.contains(name)
                         || with_scope_locals(scope, source, |locals| locals.contains(name))
                     {
+                        // Asked for a chain's root, which the function's own
+                        // `(scope, name)` facts type unless a nearer binder
+                        // took the name over.
+                        if rust_chain_root
+                            && scope.kind() == "function_item"
+                            && !binders.binder_shadows_param(node, name, scope)
+                        {
+                            break;
+                        }
                         // A pytest signature requests a declared fixture. Preserve
                         // that dependency at the signature only; uses in its body
                         // refer to the injected value and are still local bindings.
@@ -1083,7 +1117,9 @@ pub(super) fn collect_site_bindings<'tree>(
                             // resolver as an initializer shape, in place of the
                             // facts' guess at the same binding.
                             let mut held_by = None;
+                            let mut holds = None;
                             if lang == "rust" {
+                                holds = binders.binder_holds(node, name, scope);
                                 if let Some(stated) = binders.binder_type(node, name, scope) {
                                     declared_type = Some(stated);
                                 } else {
@@ -1130,6 +1166,7 @@ pub(super) fn collect_site_bindings<'tree>(
                                 element_of,
                                 lambda_param_of,
                                 dom_type,
+                                holds,
                             });
                             emitted_binding = true;
                         }
@@ -1161,6 +1198,7 @@ pub(super) fn collect_site_bindings<'tree>(
                     element_of,
                     lambda_param_of: None,
                     dom_type,
+                    holds: None,
                 });
             }
         }
@@ -1194,6 +1232,7 @@ pub(super) fn collect_site_bindings<'tree>(
                     element_of: None,
                     lambda_param_of: None,
                     dom_type: None,
+                    holds: None,
                 });
             }
         }

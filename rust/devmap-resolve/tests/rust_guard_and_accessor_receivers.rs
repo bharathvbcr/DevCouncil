@@ -202,6 +202,157 @@ fn a_local_shadowing_the_container_is_not_the_container() {
     );
 }
 
+/// The parameter a nearer binder shadows never answers for it: a loop variable,
+/// a closure's parameter, a pattern or a block's `let` is typed by itself.
+#[test]
+fn a_binder_that_shadows_a_container_parameter_is_typed_by_itself() {
+    let calls = |signature: &str, body: &str| {
+        calls_from(
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+                ),
+                ("src/lib.rs", "mod types;\nmod uses;\n"),
+                ("src/types.rs", TYPES),
+                (
+                    "src/uses.rs",
+                    &format!(
+                        "use crate::types::{{Decoy, Store}};\nuse std::collections::HashMap;\nuse std::sync::Mutex;\n\
+                         pub struct InStore {{ pub inner: Mutex<Store>, pub items: Vec<Store> }}\n\
+                         pub struct InDecoy {{ pub inner: Mutex<Decoy>, pub items: Vec<Decoy> }}\n\
+                         fn probe({signature}) {{\n    {body}\n}}\n"
+                    ),
+                ),
+            ],
+            "src/uses.rs",
+        )
+    };
+    // The parameter holds a `Store`, what shadows it a `Decoy`.
+    let shadowed = [
+        (
+            "o: Option<Store>, xs: Vec<Option<Decoy>>",
+            &[
+                "for o in xs { o.unwrap().hit(); }",
+                "xs.into_iter().for_each(|o| o.unwrap().hit());",
+                "let f = |o: Option<Decoy>| { o.unwrap().hit(); };",
+                "let f = |o: Option<Decoy>| if let Some(x) = &o { x.hit(); };",
+                "let o: Option<Decoy> = None; if let Some(x) = &o { x.hit(); }",
+                "if let Some(o) = xs.pop() { o.unwrap().hit(); }",
+            ][..],
+        ),
+        (
+            "m: &Mutex<Store>, k: &Mutex<Decoy>",
+            &[
+                "let f = |m: &Mutex<Decoy>| m.lock().unwrap().hit();",
+                "let f = |m: &Mutex<Decoy>| { let g = m.lock().unwrap(); g.hit(); };",
+                "{ let m: &Mutex<Decoy> = k; m.lock().unwrap().hit(); }",
+                "{ let m: &Mutex<Decoy> = k; let g = m.lock().unwrap(); g.hit(); }",
+            ][..],
+        ),
+        (
+            "h: HashMap<u8, Store>",
+            &[
+                "let f = |h: HashMap<u8, Decoy>| if let Some(x) = h.get(&1) { x.hit(); };",
+                "let f = |h: HashMap<u8, Decoy>| h[&1].hit();",
+            ][..],
+        ),
+        (
+            "v: Vec<Store>, xs: Vec<Vec<Decoy>>",
+            &[
+                "for v in xs { v[0].hit(); }",
+                "for v in xs { v.first().unwrap().hit(); }",
+                "for v in xs { if let Some(x) = v.get(1) { x.hit(); } }",
+            ][..],
+        ),
+        (
+            "o: &InStore, xs: Vec<InDecoy>, k: &InDecoy",
+            &[
+                "for o in xs { o.inner.lock().unwrap().hit(); }",
+                "for o in xs { o.items[0].hit(); }",
+                "for o in xs { let g = o.inner.lock().unwrap(); g.hit(); }",
+                "let f = |o: &InDecoy| o.inner.lock().unwrap().hit();",
+                "let f = |o: &InDecoy| { let g = o.inner.lock().unwrap(); g.hit(); };",
+                "{ let o: &InDecoy = k; o.inner.lock().unwrap().hit(); }",
+                "{ let o: &InDecoy = k; if let Some(x) = o.items.first() { x.hit(); } }",
+            ][..],
+        ),
+    ];
+    for (signature, bodies) in shadowed {
+        for body in bodies {
+            let found = calls(signature, body);
+            assert!(
+                !found.contains(&"Store.hit".to_string()),
+                "{signature} | {body}: {found:?}"
+            );
+        }
+    }
+    // Not shadowed, or shadowed only where the use is not.
+    for (signature, body) in [
+        ("o: Option<Store>", "let f = || o.unwrap().hit();"),
+        (
+            "o: Option<Store>, xs: Vec<Option<Decoy>>",
+            "for o in xs {} o.unwrap().hit();",
+        ),
+        (
+            "k: &InStore",
+            "let o: &InStore = k; if let Some(x) = o.items.first() { x.hit(); }",
+        ),
+        (
+            "k: &InStore",
+            "let f = || { let o: &InStore = k; let g = o.inner.lock().unwrap(); g.hit(); };",
+        ),
+        (
+            "o: &InStore, c: bool",
+            "if let Some(x) = &o.other { x.go(); } else if let Some(x) = o.items.first() { x.hit(); }",
+        ),
+        (
+            "o: &InStore, xs: Vec<Option<Decoy>>",
+            "if let Some(o) = xs.first() {} else if let Some(x) = o.items.first() { x.hit(); }",
+        ),
+        (
+            "o: &InStore, k: &InDecoy",
+            "{ let o = k; } let g = o.inner.lock().unwrap(); g.hit();",
+        ),
+    ] {
+        assert_eq!(
+            calls(signature, body),
+            ["Store.hit"],
+            "{signature} | {body}"
+        );
+    }
+    // Two written types for one name make the function's fact about it
+    // ambiguous, so a use of the parameter itself abstains.
+    assert_eq!(
+        calls(
+            "o: &InStore, k: &InDecoy",
+            "{ let o: &InDecoy = k; } o.inner.lock().unwrap().hit();",
+        ),
+        Vec::<String>::new()
+    );
+    // What the nearer binder states is what is read.
+    for (signature, body) in [
+        (
+            "o: Option<Store>, xs: Vec<Option<Decoy>>",
+            "for o in xs { o.unwrap().hit(); }",
+        ),
+        (
+            "m: &Mutex<Store>",
+            "let f = |m: &Mutex<Decoy>| m.lock().unwrap().hit();",
+        ),
+        (
+            "o: &InStore, xs: Vec<InDecoy>",
+            "for o in xs { o.inner.lock().unwrap().hit(); }",
+        ),
+    ] {
+        assert_eq!(
+            calls(signature, body),
+            ["Decoy.hit"],
+            "{signature} | {body}"
+        );
+    }
+}
+
 #[test]
 fn a_container_the_corpus_declares_itself_is_not_the_standard_one() {
     let calls = calls_from(

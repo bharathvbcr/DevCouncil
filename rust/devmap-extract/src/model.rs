@@ -1625,6 +1625,45 @@ pub fn rust_container_slots(method: &str, unwrapped: bool) -> Option<&'static [&
     })
 }
 
+/// The containers a Rust receiver may read a value out of, as (container,
+/// method, slots that say what it holds): `self.store.lock.unwrap` is
+/// `(self.store, lock, mutex)`, `self.items[0]` is `(self.items, get,
+/// element or map value)`. See [`rust_container_slots`].
+///
+/// `self.last.unwrap` reads two ways, `last()` of a collection and the
+/// `Option` field `last`; the declarations tell which.
+pub fn rust_container_accesses(
+    receiver: &str,
+) -> impl Iterator<Item = (&str, &str, &'static [&'static str])> {
+    let is_plain_ident = |part: &str| {
+        !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let is_chain = |chain: &str| !chain.is_empty() && chain.split('.').all(is_plain_ident);
+    // A range yields a slice, not an element.
+    let indexed = receiver
+        .strip_suffix(']')
+        .and_then(|text| text.split_once('['))
+        .filter(|(chain, index)| is_chain(chain) && !index.contains(".."))
+        .and_then(|(chain, _)| Some((chain, "get", rust_container_slots("[]", false)?)));
+    let opened = receiver
+        .strip_suffix(".unwrap")
+        .or_else(|| receiver.strip_suffix(".expect"))
+        .or_else(|| receiver.strip_suffix('?'));
+    let access = Some(opened.unwrap_or(receiver)).filter(|access| is_chain(access));
+    let called = access
+        .and_then(|access| access.rsplit_once('.'))
+        .and_then(|(chain, method)| {
+            Some((
+                chain,
+                method,
+                rust_container_slots(method, opened.is_some())?,
+            ))
+        });
+    let itself =
+        access.and_then(|access| Some((access, "", rust_container_slots("", opened.is_some())?)));
+    [indexed, called, itself].into_iter().flatten()
+}
+
 /// The binder hint for a Rust local bound to a value read out of a container:
 /// `let s = self.store.lock().unwrap()` and `if let Some(s) = self.stores.get(k)`
 /// hand the resolver `self.store.lock.unwrap.<value>`, the access as a receiver
@@ -3956,6 +3995,13 @@ pub struct LocalBinding {
     /// `document` query/creation API or DOM property accessor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dom_type: Option<DomType>,
+    /// Rust: the slot and the written type of what the standard container this
+    /// very binding is declared as holds (`(".<option>", "Store")` for
+    /// `o: Option<Store>`, `RUST_ELEMENT_SLOT` for a `Vec<Store>`). The binding
+    /// carries it, so a loop variable, a closure parameter or a block's `let`
+    /// that shadows a parameter is never read as the parameter's container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holds: Option<(String, String)>,
 }
 
 impl Extraction {
