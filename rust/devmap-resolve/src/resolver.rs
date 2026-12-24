@@ -1751,6 +1751,7 @@ mod dispatch;
 mod go_variants;
 
 mod imports;
+pub use imports::{go_import, GoImport};
 
 mod references;
 

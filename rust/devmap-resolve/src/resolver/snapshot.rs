@@ -162,7 +162,7 @@ impl Resolver {
             if let Some(prefix) = resolver.synthetic_go_module_prefix.clone() {
                 resolver.go_modules.replace(vec![devmap_extract::GoModule {
                     prefix,
-                    dir: String::new(),
+                    dir: super::imports::INFERRED_GO_MODULE_DIR.to_string(),
                     replaces: Vec::new(),
                 }]);
             }

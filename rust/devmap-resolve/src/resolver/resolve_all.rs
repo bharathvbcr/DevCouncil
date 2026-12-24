@@ -270,7 +270,12 @@ use super::*;
 /// 47: a Rust type name belongs to the crate that wrote it, so bindings that
 /// crossed crates to a namesake are gone, and a Go file's surface digest no
 /// longer covers byte positions, so digests and models saved before it differ.
-pub const RESOLUTION_REUSE_EPOCH: &str = "47";
+/// 48: a Go import that no `replace`, module path or `vendor/` directory maps
+/// is outside the repository when a `go.mod` covers the importing file. It no
+/// longer binds to a directory its path ends with (`github.com/pkg/errors` to
+/// the module's own `pkg/errors`), so stored Go edges and unresolved classes
+/// are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "48";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
