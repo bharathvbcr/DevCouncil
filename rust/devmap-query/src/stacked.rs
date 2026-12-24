@@ -10245,6 +10245,18 @@ mod tests {
         rels: &[&str],
         go_modules: &[devmap_extract::GoModule],
     ) {
+        index_tree_as(anchor, rels, go_modules, None);
+    }
+
+    /// [`index_tree_with_go_modules`] with the walk's refused-file count as
+    /// `devmap build` records it; `None` leaves discovery unmeasured.
+    #[cfg(feature = "parse")]
+    fn index_tree_as(
+        anchor: &Path,
+        rels: &[&str],
+        go_modules: &[devmap_extract::GoModule],
+        refused: Option<usize>,
+    ) {
         let db_path = store_path(anchor);
         fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         let store = Store::open(&db_path).unwrap();
@@ -10260,7 +10272,8 @@ mod tests {
         resolver.index_go_modules(go_modules);
         resolver.index_extractions(&exts);
         let res = resolver.resolve_all(&exts).unwrap();
-        let analysis = devmap_analyze::analyze(&exts, &res);
+        let mut analysis = devmap_analyze::analyze(&exts, &res);
+        analysis.discovery_refused_files = refused;
         store
             .save_generation_with_metadata(
                 &exts,
@@ -18701,6 +18714,315 @@ mod tests {
         let full = full_build_go_package_edges(&lane, &files, &go_modules);
         assert_eq!(full.len(), 2, "{full:?}");
         assert_eq!(live, full);
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// Import paths that tie on their last segment do not say which of them the
+    /// base resolved: none of them is given its directory, so a path the lane
+    /// keeps or adds is linked only when the rest of the file proves it.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn stacked_tied_go_import_paths_are_given_no_directory() {
+        fn hints(specs: &[&str], dirs: &[&str]) -> (Vec<String>, Vec<String>) {
+            let dirs: BTreeSet<String> = dirs.iter().map(|d| d.to_string()).collect();
+            let found = go_base_import_hints(specs, &dirs);
+            (
+                found
+                    .exact
+                    .iter()
+                    .map(|(s, d)| format!("{s} -> {d}"))
+                    .collect(),
+                found
+                    .prefixes
+                    .iter()
+                    .map(|(p, d)| format!("{p} -> {d}"))
+                    .collect(),
+            )
+        }
+        let none = (Vec::new(), Vec::new());
+        assert_eq!(
+            hints(
+                &["example.com/app/util", "github.com/other/util"],
+                &["util"]
+            ),
+            none
+        );
+        // One path per directory, but nothing says which goes with which.
+        assert_eq!(
+            hints(&["a.com/x/util", "b.com/y/util"], &["p/util", "q/util"]),
+            none
+        );
+        // A path with a longer match elsewhere claims nothing here.
+        assert_eq!(
+            hints(
+                &["example.com/app/util", "example.com/app/x/util"],
+                &["util", "x/util"]
+            ),
+            (
+                vec![
+                    "example.com/app/util -> util".to_string(),
+                    "example.com/app/x/util -> x/util".to_string(),
+                ],
+                vec![
+                    "example.com/app/x -> x".to_string(),
+                    "example.com/app -> ".to_string(),
+                ]
+            )
+        );
+
+        const BOTH: &str = "package api\n\nimport (\n\t_ \"example.com/app/store\"\n\t_ \"example.com/app/util\"\n\t_ \"github.com/other/util\"\n)\n";
+        const BARE: &str =
+            "package api\n\nimport (\n\t_ \"example.com/app/util\"\n\t_ \"github.com/other/util\"\n)\n";
+        let files = [
+            "store/db.go",
+            "util/u.go",
+            "cfg/cfg.go",
+            "api/handler.go",
+            "api/bare.go",
+            "web2/w.go",
+        ];
+        let root = temp_repo_dir("go-tied-paths");
+        let anchor = root.join("anchor");
+        for dir in ["store", "util", "cfg", "api", "web2"] {
+            fs::create_dir_all(anchor.join(dir)).unwrap();
+        }
+        for (rel, src) in [
+            ("store/db.go", "package store\n"),
+            ("util/u.go", "package util\n"),
+            ("cfg/cfg.go", "package cfg\n"),
+            ("api/handler.go", BOTH),
+            ("api/bare.go", BARE),
+            (
+                "web2/w.go",
+                "package web2\n\nimport (\n\t_ \"example.com/app/store\"\n\t_ \"example.com/app/util\"\n)\n",
+            ),
+        ] {
+            fs::write(anchor.join(rel), src).unwrap();
+        }
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &files);
+        let lane = add_lane(&anchor, &root, "lane-go-tied");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        // The lane drops the path under this module, keeps the foreign one and
+        // adds another foreign path whose tail is a live directory.
+        fs::write(
+            lane.join("api/handler.go"),
+            "package api\n\nimport (\n\t_ \"example.com/app/store\"\n\t_ \"github.com/other/cfg\"\n\t_ \"github.com/other/util\"\n)\n",
+        )
+        .unwrap();
+        let live = live_go_package_edges(&lane);
+        let full = full_build_go_package_edges(&lane, &files, &[]);
+        let handler = |edges: &[String]| -> Vec<String> {
+            edges
+                .iter()
+                .filter(|e| e.starts_with("api/handler.go "))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(handler(&full), ["api/handler.go -> package:store/store"]);
+        assert_eq!(handler(&live), handler(&full));
+
+        // Nothing else in this file proves a module prefix, so the tie stays
+        // unresolved, and the answer says which paths were not linked. A fresh
+        // open says it before any merge has run.
+        fs::write(lane.join("api/bare.go"), format!("{BARE}// touched\n")).unwrap();
+        StackedStore::open(&lane).unwrap().sync_worktree().unwrap();
+        let said = StackedStore::open(&lane)
+            .unwrap()
+            .incompleteness_reason()
+            .unwrap()
+            .unwrap();
+        assert!(
+            said.contains("api/bare.go: example.com/app/util, github.com/other/util"),
+            "{said}"
+        );
+        assert!(!said.contains("api/handler.go:"), "{said}");
+        let live = live_go_package_edges(&lane);
+        assert!(
+            !live.iter().any(|e| e.starts_with("api/bare.go ")),
+            "{live:?}"
+        );
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A source replaced by a symlink the repository does not contain is a file
+    /// the lane was refused, not a deleted one: its rows go, the refusal is
+    /// recorded, and coverage counts it as a full build would.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn stacked_refused_symlinks_are_refusals_not_deletions() {
+        use std::os::unix::fs::symlink;
+        let root = temp_repo_dir("refused-links");
+        let anchor = root.join("anchor");
+        let outside = root.join("outside");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        fs::create_dir_all(anchor.join("pkg")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("p.go"), "package pkg\n\nfunc Outsider() {}\n").unwrap();
+        let files = ["src/svc.go", "src/gone.go", "src/late.go", "pkg/p.go"];
+        fs::write(anchor.join(files[0]), "package src\n\nfunc Svc() {}\n").unwrap();
+        fs::write(anchor.join(files[1]), "package src\n\nfunc Gone() {}\n").unwrap();
+        fs::write(anchor.join(files[2]), "package src\n\nfunc Late() {}\n").unwrap();
+        fs::write(anchor.join(files[3]), "package pkg\n\nfunc Inside() {}\n").unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree_as(&anchor, &files, &[], Some(0));
+        let lane = add_lane(&anchor, &root, "lane-refused");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        let refused = |stacked: &StackedStore| {
+            let cached = stacked
+                .recompute_dead_analysis(&crate::cancel::Cancel::new())
+                .unwrap()
+                .unwrap();
+            cached
+                .analysis
+                .as_ref()
+                .unwrap()
+                .partial_causes
+                .as_ref()
+                .and_then(|c| c.discovery_refused)
+                .unwrap_or(0)
+        };
+
+        // A tracked file, an untracked one and a directory become links out of
+        // the repository; two files are really deleted.
+        fs::remove_file(lane.join("src/svc.go")).unwrap();
+        symlink(outside.join("p.go"), lane.join("src/svc.go")).unwrap();
+        symlink(outside.join("absent.go"), lane.join("src/new.go")).unwrap();
+        fs::remove_file(lane.join("src/gone.go")).unwrap();
+        fs::remove_file(lane.join("src/late.go")).unwrap();
+        fs::remove_dir_all(lane.join("pkg")).unwrap();
+        symlink(&outside, lane.join("pkg")).unwrap();
+
+        let report = StackedStore::open(&lane).unwrap().sync_worktree().unwrap();
+        assert_eq!(
+            report.deleted_files, 3,
+            "gone.go, late.go, pkg/p.go: {report:?}"
+        );
+        let stacked = StackedStore::open(&lane).unwrap();
+        assert!(
+            stacked.symbols_for_file("pkg/p.go").unwrap().is_empty(),
+            "bytes outside the repository were indexed"
+        );
+        assert!(stacked.symbols_for_file("src/svc.go").unwrap().is_empty());
+        assert_eq!(refused(&stacked), 3, "src/svc.go, src/new.go, pkg");
+        let said = stacked.incompleteness_reason().unwrap().unwrap();
+        assert!(said.contains("3 deleted file(s)"), "{said}");
+        assert!(said.contains("3 refused path(s)"), "{said}");
+        for path in ["src/svc.go", "src/new.go", "pkg"] {
+            assert!(said.contains(path), "{said}");
+        }
+        assert!(stacked.unsynced_paths().unwrap().is_empty());
+        drop(stacked);
+
+        // A deleted file that comes back as a refused link is not covered by
+        // its deletion row, and the single-file sync records the refusal too.
+        symlink(outside.join("p.go"), lane.join("src/late.go")).unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        assert!(stacked.unsynced_paths().unwrap().contains("src/late.go"));
+        stacked.sync_file_from_disk("src/late.go").unwrap();
+        assert!(!stacked.unsynced_paths().unwrap().contains("src/late.go"));
+        assert_eq!(refused(&stacked), 4);
+
+        // Putting the files back clears their refusals.
+        for rel in ["src/svc.go", "src/late.go", "src/new.go"] {
+            fs::remove_file(lane.join(rel)).unwrap();
+        }
+        run_git_ok(&lane, &["checkout", "--", "src/svc.go", "src/late.go"]);
+        stacked.sync_worktree().unwrap();
+        let stacked = StackedStore::open(&lane).unwrap();
+        assert_eq!(refused(&stacked), 1, "only pkg is left");
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A lane over a base written with other extraction or resolver numbers
+    /// mixes old and new results, and says so; a base with this build's numbers
+    /// gets no such notice.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn stacked_base_with_other_numbers_is_named_in_the_answer() {
+        const NOTICE: &str = "different extraction or resolver numbers";
+        let said = |lane: &Path| {
+            StackedStore::open(lane)
+                .unwrap()
+                .incompleteness_reason()
+                .unwrap()
+                .unwrap_or_default()
+        };
+
+        // The resolver number: publish does not ask it, so an old donor gives
+        // an old base.
+        for (epoch, advice) in [(Some("1"), "devmap seed --stacked"), (None, "")] {
+            let root = temp_repo_dir("other-resolver");
+            let anchor = root.join("anchor");
+            seed_indexed_git_repo(&anchor);
+            if let Some(epoch) = epoch {
+                let conn = rusqlite::Connection::open(store_path(&anchor)).unwrap();
+                conn.execute(
+                    "UPDATE generations
+                        SET analysis_json = json_set(analysis_json, '$.resolver_epoch', ?1)",
+                    [epoch],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE generation_analysis_meta SET resolver_epoch = ?1",
+                    [epoch],
+                )
+                .unwrap();
+            }
+            let lane = add_lane(&anchor, &root, "lane");
+            provision_stacked_worktree(&anchor, &lane).unwrap();
+            let text = said(&lane);
+            assert_eq!(text.contains(NOTICE), epoch.is_some(), "{text}");
+            assert!(text.contains(advice), "{text}");
+            let _ = remove_readonly_tree(&root);
+        }
+
+        // The extraction number: publish refuses an old donor, so the lane's
+        // base is rewritten as an older binary would have left it.
+        let root = temp_repo_dir("other-extraction");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let lane = add_lane(&anchor, &root, "lane");
+        let mut lease = provision_stacked_worktree(&anchor, &lane).unwrap();
+        let base = lease.base_sqlite_path();
+        make_tree_writable(base.parent().unwrap());
+        set_file_writable(&base).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&base).unwrap();
+            let _: String = conn
+                .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+                .unwrap();
+            let changed = conn
+                .execute(
+                    "UPDATE file_payloads SET analyzer_version = analyzer_version || '0'",
+                    [],
+                )
+                .unwrap();
+            assert!(changed > 0);
+        }
+        set_file_readonly(&base).unwrap();
+        if let Some(csr) = &lease.csr {
+            set_file_readonly(&base.with_file_name(BASE_CSR)).unwrap();
+            assert!(csr.len > 0);
+        }
+        lease.base =
+            file_record(&File::open(&base).unwrap(), sha256_file_hex(&base).unwrap()).unwrap();
+        fs::write(
+            stack_lease_path(&lane.canonicalize().unwrap()),
+            serde_json::to_vec_pretty(&lease).unwrap(),
+        )
+        .unwrap();
+        let text = said(&lane);
+        assert!(
+            text.contains(NOTICE) && text.contains("devmap seed --stacked"),
+            "{text}"
+        );
         let _ = remove_readonly_tree(&root);
     }
 
