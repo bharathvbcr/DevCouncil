@@ -10890,6 +10890,23 @@ mod tests {
         (root, stacked)
     }
 
+    /// Seeding a lane that has changes of its own goes past the delta check and
+    /// takes each lock once: with one of them taken twice it would wait for
+    /// itself. The changes stay.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_lane_with_changes_is_seeded_again() {
+        let (root, stacked) = dirty_stacked_lane("seed-again");
+        drop(stacked);
+        let (anchor, lane) = (root.join("anchor"), root.join("lane-1"));
+        assert!(stack_delta_path(&lane.canonicalize().unwrap()).exists());
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+        assert!(stacked.has_delta_changes());
+        let _ = remove_readonly_tree(&root);
+    }
+
     /// The keyword page over a stacked store paired two independent
     /// "latest generation" reads: the rows, then the file list the scope is
     /// resolved against. A commit between them left rows from one generation
@@ -19814,8 +19831,9 @@ mod tests {
             let _ = remove_readonly_tree(&root);
         }
 
-        // The extraction number: publish refuses an old donor, so the lane's
-        // base is rewritten as an older binary would have left it.
+        // The extraction number: publish refuses an old donor, and a base from
+        // before texts were withheld is refused outright. So the lane's base is
+        // rewritten as a newer binary would have left it.
         let root = temp_repo_dir("other-extraction");
         let anchor = root.join("anchor");
         seed_indexed_git_repo(&anchor);
