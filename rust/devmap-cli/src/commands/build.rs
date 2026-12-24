@@ -473,8 +473,6 @@ fn run_build(
         Some(seed) => seed.stage(cli, progress)?,
         None => None,
     };
-    let include_code_graph = *write_manifest || staged_seed.is_some();
-    let emit_artifacts = include_code_graph || *write_repo_map;
     // `build_ms` starts here, once the lock is held, so it means the same on
     // this path as on the daemon's: time spent building, not time spent
     // queued behind another writer (that is the `writer:wait` stage). It ends
@@ -485,6 +483,19 @@ fn run_build(
         .map(|s| s.staged_path().to_path_buf())
         .unwrap_or_else(|| cli.db());
     let store = progress.timed("store:open", || Store::open(&active_db))?;
+    // The files exported from an earlier extractor's rows say what those rows
+    // said. The build that cleans the store writes them again, asked or not,
+    // unless something else wrote them: that would stop the build.
+    let (map_file, graph_file) = (
+        resolve_map_output(output, path),
+        resolve_graph_output(graph_output, path),
+    );
+    let renew_exports = store.may_hold_older_text()?
+        && devmap_query::consumer_artifacts_are_ours(&map_file, &graph_file);
+    let include_code_graph =
+        *write_manifest || staged_seed.is_some() || (renew_exports && graph_file.is_file());
+    let emit_artifacts =
+        include_code_graph || *write_repo_map || (renew_exports && map_file.is_file());
     // Whose store this is comes before whether it is sound, and both are read
     // before anything is written: a store of another live worktree is refused
     // whether it is damaged or not, and a damaged one is never answered

@@ -116,14 +116,20 @@ impl Store {
         if !self.log_is_empty()? {
             return Ok(Some(Self::BEING_READ.to_string()));
         }
+        // First, so that a directory that cannot be removed does not have the
+        // store rewritten by every build for nothing.
+        if let Some(path) = &self.db_path {
+            Self::remove_resolver_caches(path).map_err(|error| {
+                refusal(format!("a resolver cache could not be removed: {error}"))
+            })?;
+        }
         self.prune_generations(1, &[], true)?;
-        // Extractions, and declarations and verdicts read out of other commits,
-        // by whichever extractor ran then. All are made again when next needed.
-        lock_conn(&self.conn)?.execute_batch(
-            "DELETE FROM extraction_cache;
-             DELETE FROM breaking_file_decl_cache;
-             DELETE FROM breaking_range_verdict_cache;",
-        )?;
+        {
+            let mut conn = lock_conn(&self.conn)?;
+            let tx = conn.transaction()?;
+            crate::strip::empty_what_outlives_its_generation(&tx)?;
+            tx.commit()?;
+        }
         interruption::point("the rows are gone")?;
         self.rewrite_file()?;
         interruption::point("the file is rewritten")?;
@@ -132,14 +138,9 @@ impl Store {
             return Ok(Some(Self::BEING_READ.to_string()));
         }
         interruption::point("the log is empty")?;
-        if let Some(path) = &self.db_path {
-            #[cfg(feature = "parse")]
-            if let Some(dir) = path.parent() {
-                super::sweep_orphaned_build_temps(dir);
-            }
-            Self::remove_resolver_caches(path).map_err(|error| {
-                refusal(format!("a resolver cache could not be removed: {error}"))
-            })?;
+        #[cfg(feature = "parse")]
+        if let Some(dir) = self.db_path.as_deref().and_then(Path::parent) {
+            super::sweep_orphaned_build_temps(dir);
         }
         let conn = lock_conn(&self.conn)?;
         Self::stamp_clean(&conn)?;

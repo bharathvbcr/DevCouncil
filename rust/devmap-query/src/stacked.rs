@@ -772,6 +772,31 @@ fn lock_delta_writer_at(worktree_root: &Path, wait: std::time::Duration) -> Resu
     ordered_lock(LockRank::Delta, || Store::lock_writer_at(&delta_path, wait))
 }
 
+/// Whether another extractor wrote the delta at `path`. One that is locked is an
+/// error. One that cannot be read otherwise is left as it is: reads refuse it and
+/// say why, and the sync that repairs it empties it if it is outdated.
+fn delta_is_outdated(path: &Path) -> Result<bool> {
+    let written_by = DeltaStore::open_read_only(path).and_then(|delta| {
+        delta
+            .map(|delta| delta.extraction_schema_version())
+            .transpose()
+    });
+    match written_by {
+        Ok(None) => Ok(false),
+        Ok(Some(version)) => {
+            Ok(version.as_deref() != Some(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION))
+        }
+        Err(error)
+            if error
+                .downcast_ref::<devmap_store::delta::DeltaBusy>()
+                .is_some() =>
+        {
+            Err(error)
+        }
+        Err(_) => Ok(false),
+    }
+}
+
 /// The writer lock on the lane's `devmap.sqlite` path.
 fn lock_store_writer_at(store: &Path, wait: std::time::Duration) -> Result<OrderedLock> {
     ordered_lock(LockRank::Store, || Store::lock_writer_at(store, wait))
@@ -1996,6 +2021,9 @@ pub fn provision_stacked_worktree_with_gc(
     } else {
         None
     };
+    // One that another extractor wrote may hold text this one withholds, and
+    // the next sync makes it again from the files.
+    let delta_is_outdated = delta_is_outdated(&stack_delta_path(&wt_canon))?;
     let _bases_lock = lock_bases(&common_git_dir, BASES_LOCK_WAIT)?;
     let (published, manifest) = publish_base_snapshot_with(&source_canon, true)?;
     let key = BaseKey::of_manifest(&manifest)?;
@@ -2071,19 +2099,8 @@ pub fn provision_stacked_worktree_with_gc(
     if let Err(err) = placed {
         return Err(err.context(restack_hint(&lease_path)));
     }
-    // The next sync makes the delta again, from the files. One that another
-    // extractor wrote may hold text this one withholds.
-    let delta_path = stack_delta_path(&wt_canon);
-    if delta_path.exists() {
-        // One that does not open is left for the reads, which refuse it and
-        // say what is wrong with it.
-        if let Ok(Some(delta)) = DeltaStore::open_read_only(&delta_path) {
-            let written_by = delta.extraction_schema_version()?;
-            drop(delta);
-            if written_by.as_deref() != Some(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION) {
-                discard_staged(&delta_path);
-            }
-        }
+    if delta_is_outdated {
+        discard_staged(&stack_delta_path(&wt_canon));
     }
     let gc = gc_policy.map(|policy| {
         let policy = GcBasesPolicy {

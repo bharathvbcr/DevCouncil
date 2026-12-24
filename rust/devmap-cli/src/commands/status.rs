@@ -77,7 +77,13 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             );
             payload.insert("capabilities".into(), kernel_capabilities());
             // Not in the daemon's answer, whose fields are a shared contract.
-            attach_older_text(&mut payload, &Store::open_read_only(&db)?)?;
+            // Tolerant, because the daemon answered for a damaged search index.
+            if let Ok(store) = Store::open_read_only_with(
+                &db,
+                devmap_store::ReaderMemory::CURRENT.tolerating_full_text_damage(),
+            ) {
+                attach_older_text(&mut payload, &store);
+            }
             attach_rebuild_fields(&mut payload, false);
             payload.extend(host_contract_fields(
                 Some(devmap_store::CURRENT_SCHEMA_VERSION),
@@ -547,7 +553,15 @@ fn with_status_index_health(payload: &serde_json::Value) -> serde_json::Value {
 }
 
 fn emit_status(cli: &Cli, payload: &serde_json::Value) -> anyhow::Result<()> {
-    let payload = with_status_index_health(payload);
+    let mut payload = with_status_index_health(payload);
+    // `null` is "not known": no store, one of another schema, one that cannot
+    // be read. Every answer has the fields, so a script that waits for `false`
+    // does not take a missing one for it.
+    if let Some(fields) = payload.as_object_mut() {
+        for field in ["older_text_pending", "older_text_waits_for"] {
+            fields.entry(field).or_insert(serde_json::Value::Null);
+        }
+    }
     if cli.json {
         emit_json(cli, &payload)
     } else {
@@ -1099,26 +1113,27 @@ pub(crate) fn store_status_fields_with_options(
     }) else {
         unreachable!("json! of an object literal is an object")
     };
-    attach_older_text(&mut fields, store)?;
+    attach_older_text(&mut fields, store);
     Ok(fields)
 }
 
 /// Whether text that an earlier extractor stored, and this one withholds, may
 /// still be in the file, and why a build could not take it out now: `null` when
-/// the next one can.
-fn attach_older_text(
-    payload: &mut serde_json::Map<String, serde_json::Value>,
-    store: &Store,
-) -> anyhow::Result<()> {
-    let pending = store.may_hold_older_text()?;
+/// the next one can. A store that cannot be asked gets neither field here, and
+/// [`emit_status`] says so.
+fn attach_older_text(payload: &mut serde_json::Map<String, serde_json::Value>, store: &Store) {
+    let Ok(pending) = store.may_hold_older_text() else {
+        return;
+    };
     let waits_for = if pending {
-        store.older_text_waits_for()?
+        store
+            .older_text_waits_for()
+            .unwrap_or_else(|error| Some(error.to_string()))
     } else {
         None
     };
     payload.insert("older_text_pending".into(), serde_json::json!(pending));
     payload.insert("older_text_waits_for".into(), serde_json::json!(waits_for));
-    Ok(())
 }
 
 /// `rebuild_required` / `rebuild_reason` — distinct from `is_fresh`.

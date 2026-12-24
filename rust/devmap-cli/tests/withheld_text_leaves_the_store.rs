@@ -592,10 +592,83 @@ fn a_store_that_was_not_cleaned_is_no_base_for_a_lane() {
             [],
         )
         .unwrap();
+    let aged = fs::read(&delta).unwrap();
     fs::write(lane.join("app.py"), "def f():\n    return 1\n").unwrap();
-    succeed(&lane, &args);
-    let after = found(&state, &words);
-    assert!(after.is_empty(), "the lane still holds {after:#?}");
+    for step in [&args[..], &["seed", "--sync-delta"]] {
+        fs::write(&delta, &aged).unwrap();
+        // Somebody writes to it: it cannot be asked, and is not passed over.
+        let writer = Connection::open(&delta).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(!devmap(&lane, step).status.success(), "{step:?}");
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+        assert!(!found(&state, &words).is_empty());
+        succeed(&lane, step);
+        let after = found(&state, &words);
+        assert!(
+            after.is_empty(),
+            "{step:?}: the lane still holds {after:#?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// An exported graph repeats what the rows said. The build that cleans the
+/// store writes it again, and leaves a project without one as it is. A file
+/// that something else wrote stays, and does not stop the build.
+#[test]
+fn a_clean_up_renews_the_exported_graph() {
+    for (manifest, ours) in [(true, true), (true, false), (false, true)] {
+        let root = scratch("exported");
+        fs::write(root.join("app.py"), "def f():\n    return 1\n").unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "x"]);
+        let first = ["build", "--manifest"];
+        succeed(&root, if manifest { &first } else { &first[..1] });
+        age(&root);
+        let graph = root.join(".devmap/graph/code_graph.json");
+        assert_eq!(graph.is_file(), manifest);
+        if manifest {
+            let mut exported: Value = serde_json::from_slice(&fs::read(&graph).unwrap()).unwrap();
+            exported["left"] = "qzexported9k".into();
+            if !ours {
+                exported["meta"]["map_engine"] = "another".into();
+            }
+            fs::write(&graph, exported.to_string()).unwrap();
+        }
+        fs::write(root.join("app.py"), "def g():\n    return 1\n").unwrap();
+        succeed(&root, &["build"]);
+        assert_eq!(older_text_pending(&root), false);
+        assert_eq!(graph.is_file(), manifest);
+        let after = found(&root.join(".devmap"), &["qzexported9k".to_string()]);
+        assert_eq!(after.is_empty(), ours, "{after:#?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+/// A script waits for `false`, so an answer that does not know says `null`.
+#[test]
+fn a_status_that_does_not_know_says_so() {
+    let root = scratch("status-null");
+    fs::write(root.join("app.py"), "def f():\n    return 1\n").unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "x"]);
+    let unknown = |what: &str| {
+        let status: Value = serde_json::from_str(&succeed(&root, &["status", "--json"])).unwrap();
+        for field in ["older_text_pending", "older_text_waits_for"] {
+            assert_eq!(status.get(field), Some(&Value::Null), "{what}: {status}");
+        }
+    };
+    unknown("no store");
+    succeed(&root, &["build"]);
+    assert_eq!(older_text_pending(&root), false);
+    Connection::open(store_of(&root))
+        .unwrap()
+        .pragma_update(None, "user_version", 45)
+        .unwrap();
+    unknown("a store of another schema");
     let _ = fs::remove_dir_all(&root);
 }
 

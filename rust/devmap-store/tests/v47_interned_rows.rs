@@ -1062,6 +1062,45 @@ fn a_clean_up_that_stops_is_not_taken_for_done() {
     }
 }
 
+/// Every row that names a generation or a stored file names one that is left.
+#[test]
+fn a_cleaned_store_has_no_row_of_an_older_generation() {
+    let dir = scratch("older-rows");
+    let db = dir.join("store.sqlite");
+    stamped_store_with_an_older_generation(&db);
+    let store = Store::open(&db).unwrap();
+    assert_eq!(store.take_out_older_text().unwrap(), None);
+    let conn = Connection::open(&db).unwrap();
+    let columns: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT t.name, c.name FROM sqlite_master t, pragma_table_info(t.name) c
+              WHERE t.type = 'table' AND c.name IN ('generation_id', 'payload_id', 'valid_to')
+                AND t.name NOT IN ('build_history', 'fts_integrity_watermark')",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(columns.len() > 20, "{columns:?}");
+    for (table, column) in columns {
+        let older = match column.as_str() {
+            "generation_id" => "generation_id <> (SELECT max(id) FROM generations)",
+            "payload_id" => "payload_id NOT IN (SELECT payload_id FROM file_rows)",
+            _ => "valid_to IS NOT NULL",
+        };
+        let rows: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM \"{table}\" WHERE {older}"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "{table}.{column}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// An ordinary prune can delete the last row that shows what an earlier version
 /// wrote. The stamp goes with it.
 #[test]

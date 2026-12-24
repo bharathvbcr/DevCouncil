@@ -396,6 +396,8 @@ impl DeltaStore {
                 tx.commit()
             });
         schema.with_context(|| format!("cannot initialize delta schema at {}", path.display()))?;
+        empty_if_outdated(&mut conn)
+            .with_context(|| format!("cannot empty the outdated delta {}", path.display()))?;
         Ok(Self {
             conn: Mutex::new(conn),
             path,
@@ -1369,6 +1371,37 @@ fn insert_file_architecture(
             }
         }
     }
+    Ok(())
+}
+
+/// Empty a delta that another extractor wrote. A write stamps the whole file
+/// with the current number, so rows from before may not stay beside it: they
+/// would pass for current, and may hold text that is withheld by now. The next
+/// sync finds their paths uncovered and reads the files again.
+fn empty_if_outdated(conn: &mut Connection) -> Result<()> {
+    let current = devmap_extract::cache::EXTRACTION_SCHEMA_VERSION;
+    if read_extraction_schema_version(conn)?.as_deref() == Some(current) {
+        return Ok(());
+    }
+    // Overwrites the deleted rows, which a freed page would keep.
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tables = tx
+        .prepare(
+            "SELECT name FROM sqlite_master
+              WHERE type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!'",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for table in tables {
+        tx.execute(&format!("DELETE FROM \"{table}\""), [])?;
+    }
+    tx.execute(
+        "INSERT INTO delta_meta (key, value) VALUES (?1, ?2)",
+        params![EXTRACTION_SCHEMA_VERSION_KEY, current],
+    )?;
+    tx.commit()?;
+    conn.pragma_update(None, "secure_delete", "OFF")?;
     Ok(())
 }
 

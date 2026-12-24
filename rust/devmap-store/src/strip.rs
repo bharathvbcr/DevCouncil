@@ -36,65 +36,79 @@ enum Fate {
     Emptied,
 }
 
-use Fate::{Emptied, Kept, Rewritten};
+/// Where a row stands once the generation it came from is gone. The clean-up
+/// after an extractor withholds more goes by it: see `db/clean.rs`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Past {
+    /// Deleted with its generation, or swept when nothing names it.
+    Follows,
+    /// Kept for a later run whatever its age, so the clean-up empties it.
+    Outlives,
+    /// Paths, commits and counts, which no rule withholds.
+    Names,
+}
 
-/// What becomes of every table of the current schema. The full-text indexes
-/// are named by their virtual table; SQLite's own shadow tables follow it.
-const TABLES: &[(&str, Fate)] = &[
-    ("ask_body_fts", Emptied),
-    ("ask_fts", Rewritten),
-    ("breaking_file_decl_cache", Emptied),
-    ("breaking_range_verdict_cache", Emptied),
-    ("build_history", Kept),
-    ("clone_block_rows", Kept),
-    ("delta_file_state", Emptied),
-    ("delta_patch_meta", Emptied),
-    ("delta_patch_prior_payloads", Emptied),
-    ("delta_resolution_meta", Emptied),
-    ("delta_resolver_patches", Emptied),
-    ("digest_rows", Kept),
-    ("edge_facts", Kept),
-    ("extraction_cache", Emptied),
-    ("extraction_retry", Emptied),
-    ("file_payloads", Rewritten),
-    ("file_rows", Kept),
-    ("fts_integrity_watermark", Kept),
-    ("generation_analysis_meta", Kept),
-    ("generation_coverage_gaps", Rewritten),
-    ("generation_dead_symbols", Rewritten),
-    ("generation_edge_snapshots", Kept),
-    ("generation_file_coupling", Kept),
-    ("generation_file_subsystems", Kept),
-    ("generation_god_nodes", Kept),
-    ("generation_import_cycles", Kept),
-    ("generation_intel_meta", Kept),
-    ("generation_layers", Kept),
-    ("generation_package_deps", Kept),
-    ("generation_package_members", Kept),
-    ("generation_packages", Kept),
-    ("generation_scoped_attribution_buckets", Emptied),
-    ("generation_status_summary", Kept),
-    ("generation_subsystem_edges", Kept),
-    ("generation_subsystems", Kept),
-    ("generation_summary_snapshots", Emptied),
-    ("generations", Rewritten),
-    ("ledger_rows", Rewritten),
-    ("ledger_text_shapes", Rewritten),
-    ("ledger_texts", Kept),
-    ("literal_rows", Emptied),
-    ("literal_values", Emptied),
-    ("nodes_fts", Kept),
-    ("nodes_fts_map", Kept),
-    ("paths", Kept),
-    ("payload_nodes", Kept),
-    ("payload_route_sites", Rewritten),
-    ("payload_routes", Rewritten),
-    ("pending_paths", Kept),
-    ("pending_state", Kept),
-    ("reader_compat", Kept),
-    ("seed_rebind", Kept),
-    ("symbol_text_sweep", Kept),
-    ("symbol_texts", Rewritten),
+use Fate::{Emptied, Kept, Rewritten};
+use Past::{Follows, Names, Outlives};
+
+/// What becomes of every table of the current schema: in an archive, and in a
+/// store that is cleaned. The full-text indexes are named by their virtual
+/// table; SQLite's own shadow tables follow it.
+const TABLES: &[(&str, Fate, Past)] = &[
+    ("ask_body_fts", Emptied, Follows),
+    ("ask_fts", Rewritten, Follows),
+    ("breaking_file_decl_cache", Emptied, Outlives),
+    ("breaking_range_verdict_cache", Emptied, Outlives),
+    ("build_history", Kept, Names),
+    ("clone_block_rows", Kept, Follows),
+    ("delta_file_state", Emptied, Outlives),
+    ("delta_patch_meta", Emptied, Outlives),
+    ("delta_patch_prior_payloads", Emptied, Outlives),
+    ("delta_resolution_meta", Emptied, Outlives),
+    ("delta_resolver_patches", Emptied, Outlives),
+    ("digest_rows", Kept, Follows),
+    ("edge_facts", Kept, Follows),
+    ("extraction_cache", Emptied, Outlives),
+    ("extraction_retry", Emptied, Outlives),
+    ("file_payloads", Rewritten, Follows),
+    ("file_rows", Kept, Follows),
+    ("fts_integrity_watermark", Kept, Names),
+    ("generation_analysis_meta", Kept, Follows),
+    ("generation_coverage_gaps", Rewritten, Follows),
+    ("generation_dead_symbols", Rewritten, Follows),
+    ("generation_edge_snapshots", Kept, Follows),
+    ("generation_file_coupling", Kept, Follows),
+    ("generation_file_subsystems", Kept, Follows),
+    ("generation_god_nodes", Kept, Follows),
+    ("generation_import_cycles", Kept, Follows),
+    ("generation_intel_meta", Kept, Follows),
+    ("generation_layers", Kept, Follows),
+    ("generation_package_deps", Kept, Follows),
+    ("generation_package_members", Kept, Follows),
+    ("generation_packages", Kept, Follows),
+    ("generation_scoped_attribution_buckets", Emptied, Follows),
+    ("generation_status_summary", Kept, Follows),
+    ("generation_subsystem_edges", Kept, Follows),
+    ("generation_subsystems", Kept, Follows),
+    ("generation_summary_snapshots", Emptied, Follows),
+    ("generations", Rewritten, Follows),
+    ("ledger_rows", Rewritten, Follows),
+    ("ledger_text_shapes", Rewritten, Follows),
+    ("ledger_texts", Kept, Follows),
+    ("literal_rows", Emptied, Follows),
+    ("literal_values", Emptied, Follows),
+    ("nodes_fts", Kept, Follows),
+    ("nodes_fts_map", Kept, Follows),
+    ("paths", Kept, Names),
+    ("payload_nodes", Kept, Follows),
+    ("payload_route_sites", Rewritten, Follows),
+    ("payload_routes", Rewritten, Follows),
+    ("pending_paths", Kept, Names),
+    ("pending_state", Kept, Names),
+    ("reader_compat", Kept, Names),
+    ("seed_rebind", Kept, Names),
+    ("symbol_text_sweep", Kept, Names),
+    ("symbol_texts", Rewritten, Follows),
 ];
 
 /// Take the text of string literals out of the staged snapshot at `staged`.
@@ -181,18 +195,29 @@ fn undecided_table(conn: &Connection) -> Result<Option<String>> {
             .find_map(|suffix| name.strip_suffix(suffix))
             .filter(|index| index.ends_with("_fts"))
             .unwrap_or(&name);
-        if !TABLES.iter().any(|(table, _)| *table == shadowed) {
+        if !TABLES.iter().any(|(table, ..)| *table == shadowed) {
             return Ok(Some(name));
         }
     }
     Ok(None)
 }
 
+/// Empty the tables whose rows outlive the generation they were made from. All
+/// of them are caches; the next run that needs one makes it again.
+pub(crate) fn empty_what_outlives_its_generation(conn: &Connection) -> rusqlite::Result<()> {
+    for (table, _, past) in TABLES {
+        if *past == Outlives {
+            conn.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+    }
+    Ok(())
+}
+
 /// Apply [`TABLES`] and return how many rows changed: none, for a store that
 /// has been through this.
 fn rewrite(conn: &Connection) -> Result<usize> {
     let mut changed = 0;
-    for (table, fate) in TABLES {
+    for (table, fate, _) in TABLES {
         if *fate == Emptied && *table != "ask_body_fts" {
             changed += conn.execute(&format!("DELETE FROM {table}"), [])?;
         }
@@ -536,4 +561,146 @@ fn rewrite_gaps(conn: &Connection) -> Result<usize> {
         }
     }
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEFTOVER: &str = "qzleftover9k";
+
+    /// A new store in a directory of its own.
+    fn fresh(tag: &str) -> (std::path::PathBuf, Connection) {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-strip-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        drop(Store::open(dir.join("store.sqlite")).unwrap());
+        let conn = Connection::open(dir.join("store.sqlite")).unwrap();
+        (dir, conn)
+    }
+
+    /// The columns of `table` that can hold text.
+    fn text_columns(conn: &Connection, table: &str) -> Vec<String> {
+        conn.prepare(&format!(
+            "SELECT name FROM pragma_table_info('{table}') WHERE type NOT IN ('INTEGER', 'REAL')"
+        ))
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    /// A table nobody decided about is what lets text through, in an archive
+    /// and in a cleaned store alike. A new one fails here until it is listed.
+    #[test]
+    fn every_table_is_listed_and_every_listed_one_exists() {
+        let (dir, conn) = fresh("listed");
+        assert_eq!(undecided_table(&conn).unwrap(), None);
+        for (table, ..) in TABLES {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(exists, "{table} is listed and not in the schema");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A table that is neither emptied nor deleted from holds these texts, and
+    /// a further column needs a reason to join them.
+    #[test]
+    fn a_table_that_is_left_alone_has_no_column_for_source_text() {
+        let (dir, conn) = fresh("listed");
+        let mut found = Vec::new();
+        for (table, _, past) in TABLES {
+            if *past == Names {
+                for column in text_columns(&conn, table) {
+                    found.push(format!("{table}.{column}"));
+                }
+            }
+        }
+        assert_eq!(
+            found,
+            [
+                "build_history.head_sha",
+                "paths.path",
+                "pending_paths.path",
+                "pending_state.epoch",
+                "pending_state.repo_root",
+                "seed_rebind.seeded_repo_root",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clean_up_empties_every_table_that_outlives_its_generation() {
+        let (dir, conn) = fresh("outlives");
+        drop(conn);
+        let db = dir.join("store.sqlite");
+        let store = Store::open(&db).unwrap();
+        let mut planted = 0;
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON;")
+                .unwrap();
+            for (table, _, past) in TABLES {
+                if *past != Outlives {
+                    continue;
+                }
+                let columns = conn
+                    .prepare(&format!(
+                        "SELECT name, type FROM pragma_table_info('{table}')"
+                    ))
+                    .unwrap()
+                    .query_map([], |row| {
+                        let kind: String = row.get(1)?;
+                        let value = match kind.as_str() {
+                            "INTEGER" | "REAL" => "1".to_string(),
+                            _ => format!("'{LEFTOVER}'"),
+                        };
+                        Ok((row.get::<_, String>(0)?, value))
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                let (names, values): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+                planted += conn
+                    .execute(
+                        &format!(
+                            "INSERT INTO {table} ({}) VALUES ({})",
+                            names.join(", "),
+                            values.join(", ")
+                        ),
+                        [],
+                    )
+                    .unwrap_or_else(|error| panic!("{table}: {error}"));
+            }
+        }
+        assert!(planted > 5);
+        let holds = |what: &str| {
+            [db.clone(), sidecar(&db, "-wal")]
+                .iter()
+                .filter_map(|path| std::fs::read(path).ok())
+                .any(|bytes| {
+                    bytes
+                        .windows(what.len())
+                        .any(|here| here == what.as_bytes())
+                })
+        };
+        assert!(holds(LEFTOVER));
+        assert_eq!(store.take_out_older_text().unwrap(), None);
+        assert!(!holds(LEFTOVER), "the cleaned file still holds it");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

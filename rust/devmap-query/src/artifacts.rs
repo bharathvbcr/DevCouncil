@@ -1042,6 +1042,16 @@ pub(crate) fn is_foreign_artifact(path: &Path, engine_pointer: &str) -> anyhow::
         != Some(CONSUMER_MAP_ENGINE))
 }
 
+/// Whether neither consumer artifact would be refused as foreign: each is
+/// absent, or this kernel wrote it.
+pub fn consumer_artifacts_are_ours(map: &Path, code_graph: &Path) -> bool {
+    [(map, "/map_engine"), (code_graph, "/meta/map_engine")]
+        .into_iter()
+        .all(|(path, engine)| {
+            !path.exists() || is_foreign_artifact(path, engine).is_ok_and(|foreign| !foreign)
+        })
+}
+
 /// `<db>.artifacts.json` — the stamp beside the store the artifacts came from.
 ///
 /// Beside the store rather than beside the artifacts: it describes what *this*

@@ -458,10 +458,13 @@ redacted afterwards.
   sweeps the text dictionaries, merges the full-text indexes and rewrites the
   store, so freed pages go as well. That takes free space of about twice the
   store, and once its size on the disk of the temporary folder. Without it, or while another process is reading, the build says that
-  the clean-up waits, `devmap status` reports `older_text_pending`, no lane is
-  based on the store, and the next build tries again. The copy of a store in
-  an archive made earlier, in a backup or in a lane's sealed base is not
-  reached: delete those archives and seed the lanes again.
+  the clean-up waits, `devmap status --json` has `older_text_pending: true`
+  with the reason in `older_text_waits_for` (`null` in both means that it could
+  not tell), no lane is based on the store, and the next build tries again. The
+  build that cleans also writes `repo_map.json` and `code_graph.json` again
+  where they exist. The copy of a store in an archive made earlier, in a backup
+  or in a lane's sealed base is not reached, nor is a file exported elsewhere:
+  delete those, and seed the lanes again.
 
 ## Verification
 
