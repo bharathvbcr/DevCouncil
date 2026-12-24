@@ -959,7 +959,8 @@ fn cursor_post_tool_use_navigation_emits_additional_context_json() {
         .as_str()
         .unwrap_or_else(|| panic!("missing additional_context: {value}"));
     assert!(
-        ctx.contains("Ask DevMap") || ctx.contains("devmap"),
+        // Not "devmap" alone, which the folder's own name can hold.
+        ctx.contains("Ask DevMap") || ctx.contains("DevMap has"),
         "first-nav directive missing: {ctx}"
     );
     assert!(value.get("permission").is_none(), "{value}");
