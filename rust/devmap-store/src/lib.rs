@@ -1,9 +1,13 @@
+#[cfg(test)]
+include!("../../testsupport/scratch.rs");
+
 pub mod architecture;
 pub mod ask_fts;
 pub mod coverage;
 pub mod csr;
 pub mod db;
 pub mod delta;
+pub mod disk_space;
 pub mod edge_index;
 pub mod index_state;
 // The extraction and resolution-reuse caches belong to the *build* path: they
@@ -55,10 +59,10 @@ pub use db::{
     CallersPage, CypherEdgeRow, CypherNodeRow, DeadFilter, DeadPage, DeltaGenerationPersist,
     DeltaResolverPatchPersist, FileEdges, FileSymbolsPage, GenerationKindStats, GenerationSidecars,
     GenerationWriteOpts, KeywordNarrowing, LiteralPage, MissingDeclaredIndexes,
-    MultiFileSymbolsPage, PageSizeConversion, PendingClaim, PendingEnqueueReport, PendingReconcile,
-    PendingSupersede, PendingWatermark, PersistFastPathStats, PrecomputedIntelMeta,
-    QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage,
-    SourceTreeDelta, Store, StoreHealthSummary, StoreStatus, StoredEdge, StoredFile,
+    MultiFileSymbolsPage, NoRoomForUpgrade, PageSizeConversion, PendingClaim, PendingEnqueueReport,
+    PendingReconcile, PendingSupersede, PendingWatermark, PersistFastPathStats,
+    PrecomputedIntelMeta, QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing,
+    SearchPage, SourceTreeDelta, Store, StoreHealthSummary, StoreStatus, StoredEdge, StoredFile,
     StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan,
     StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol, StoredSymbolDefinition,
     StreamedDeltaFileState, TempBlobFile, UnresolvedSiteRow, UnresolvedSitesByName,

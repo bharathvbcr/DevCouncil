@@ -36,7 +36,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const CONTRACT: &[u8] = include_bytes!("../../dc-evidence/fixtures/v1/differential-contract.json");
 const AGREED: &[u8] = include_bytes!("../../dc-evidence/fixtures/v1/differential-bundle.json");
@@ -59,13 +58,7 @@ const CAPABILITY_SHA256: &str = "1a4bf7dac3b78318718a5047937473da4898acfb53cbbc9
 /// Per-process and per-call, because the artifact is resolved against
 /// `--artifacts-root` and two tests sharing one root would race on it.
 fn fixture(bundle: &[u8]) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
-        "dc-differential-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir(&root).unwrap();
+    let root = testdir::create("differential").canonicalize().unwrap();
     std::fs::write(root.join("differential-contract.json"), CONTRACT).unwrap();
     std::fs::write(root.join("bundle.json"), bundle).unwrap();
     std::fs::write(root.join("differential-report.txt"), REPORT).unwrap();
@@ -177,3 +170,5 @@ fn the_mismatch_count_is_what_fails_and_the_unrelated_clauses_still_pass() {
         "the case count is unaffected by a mismatch and must still pass: {reply}"
     );
 }
+
+include!("../../testsupport/scratch.rs");

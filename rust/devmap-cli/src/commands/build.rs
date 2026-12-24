@@ -469,7 +469,10 @@ fn run_build(
     // A staged `--seed-from` stays off `cli.db()` until this worktree's own
     // generation commits, and always writes consumer artifacts (`repo_map.json`
     // and `code_graph.json`) so a seeded worktree never lacks a manifest (`F2`).
-    let mut staged_seed = seed.as_ref().and_then(|seed| seed.stage(cli, progress));
+    let mut staged_seed = match &seed {
+        Some(seed) => seed.stage(cli, progress)?,
+        None => None,
+    };
     let include_code_graph = *write_manifest || staged_seed.is_some();
     let emit_artifacts = include_code_graph || *write_repo_map;
     // `build_ms` starts here, once the lock is held, so it means the same on
@@ -2240,7 +2243,20 @@ fn run_build(
                 narrowed_affected.iter().cloned().collect();
             let deleted_set: std::collections::BTreeSet<String> =
                 explicit_deleted.iter().cloned().collect();
-            let scoped_result = if explicit_affected.is_empty() {
+            // A scoped write compares only the re-resolved files, so it is
+            // refused where every row must be compared. Settled here, while the
+            // full corpus can still be loaded. `parse_failed_files` lists the
+            // whole corpus's failures, which the slice does not hold.
+            let scope_is_writable = explicit_affected.is_empty()
+                && !*verify_rows
+                && all_blobs_match_binding
+                && !narrowed_affected.is_empty()
+                && prev_ana
+                    .partial_causes
+                    .as_ref()
+                    .is_none_or(|causes| causes.parse_failed == 0)
+                && store.digests_account_for_live_rows()?;
+            let scoped_result = if scope_is_writable {
                 if let BuildResolution::Owned(scoped_res) = &resolution {
                     progress.timed("analyze:incremental", || {
                         Ok::<_, !>(

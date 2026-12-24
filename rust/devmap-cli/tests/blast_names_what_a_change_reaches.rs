@@ -17,15 +17,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
-
-static SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
 fn temp_root(label: &str) -> PathBuf {
-    let seq = SEQUENCE.fetch_add(1, Ordering::SeqCst);
-    let root =
-        std::env::temp_dir().join(format!("devmap-blast-{label}-{}-{seq}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = crate::testdir::create(&format!("blast-{label}"));
     std::fs::create_dir_all(root.join("src")).expect("temp root");
     root
 }

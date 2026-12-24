@@ -5066,13 +5066,13 @@ mod lazy_source_verification {
                     .reverify_lazily(QuerySourceFreshness::unverified("stale"))
             });
             // Release the gate only once the query has answered or has been
-            // kept waiting for it by a bounded number of polls. A query that
-            // turns away on a held gate answers at once, so it is finished
-            // here; one that waits for the gate is not, and is released.
-            for _ in 0..2000 {
-                if asked.is_finished() {
-                    break;
-                }
+            // kept waiting for it for a while. A query that turns away on a
+            // held gate answers at once, so it is finished here; one that
+            // waits for the gate is not, and is released. Bounded by time and
+            // not by polls: at background priority macOS stretches a 1 ms
+            // sleep to about 60 ms, and 2,000 of them outlast the stamp.
+            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !asked.is_finished() && std::time::Instant::now() < give_up {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let answered_while_held = asked.is_finished();

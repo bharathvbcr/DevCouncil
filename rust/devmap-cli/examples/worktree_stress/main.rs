@@ -31,8 +31,8 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use support::{
     classify_startup, daemon_exit_report, finalize_pass_flag, graph_proves_equivalence,
-    require_ipc_probe, retry_file_operation, ProbeAdmission, StartBarrier, StartupDecision,
-    DAEMON_EXIT_LOG_TAIL_BYTES,
+    index_history, require_ipc_probe, retry_file_operation, ProbeAdmission, StartBarrier,
+    StartupDecision, DAEMON_EXIT_LOG_TAIL_BYTES,
 };
 
 #[cfg(windows)]
@@ -624,8 +624,10 @@ fn execute(
             }
             bail!(
                 "worktree {i} did not converge after round {cycle} within 120 s; last poll: \
-                 {last}; files now: {}; daemon log tail:\n{}\nwatcher events tail:\n{}",
+                 {last}; files now: {}; index history:\n{}\ndaemon log tail:\n{}\n\
+                 watcher events tail:\n{}",
                 agent_files(&roots[i]),
+                index_history_text(&dbs[i]),
                 log_tail(&daemon_logs[i], 8192),
                 log_tail(&events_log(&daemon_logs[i]), 65536)
             )
@@ -806,6 +808,14 @@ fn agent_files(root: &Path) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// [`index_history`] of the store at `db`, or why there is none.
+fn index_history_text(db: &Path) -> String {
+    match open_readonly(db).and_then(|conn| Ok(index_history(&conn)?)) {
+        Ok(rows) => rows.join("\n"),
+        Err(error) => format!("(the index could not be read: {error:#})"),
+    }
 }
 
 fn log_tail(log_path: &Path, bytes: u64) -> String {

@@ -306,7 +306,7 @@ impl Store {
                  or without entry wiring; the store has been left unmigrated"
             )));
         }
-        Self::release_free_pages(conn)
+        Ok(())
     }
 
     /// The v30 rung: record the active corpus-policy rule-set stamp on each
@@ -646,8 +646,7 @@ impl Store {
         }
         // Every pair it held is in `delta_file_state.deps_blob` too.
         conn.execute_batch("DROP TABLE IF EXISTS delta_bucket_deps;")?;
-        conn.execute_batch(V47_PAYLOAD_VERSION_INDEX)?;
-        Self::release_free_pages(conn)
+        conn.execute_batch(V47_PAYLOAD_VERSION_INDEX)
     }
 
     /// Populate `ask_body_fts` for every stored payload, reading one file at a
@@ -1001,12 +1000,13 @@ impl Store {
         Ok(())
     }
 
-    /// Hand every free page back to the filesystem, stepping the pragma to
-    /// exhaustion (it frees one page per row stepped, and `execute_batch`
+    /// Hand up to `pages` free pages back to the filesystem, or every one for 0,
+    /// stepping the pragma to exhaustion (it frees one page per row stepped, and `execute_batch`
     /// steps once). A store whose `auto_vacuum` is not incremental has nothing
     /// to hand back and the pragma is a no-op.
-    fn release_free_pages(conn: &Connection) -> Result<()> {
-        let mut stmt = conn.prepare("PRAGMA incremental_vacuum")?;
+    fn release_free_pages(conn: &Connection, pages: i64) -> Result<()> {
+        // A pragma's argument cannot be bound.
+        let mut stmt = conn.prepare(&format!("PRAGMA incremental_vacuum({pages})"))?;
         let mut rows = stmt.query([])?;
         while rows.next()?.is_some() {}
         Ok(())
@@ -1283,27 +1283,121 @@ impl Store {
     }
 
     pub(super) fn migrate(conn: &mut Connection, store: &str) -> Result<()> {
-        // Hold one SQLite writer transaction from the version read through
-        // validation. Per-rung transactions let a slow opener stamp an older
-        // version over a peer's completed upgrade. Failure rolls back the whole
-        // migration; no reader can observe a partially upgraded schema.
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::migrate_locked(&tx, store, false)?;
-        tx.commit()
+        Self::migrate_in_one_transaction(conn, store, false)
     }
 
     pub(super) fn migrate_tolerating_full_text_damage(
         conn: &mut Connection,
         store: &str,
     ) -> Result<Option<String>> {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::migrate_locked(&tx, store, true)?;
-        tx.commit()?;
+        Self::migrate_in_one_transaction(conn, store, true)?;
         // Probe `nodes_fts` after committing the migration transaction: when
         // `nodes_fts_config` is damaged, instantiating the FTS5 virtual table
         // inside an open write transaction causes SQLite's `COMMIT` itself to
         // fail with `SQLITE_CORRUPT` even though no pages were dirtied.
         Ok(Self::validate_schema_naming_index_damage(conn)?.map(|damage| damage.to_string()))
+    }
+
+    /// Hold one SQLite writer transaction from the version read through
+    /// validation. Per-rung transactions let a slow opener stamp an older
+    /// version over a peer's completed upgrade. Failure rolls back the whole
+    /// migration; no reader can observe a partially upgraded schema.
+    fn migrate_in_one_transaction(
+        conn: &mut Connection,
+        store: &str,
+        tolerate_full_text_damage: bool,
+    ) -> Result<()> {
+        let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let upgrades = version != 0 && version != CURRENT_SCHEMA_VERSION;
+        let migrated = (|| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            Self::migrate_locked(&tx, store, tolerate_full_text_damage)?;
+            tx.commit()
+        })();
+        if !upgrades {
+            return migrated;
+        }
+        if let Err(error) = migrated {
+            // SQLite keeps what a rolled-back transaction wrote to the log
+            // until somebody empties it, and the disk may be full because of
+            // it. A reader in the way is not worth hiding the failure for.
+            let _ = Self::truncate_wal(conn, std::time::Duration::ZERO);
+            return Err(error);
+        }
+        // The upgrade is done. What this leaves, the next builds reclaim.
+        if let Err(error) = Self::reclaim_after_an_upgrade(conn) {
+            eprintln!("devmap-store: {store} was upgraded, but not made smaller yet: {error}");
+        }
+        Ok(())
+    }
+
+    /// Refuse a store at `version` that the disk has no room to upgrade. Asked
+    /// before the connection is configured: a change of journal mode is a write.
+    pub(super) fn refuse_an_upgrade_without_room(
+        conn: &Connection,
+        store: &str,
+        version: i32,
+    ) -> Result<()> {
+        if version == 0 || version == CURRENT_SCHEMA_VERSION {
+            return Ok(());
+        }
+        let Some(dir) = conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .and_then(|path| Path::new(path).parent())
+        else {
+            return Ok(());
+        };
+        let size: i64 = conn.query_row(
+            "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+            [],
+            |row| row.get(0),
+        )?;
+        let need = crate::disk_space::upgrade_needs(size.unsigned_abs());
+        let mut free = crate::disk_space::free_bytes(dir);
+        if free.is_some_and(|free| free < need) {
+            // What a killed upgrade left in the log counts as used until it is
+            // emptied. A reader in the way leaves the answer as it was.
+            let _ = Self::truncate_wal(conn, std::time::Duration::ZERO);
+            free = crate::disk_space::free_bytes(dir);
+        }
+        match free {
+            Some(free) if free < need => Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                super::NoRoomForUpgrade::new(store, version, need, free),
+            ))),
+            Some(_) => Ok(()),
+            None => {
+                eprintln!(
+                    "devmap-store: could not tell how much space is free for upgrading {store}; \
+                     going on, and a failure would leave the store as it was"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Hand back the pages the old tables held, a bounded step at a time.
+    ///
+    /// Inside the upgrade's transaction every moved page went to the log beside
+    /// what the upgrade had written, at the moment the disk was fullest. Each
+    /// step here is its own transaction, and the log is emptied before the next.
+    fn reclaim_after_an_upgrade(conn: &Connection) -> Result<()> {
+        let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        let step = Self::incremental_vacuum_max_pages(page_size);
+        let mut left = i64::MAX;
+        loop {
+            let (busy, ..) = Self::truncate_wal(conn, Self::CHECKPOINT_BUSY_TIMEOUT)?;
+            let free: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+            // Only an INCREMENTAL store can hand pages back this way, with a
+            // reader on the log each step would only make it longer, and a step
+            // that freed nothing would be repeated for ever.
+            if busy != 0 || auto_vacuum != 2 || free == 0 || free >= left {
+                return Ok(());
+            }
+            left = free;
+            Self::release_free_pages(conn, free.min(step))?;
+        }
     }
 
     fn migrate_locked(
@@ -1384,7 +1478,7 @@ impl Store {
             // on the freelist: a brand-new file that already reads as "worth
             // reclaiming" to `vacuum_if_needed`. Nothing is referenced by
             // them, so give the pages back before the file is first used.
-            Self::release_free_pages(tx)?;
+            Self::release_free_pages(tx, 0)?;
             Self::stamp_reader_compat(tx)?;
             Self::heal_seed_rebind_table(tx)?;
             Self::heal_additive_metadata_tables(tx)?;

@@ -606,14 +606,7 @@ fn an_evidence_budget_that_fits_one_hit_spends_it_on_the_implementation() {
 
 #[test]
 fn stacked_worktree_delta_merges_added_and_modified_docstrings_with_base_ask_fts() {
-    let dir = std::env::temp_dir().join(format!(
-        "devmap-ask-stacked-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = crate::testdir::create("ask-stacked");
     let base_repo = dir.join("base");
     let lane_repo = dir.join("lane");
     std::fs::create_dir_all(&base_repo).unwrap();
@@ -1085,15 +1078,7 @@ fn runtime_hybrid_fusion_surfaces_body_text_honors_scope_and_degrades_when_lexic
     use std::fs;
     use std::path::PathBuf;
 
-    let tmp = std::env::temp_dir().join(format!(
-        "devmap-hybrid-ask-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&tmp);
+    let tmp = crate::testdir::create("ask-hybrid");
     fs::create_dir_all(tmp.join("src")).unwrap();
     fs::create_dir_all(tmp.join("config")).unwrap();
 

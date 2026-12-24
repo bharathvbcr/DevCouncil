@@ -14,9 +14,6 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
-
-static SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
 struct Fixture {
     base: PathBuf,
@@ -62,12 +59,7 @@ fn git(repo: &Path, args: &[&str]) -> String {
 }
 
 fn fixture(label: &str) -> Fixture {
-    let base = std::env::temp_dir().join(format!(
-        "devmap-blast-reads-{label}-{}-{}",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = crate::testdir::create(&format!("blast-reads-{label}"));
     let repo = base.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "--initial-branch=main"]);

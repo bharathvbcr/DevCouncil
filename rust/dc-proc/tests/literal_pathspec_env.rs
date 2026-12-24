@@ -28,10 +28,9 @@ fn setup(dir: &Path, args: &[&str]) {
 }
 
 fn fixture(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("dc-proc-lit-{label}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let dir = std::fs::canonicalize(&dir).unwrap();
+    let dir = testdir::create(&format!("dc-proc-lit-{label}"))
+        .canonicalize()
+        .unwrap();
     setup(&dir, &["init", "-q"]);
     std::fs::write(dir.join("a.txt"), "one\n").unwrap();
     setup(&dir, &["add", "a.txt"]);
@@ -132,3 +131,5 @@ fn a_textconv_child_inherits_the_literal_switch() {
     let _ = std::fs::remove_file(&marker);
     let _ = std::fs::remove_file(&script);
 }
+
+include!("../../testsupport/scratch.rs");
