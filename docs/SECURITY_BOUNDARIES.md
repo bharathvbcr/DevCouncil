@@ -465,11 +465,14 @@ redacted afterwards.
   store, and once its size on the disk of the temporary folder. Without it, or while another process is reading, the build says that
   the clean-up waits, `devmap status --json` has `older_text_pending: true`
   with the reason in `older_text_waits_for` (`null` in both means that it could
-  not tell), no lane is based on the store, and the next build tries again. The
-  build that cleans also writes `repo_map.json` and `code_graph.json` again
-  where they exist. The copy of a store in an archive made earlier, in a backup
-  or in a lane's sealed base is not reached, nor is a file exported elsewhere:
-  delete those, and seed the lanes again.
+  not tell), no lane is based on the store, and the next build tries again.
+  `repo_map.json`, `code_graph.json` and `code_graph.compact.json` repeat what
+  the store said, so those that exist are written again first; one that cannot
+  be written has the clean-up wait. `map.html`, `graph.html`, `graph.graphml`,
+  links and files that another program wrote are left alone, and the build
+  names them. The copy of a store in an archive made earlier, in a backup or in
+  a lane's sealed base is not reached, nor is a file exported elsewhere: delete
+  those, and seed the lanes again.
 
 ## Verification
 
