@@ -106,7 +106,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     (
         "db/write.rs::save_generation_tx",
         1,
-        ".devcouncil/boundaries.toml, and a payload file this process spilled",
+        ".devcouncil/boundaries.toml",
     ),
     (
         "reuse_cache.rs::check_delta_sidecars_eligible",
