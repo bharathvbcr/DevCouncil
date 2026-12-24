@@ -7270,6 +7270,34 @@ mod redaction_tests {
         prefixed.chain(contextual).collect()
     }
 
+    /// Scans `line` in both profiles with the gate and without, and returns the
+    /// rows that matched.
+    fn assert_the_gate_skips_nothing(line: &str) -> std::collections::BTreeSet<&'static str> {
+        let mut found = std::collections::BTreeSet::new();
+        for mode in [RedactionMode::HighConfidence, RedactionMode::StrictEgress] {
+            let options = ScanOptions::default().with_mode(mode);
+            for everywhere in [false, true] {
+                let boundary = |_: usize| everywhere;
+                let gated: Vec<_> = detections_at(line, &boundary, options).collect();
+                let all = ungated(line, &boundary, options);
+                assert_eq!(gated, all, "{mode:?}: {line:?}");
+                found.extend(gated.into_iter().map(|(name, ..)| name));
+            }
+            // What a row says it needs, it needs: without those bytes it
+            // finds nothing, however much else of the line is there.
+            for p in CONTEXT_PATTERNS {
+                let needed = |c: char| {
+                    let mut bytes = [0; 4];
+                    ByteSet::of(c.encode_utf8(&mut bytes).as_bytes()).meets(p.needs)
+                };
+                let without = line.replace(needed, "x");
+                let spans = (p.spans)(&without, &|_| true, options);
+                assert!(spans.is_empty(), "{mode:?}, {}: {without:?}", p.name);
+            }
+        }
+        found
+    }
+
     /// The gate only skips rows that find nothing, on lines built to sit at the
     /// edge of every row: its prefix, bodies around its floor, one byte changed,
     /// and the contexts the second table reads. Under strict egress too, whose
@@ -7316,27 +7344,7 @@ mod redaction_tests {
         };
         let mut found = std::collections::BTreeSet::new();
         let mut check = |line: &str| {
-            for mode in [RedactionMode::HighConfidence, RedactionMode::StrictEgress] {
-                let options = ScanOptions::default().with_mode(mode);
-                for everywhere in [false, true] {
-                    let boundary = |_: usize| everywhere;
-                    let gated: Vec<_> = detections_at(line, &boundary, options).collect();
-                    let all = ungated(line, &boundary, options);
-                    assert_eq!(gated, all, "{mode:?}: {line:?}");
-                    found.extend(gated.into_iter().map(|(name, ..)| name));
-                }
-                // What a row says it needs, it needs: without those bytes it
-                // finds nothing, however much else of the line is there.
-                for p in CONTEXT_PATTERNS {
-                    let needed = |c: char| {
-                        let mut bytes = [0; 4];
-                        ByteSet::of(c.encode_utf8(&mut bytes).as_bytes()).meets(p.needs)
-                    };
-                    let without = line.replace(needed, "x");
-                    let spans = (p.spans)(&without, &|_| true, options);
-                    assert!(spans.is_empty(), "{mode:?}, {}: {without:?}", p.name);
-                }
-            }
+            found.extend(assert_the_gate_skips_nothing(line));
         };
         let jwt = fixture("eyJhbGciOiJIUzI1NiJ9.ey¦JzdWIiOiIxMjM0In0.");
         let floors = SECRET_PATTERNS.iter().map(|p| (p.prefix, p.min_len));
@@ -8135,6 +8143,9 @@ mod redaction_tests {
     /// Strict redaction hides `needle`, every strict entry point agrees the
     /// input carried a secret, and the output is stable when redacted again.
     fn assert_strict_withholds(label: &str, input: &str, needle: &str) -> String {
+        input.lines().for_each(|line| {
+            assert_the_gate_skips_nothing(line);
+        });
         let out = redact_secrets_with_mode(input, STRICT);
         assert!(!out.contains(needle), "{label}: leaked in {out:?}");
         assert!(
