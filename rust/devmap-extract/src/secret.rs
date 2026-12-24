@@ -775,7 +775,7 @@ pub fn show() {
         ("cs", "using /* ~ */ A.B;\nclass C {}\n"),
         ("go", "package p\nimport ( a \"b/a\" /* ~ */ )\n"),
         ("c", "#include \"a.h\" /* ~ */\n"),
-        ("rs", "#[cfg(feature = \"~\")]\nmod a;\nuse /* ~ */ b::c;\n"),
+        ("rs", "#[cfg(feature = \"~\")]\nmod a;\n#[path = \"~.rs\"]\nmod d; // ~\nuse /* ~ */ b::c; // ~\n"),
         ("lua", "local a = require('a' --[[ ~ ]])\n"),
         ("dart", "import 'a.dart' /* ~ */ as a;\n"),
         ("nix", "{ a = import ./a.nix \"~\"; }\n"),
@@ -854,14 +854,17 @@ pub fn show() {
             assert!(held.contains(extension), "premise: {extension}, {held:?}");
         }
 
+        let json = |extraction: &Extraction| serde_json::to_value(&extraction.imports).unwrap();
         let source = "#[cfg(test)]\npub(crate) mod log;\npub use super::a::B;\nuse c::d;\n";
         let raw = crate::extract_file_unfiltered("secrets/a.rs", source, limit);
         let kept = crate::extract_file("secrets/a.rs", source);
-        assert!(raw.imports.len() >= 3 && raw.imports == kept.imports);
+        assert!(raw.imports.len() >= 3, "premise");
+        assert_eq!(json(&raw), json(&kept));
         let source = "import static a.B.c;\nimport a.D;\nclass C {}\n";
         let raw = crate::extract_file_unfiltered("secrets/a.java", source, limit);
         let kept = crate::extract_file("secrets/a.java", source);
-        assert!(raw.imports.len() == 2 && raw.imports == kept.imports);
+        assert_eq!(raw.imports.len(), 2, "premise");
+        assert_eq!(json(&raw), json(&kept));
     }
 
     fn kept_language(extension: &str) -> &'static str {
