@@ -941,7 +941,7 @@ fn cursor_post_tool_use_navigation_emits_additional_context_json() {
         "session_id": "post-nav-1",
         "workspace_roots": [root.to_string_lossy()],
         "tool_name": "Read",
-        "tool_input": {"file_path": root.join("a.rs").to_string_lossy()},
+        "tool_input": {"file_path": root.join("a.py").to_string_lossy()},
     });
     let run = run_hook(
         "pre-tool-use",
@@ -959,8 +959,14 @@ fn cursor_post_tool_use_navigation_emits_additional_context_json() {
         .as_str()
         .unwrap_or_else(|| panic!("missing additional_context: {value}"));
     assert!(
-        ctx.contains("Ask DevMap") || ctx.contains("devmap"),
-        "first-nav directive missing: {ctx}"
+        ctx.starts_with("DevMap has "),
+        "index header missing: {ctx}"
+    );
+    // The file's signatures, or the directive when the hook's time budget ran
+    // out before it could read them. Which one is up to the machine's speed.
+    assert!(
+        ctx.contains("a.py") || ctx.contains("Ask DevMap"),
+        "neither the file's signatures nor the directive: {ctx}"
     );
     assert!(value.get("permission").is_none(), "{value}");
     let _ = std::fs::remove_dir_all(&root);
