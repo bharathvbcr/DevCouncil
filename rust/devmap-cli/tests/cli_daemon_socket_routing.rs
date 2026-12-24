@@ -522,28 +522,38 @@ fn smash_page_of(db: &Path, table: &str) {
 /// read where the rest of the store can be, and `null` where it cannot.
 #[test]
 fn a_routed_status_survives_a_damaged_search_index() {
-    for (table, pending) in [
-        ("nodes_fts_idx", serde_json::json!(false)),
-        ("nodes_fts_config", serde_json::json!(false)),
-        // Asked of an index, so the table itself may be damaged.
-        ("file_payloads", serde_json::json!(false)),
-        ("idx_file_payloads_version", serde_json::Value::Null),
+    // Whether older text is left is asked of an index of the documents, so the
+    // table itself may be damaged.
+    let known = serde_json::json!(false);
+    for (tables, pending) in [
+        (&["nodes_fts_idx"][..], &known),
+        (&["nodes_fts_config"], &known),
+        (&["file_payloads"], &known),
+        (
+            &[
+                "idx_file_payloads_version",
+                "idx_file_payloads_cache_identity",
+            ],
+            &serde_json::Value::Null,
+        ),
     ] {
         let repo = build_fixture_repo("damaged-index");
         let root = repo.path();
         let (_daemon, _sock) = spawn_daemon(root);
-        smash_page_of(&root.join(".devmap/codeintel/devmap.sqlite"), table);
+        for table in tables {
+            smash_page_of(&root.join(".devmap/codeintel/devmap.sqlite"), table);
+        }
         let out = run_cli(root, &["status", "--json"], ROUTED);
         assert!(
             out.status.success(),
-            "{table}: {}",
+            "{tables:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(
             status.get("older_text_pending"),
-            Some(&pending),
-            "{table}: {status}"
+            Some(pending),
+            "{tables:?}: {status}"
         );
     }
 }
