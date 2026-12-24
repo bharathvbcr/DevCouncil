@@ -512,13 +512,22 @@ pub(crate) fn plan(cli: &Cli, seed_from: &Path) -> anyhow::Result<Plan> {
     })
 }
 
-/// Whether a seed that failed with `error` is worth answering with a cold build.
-/// Not when the disk had no room to upgrade the copy: a cold build writes a
-/// whole store to that same disk.
-fn a_cold_build_may_follow(error: &anyhow::Error) -> bool {
-    !error
+/// The error to stop on when a seed from `source` failed with `error` because
+/// the disk had no room to upgrade the copy: a cold build writes a whole store
+/// to that same disk. `None` for every other failure, which a cold build may
+/// answer.
+fn no_room_for_a_seed(source: &Path, error: &anyhow::Error) -> Option<anyhow::Error> {
+    let full = error
         .chain()
-        .any(|cause| cause.is::<devmap_store::NoRoomForUpgrade>())
+        .find_map(|cause| cause.downcast_ref::<devmap_store::NoRoomForUpgrade>())?;
+    Some(anyhow::anyhow!(
+        "no index was made: upgrading a copy of {} asks for {} MiB of free space on this \
+         worktree's disk; {} MiB are free, and a build without the copy needs room as well. \
+         Make room and run the same command again",
+        source.display(),
+        full.needed.div_ceil(1 << 20),
+        full.free >> 20
+    ))
 }
 
 impl Plan {
@@ -573,8 +582,8 @@ impl Plan {
             }
             Err(error) => {
                 seed::discard_staged(&staged);
-                if !a_cold_build_may_follow(&error) {
-                    return Err(error);
+                if let Some(stop) = no_room_for_a_seed(&self.source_store, &error) {
+                    return Err(stop);
                 }
                 eprintln!("devmap: --seed-from not used, cold build instead: {error:#}");
                 Ok(None)
@@ -787,10 +796,15 @@ mod tests {
                 .context("the seed store cannot be opened by this devmap")
         };
         let full = devmap_store::NoRoomForUpgrade::new("main.sqlite", 45, 3 << 30, 1 << 20);
-        assert!(!a_cold_build_may_follow(&refusal(Box::new(full))));
-        assert!(a_cold_build_may_follow(&refusal(
-            "some other refusal".into()
-        )));
+        let source = Path::new("/main/devmap.sqlite");
+        let stop = no_room_for_a_seed(source, &refusal(Box::new(full))).expect("the build stops");
+        let said = stop.to_string();
+        assert!(
+            said.contains("/main/devmap.sqlite asks for 3072 MiB"),
+            "{said}"
+        );
+        assert!(said.contains("1 MiB are free"), "{said}");
+        assert!(no_room_for_a_seed(source, &refusal("some other refusal".into())).is_none());
     }
 
     /// A sidecar the staged store does not bring is swept from the final path:

@@ -145,9 +145,9 @@ a nonblank `db_path`; this keeps a malformed status response from reaching the
 query path merely because its readiness bit was set.
 `schema_relation == "upgradeable"` means an explicit `devmap build` can migrate
 the store. The build asks for free disk space first, the size of the store and
-twice that again (2 GiB at most) as a reserve, and refuses with the store
-unchanged when there is less. `foreign`, `newer`, and `unsupported` must not be opened or rewritten
-by that executable.
+twice that again (2 GiB at most) as a reserve, and leaves the store at its old
+schema when there is less. `foreign`, `newer`, and `unsupported` must not be
+opened or rewritten by that executable.
 
 Supported query invocations:
 

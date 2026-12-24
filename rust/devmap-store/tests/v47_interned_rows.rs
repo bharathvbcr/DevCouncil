@@ -171,7 +171,7 @@ fn upgrading_process() {
     };
     let open = || Store::open(Path::new(&db));
     let opened = if std::env::var_os(UPGRADE_FREE_UNKNOWN).is_some() {
-        devmap_store::disk_space::with_free_bytes(None, open)
+        devmap_store::disk_space::with_free_bytes(|_| None, open)
     } else {
         open()
     };
@@ -302,7 +302,8 @@ fn an_upgrade_without_room_for_it_is_refused_before_it_writes() {
     let need = devmap_store::disk_space::upgrade_needs(size);
     assert!(need > size, "the store is copied into the log");
 
-    let refused = devmap_store::disk_space::with_free_bytes(Some(need - 1), || Store::open(&db));
+    let refused =
+        devmap_store::disk_space::with_free_bytes(move |_| Some(need - 1), || Store::open(&db));
     let error = refused.err().expect("the upgrade is refused").to_string();
     for part in ["free", "schema 45", "store.sqlite"] {
         assert!(error.contains(part), "{part:?} is not in: {error}");
@@ -313,12 +314,12 @@ fn an_upgrade_without_room_for_it_is_refused_before_it_writes() {
 
     assert_eq!(schema_version(&db), 45);
     drop(
-        devmap_store::disk_space::with_free_bytes(Some(need), || Store::open(&db))
+        devmap_store::disk_space::with_free_bytes(move |_| Some(need), || Store::open(&db))
             .expect("exactly enough is enough"),
     );
     assert_eq!(moved_rows(&db), before);
     // A store at this schema needs no room to be opened.
-    drop(devmap_store::disk_space::with_free_bytes(Some(0), || Store::open(&db)).unwrap());
+    drop(devmap_store::disk_space::with_free_bytes(|_| Some(0), || Store::open(&db)).unwrap());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -336,23 +337,18 @@ fn a_refused_upgrade_does_not_change_the_journal_mode() {
     );
     drop(mode);
     let bytes = fs::read(&db).unwrap();
-    let refused = devmap_store::disk_space::with_free_bytes(Some(0), || Store::open(&db));
+    let refused = devmap_store::disk_space::with_free_bytes(|_| Some(0), || Store::open(&db));
     assert!(refused.is_err());
     assert!(fs::read(&db).unwrap() == bytes, "the store was written to");
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// What a killed upgrade left in the log is room the next one can have, so it
-/// is emptied before the answer is no.
-#[test]
-fn a_leftover_log_is_emptied_before_an_upgrade_is_refused() {
-    let dir = scratch("no-room-leftover-log");
-    let db = dir.join("store.sqlite");
-    let before = large_v45_store(&db);
-    let log = || fs::metadata(dir.join("store.sqlite-wal")).map_or(0, |meta| meta.len());
-    let reader = Connection::open(&db).unwrap();
+/// Leave committed pages in the log of the store at `db`, which stay there for
+/// as long as the returned reader is open.
+fn leave_a_log_behind(db: &Path) -> Connection {
+    let reader = Connection::open(db).unwrap();
     assert_eq!(rows(&reader, "PRAGMA user_version"), ["Integer(45)"]);
-    let writer = Connection::open(&db).unwrap();
+    let writer = Connection::open(db).unwrap();
     writer
         .execute_batch(
             "PRAGMA wal_autocheckpoint = 0;
@@ -362,14 +358,55 @@ fn a_leftover_log_is_emptied_before_an_upgrade_is_refused() {
              DROP TABLE leftover;",
         )
         .unwrap();
-    drop(writer);
+    reader
+}
+
+/// What a killed upgrade left in the log is room the next one can have, so it
+/// is emptied before the answer is no.
+#[test]
+fn a_leftover_log_is_emptied_before_an_upgrade_is_refused() {
+    let dir = scratch("no-room-leftover-log");
+    let db = dir.join("store.sqlite");
+    let before = large_v45_store(&db);
+    let log = {
+        let path = dir.join("store.sqlite-wal");
+        move || fs::metadata(&path).map_or(0, |meta| meta.len())
+    };
+    let reader = leave_a_log_behind(&db);
     assert!(log() > 1 << 20, "no log was left: {}", log());
-    let refused = devmap_store::disk_space::with_free_bytes(Some(0), || Store::open(&db));
+    let refused = devmap_store::disk_space::with_free_bytes(|_| Some(0), || Store::open(&db));
     let error = refused.err().expect("the upgrade is refused").to_string();
     assert!(error.contains("was not upgraded"), "{error}");
     assert_eq!(log(), 0, "the leftover log still takes room");
     drop(reader);
     assert_whole_then_upgrades(&db, &before);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The same log on a disk that has just enough room without it: once it is
+/// emptied, the upgrade goes on.
+#[test]
+fn an_upgrade_goes_on_in_the_room_a_leftover_log_took() {
+    let dir = scratch("room-under-leftover-log");
+    let db = dir.join("store.sqlite");
+    large_v45_store(&db);
+    let reader = leave_a_log_behind(&db);
+    let size: u64 = reader
+        .query_row(
+            "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+        .unsigned_abs();
+    let room = devmap_store::disk_space::upgrade_needs(size);
+    let path = dir.join("store.sqlite-wal");
+    let log = move || fs::metadata(&path).map_or(0, |meta| meta.len());
+    assert!(log() > 1 << 20, "no log was left: {}", log());
+    let free = move |_: &Path| Some(room.saturating_sub(log()));
+    drop(devmap_store::disk_space::with_free_bytes(free, || Store::open(&db)).unwrap());
+    assert_eq!(schema_version(&db), CURRENT_SCHEMA_VERSION);
+    drop(reader);
     let _ = fs::remove_dir_all(&dir);
 }
 

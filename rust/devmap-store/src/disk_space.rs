@@ -24,8 +24,8 @@ pub fn upgrade_needs(size: u64) -> u64 {
 /// `None` where the filesystem does not say.
 pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     #[cfg(any(test, feature = "test-hooks"))]
-    if let Some(answer) = ANSWER.with(std::cell::Cell::get) {
-        return answer;
+    if let Some(answer) = ANSWER.with(|answer| answer.borrow().clone()) {
+        return answer(dir);
     }
     measured(dir)
 }
@@ -106,20 +106,26 @@ fn measured(_: &Path) -> Option<u64> {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
+type Answer = std::rc::Rc<dyn Fn(&Path) -> Option<u64>>;
+
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
-    static ANSWER: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
+    static ANSWER: std::cell::RefCell<Option<Answer>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Run `run` on this thread as if the disk had answered `free`.
+/// Run `run` on this thread with `free` answering for the disk.
 #[cfg(any(test, feature = "test-hooks"))]
-pub fn with_free_bytes<T>(free: Option<u64>, run: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Option<u64>>);
+pub fn with_free_bytes<T>(
+    free: impl Fn(&Path) -> Option<u64> + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<Answer>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            ANSWER.with(|answer| answer.set(self.0));
+            ANSWER.with(|answer| answer.replace(self.0.take()));
         }
     }
-    let _restore = Restore(ANSWER.with(|answer| answer.replace(Some(free))));
+    let _restore = Restore(ANSWER.with(|answer| answer.replace(Some(std::rc::Rc::new(free)))));
     run()
 }
 

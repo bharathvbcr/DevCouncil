@@ -625,10 +625,6 @@ impl Store {
             Self::refuse_an_upgrade_without_room(&conn, &store, stamped)?;
         }
 
-        if !read_only {
-            Self::refuse_an_upgrade_without_room(&conn, &store, stamped)?;
-        }
-
         Self::configure_connection(&conn)?;
         Self::enable_wal(&conn)?;
         let full_text_damage = if !read_only {
