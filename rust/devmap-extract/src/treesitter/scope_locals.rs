@@ -4411,7 +4411,9 @@ fn js_ts_collection_binding_valid_at<'tree>(
         }
         current = bounded_parent(node);
     }
-    true
+    // Nothing here declares it. A field of such a name (`process.argv`) has no type
+    // to read.
+    !of_field
 }
 
 /// If `callable` is an anonymous callback passed as the first argument to a
@@ -4540,6 +4542,11 @@ fn js_ts_element_of_at<'tree>(
                         }
                         _ => return None,
                     };
+                    // A module's own constant is a symbol. A site that called it a
+                    // local would hide it from the bare names that read it.
+                    if node.kind() == "program" && coll.contains('.') {
+                        return None;
+                    }
                     return js_ts_collection_binding_valid_at(decl, source, &coll, js_blocks)
                         .then_some(coll);
                 }

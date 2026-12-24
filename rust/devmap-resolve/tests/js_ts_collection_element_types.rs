@@ -389,3 +389,34 @@ export function deeper(model: any) { for (const n of model.layout.nodes) { use(n
         );
     }
 }
+
+/// A module constant is a symbol of its file. Reading it out of a collection
+/// field must not make the names that use it look like a local's.
+#[test]
+fn a_module_constant_read_out_of_a_field_keeps_the_references_to_it() {
+    let result = resolve(&[
+        ("types.ts", MODEL),
+        (
+            "main.ts",
+            r#"
+import type { LayoutModel } from "./types";
+const model: LayoutModel = build();
+const bad = [];
+const entry = process.argv[1];
+const first = model.nodes[0];
+if (entry !== undefined && check(first)) { run(entry); }
+"#,
+        ),
+    ]);
+    for name in ["entry", "first"] {
+        let target = format!("main.ts::{name}");
+        assert!(
+            result
+                .edges
+                .iter()
+                .any(|edge| edge.edge_kind == EdgeKind::References && edge.target_symbol == target),
+            "{name}: {:#?}",
+            result.edges
+        );
+    }
+}
