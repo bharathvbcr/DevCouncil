@@ -111,7 +111,7 @@ func TestProtectedHardLinkBlocksExternalHardLinkDespiteJunction(t *testing.T) {
 	// must NOT traverse the junction and count outside/ext.txt as in-repo.
 	createPolicyJunction(t, filepath.Join(repo, "j_out"), outside)
 
-	kind, reason := protectedHardLink(matching{m: GoMatcher}, repo, "alias.txt", false)
+	kind, reason := protectedHardLink(matching{m: GoMatcher}, repo, "alias.txt", false, nil)
 	if kind == hardLinkNone {
 		t.Fatalf("protectedHardLink returned hardLinkNone for externally hard-linked file with junction present (reason=%q)", reason)
 	}

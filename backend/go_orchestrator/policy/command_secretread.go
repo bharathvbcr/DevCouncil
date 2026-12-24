@@ -65,7 +65,7 @@ const maxGlobMatchesJudged = 1024
 // unverifiable is true when the reason is not a credential spelling but an
 // operand the gate cannot resolve (see unboundOperand): a credential refusal
 // elsewhere in the clause takes precedence over it.
-func secretOperandViolation(clause, root string) (reason string, unverifiable bool) {
+func secretOperandViolation(clause, root string, limit *LineTime) (reason string, unverifiable bool) {
 	words := shellWords(clause)
 	peel := peelCommand(words)
 	// The line a wrapper parses itself (env -S) is judged as a clause of its
@@ -75,7 +75,7 @@ func secretOperandViolation(clause, root string) (reason string, unverifiable bo
 	// which the reparse sees only quoted.
 	reparsedReason := ""
 	if peel.reparse != "" {
-		if reason, unverifiable := secretOperandViolation(reparseLine(peel.reparse, peel.reparseRest), root); reason != "" {
+		if reason, unverifiable := secretOperandViolation(reparseLine(peel.reparse, peel.reparseRest), root, limit); reason != "" {
 			if !unverifiable {
 				return reason, false
 			}
@@ -168,7 +168,7 @@ func secretOperandViolation(clause, root string) (reason string, unverifiable bo
 	}
 	unbound := unknownReason
 	for _, value := range program.attached {
-		if reason, unv := secretOperandReason(value, operandRoot); reason != "" {
+		if reason, unv := secretOperandReason(value, operandRoot, limit); reason != "" {
 			if !unv {
 				return fmt.Sprintf("`%s` names %s", command, reason), false
 			}
@@ -179,6 +179,9 @@ func secretOperandViolation(clause, root string) (reason string, unverifiable bo
 	}
 
 	for i := 0; i < len(words); i++ {
+		if limit.Up(slowWords) {
+			break
+		}
 		text := words[i].text
 		if target, isRedirect := redirectionPrefix(text); isRedirect {
 			// The operand of the operator is the next word when the operator
@@ -199,7 +202,7 @@ func secretOperandViolation(clause, root string) (reason string, unverifiable bo
 					unbound = fmt.Sprintf("an input redirection names an operand (`%s`) holding an expansion the gate "+
 						"cannot resolve to a value, so the file it reads was not judged. Spell the operand out.", operand)
 				}
-				if reason, unv := secretOperandReason(operand, root); reason != "" {
+				if reason, unv := secretOperandReason(operand, root, limit); reason != "" {
 					if !unv {
 						return fmt.Sprintf("an input redirection names %s", reason), false
 					}
@@ -228,7 +231,7 @@ func secretOperandViolation(clause, root string) (reason string, unverifiable bo
 				if !touched[c] {
 					continue
 				}
-				if reason, unv := secretOperandReason(c, operandRoot); reason != "" {
+				if reason, unv := secretOperandReason(c, operandRoot, limit); reason != "" {
 					if !unv {
 						return fmt.Sprintf("`%s` names %s", command, reason), false
 					}
@@ -253,7 +256,7 @@ func secretOperandViolation(clause, root string) (reason string, unverifiable bo
 		}
 		if program.exempt[i] {
 			if program.literal[i] {
-				if reason, unv := secretOperandReasonLiteral(text, operandRoot); reason != "" {
+				if reason, unv := secretOperandReasonLiteral(text, operandRoot, limit); reason != "" {
 					if !unv {
 						return fmt.Sprintf("`%s` names %s", command, reason), false
 					}
@@ -288,7 +291,7 @@ func secretOperandViolation(clause, root string) (reason string, unverifiable bo
 				}
 				continue
 			}
-			if reason, unv := secretOperandReason(operand, operandRoot); reason != "" {
+			if reason, unv := secretOperandReason(operand, operandRoot, limit); reason != "" {
 				if !unv {
 					return fmt.Sprintf("`%s` names %s", command, reason), false
 				}
@@ -377,19 +380,19 @@ func gitSubcommand(words []shellWord) string {
 // the colon. It returns the clause for the refusal, and whether that refusal is
 // unverifiable (e.g., an unexpandable or oversized wildcard) rather than a
 // confirmed credential match.
-func secretOperandReason(operand, root string) (string, bool) {
-	return secretOperandReasonMode(operand, root, true)
+func secretOperandReason(operand, root string, limit *LineTime) (string, bool) {
+	return secretOperandReasonMode(operand, root, true, limit)
 }
 
 // secretOperandReasonLiteral is secretOperandReason without wildcard
 // expansion: the operand is judged as the path it spells. It is for a word
 // that is a program unless options from outside the command line say
 // otherwise, where `.*` is a regex but `.env.local` may be a file.
-func secretOperandReasonLiteral(operand, root string) (string, bool) {
-	return secretOperandReasonMode(operand, root, false)
+func secretOperandReasonLiteral(operand, root string, limit *LineTime) (string, bool) {
+	return secretOperandReasonMode(operand, root, false, limit)
 }
 
-func secretOperandReasonMode(operand, root string, expandGlobs bool) (string, bool) {
+func secretOperandReasonMode(operand, root string, expandGlobs bool, limit *LineTime) (string, bool) {
 	candidates := []string{operand}
 	if strings.Contains(operand, ":") {
 		candidates = append(candidates, strings.Split(operand, ":")...)
@@ -400,7 +403,7 @@ func secretOperandReasonMode(operand, root string, expandGlobs bool) (string, bo
 		if candidate == "" {
 			continue
 		}
-		class := classifyReadOperand(root, candidate)
+		class := classifyReadOperand(root, candidate, limit)
 		if class == ReadSecretPath {
 			return fmt.Sprintf("a path that holds credentials (`%s`), whose contents would enter the "+
 				"model's context. Read access to credential files is refused for the shell as it is for "+
@@ -418,7 +421,7 @@ func secretOperandReasonMode(operand, root string, expandGlobs bool) (string, bo
 			}
 		}
 		if expandGlobs && root != "" && strings.ContainsAny(candidate, "*?[") {
-			matched, unverifiable := globMatchesSecret(root, candidate)
+			matched, unverifiable := globMatchesSecret(root, candidate, limit)
 			if matched != "" {
 				return fmt.Sprintf("a wildcard (`%s`) that matches a path holding credentials (`%s`), "+
 					"whose contents would enter the model's context.", candidate, matched), false
@@ -502,12 +505,46 @@ func translatePOSIXGlob(pattern string) (string, string) {
 	return b.String(), ""
 }
 
+// globWithin is filepath.Glob for a pattern over many directories, which asks up
+// before it reads the next one and stops, with what it has, when it is.
+func globWithin(pattern string, up func() bool) ([]string, error) {
+	if _, err := filepath.Match(pattern, ""); err != nil {
+		return nil, err
+	}
+	dir, file := filepath.Split(pattern)
+	if !strings.ContainsAny(dir[len(filepath.VolumeName(dir)):], "*?[") {
+		return filepath.Glob(pattern)
+	}
+	dirs, err := globWithin(dir[:len(dir)-1], up)
+	if err != nil {
+		return nil, err
+	}
+	var matches []string
+	for _, dir := range dirs {
+		if up() {
+			break
+		}
+		// ReadDir sorts. What cannot be read has no matches, as in Glob.
+		entries, _ := os.ReadDir(dir)
+		for _, entry := range entries {
+			matched, err := filepath.Match(file, entry.Name())
+			if err != nil {
+				return nil, err
+			}
+			if matched {
+				matches = append(matches, filepath.Join(dir, entry.Name()))
+			}
+		}
+	}
+	return matches, nil
+}
+
 // globMatchesSecret expands a wildcard operand against the tree (or outside
 // root when prefixed with `..` or an absolute path) and returns the first match
 // that holds credentials. When the pattern cannot be expanded or expands to
 // more than maxGlobMatchesJudged entries without finding a credential in the
 // judged prefix, it returns an unverifiable reason so the caller fails closed.
-func globMatchesSecret(root, pattern string) (matched string, unverifiable string) {
+func globMatchesSecret(root, pattern string, limit *LineTime) (matched string, unverifiable string) {
 	translated, reason := translatePOSIXGlob(normalizeSlashes(pattern))
 	if reason != "" {
 		return "", reason
@@ -516,7 +553,7 @@ func globMatchesSecret(root, pattern string) (matched string, unverifiable strin
 	if !filepath.IsAbs(globPat) {
 		globPat = filepath.Join(root, globPat)
 	}
-	matches, err := filepath.Glob(globPat)
+	matches, err := globWithin(globPat, func() bool { return limit.Up(slowPattern(pattern)) })
 	if err != nil {
 		return "", "wildcard could not be expanded: " + err.Error()
 	}
@@ -525,12 +562,15 @@ func globMatchesSecret(root, pattern string) (matched string, unverifiable strin
 		matches = matches[:maxGlobMatchesJudged]
 	}
 	for _, m := range matches {
+		if limit.Up(slowPattern(pattern)) {
+			break
+		}
 		if _, statErr := os.Lstat(m); statErr != nil {
 			continue
 		}
 		if rel, err := filepath.Rel(root, m); err == nil {
 			relSlash := filepath.ToSlash(rel)
-			if ClassifyRead(root, relSlash) == ReadSecretPath {
+			if classifyRead(root, relSlash, limit) == ReadSecretPath {
 				return relSlash, ""
 			}
 		}

@@ -106,6 +106,10 @@ func wantRefusal(t *testing.T, d Decision, rule RuleID, why string) {
 	}
 }
 
+// unhurried is time enough for a busy machine to start the stand-in for git and
+// what it starts.
+const unhurried = 6 * time.Second
+
 func TestAGitThatHangsIsStoppedWithWhatItStarted(t *testing.T) {
 	t.Run("the files of a saved tree", func(t *testing.T) {
 		r := newVerifyRepo(t)
@@ -117,7 +121,7 @@ func TestAGitThatHangsIsStoppedWithWhatItStarted(t *testing.T) {
 	t.Run("the files of a pattern", func(t *testing.T) {
 		root := patternRepo(t)
 		helper := standInGit(t, helperStaying+"exec sleep 60")
-		wantRefusal(t, judgeLine(root, "git checkout ."), RuleSecretPath, "git took longer than "+wildcardTimeout.String())
+		wantRefusal(t, judgeInTime(root, "git checkout .", unhurried), RuleCommandEngineUnavailable, "ran out of time at asking git")
 		waitUntilGone(t, helper())
 	})
 	t.Run("a repair", func(t *testing.T) {
@@ -144,13 +148,15 @@ func TestAnAnswerAHelperStillHoldsOpenIsNotTheWholeAnswer(t *testing.T) {
 			for _, ask := range []struct {
 				of   string
 				rule RuleID
+				why  string
 				ask  func() Decision
 			}{
-				{"a saved tree", RuleOrgForbiddenChange, func() Decision { return askAboutTree(r.main) }},
-				{"a pattern", RuleSecretPath, func() Decision { return judgeLine(root, "git checkout .") }},
+				{"a saved tree", RuleOrgForbiddenChange, "could not be checked", func() Decision { return askAboutTree(r.main) }},
+				// The wait for the rest ends with the time the line has.
+				{"a pattern", RuleCommandEngineUnavailable, "ran out of time at asking git", func() Decision { return judgeInTime(root, "git checkout .", unhurried) }},
 			} {
 				began := time.Now()
-				wantRefusal(t, ask.ask(), ask.rule, "could not be checked")
+				wantRefusal(t, ask.ask(), ask.rule, ask.why)
 				if took := time.Since(began); took > 30*time.Second {
 					t.Errorf("%s: the helper was waited for: %s", ask.of, took)
 				}

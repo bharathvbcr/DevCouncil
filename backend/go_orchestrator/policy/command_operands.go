@@ -58,7 +58,7 @@ var pathWritingCommands = map[string]bool{
 // judged here (the substitution rungs own those), nor is a URL, a stream
 // device or prose with internal whitespace that lacks path structure and does
 // not match a protected or prompt-input path.
-func unverifiableOperand(clause, root string, mt matching) string {
+func unverifiableOperand(clause, root string, mt matching, limit *LineTime) string {
 	if isBoundedShellCompoundFraming(clause) {
 		return ""
 	}
@@ -101,6 +101,9 @@ func unverifiableOperand(clause, root string, mt matching) string {
 				"`jq`, `cat`, `head`, `sed -n`, or the file editing tools instead.", name)
 		}
 		for _, candidate := range candidates {
+			if limit.Up(slowWords) {
+				return ""
+			}
 			if where := protectedOperand(candidate, root, mt); where != "" {
 				return fmt.Sprintf("`%s` is handed %s, and the gate has no model of what it does to a path, "+
 					"so it cannot tell a read from a write. Use `cat`, `head`, `jq`, or `sed -n` for reads, "+
@@ -253,7 +256,7 @@ func protectedOperand(operand, root string, mt matching) string {
 	if root != "" {
 		normalized, outside = NormalizeRepoPath(root, operand)
 	} else {
-		outside = classifyReadOperand("", operand) == ReadOutsideRoot
+		outside = classifyReadOperand("", operand, nil) == ReadOutsideRoot
 	}
 	if outside && normalized == "" && root != "" && namesRoot(root, operand) {
 		return "" // the tree itself: `go test .`, `tool /path/to/this/repo`

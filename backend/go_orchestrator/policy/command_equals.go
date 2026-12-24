@@ -20,12 +20,12 @@ import (
 // the variables are missing and the line as written is among those returned.
 //
 // The readings in asPrograms (unpeeled) are judged as well, after the others.
-func lineReadings(command string) (readings, asPrograms []string, truncated bool) {
+func lineReadings(command string, limit *LineTime) (readings, asPrograms []string, truncated bool) {
 	readings, truncated = expandBindings(command)
 	if truncated {
 		readings = append([]string{command}, readings...)
 	}
-	asPrograms = unpeeled(readings)
+	asPrograms = unpeeled(readings, limit)
 	var named []string
 	for _, reading := range readings {
 		if other := withProgramsNamed(reading); !slices.Contains(readings, other) && !slices.Contains(named, other) {
@@ -49,21 +49,24 @@ const unpeeledMark = "\uE000"
 // judged this way too, and seeing through the word can only add to a refusal.
 // Only a hard refusal of such a reading counts: what is allowed was always
 // decided on the line as it is written.
-func unpeeled(readings []string) []string {
+func unpeeled(readings []string, limit *LineTime) []string {
 	var marked []string
 	for _, reading := range readings {
-		if other := markUnpeeled(reading); other != reading {
+		if other := markUnpeeled(reading, limit); other != reading {
 			marked = append(marked, other)
 		}
 	}
 	return marked
 }
 
-func markUnpeeled(line string) string {
+func markUnpeeled(line string, limit *LineTime) string {
 	var b strings.Builder
 	begins, done := true, 0
 	for i, r := range line {
 		if begins {
+			if limit.Up(slowCommands) {
+				break
+			}
 			size := unpeeledWord(line[i:])
 			switch {
 			case size == 0:

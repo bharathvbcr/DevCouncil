@@ -51,6 +51,10 @@ func judgeLine(root, line string) Decision {
 	return CommandGate{HardRules: true, Root: root}.EvaluateCommand(line, nil)
 }
 
+func judgeInTime(root, line string, allowance time.Duration) Decision {
+	return CommandGate{HardRules: true, Root: root, Time: NewLineTime(nil, allowance)}.EvaluateCommand(line, nil)
+}
+
 func TestAPatternAimedAtAProtectedNameIsRefused(t *testing.T) {
 	t.Parallel()
 	root := patternRepo(t) // holds nothing protected: the pattern is enough
@@ -280,6 +284,7 @@ func TestMain(m *testing.M) {
 		time.Sleep(wait)
 		os.Exit(0)
 	}
+	lineAllowance = 10 * time.Minute // see shippedLineAllowance
 	os.Exit(m.Run())
 }
 
@@ -324,7 +329,7 @@ func TestAnUnansweredQuestionIsARefusal(t *testing.T) {
 	// A git that does not come back is stopped, not waited for.
 	root = patternDir(t)
 	slowGit(t, time.Minute)
-	d = judgeLine(root, "git checkout .")
+	d = judgeInTime(root, "git checkout .", LineAllowance)
 	if d.Action != Deny || !strings.Contains(d.Reason, "took longer") {
 		t.Fatalf("a git that hangs: got %s %s: %s", d.Action, d.Rule, d.Reason)
 	}
@@ -357,16 +362,16 @@ func TestAQuestionTooLongToAskIsARefusal(t *testing.T) {
 // is past it is refused.
 func TestTheTimeToAskGitIsSharedByTheWholeLine(t *testing.T) {
 	root := patternDir(t)
-	slowGit(t, 700*time.Millisecond)
+	slowGit(t, 300*time.Millisecond)
 	if d := judgeLine(root, "git checkout ."); d.Severity == Hard {
 		t.Fatalf("one slow answer is still an answer: %s", d.Reason)
 	}
 	start := time.Now()
-	d := judgeLine(root, strings.Repeat("git checkout .; ", 40)+"true")
+	d := judgeInTime(root, strings.Repeat("git checkout .; ", 40)+"true", LineAllowance)
 	if d.Action != Deny || d.Severity != Hard || !strings.Contains(d.Reason, "took longer") {
 		t.Fatalf("got %s %s: %s", d.Action, d.Rule, d.Reason)
 	}
-	if took := time.Since(start); took > 20*time.Second { // 40 of them take 28
+	if took := time.Since(start); took > 10*time.Second { // 40 of them take 12
 		t.Fatalf("took %s", took)
 	}
 }
