@@ -365,14 +365,15 @@ mod withheld_url_tests {
             "premise: the scan reads the URL as written: {raw:?}"
         );
 
-        let secret = scan_file("secrets/client.ts", &source);
-        assert_eq!(secret.rows.len(), raw.rows.len());
-        assert_eq!(secret.source_bytes, raw.source_bytes);
-        for row in &secret.rows {
+        let withheld = scan_file("secrets/client.ts", &source);
+        assert_eq!(withheld.rows.len(), raw.rows.len());
+        assert_eq!(withheld.source_bytes, raw.source_bytes);
+        // Nothing of a row is printed: a failure here means it holds the value.
+        for row in &withheld.rows {
             if row.unreadable_count > 0 {
-                assert_eq!(row.url, "", "line {}", row.line);
+                assert!(row.url.is_empty());
             } else {
-                assert_eq!(row.url, WITHHELD_LITERAL_VALUE, "line {}", row.line);
+                assert!(row.url == WITHHELD_LITERAL_VALUE);
                 assert!(site_url_is_withheld(&row.url));
             }
         }
