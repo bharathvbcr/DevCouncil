@@ -128,7 +128,10 @@ fn a_workspace_pattern_inside_an_excluded_directory_is_not_a_gap() {
             r#"{"workspaces":["packages/*","./testdata/apps/*","testdata/gone/*","examples/*/testdata","examples/*/gone"]}"#,
         ),
         ("packages/ui/package.json", r#"{"name":"@acme/ui"}"#),
-        ("examples/one/testdata/package.json", r#"{"name":"@acme/one"}"#),
+        (
+            "examples/one/testdata/package.json",
+            r#"{"name":"@acme/one"}"#,
+        ),
         (
             "testdata/apps/fixture/package.json",
             r#"{"name":"@acme/fixture"}"#,
