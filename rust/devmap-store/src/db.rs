@@ -15,7 +15,11 @@ use std::collections::{BTreeMap, BTreeSet};
 mod breaking_cache;
 mod delta_reuse;
 #[cfg(feature = "parse")]
-pub(crate) use delta_reuse::{encode_raw_deps_blob, encode_zst_bincode, release_freed_heap_pages};
+pub(crate) use delta_reuse::{
+    create_private_temp, encode_raw_deps_blob, encode_zst_bincode, release_freed_heap_pages,
+    sweep_orphaned_build_temps, unique_temp_path, STAGE2_DELTA_STATE_TEMP_PREFIX,
+    STAGE2_UNRESOLVED_TEMP_PREFIX,
+};
 #[cfg(feature = "parse")]
 pub use delta_reuse::{
     encode_resolver_snapshot_zst, encode_resolver_snapshot_zst_to_temp_file, encode_seam_state_zst,

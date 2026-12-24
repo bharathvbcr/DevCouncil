@@ -524,7 +524,7 @@ static STREAM_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 type ZstdFileEncoder = zstd::stream::Encoder<'static, std::io::BufWriter<std::fs::File>>;
 
 fn create_temp_zst_encoder(path: &Path) -> Result<ZstdFileEncoder, String> {
-    let file = std::fs::File::create(path)
+    let file = crate::db::create_private_temp(path)
         .map_err(|e| format!("create temp sidecar {}: {e}", path.display()))?;
     let buf = std::io::BufWriter::with_capacity(64 * 1024, file);
     let mut encoder = zstd::stream::Encoder::new(buf, SIDECAR_ZSTD_LEVEL)
@@ -701,8 +701,9 @@ impl Drop for StreamedUnresolvedSidecar {
 /// `(file_path, deps_blob, unresolved_blob)` chunks in parallel into a second
 /// temporary sidecar for Stage 4 `delta_file_state` / `delta_bucket_deps`.
 ///
-/// All temporary files live in `std::env::temp_dir()` and are automatically
-/// unlinked on [`Drop`] if dropped before [`Self::finish`].
+/// All temporary files live beside the store and are unlinked on [`Drop`] if
+/// dropped before [`Self::finish`]. A build killed first leaves them behind, and
+/// the next [`Self::new`] over that directory removes them.
 pub struct Stage2SidecarWriter {
     write_delta_file_state: bool,
     unresolved_path: Option<PathBuf>,
@@ -712,22 +713,17 @@ pub struct Stage2SidecarWriter {
     scratch: Vec<u8>,
     total_unresolved: usize,
     unresolved_summary: devmap_resolve::UnresolvedAnalysisAccumulator,
+    bucket_counts: std::collections::HashMap<u64, u32>,
 }
 
 impl Stage2SidecarWriter {
-    pub fn new(write_delta_file_state: bool) -> Result<Self, String> {
-        let tmp_dir = std::env::temp_dir();
-        let pid = std::process::id();
-        let seq = STREAM_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    /// Stream into `dir`, the directory the store itself is written to.
+    pub fn new(dir: &Path, write_delta_file_state: bool) -> Result<Self, String> {
+        crate::db::sweep_orphaned_build_temps(dir);
         let unresolved_path =
-            tmp_dir.join(format!(".devmap-stage2-unresolved.{pid}.{seq}.bin.zst.tmp"));
-        let delta_state_path = if write_delta_file_state {
-            Some(tmp_dir.join(format!(
-                ".devmap-stage2-delta-state.{pid}.{seq}.bin.zst.tmp"
-            )))
-        } else {
-            None
-        };
+            crate::db::unique_temp_path(dir, crate::db::STAGE2_UNRESOLVED_TEMP_PREFIX);
+        let delta_state_path = write_delta_file_state
+            .then(|| crate::db::unique_temp_path(dir, crate::db::STAGE2_DELTA_STATE_TEMP_PREFIX));
         let mut writer = Self {
             write_delta_file_state,
             unresolved_path: Some(unresolved_path),
@@ -737,6 +733,7 @@ impl Stage2SidecarWriter {
             scratch: Vec::with_capacity(256 * 1024),
             total_unresolved: 0,
             unresolved_summary: devmap_resolve::UnresolvedAnalysisAccumulator::default(),
+            bucket_counts: std::collections::HashMap::new(),
         };
         writer.open_encoders()?;
         Ok(writer)
@@ -783,10 +780,11 @@ impl Stage2SidecarWriter {
             total_unresolved: self.total_unresolved,
             analysis_summary: summary,
         };
+        let bucket_counts = std::mem::take(&mut self.bucket_counts);
         let delta_state = self
             .delta_state_path
             .take()
-            .map(crate::db::StreamedDeltaFileState::from_path);
+            .map(|path| crate::db::StreamedDeltaFileState::new(path, bucket_counts));
         Ok((unresolved_sidecar, delta_state))
     }
 }
@@ -795,6 +793,7 @@ impl devmap_resolve::interned::ResolutionSidecarWriter for Stage2SidecarWriter {
     fn reset_for_retry(&mut self) -> Result<(), String> {
         self.total_unresolved = 0;
         self.unresolved_summary.clear();
+        self.bucket_counts.clear();
         self.open_encoders()
     }
 
@@ -818,6 +817,12 @@ impl devmap_resolve::interned::ResolutionSidecarWriter for Stage2SidecarWriter {
                 })
                 .collect();
             let delta_rows = delta_rows?;
+            for file in chunk.iter() {
+                for (bucket, _) in &file.index_deps {
+                    let count = self.bucket_counts.entry(*bucket).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+            }
             if !delta_rows.is_empty() {
                 let enc = self
                     .delta_state_enc

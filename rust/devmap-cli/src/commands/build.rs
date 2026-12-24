@@ -978,6 +978,11 @@ fn run_build(
         resolver_snapshot_rewritten: bool,
     }
 
+    // Where the build stages and streams: beside the store it will write.
+    let staging_dir = active_db
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
     let mut delta_output: Option<DeltaFastPathOutput> = None;
 
     if !*full
@@ -1114,6 +1119,7 @@ fn run_build(
                                                                 } else if should_compact_resolver {
                                                                     encode_resolver_snapshot_zst_to_temp_file(
                                                                         &delta_resolver,
+                                                                        staging_dir,
                                                                     )
                                                                     .map(|file| {
                                                                         (
@@ -1406,10 +1412,6 @@ fn run_build(
             .display
             .files("extracting", std::sync::Arc::clone(&extraction_progress));
         let interrupt = crate::interrupt::InterruptWatch::install();
-        let staging_dir = active_db
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
         let mut staging_db = PayloadStagingDb::create_in_dir(staging_dir)?;
         let mut seam_state = devmap_resolve::resolver::SeamIndexState::default();
         let mut index_extractions: Vec<devmap_extract::Extraction> =
@@ -1537,7 +1539,7 @@ fn run_build(
         drop(reuse_diagnostics);
         let mut reused_any = !reused_files.is_empty();
         let collect_deps = !disabled_rung && resolver.can_snapshot();
-        let sidecar_writer = Stage2SidecarWriter::new(collect_deps)
+        let sidecar_writer = Stage2SidecarWriter::new(staging_dir, collect_deps)
             .map_err(|err| anyhow::anyhow!("stage 2 sidecar stream init failed: {err}"))?;
         let mut chunk_sink = InterningResolutionChunkSink::with_sidecar(sidecar_writer);
         let staged_file_count = staging_db.len();
@@ -1605,7 +1607,7 @@ fn run_build(
         // Stream-compress the Resolver snapshot to a temporary file and DROP
         // `resolver` IMMEDIATELY before finalizing/sorting the interned graph.
         let mut resolver_snapshot_file = if can_persist_delta {
-            encode_resolver_snapshot_zst_to_temp_file(&resolver)
+            encode_resolver_snapshot_zst_to_temp_file(&resolver, staging_dir)
                 .ok()
                 .map(std::sync::Arc::new)
         } else {
@@ -1918,7 +1920,7 @@ fn run_build(
         // reading back the streamed edges/unresolved arrays — so `Resolver`
         // and the full resolved graph never coexist in memory.
         let mut resolver_snapshot_file = if can_persist_delta {
-            encode_resolver_snapshot_zst_to_temp_file(&resolver)
+            encode_resolver_snapshot_zst_to_temp_file(&resolver, staging_dir)
                 .ok()
                 .map(std::sync::Arc::new)
         } else {

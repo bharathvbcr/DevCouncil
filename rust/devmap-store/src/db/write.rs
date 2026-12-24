@@ -2824,8 +2824,13 @@ impl Store {
         }
         // A resolution budget that degraded candidate lists. Read off the
         // ledger rows this write is about to store, so the gap and the rows it
-        // describes are one fact.
-        for budget in resolution.budget_gaps_view() {
+        // describes are one fact. A streamed ledger is not in `resolution`, whose
+        // own list is then empty; its sidecar counted the same rows.
+        let budget_gaps = match &sidecars.streamed_unresolved {
+            Some(streamed) => streamed.analysis_summary().budget_gaps.clone(),
+            None => resolution.budget_gaps_view(),
+        };
+        for budget in budget_gaps {
             gap_rows.push((
                 crate::coverage::GAP_RESOLUTION_BUDGET.to_string(),
                 format!("resolve:{}", budget.limit),

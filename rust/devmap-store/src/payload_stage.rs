@@ -706,7 +706,9 @@ impl PayloadStagingDb {
             Ok(stmt) => stmt,
             Err(_) => return vec![None; queries.len()],
         };
-        let mut raw_tasks: Vec<(&str, Vec<u8>, Vec<(usize, &str, &str)>)> =
+        // `(query index, caller, callee)` for each call asked about in a file.
+        type FileQueries<'q> = Vec<(usize, &'q str, &'q str)>;
+        let mut raw_tasks: Vec<(&str, Vec<u8>, FileQueries<'_>)> =
             Vec::with_capacity(by_file.len());
         for (file_path, file_queries) in by_file {
             let frame_opt: Option<Vec<u8>> = stmt

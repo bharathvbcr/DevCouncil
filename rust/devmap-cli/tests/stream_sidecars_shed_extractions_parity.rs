@@ -192,6 +192,20 @@ fn query_table_counts(db: &Path) -> BTreeMap<&'static str, i64> {
     counts
 }
 
+fn query_deps_blobs(db: &Path) -> Vec<(String, Vec<u8>)> {
+    let conn = Connection::open(db).expect("open db");
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.path, d.deps_blob FROM delta_file_state d
+               JOIN paths p ON p.id = d.file_id ORDER BY p.path",
+        )
+        .expect("prepare deps");
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("query deps");
+    rows.collect::<Result<_, _>>().expect("read deps")
+}
+
 fn query_scoped_attribution_rows(db: &Path) -> Vec<(String, String, String, String, i64)> {
     let conn = Connection::open(db).expect("open sqlite db for attribution check");
     let mut stmt = conn
@@ -323,7 +337,39 @@ fn streaming_sidecars_and_staged_pipeline_match_in_memory_and_leave_no_orphans()
         .map(|ext| ext.into_liveness_projection())
         .collect();
 
-    let sidecar_writer = Stage2SidecarWriter::new(true).expect("init Stage2SidecarWriter");
+    // A build killed mid-stream leaves its files; the next one clears them, and
+    // leaves alone those of a process still running.
+    let mut finished = Command::new(devmap_bin())
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn a process that ends");
+    let dead_pid = finished.id();
+    finished.wait().expect("reap it");
+    let orphans = [
+        ".devmap-stage2-unresolved",
+        ".devmap-stage2-delta-state",
+        ".devmap-resolver-snapshot",
+    ]
+    .map(|prefix| {
+        dir.path()
+            .join(format!("{prefix}.{dead_pid}.1.bin.zst.tmp"))
+    });
+    for orphan in &orphans {
+        std::fs::write(orphan, b"left behind").expect("plant orphan");
+    }
+    let running = dir.path().join(format!(
+        ".devmap-stage2-unresolved.{}.999999.bin.zst.tmp",
+        std::process::id()
+    ));
+    std::fs::write(&running, b"in use").expect("plant live file");
+
+    let sidecar_writer =
+        Stage2SidecarWriter::new(dir.path(), true).expect("init Stage2SidecarWriter");
+    for orphan in &orphans {
+        assert!(!orphan.exists(), "{} was not swept", orphan.display());
+    }
+    assert!(running.exists(), "a running build's file was swept");
     let mut chunk_sink = InterningResolutionChunkSink::with_sidecar(sidecar_writer);
     let empty_reused = BTreeMap::new();
     let summary = stream_resolver
@@ -343,11 +389,12 @@ fn streaming_sidecars_and_staged_pipeline_match_in_memory_and_leave_no_orphans()
         .expect("streaming resolve");
 
     let snap_file = Arc::new(
-        encode_resolver_snapshot_zst_to_temp_file(&stream_resolver).expect("spill snapshot"),
+        encode_resolver_snapshot_zst_to_temp_file(&stream_resolver, dir.path())
+            .expect("spill snapshot"),
     );
     let snap_path = snap_file.path().to_path_buf();
     assert!(snap_path.exists());
-    assert!(snap_path.starts_with(std::env::temp_dir()));
+    assert_eq!(snap_path.parent(), Some(dir.path()));
     drop(stream_resolver);
 
     let usage = summary.budget;
@@ -367,12 +414,20 @@ fn streaming_sidecars_and_staged_pipeline_match_in_memory_and_leave_no_orphans()
         .expect("fixture has unresolved rows, so unresolved sidecar file must exist")
         .to_path_buf();
     assert!(unresolved_path.exists());
-    assert!(unresolved_path.starts_with(std::env::temp_dir()));
+    assert_eq!(unresolved_path.parent(), Some(dir.path()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [&unresolved_path, &snap_path] {
+            let mode = std::fs::metadata(path).expect("stat").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+        }
+    }
 
     let delta_file_state = Arc::new(delta_file_state.expect("streamed delta_file_state"));
     let delta_state_path = delta_file_state.path().to_path_buf();
     assert!(delta_state_path.exists());
-    assert!(delta_state_path.starts_with(std::env::temp_dir()));
+    assert_eq!(delta_state_path.parent(), Some(dir.path()));
 
     assert!(
         interned_res.unresolved.is_empty(),
@@ -491,6 +546,21 @@ fn streaming_sidecars_and_staged_pipeline_match_in_memory_and_leave_no_orphans()
         query_summary_snapshot_blobs(&mem_db),
         query_summary_snapshot_blobs(&stream_db),
         "generation_summary_snapshots must match byte-for-byte"
+    );
+
+    // The streamed dependency column is dictionary-coded, not left raw. The byte
+    // after the magic counts the dictionary entries a file's list uses.
+    let deps = query_deps_blobs(&stream_db);
+    for (path, blob) in &deps {
+        assert!(
+            blob.is_empty() || blob.starts_with(b"DMDP"),
+            "{path}: raw deps_blob stored"
+        );
+    }
+    assert!(
+        deps.iter()
+            .any(|(_, blob)| blob.get(4).is_some_and(|&n| n > 0)),
+        "no file used the shared dictionary"
     );
 
     // Verify full CLI read parity across snapshots, explore, impact, ask, dead, status.

@@ -272,12 +272,52 @@ static RESOLVER_SIDECAR_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "parse")]
 static DELTA_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Allocate a unique temporary file path inside `std::env::temp_dir()`.
+/// Name prefixes of the files a staged build streams beside the store. The
+/// owning process id follows each, which is what lets a later build sweep them.
 #[cfg(feature = "parse")]
-pub(crate) fn unique_temp_path(prefix: &str, suffix: &str) -> PathBuf {
+pub(crate) const STAGE2_UNRESOLVED_TEMP_PREFIX: &str = ".devmap-stage2-unresolved.";
+#[cfg(feature = "parse")]
+pub(crate) const STAGE2_DELTA_STATE_TEMP_PREFIX: &str = ".devmap-stage2-delta-state.";
+#[cfg(feature = "parse")]
+const RESOLVER_SNAPSHOT_TEMP_PREFIX: &str = ".devmap-resolver-snapshot.";
+
+/// Allocate a unique temporary file path in `dir`.
+#[cfg(feature = "parse")]
+pub(crate) fn unique_temp_path(dir: &Path, prefix: &str) -> PathBuf {
     let pid = std::process::id();
     let seq = DELTA_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(".{prefix}.{pid}.{seq}.{suffix}"))
+    dir.join(format!("{prefix}{pid}.{seq}.bin.zst.tmp"))
+}
+
+/// Create `path` for writing, readable by this user only. Anything already
+/// there is removed first and never opened, so a planted link is not followed.
+#[cfg(feature = "parse")]
+pub(crate) fn create_private_temp(path: &Path) -> std::io::Result<std::fs::File> {
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Remove the streamed files of builds that died before they could.
+#[cfg(feature = "parse")]
+pub(crate) fn sweep_orphaned_build_temps(dir: &Path) {
+    sweep_orphaned_temps(
+        dir,
+        &[
+            STAGE2_UNRESOLVED_TEMP_PREFIX,
+            STAGE2_DELTA_STATE_TEMP_PREFIX,
+            RESOLVER_SNAPSHOT_TEMP_PREFIX,
+        ],
+    );
 }
 
 /// Hint the system allocator on Linux/glibc to return freed heap pages
@@ -296,7 +336,7 @@ pub(crate) fn release_freed_heap_pages() {
 #[cfg(all(feature = "parse", not(all(target_os = "linux", target_env = "gnu"))))]
 pub(crate) fn release_freed_heap_pages() {}
 
-/// RAII temporary file in `std::env::temp_dir()` holding a pre-encoded blob
+/// RAII temporary file beside the store holding a pre-encoded blob
 /// (such as the compressed `resolver_snapshot_blob`) so large buffers do not
 /// stay resident in RAM across Stage 3/4.
 ///
@@ -336,12 +376,19 @@ impl Drop for TempBlobFile {
 #[derive(Debug)]
 pub struct StreamedDeltaFileState {
     path: PathBuf,
+    /// How many files depend on each bucket, for the shared dictionary. The
+    /// streamed deps themselves are raw: the dictionary needs every file first.
+    #[cfg(feature = "parse")]
+    bucket_counts: std::collections::HashMap<u64, u32>,
 }
 
 impl StreamedDeltaFileState {
     #[cfg(feature = "parse")]
-    pub(crate) fn from_path(path: PathBuf) -> Self {
-        Self { path }
+    pub(crate) fn new(path: PathBuf, bucket_counts: std::collections::HashMap<u64, u32>) -> Self {
+        Self {
+            path,
+            bucket_counts,
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -592,6 +639,12 @@ impl<R: Read> Read for HashingReader<R> {
 /// whose owning process is no longer alive.
 #[cfg(feature = "parse")]
 fn sweep_orphaned_resolver_sidecar_temps(dir: &Path) {
+    sweep_orphaned_temps(dir, &[RESOLVER_SIDECAR_TEMP_PREFIX]);
+}
+
+/// Remove files in `dir` named `<prefix><pid>.…` whose process is gone.
+#[cfg(feature = "parse")]
+fn sweep_orphaned_temps(dir: &Path, prefixes: &[&str]) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -600,7 +653,7 @@ fn sweep_orphaned_resolver_sidecar_temps(dir: &Path) {
         let file_name = entry.file_name();
         let Some(rest) = file_name
             .to_str()
-            .and_then(|n| n.strip_prefix(RESOLVER_SIDECAR_TEMP_PREFIX))
+            .and_then(|n| prefixes.iter().find_map(|prefix| n.strip_prefix(prefix)))
         else {
             continue;
         };
@@ -829,6 +882,13 @@ fn build_deps_dictionary(
             *counts.entry(bucket).or_insert(0) += 1;
         }
     }
+    deps_dictionary_from_counts(counts)
+}
+
+#[cfg(feature = "parse")]
+fn deps_dictionary_from_counts(
+    counts: impl IntoIterator<Item = (u64, u32)>,
+) -> (Vec<u64>, std::collections::HashMap<u64, u32>) {
     // Only intern buckets appearing in >= 2 files; single-file buckets are
     // cheaper stored inline as 8-byte literals.
     let mut frequent: Vec<(u64, u32)> = counts
@@ -1248,16 +1308,17 @@ pub fn encode_resolver_snapshot_zst(resolver: &Resolver) -> Result<Vec<u8>, Stri
 }
 
 /// Stream-compress a [`Resolver`] snapshot directly into a checksummed zstd
-/// temporary file in `std::env::temp_dir()` so the ~58 MiB compressed blob does
+/// temporary file in `dir`, the store's own directory, so the ~58 MiB compressed blob does
 /// not remain resident in heap memory across Stage 3/4.
 #[cfg(feature = "parse")]
 pub fn encode_resolver_snapshot_zst_to_temp_file(
     resolver: &Resolver,
+    dir: &Path,
 ) -> Result<TempBlobFile, String> {
     use std::io::Write;
-    let path = unique_temp_path("devmap-resolver-snapshot", "bin.zst.tmp");
+    let path = unique_temp_path(dir, RESOLVER_SNAPSHOT_TEMP_PREFIX);
     let write_res = (|| -> Result<(), String> {
-        let file = std::fs::File::create(&path)
+        let file = create_private_temp(&path)
             .map_err(|e| format!("create resolver snapshot temp {}: {e}", path.display()))?;
         let buf = std::io::BufWriter::with_capacity(64 * 1024, file);
         let mut encoder = zstd::stream::Encoder::new(buf, DELTA_ZSTD_LEVEL)
@@ -1442,27 +1503,30 @@ impl Store {
             return Ok(());
         }
 
-        let (deps_dict, deps_dict_lookup) = if delta.full_replace_file_state {
-            build_deps_dictionary(&delta.affected_file_deps)
-        } else {
-            let existing_seam: Option<Vec<u8>> = tx
-                .query_row(
-                    "SELECT seam_state_blob FROM delta_resolution_meta WHERE singleton = 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let dict = match existing_seam {
-                Some(blob) => unpack_seam_and_deps_dict(&blob).map_err(refusal)?.1,
-                None => Vec::new(),
+        let (deps_dict, deps_dict_lookup) =
+            if let (true, Some(streamed)) = (delta.full_replace_file_state, streamed_file_state) {
+                deps_dictionary_from_counts(streamed.bucket_counts.iter().map(|(&b, &n)| (b, n)))
+            } else if delta.full_replace_file_state {
+                build_deps_dictionary(&delta.affected_file_deps)
+            } else {
+                let existing_seam: Option<Vec<u8>> = tx
+                    .query_row(
+                        "SELECT seam_state_blob FROM delta_resolution_meta WHERE singleton = 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let dict = match existing_seam {
+                    Some(blob) => unpack_seam_and_deps_dict(&blob).map_err(refusal)?.1,
+                    None => Vec::new(),
+                };
+                let lookup: HashMap<u64, u32> = dict
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &b)| u32::try_from(i).ok().map(|idx| (b, idx)))
+                    .collect();
+                (dict, lookup)
             };
-            let lookup: HashMap<u64, u32> = dict
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &b)| u32::try_from(i).ok().map(|idx| (b, idx)))
-                .collect();
-            (dict, lookup)
-        };
         let packed_seam_blob =
             pack_seam_and_deps_dict(&delta.seam_state_blob, &deps_dict).map_err(refusal)?;
 
@@ -1675,13 +1739,15 @@ impl Store {
                     unresolved_blob = excluded.unresolved_blob",
             )?;
 
-            type EncodedDeltaRow = (String, Vec<u8>, Vec<u8>, Vec<u8>);
+            type EncodedDeltaRow = (String, Vec<u64>, Vec<u8>, Vec<u8>, Vec<u8>);
             let mut pairs: Vec<(i64, u32)> = Vec::new();
             let mut sql_err: Option<rusqlite::Error> = None;
             let stream_res = streamed.for_each_chunk(|chunk| {
                 let encoded: Result<Vec<EncodedDeltaRow>, String> = chunk
                     .into_par_iter()
-                    .map(|(path, deps_blob, unresolved_blob)| {
+                    .map(|(path, raw_deps, unresolved_blob)| {
+                        let deps = decode_raw_le_u64s(&raw_deps)?;
+                        let deps_blob = encode_deps_blob(&deps, &deps_dict_lookup)?;
                         let file_edges = edges_by_file
                             .get(path.as_str())
                             .map_or(&[][..], Vec::as_slice);
@@ -1701,11 +1767,11 @@ impl Store {
                             })
                             .collect();
                         let edges_blob = encode_zst_bincode(&owned_edges)?;
-                        Ok((path, deps_blob, edges_blob, unresolved_blob))
+                        Ok((path, deps, deps_blob, edges_blob, unresolved_blob))
                     })
                     .collect();
                 let encoded = encoded?;
-                for (path, deps_blob, edges_blob, unresolved_blob) in encoded {
+                for (path, deps, deps_blob, edges_blob, unresolved_blob) in encoded {
                     let file_id = match Self::ensure_path_id_cached(tx, path_ids, &path) {
                         Ok(id) => id,
                         Err(err) => {
@@ -1723,7 +1789,7 @@ impl Store {
                         sql_err = Some(err);
                         return Err("sqlite upsert error".to_string());
                     }
-                    for bucket in decode_deps_blob(&deps_blob, &deps_dict)? {
+                    for bucket in deps {
                         pairs.push((bucket as i64, file_id));
                     }
                 }
