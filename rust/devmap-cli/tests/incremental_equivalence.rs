@@ -2711,6 +2711,30 @@ fn go_package_rename_reresolves_all_and_body_edit_reuses_cache() {
     let _ = std::fs::remove_dir_all(&cold_scratch);
 }
 
+/// A scoped write trusts the stored digests for every file it does not compare.
+/// When they do not add up, the build must compare everything, not fail.
+#[test]
+fn digests_that_disagree_with_the_rows_are_rebuilt_not_refused() {
+    let root = scratch("digest-disagreement");
+    write_independent_tree(&root);
+    build(&root);
+    {
+        let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
+        let damaged = conn
+            .execute(
+                "UPDATE digest_rows SET edge_rows = edge_rows + 1
+                  WHERE row_id = (SELECT MIN(row_id) FROM digest_rows WHERE valid_to IS NULL)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(damaged, 1, "fixture precondition: a digest row was changed");
+    }
+    edit_last_module(&root);
+    build(&root);
+    assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn incremental_carry_forward_matches_cold_across_all_query_operations() {
     fn build_json(
