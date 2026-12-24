@@ -525,7 +525,9 @@ fn a_routed_status_survives_a_damaged_search_index() {
     for (table, pending) in [
         ("nodes_fts_idx", serde_json::json!(false)),
         ("nodes_fts_config", serde_json::json!(false)),
-        ("file_payloads", serde_json::Value::Null),
+        // Asked of an index, so the table itself may be damaged.
+        ("file_payloads", serde_json::json!(false)),
+        ("idx_file_payloads_version", serde_json::Value::Null),
     ] {
         let repo = build_fixture_repo("damaged-index");
         let root = repo.path();

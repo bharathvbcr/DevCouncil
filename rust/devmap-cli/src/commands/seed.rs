@@ -599,6 +599,11 @@ impl Plan {
     /// this worktree's manifest writer patches them block by block instead of
     /// writing them afresh.
     fn seed_artifacts(&self, progress: &ProgressReporter) -> bool {
+        // What is there came from an index that is gone, and would stay in the
+        // way of the donor's.
+        if let Err(error) = devmap_query::remove_own_exports(&self.root) {
+            eprintln!("devmap: --seed-from could not delete an earlier exported file: {error:#}");
+        }
         // Files exported from an index that was not cleaned are as old as it is.
         // The build writes them in full.
         if !Store::open_read_only(&self.source_store)

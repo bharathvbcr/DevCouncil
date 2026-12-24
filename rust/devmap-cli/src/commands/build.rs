@@ -3151,9 +3151,9 @@ fn vacuum(
     progress: &crate::reporter::ProgressReporter,
 ) -> anyhow::Result<devmap_store::VacuumOutcome> {
     Ok(store.vacuum_if_needed_after(&mut || {
-        let left = devmap_query::renew_exports(store, root)
+        let unrenewed = devmap_query::renew_exports(store, root)
             .map_err(|error| format!("an exported file could not be written again: {error:#}"))?;
-        if let Some(note) = devmap_query::exports_left_alone(&left) {
+        if let Some(note) = unrenewed.note() {
             progress.display.diagnostic(format_args!("{note}"));
         }
         Ok(())

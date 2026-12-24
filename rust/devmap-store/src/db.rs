@@ -16,6 +16,7 @@ mod breaking_cache;
 mod clean;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use clean::interruption;
+pub use clean::EXPORTS_ON_REQUEST;
 mod delta_reuse;
 #[cfg(feature = "parse")]
 pub(crate) use delta_reuse::{

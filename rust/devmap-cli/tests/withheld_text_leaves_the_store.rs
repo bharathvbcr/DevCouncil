@@ -664,7 +664,19 @@ fn a_clean_up_renews_the_exported_files() {
         }
         fs::write(file, exported.to_string()).unwrap();
     };
-    for case in ["ours", "foreign map", "none", "no room", "another store"] {
+    for case in [
+        "ours",
+        "foreign map",
+        "linked directory",
+        "new store",
+        "none",
+        "no room",
+        "another store",
+    ] {
+        // A read-only directory keeps nobody from writing on Windows.
+        if cfg!(not(unix)) && ["linked directory", "no room"].contains(&case) {
+            continue;
+        }
         let root = scratch("exported");
         fs::write(root.join("app.py"), "def f():\n    return 1\n").unwrap();
         git(&root, &["init", "-q"]);
@@ -683,7 +695,7 @@ fn a_clean_up_renews_the_exported_files() {
             let compact = compact.to_str().unwrap();
             succeed(&root, &["manifest", "--compact-graph-output", compact]);
             fs::write(&page, "<p>").unwrap();
-            mark(&map, case != "foreign map");
+            mark(&map, !["foreign map", "linked directory"].contains(&case));
             mark(&graph, true);
             mark(Path::new(compact), true);
         }
@@ -713,6 +725,24 @@ fn a_clean_up_renews_the_exported_files() {
                 assert_eq!(places(), BTreeSet::from([map.clone()]));
                 assert!(said.contains("repo_map.json"), "it is named: {said}");
                 assert!(!graph.exists() && !compact.exists());
+                assert!(said.contains("code_graph.compact.json"), "{said}");
+            }
+            #[cfg(unix)]
+            "linked directory" => {
+                // Another checkout's, for all this one knows.
+                let elsewhere = scratch("exported-elsewhere").join("graph");
+                fs::rename(state.join("graph"), &elsewhere).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, state.join("graph")).unwrap();
+                let said = build();
+                assert!(graph.exists() && compact.exists(), "deleted through a link");
+                assert!(said.contains("code_graph.json"), "it is named: {said}");
+            }
+            "new store" => {
+                fs::remove_dir_all(state.join("codeintel")).unwrap();
+                let said = build();
+                assert_eq!(places(), BTreeSet::new());
+                assert!(map.is_file() && graph.is_file() && compact.is_file());
+                assert!(said.contains("map.html"), "it is named: {said}");
             }
             "none" => {
                 build();
@@ -748,6 +778,48 @@ fn a_clean_up_renews_the_exported_files() {
         assert_eq!(older_text_pending(&root), false, "{case}");
         let _ = fs::remove_dir_all(&root);
     }
+}
+
+/// A worktree that takes over another one's index does not keep the files of
+/// the one it had.
+#[test]
+fn a_seeded_worktree_keeps_no_export_of_its_own_earlier_index() {
+    let root = scratch("seeded-exports");
+    fs::write(root.join("app.py"), "def f():\n    return 1\n").unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "x"]);
+    succeed(&root, &["build", "--manifest"]);
+    let graph = fs::read_to_string(root.join(".devmap/graph/code_graph.json")).unwrap();
+    let old = graph.replacen('{', "{\"left\":\"qzseeded9k\",", 1);
+    for stacked in [false, true] {
+        let worktree = scratch("seeded-exports-worktree").join("w");
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        let place = worktree.join(".devmap/graph");
+        fs::create_dir_all(&place).unwrap();
+        for name in ["code_graph.json", "code_graph.compact.json"] {
+            fs::write(place.join(name), &old).unwrap();
+        }
+        let main = root.to_str().unwrap();
+        if stacked {
+            succeed(&worktree, &["seed", "--stacked", "--from", main]);
+        } else {
+            succeed(&worktree, &["build", "--seed-from", main]);
+        }
+        let left = found(&worktree.join(".devmap"), &["qzseeded9k".to_string()]);
+        assert!(left.is_empty(), "stacked: {stacked}: {left:#?}");
+        assert!(place.join("code_graph.json").is_file());
+    }
+    let _ = fs::remove_dir_all(&root);
 }
 
 /// A script waits for `false`, so an answer that does not know says `null`.

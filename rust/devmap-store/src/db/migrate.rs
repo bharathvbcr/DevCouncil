@@ -1473,7 +1473,7 @@ impl Store {
             // reclaiming" to `vacuum_if_needed`. Nothing is referenced by
             // them, so give the pages back before the file is first used.
             Self::release_free_pages(tx, 0)?;
-            Self::stamp_clean(tx)?;
+            Self::stamp_new(tx)?;
             Self::stamp_reader_compat(tx)?;
             Self::heal_seed_rebind_table(tx)?;
             Self::heal_additive_metadata_tables(tx)?;

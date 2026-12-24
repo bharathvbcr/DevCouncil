@@ -24,12 +24,50 @@ use std::path::Path;
 /// more than the one before.
 const CLEAN_SINCE_EXTRACTION: i32 = 155;
 
+/// What a build exports into the state directory.
+const EXPORTS_OF_A_BUILD: [&str; 3] = [
+    devmap_extract::paths::REPO_MAP_RELPATH,
+    devmap_extract::paths::CODE_GRAPH_RELPATH,
+    devmap_extract::paths::CODE_GRAPH_COMPACT_RELPATH,
+];
+
+/// What a command of its own exports into the state directory, by default.
+pub const EXPORTS_ON_REQUEST: [&str; 3] = ["map.html", "graph.html", "graph.graphml"];
+
 impl Store {
     const BEING_READ: &str = "another process is reading the store";
 
+    /// Stamp a new store, unless files that were exported from an earlier one
+    /// lie beside it: its first build then goes through the clean-up, which
+    /// renews them.
+    pub(super) fn stamp_new(conn: &Connection) -> Result<()> {
+        let left_over = conn
+            .path()
+            .and_then(|path| Self::state_dir_of(Path::new(path)))
+            .is_some_and(|state| {
+                EXPORTS_OF_A_BUILD
+                    .iter()
+                    .chain(&EXPORTS_ON_REQUEST)
+                    .any(|name| state.join(name).symlink_metadata().is_ok())
+            });
+        if left_over {
+            return Ok(());
+        }
+        Self::stamp_clean(conn)
+    }
+
+    /// The state directory that `store` is the store of. A copy that is staged
+    /// beside it, and a store at a path of its own, have none.
+    fn state_dir_of(store: &Path) -> Option<&Path> {
+        store
+            .ends_with(Path::new("codeintel").join(crate::STORE_FILE_NAME))
+            .then(|| store.parent().and_then(Path::parent))
+            .flatten()
+    }
+
     /// Stamp a store as holding nothing written before
     /// [`CLEAN_SINCE_EXTRACTION`].
-    pub(super) fn stamp_clean(conn: &Connection) -> Result<()> {
+    fn stamp_clean(conn: &Connection) -> Result<()> {
         conn.pragma_update(None, "application_id", CLEAN_SINCE_EXTRACTION)
     }
 
@@ -181,12 +219,8 @@ impl Store {
 
     /// The directories beside the store in which a resolver keeps what it read
     /// of each file. The next build that wants one makes it again.
-    ///
-    /// Only for the store of a state directory: a copy that is staged beside it
-    /// has none of its own.
     fn remove_resolver_caches(store: &Path) -> std::io::Result<()> {
-        let is_live = store.ends_with(Path::new("codeintel").join(crate::STORE_FILE_NAME));
-        let Some(state) = store.parent().and_then(Path::parent).filter(|_| is_live) else {
+        let Some(state) = Self::state_dir_of(store) else {
             return Ok(());
         };
         for entry in std::fs::read_dir(state)? {

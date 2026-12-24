@@ -468,9 +468,12 @@ redacted afterwards.
   not tell), no lane is based on the store, and the next build tries again.
   `repo_map.json`, `code_graph.json` and `code_graph.compact.json` repeat what
   the store said, so those that exist are written again first; one that cannot
-  be written has the clean-up wait. `map.html`, `graph.html`, `graph.graphml`,
-  links and files that another program wrote are left alone, and the build
-  names them. The copy of a store in an archive made earlier, in a backup or in
+  be written has the clean-up wait. A code graph of DevMap beside a
+  `repo_map.json` of another program cannot be written and is deleted.
+  `map.html`, `graph.html`, `graph.graphml`, links, files in a linked directory
+  and files that another program wrote are left alone. The build names both. A
+  new index beside such files goes through the same clean-up, and a worktree
+  that takes over another one's index deletes its own earlier exports. The copy of a store in an archive made earlier, in a backup or in
   a lane's sealed base is not reached, nor is a file exported elsewhere: delete
   those, and seed the lanes again.
 

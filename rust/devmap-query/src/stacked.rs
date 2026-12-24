@@ -2119,6 +2119,7 @@ pub fn seed_derived_artifacts_and_reuse_caches(
     source_root: &Path,
     worktree_root: &Path,
 ) -> Result<()> {
+    crate::artifacts::remove_own_exports(worktree_root)?;
     let _ = seed_artifact(&repo_map_path(source_root), &repo_map_path(worktree_root))?;
     let _ = seed_artifact(
         &code_graph_path(source_root),

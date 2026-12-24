@@ -51,6 +51,7 @@ pub use csr::{
     CsrHashMatches, CsrHeader, CsrNodeRecord, CsrUnsupportedVersion, FastBitSet,
     IncrementalDigestEngine, CSR_FLAG_HASH_INDICES, DC_GRAPH_MAGIC, DC_GRAPH_VERSION,
 };
+pub use db::EXPORTS_ON_REQUEST;
 pub use db::{
     checked_min_confidence, current_git_head, resolve_base_branch_head_shas,
     resolver_snapshot_sidecar_path, AskFtsCandidate, AskFtsOptions, AskFtsPage, BuildHistoryRow,
