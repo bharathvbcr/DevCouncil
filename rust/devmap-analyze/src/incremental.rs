@@ -177,6 +177,8 @@ fn only_positions_moved<R: ResolutionView>(
         == all_edges_for(new_resolution, affected_files)
         && ledger_rows_for(prev_resolution, affected_files)
             == ledger_rows_for(new_resolution, affected_files)
+        // Which declarations an ambiguous call may reach is in neither: the
+        // ledger row and its class read the same with another candidate set.
         && open_names(prev_resolution, affected_files) == open_names(new_resolution, affected_files)
 }
 

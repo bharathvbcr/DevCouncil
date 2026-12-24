@@ -4173,9 +4173,7 @@ impl Store {
                 && packages_unchanged
             {
                 if let Some(prev) = prev_gen {
-                    let fresh_paths: std::collections::HashSet<&str> =
-                        fresh.iter().map(|e| e.file_path.as_str()).collect();
-                    if dead_symbols_match_prev(&tx, prev, &analysis.dead_symbols, &fresh_paths)? {
+                    if dead_symbols_match_prev(&tx, prev, &analysis.dead_symbols)? {
                         tx.execute(
                             "INSERT INTO generation_dead_symbols
                              (generation_id, ordinal, file_path, symbol_name, confidence, is_exempt,
@@ -6753,10 +6751,9 @@ fn packages_match_prev(
 /// verdict can sit in another. A Go function named as a value is one: the
 /// mention is an edge only when the package declares the name once.
 ///
-/// The cited byte is compared only where the row or the file it cites was
-/// `extracted`; an edit there moves the call. A build that
-/// reassembles the corpus cites the call where a cold build cites the enclosing
-/// declaration, so elsewhere a different byte is no different verdict.
+/// The cited byte is compared for every row as well: a row may cite a call in
+/// another file, and an edit there moves the byte while this row's file is
+/// untouched.
 ///
 /// The table has no index by file, so asking for some files' rows walked the
 /// whole generation too.
@@ -6765,7 +6762,6 @@ fn dead_symbols_match_prev(
     tx: &rusqlite::Transaction<'_>,
     prev_gen: u32,
     dead_symbols: &[devmap_analyze::model::DeadSymbolReport],
-    extracted: &std::collections::HashSet<&str>,
 ) -> Result<bool> {
     let mut stmt = tx.prepare_cached(
         "SELECT ordinal, file_path, symbol_name, confidence, is_exempt,
@@ -6776,39 +6772,32 @@ fn dead_symbols_match_prev(
           ORDER BY ordinal",
     )?;
     let mut rows = stmt.query(params![prev_gen])?;
-    let mut fresh = dead_symbols.iter().enumerate();
+    let mut ordinal = 0usize;
     while let Some(row) = rows.next()? {
-        let Some((ordinal, dead)) = fresh.next() else {
+        let Some(dead) = dead_symbols.get(ordinal) else {
             return Ok(false);
         };
         let evidence = dead.evidence.as_ref();
         let text =
             |column: usize| -> Result<Option<&str>> { Ok(row.get_ref(column)?.as_str_or_null()?) };
-        let same = row.get::<_, i64>(0)? == ordinal as i64
-            && text(1)? == Some(dead.file_path.as_str())
-            && text(2)? == Some(dead.symbol_name.as_str())
-            && (row.get::<_, f64>(3)? * 1000.0).round() as i64
-                == confidence_millis(dead.confidence)
-            && row.get::<_, i64>(4)? == i64::from(dead.is_exempt)
-            && text(5)? == dead.exemption_reason.as_deref()
-            && row.get::<_, Option<i64>>(6)? == evidence.map(|e| i64::from(e.sites))
-            && text(7)? == evidence.and_then(|e| e.first_path.as_deref())
-            && (![
-                Some(dead.file_path.as_str()),
-                evidence.and_then(|e| e.first_path.as_deref()),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|path| extracted.contains(path))
-                || row.get::<_, Option<i64>>(8)?
-                    == evidence.and_then(|e| e.first_byte.map(i64::from)))
-            && text(9)? == dead.test_reachability.map(|reach| reach.as_str())
-            && row.get::<_, Option<i64>>(10)? == dead.test_caller_count.map(i64::from);
-        if !same {
+        let confidence: f64 = row.get(3)?;
+        if row.get::<_, i64>(0)? != ordinal as i64
+            || text(1)? != Some(dead.file_path.as_str())
+            || text(2)? != Some(dead.symbol_name.as_str())
+            || (confidence * 1000.0).round() as i64 != confidence_millis(dead.confidence)
+            || row.get::<_, bool>(4)? != dead.is_exempt
+            || text(5)? != dead.exemption_reason.as_deref()
+            || row.get::<_, Option<u32>>(6)? != evidence.map(|e| e.sites)
+            || text(7)? != evidence.and_then(|e| e.first_path.as_deref())
+            || row.get::<_, Option<u32>>(8)? != evidence.and_then(|e| e.first_byte)
+            || text(9)? != dead.test_reachability.map(|r| r.as_str())
+            || row.get::<_, Option<u32>>(10)? != dead.test_caller_count
+        {
             return Ok(false);
         }
+        ordinal += 1;
     }
-    Ok(fresh.next().is_none())
+    Ok(ordinal == dead_symbols.len())
 }
 
 /// Ledger-text ids by slot, inserting the texts the store does not hold.
