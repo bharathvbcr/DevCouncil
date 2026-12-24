@@ -479,6 +479,91 @@ fn stored_edges_that_disagree_with_a_fresh_resolution_are_replaced_not_carried()
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+/// What decides a dead verdict can sit in a file other than the one declaring
+/// the symbol, and move with no edge, no unresolved reference and no declaration.
+///
+/// `Run: runAlpha` names a function two platform files declare. The resolver
+/// abstains between them, so the mention is no edge, and liveness spares both
+/// declarations for being named. Naming `runBravo` instead flips four verdicts
+/// in files the build did not extract.
+#[test]
+fn a_dead_verdict_another_file_decides_is_not_carried() {
+    let root = scratch("dead-verdict-elsewhere");
+    let cold_root = scratch("dead-verdict-elsewhere-cold");
+    write_independent_tree(&root);
+    std::fs::create_dir_all(root.join("mapcli")).unwrap();
+    let handlers = |os: &str| {
+        format!(
+            "//go:build {os}\n\npackage mapcli\n\nfunc runAlpha() {{}}\n\nfunc runBravo() {{}}\n"
+        )
+    };
+    let registry = |handler: &str| {
+        format!("package mapcli\n\nfunc Commands() []*Command {{\n\treturn []*Command{{{{Run: {handler}}}}}\n}}\n")
+    };
+    for (path, text) in [
+        ("go.mod", "module example.com/tool\n\ngo 1.21\n".to_string()),
+        (
+            "mapcli/command.go",
+            "package mapcli\n\ntype Command struct {\n\tRun func()\n}\n".to_string(),
+        ),
+        ("mapcli/run_linux.go", handlers("linux")),
+        ("mapcli/run_windows.go", handlers("windows")),
+        ("mapcli/registry.go", registry("runAlpha")),
+    ] {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+    build(&root);
+
+    let exempt = |rows: &[String], symbol: &str| -> Vec<bool> {
+        ["linux", "windows"]
+            .iter()
+            .map(|os| {
+                let row = format!("mapcli/run_{os}.go::{symbol} ");
+                rows.iter()
+                    .find(|have| have.starts_with(&row))
+                    .unwrap_or_else(|| panic!("no dead row for {row}: {rows:?}"))
+                    .contains("exempt=true")
+            })
+            .collect()
+    };
+    let before = dead(&root);
+    assert_eq!(exempt(&before, "runAlpha"), [true, true], "{before:?}");
+    assert_eq!(exempt(&before, "runBravo"), [false, false], "{before:?}");
+
+    for (what, source, carried) in [
+        ("another function is named", registry("runBravo"), false),
+        (
+            "nothing a verdict reads moves",
+            format!("{}\n// a note\n", registry("runBravo")),
+            true,
+        ),
+    ] {
+        std::fs::write(root.join("mapcli/registry.go"), source).unwrap();
+        let out = build_json(&root);
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(true),
+            "{what}: {out}"
+        );
+        let rows = dead(&root);
+        assert_eq!(
+            exempt(&rows, "runAlpha"),
+            [false, false],
+            "{what}: {rows:?}"
+        );
+        assert_eq!(exempt(&rows, "runBravo"), [true, true], "{what}: {rows:?}");
+        assert_eq!(rows, cold_generation(&root, &cold_root).2, "{what}");
+        assert_eq!(
+            out["persist_fast_path"]["dead_symbols_carried"].as_bool(),
+            Some(carried),
+            "{what}: {out}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cold_root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A row from before the identity columns existed carries no identity, and
 /// unknown is not a match. Fail closed: rebuild rather than reuse.
 #[test]

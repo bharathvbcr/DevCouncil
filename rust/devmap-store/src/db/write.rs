@@ -4284,21 +4284,9 @@ impl Store {
                 && packages_unchanged
             {
                 if let Some(prev) = prev_gen {
-                    let prev_dead_count: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM generation_dead_symbols WHERE generation_id = ?1",
-                        params![prev],
-                        |row| row.get(0),
-                    )?;
                     let fresh_paths: std::collections::HashSet<&str> =
                         fresh.iter().map(|e| e.file_path.as_str()).collect();
-                    if prev_dead_count as usize == analysis.dead_symbols.len()
-                        && dead_symbols_match_prev_for_files(
-                            &tx,
-                            prev,
-                            &analysis.dead_symbols,
-                            &fresh_paths,
-                        )?
-                    {
+                    if dead_symbols_match_prev(&tx, prev, &analysis.dead_symbols, &fresh_paths)? {
                         tx.execute(
                             "INSERT INTO generation_dead_symbols
                              (generation_id, ordinal, file_path, symbol_name, confidence, is_exempt,
@@ -6861,79 +6849,63 @@ fn packages_match_prev(
     Ok(prev_deps == cur_deps)
 }
 
+/// Whether the previous generation's dead-symbol rows are the ones this analysis
+/// would write, ordinal for ordinal.
+///
+/// Every row is compared, not only those of the files this build extracted: a
+/// row belongs to the file that declares the symbol, and what decides its
+/// verdict can sit in another. A Go function named as a value is one: the
+/// mention is an edge only when the package declares the name once.
+///
+/// The cited byte is compared for `extracted` files alone. A build that
+/// reassembles the corpus cites the call where a cold build cites the enclosing
+/// declaration, so elsewhere a different byte is no different verdict.
+///
+/// The table has no index by file, so asking for some files' rows walked the
+/// whole generation too.
 #[cfg(feature = "parse")]
-fn dead_symbols_match_prev_for_files(
+fn dead_symbols_match_prev(
     tx: &rusqlite::Transaction<'_>,
     prev_gen: u32,
     dead_symbols: &[devmap_analyze::model::DeadSymbolReport],
-    fresh_paths: &std::collections::HashSet<&str>,
+    extracted: &std::collections::HashSet<&str>,
 ) -> Result<bool> {
-    type DeadRow = (
-        u32,
-        String,
-        String,
-        i64,
-        i32,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        Option<i64>,
-    );
     let mut stmt = tx.prepare_cached(
         "SELECT ordinal, file_path, symbol_name, confidence, is_exempt,
                 exemption_reason, evidence_sites, evidence_path, evidence_byte,
                 test_reachability, test_caller_count
            FROM generation_dead_symbols
-          WHERE generation_id = ?1 AND file_path = ?2
+          WHERE generation_id = ?1
           ORDER BY ordinal",
     )?;
-    for &path in fresh_paths {
-        let mut prev_rows: Vec<DeadRow> = Vec::new();
-        let mut rows = stmt.query(params![prev_gen, path])?;
-        while let Some(row) = rows.next()? {
-            let conf: f64 = row.get(3)?;
-            prev_rows.push((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                (conf * 1000.0).round() as i64,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-                row.get(9)?,
-                row.get(10)?,
-            ));
-        }
-        let cur_rows: Vec<DeadRow> = dead_symbols
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| d.file_path == path)
-            .map(|(ordinal, dead)| {
-                let evidence = dead.evidence.as_ref();
-                (
-                    ordinal as u32,
-                    dead.file_path.clone(),
-                    dead.symbol_name.clone(),
-                    confidence_millis(dead.confidence),
-                    dead.is_exempt as i32,
-                    dead.exemption_reason.clone(),
-                    evidence.map(|e| e.sites as i64),
-                    evidence.and_then(|e| e.first_path.clone()),
-                    evidence.and_then(|e| e.first_byte.map(|b| b as i64)),
-                    dead.test_reachability.map(|r| r.as_str().to_string()),
-                    dead.test_caller_count.map(|c| c as i64),
-                )
-            })
-            .collect();
-        if prev_rows != cur_rows {
+    let mut rows = stmt.query(params![prev_gen])?;
+    let mut fresh = dead_symbols.iter().enumerate();
+    while let Some(row) = rows.next()? {
+        let Some((ordinal, dead)) = fresh.next() else {
+            return Ok(false);
+        };
+        let evidence = dead.evidence.as_ref();
+        let text =
+            |column: usize| -> Result<Option<&str>> { Ok(row.get_ref(column)?.as_str_or_null()?) };
+        let same = row.get::<_, i64>(0)? == ordinal as i64
+            && text(1)? == Some(dead.file_path.as_str())
+            && text(2)? == Some(dead.symbol_name.as_str())
+            && (row.get::<_, f64>(3)? * 1000.0).round() as i64
+                == confidence_millis(dead.confidence)
+            && row.get::<_, i64>(4)? == i64::from(dead.is_exempt)
+            && text(5)? == dead.exemption_reason.as_deref()
+            && row.get::<_, Option<i64>>(6)? == evidence.map(|e| i64::from(e.sites))
+            && text(7)? == evidence.and_then(|e| e.first_path.as_deref())
+            && (!extracted.contains(dead.file_path.as_str())
+                || row.get::<_, Option<i64>>(8)?
+                    == evidence.and_then(|e| e.first_byte.map(i64::from)))
+            && text(9)? == dead.test_reachability.map(|reach| reach.as_str())
+            && row.get::<_, Option<i64>>(10)? == dead.test_caller_count.map(i64::from);
+        if !same {
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(fresh.next().is_none())
 }
 
 /// Ledger-text ids by slot, inserting the texts the store does not hold.
