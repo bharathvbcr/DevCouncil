@@ -155,9 +155,9 @@ pub use federate::{
     FederatedDeadFilter, FederatedDeadReport, FederatedDefinition, FederatedDegradedRepo,
     FederatedExportLiveness, FederatedExportedSymbol, FederatedHitKind, FederatedImpactHit,
     FederatedImpactReport, FederatedInternalDeadSymbol, FederatedRepoSpec, FederatedRepoStatus,
-    FederatedStatusReport, FederatedWorkspaceManifest, Freshness, OpenedWorkspace, RootConfinement,
-    WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT, MAX_INTRA_REPO_EXPANSION_NODES,
-    MAX_INTRA_REPO_HOPS, MAX_REEXPORT_HOPS,
+    FederatedSourceFreshness, FederatedStatusReport, FederatedWorkspaceManifest, Freshness,
+    OpenedWorkspace, RootConfinement, WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT,
+    MAX_INTRA_REPO_EXPANSION_NODES, MAX_INTRA_REPO_HOPS, MAX_REEXPORT_HOPS,
 };
 pub use honesty::{
     HonestyCategory, HonestyCaveat, HonestyEnvelope, HonestySeverity, HonestySummary,

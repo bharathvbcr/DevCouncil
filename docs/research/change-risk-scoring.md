@@ -2,9 +2,9 @@
 
 - **Study ID**: `change-risk-scoring`
 - **Repository**: `DevCouncil`
-- **Flag**: `DEVMAP_EXP_CHANGE_RISK` (environment variable; `1|true|yes|on` enables it; off by default)
-- **Code references**: `rust/devmap-query/src/change_risk.rs`, `rust/devmap-query/src/merge_queue.rs`, `benchmarks/change-risk/{extract_dataset.py,model.py,metrics.py,run_benchmark.py,test_change_risk.py}`
-- **Status**: `iterate`
+- **Flag**: `DEVMAP_EXP_CHANGE_RISK` (retired and removed from code)
+- **Code references**: `rust/devmap-query/src/merge_queue.rs` (default heuristic retained; `rust/devmap-query/src/change_risk.rs` deleted on retirement), `rust/devmap-analyze/src/graph_intel.rs`, `benchmarks/change-risk/{extract_dataset.py,model.py,metrics.py,run_benchmark.py,test_change_risk.py}` (archived)
+- **Status**: `drop`
 - **Owning loop**: `devmap-query`
 
 ## Pre-stated hypothesis

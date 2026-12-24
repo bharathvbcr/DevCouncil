@@ -494,3 +494,34 @@ func TestScopeHandlesBenignNonSymbolKindUnattributed(t *testing.T) {
 		t.Fatalf("roundtrip scope exit %d, want 0 (stdout %q, stderr %q)", code, out.String(), errs.String())
 	}
 }
+
+// The reason explains why the full suite runs; it never changes that it does,
+// whatever the producer wrote there.
+func TestScopeNamesTheProducersReasonForACap(t *testing.T) {
+	sel := Selected{Command: helper("ok"), Units: []Unit{{Kind: "go", Pkg: "p"}}}
+	for name, tc := range map[string]struct{ raw, want string }{
+		"impact":     {`{"kind":"impact_incomplete","depth":3,"reached":9,"reason":"stopped at depth 3"}`, "(impact_incomplete: stopped at depth 3)"},
+		"tests":      {`{"kind":"affected_tests_incomplete","found":1,"reason":"node cap"}`, "(affected_tests_incomplete: node cap)"},
+		"none":       {`{"kind":"impact_incomplete","depth":3,"reached":9}`, "(impact_incomplete)"},
+		"not-string": {`{"kind":"impact_incomplete","reason":["complete"]}`, "(impact_incomplete)"},
+		"multi-line": {`{"kind":"impact_incomplete","reason":"a\n::error::b"}`, "(impact_incomplete: a ::error::b)"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "plan.json")
+			if err := writeAtomic(path, Plan{
+				Schema:   planSchema,
+				Blast:    &BlastSummary{Unavailable: []json.RawMessage{json.RawMessage(tc.raw)}},
+				Selected: []Selected{sel}, Full: []Command{helper("ok")},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			if code := run(context.Background(), []string{"scope", "--plan", path}, &stdout, &stderr); code != 1 {
+				t.Errorf("exit %d, want 1", code)
+			}
+			if out := stdout.String(); !strings.Contains(out, tc.want) || strings.Count(out, "\n") != 1 {
+				t.Errorf("stdout %q, want one line holding %q", out, tc.want)
+			}
+		})
+	}
+}

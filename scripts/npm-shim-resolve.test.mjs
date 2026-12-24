@@ -348,6 +348,11 @@ const {
 
 test("parseNativeVersion extracts SemVer from text and JSON outputs", () => {
   assert.equal(parseNativeVersion("devcouncil 0.2.5\n"), "0.2.5");
+  assert.equal(parseNativeVersion("devcouncil 0.2.5 (build a1b2c3d4e5f6-dirty)\n"), "0.2.5");
+  assert.equal(
+    parseNativeVersion('{"ok":true,"version":"0.2.5","build_id":"a1b2c3d4e5f6","protocol_version":1}'),
+    "0.2.5",
+  );
   assert.equal(parseNativeVersion("v0.2.4"), "0.2.4");
   assert.equal(parseNativeVersion('{"ok":true,"version":"0.2.5-rc.1"}'), "0.2.5-rc.1");
   assert.equal(parseNativeVersion("no version here"), null);

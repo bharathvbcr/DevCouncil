@@ -37,7 +37,7 @@ caveats, and limits before quoting any figure.
 ## 10-Peer Parity Coverage
 
 <!-- BEGIN GENERATED: devmap-parity-overview -->
-Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2026-12-21) · **Coverage:** 65/99 total cells verified · 56/90 competitor cells verified · **Stale (>90d):** 0 · **Unverified paths:** 10 `accuracy_harness`, 24 `competition_bench` ([Unverified Cells](../parity/devmap.md#unverified-cells)). Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
+Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2026-12-24) · **Coverage:** 65/99 total cells verified · 56/90 competitor cells verified · **Stale (>90d):** 0 · **Unverified paths:** 10 `accuracy_harness`, 24 `competition_bench` ([Unverified Cells](../parity/devmap.md#unverified-cells)). Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
 
 | Tool | Peer group | Verified cells | Stale cells | Pinned versions | Source types |
 | --- | --- | ---: | ---: | --- | --- |
@@ -363,7 +363,7 @@ The query row matters for anyone reading across reports: raw cross-report number
   population-level accuracy or noise-gated latency verdicts.
 - **The speed campaign is not an accuracy benchmark.** Population-level
   precision, recall and incomplete-walk rates are in the separate
-  [multi-repo accuracy benchmark](../../benchmarks/results/accuracy/20261221-multirepo/REPORT.md)
+  [multi-repo accuracy benchmark](../../benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/REPORT.md)
   (80 real breaking PRs and 40 `git bisect` regressions across 8 external repos
   at 3 repeats: `ripgrep`, `zap`, `zod`, `click`, `swift-argument-parser`,
   `kotlinpoet`, `lz4`, and `gson`). On that external corpus,

@@ -2,6 +2,7 @@ package devmap
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 )
@@ -304,5 +305,194 @@ func TestBlastDecodesWalkCaveats(t *testing.T) {
 	}
 	if len(plain.WalkCaveats) != 0 {
 		t.Errorf("expected empty walk_caveats, got %+v", plain.WalkCaveats)
+	}
+}
+
+func TestBlastDecodesTheProducersReasonAndFound(t *testing.T) {
+	const reason = "inbound walk stopped at depth 3"
+	b, err := DecodeBlast([]byte(blastDoc(`[
+    {"kind": "impact_incomplete", "depth": 3, "reached": 42, "reason": "`+reason+`"},
+    {"kind": "affected_tests_incomplete", "found": 2, "reason": "`+reason+`"},
+    {"kind": "impact_incomplete", "depth": 3, "reached": 10},
+    {"kind": "affected_tests_incomplete", "found": 0, "reason": null}
+  ]`, "[]")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := b.Unavailable
+	if len(u) != 4 || u[0].Reason != reason || u[0].Found != nil || *u[0].Reached != 42 {
+		t.Fatalf("impact_incomplete = %+v", u)
+	}
+	if u[1].Reason != reason || u[1].Found == nil || *u[1].Found != 2 {
+		t.Errorf("affected_tests_incomplete = %+v", u[1])
+	}
+	if u[2].Reason != "" || u[2].Found != nil {
+		t.Errorf("an entry without a reason decoded as %+v", u[2])
+	}
+	if u[3].Reason != "" || u[3].Found == nil || *u[3].Found != 0 {
+		t.Errorf("a null reason decoded as %+v", u[3])
+	}
+	// The classification carries both to whoever prints the signal.
+	sigs := b.ClassifyCompleteness().Signals
+	if len(sigs) != 4 || sigs[0].Reason != reason || sigs[1].Reason != reason || sigs[1].Found == nil || *sigs[1].Found != 2 {
+		t.Errorf("signals = %+v", sigs)
+	}
+}
+
+// The reason only explains a limit, so a producer that spells it another way
+// must cost the explanation, never the limit or the whole answer.
+func TestAReasonOfAnotherShapeLosesTheExplanationNotTheLimit(t *testing.T) {
+	b, err := DecodeBlast([]byte(blastDoc(`[
+    {"kind": "impact_incomplete", "depth": 3, "reached": 1, "reason": {"code": 7}},
+    {"kind": "new_future_limit", "found": "many", "reason": ["a", "b"]}
+  ]`, "[]")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, kind := range []string{"impact_incomplete", "new_future_limit"} {
+		if u := b.Unavailable[i]; u.Kind != kind || u.Reason != "" || u.Found != nil || len(u.Raw) == 0 {
+			t.Errorf("unavailable[%d] = %+v", i, u)
+		}
+	}
+	if sig := b.ClassifyCompleteness().Signals[1]; sig.Class != BlastSignalHardFailure {
+		t.Errorf("the unknown limit classified as %+v, want a hard failure", sig)
+	}
+}
+
+func TestBlastReasonTextIsOneBoundedPrintableLine(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                          "",
+		" \n\t ":                    "",
+		"stopped at depth 3":        "stopped at depth 3",
+		"a\r\n::error::b\x1b[31m c": "a ::error::b [31m c",
+		"a\xffb\u202ec\x00d":        "a b c d",
+		strings.Repeat("é", maxBlastReasonRunes):     strings.Repeat("é", maxBlastReasonRunes),
+		strings.Repeat("é", maxBlastReasonRunes+500): strings.Repeat("é", maxBlastReasonRunes) + "...",
+	} {
+		if got := BlastReasonText(in); got != want {
+			t.Errorf("BlastReasonText(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestClientBlastPassesADepthOnlyWhenOneIsAsked(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ask  func(*Client) (*Blast, error)
+		want string
+	}{
+		{"Blast", func(c *Client) (*Blast, error) { return c.Blast(context.Background(), "HEAD~1") }, "blast --since HEAD~1"},
+		{"zero", func(c *Client) (*Blast, error) { return c.BlastWithDepth(context.Background(), "HEAD~1", 0) }, "blast --since HEAD~1"},
+		{"five", func(c *Client) (*Blast, error) { return c.BlastWithDepth(context.Background(), "HEAD~1", 5) }, "blast --since HEAD~1 --depth 5"},
+		{"max", func(c *Client) (*Blast, error) {
+			return c.BlastWithDepth(context.Background(), "HEAD~1", MaxBlastDepth)
+		}, "blast --since HEAD~1 --depth 64"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, argv := recording(t, map[string]string{"blast": blastDoc(limitIncomplete, "[]")})
+			if _, err := tc.ask(c); err != nil {
+				t.Fatal(err)
+			}
+			call := strings.Join(find(t, invocations(t, argv), "blast"), " ")
+			if !strings.Contains(call, tc.want) || strings.Contains(call, "--depth") != strings.Contains(tc.want, "--depth") {
+				t.Errorf("argv %q, want it to hold %q", call, tc.want)
+			}
+		})
+	}
+}
+
+func TestClientBlastRefusesADepthTheProducerWould(t *testing.T) {
+	c, argv := recording(t, map[string]string{"blast": blastDoc(limitIncomplete, "[]")})
+	for _, depth := range []int{-1, MaxBlastDepth + 1} {
+		if _, err := c.BlastWithDepth(context.Background(), "HEAD~1", depth); err == nil || !strings.Contains(err.Error(), "--depth") {
+			t.Errorf("BlastWithDepth(%d) err = %v, want a refusal naming --depth", depth, err)
+		}
+	}
+	if _, err := os.Stat(argv); !os.IsNotExist(err) {
+		t.Errorf("devmap ran for a refused depth (stat err = %v)", err)
+	}
+}
+
+// rollUpDoc is blastDoc with its empty files, modules and seeds replaced.
+func rollUpDoc(files, modules, seeds string) string {
+	doc := blastDoc("[]", "[]")
+	doc = strings.Replace(doc, `"files": [], "modules": [],`, `"files": `+files+`, "modules": `+modules+`,`, 1)
+	at := strings.Index(doc, `"seeds": `)
+	end := at + strings.Index(doc[at:], "\n")
+	return doc[:at] + `"seeds": ` + seeds + "," + doc[end:]
+}
+
+func TestBlastDecodesFileAndModuleRollUpsAndSeedDetail(t *testing.T) {
+	b, err := DecodeBlast([]byte(rollUpDoc(
+		`[{"path":"pkg/a/core.go","symbols":2,"nearest_distance":0,"changed":true},{"path":"main.go","symbols":1,"nearest_distance":2,"changed":false}]`,
+		`[{"path":"pkg/a","files":1,"symbols":2,"nearest_distance":0,"changed":true,"test_signal":"stale"},
+		  {"path":".","files":1,"symbols":1,"nearest_distance":2,"changed":false,"test_signal":"none"},
+		  {"path":"c","files":1,"symbols":1,"nearest_distance":2,"changed":false,"test_signal":"changed"},
+		  {"path":"d","files":1,"symbols":0,"nearest_distance":0,"changed":true,"test_signal":"na"},
+		  {"path":"e","files":1,"symbols":1,"nearest_distance":1,"changed":false,"test_signal":"a_later_signal"},
+		  {"path":"f","files":1,"symbols":1,"nearest_distance":1,"changed":false}]`,
+		`[{"qualified_name":"pkg/a/core.go::Old","file_path":"pkg/a/core.go","start_line":3,"end_line":5,"changed_lines":2,"deletion_only":true}]`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Files) != 2 || b.Files[0] != (BlastFile{Path: "pkg/a/core.go", Symbols: 2, Changed: true}) || b.Files[1].NearestDistance != 2 {
+		t.Errorf("files = %+v", b.Files)
+	}
+	want := []string{"pkg/a=stale", ".=none", "c=changed", "d=na", "e=unavailable", "f=unavailable"}
+	var got []string
+	for _, m := range b.Modules {
+		got = append(got, m.Path+"="+m.TestSignal)
+	}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("modules = %v, want %v", got, want)
+	}
+	if len(b.Seeds) != 1 || b.Seeds[0].ChangedLines != 2 || !b.Seeds[0].DeletionOnly {
+		t.Errorf("seeds = %+v", b.Seeds)
+	}
+}
+
+func TestBlastDecodesWithoutTheRollUps(t *testing.T) {
+	doc := strings.Replace(blastDoc("[]", "[]"), `"files": [], "modules": [],`, "", 1)
+	doc = strings.Replace(doc, `"changed_lines": 3, "deletion_only": false, "end_line": 9`, `"end_line": 9`, 1)
+	if strings.Contains(doc, `"modules"`) || strings.Contains(doc, `"changed_lines"`) {
+		t.Fatalf("the fixture still holds the optional keys:\n%s", doc)
+	}
+	b, err := DecodeBlast([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Files != nil || b.Modules != nil || b.Seeds[0].ChangedLines != 0 {
+		t.Errorf("files=%+v modules=%+v seeds=%+v", b.Files, b.Modules, b.Seeds)
+	}
+}
+
+func TestBlastRefusesUnusableRollUps(t *testing.T) {
+	file := func(path, tail string) string {
+		return rollUpDoc(`[{"path":"`+path+`","changed":true,`+tail+`}]`, "[]", "[]")
+	}
+	module := func(path, tail string) string {
+		return rollUpDoc("[]", `[{"path":"`+path+`","test_signal":"none",`+tail+`}]`, "[]")
+	}
+	const ok = `"symbols":1,"nearest_distance":0`
+	for name, doc := range map[string]string{
+		"file traversal":           file("../x.go", ok),
+		"file absolute":            file("/etc/passwd", ok),
+		"file backslash":           file(`pkg\\a.go`, ok),
+		"file at root dir":         file(".", ok),
+		"file negative symbols":    file("a.go", `"symbols":-1,"nearest_distance":0`),
+		"file negative distance":   file("a.go", `"symbols":1,"nearest_distance":-1`),
+		"module traversal":         module("pkg/../etc", ok),
+		"module dot prefix":        module("./pkg", ok),
+		"module absolute":          module("/etc", ok),
+		"module empty":             module("", ok),
+		"module negative distance": module("pkg", `"files":1,"nearest_distance":-1`),
+		"module negative files":    module("pkg", `"files":-1,"nearest_distance":0`),
+		"seed negative lines":      rollUpDoc("[]", "[]", `[{"qualified_name":"a.go::F","file_path":"a.go","changed_lines":-1}]`),
+	} {
+		if b, err := DecodeBlast([]byte(doc)); err == nil {
+			t.Errorf("%s decoded: %+v", name, b)
+		} else if strings.Contains(err.Error(), "unparseable") {
+			t.Errorf("%s: the fixture is not valid JSON: %v", name, err)
+		}
 	}
 }

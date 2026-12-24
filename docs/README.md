@@ -22,7 +22,7 @@ CLI. [Project overview](../README.md) · [Website](https://devcouncil.vbcr.dev/)
 
 ## Evidence and operations
 
-- [DevMap parity matrix](parity/devmap.md): versioned, source-cited capability matrix comparing DevMap against 5 leading code-intelligence competitors across 8 dimensions ([source JSON](parity/devmap.json)); PR review parity is tracked separately in [PR review parity](parity/pr-review.md).
+- [DevMap parity matrix](parity/devmap.md): versioned, source-cited capability matrix comparing DevMap against 10 peers (5 code-intelligence tools and 5 local code-graph tools) across 9 dimensions ([source JSON](parity/devmap.json)); PR review parity is tracked separately in [PR review parity](parity/pr-review.md).
 - [DevMap comparison](devmap/comparison.md): recorded competitor measurements and limits.
 - [Research ledger](research/README.md): tracked research prototypes, `DEVMAP_EXP_*` / Cargo `exp-*` flag contract, and baseline studies.
 - [Adoption gaps and launch plan](https://github.com/bharathvbcr/DevCouncil/blob/fa7d62420af6685fe5f59c35b2d3b1665a3e6ca3/docs/launch/adoption-gaps.md): the 2026-11-22 audits, the wedge, and the installer release checklist.

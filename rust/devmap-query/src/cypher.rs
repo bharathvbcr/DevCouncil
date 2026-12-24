@@ -666,13 +666,26 @@ pub fn run(graph: &Value, query: &str, default_limit: usize) -> Value {
             }
             total += 1;
             if rows.len() < limit {
-                rows.push(json!({
+                let mut row = json!({
                     "a_id": text(a, "id"), "a_name": text(a, "name"),
                     "a_path": text(a, "path"), "a_kind": text(a, "kind"),
                     "rel": text(edge, "kind"),
                     "b_id": text(b, "id"), "b_name": text(b, "name"),
                     "b_path": text(b, "path"), "b_kind": text(b, "kind"),
-                }));
+                });
+                // What the edge rests on, when the graph value says. A graph
+                // built by `code_graph::graph_core` always does; a hand-built
+                // one that does not gets no key, never an invented value.
+                for (row_key, edge_key) in [
+                    ("confidence", "confidence"),
+                    ("resolution_kind", "resolution"),
+                    ("resolution_source", "resolution_source"),
+                ] {
+                    if let Some(value) = edge.get(edge_key).and_then(Value::as_str) {
+                        row[row_key] = json!(value);
+                    }
+                }
+                rows.push(row);
             }
         }
     }
@@ -804,7 +817,9 @@ where
                 (left.0, left.1, left.2, left.3) == (right.0, right.1, right.2, right.3)
             });
 
-            for (idx, (source, target, kind, _, _, _)) in edge_keys.into_iter().enumerate() {
+            for (idx, (source, target, kind, confidence, resolution_kind, resolution_source)) in
+                edge_keys.into_iter().enumerate()
+            {
                 cancel.check_every(idx + 1)?;
                 let (Some(a), Some(b)) = (by_id.get(source), by_id.get(target)) else {
                     continue;
@@ -827,6 +842,9 @@ where
                         "rel": kind,
                         "b_id": b.id, "b_name": b.name,
                         "b_path": b.path, "b_kind": b.kind,
+                        "confidence": confidence,
+                        "resolution_kind": resolution_kind,
+                        "resolution_source": resolution_source,
                     }));
                 }
             }
@@ -1029,6 +1047,9 @@ pub fn run_from_store(
                     "b_name": row.b.name,
                     "b_path": row.b.path,
                     "b_kind": crate::code_graph::node_kind_label_from_str(&row.b.kind),
+                    "confidence": row.confidence,
+                    "resolution_kind": row.resolution_kind,
+                    "resolution_source": row.resolution_source,
                 })
             })
             .collect();

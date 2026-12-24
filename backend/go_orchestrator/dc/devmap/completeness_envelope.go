@@ -248,6 +248,10 @@ func CompletenessEnvelopeFromBlastClassification(complete bool, cls BlastClassif
 			env.markWalkIncomplete("blast_partial_coverage")
 			env.Truncated = true
 			env.DegradedReasons = append(env.DegradedReasons, "blast_partial_coverage")
+		case BlastSignalKindResultTruncated:
+			env.markWalkIncomplete("blast_result_truncated")
+			env.Truncated = true
+			env.DegradedReasons = append(env.DegradedReasons, "blast_result_truncated")
 		case BlastSignalKindOwnersUnavailable:
 			env.DegradedReasons = append(env.DegradedReasons, "blast_owners_unavailable")
 		case BlastSignalKindOutsideEverySymbol:

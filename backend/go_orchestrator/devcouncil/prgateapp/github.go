@@ -924,6 +924,8 @@ func (c *ScrubbingGitHubClient) scrubPullRequestReviewRequest(ctx context.Contex
 		if err != nil {
 			return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review body: %w", err)
 		}
+		// After scrubbing, which can lengthen the text.
+		body = enforceMaxSummaryBytes(body)
 	}
 
 	var scrubbedComments []PullRequestReviewComment

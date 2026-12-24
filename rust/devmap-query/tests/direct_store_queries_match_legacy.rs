@@ -5,6 +5,9 @@
 //! `build_code_graph_value` paths across duplicate nodes, edge-only routes,
 //! unhandled routes, middleware bindings, and non-matching route filters.
 
+#[path = "../../devmap-store/tests/support/v45_shape.rs"]
+mod v45_shape;
+
 use std::path::PathBuf;
 
 use devmap_analyze::analyze;
@@ -550,6 +553,7 @@ fn indexed_route_sites_serve_template_urls_without_disk_scan_and_fallback_on_v39
     // `payload_route_sites` rows and have `route_sites_bytes = NULL`).
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
         conn.execute_batch(
             "DROP TABLE payload_route_sites;
              DROP INDEX idx_payload_nodes_name;
@@ -570,6 +574,189 @@ fn indexed_route_sites_serve_template_urls_without_disk_scan_and_fallback_on_v39
         strip_store_freshness(v39_shape),
         strip_store_freshness(legacy_shape),
         "legacy v39 store migrated to v40 shape-check must match legacy"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A client call's URL can carry a credential. Neither the store nor
+/// `devmap routes` keeps one: a secret file's URL is the withheld marker and
+/// consumes no route, an ordinary file's keeps its path with the credential
+/// shape redacted, and a row written before the rule is rewritten by the next
+/// build (secret file) or redacted as it is read (ordinary file).
+#[test]
+fn route_site_urls_carry_no_credentials_in_the_store_or_in_routes() {
+    use devmap_extract::secret::WITHHELD_LITERAL_VALUE;
+
+    let dir = scratch_dir("route-sites-secret-url");
+    let root = dir.join("repo");
+    for sub in ["api", "secrets", "src"] {
+        std::fs::create_dir_all(root.join(sub)).unwrap();
+    }
+    // Assembled at run time, and shaped unlike a placeholder.
+    let secret_pw = ["q7", "Rw", "zK", "39", "vL", "tB", "x4", "Hn"].concat();
+    let plain_pw = ["m2", "Jd", "wP", "85", "cY", "gS", "n6", "Ft"].concat();
+    let client = |pw: &str| {
+        let query = ["pass", "word=", pw].concat();
+        format!(
+            "export async function load() {{\n  const res = await fetch('/api/items?{query}');\n  const data = await res.json();\n  return data.name;\n}}\n"
+        )
+    };
+    let secret_src = client(&secret_pw);
+    let plain_src = client(&plain_pw);
+    let files: Vec<(&str, String)> = vec![
+        (
+            "api/server.js",
+            "function listItems(req, res) {\n    res.json({ name: 'a' });\n}\nfunction health(req, res) {\n    res.json({ ok: true });\n}\napp.get('/api/items', listItems);\napp.get('/health', health);\n"
+                .to_string(),
+        ),
+        ("secrets/client.ts", secret_src),
+        ("src/client.ts", plain_src),
+    ];
+    let mut extractions = Vec::new();
+    for (rel, content) in &files {
+        std::fs::write(root.join(rel), content).unwrap();
+        extractions.push(extract_file(rel, content));
+    }
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = analyze(&extractions, &resolution);
+
+    let db_path = dir.join("devmap.sqlite");
+    let save = |store: &Store, sha: &str| {
+        store
+            .save_generation_with_metadata(
+                &extractions,
+                &resolution,
+                &analysis,
+                GenerationWriteOpts {
+                    repo_root: Some(root.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+                sha,
+            )
+            .unwrap();
+    };
+    let stored_urls = |path: &str| -> Vec<String> {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT prs.url FROM payload_route_sites prs
+                   JOIN file_payloads fp ON fp.payload_id = prs.payload_id
+                   JOIN paths p ON p.id = fp.file_id
+                  WHERE p.path = ?1 ORDER BY prs.payload_id, prs.ord_in_file",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([path], |row| row.get::<_, String>(0))
+            .unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    let contains = |haystack: &[u8], needle: &str| {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    };
+    let store_bytes = || -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                bytes.extend(std::fs::read(&path).unwrap());
+            }
+        }
+        bytes
+    };
+
+    let store = Store::open(&db_path).unwrap();
+    save(&store, "deadbeef");
+
+    assert_eq!(
+        stored_urls("secrets/client.ts"),
+        vec![WITHHELD_LITERAL_VALUE.to_string()]
+    );
+    let plain_urls = stored_urls("src/client.ts");
+    assert_eq!(plain_urls.len(), 1, "{plain_urls:?}");
+    assert!(plain_urls[0].starts_with("/api/items?"), "{plain_urls:?}");
+    assert!(!plain_urls[0].contains(&plain_pw), "{plain_urls:?}");
+
+    let budget = ScanBudget::default();
+    let check_routes = |routes: &serde_json::Value, what: &str| {
+        let text = routes.to_string();
+        assert!(!text.contains(&secret_pw), "{what}: {text}");
+        assert!(!text.contains(&plain_pw), "{what}: {text}");
+        let consumers = |path: &str| -> Vec<String> {
+            routes["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|route| route["path"] == path)
+                .flat_map(|route| route["consumers"].as_array().unwrap().clone())
+                .map(|consumer| consumer["path"].as_str().unwrap().to_string())
+                .collect()
+        };
+        // The ordinary file's call still reaches its route by path. The
+        // secret file's is not a path: it consumes neither the route it was
+        // written for nor the one-segment route its marker would match as a
+        // wildcard.
+        assert_eq!(
+            consumers("/api/items"),
+            vec!["src/client.ts"],
+            "{what}: {text}"
+        );
+        assert_eq!(consumers("/health"), Vec::<String>::new(), "{what}: {text}");
+        // So the scan cannot say that nothing else calls either route.
+        assert_eq!(
+            routes["scan"]["sites_unreadable_shape"], 1,
+            "{what}: {text}"
+        );
+        assert_eq!(routes["scan"]["complete"], false, "{what}: {text}");
+    };
+    let direct = route_map_from_store(&root, &store, &budget, None).unwrap();
+    check_routes(&direct, "indexed sites");
+    let core_graph = graph_core_for_store(&store).unwrap();
+    check_routes(&route_map(&root, &core_graph, &budget), "disk scan");
+
+    drop(store);
+    let bytes = store_bytes();
+    assert!(!contains(&bytes, &secret_pw), "secret file URL at rest");
+    assert!(!contains(&bytes, &plain_pw), "ordinary file URL at rest");
+
+    // Rows as a build before the rule wrote them.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        for (path, pw) in [
+            ("secrets/client.ts", &secret_pw),
+            ("src/client.ts", &plain_pw),
+        ] {
+            let changed = conn
+                .execute(
+                    "UPDATE payload_route_sites SET url = ?2
+                      WHERE payload_id IN (
+                            SELECT fp.payload_id FROM file_payloads fp
+                              JOIN paths p ON p.id = fp.file_id WHERE p.path = ?1)",
+                    rusqlite::params![path, format!("/api/items?password={pw}")],
+                )
+                .unwrap();
+            assert_eq!(changed, 1, "{path}");
+        }
+    }
+    // Read before any rebuild: both answer as a fresh store does.
+    let stale = Store::open(&db_path).unwrap();
+    let before_rebuild = route_map_from_store(&root, &stale, &budget, None).unwrap();
+    check_routes(&before_rebuild, "rows written before the rule");
+
+    // The next build rewrites the secret file's row in place.
+    save(&stale, "deadbee2");
+    assert_eq!(
+        stored_urls("secrets/client.ts"),
+        vec![WITHHELD_LITERAL_VALUE.to_string()]
+    );
+    drop(stale);
+    assert!(
+        !contains(&store_bytes(), &secret_pw),
+        "secret file URL at rest after the scrub"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

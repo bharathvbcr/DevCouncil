@@ -6,6 +6,8 @@
 //! 2. Editing a manifest (`Cargo.toml`, `go.mod`, or `package.json`) without
 //!    touching any source file triggers a new generation instead of an
 //!    identical-tree restamp in BOTH `devmap build` and `Daemon`.
+//! 3. Packages under policy-excluded directories are persisted by neither, and
+//!    rows an older build stored for them are cleaned by the next build or drain.
 
 use devmap_serve::Daemon;
 use devmap_store::Store;
@@ -225,6 +227,255 @@ fn build_and_daemon_persist_identical_packages_and_rebuild_on_manifest_edits() {
     assert_eq!(
         cli_store.latest_package_manifests().unwrap(),
         daemon_store.latest_package_manifests().unwrap()
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn contaminate_store_with_testdata_package(db: &Path, gen_id: i64) {
+    let conn = rusqlite::Connection::open(db).expect("open sqlite db for contamination");
+    conn.execute(
+        "INSERT INTO generation_packages
+         (generation_id, package_id, name, ecosystem, root_dir, manifest_path, is_root)
+         VALUES (?1, 'swift:testdata/accuracy/swift_pkg', 'SwiftFixture', 'swift',
+                 'testdata/accuracy/swift_pkg', 'testdata/accuracy/swift_pkg/Package.swift', 0)",
+        rusqlite::params![gen_id],
+    )
+    .expect("insert contaminated package");
+    conn.execute(
+        "INSERT INTO generation_package_members
+         (generation_id, package_id, member_prefix)
+         VALUES (?1, 'swift:testdata/accuracy/swift_pkg', 'testdata/accuracy/swift_pkg/Sources/')",
+        rusqlite::params![gen_id],
+    )
+    .expect("insert contaminated member");
+    conn.execute(
+        "INSERT INTO generation_package_deps
+         (generation_id, package_id, target_name, target_package_id, dep_kind)
+         VALUES (?1, 'swift:testdata/accuracy/swift_pkg', 'Core', NULL, 'normal')",
+        rusqlite::params![gen_id],
+    )
+    .expect("insert contaminated dep");
+    // The refusal an older build recorded for a broken fixture manifest.
+    conn.execute(
+        "INSERT INTO generation_coverage_gaps (generation_id, gap, path, reason)
+         VALUES (?1, ?2, 'testdata/broken/go.mod', 'could not be parsed')",
+        rusqlite::params![gen_id, devmap_store::GAP_DISCOVERY_REFUSED],
+    )
+    .expect("insert contaminated refusal");
+}
+
+#[test]
+fn warm_build_and_daemon_clean_contaminated_testdata_packages_via_fingerprint() {
+    let root = scratch_dir("testdata-cleanup");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    // Real project package.
+    write(
+        &repo,
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"real_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&repo, "crates/app/src/main.rs", "fn main() {}\n");
+
+    // Excluded testdata fixtures that must never enter generation_packages.
+    write(
+        &repo,
+        "testdata/accuracy/swift_pkg/Package.swift",
+        "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"SwiftFixture\", targets: [.target(name: \"SwiftFixture\")])\n",
+    );
+    write(
+        &repo,
+        "testdata/accuracy/swift_pkg/Sources/SwiftFixture/App.swift",
+        "struct App {}\n",
+    );
+    write(
+        &repo,
+        "testdata/accuracy/gradle_pkg/settings.gradle",
+        "rootProject.name = 'fixture'\ninclude ':app'\n",
+    );
+    write(&repo, "testdata/broken/go.mod", "// no module line\n");
+    write(
+        &repo,
+        "testdata/accuracy/rust_pkg/Cargo.toml",
+        "[package]\nname = \"fixture_rust\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &repo,
+        "testdata/accuracy/rust_pkg/src/lib.rs",
+        "pub fn fixture() {}\n",
+    );
+
+    // 1. Cold build and daemon drain both omit testdata packages.
+    let cli_db = root.join("cli.db");
+    run_build(&repo, &cli_db);
+
+    let daemon_db = root.join("daemon.db");
+    let daemon = Daemon::new(Store::open(&daemon_db).unwrap(), repo.clone());
+    let daemon_store = Store::open(&daemon_db).unwrap();
+    daemon_store
+        .enqueue_pending_paths(&["crates/app/src/main.rs".to_string()])
+        .unwrap();
+    daemon.drain_pending_batch().unwrap();
+
+    let cli_store = Store::open(&cli_db).unwrap();
+    let cli_pkgs = cli_store.latest_package_manifests().unwrap();
+    let daemon_pkgs = daemon_store.latest_package_manifests().unwrap();
+    assert_eq!(cli_pkgs, daemon_pkgs);
+    assert!(
+        cli_pkgs.package_by_id("rust:crates/app").is_some(),
+        "real package must be persisted: {cli_pkgs:?}"
+    );
+    assert!(
+        cli_pkgs
+            .packages
+            .iter()
+            .all(|pkg| !pkg.root_dir.contains("testdata")
+                && pkg.ecosystem != "swift"
+                && pkg.ecosystem != "gradle"),
+        "cold build must not persist testdata, swift, or gradle fixture packages: {:?}",
+        cli_pkgs.packages
+    );
+
+    // 2. Simulate pre-fix contaminated SQLite stores (e.g. upgraded from an older binary).
+    let cli_gen_before = cli_store.latest_generation_id().unwrap().unwrap();
+    let daemon_gen_before = daemon_store.latest_generation_id().unwrap().unwrap();
+    contaminate_store_with_testdata_package(&cli_db, i64::from(cli_gen_before));
+    contaminate_store_with_testdata_package(&daemon_db, i64::from(daemon_gen_before));
+
+    assert!(
+        cli_store
+            .latest_package_manifests()
+            .unwrap()
+            .package_by_id("swift:testdata/accuracy/swift_pkg")
+            .is_some(),
+        "precondition: cli store must contain contaminated fixture row"
+    );
+    assert!(
+        daemon_store
+            .latest_package_manifests()
+            .unwrap()
+            .package_by_id("swift:testdata/accuracy/swift_pkg")
+            .is_some(),
+        "precondition: daemon store must contain contaminated fixture row"
+    );
+
+    // 3. Warm `devmap build` detects the fingerprint mismatch and rewrites clean tables.
+    run_build(&repo, &cli_db);
+    let cli_gen_after = cli_store.latest_generation_id().unwrap().unwrap();
+    assert!(
+        cli_gen_after > cli_gen_before,
+        "warm build must commit a new generation when package_manifests.fingerprint differs"
+    );
+    let cli_cleaned = cli_store.latest_package_manifests().unwrap();
+    assert_eq!(
+        cli_cleaned, cli_pkgs,
+        "warm build must restore clean PackageManifestSet"
+    );
+    assert!(
+        cli_store.latest_discovery_refusals().unwrap().is_empty(),
+        "warm build must drop the refusal of an excluded manifest"
+    );
+
+    // 4. Daemon drain detects the fingerprint mismatch and rewrites clean tables.
+    daemon_store
+        .enqueue_pending_paths(&["crates/app/src/main.rs".to_string()])
+        .unwrap();
+    daemon.drain_pending_batch().unwrap();
+    let daemon_gen_after = daemon_store.latest_generation_id().unwrap().unwrap();
+    assert!(
+        daemon_gen_after > daemon_gen_before,
+        "daemon drain must commit a new generation when package_manifests.fingerprint differs"
+    );
+    let daemon_cleaned = daemon_store.latest_package_manifests().unwrap();
+    assert_eq!(
+        daemon_cleaned, daemon_pkgs,
+        "daemon drain must restore clean PackageManifestSet"
+    );
+    assert!(
+        daemon_store.latest_discovery_refusals().unwrap().is_empty(),
+        "daemon drain must not carry the refusal of an excluded manifest forward"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+fn git(repo: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "user.name=devmap",
+            "-c",
+            "user.email=devmap@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .expect("invoke git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The drain drops a stored refusal only when an excluded directory holds it.
+/// A refusal whose own name merely looks like one — a tracked symlink called
+/// `build` that leaves the repository — is a gap a full walk reports, so the
+/// drain has to keep reporting it.
+#[cfg(unix)]
+#[test]
+fn daemon_drain_keeps_the_refusal_of_a_tracked_symlink_named_like_an_excluded_dir() {
+    let root = scratch_dir("symlink-named-build");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(root.join("outside")).unwrap();
+    write(&root, "outside/escaped.py", "def escaped():\n    pass\n");
+    write(&repo, "app/main.py", "def main():\n    pass\n");
+    std::os::unix::fs::symlink("../outside", repo.join("build")).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+
+    let db = root.join("devmap.db");
+    run_build(&repo, &db);
+    let store = Store::open(&db).unwrap();
+    let refused = |store: &Store| -> Vec<String> {
+        store
+            .latest_discovery_refusals()
+            .unwrap()
+            .into_iter()
+            .map(|refusal| refusal.path)
+            .collect()
+    };
+    assert_eq!(
+        refused(&store),
+        vec!["build".to_string()],
+        "precondition: the full walk refuses the escaping symlink"
+    );
+
+    write(&repo, "app/main.py", "def main():\n    return 1\n");
+    let generation_before = store.latest_generation_id().unwrap().unwrap();
+    let daemon = Daemon::new(Store::open(&db).unwrap(), repo.clone());
+    store
+        .enqueue_pending_paths(&["app/main.py".to_string()])
+        .unwrap();
+    daemon.drain_pending_batch().unwrap();
+    assert!(
+        store.latest_generation_id().unwrap().unwrap() > generation_before,
+        "the drain must commit the edit"
+    );
+    assert_eq!(
+        refused(&store),
+        vec!["build".to_string()],
+        "the drain must carry the symlink's refusal forward"
+    );
+    assert!(
+        store.latest_generation_matches_working_tree().unwrap(),
+        "the drained inventory must agree with a full walk"
     );
 
     let _ = std::fs::remove_dir_all(&root);

@@ -28,7 +28,9 @@ use crate::graph_intel::{
     compute_precomputed_intel, god_node_path_and_name, FileCouplingRecord, GodNode,
     PrecomputedGraphIntel,
 };
-use crate::liveness::{analyze_liveness_with_coverage, is_namesake_veto_row, DiscoveryCoverage};
+use crate::liveness::{
+    ambiguous_ledger_rows, analyze_liveness_with_coverage, is_namesake_veto_row, DiscoveryCoverage,
+};
 use crate::model::{AnalysisStatus, AnalysisSummary};
 use crate::resolution_rate::{
     fanout_site, FanoutSite, Permille, ResolutionRate, UnresolvedTaxonomy,
@@ -175,6 +177,7 @@ fn only_positions_moved<R: ResolutionView>(
         == all_edges_for(new_resolution, affected_files)
         && ledger_rows_for(prev_resolution, affected_files)
             == ledger_rows_for(new_resolution, affected_files)
+        && open_names(prev_resolution, affected_files) == open_names(new_resolution, affected_files)
 }
 
 /// Move the site byte of every dead-code row whose evidence lies in an affected
@@ -742,6 +745,37 @@ fn global_exemption_inputs_changed(
     false
 }
 
+/// What the unresolved rows of `files` say about declarations anywhere: the names
+/// that may be a call, and each ambiguous call with a declaration it may reach.
+///
+/// The names alone do not tell. `ext.go()` on an import and `thing.go()` on an
+/// unknown receiver both leave `go` unresolved, and only the second keeps a `go`
+/// of another file out of the confident tier.
+fn open_names<'a, R: ResolutionView>(
+    resolution: &'a R,
+    files: &BTreeSet<String>,
+) -> (BTreeSet<&'a str>, BTreeSet<[&'a str; 4]>) {
+    let names = resolution
+        .unresolved_iter()
+        .filter(|row| files.contains(row.source_file) && is_namesake_veto_row(row))
+        .map(|row| row.callee_name)
+        .collect();
+    let reached = ambiguous_ledger_rows(resolution)
+        .filter(|(row, _)| files.contains(row.source_file))
+        .flat_map(|(row, candidates)| {
+            candidates.iter().map(move |(file, symbol)| {
+                [
+                    row.source_file,
+                    row.source_symbol,
+                    file.as_str(),
+                    symbol.as_str(),
+                ]
+            })
+        })
+        .collect();
+    (names, reached)
+}
+
 /// Check whether a set of changed cross-file edges touches a cross-subsystem
 /// cycle in the new resolution graph.
 fn touches_cross_subsystem_cycle<R: ResolutionView>(
@@ -1193,7 +1227,10 @@ pub fn analyze_incremental_view<R: ResolutionView>(
         .filter(|u| input.affected_files.contains(u.source_file))
         .map(|u| u.callee_name)
         .collect();
-    if prev_unresolved_names != new_unresolved_names {
+    if prev_unresolved_names != new_unresolved_names
+        || open_names(input.prev_resolution, input.affected_files)
+            != open_names(input.new_resolution, input.affected_files)
+    {
         return fallback_full(
             &input,
             precomputed_clone_coverage,
@@ -2141,6 +2178,132 @@ mod tests {
             serde_json::to_string(&outcome.summary).unwrap(),
             serde_json::to_string(&full).unwrap(),
         );
+    }
+
+    /// A file made only of dead functions is listed with no cluster to show for
+    /// it, so the list has to be compared, not only the clusters.
+    #[test]
+    fn an_edit_that_kills_or_revives_a_whole_file_updates_the_unreachable_files() {
+        let live = "def go():\n    return 1\n\n\ngo()\n";
+        let dead = "def go():\n    return 1\n\n\n1234\n";
+        let other = extract_file(
+            "src/b.py",
+            "def alive():\n    return 2\n\ndef caller():\n    return alive()\n",
+        );
+        for (name, was, now) in [("killed", live, dead), ("revived", dead, live)] {
+            let e1 = vec![extract_file("src/a.py", was), other.clone()];
+            let r1 = resolve(&e1);
+            let a1 = crate::analyze_with_packages(&e1, &r1, DiscoveryCoverage::none(), None);
+            let e2 = vec![extract_file("src/a.py", now), other.clone()];
+            let r2 = resolve(&e2);
+            let full = crate::analyze_with_packages(&e2, &r2, DiscoveryCoverage::none(), None);
+            assert!(
+                a1.dead_clusters.clusters.is_empty() && full.dead_clusters.clusters.is_empty(),
+                "{name}: the fixture must have no cluster on either side"
+            );
+            assert_ne!(
+                a1.dead_clusters.unreachable_files, full.dead_clusters.unreachable_files,
+                "{name}: the fixture must change which files are wholly dead"
+            );
+            let outcome = analyze_incremental(IncrementalAnalysisInput {
+                prev_extractions: &e1,
+                prev_resolution: &r1,
+                prev_analysis: &a1,
+                new_extractions: &e2,
+                new_resolution: &r2,
+                discovery: DiscoveryCoverage::none(),
+                packages: None,
+                affected_files: &BTreeSet::from(["src/a.py".to_string()]),
+                deleted_files: &BTreeSet::new(),
+                full: false,
+                manifest_changed: false,
+            });
+            assert_eq!(
+                serde_json::to_string(&outcome.summary).unwrap(),
+                serde_json::to_string(&full).unwrap(),
+                "{name}: incremental={} fallback={:?}",
+                outcome.incremental,
+                outcome.fallback_reason
+            );
+        }
+    }
+
+    /// No edge joins the caller to `gone`, so the caller's component does not hold
+    /// the row that each of these changes. The unresolved names are the same on
+    /// both sides, and so is every declaration.
+    #[test]
+    fn a_verdict_an_unbound_call_elsewhere_decides_is_recomputed() {
+        use devmap_resolve::model::{LangFamily, UnresolvedClass, UnresolvedKind};
+        let files = vec![
+            extract_file(
+                "web/app.ts",
+                "export function run(thing) {\n  thing.gone();\n}\n",
+            ),
+            extract_file(
+                "web/lib.ts",
+                "export const kept = 1;\n\nfunction gone() {\n  return kept;\n}\n",
+            ),
+        ];
+        let ledger = |class: UnresolvedClass, resolution: Resolution| {
+            let mut rows = resolve(&files);
+            rows.unresolved = vec![UnresolvedReference {
+                source_file: "web/app.ts".to_string(),
+                source_symbol: "web/app.ts::run".to_string(),
+                callee_name: "gone".to_string(),
+                kind: UnresolvedKind::Call,
+                resolution: std::sync::Arc::new(resolution),
+                class,
+                receiver: None,
+                site: None,
+            }];
+            rows
+        };
+        let unbound = || Resolution::Unresolved {
+            reason: "test fixture".to_string(),
+        };
+        let imported = ledger(
+            UnresolvedClass::External {
+                module: "ext".to_string(),
+            },
+            unbound(),
+        );
+        let bare = ledger(UnresolvedClass::Unresolved, unbound());
+        let candidate = |file: &str| (file.to_string(), format!("{file}::gone"));
+        let ambiguous = ledger(
+            UnresolvedClass::Unresolved,
+            Resolution::AmbiguousGlobal {
+                candidates: vec![candidate("web/lib.ts"), candidate("web/old.ts")].into(),
+                family: LangFamily::JsTs,
+            },
+        );
+        for (name, before, after) in [
+            ("a first veto", &imported, &bare),
+            ("the last veto", &bare, &imported),
+            ("a first candidate", &bare, &ambiguous),
+            ("the last candidate", &ambiguous, &bare),
+        ] {
+            let analyze = |rows: &ResolutionResult| {
+                crate::analyze_with_packages(&files, rows, DiscoveryCoverage::none(), None)
+            };
+            let (prev, full) = (analyze(before), analyze(after));
+            let dead =
+                |summary: &AnalysisSummary| serde_json::to_string(&summary.dead_symbols).unwrap();
+            assert_ne!(dead(&prev), dead(&full), "{name}: the fixture must move it");
+            let outcome = analyze_incremental(IncrementalAnalysisInput {
+                prev_extractions: &files,
+                prev_resolution: before,
+                prev_analysis: &prev,
+                new_extractions: &files,
+                new_resolution: after,
+                discovery: DiscoveryCoverage::none(),
+                packages: None,
+                affected_files: &BTreeSet::from(["web/app.ts".to_string()]),
+                deleted_files: &BTreeSet::new(),
+                full: false,
+                manifest_changed: false,
+            });
+            assert_eq!(dead(&outcome.summary), dead(&full), "{name}");
+        }
     }
 
     #[test]

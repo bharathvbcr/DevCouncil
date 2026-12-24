@@ -6,8 +6,12 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use dc_parity::owner::{OwnerSchemas, verify_manifest};
-use dc_parity::probes::{devmap_row, parse_version_token};
-use dc_parity::{Options, Verdict, run_parity, run_vendor_check, summarize, vendored_crates_row};
+#[cfg(unix)]
+use dc_parity::probes::devmap_row;
+use dc_parity::probes::parse_version_token;
+use dc_parity::{Options, Verdict, run_parity, vendored_crates_row};
+#[cfg(unix)]
+use dc_parity::{run_vendor_check, summarize};
 
 fn devcouncil_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

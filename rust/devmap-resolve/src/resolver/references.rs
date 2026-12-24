@@ -234,6 +234,56 @@ impl Resolver {
                 TsChainMember::NotDecided => {}
             }
         }
+        // Rust struct/enum-variant destructuring patterns (`let S { a, .. } = s`,
+        // `match e { E::V { a, .. } => .. }`): `receiver` is the written type or
+        // `Enum::Variant` path, resolved strictly against `type_fields`. The
+        // extractor records no access mode for a pattern and one for every path
+        // in an expression, which is what tells them apart: `.map(Item::score)`
+        // names a method and goes on to the method rungs.
+        //
+        // The owner is the last segment, unless the one before it is a type: then
+        // the last is a variant, whose fields the enum owns, and a struct that
+        // shares the variant's name is a different declaration.
+        if family == LangFamily::Rust
+            && binding.is_none()
+            && !receiver.contains('.')
+            && reference.access_mode.is_none()
+        {
+            let mut parts = receiver.rsplit("::").map(str::trim);
+            let last = parts.next();
+            let owner = match parts.next() {
+                Some(prev) if prev.starts_with(|c: char| c.is_uppercase()) => Some(prev),
+                _ => last,
+            };
+            let owner = owner
+                .filter(|name| !name.is_empty() && !matches!(*name, "self" | "super" | "crate"));
+            if let Some(candidate) = owner {
+                if let Some(((target_file, target_symbol), receiver_type)) = self
+                    .receiver_field_through_deref(
+                        ext,
+                        family,
+                        reference.enclosing_symbol.as_deref(),
+                        receiver,
+                        None,
+                        candidate,
+                        name,
+                        reference.span.start_byte,
+                    )
+                {
+                    return self.reference_edge(
+                        ext,
+                        target_file,
+                        target_symbol,
+                        reference,
+                        Resolution::ReceiverType {
+                            target_symbol: self.qualified_for(target_file, target_symbol),
+                            target_file: target_file.clone(),
+                            receiver_type,
+                        },
+                    );
+                }
+            }
+        }
         let receiver_type = self.receiver_type_for(
             &ext.file_path,
             reference.enclosing_symbol.as_deref(),

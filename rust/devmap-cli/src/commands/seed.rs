@@ -512,16 +512,35 @@ pub(crate) fn plan(cli: &Cli, seed_from: &Path) -> anyhow::Result<Plan> {
     })
 }
 
+/// The error to stop on when a seed from `source` failed with `error` because
+/// the disk had no room to upgrade the copy: a cold build writes a whole store
+/// to that same disk. `None` for every other failure, which a cold build may
+/// answer.
+fn no_room_for_a_seed(source: &Path, error: &anyhow::Error) -> Option<anyhow::Error> {
+    let full = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<devmap_store::NoRoomForUpgrade>())?;
+    Some(anyhow::anyhow!(
+        "no index was made: upgrading a copy of {} asks for {} MiB of free space on this \
+         worktree's disk; {} MiB are free, and a build without the copy needs room as well. \
+         Make room and run the same command again",
+        source.display(),
+        full.needed.div_ceil(1 << 20),
+        full.free >> 20
+    ))
+}
+
 impl Plan {
     /// Stage a seeded store at `<cli.db()>.seed-<pid>` and clone `resolution-reuse-*`
     /// directories (each with its generation binding, kept only if the donor did
     /// not write during the copy), or say why not and leave the build to start
-    /// cold. Call with the writer lock held.
+    /// cold. An error is a disk too full for the seed, which is too full for a
+    /// cold build as well. Call with the writer lock held.
     pub(crate) fn stage<'a>(
         &'a self,
         cli: &Cli,
         progress: &ProgressReporter,
-    ) -> Option<StagedSeed<'a>> {
+    ) -> anyhow::Result<Option<StagedSeed<'a>>> {
         let db = cli.db();
         match std::fs::symlink_metadata(&db) {
             Ok(_) => {
@@ -529,7 +548,7 @@ impl Plan {
                     "devmap: --seed-from ignored, {} already exists",
                     db.display()
                 );
-                return None;
+                return Ok(None);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -537,7 +556,7 @@ impl Plan {
                     "devmap: --seed-from not used, cold build instead: cannot inspect {}: {error}",
                     db.display()
                 );
-                return None;
+                return Ok(None);
             }
         }
         let started = std::time::Instant::now();
@@ -554,17 +573,20 @@ impl Plan {
                     method.label(),
                     started.elapsed().as_millis()
                 ));
-                Some(StagedSeed {
+                Ok(Some(StagedSeed {
                     plan: self,
                     final_db: db,
                     staged_db: staged,
                     committed: false,
-                })
+                }))
             }
             Err(error) => {
                 seed::discard_staged(&staged);
+                if let Some(stop) = no_room_for_a_seed(&self.source_store, &error) {
+                    return Err(stop);
+                }
                 eprintln!("devmap: --seed-from not used, cold build instead: {error:#}");
-                None
+                Ok(None)
             }
         }
     }
@@ -765,6 +787,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_seed_refused_for_room_is_not_followed_by_a_cold_build() {
+        let refusal = |cause: Box<dyn std::error::Error + Send + Sync>| {
+            anyhow::Error::new(rusqlite::Error::ToSqlConversionFailure(cause))
+                .context("the seed store cannot be opened by this devmap")
+        };
+        let full = devmap_store::NoRoomForUpgrade::new("main.sqlite", 45, 3 << 30, 1 << 20);
+        let source = Path::new("/main/devmap.sqlite");
+        let stop = no_room_for_a_seed(source, &refusal(Box::new(full))).expect("the build stops");
+        let said = stop.to_string();
+        assert!(
+            said.contains("/main/devmap.sqlite asks for 3072 MiB"),
+            "{said}"
+        );
+        assert!(said.contains("1 MiB are free"), "{said}");
+        assert!(no_room_for_a_seed(source, &refusal("some other refusal".into())).is_none());
     }
 
     /// A sidecar the staged store does not bring is swept from the final path:

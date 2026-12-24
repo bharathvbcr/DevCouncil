@@ -1,7 +1,6 @@
 package prgateapp
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -192,6 +191,10 @@ type ephemeralCheckout struct {
 	fetchedSiblings []SiblingPR
 	dedupDegraded   []string
 
+	// devmapBin is CLIRunner.DevMapBin as resolved against this checkout; see
+	// devmapFor. Every devmap execution uses it, never the configured value.
+	devmapBin string
+
 	// Warm mirror state (nil/empty in legacy ephemeral mode).
 	lease     *repoLease
 	mirrorDir string
@@ -319,29 +322,13 @@ func (c *ephemeralCheckout) cleanup() {
 	}
 }
 
+// runHardenedGit runs one hardened git command and returns its trimmed stdout.
 func runHardenedGit(ctx context.Context, dir string, env []string, args ...string) (string, error) {
-	hardened := append([]string{
-		"-c", "core.hooksPath=/dev/null",
-		"-c", "core.fsmonitor=false",
-		"-c", "protocol.file.allow=never",
-		"-c", "submodule.recurse=false",
-	}, args...)
-	cmd := exec.CommandContext(ctx, "git", hardened...)
-	proc.ConfigureGroup(cmd)
-	cmd.WaitDelay = subprocessWaitDelay
-	cmd.Dir = dir
-	cmd.Env = env
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err, timedOut := proc.RunBounded(ctx, cmd.Run)
-	if timedOut {
-		return "", fmt.Errorf("git %s did not finish within the run's deadline", args[0])
-	}
+	out, err := runHardenedGitBytes(ctx, dir, env, maxGitOutputBytes, args...)
 	if err != nil {
-		return "", fmt.Errorf("git %s failed: %w", args[0], err)
+		return "", err
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	return strings.TrimSpace(string(out)), nil
 }
 
 func (r *CLIRunner) prepareCheckout(runCtx context.Context, req RunRequest) (*ephemeralCheckout, error) {
@@ -858,14 +845,20 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 	}
 	defer checkout.cleanup()
 
-	// Ensure all pinned tool binaries live strictly outside the untrusted checkout.
-	for _, bin := range []string{r.DevCouncilBin, r.DevMapBin, r.DCVerifyBin, r.DCRedactBin} {
-		if bin == "" {
-			continue
-		}
-		if err := ensurePathOutside(checkout.repoDir, bin); err != nil {
-			return SuiteResult{}, err
-		}
+	// Resolve every pinned tool binary to an absolute path outside the untrusted
+	// checkout. Only the resolved paths are executed below. DevCouncilBin is
+	// deprecated and never executed, so a stale value must not stop the gate.
+	devmapBin, err := r.devmapFor(checkout)
+	if err != nil {
+		return SuiteResult{}, err
+	}
+	dcverifyBin, err := resolveToolOutside(checkout.repoDir, r.DCVerifyBin)
+	if err != nil {
+		return SuiteResult{}, err
+	}
+	dcredactBin, err := resolveToolOutside(checkout.repoDir, r.DCRedactBin)
+	if err != nil {
+		return SuiteResult{}, err
 	}
 
 	// Stage 1: Local pre-CI PR deduplication & 3-way merge-tree collision check.
@@ -877,7 +870,7 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		runCtx,
 		checkout.repoDir,
 		checkout.noAuthGitEnv,
-		r.DevMapBin,
+		devmapBin,
 		req.BaseSHA,
 		req.HeadSHA,
 		req.BaseRef,
@@ -962,9 +955,9 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		BaseSHA:          req.BaseSHA,
 		HeadSHA:          req.HeadSHA,
 		Mode:             "enforce",
-		DevMapBin:        r.DevMapBin,
-		DCVerifyBin:      r.DCVerifyBin,
-		DCRedactBin:      r.DCRedactBin,
+		DevMapBin:        devmapBin,
+		DCVerifyBin:      dcverifyBin,
+		DCRedactBin:      dcredactBin,
 		BuildIndex:       r.BuildIndex,
 		Timeout:          timeout,
 		Env:              childEnv,
@@ -995,7 +988,7 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 	result.Verify = deriveVerifyReportFromRange(req.BaseSHA, req.HeadSHA, pipeRes.Range, pipeRes.RangeGitErr)
 	result.ExactDiffDigest = diffDigest
 	if pipeRes.Report.Blast.Complete && !pipeRes.Report.Blast.Error && len(pipeRes.Report.Blast.Degraded) == 0 &&
-		pipeRes.Blast != nil && pipeRes.Blast.Complete && len(pipeRes.Blast.Unavailable) == 0 && len(pipeRes.Blast.Unattributed) == 0 {
+		pipeRes.Blast != nil && pipeRes.Blast.Complete && pipeRes.Blast.Truncation == nil && len(pipeRes.Blast.Unavailable) == 0 && len(pipeRes.Blast.Unattributed) == 0 {
 		result.BlastComplete = true
 		result.ImpactedFiles = extractBlastImpactedFiles(pipeRes.Blast, pipeRes.Report.Blast.AffectedTests)
 		result.TouchedSymbols = extractBlastTouchedSymbols(pipeRes.Blast)
@@ -1094,7 +1087,16 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 		}, labels
 	}
 
-	client := devmap.New(r.DevMapBin, baseWorktreeDir)
+	devmapBin, err := r.devmapFor(checkout)
+	if err != nil {
+		return &devmap.MergeQueuePlanReport{
+			Status:           "degraded",
+			Verified:         false,
+			DegradedReason:   "devmap binary refused; falling back to git merge-tree and FIFO ordering",
+			TargetsRequested: len(targets),
+		}, labels
+	}
+	client := devmap.New(devmapBin, baseWorktreeDir)
 	client.Timeout = 30 * time.Second
 	client.Env = append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
 
@@ -1110,7 +1112,7 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 				// Rebind the portable snapshot archive to this ephemeral base-worktree
 				// so read-only queries (`status`, `merge-queue-plan`) accept the worktree
 				// without running `devmap build`.
-				_ = r.runDevMapCacheUnpack(ctx, baseWorktreeDir, checkout.baseEnv, archivePath)
+				_ = runDevMapCacheUnpack(ctx, devmapBin, baseWorktreeDir, checkout.baseEnv, archivePath)
 				_ = os.Remove(archivePath)
 			}
 			if st, stErr := client.Status(ctx); stErr == nil && st != nil && st.QueryReady && st.GenerationID > 0 && st.SchemaVersion > 0 && st.SchemaVersion == st.ExpectedSchemaVersion {
@@ -1136,7 +1138,7 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 		if hasSnapshotKey {
 			baseStoreDir := filepath.Dir(devmap.StorePath(baseWorktreeDir))
 			archivePath := filepath.Join(baseStoreDir, snapshotArchiveFileName)
-			_ = r.runDevMapCachePack(ctx, baseWorktreeDir, checkout.baseEnv, archivePath)
+			_ = runDevMapCachePack(ctx, devmapBin, baseWorktreeDir, checkout.baseEnv, archivePath)
 			_ = r.SnapshotCache.Put(snapshotKey, baseStoreDir, resolveSnapshotFiles(snapshotFiles)...)
 			_ = os.Remove(archivePath)
 		}
@@ -1175,10 +1177,9 @@ func (r *CLIRunner) RunDedupOnly(ctx context.Context, req RunRequest) (DedupRepo
 	}
 	defer checkout.cleanup()
 
-	if r.DevMapBin != "" {
-		if err := ensurePathOutside(checkout.repoDir, r.DevMapBin); err != nil {
-			return DedupReport{}, err
-		}
+	devmapBin, err := r.devmapFor(checkout)
+	if err != nil {
+		return DedupReport{}, err
 	}
 
 	inspectedCount := req.InspectedSiblings
@@ -1189,7 +1190,7 @@ func (r *CLIRunner) RunDedupOnly(ctx context.Context, req RunRequest) (DedupRepo
 		runCtx,
 		checkout.repoDir,
 		checkout.noAuthGitEnv,
-		r.DevMapBin,
+		devmapBin,
 		req.BaseSHA,
 		req.HeadSHA,
 		req.BaseRef,
@@ -1273,13 +1274,16 @@ func resolveSnapshotFiles(declared []string) []string {
 	return repocache.DefaultSnapshotFiles()
 }
 
-func (r *CLIRunner) devmapIdentity(ctx context.Context, baseEnv []string, workDir string) (string, int, bool) {
-	binVer, schemaVer, _, ok := r.devmapIdentityWithSnapshotFiles(ctx, baseEnv, workDir)
+// devmapIdentity probes bin, a path devmapFor resolved, for its version and
+// store schema.
+func (r *CLIRunner) devmapIdentity(ctx context.Context, bin string, baseEnv []string, workDir string) (string, int, bool) {
+	binVer, schemaVer, _, ok := r.devmapIdentityWithSnapshotFiles(ctx, bin, baseEnv, workDir)
 	return binVer, schemaVer, ok
 }
 
-func (r *CLIRunner) devmapIdentityWithSnapshotFiles(ctx context.Context, baseEnv []string, workDir string) (string, int, []string, bool) {
-	bin := strings.TrimSpace(r.DevMapBin)
+// devmapIdentityWithSnapshotFiles is devmapIdentity plus the snapshot files
+// that binary's status manifest declares.
+func (r *CLIRunner) devmapIdentityWithSnapshotFiles(ctx context.Context, bin string, baseEnv []string, workDir string) (string, int, []string, bool) {
 	if bin == "" {
 		return "", 0, nil, false
 	}
@@ -1343,7 +1347,11 @@ func (r *CLIRunner) snapshotKeyAndFilesForBase(ctx context.Context, checkout *ep
 	if r.SnapshotCache == nil || checkout == nil || req.InstallationID <= 0 || !gitrev.IsSHA40(req.BaseSHA) {
 		return SnapshotKey{}, nil, false
 	}
-	binVer, schemaVer, snapshotFiles, ok := r.devmapIdentityWithSnapshotFiles(ctx, checkout.baseEnv, checkout.workDir)
+	devmapBin, err := r.devmapFor(checkout)
+	if err != nil {
+		return SnapshotKey{}, nil, false
+	}
+	binVer, schemaVer, snapshotFiles, ok := r.devmapIdentityWithSnapshotFiles(ctx, devmapBin, checkout.baseEnv, checkout.workDir)
 	if !ok {
 		return SnapshotKey{}, nil, false
 	}
@@ -1386,8 +1394,8 @@ func (r *CLIRunner) seedCheckoutFromBaseSnapshot(ctx context.Context, checkout *
 	return true
 }
 
-func (r *CLIRunner) runDevMapCachePack(ctx context.Context, worktreeDir string, baseEnv []string, outPath string) error {
-	cmd := exec.CommandContext(ctx, r.DevMapBin, "--json", "cache", "pack", "--allow-plaintext", "--out", outPath)
+func runDevMapCachePack(ctx context.Context, devmapBin, worktreeDir string, baseEnv []string, outPath string) error {
+	cmd := exec.CommandContext(ctx, devmapBin, "--json", "cache", "pack", "--allow-plaintext", "--out", outPath)
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = worktreeDir
@@ -1399,8 +1407,8 @@ func (r *CLIRunner) runDevMapCachePack(ctx context.Context, worktreeDir string, 
 	return err
 }
 
-func (r *CLIRunner) runDevMapCacheUnpack(ctx context.Context, worktreeDir string, baseEnv []string, inPath string) error {
-	cmd := exec.CommandContext(ctx, r.DevMapBin, "--json", "cache", "unpack", "--allow-plaintext", "--allow-foreign-repo", "--require-git-head", "--in", inPath)
+func runDevMapCacheUnpack(ctx context.Context, devmapBin, worktreeDir string, baseEnv []string, inPath string) error {
+	cmd := exec.CommandContext(ctx, devmapBin, "--json", "cache", "unpack", "--allow-plaintext", "--allow-foreign-repo", "--require-git-head", "--in", inPath)
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = worktreeDir
@@ -1424,6 +1432,13 @@ const (
 	// so a slow devmap invocation falls back cleanly without exhausting CLIRunner.Timeout.
 	defaultRebaseDevMapCheckTimeout = 15 * time.Second
 )
+
+// baseDriftRange is a base-branch tree range that must be proven disjoint from
+// a PR before its cached verdict is reused. files lists the paths it changes.
+type baseDriftRange struct {
+	from, to string
+	files    []string
+}
 
 func (r *CLIRunner) tryPatchIDVerdictReuse(
 	ctx context.Context,
@@ -1456,6 +1471,13 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 		return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 	}
 
+	// Without the merge-base the cached run was evaluated against, fork-point
+	// drift cannot be checked.
+	cachedMergeBase := cached.PRGate.MergeBaseSHA
+	if !gitrev.IsSHA40(cachedMergeBase) {
+		return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
+	}
+
 	targetFiles, err := gitDiffChangedPathsStrict(ctx, checkout.repoDir, checkout.noAuthGitEnv, targetBase, req.HeadSHA)
 	if err != nil || len(targetFiles) == 0 {
 		return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
@@ -1464,38 +1486,65 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 		return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 	}
 
-	// Verify cross-BaseSHA drift when cached.BaseSHA != req.BaseSHA.
+	// Verify every base-branch edit the cached verdict has not accounted for.
+	// Two tree ranges matter:
+	//
+	//   - cached.BaseSHA..req.BaseSHA: the base branch moved since the cached run.
+	//   - cached merge-base..targetBase: the PR's fork point moved. The cached
+	//     run evaluated a head tree that did not contain these commits, even when
+	//     they were already on the base branch at the time, so a PR that was
+	//     behind its base and is then rebased needs them checked too.
+	//
 	// Fail closed on git diff errors, paths rejected by gitrev.CheckRepoPath,
 	// policy/CI/build/dependency manifest edits, overlap with changed or impacted
 	// files, missing/incomplete DevMap base snapshots, unindexed base-diff files,
 	// or any DevMap dependency edge connecting base-diff files to the PR's
 	// changed/impacted scope or symbols.
-	if !strings.EqualFold(cached.BaseSHA, req.BaseSHA) {
-		baseDiffFiles, diffErr := gitDiffChangedPathsStrict(ctx, checkout.repoDir, checkout.noAuthGitEnv, cached.BaseSHA, req.BaseSHA)
+	driftRanges := []baseDriftRange{{from: cached.BaseSHA, to: req.BaseSHA}}
+	if cachedMergeBase != cached.BaseSHA || targetBase != req.BaseSHA {
+		driftRanges = append(driftRanges, baseDriftRange{from: cachedMergeBase, to: targetBase})
+	}
+	prScopeFiles := make([]string, 0, len(cached.ChangedFiles)+len(cached.ImpactedFiles)+len(cached.PRGate.Blast.AffectedTests))
+	prScopeFiles = append(prScopeFiles, cached.ChangedFiles...)
+	prScopeFiles = append(prScopeFiles, cached.ImpactedFiles...)
+	for _, t := range cached.PRGate.Blast.AffectedTests {
+		if p := normalizeRepoPath(t); p != "" {
+			prScopeFiles = append(prScopeFiles, p)
+		}
+	}
+	prScopeFiles = dedupAndSortStrings(prScopeFiles)
+
+	// Run the cheap path checks on every range before any DevMap query.
+	for i := range driftRanges {
+		drift := &driftRanges[i]
+		if drift.from == drift.to {
+			continue
+		}
+		files, diffErr := gitDiffChangedPathsStrict(ctx, checkout.repoDir, checkout.noAuthGitEnv, drift.from, drift.to)
 		if diffErr != nil {
 			return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 		}
-		if len(baseDiffFiles) > 0 {
-			for _, p := range baseDiffFiles {
-				if isRebaseInvalidatingBasePath(p) {
-					return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
-				}
-			}
-			prScopeFiles := make([]string, 0, len(cached.ChangedFiles)+len(cached.ImpactedFiles)+len(cached.PRGate.Blast.AffectedTests))
-			prScopeFiles = append(prScopeFiles, cached.ChangedFiles...)
-			prScopeFiles = append(prScopeFiles, cached.ImpactedFiles...)
-			for _, t := range cached.PRGate.Blast.AffectedTests {
-				if p := normalizeRepoPath(t); p != "" {
-					prScopeFiles = append(prScopeFiles, p)
-				}
-			}
-			prScopeFiles = dedupAndSortStrings(prScopeFiles)
-			if hasStringIntersection(prScopeFiles, baseDiffFiles) {
+		// The DevMap check reads the graph at req.BaseSHA, so it cannot vouch for
+		// a range that ends at any other tree.
+		if len(files) > 0 && drift.to != req.BaseSHA {
+			return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
+		}
+		for _, p := range files {
+			if isRebaseInvalidatingBasePath(p) {
 				return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 			}
-			if !r.verifyBaseDriftDisjointWithDevMap(ctx, checkout, req, cached.BaseSHA, baseDiffFiles, prScopeFiles, cached.TouchedSymbols) {
-				return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
-			}
+		}
+		if hasStringIntersection(prScopeFiles, files) {
+			return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
+		}
+		drift.files = files
+	}
+	for _, drift := range driftRanges {
+		if len(drift.files) == 0 {
+			continue
+		}
+		if !r.verifyBaseDriftDisjointWithDevMap(ctx, checkout, req, drift.from, drift.files, prScopeFiles, cached.TouchedSymbols) {
+			return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 		}
 	}
 
@@ -1513,11 +1562,14 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 	return prGate, verifyRep, cached, true
 }
 
+// verifyBaseDriftDisjointWithDevMap reports whether the DevMap graph at
+// req.BaseSHA proves that baseDiffFiles, the paths changed in
+// driftFromSHA..req.BaseSHA, have no dependency edge to the PR's scope.
 func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 	ctx context.Context,
 	checkout *ephemeralCheckout,
 	req RunRequest,
-	cachedBaseSHA string,
+	driftFromSHA string,
 	baseDiffFiles []string,
 	prScopeFiles []string,
 	prTouchedSymbols []string,
@@ -1531,7 +1583,12 @@ func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 	if r.SnapshotCache == nil || strings.TrimSpace(r.DevMapBin) == "" || checkout == nil || strings.TrimSpace(checkout.workDir) == "" || strings.TrimSpace(checkout.repoDir) == "" {
 		return false
 	}
-	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(cachedBaseSHA) {
+	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(driftFromSHA) {
+		return false
+	}
+
+	devmapBin, err := r.devmapFor(checkout)
+	if err != nil {
 		return false
 	}
 
@@ -1569,13 +1626,13 @@ func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 	}
 	archivePath := filepath.Join(baseStoreDir, snapshotArchiveFileName)
 	if _, statErr := os.Stat(archivePath); statErr == nil {
-		if unpackErr := r.runDevMapCacheUnpack(checkCtx, baseWorktreeDir, checkout.baseEnv, archivePath); unpackErr != nil {
+		if unpackErr := runDevMapCacheUnpack(checkCtx, devmapBin, baseWorktreeDir, checkout.baseEnv, archivePath); unpackErr != nil {
 			return false
 		}
 		_ = os.Remove(archivePath)
 	}
 
-	client := devmap.New(r.DevMapBin, baseWorktreeDir)
+	client := devmap.New(devmapBin, baseWorktreeDir)
 	client.Timeout = checkTimeout
 	client.Env = append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
 
@@ -1604,8 +1661,8 @@ func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 	}
 
 	// Verify completeness, indexing coverage, and inbound callers of all
-	// base-branch changes in cachedBaseSHA..req.BaseSHA.
-	baseBlast, blastErr := client.Blast(checkCtx, cachedBaseSHA)
+	// base-branch changes in driftFromSHA..req.BaseSHA.
+	baseBlast, blastErr := client.Blast(checkCtx, driftFromSHA)
 	if blastErr != nil || !isBaseBlastDisjointFromPR(baseBlast, req.BaseSHA, baseDiffFiles, prFileSet, prSymbolSet) {
 		return false
 	}
@@ -1643,9 +1700,9 @@ func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 	return true
 }
 
-// isBaseBlastDisjointFromPR validates a `devmap blast --since <cachedBaseSHA>`
+// isBaseBlastDisjointFromPR validates a `devmap blast --since <driftFromSHA>`
 // result for rebase verdict reuse, failing closed whenever the blast is
-// incomplete, has any Unavailable or Unattributed entries, misses any
+// incomplete or cut, has any Unavailable or Unattributed entries, misses any
 // base-diff file, or intersects the cached PR file/symbol footprint.
 func isBaseBlastDisjointFromPR(
 	baseBlast *devmap.Blast,
@@ -1657,7 +1714,7 @@ func isBaseBlastDisjointFromPR(
 	if baseBlast == nil || !strings.EqualFold(baseBlast.Head(), expectedHeadSHA) {
 		return false
 	}
-	if !baseBlast.Complete || len(baseBlast.Unavailable) > 0 || len(baseBlast.Unattributed) > 0 {
+	if !baseBlast.Complete || baseBlast.Truncation != nil || len(baseBlast.Unavailable) > 0 || len(baseBlast.Unattributed) > 0 {
 		return false
 	}
 	blastChanged := make(map[string]struct{}, len(baseBlast.ChangedFiles))
@@ -1827,9 +1884,8 @@ func normalizeRepoPath(p string) string {
 }
 
 // isRebaseInvalidatingBasePath reports whether a file modified on the base
-// branch between cached.BaseSHA and req.BaseSHA is a policy, CI, build,
-// bootstrap, or dependency manifest file that must always invalidate rebase
-// verdict reuse.
+// branch within a checked drift range is a policy, CI, build, bootstrap, or
+// dependency manifest file that must always invalidate rebase verdict reuse.
 func isRebaseInvalidatingBasePath(p string) bool {
 	if verify.IsSensitivePRPath(p) || verify.IsDependencyManifestPath(p) || verify.IsRunnerBootstrapPath(p) {
 		return true
@@ -1926,11 +1982,12 @@ func (r *CLIRunner) RunReviewSlice(ctx context.Context, req RunRequest, opts dev
 	}
 	defer checkout.cleanup()
 
-	if err := ensurePathOutside(checkout.repoDir, r.DevMapBin); err != nil {
+	devmapBin, err := r.devmapFor(checkout)
+	if err != nil {
 		return InternalReviewSlice{}, err
 	}
 
-	client := devmap.New(r.DevMapBin, checkout.repoDir)
+	client := devmap.New(devmapBin, checkout.repoDir)
 	client.Timeout = timeout
 	client.Env = append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
 
@@ -1981,6 +2038,88 @@ func allowlistedSubprocessEnv(homeDir, tmpDir string) []string {
 	return env
 }
 
+// devmapFor returns the devmap binary to execute for checkout, or "" when none
+// is configured. The path is resolved once per checkout.
+func (r *CLIRunner) devmapFor(checkout *ephemeralCheckout) (string, error) {
+	if checkout.devmapBin == "" {
+		bin, err := resolveToolOutside(checkout.repoDir, r.DevMapBin)
+		if err != nil {
+			return "", err
+		}
+		checkout.devmapBin = bin
+	}
+	return checkout.devmapBin, nil
+}
+
+// resolveToolOutside is resolveBinaryOutside for an optional tool: an unset path
+// stays unset.
+func resolveToolOutside(repoDir, candidate string) (string, error) {
+	if strings.TrimSpace(candidate) == "" {
+		return "", nil
+	}
+	return resolveBinaryOutside(repoDir, candidate)
+}
+
+// resolveBinaryOutside resolves a configured tool binary to the absolute,
+// symlink-free path to execute, strictly outside the untrusted checkout.
+//
+// The tools run with their working directory inside a checkout, and exec
+// resolves a relative path that has a separator against that directory, so
+// ./bin/devmap would name the pull request's own file. Such paths are refused;
+// a bare name is looked up on PATH.
+func resolveBinaryOutside(repoDir, candidate string) (string, error) {
+	candidate = strings.TrimSpace(candidate)
+	if candidate == "" {
+		return "", errors.New("binary path is empty")
+	}
+	path := candidate
+	if !filepath.IsAbs(path) {
+		if err := refuseRelativeToolPath(path); err != nil {
+			return "", err
+		}
+		found, err := proc.LookPathOutside(path, repoDir)
+		if err != nil {
+			return "", fmt.Errorf("resolve binary %q outside checkout: %w", candidate, err)
+		}
+		if path, err = filepath.Abs(found); err != nil {
+			return "", fmt.Errorf("resolve binary %q: %w", candidate, err)
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve binary %q: %w", candidate, err)
+	}
+	if err := ensurePathOutside(repoDir, resolved); err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
+func refuseRelativeToolPath(path string) error {
+	if !filepath.IsAbs(path) && strings.ContainsAny(path, `/\`) {
+		return fmt.Errorf("refusing relative binary path %q; configure an absolute path", path)
+	}
+	return nil
+}
+
+// CheckToolPath reports a configured tool path that could not run for any
+// checkout: a relative one, or one that names no executable. A server calls it
+// at startup, because per checkout the refusal surfaces only as a failing check.
+// An unset path is not an error. Each checkout is still checked on its own.
+func CheckToolPath(candidate string) error {
+	candidate = strings.TrimSpace(candidate)
+	if candidate == "" {
+		return nil
+	}
+	if err := refuseRelativeToolPath(candidate); err != nil {
+		return err
+	}
+	_, err := exec.LookPath(candidate)
+	return err
+}
+
+// ensurePathOutside refuses a candidate that is inside root, or whose position
+// relative to root cannot be determined.
 func ensurePathOutside(root, candidate string) error {
 	resolvedRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
@@ -1992,7 +2131,7 @@ func ensurePathOutside(root, candidate string) error {
 	}
 	rel, err := filepath.Rel(resolvedRoot, resolvedCand)
 	if err != nil {
-		return nil
+		return fmt.Errorf("refusing binary %q: cannot place it relative to the untrusted repository checkout: %w", candidate, err)
 	}
 	if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))) {
 		return fmt.Errorf("refusing binary %q inside untrusted repository checkout", candidate)

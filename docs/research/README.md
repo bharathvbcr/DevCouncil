@@ -10,8 +10,10 @@ conforms to [`protocols/research-ledger/v1.schema.json`](../../protocols/researc
 - **Cargo features**: `exp-<topic>` in `rust/*/Cargo.toml` manifests. All `exp-*` features **must remain disabled** in `default` features so release builds never activate unverified prototypes.
 
 Legacy opt-in hooks introduced before this contract (`devmap build --lsp`,
-`DEVCOUNCIL_LAPPI_ASK`) are registered as `grandfathered` entries with
-retroactive baseline studies and migration notes.
+`DEVCOUNCIL_LAPPI_ASK`) are tracked with retroactive baseline studies and
+migration notes (`devmap-build-lsp` has been evaluated and transitioned to
+`iterate`; `lappi-verify-advisory` remains `grandfathered` pending owner
+decision).
 
 ## Lifecycle
 
@@ -33,8 +35,10 @@ Every `docs/research/<topic>.md` file must include these headings:
 
 | Study ID | Flag | Kind | Status | Owning loop | Study |
 |---|---|---|---|---|---|
-| `devmap-build-lsp` | `devmap build --lsp` | `cli_flag` | `grandfathered` | `devmap-resolve` | [devmap-build-lsp.md](devmap-build-lsp.md) |
+| `devmap-build-lsp` | `devmap build --lsp` | `cli_flag` | `iterate` | `devmap-resolve` | [devmap-build-lsp.md](devmap-build-lsp.md) |
 | `lappi-verify-advisory` | `DEVCOUNCIL_LAPPI_ASK` | `env` | `grandfathered` | `devcouncil-verify` | [lappi-verify-advisory.md](lappi-verify-advisory.md) |
 | `context-pack` | `DEVMAP_EXP_CONTEXT_PACK` | `env` | `iterate` | `devmap-query` | [context-pack.md](context-pack.md) |
 | `change-risk-scoring` | `DEVMAP_EXP_CHANGE_RISK` | `env` | `drop` | `devmap-query` | [change-risk-scoring.md](change-risk-scoring.md) |
-| `semantic-conflict-prediction` | `DEVMAP_EXP_SEMANTIC_CONFLICT` | `env` | `active` | `devmap-query` | [semantic-conflict-prediction.md](semantic-conflict-prediction.md) |
+| `semantic-conflict-prediction` | `DEVMAP_EXP_SEMANTIC_CONFLICT` | `env` | `drop` | `devmap-query` | [semantic-conflict-prediction.md](semantic-conflict-prediction.md) |
+| `suspects-fusion` | `DEVMAP_EXP_SUSPECTS_FUSION` | `env` | `active` | `dc-regress` | [suspects-fusion.md](suspects-fusion.md) |
+| `impact-resolver` | `DEVMAP_EXP_IMPACT_RESOLVER` | `env` | `drop` | `devmap-resolve` | [impact-resolver.md](impact-resolver.md) |

@@ -870,3 +870,144 @@ fn csharp_awaitable_task_and_valuetask_unwrap_while_collections_refuse() {
         "List<Order> and IEnumerable<Order> must NOT unwrap to Order: {calls:?}"
     );
 }
+
+const SIBLING_TYPES: &str = concat!(
+    "namespace Shop {\n",
+    "    public class A { public void Run() {} }\n",
+    "    public class B { public void Stop() {} }\n",
+    "}\n",
+);
+
+/// The file whose `body` is the one method of `Shop.User`.
+fn sibling_user(body: &str) -> String {
+    format!(
+        "namespace Shop {{\n    public class User {{\n        public void Use(A[] xs, B[] ys, object o) {{\n{body}        }}\n    }}\n}}\n"
+    )
+}
+
+/// C# reuses a local's name across sibling blocks with a different type in
+/// each. The first declaration must not type a use of the second: that is an
+/// edge to a method of the wrong class.
+#[test]
+fn a_name_redeclared_in_a_sibling_block_is_not_typed_by_the_first_declaration() {
+    // `Run` is declared on `A` only, and both blocks call it, so an edge to
+    // `A.Run` from the second block's receiver, a `B`, is a wrong one.
+    let mut wrong = Vec::new();
+    for (label, body) in [
+        (
+            "typed locals",
+            "            { A x = Make(); System.Console.WriteLine(x); }\n            { B x = Other(); x.Run(); }\n",
+        ),
+        (
+            // Bound by no `LocalBinding`, so typed by neither declaration.
+            "foreach variables",
+            "            foreach (A x in xs) { System.Console.WriteLine(x); }\n            foreach (B x in ys) { x.Run(); }\n",
+        ),
+        (
+            "declaration patterns",
+            "            if (o is A x) { System.Console.WriteLine(x); }\n            else { B x = Other(); x.Run(); }\n",
+        ),
+    ] {
+        let user = sibling_user(body);
+        let ext = extract_file("Shop/User.cs", &user);
+        for binding in ext.local_bindings.iter().filter(|b| b.name == "x") {
+            if binding.declared_type.is_some() {
+                wrong.push(format!("{label}: typed by one declaration: {binding:?}"));
+            }
+        }
+        let calls = calls_from(
+            &resolve(&[("Shop/Types.cs", SIBLING_TYPES), ("Shop/User.cs", &user)]),
+            "Shop/User.cs",
+        );
+        if calls.iter().any(|(_, dst, _)| dst.ends_with("A.Run")) {
+            wrong.push(format!("{label}: a `B` receiver bound to `A.Run`: {calls:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Overloads share one qualified name, so a parameter two of them name alike
+/// with different types is one binding key with two types. It is withdrawn in
+/// both, by decision: the second overload's receiver is not typed by the
+/// first's parameter (an edge to a method of the wrong class), and the price is
+/// the first overload's own receiver-typed call. A parameter both overloads
+/// type alike is untouched.
+#[test]
+fn a_parameter_two_overloads_type_differently_is_typed_by_neither() {
+    let types = concat!(
+        "namespace Shop {\n",
+        "    public class A { public void Run() {} public void Stop() {} }\n",
+        "    public class B { public void Stop() {} }\n",
+        "    public class Log { public void Note() {} }\n",
+        "}\n",
+    );
+    let user = concat!(
+        "namespace Shop {\n",
+        "    public class User {\n",
+        "        public void Two(A a, Log log) { a.Run(); log.Note(); }\n",
+        "        public void Two(B a, Log log) { a.Stop(); log.Note(); }\n",
+        "    }\n",
+        "}\n",
+    );
+    let ext = extract_file("Shop/User.cs", user);
+    let typed = |name: &str| -> Vec<Option<&str>> {
+        ext.local_bindings
+            .iter()
+            .filter(|b| b.name == name)
+            .map(|b| b.declared_type.as_deref())
+            .collect()
+    };
+    assert!(typed("a").iter().all(Option::is_none), "{:?}", typed("a"));
+    assert!(
+        !typed("log").is_empty() && typed("log").iter().all(|ty| *ty == Some("Log")),
+        "{:?}",
+        typed("log")
+    );
+    let calls = calls_from(
+        &resolve(&[("Shop/Types.cs", types), ("Shop/User.cs", user)]),
+        "Shop/User.cs",
+    );
+    let targets: Vec<&str> = calls.iter().map(|(_, dst, _)| dst.as_str()).collect();
+    // The second overload's `a` is a `B`: `A.Stop` would be the wrong class.
+    assert!(
+        !targets.iter().any(|dst| dst.ends_with("A.Stop")),
+        "{calls:?}"
+    );
+    // The cost this pins: the first overload's `a.Run()` is not answered
+    // through the parameter's type either.
+    assert!(
+        !targets.iter().any(|dst| dst.ends_with("A.Run")),
+        "{calls:?}"
+    );
+    assert!(
+        targets.iter().any(|dst| dst.ends_with("Log.Note")),
+        "{calls:?}"
+    );
+}
+
+/// Two sibling blocks that agree on the type leave nothing to withdraw.
+#[test]
+fn a_name_redeclared_with_the_same_type_keeps_it() {
+    let user = sibling_user(
+        "            { A x = Make(); x.Run(); }\n            { A x = Make(); x.Run(); }\n",
+    );
+    let ext = extract_file("Shop/User.cs", &user);
+    let typed: Vec<_> = ext
+        .local_bindings
+        .iter()
+        .filter(|b| b.name == "x")
+        .map(|b| b.declared_type.as_deref())
+        .collect();
+    assert!(
+        !typed.is_empty() && typed.iter().all(|ty| *ty == Some("A")),
+        "{typed:?}"
+    );
+    let calls = calls_from(
+        &resolve(&[("Shop/Types.cs", SIBLING_TYPES), ("Shop/User.cs", &user)]),
+        "Shop/User.cs",
+    );
+    assert!(
+        calls.iter().any(|(_, dst, _)| dst.ends_with("A.Run")),
+        "{calls:?}"
+    );
+}

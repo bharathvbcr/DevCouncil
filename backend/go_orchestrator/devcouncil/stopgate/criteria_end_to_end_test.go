@@ -138,6 +138,43 @@ func TestTheShippedHostDispatchesOnVerificationMethod(t *testing.T) {
 	}
 }
 
+// The same task and commands with and without a bundle: opting in reaches the
+// criteria through the store-reading entry point, and a bundle that cannot be
+// read blocks what the passing suite discharges on its own.
+func TestAnUnreadableBundleBlocksWhatTheSuiteWouldDischarge(t *testing.T) {
+	useBuiltDCVerify(t)
+	root := repoWithWorkingTreeChange(t, "src/app.go", "package app\n")
+	client := newStore(t)
+	plantTask(t, client, "TASK-AC", "src/app.go")
+	commitFile(t, root, "go.mod", "module example.invalid/app\n\ngo 1.21\n")
+	commitFile(t, root, "src/app_test.go",
+		"package app\n\nimport \"testing\"\n\nfunc TestApp(t *testing.T) {}\n")
+	linkCriterionProvedBy(t, client.DB, "TASK-AC", "unit_test", "go test ./...")
+
+	absent := filepath.Join(t.TempDir(), "absent.json")
+	for _, tc := range []struct {
+		name, wantStatus string
+		opts             verify.VerifyOptions
+	}{
+		{"no bundle", "verified", verify.VerifyOptions{}},
+		{"unreadable bundle", "blocked", verify.VerifyOptions{Evidence: &verify.EvidenceBundle{
+			ContractPath: absent, BundlePath: absent, ArtifactsRoot: filepath.Dir(absent),
+			ExpectedContractSHA256: strings.Repeat("a", 64), ExpectedCapabilitySHA256: strings.Repeat("b", 64),
+			ExpectedRunID: "run-1", ExpectedSessionID: "sess-1", ExpectedEpoch: 1,
+		}}},
+	} {
+		result, gaps, err := verify.VerifyTaskWithOptions(context.Background(), root, client, "TASK-AC",
+			verify.GateState{Mode: "enforce"}, "", "", tc.opts)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if result.Status != tc.wantStatus || result.VerificationMode != "coarse" {
+			t.Errorf("%s: status=%s mode=%s, want %s and coarse; gaps=%+v",
+				tc.name, result.Status, result.VerificationMode, tc.wantStatus, gaps)
+		}
+	}
+}
+
 // The whole llm_review path through the shipped host: the harness names the
 // working tree, records a review of it in the real store, and verify — reading
 // the criterion, the review, the rubric and the tree itself — discharges the

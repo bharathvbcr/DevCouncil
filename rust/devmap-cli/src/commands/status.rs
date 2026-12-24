@@ -235,6 +235,12 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                  install a matching or newer devmap binary",
                 devmap_store::CURRENT_SCHEMA_VERSION
             )
+        } else if devmap_store::SKIPPED_SCHEMA_VERSIONS.contains(&version) {
+            format!(
+                "store schema is {version}, this binary speaks {}. {}",
+                devmap_store::CURRENT_SCHEMA_VERSION,
+                devmap_store::RecoveryAction::replace_unreleased_store(version).summary
+            )
         } else if migratable {
             format!(
                 "store schema is {version}, this binary speaks {}; \
@@ -776,6 +782,15 @@ fn kernel_capabilities() -> serde_json::Value {
             "access": has_command("access"),
             "writers": has_command("writers"),
             "repo_map": has_command("repo-map"),
+            "blast": has_command("blast"),
+            "suspects": has_command("suspects"),
+            "skeleton": has_command("skeleton"),
+            "literals": has_command("literals"),
+            "doc_drift": has_command("doc-drift"),
+            "routes": has_command("routes"),
+            "api_impact": has_command("api-impact"),
+            "cypher": has_command("cypher"),
+            "preview": has_command("preview"),
             "html": has_command("html"),
             "seed": has_command("seed"),
             "manifest_graph_output": accepts("manifest", "graph-output"),
@@ -1215,6 +1230,15 @@ mod tests {
             "access",
             "writers",
             "repo_map",
+            "blast",
+            "suspects",
+            "skeleton",
+            "literals",
+            "doc_drift",
+            "routes",
+            "api_impact",
+            "cypher",
+            "preview",
         ] {
             assert_eq!(
                 caps[kind],

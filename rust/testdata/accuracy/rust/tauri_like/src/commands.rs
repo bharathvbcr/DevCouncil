@@ -8,6 +8,12 @@ pub struct Payload {
     pub m: u32,
 }
 
+#[derive(Serialize, Deserialize)]
+struct WirePayload {
+    #[serde(rename = "wire_tag")]
+    wire_tag: u32,
+}
+
 fn default_c40() -> u32 {
     40
 }
@@ -21,6 +27,7 @@ fn helper_c39() -> u32 {
 
 #[tauri::command]
 pub fn cmd_c39() -> u32 {
+    let _w = WirePayload { wire_tag: 1 };
     helper_c39()
 }
 

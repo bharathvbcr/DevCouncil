@@ -11,6 +11,10 @@ description = "Canonical Rust client for the Lappi Unix-socket decision protocol
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# The `open` flags that refuse a link or a waiting pipe.
+libc.workspace = true
+
 [lints]
 workspace = true
 

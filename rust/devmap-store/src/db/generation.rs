@@ -24,7 +24,7 @@ pub type CoverageGapRows = (Vec<(String, String, String)>, usize);
 /// Explicit FTS5 health probe tier separating hot-path readiness checks from
 /// deep shadow-table and `fts5vocab` integrity verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FtsProbeTier {
+pub(super) enum FtsProbeTier {
     /// Hot-path O(1) readiness probe (`nodes_fts_config` readability +
     /// single-symbol `nodes_fts MATCH`). Used by incremental `devmap build`
     /// and hot-path `store_health`.
@@ -176,7 +176,13 @@ pub(super) fn keyed_ledger_sql(
             LedgerReceiverFilter::ReceiverNullOnly => "\n                   AND u.receiver IS NULL",
         };
         format!(
-            "AND u.classification_id IN (SELECT id FROM unresolved_texts WHERE text IN ({})){recv_clause}",
+            // Straight to the label rows: `unresolved_texts` is a view, and a
+            // filter on its `text` would build every reason to compare it.
+            "AND u.classification_id IN (
+                       SELECT t.id FROM ledger_text_shapes h
+                       JOIN ledger_texts t
+                         ON t.symbol_id = 0 AND t.file_id = 0 AND t.shape_id = h.id
+                       WHERE h.head IN ({}) AND h.mid = '' AND h.tail = ''){recv_clause}",
             vec!["?"; devmap_resolve::UNATTRIBUTED_LABELS.len()].join(", ")
         )
     } else {
@@ -1325,9 +1331,14 @@ impl Store {
 
     fn extraction_is_current_on(conn: &rusqlite::Connection) -> Result<bool> {
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT language, grammar_version, analyzer_version
-             FROM generation_files
-             WHERE generation_id = (SELECT max(id) FROM generations)",
+            // Three short columns of a row that also holds the file's document:
+            // the index answers without reading one page per file.
+            "SELECT DISTINCT f.language, f.grammar_version, f.analyzer_version
+               FROM (SELECT max(id) AS id FROM generations) g
+              CROSS JOIN file_rows r
+                 ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+              CROSS JOIN file_payloads f INDEXED BY idx_file_payloads_version
+                 ON f.payload_id = r.payload_id",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -1374,19 +1385,7 @@ impl Store {
                 return Ok(std::sync::Arc::clone(hashes));
             }
         }
-        let mut stmt = snapshot.prepare(
-            "SELECT p.path, f.content_hash
-             FROM generation_files f
-             JOIN paths p ON p.id = f.file_id
-             WHERE f.generation_id = ?1",
-        )?;
-        let hashes: BTreeMap<String, u64> = stmt
-            .query_map(params![generation], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
-            })?
-            .collect::<Result<_>>()?;
-        drop(stmt);
-        let hashes = std::sync::Arc::new(hashes);
+        let hashes = std::sync::Arc::new(Self::file_hashes_in(&snapshot, generation)?);
         if let Ok(mut checks) = self.generation_checks.lock() {
             checks.file_hashes = Some(Keyed::new(
                 generation,
@@ -1403,18 +1402,42 @@ impl Store {
     /// scanned is the one already committed.
     pub fn latest_file_hashes(&self) -> Result<BTreeMap<String, u64>> {
         let conn = lock_conn(&self.conn)?;
-        let mut stmt = conn.prepare(
-            "SELECT p.path, f.content_hash
-             FROM generation_files f
-             JOIN paths p ON p.id = f.file_id
-             WHERE f.generation_id = (SELECT max(id) FROM generations)",
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(BTreeMap::new());
+        };
+        Self::file_hashes_in(&snapshot, generation)
+    }
+
+    /// `(path, content_hash)` of `generation`'s files, read in `snapshot`.
+    ///
+    /// The payload hashes are read as one pass over the whole table, which
+    /// SQLite answers from an index that holds them. Joining them file by file
+    /// reads a page of compressed extraction for each: on a 3.5k-file store that
+    /// was most of what comparing the tree cost once its files were known.
+    fn file_hashes_in(
+        snapshot: &rusqlite::Connection,
+        generation: u32,
+    ) -> Result<BTreeMap<String, u64>> {
+        let by_payload = snapshot
+            .prepare("SELECT payload_id, content_hash FROM file_payloads")?
+            .query_map([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)))?
+            .collect::<Result<std::collections::HashMap<i64, u64>>>()?;
+        let mut files = snapshot.prepare(
+            "SELECT p.path, m.payload_id
+             FROM generation_file_rows m
+             JOIN paths p ON p.id = m.file_id
+             WHERE m.generation_id = ?1",
         )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
-            })?
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        Ok(rows)
+        let mut hashes = BTreeMap::new();
+        let mut rows = files.query(params![generation])?;
+        while let Some(row) = rows.next()? {
+            // A row whose payload is gone is absent here, as from the join: the
+            // file then reads as one the generation never held.
+            if let Some(hash) = by_payload.get(&row.get(1)?) {
+                hashes.insert(row.get(0)?, *hash);
+            }
+        }
+        Ok(hashes)
     }
 
     /// Symbol *names* per file in the latest generation.
@@ -1715,7 +1738,7 @@ impl Store {
     /// sufficient key. Takes the caller's snapshot rather than the raw
     /// connection so the first (uncached) count is still read inside the
     /// transaction that resolved the generation id.
-    fn generation_counts_locked(
+    pub(super) fn generation_counts_locked(
         &self,
         snapshot: &rusqlite::Transaction<'_>,
         generation: u32,
@@ -1750,7 +1773,8 @@ impl Store {
                     |row| row.get::<_, i64>(0).map(|n| n as usize),
                 )?;
                 let edges: usize = snapshot.query_row(
-                    "SELECT COUNT(*) FROM generation_edges WHERE generation_id = ?1",
+                    "SELECT COUNT(*) FROM edge_facts
+                      WHERE valid_from <= ?1 AND (valid_to IS NULL OR valid_to > ?1)",
                     params![generation],
                     |row| row.get::<_, i64>(0).map(|n| n as usize),
                 )?;
@@ -1783,7 +1807,7 @@ impl Store {
     /// reported too: the rows survived and the postings that find them did not.
     /// Explicit FTS5 health probe tier separating hot-path readiness checks
     /// from deep shadow-table and `fts5vocab` integrity scans.
-    fn fts_health_locked(
+    pub(super) fn fts_health_locked(
         &self,
         snapshot: &rusqlite::Transaction<'_>,
         generation: u32,
@@ -2215,7 +2239,12 @@ impl Store {
                     params![generation],
                 );
             }
-            let _ = Self::record_fts_watermark(&conn, self.db_path.as_deref(), generation, whole);
+            if whole {
+                let _ = self.vouch_for_fts(&conn, generation);
+            } else {
+                let _ =
+                    Self::record_fts_watermark(&conn, self.db_path.as_deref(), generation, false);
+            }
         }
         Ok(result)
     }
@@ -2975,17 +3004,16 @@ generation {latest}; run `devmap status` to re-verify",
         if let Some(error) = stopped() {
             return Err(error);
         }
-        let scan = match (cancel, max_source_bytes) {
-            (Some(flag), Some(limit)) => devmap_extract::scan_tree_hashes_and_manifests_bounded(
-                Path::new(&root),
-                flag,
-                limit,
-            ),
-            (Some(flag), None) => {
-                devmap_extract::scan_tree_hashes_and_manifests_cancellable(Path::new(&root), flag)
-            }
-            (None, _) => devmap_extract::scan_tree_hashes_and_manifests(Path::new(&root)),
-        };
+        let known = self.known_source_hashes(generation, Path::new(&root));
+        let scan = devmap_extract::scan_tree_hashes_and_manifests_with(
+            Path::new(&root),
+            devmap_extract::HashScanOptions {
+                progress: None,
+                cancel,
+                max_source_bytes,
+                known: known.as_ref(),
+            },
+        );
         let (scanned, manifests) = match scan {
             Ok(combined) => (combined.hashes, combined.manifests),
             // A walk the caller stopped is not a walk that found a problem:
@@ -4286,7 +4314,9 @@ generation {latest}; run `devmap status` to re-verify",
             return Ok(None);
         };
         let mut stmt = snapshot.prepare(&format!(
-            "SELECT l.value FROM {} WHERE l.qualified_name = ?2",
+            "SELECT v.text FROM {}
+               LEFT JOIN literal_values v ON v.id = l.value_id
+              WHERE l.owner_id = (SELECT id FROM symbol_texts WHERE text = ?2)",
             crate::db::LITERAL_SITES
         ))?;
         for name in qualified_names {
@@ -5036,13 +5066,13 @@ mod lazy_source_verification {
                     .reverify_lazily(QuerySourceFreshness::unverified("stale"))
             });
             // Release the gate only once the query has answered or has been
-            // kept waiting for it by a bounded number of polls. A query that
-            // turns away on a held gate answers at once, so it is finished
-            // here; one that waits for the gate is not, and is released.
-            for _ in 0..2000 {
-                if asked.is_finished() {
-                    break;
-                }
+            // kept waiting for it for a while. A query that turns away on a
+            // held gate answers at once, so it is finished here; one that
+            // waits for the gate is not, and is released. Bounded by time and
+            // not by polls: at background priority macOS stretches a 1 ms
+            // sleep to about 60 ms, and 2,000 of them outlast the stamp.
+            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !asked.is_finished() && std::time::Instant::now() < give_up {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let answered_while_held = asked.is_finished();
@@ -5539,6 +5569,14 @@ mod generation_checks_memo {
             .expect("drop view");
     }
 
+    /// What the payload version check reads; it names the index, so without it
+    /// the question cannot be answered.
+    fn drop_version_index(store: &Store) {
+        let conn = lock_conn(&store.conn).expect("connection");
+        conn.execute("DROP INDEX idx_file_payloads_version", [])
+            .expect("drop index");
+    }
+
     /// Within the age bound a warm repeat runs no SQL on the table (it is
     /// dropped, so any would fail); past the bound it is read again and the
     /// failure that a held pass would have hidden is reported.
@@ -5565,11 +5603,11 @@ mod generation_checks_memo {
         let store = seeded();
         let first = store.latest_generation_payload_is_current().expect("first");
         assert!(first, "a generation with no files has no stale payload");
-        drop_view(&store, "generation_files");
+        drop_version_index(&store);
         advance_to_just_inside_the_bound();
         let second = store
             .latest_generation_payload_is_current()
-            .expect("within the bound a repeat must not touch generation_files");
+            .expect("within the bound a repeat must not read the payload versions");
         assert_eq!(second, first);
         advance_past_the_bound();
         assert!(
@@ -5582,11 +5620,11 @@ mod generation_checks_memo {
     fn file_hashes_are_held_within_the_bound_and_reread_after_it() {
         let store = seeded();
         let first = store.latest_file_hashes_shared().expect("first");
-        drop_view(&store, "generation_files");
+        drop_view(&store, "generation_file_rows");
         advance_to_just_inside_the_bound();
         let second = store
             .latest_file_hashes_shared()
-            .expect("within the bound a repeat must not touch generation_files");
+            .expect("within the bound a repeat must not touch generation_file_rows");
         assert!(
             std::sync::Arc::ptr_eq(&first, &second),
             "the repeat must hand back the held map, not a rebuilt one"
@@ -5687,7 +5725,10 @@ mod generation_checks_memo {
             .execute("DROP VIEW generation_edges", [])
             .expect("drop");
         foreign
-            .execute("DROP VIEW generation_files", [])
+            .execute("DROP VIEW generation_file_rows", [])
+            .expect("drop");
+        foreign
+            .execute("DROP INDEX idx_file_payloads_version", [])
             .expect("drop");
         let edges = store.edge_confidence_mismatches();
         let payload = store.latest_generation_payload_is_current();
@@ -5718,7 +5759,8 @@ mod generation_checks_memo {
             .expect("generation");
         }
         drop_view(&store, "generation_edges");
-        drop_view(&store, "generation_files");
+        drop_view(&store, "generation_file_rows");
+        drop_version_index(&store);
         assert!(
             store.edge_confidence_mismatches().is_err(),
             "generation 8 is not the memoised generation 7, so it must be read"
@@ -5859,7 +5901,7 @@ mod generation_checks_staleness {
         let changed = write(
             &f,
             writer,
-            "UPDATE edge_rows SET confidence = 0.2
+            "UPDATE edge_facts SET confidence = 0.2
               WHERE valid_to IS NULL AND resolution IS NOT NULL",
         );
         assert!(changed > 0, "the fixture must hold a resolved edge");

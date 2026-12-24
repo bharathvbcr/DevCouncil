@@ -29,6 +29,10 @@ const (
 	DefaultJobTimeout = 5 * time.Minute
 	// DefaultRateLimitPerMinute bounds accepted webhooks per installation/repo.
 	DefaultRateLimitPerMinute = 30
+	// checkRunPublishTimeout bounds each step that renders or posts a job's final
+	// Check Runs. It is separate from the job timeout, which the job may have
+	// spent already.
+	checkRunPublishTimeout = 30 * time.Second
 )
 
 // RepoCacheCheckoutLeaser refreshes a tenant-isolated warm bare mirror in the
@@ -446,6 +450,17 @@ func (s *Server) workerLoop() {
 	}
 }
 
+// publishContext bounds rendering or posting a final Check Run. It derives from
+// the server context, not the job's: a job that used up its whole timeout must
+// still complete the check it left in_progress, while a forced Shutdown still
+// aborts the call.
+func (s *Server) publishContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(s.baseCtx, checkRunPublishTimeout)
+}
+
+// processJob runs one job. Only its final Check Runs outlive the job timeout;
+// inline reviews, the relay notification and review dispatch keep the job
+// context, so they are skipped once it has expired.
 func (s *Server) processJob(job prGateJob) {
 	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
 	defer cancel()
@@ -473,11 +488,13 @@ func (s *Server) processJob(job prGateJob) {
 	}
 
 	publishPRGateFinal := func(req CheckRunRequest) {
+		pubCtx, pubCancel := s.publishContext()
+		defer pubCancel()
 		var postErr error
 		if checkRunID > 0 {
-			_, postErr = s.cfg.GitHub.UpdateCheckRun(ctx, installToken, job.owner, job.repoName, checkRunID, req)
+			_, postErr = s.cfg.GitHub.UpdateCheckRun(pubCtx, installToken, job.owner, job.repoName, checkRunID, req)
 		} else {
-			_, postErr = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, req)
+			_, postErr = s.cfg.GitHub.CreateCheckRun(pubCtx, installToken, job.owner, job.repoName, req)
 		}
 		if postErr != nil {
 			// Clear delivery ID on upstream GitHub failure so redelivery can retry (C4).
@@ -486,7 +503,9 @@ func (s *Server) processJob(job prGateJob) {
 	}
 
 	publishAuxiliaryCheckRun := func(req CheckRunRequest) {
-		if _, postErr := s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, req); postErr != nil {
+		pubCtx, pubCancel := s.publishContext()
+		defer pubCancel()
+		if _, postErr := s.cfg.GitHub.CreateCheckRun(pubCtx, installToken, job.owner, job.repoName, req); postErr != nil {
 			s.deliveries.Remove(job.deliveryID)
 		}
 	}
@@ -579,17 +598,19 @@ func (s *Server) processJob(job prGateJob) {
 				ToolVersion:       s.toolVersion,
 			}
 			freshDedup, dedupErr := dedupRunner.RunDedupOnly(ctx, runReq)
+			renderCtx, renderCancel := s.publishContext()
+			defer renderCancel()
 			if dedupErr != nil {
 				dedupReq = buildDegradedDedupCheckRun(job.headSHA, "PR Dedup evaluation failed to complete cleanly; failing closed")
 			} else if freshDedup.HasBlockingCollision() {
 				shortCircuited = true
 				runReport = nil
-				prGateReq = s.buildShortCircuitedPRGateCheckRun(ctx, job.headSHA, freshDedup)
-				verifyReq = s.buildShortCircuitedVerifyCheckRun(ctx, job.headSHA, freshDedup)
-				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, freshDedup)
+				prGateReq = s.buildShortCircuitedPRGateCheckRun(renderCtx, job.headSHA, freshDedup)
+				verifyReq = s.buildShortCircuitedVerifyCheckRun(renderCtx, job.headSHA, freshDedup)
+				dedupReq = s.buildDedupCheckRun(renderCtx, job.headSHA, freshDedup)
 			} else {
 				dedupReport = freshDedup
-				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, dedupReport)
+				dedupReq = s.buildDedupCheckRun(renderCtx, job.headSHA, dedupReport)
 				s.verdicts.UpdateDedup(commitKey, dedupReport, isDedupReportCacheable(dedupReport), siblingFP)
 			}
 		} else {
@@ -628,25 +649,27 @@ func (s *Server) processJob(job prGateJob) {
 
 		if suiteRunner, ok := s.cfg.Runner.(SuiteRunner); ok {
 			suite, runErr := suiteRunner.RunSuite(ctx, runReq)
+			renderCtx, renderCancel := s.publishContext()
+			defer renderCancel()
 			if runErr != nil {
 				prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 				verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "Manvi verification failed to complete cleanly; failing closed")
 				dedupReq = buildDegradedDedupCheckRun(job.headSHA, "PR Dedup evaluation failed to complete cleanly; failing closed")
 			} else if suite.ShortCircuitedByDedup {
 				shortCircuited = true
-				prGateReq = s.buildShortCircuitedPRGateCheckRun(ctx, job.headSHA, suite.Dedup)
-				verifyReq = s.buildShortCircuitedVerifyCheckRun(ctx, job.headSHA, suite.Dedup)
-				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, suite.Dedup)
+				prGateReq = s.buildShortCircuitedPRGateCheckRun(renderCtx, job.headSHA, suite.Dedup)
+				verifyReq = s.buildShortCircuitedVerifyCheckRun(renderCtx, job.headSHA, suite.Dedup)
+				dedupReq = s.buildDedupCheckRun(renderCtx, job.headSHA, suite.Dedup)
 			} else {
 				if suite.PRGateErr != nil {
 					prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 				} else {
 					suiteReport := suite.PRGate
 					runReport = &suiteReport
-					prGateReq = s.buildReportCheckRun(ctx, job.headSHA, suite.PRGate)
+					prGateReq = s.buildReportCheckRun(renderCtx, job.headSHA, suite.PRGate)
 				}
-				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, suite.Verify)
-				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, suite.Dedup)
+				verifyReq = s.buildVerifyCheckRun(renderCtx, job.headSHA, suite.Verify)
+				dedupReq = s.buildDedupCheckRun(renderCtx, job.headSHA, suite.Dedup)
 
 				if suite.PRGateErr == nil && !isPRGateReportDegraded(suite.PRGate) && isVerifyReportCacheable(suite.Verify) {
 					blastComplete := suite.BlastComplete && suite.PRGate.Blast.Complete && !suite.PRGate.Blast.Error && len(suite.PRGate.Blast.Degraded) == 0
@@ -686,6 +709,8 @@ func (s *Server) processJob(job prGateJob) {
 			}
 		} else {
 			report, runErr := s.cfg.Runner.Run(ctx, runReq)
+			renderCtx, renderCancel := s.publishContext()
+			defer renderCancel()
 			var derivedVerify VerifyReport
 			if runErr != nil {
 				prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
@@ -693,13 +718,13 @@ func (s *Server) processJob(job prGateJob) {
 			} else {
 				reportCopy := report
 				runReport = &reportCopy
-				prGateReq = s.buildReportCheckRun(ctx, job.headSHA, report)
+				prGateReq = s.buildReportCheckRun(renderCtx, job.headSHA, report)
 				derivedVerify = deriveVerifyReportFromPRGate(job.baseSHA, job.headSHA, report)
-				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, derivedVerify)
+				verifyReq = s.buildVerifyCheckRun(renderCtx, job.headSHA, derivedVerify)
 			}
 			// Fallback API-level dedup report when legacy Runner is injected.
 			fallbackDedup := buildFallbackDedupReport(job, siblings, inspectedCount, dedupDegraded)
-			dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, fallbackDedup)
+			dedupReq = s.buildDedupCheckRun(renderCtx, job.headSHA, fallbackDedup)
 
 			if runErr == nil && !isPRGateReportDegraded(report) && isVerifyReportCacheable(derivedVerify) {
 				s.verdicts.Put(commitKey, VerdictPatchKey{}, CachedVerdict{
@@ -723,7 +748,6 @@ func (s *Server) processJob(job prGateJob) {
 	var intent *AutoFixIntent
 	if !shortCircuited && job.eventType == "pull_request" && prGateReq.Conclusion == "failure" {
 		built := BuildAutoFixIntent(job, prGateReq, runReport, time.Now())
-		prGateReq.Output.Summary = AppendAutoFixIntentSummary(prGateReq.Output.Summary, built)
 		intent = &built
 	}
 
@@ -731,9 +755,11 @@ func (s *Server) processJob(job prGateJob) {
 	// false (default), map Manvi review comments into scrubbed CheckRunAnnotation
 	// entries capped at MaxCheckRunAnnotations (50) and report any omitted count
 	// honestly in the Check Run summary without requiring pull_requests: write.
-	if !s.cfg.EnableInlineReviewComments && len(reviewComments) > 0 {
-		appendReviewCommentAnnotations(&prGateReq, reviewComments)
+	var annotated []PRReviewComment
+	if !s.cfg.EnableInlineReviewComments {
+		annotated = reviewComments
 	}
+	attachReviewAndIntent(&prGateReq, annotated, intent)
 
 	publishPRGateFinal(prGateReq)
 	publishAuxiliaryCheckRun(verifyReq)
@@ -869,7 +895,10 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 	defer dispatchCancel()
 	if err := s.cfg.ReviewDispatcher.DispatchReview(dispatchCtx, dispatchReq); err != nil {
 		// Fail closed: update Check Run so it does not remain stuck in_progress.
-		_, _ = s.cfg.GitHub.UpdateCheckRun(ctx, installToken, job.owner, job.repoName, reviewCheckResp.ID,
+		// The dispatch may have failed because the job timed out during it.
+		pubCtx, pubCancel := s.publishContext()
+		defer pubCancel()
+		_, _ = s.cfg.GitHub.UpdateCheckRun(pubCtx, installToken, job.owner, job.repoName, reviewCheckResp.ID,
 			buildFailedManviReviewCheckRun(job.headSHA, "failed to dispatch metered review to gitpulse-relay"))
 	}
 }
@@ -1377,10 +1406,20 @@ func buildCheckAnnotations(scrubbed prgate.ScrubbedReport) []CheckRunAnnotation 
 	return out
 }
 
+// attachReviewAndIntent adds the review annotations and the auto-fix intent, each
+// optional, to the PR Gate Check Run. The intent comes last: it shortens the
+// summary to fit itself, and text added after it would push its end past the cap.
+func attachReviewAndIntent(req *CheckRunRequest, comments []PRReviewComment, intent *AutoFixIntent) {
+	appendReviewCommentAnnotations(req, comments)
+	if intent != nil {
+		req.Output.Summary = AppendAutoFixIntentSummary(req.Output.Summary, *intent)
+	}
+}
+
 // appendReviewCommentAnnotations maps Manvi PR review comments into Phase 1
-// Check Run annotations capped at MaxCheckRunAnnotations (50) and appends an
-// honest omission notice to the Check Run summary whenever comments exceed the
-// remaining annotation budget.
+// Check Run annotations capped at MaxCheckRunAnnotations (50) and puts an
+// honest omission notice at the start of the Check Run summary whenever comments
+// exceed the remaining annotation budget. An oversized summary loses its end.
 func appendReviewCommentAnnotations(req *CheckRunRequest, comments []PRReviewComment) {
 	if req == nil || len(comments) == 0 {
 		return
@@ -1424,8 +1463,8 @@ func appendReviewCommentAnnotations(req *CheckRunRequest, comments []PRReviewCom
 		})
 	}
 	if omitted > 0 {
-		notice := fmt.Sprintf("\n\n_Note: %d additional Manvi inline review comment(s) were omitted from Check Run annotations due to the %d-annotation limit or invalid paths._", omitted, MaxCheckRunAnnotations)
-		req.Output.Summary += notice
+		notice := fmt.Sprintf("_Note: %d additional Manvi inline review comment(s) were omitted from Check Run annotations due to the %d-annotation limit or invalid paths._\n\n", omitted, MaxCheckRunAnnotations)
+		req.Output.Summary = notice + req.Output.Summary
 	}
 }
 
@@ -1467,7 +1506,8 @@ func buildPullRequestReviewRequest(headSHA, summary string, comments []PRReviewC
 		reviewBody = "Manvi automated pull request review."
 	}
 	if omitted > 0 {
-		reviewBody += fmt.Sprintf("\n\n_Note: %d additional review comment(s) were omitted due to limits or invalid paths._", omitted)
+		// First, because an oversized body loses its end.
+		reviewBody = fmt.Sprintf("_Note: %d additional review comment(s) were omitted due to limits or invalid paths._\n\n", omitted) + reviewBody
 	}
 	return PullRequestReviewRequest{
 		CommitID: headSHA,

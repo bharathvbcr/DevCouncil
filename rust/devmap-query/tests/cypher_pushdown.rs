@@ -176,3 +176,140 @@ fn cypher_pushdown_never_reads_file_payloads_or_edge_snapshots() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Edges sharing `(source, target, relationship, confidence)` collapse to one
+/// row. When they disagree on their evidence tier, every execution path must
+/// keep the same survivor — the smallest `(resolution_kind, resolution_source)`
+/// pair, as `code_graph::graph_core` does — and not whichever edge the store
+/// happened to yield first.
+#[test]
+fn cypher_rows_keep_the_smallest_evidence_of_edges_sharing_an_identity() {
+    use devmap_extract::model::EdgeKind;
+    use devmap_resolve::model::{Resolution, ResolvedEdge};
+    use std::sync::Arc;
+
+    let root = scratch_dir("evidence-dedup");
+    let files = [
+        (
+            "src/alpha.py",
+            "from src.beta import run_helper\n\ndef run_alpha():\n    return run_helper()\n\ndef café_worker():\n    return run_helper()\n",
+        ),
+        ("src/beta.py", "def run_helper():\n    return 42\n"),
+        (
+            "lib/other.py",
+            "from src.beta import run_helper\n\ndef other_caller():\n    return run_helper()\n",
+        ),
+    ];
+    let mut extractions: Vec<Extraction> = Vec::new();
+    for (rel, content) in files {
+        let full = root.join(rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, content).unwrap();
+        extractions.push(extract_file(rel, content));
+    }
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let mut resolution = resolver.resolve_all(&extractions).unwrap();
+
+    // Replace every call edge with two twins in the same confidence band and
+    // different tiers. The store reads edges highest confidence first, so the
+    // `ReceiverType` twin is the one a scan meets first, while the survivor is
+    // the `LanguageServer` twin: the smaller label. Insertion order alternates
+    // so it cannot produce the right survivor by accident either.
+    let calls: Vec<ResolvedEdge> = resolution
+        .edges
+        .iter()
+        .filter(|edge| edge.edge_kind == EdgeKind::Calls)
+        .cloned()
+        .collect();
+    assert!(
+        calls.len() >= 3,
+        "fixture must resolve its calls: {calls:?}"
+    );
+    resolution
+        .edges
+        .retain(|edge| edge.edge_kind != EdgeKind::Calls);
+    for (index, edge) in calls.iter().enumerate() {
+        let twin = |tier: Resolution| {
+            ResolvedEdge::resolved(
+                edge.source_file.clone(),
+                edge.target_file.clone(),
+                edge.source_symbol.clone(),
+                edge.target_symbol.clone(),
+                EdgeKind::Calls,
+                Arc::new(tier),
+                None,
+            )
+        };
+        let receiver = twin(Resolution::ReceiverType {
+            target_symbol: edge.target_symbol.clone(),
+            target_file: edge.target_file.clone(),
+            receiver_type: "Helper".to_string(),
+        });
+        let server = twin(Resolution::LanguageServer {
+            target_symbol: edge.target_symbol.clone(),
+            target_file: edge.target_file.clone(),
+            server: "pyright".to_string(),
+            server_version: "1".to_string(),
+        });
+        assert!(receiver.confidence.0 > server.confidence.0);
+        if index % 2 == 0 {
+            resolution.edges.extend([receiver, server]);
+        } else {
+            resolution.edges.extend([server, receiver]);
+        }
+    }
+
+    let analysis = analyze(&extractions, &resolution);
+    let store = Store::open(root.join("devmap.sqlite")).unwrap();
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .unwrap();
+    let graph = graph_core_for_store(&store).unwrap();
+    let cancel = Cancel::new();
+
+    // One query per execution path: the edge-snapshot scan, the SQL `GROUP BY`
+    // (a filter disables the snapshot scan), and the in-memory edge index (a
+    // non-ASCII needle disables pushdown altogether).
+    let queries = [
+        (
+            "MATCH (a)-[r:calls]->(b) RETURN a, r, b LIMIT 50",
+            calls.len(),
+        ),
+        (
+            "MATCH (a)-[r:calls]->(b) WHERE starts with(b.path, 'src/') RETURN a, r, b LIMIT 50",
+            calls.len(),
+        ),
+        (
+            "MATCH (a)-[r:calls]->(b) WHERE contains(a.name, 'run') RETURN a, r, b LIMIT 50",
+            1,
+        ),
+        (
+            "MATCH (a)-[r:calls]->(b) WHERE contains(a.name, 'CAFÉ') RETURN a, r, b LIMIT 50",
+            1,
+        ),
+    ];
+    for (query, expected_rows) in queries {
+        let from_store = cypher::run_from_store(&store, query, 50, &cancel).unwrap();
+        let from_graph = cypher::run(&graph, query, 50);
+        let rows = from_store["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), expected_rows, "{query}: {from_store}");
+        assert_eq!(from_store["total"], expected_rows, "{query}: {from_store}");
+        assert_eq!(from_store["rows"], from_graph["rows"], "{query}");
+        for row in rows {
+            assert_eq!(row["confidence"], "extracted", "{query}: {row}");
+            assert_eq!(row["resolution_kind"], "LanguageServer", "{query}: {row}");
+            assert_eq!(row["resolution_source"], "stored", "{query}: {row}");
+        }
+    }
+
+    // A node row has no edge, so it carries none of the three.
+    let nodes = cypher::run_from_store(&store, "MATCH (a) RETURN a LIMIT 50", 50, &cancel).unwrap();
+    for row in nodes["rows"].as_array().unwrap() {
+        for key in ["rel", "confidence", "resolution_kind", "resolution_source"] {
+            assert!(row.get(key).is_none(), "`{key}` on a node row: {row}");
+        }
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

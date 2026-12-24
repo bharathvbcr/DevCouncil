@@ -12,14 +12,14 @@ availability; it does not certify every platform, editor session or release.
 |---|---|---|
 | DevMap CLI subcommands | 69 subcommands | `rust/devmap-cli/src/cli.rs` (`Cli::command()`) |
 | DevMap MCP server | 39 tools (11 core) | `rust/devmap-serve/src/mcp.rs` (`TOOLS`, `CORE_TOOL_NAMES`) |
-| DevMap SQLite store | Schema 45 (reader floor 30), extraction schema 148 | `rust/devmap-store/src/schema.rs` (`CURRENT_SCHEMA_VERSION`) |
+| DevMap SQLite store | Schema 47 (reader floor 30), extraction schema 154 | `rust/devmap-store/src/schema.rs` (`CURRENT_SCHEMA_VERSION`) |
 | Go host CLI | 29 subcommands | `backend/go_orchestrator/cmd/devcouncil/main.go` (`commands`) |
 | Go host MCP server | 9 tools | `backend/go_orchestrator/dc/toolspecs.go` (`SharedToolSpecs()`) |
 <!-- END GENERATED: project-status-surfaces -->
 
 | Surface | Implementation | Practical boundary |
 |---|---|---|
-| Code intelligence | Rust `devc-map` (`dc-map` / `devmap`) pipeline, CLI, 39-tool MCP, watcher, `doc-drift`, `lean-tcb`, `cache` (relay pack/unpack/push/pull), `seed --stacked` (`stack_lease.json`), 11-tier resolution ladder (`rung`), Blake3 CAS AST store (`cas`), per-worktree delta overlay (`overlay`), and `devmap-store::csr` zero-copy `mmap` CSR storage | Static evidence (extraction schema 133; source identity folds byte length); store schema 45 (reader floor 30); resolution budgets; damaged store refusal; FIFO-safe matcher config read & Codex plugin preflight; queries can be capped |
+| Code intelligence | Rust `devc-map` (`dc-map` / `devmap`) pipeline, CLI, 39-tool MCP, watcher, `doc-drift`, `lean-tcb`, `cache` (relay pack/unpack/push/pull), `seed --stacked` (`stack_lease.json`), 11-tier resolution ladder (`rung`), Blake3 CAS AST store (`cas`), per-worktree delta overlay (`overlay`), and `devmap-store::csr` zero-copy `mmap` CSR storage | Static evidence (extraction schema 133; source identity folds byte length); store schema 47 (reader floor 30); resolution budgets; damaged store refusal; FIFO-safe matcher config read & Codex plugin preflight; queries can be capped |
 | Go host | `devc` / `devcouncil` / `dev` CLI (`spec`, `workflow`, `search`, `task`, `verify`, `review`, `integrate`, `skills`) and eight-tool task MCP | Task tooling, 7-layer specification lifecycle, resumable DAG workflows, unified search routing, integration, skills and verification; no autonomous model loop |
 | Task state | Rust `devc-store` (`dc-store` / `dcstore`) | Cooperating-client leases (schema 12, partial unique index `ux_task_leases_active`), workbench tasks & cross-repo queue/sync/outbox (`workbench_schema` 20), constitution gates (`constitution_gates`), and durable records |
 | Verification | Go task checks, secondary judge model verification (`verify/secondary_model.go`), plus Rust `devc-verify` (`dc-verify` / `dcverify`, `dcjsoncheck`) rigor and `dc-evidence` acceptance evaluator | Deep scans (untracked, submodules), opaque stubs, anti-reward-hacking gates (`runner_hijack`, `lean_tcb`, `unattested_test_run`, `oracle_tampering`), prompt-input write protection, CDATA prompt-injection sanitization, no diff/panic secret echo |

@@ -16,9 +16,11 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 func TestRunManviReviewActionInvokesRefreshDevMapIndexAndBoundsOutput(t *testing.T) {
+	testsupport.RequireShellFakes(t)
 	tmp := t.TempDir()
 	argsFile := filepath.Join(tmp, "args.txt")
 	envFile := filepath.Join(tmp, "env.txt")
@@ -102,6 +104,7 @@ JSON
 }
 
 func TestRunManviReviewActionRejectsOversizedOutput(t *testing.T) {
+	testsupport.RequireShellFakes(t)
 	tmp := t.TempDir()
 	fakeManvi := filepath.Join(tmp, "manvi")
 	// Emit slightly over MaxReviewArtifactBytes (2 MiB).
@@ -254,6 +257,33 @@ func TestBuildPRGateReviewRequestFiltersAndCaps(t *testing.T) {
 	}
 	if !strings.Contains(req.Body, "4 additional review comment(s) were omitted") {
 		t.Fatalf("expected omitted count in body, got:\n%s", req.Body)
+	}
+}
+
+// TestPRGateReviewOmissionNoteSurvivesTheBodyClamp has more comments than are
+// posted and a summary longer than the body cap, which is cut at its end.
+func TestPRGateReviewOmissionNoteSurvivesTheBodyClamp(t *testing.T) {
+	comments := make([]prgate.PullRequestReviewComment, 80)
+	for i := range comments {
+		comments[i] = prgate.PullRequestReviewComment{Path: "pkg/ok.go", Line: i + 1, Body: "comment body"}
+	}
+	req, ok := boundPRGateReviewRequest(prgate.PullRequestReviewRequest{
+		CommitID: strings.Repeat("c", 40),
+		Body:     strings.Repeat("summary ", 70_000/8),
+		Comments: comments,
+	})
+	if !ok {
+		t.Fatal("expected ok=true")
+	}
+	posted, err := prgate.ScrubPullRequestReviewRequest(t.Context(), req, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(posted.Body) > prgate.MaxPullRequestReviewBodyBytes || !strings.HasSuffix(posted.Body, "_(truncated)_") {
+		t.Fatalf("body was not clamped: %d bytes", len(posted.Body))
+	}
+	if !strings.Contains(posted.Body, "30 additional review comment(s) were omitted") {
+		t.Fatalf("the omission note was cut off; body starts %q", posted.Body[:100])
 	}
 }
 
@@ -456,6 +486,7 @@ JSON
 }
 
 func TestRunManviReviewActionStripsGitHubTokensFromEnv(t *testing.T) {
+	testsupport.RequireShellFakes(t)
 	t.Setenv("GITHUB_TOKEN", "ghs_secret_github_token_12345")
 	t.Setenv("GH_TOKEN", "ghp_secret_gh_token_67890")
 

@@ -110,6 +110,10 @@ struct TypeInfo {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct FuncInfo {
     file: String,
+    /// The declaration's signature. `start` and `end` are zero: a byte offset
+    /// is not part of what other files see, and a delta update keeps this copy
+    /// while the file's own spans move. A use position is placed by the fresh
+    /// [`GoFileIndex::func_at`].
     func: GoFunc,
 }
 
@@ -330,7 +334,11 @@ impl GoModel {
         for func in &facts.funcs {
             let info = FuncInfo {
                 file: ext.file_path.clone(),
-                func: func.clone(),
+                func: GoFunc {
+                    start: 0,
+                    end: 0,
+                    ..func.clone()
+                },
             };
             match &func.recv {
                 Some(recv) => pkg

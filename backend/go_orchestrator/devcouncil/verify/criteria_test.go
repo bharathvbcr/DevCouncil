@@ -9,13 +9,19 @@ package verify_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 func criterionInput(method dc.VerificationMethod, required bool, commandExit int, commands ...string) verify.Input {
@@ -82,6 +88,9 @@ func TestEveryVerificationMethodIsDischargedOrBlocks(t *testing.T) {
 				}
 				if len(coarse) != 1 || coarse[0].Blocking {
 					t.Fatalf("want one non-blocking coarse_acceptance_proof, got %+v", coarse)
+				}
+				if meta.VerificationMode != "coarse" {
+					t.Errorf("verification_mode = %q with no bundle", meta.VerificationMode)
 				}
 				if status, _ := verify.StatusFromGaps(gaps, meta.GateMode); status != "verified" {
 					t.Errorf("status = %s: %+v", status, gaps)
@@ -191,5 +200,263 @@ func TestATaskWithNoCriteriaGetsNoCriterionGaps(t *testing.T) {
 		if n := len(gapsOfType(gaps, kind)); n != 0 {
 			t.Errorf("%d %s gaps for a task with no criteria", n, kind)
 		}
+	}
+}
+
+// automatedMethods are the methods an evidence bundle can prove.
+var automatedMethods = []dc.VerificationMethod{dc.VerifyUnitTest, dc.VerifyIntegrationTest, dc.VerifyStaticCheck}
+
+func evidenceReport(verdict string, criteria ...dcverify.EvidenceCriterionResult) *dcverify.EvidenceCheckResponse {
+	version := dcverify.EvidenceSchemaVersion
+	return &dcverify.EvidenceCheckResponse{
+		OK: true, EvidenceSchemaVersion: &version, Verdict: verdict, RunID: "run-1", Criteria: criteria,
+	}
+}
+
+func evidenceCriterion(id, verdict, reason string) dcverify.EvidenceCriterionResult {
+	return dcverify.EvidenceCriterionResult{ID: id, Required: true, Verdict: verdict, Reason: reason}
+}
+
+func TestABundleProvesEachAutomatedCriterion(t *testing.T) {
+	for _, method := range automatedMethods {
+		t.Run(string(method), func(t *testing.T) {
+			in := criterionInput(method, true, 0, "go test ./...")
+			in.EvidenceReport = evidenceReport(dcverify.EvidenceVerdictPassed,
+				evidenceCriterion("AC-1", dcverify.EvidenceVerdictPassed, "matched"))
+			gaps, meta := verify.Run(context.Background(), in)
+			if status, passed := verify.StatusFromGaps(gaps, meta.GateMode); status != "verified" || !passed {
+				t.Fatalf("status=%s passed=%v: %+v", status, passed, gaps)
+			}
+			if meta.VerificationMode != "evidence" {
+				t.Errorf("verification_mode = %q, want evidence", meta.VerificationMode)
+			}
+			if n := len(gapsOfType(gaps, "coarse_acceptance_proof")); n != 0 {
+				t.Errorf("a criterion proved on its own was also reported as coarse: %+v", gaps)
+			}
+		})
+	}
+}
+
+// The commands pass in every case, so each would be discharged without the
+// bundle. Asking for the bundle means they no longer stand in for it.
+func TestPassingCommandsDoNotStandInForABundleThatDoesNotProve(t *testing.T) {
+	passed, failed, incomplete := dcverify.EvidenceVerdictPassed, dcverify.EvidenceVerdictFailed, dcverify.EvidenceVerdictIncomplete
+	incompleteBundle := evidenceReport(incomplete, evidenceCriterion("AC-1", passed, "matched"))
+	incompleteBundle.Issues = []dcverify.EvidenceIssue{{Code: "journal_incomplete", Verdict: incomplete}}
+	for name, tc := range map[string]struct {
+		report *dcverify.EvidenceCheckResponse
+		bundle *verify.EvidenceBundle
+		err    error
+		want   string
+	}{
+		"criterion failed":     {report: evidenceReport(failed, evidenceCriterion("AC-1", failed, "predicate_failed")), want: "predicate_failed"},
+		"criterion incomplete": {report: evidenceReport(incomplete, evidenceCriterion("AC-1", incomplete, "missing_fact")), want: "missing_fact"},
+		// An optional contract criterion does not fail its bundle, but the
+		// task's own criterion is still unproven.
+		"criterion failed, bundle passed": {report: evidenceReport(passed, evidenceCriterion("AC-1", failed, "predicate_failed")), want: "criterion verdict: failed"},
+		"criterion not in contract":       {report: evidenceReport(passed, evidenceCriterion("OTHER", passed, "matched")), want: "no criterion AC-1"},
+		"bundle incomplete":               {report: incompleteBundle, want: "journal_incomplete"},
+		"check failed":                    {err: errors.New("dcverify exited 2"), want: "dcverify exited 2"},
+		// Rigor is nil: the check that was asked for has nothing to run it.
+		"no dcverify": {bundle: &verify.EvidenceBundle{}, want: dcverify.ErrNoBinary.Error()},
+	} {
+		for _, method := range automatedMethods {
+			t.Run(name+"/"+string(method), func(t *testing.T) {
+				in := criterionInput(method, true, 0, "go test ./...")
+				in.EvidenceReport, in.EvidenceErr, in.Evidence = tc.report, tc.err, tc.bundle
+				gaps, meta := verify.Run(context.Background(), in)
+				unproven := gapsOfType(gaps, "acceptance_criteria_unproven")
+				if len(unproven) != 1 || !unproven[0].Blocking {
+					t.Fatalf("want one blocking acceptance_criteria_unproven, got %+v", gaps)
+				}
+				if got := strings.Join(unproven[0].Evidence, "\n"); !strings.Contains(got, tc.want) {
+					t.Errorf("evidence %q does not say %q", got, tc.want)
+				}
+				if len(gapsOfType(gaps, "coarse_acceptance_proof")) != 0 {
+					t.Errorf("the commands discharged the criterion: %+v", gaps)
+				}
+				if meta.VerificationMode != "coarse" {
+					t.Errorf("verification_mode = %q for an unproven criterion", meta.VerificationMode)
+				}
+			})
+		}
+	}
+}
+
+// The bundle, its contract and every expected value come from whoever runs
+// verify. A passing one must not discharge what the commands alone would not:
+// without it both of these runs block, and with it they still do.
+func TestAPassingBundleDoesNotStandInForTheCommands(t *testing.T) {
+	passing := func() *dcverify.EvidenceCheckResponse {
+		return evidenceReport(dcverify.EvidenceVerdictPassed,
+			evidenceCriterion("AC-1", dcverify.EvidenceVerdictPassed, "matched"))
+	}
+	for name, tc := range map[string]struct {
+		method   dc.VerificationMethod
+		commands []string
+		want     string
+	}{
+		"unit_test, only true":        {dc.VerifyUnitTest, []string{"true"}, "no attested test-runner command ran"},
+		"integration_test, only true": {dc.VerifyIntegrationTest, []string{"true"}, "no attested test-runner command ran"},
+		"unit_test, no commands":      {dc.VerifyUnitTest, nil, "no expected_tests or allowed_commands"},
+		"static_check, no commands":   {dc.VerifyStaticCheck, nil, "no expected_tests or allowed_commands"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			without := criterionInput(tc.method, true, 0, tc.commands...)
+			baseline, _ := verify.Run(context.Background(), without)
+			if status, _ := verify.StatusFromGaps(baseline, "enforce"); status != "blocked" {
+				t.Fatalf("without a bundle status=%s, want blocked: %+v", status, baseline)
+			}
+
+			in := criterionInput(tc.method, true, 0, tc.commands...)
+			in.EvidenceReport = passing()
+			gaps, meta := verify.Run(context.Background(), in)
+			if status, passed := verify.StatusFromGaps(gaps, meta.GateMode); status != "blocked" || passed {
+				t.Fatalf("a passing bundle gave status=%s passed=%v: %+v", status, passed, gaps)
+			}
+			unproven := gapsOfType(gaps, "acceptance_criteria_unproven")
+			if len(unproven) != 1 || !unproven[0].Blocking {
+				t.Fatalf("want one blocking acceptance_criteria_unproven, got %+v", gaps)
+			}
+			if got := strings.Join(unproven[0].Evidence, "\n"); !strings.Contains(got, tc.want) {
+				t.Errorf("evidence %q does not say %q", got, tc.want)
+			}
+			if meta.VerificationMode != "coarse" {
+				t.Errorf("verification_mode = %q for an unproven criterion", meta.VerificationMode)
+			}
+		})
+	}
+}
+
+// A bundle the task has no criterion for proves nothing. The run says so
+// rather than reading as one the bundle backed.
+func TestABundleNothingConsumesDegradesTheRun(t *testing.T) {
+	for name, claimed := range map[string][]string{"no criteria": nil, "only manual": {"AC-1"}} {
+		t.Run(name, func(t *testing.T) {
+			in := criterionInput(dc.VerifyManual, false, 0, "go test ./...")
+			in.Task.AcceptanceCriterionIDs = claimed
+			in.EvidenceErr = errors.New("dcverify exited 2")
+			_, meta := verify.Run(context.Background(), in)
+			found := false
+			for _, r := range meta.DegradedReasons {
+				if strings.Contains(r, "an evidence bundle was supplied") && strings.Contains(r, "dcverify exited 2") {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("degraded reasons do not name the unused bundle: %q", meta.DegradedReasons)
+			}
+
+			in = criterionInput(dc.VerifyManual, false, 0, "go test ./...")
+			in.Task.AcceptanceCriterionIDs = claimed
+			_, meta = verify.Run(context.Background(), in)
+			for _, r := range meta.DegradedReasons {
+				if strings.Contains(r, "evidence bundle") {
+					t.Errorf("a run without a bundle names one: %q", r)
+				}
+			}
+		})
+	}
+}
+
+func TestABundleDoesNotHideAFailingCommand(t *testing.T) {
+	in := criterionInput(dc.VerifyUnitTest, true, 1, "go test ./...")
+	in.EvidenceReport = evidenceReport(dcverify.EvidenceVerdictPassed,
+		evidenceCriterion("AC-1", dcverify.EvidenceVerdictPassed, "matched"))
+	gaps, meta := verify.Run(context.Background(), in)
+	if status, _ := verify.StatusFromGaps(gaps, meta.GateMode); status != "blocked" {
+		t.Errorf("status = %s with a failing command: %+v", status, gaps)
+	}
+}
+
+// A bundle proves what a run observed. It is not a review, and it is not a
+// definition for a criterion no requirement has.
+func TestABundleProvesOnlyAutomatedDefinedCriteria(t *testing.T) {
+	report := evidenceReport(dcverify.EvidenceVerdictPassed,
+		evidenceCriterion("AC-1", dcverify.EvidenceVerdictPassed, "matched"),
+		evidenceCriterion("AC-9", dcverify.EvidenceVerdictPassed, "matched"))
+	for method, gapType := range map[dc.VerificationMethod]string{
+		dc.VerifyLLMReview: "llm_review_unproven",
+		dc.VerifyManual:    "unsupported_verification_method",
+	} {
+		in := criterionInput(method, true, 0, "go test ./...")
+		in.EvidenceReport = report
+		gaps, meta := verify.Run(context.Background(), in)
+		if got := gapsOfType(gaps, gapType); len(got) != 1 || !got[0].Blocking {
+			t.Errorf("%s: want one blocking %s, got %+v", method, gapType, gaps)
+		}
+		if meta.VerificationMode != "coarse" {
+			t.Errorf("%s: verification_mode = %q with nothing proved by the bundle", method, meta.VerificationMode)
+		}
+	}
+
+	in := criterionInput(dc.VerifyUnitTest, true, 0, "go test ./...")
+	in.Task.AcceptanceCriterionIDs = []string{"AC-1", "AC-9"}
+	in.EvidenceReport = report
+	gaps, meta := verify.Run(context.Background(), in)
+	unproven := gapsOfType(gaps, "acceptance_criteria_unproven")
+	if len(unproven) != 1 || *unproven[0].AcceptanceCriterionID != "AC-9" || !unproven[0].Blocking {
+		t.Fatalf("want one blocking gap for AC-9, got %+v", unproven)
+	}
+	if meta.VerificationMode != "coarse" {
+		t.Errorf("verification_mode = %q with AC-9 unproven", meta.VerificationMode)
+	}
+}
+
+func TestRunChecksTheBundleWithDCVerify(t *testing.T) {
+	// dcverify refuses a symlinked path, and macOS temp directories are one.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	contract := []byte(`{"schema_version":1,"id":"task-ac","criteria":[{"id":"AC-1","fact":"tests.unit","required":true,"predicate":{"op":"equals","value":"passed"}}]}`)
+	sum := sha256.Sum256(contract)
+	contractSHA, capabilitySHA := hex.EncodeToString(sum[:]), strings.Repeat("2", 64)
+	contractPath, bundlePath := filepath.Join(dir, "contract.json"), filepath.Join(dir, "bundle.json")
+	write := func(path string, body []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(contractPath, contract)
+	client := dcverify.New(testsupport.DCVerify(t), dir)
+
+	run := func(result, runID string) ([]verify.Gap, string) {
+		t.Helper()
+		write(bundlePath, []byte(`{"schema_version":1,"run_id":"run-1","session_id":"sess-1","epoch":1,"contract_sha256":"`+contractSHA+
+			`","capability_sha256":"`+capabilitySHA+`","outcome":{"id":"ok","kind":"success"},"journal_complete":true,"degraded":[],`+
+			`"actions":[{"id":"act-1","sequence":1,"disposition":"succeeded"}],`+
+			`"observations":[{"sequence":2,"run_id":"run-1","session_id":"sess-1","epoch":1,"after_action_id":"act-1","facts":{"tests.unit":"`+result+`"},"artifact_ids":[]}],`+
+			`"artifacts":[],"interventions":[],"human_actions":[],"recoveries":[],"locator_hits":[]}`))
+		in := criterionInput(dc.VerifyUnitTest, true, 0, "go test ./...")
+		in.Rigor = client
+		in.Evidence = &verify.EvidenceBundle{
+			ContractPath: contractPath, BundlePath: bundlePath, ArtifactsRoot: dir,
+			ExpectedContractSHA256: contractSHA, ExpectedCapabilitySHA256: capabilitySHA,
+			ExpectedRunID: runID, ExpectedSessionID: "sess-1", ExpectedEpoch: 1,
+		}
+		gaps, meta := verify.Run(context.Background(), in)
+		return gapsOfType(gaps, "acceptance_criteria_unproven"), meta.VerificationMode
+	}
+
+	if unproven, mode := run("passed", "run-1"); len(unproven) != 0 || mode != "evidence" {
+		t.Fatalf("mode=%s unproven=%+v", mode, unproven)
+	}
+	if unproven, mode := run("failed", "run-1"); len(unproven) != 1 || mode != "coarse" {
+		t.Errorf("a failed fact: mode=%s unproven=%+v", mode, unproven)
+	}
+	if unproven, mode := run("passed", "run-2"); len(unproven) != 1 || mode != "coarse" {
+		t.Errorf("a bundle from another run: mode=%s unproven=%+v", mode, unproven)
+	}
+}
+
+// Criterion ids repeat across tasks, so one task's bundle must not be applied
+// to every ready task. No ready task exits 1; this is refused before that read.
+func TestABundleWithoutATaskIsAUsageError(t *testing.T) {
+	code := verify.RunCLIWithOptions(context.Background(), t.TempDir(), emptyStore(t), "",
+		verify.GateState{Mode: "enforce"}, "", "", true, verify.VerifyOptions{Evidence: &verify.EvidenceBundle{}})
+	if code != 2 {
+		t.Errorf("exit %d, want 2", code)
 	}
 }

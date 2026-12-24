@@ -1,17 +1,24 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgateapp"
 )
 
 func TestBuildServerFailsClosedWithoutWebhookSecret(t *testing.T) {
@@ -313,4 +320,237 @@ func TestBuildServerRepoCacheConfigFailClosed(t *testing.T) {
 		t.Fatalf("expected valid repo-cache config to succeed, got %v", err)
 	}
 	defer srv.Shutdown(t.Context())
+}
+
+// TestBuildServerRefusesUnusableToolPaths covers tool paths that every checkout
+// would refuse: the operator must hear about them at startup, by flag name.
+func TestBuildServerRefusesUnusableToolPaths(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	})
+	root := t.TempDir()
+	keyPath := filepath.Join(root, "app.pem")
+	if err := os.WriteFile(keyPath, pemBytes, 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tool := filepath.Join(root, "bin", "tool")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	notExecutable := filepath.Join(root, "bin", "data")
+	if err := os.WriteFile(notExecutable, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+	t.Setenv("PATH", filepath.Dir(tool))
+	t.Setenv("DEVCOUNCIL_WEBHOOK_SECRET", "whsec_tool_paths")
+
+	for flagName, set := range map[string]func(*appConfig, string){
+		"--devmap-bin":   func(c *appConfig, p string) { c.devmapBin = p },
+		"--dcverify-bin": func(c *appConfig, p string) { c.dcverifyBin = p },
+		"--dcredact-bin": func(c *appConfig, p string) { c.dcredactBin = p },
+	} {
+		for _, tc := range []struct {
+			name, path, wantErr string
+		}{
+			{"relative", "./bin/tool", "refusing relative binary path"},
+			{"missing", filepath.Join(root, "missing"), "no such file"},
+			{"directory", filepath.Join(root, "bin"), "bin"},
+			{"not executable", notExecutable, "permission denied"},
+			{"bare name not on PATH", "no-such-tool", "not found"},
+			{"absolute", tool, ""},
+			{"bare name on PATH", "tool", ""},
+			{"unset", " ", ""},
+		} {
+			t.Run(flagName+" "+tc.name, func(t *testing.T) {
+				cfg := appConfig{appID: "999", privateKeyFile: keyPath}
+				set(&cfg, tc.path)
+				srv, err := buildServerFromEnv(cfg)
+				if srv != nil {
+					defer srv.Shutdown(t.Context())
+				}
+				if tc.wantErr == "" {
+					if err != nil {
+						t.Fatalf("usable path refused: %v", err)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), flagName) || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want one naming %s and %q", err, flagName, tc.wantErr)
+				}
+			})
+		}
+	}
+}
+
+// TestBuildServerWiresRelayNotifierOnFailingPRGate drives a pull_request
+// webhook through the server main builds. The clone URL is one the runner
+// refuses before it starts a process, so the gate fails without git, devmap or
+// a network beyond the two loopback servers.
+func TestBuildServerWiresRelayNotifierOnFailingPRGate(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	keyPath := filepath.Join(t.TempDir(), "app.pem")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	}), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+
+	const (
+		relaySecret   = "relay-hmac-test"
+		webhookSecret = "whsec-autofix-test"
+		headSHA       = "2222222222222222222222222222222222222222"
+	)
+
+	for _, tc := range []struct {
+		name       string
+		noRelayURL bool
+		appSecret  string
+		relayToken string
+		optIn      bool
+		wantPosts  int
+		wantRefuse bool
+	}{
+		{name: "relay URL and secret", appSecret: relaySecret, optIn: true, wantPosts: 1},
+		{name: "relay URL and fallback token", relayToken: relaySecret, optIn: true, wantPosts: 1},
+		{name: "configured relay without the opt-in", appSecret: relaySecret},
+		{name: "relay URL without a secret", optIn: true, wantRefuse: true},
+		{name: "secret without a relay URL", noRelayURL: true, appSecret: relaySecret, optIn: true, wantRefuse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu          sync.Mutex
+				intents     []prgateapp.AutoFixIntent
+				relayErrs   []string
+				conclusions = map[string]string{}
+			)
+			relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				defer mu.Unlock()
+				var intent prgateapp.AutoFixIntent
+				switch {
+				case r.Method != http.MethodPost || r.URL.Path != prgateapp.DefaultAutoFixNotifyPath:
+					relayErrs = append(relayErrs, "unexpected request "+r.Method+" "+r.URL.Path)
+				case !prgateapp.VerifyAppServiceSignature(relaySecret, r.Method, r.URL.Path,
+					r.Header.Get(prgateapp.HeaderAppTimestamp), body, r.Header.Get(prgateapp.HeaderAppSignature)):
+					relayErrs = append(relayErrs, "bad signature")
+				case json.Unmarshal(body, &intent) != nil:
+					relayErrs = append(relayErrs, "undecodable intent")
+				default:
+					intents = append(intents, intent)
+				}
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			defer relaySrv.Close()
+
+			ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/access_tokens"):
+					w.WriteHeader(http.StatusCreated)
+					_, _ = w.Write([]byte(`{"token":"test-installation-token"}`))
+				case strings.Contains(r.URL.Path, "/check-runs"):
+					var check prgateapp.CheckRunRequest
+					_ = json.NewDecoder(r.Body).Decode(&check)
+					if check.Conclusion != "" {
+						mu.Lock()
+						conclusions[check.Name] = check.Conclusion
+						mu.Unlock()
+					}
+					if r.Method == http.MethodPost {
+						w.WriteHeader(http.StatusCreated)
+					}
+					_, _ = w.Write([]byte(`{"id":101}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ghSrv.Close()
+
+			t.Setenv("DEVCOUNCIL_WEBHOOK_SECRET", webhookSecret)
+			t.Setenv("GITPULSE_PR_GATE_APP_SECRET", tc.appSecret)
+			t.Setenv("DEVCOUNCIL_RELAY_TOKEN", tc.relayToken)
+			t.Setenv("DEVCOUNCIL_REPOCACHE_INGRESS_SECRET", "")
+
+			cfg := appConfig{appID: "999", privateKeyFile: keyPath, githubAPIBase: ghSrv.URL, relayURL: relaySrv.URL, enableAutoFixIntents: tc.optIn}
+			if tc.noRelayURL {
+				cfg.relayURL = ""
+			}
+			srv, err := buildServerFromEnv(cfg)
+			if tc.wantRefuse {
+				if err == nil || !strings.Contains(err.Error(), "--enable-autofix-intents requires") {
+					t.Fatalf("buildServerFromEnv error = %v, want a refusal of the unusable opt-in", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("buildServerFromEnv: %v", err)
+			}
+			defer srv.Shutdown(context.Background())
+
+			body, err := json.Marshal(prgateapp.PullRequestEvent{
+				Action: "opened",
+				Number: 12,
+				PullRequest: prgateapp.PullRequestBody{
+					Number: 12,
+					State:  "open",
+					Base:   prgateapp.GitCommitRef{SHA: "1111111111111111111111111111111111111111", Ref: "main"},
+					Head:   prgateapp.GitCommitRef{SHA: headSHA, Ref: "fix"},
+				},
+				Repository: prgateapp.RepositoryBody{
+					ID: 1, Name: "widget", FullName: "acme/widget", Visibility: "public",
+					CloneURL: "http://refused.invalid/acme/widget.git",
+					Owner:    prgateapp.AccountOwner{ID: 2, Login: "acme"},
+				},
+				Installation: prgateapp.InstallationRef{ID: 77},
+			})
+			if err != nil {
+				t.Fatalf("marshal event: %v", err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/webhooks/github", bytes.NewReader(body))
+			req.Header.Set("X-GitHub-Delivery", "delivery-autofix")
+			req.Header.Set("X-GitHub-Event", "pull_request")
+			req.Header.Set("X-Hub-Signature-256", prgateapp.ComputeWebhookSignature(webhookSecret, body))
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("webhook status = %d (%s), want 202", rec.Code, rec.Body.String())
+			}
+			waitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := srv.WaitIdle(waitCtx); err != nil {
+				t.Fatalf("WaitIdle: %v", err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if got := conclusions[prgateapp.CheckRunName]; got != "failure" {
+				t.Fatalf("PR Gate conclusion = %q, want failure so the intent path runs (all: %v)", got, conclusions)
+			}
+			if len(relayErrs) != 0 {
+				t.Fatalf("relay rejected the notification: %v", relayErrs)
+			}
+			if len(intents) != tc.wantPosts {
+				t.Fatalf("relay received %d auto-fix intent(s), want %d", len(intents), tc.wantPosts)
+			}
+			for _, in := range intents {
+				if in.Owner != "acme" || in.Repo != "widget" || in.PullNumber != 12 || in.HeadSHA != headSHA || in.Conclusion != "failure" {
+					t.Errorf("intent = %+v", in)
+				}
+			}
+		})
+	}
 }

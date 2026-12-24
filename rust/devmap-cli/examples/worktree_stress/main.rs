@@ -624,8 +624,12 @@ fn execute(
             }
             bail!(
                 "worktree {i} did not converge after round {cycle} within 120 s; last poll: \
-                 {last}; daemon log tail:\n{}",
-                log_tail(&daemon_logs[i], 8192)
+                 {last}; files now: {}; index history:\n{}\ndaemon log tail:\n{}\n\
+                 watcher events tail:\n{}",
+                agent_files(&roots[i]),
+                index_history(&dbs[i]),
+                log_tail(&daemon_logs[i], 8192),
+                log_tail(&events_log(&daemon_logs[i]), 65536)
             )
         })?;
 
@@ -785,6 +789,60 @@ fn ready_one(
 /// reported as empty.
 /// The last `bytes` of a daemon's log, for a failure report; a log that
 /// cannot be read says so instead.
+/// Where a daemon writes its event timeline: every step of a change from the
+/// OS event to the drain, which tells an event that never came from one that
+/// was filtered or drained too early.
+fn events_log(log_path: &Path) -> PathBuf {
+    log_path.with_extension("events")
+}
+
+/// What the two editors' files hold on disk, to set against the index.
+fn agent_files(root: &Path) -> String {
+    (0..2)
+        .map(|agent| {
+            let name = format!("agent{agent}.py");
+            match fs::read_to_string(root.join(&name)) {
+                Ok(text) => format!("{name}={text:?}"),
+                Err(error) => format!("{name}: {error}"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What the index held for the files the editors touch, newest first: each row's
+/// generations, content hash and names. It tells a drain that kept a file's old
+/// state from one that took the file for deleted.
+fn index_history(db: &Path) -> String {
+    let rows = open_readonly(db).and_then(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT p.path, r.valid_from, r.valid_to, f.content_hash, \
+                    (SELECT group_concat(n.name) FROM payload_nodes n \
+                      WHERE n.payload_id = r.payload_id) \
+             FROM file_rows r \
+             JOIN paths p ON p.id = r.file_id \
+             JOIN file_payloads f ON f.payload_id = r.payload_id \
+             WHERE p.path GLOB 'agent*' OR p.path GLOB 'renamed*' OR p.path GLOB 'deleted*' \
+             ORDER BY r.valid_from DESC, p.path LIMIT 24",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(format!(
+                "{} from={} to={:?} hash={} names={:?}",
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    });
+    match rows {
+        Ok(rows) => rows.join("\n"),
+        Err(error) => format!("(the index could not be read: {error:#})"),
+    }
+}
+
 fn log_tail(log_path: &Path, bytes: u64) -> String {
     let tail = File::open(log_path).and_then(|mut log| {
         let len = log.metadata()?.len();
@@ -837,6 +895,7 @@ fn start_daemon(
     let mut cmd = Command::new(binary);
     cmd.arg("serve").arg(root).arg("--socket").arg(endpoint);
     configure(&mut cmd, env);
+    cmd.env("DEVMAP_DIAG_EVENTS", events_log(&log_path));
     cmd.stdin(Stdio::null()).stdout(log).stderr(log_err);
     Ok((cmd.spawn().context("serve")?, log_path))
 }

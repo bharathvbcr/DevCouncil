@@ -1576,6 +1576,93 @@ class AccuracyMetricsTest(unittest.TestCase):
                 parsed = ra.parse_peer_adapters(["local"])
             self.assertEqual([a.name for a, _ in parsed], ["codegraph", "graphify"])
 
+    def test_evaluate_experimental_verdicts_adopt_iterate_drop(self) -> None:
+        # Passes all pre-stated hypothesis thresholds -> ADOPT
+        passed = ra.evaluate_experimental_verdicts(
+            {
+                "devmap_suspects": {"hit_at_1": 0.60, "hit_at_5": 0.725, "mrr": 0.660, "median_wall_s": 0.130},
+                "devmap_suspects_exp": {"hit_at_1": 0.65, "hit_at_5": 0.925, "mrr": 0.740, "median_wall_s": 0.150},
+                "git_blame_recency": {"hit_at_5": 0.900},
+            },
+            suspects_rows=[
+                {"devmap_suspects_exp": {"unavailable": ["symptom_ambiguous"], "candidates": 3}},
+            ],
+        )
+        assert passed is not None
+        self.assertEqual(passed["devmap_suspects_exp"]["verdict"], "PASSED")
+        self.assertEqual(passed["devmap_suspects_exp"]["decision"], "ADOPT")
+        self.assertEqual(passed["devmap_suspects_exp"]["ambiguous_zero_candidate_refusals"], 0)
+
+        # Suspects ambiguous 0-candidate refusal -> REFUTED/ITERATE
+        refuted = ra.evaluate_experimental_verdicts(
+            {
+                "devmap_suspects": {"hit_at_5": 0.725},
+                "devmap_suspects_exp": {"hit_at_1": 0.60, "hit_at_5": 0.925, "mrr": 0.700, "median_wall_s": 0.15},
+                "git_blame_recency": {"hit_at_5": 0.900},
+            },
+            suspects_rows=[
+                {"devmap_suspects_exp": {"unavailable": ["symptom_ambiguous"], "candidates": 0}},
+            ],
+        )
+        assert refuted is not None
+        self.assertEqual(refuted["devmap_suspects_exp"]["verdict"], "REFUTED")
+        self.assertEqual(refuted["devmap_suspects_exp"]["ambiguous_zero_candidate_refusals"], 1)
+
+    def test_experimental_env_flag_forwarded_to_devmap_suspects(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        captured_envs: list[dict[str, str] | None] = []
+
+        def fake_run_cmd(_cmd, cwd=None, timeout=60.0, extra_env=None):
+            captured_envs.append(extra_env)
+            return subprocess.CompletedProcess(
+                args=["devmap"],
+                returncode=0,
+                stdout='{"resolution": "Available", "items": [], "suspects": [], "complete": true, "unavailable": []}',
+                stderr="",
+            )
+
+        with mock.patch.object(ra, "run_cmd", side_effect=fake_run_cmd):
+            ra.run_devmap_suspects(
+                Path("devmap"),
+                Path("db"),
+                Path("wt"),
+                "foo",
+                "a.py",
+                "abc123",
+                extra_env={"DEVMAP_EXP_SUSPECTS_FUSION": "1"},
+            )
+
+        self.assertEqual(
+            captured_envs,
+            [
+                {"DEVMAP_EXP_SUSPECTS_FUSION": "1"},
+            ],
+        )
+
+    def test_skipped_lsp_arm_is_reported_as_not_run(self) -> None:
+        run = Path(ra.__file__).resolve().parents[1] / "results/accuracy/20261222-exp-receiver-suspects-fusion"
+        rows = [
+            row
+            for row in map(json.loads, (run / "measurements.jsonl").read_text().splitlines())
+            if "lsp" in row
+        ]
+        summary = json.loads((run / "summary.json").read_text())
+        self.assertEqual(ra.aggregate_blast_arm(rows, "lsp"), summary["blast_radius"]["overall"]["lsp"])
+
+        report = ra.render_report(summary)
+        self.assertEqual(report.strip(), (run / "REPORT.md").read_text().strip())
+        lsp_line = next(line for line in report.splitlines() if line.startswith("| LSP"))
+        self.assertIn("not run", lsp_line)
+        self.assertNotIn("%", lsp_line)
+        self.assertNotIn("(0%)", report)
+
+        # A run that did query a server and found nothing still shows its zeros.
+        summary["blast_radius"]["overall"]["lsp"]["lsp_skipped_count"] = 0
+        lsp_line = next(line for line in ra.render_report(summary).splitlines() if line.startswith("| LSP"))
+        self.assertIn("0.0%", lsp_line)
+
 
 if __name__ == "__main__":
     unittest.main()

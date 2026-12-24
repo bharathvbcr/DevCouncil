@@ -33,7 +33,10 @@
 //! alike, and growth below the allowance. Over a 4x range a scan costing n^1.5
 //! reads 8x and passes; the first exponent that fails is about n^1.66.
 
-use dc_redact::{contains_secret, redact_secrets};
+use dc_redact::{
+    RedactionMode, contains_secret, contains_secret_with_mode, redact_secrets,
+    redact_secrets_with_mode,
+};
 use std::time::{Duration, Instant};
 
 /// How many times the large input is longer than the small one.
@@ -197,6 +200,52 @@ fn repeated_credential_assignments_scale_linearly() {
         assert!(
             is_linear(a, b),
             "{name}: {GROWTH}x the input cost more than {MAX_RATIO}x the time: {a:?} -> {b:?}"
+        );
+    }
+}
+
+fn scan_strict(line: &str) {
+    assert_eq!(
+        contains_secret_with_mode(line, RedactionMode::StrictEgress),
+        redact_secrets_with_mode(line, RedactionMode::StrictEgress) != line
+    );
+}
+
+/// The shapes only [`RedactionMode::StrictEgress`] reads further than the
+/// default profile does: the marker check at every separator, a quote that
+/// never closes, and the whole-value header scanners.
+#[test]
+fn strict_egress_shapes_scale_linearly() {
+    let shapes: [(&str, &str); 10] = [
+        ("password= bare", "password="),
+        ("password= unquoted run", "password=Ab12345678Ab12345678,"),
+        ("quoted", "password=\"Ab12345678\" "),
+        ("unclosed quote", "password=\" "),
+        ("marker", "password=… (10 chars) "),
+        ("authorization", "Authorization: Opaque Ab12345678 "),
+        ("authorization quoted", "Authorization: \"Ab12345678\" "),
+        ("cookie", "Cookie: a=b; "),
+        ("typed fields", "authorization:String,"),
+        ("escaped cookie", "\\nCookie: a=b\\"),
+    ];
+    for (name, unit) in shapes {
+        let (reps, cost) = calibrate(unit, &scan_strict);
+        let small = unit.repeat(reps);
+        let large = unit.repeat(GROWTH * reps);
+        let (min_runs, max_runs) = if cost >= HEAVY_SMALL_SCAN {
+            (HEAVY_RUNS, HEAVY_RUNS + 1)
+        } else {
+            (MIN_RUNS, MAX_RUNS)
+        };
+        let (a, b) = best_pair(&small, &large, min_runs, max_runs, &scan_strict);
+        eprintln!(
+            "strict {name}: {}B {a:?}  {}B {b:?} (linear is {GROWTH}, bound {MAX_RATIO})",
+            small.len(),
+            large.len(),
+        );
+        assert!(
+            is_linear(a, b),
+            "strict {name}: {a:?} -> {b:?} for {GROWTH}x the input"
         );
     }
 }

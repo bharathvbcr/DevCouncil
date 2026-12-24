@@ -1677,7 +1677,9 @@ impl Resolver {
     }
 }
 
-fn go_package_name_of(ext: &Extraction) -> Option<String> {
+/// The package a Go file declares: the extracted `package` clause, or the
+/// clause read from the retained source when the extraction predates it.
+pub fn go_package_name_of(ext: &Extraction) -> Option<String> {
     if let Some(pkg) = ext.go_package.as_deref().filter(|pkg| !pkg.is_empty()) {
         return Some(pkg.to_string());
     }
@@ -1705,7 +1707,7 @@ fn hits_import_binding(
 }
 
 mod contracts;
-pub use contracts::{contract_node_id, CONTRACT_NODE_PREFIX};
+pub use contracts::{contract_node_edges, contract_node_id, CONTRACT_NODE_PREFIX};
 
 mod value_types;
 

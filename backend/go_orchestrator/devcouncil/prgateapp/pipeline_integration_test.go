@@ -320,11 +320,7 @@ func TestServerProcessJobStage1ShortCircuitFailClosedAndSuppressesAutoFixIntent(
 		t.Fatalf("status = %d, want 202", rec.Code)
 	}
 
-	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := srv.WaitIdle(waitCtx); err != nil {
-		t.Fatalf("WaitIdle: %v", err)
-	}
+	waitIdle(t, srv)
 
 	completed := gh.allCompletedCheckRuns()
 	for _, name := range []string{CheckRunName, VerifyCheckRunName, DedupCheckRunName} {
@@ -446,13 +442,13 @@ exec sleep 30
 				if pid, convErr := strconv.Atoi(strings.TrimSpace(string(rawPID))); convErr == nil && pid > 0 {
 					deadline := time.Now().Add(2 * time.Second)
 					for time.Now().Before(deadline) {
-						if killErr := syscall.Kill(pid, 0); killErr != nil {
+						if killErr := signalProcess(pid, 0); killErr != nil {
 							break
 						}
 						time.Sleep(25 * time.Millisecond)
 					}
-					if killErr := syscall.Kill(pid, 0); killErr == nil {
-						_ = syscall.Kill(pid, syscall.SIGKILL)
+					if killErr := signalProcess(pid, 0); killErr == nil {
+						_ = signalProcess(pid, syscall.SIGKILL)
 						t.Fatalf("stalled %s child pid=%d survived timeout", tc.stallTarget, pid)
 					}
 				}

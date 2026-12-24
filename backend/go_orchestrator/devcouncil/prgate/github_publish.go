@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
@@ -23,6 +24,12 @@ const (
 	// DefaultStickyBotLogin is the GitHub Actions bot login required when
 	// matching an existing sticky PR comment.
 	DefaultStickyBotLogin = "github-actions[bot]"
+
+	// MaxPullRequestReviewBodyBytes caps the summary body of a pull request
+	// review, matching the hosted app's Check Run summary cap. The artifact the
+	// body comes from may be up to MaxReviewArtifactBytes, far more than GitHub
+	// takes in one post.
+	MaxPullRequestReviewBodyBytes = 60_000
 
 	maxGitHubResponseBytes = 4 << 20
 	maxPaginationPages     = 100
@@ -318,11 +325,25 @@ func containsReviewRedactionMarker(s string) bool {
 		strings.Contains(s, "… (")
 }
 
+// clampReviewBody cuts an oversized review body on a rune boundary and says so.
+func clampReviewBody(body string) string {
+	const marker = "\n\n_(truncated)_"
+	if len(body) <= MaxPullRequestReviewBodyBytes {
+		return body
+	}
+	cut := MaxPullRequestReviewBodyBytes - len(marker)
+	for cut > 0 && !utf8.RuneStart(body[cut]) {
+		cut--
+	}
+	return body[:cut] + marker
+}
+
 // ScrubPullRequestReviewRequest validates and scrubs a PullRequestReviewRequest
 // fail-closed via scrubber (falling back to built-in pure-Go redaction when
 // scrubber is nil). Any inline comment whose path mutates under redaction,
 // contains redaction markers, fails gitrev.CheckRepoPath, has line <= 0, or
-// scrubs to an empty body is dropped.
+// scrubs to an empty body is dropped. The scrubbed review body is cut to
+// MaxPullRequestReviewBodyBytes.
 func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewRequest, scrubber *redact.Scrubber) (PullRequestReviewRequest, error) {
 	if !gitrev.IsSHA40(req.CommitID) {
 		return PullRequestReviewRequest{}, fmt.Errorf("refusing to post pull request review without a valid 40-hex commit_id (got %q)", req.CommitID)
@@ -344,6 +365,8 @@ func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewReq
 		if err != nil {
 			return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review body: %w", err)
 		}
+		// After scrubbing, which can lengthen the text.
+		body = clampReviewBody(body)
 	}
 
 	var scrubbedComments []PullRequestReviewComment

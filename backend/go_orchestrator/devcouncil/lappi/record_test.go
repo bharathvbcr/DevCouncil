@@ -214,6 +214,16 @@ func TestTheWriterRefusesWhatTheContractRefuses(t *testing.T) {
 	if _, err := NewWriter("heldout/records", nil); err == nil {
 		t.Fatal("a relative root must be refused")
 	}
+	// Joined by hand: filepath.Join would resolve the `..` before it is seen.
+	sep := string(filepath.Separator)
+	for _, tail := range []string{"heldout" + sep + "..", "heldout" + sep + ".." + sep + "records", ".." + sep + "heldout"} {
+		if _, err := NewWriter(t.TempDir()+sep+tail, nil); err == nil {
+			t.Fatalf("a root ending in %q must be refused", tail)
+		}
+	}
+	if _, err := NewWriter(filepath.Join(t.TempDir(), "heldout", "a..b"), nil); err != nil {
+		t.Fatalf("a name with two dots in it is no way out: %v", err)
+	}
 }
 
 func TestRecordingStopsAtTheDayCap(t *testing.T) {

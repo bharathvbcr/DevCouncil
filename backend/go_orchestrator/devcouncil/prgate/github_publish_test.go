@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 )
@@ -396,4 +397,53 @@ func TestCreatePullRequestReview(t *testing.T) {
 			t.Fatal("HTTP server must not be called on validation or scrubber failure")
 		}
 	})
+}
+
+// postedReviewBody posts body through GitHubClient and returns what GitHub got.
+func postedReviewBody(t *testing.T, body string) string {
+	t.Helper()
+	var got PullRequestReviewRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		_, _ = w.Write([]byte(`{"id":1}`))
+	}))
+	defer srv.Close()
+	client := &GitHubClient{APIBase: srv.URL, Token: "ghs_review"}
+	if _, err := client.CreatePullRequestReview(context.Background(), "octo", "repo", 42, PullRequestReviewRequest{
+		CommitID: strings.Repeat("d", 40), Body: body,
+	}); err != nil {
+		t.Fatalf("CreatePullRequestReview: %v", err)
+	}
+	return got.Body
+}
+
+// TestPullRequestReviewBodyIsClampedAfterScrubbing puts a token across the cut:
+// clamping first would leave a fragment that no redaction rule matches. The two
+// paddings make sure one cut falls inside a two-byte rune.
+func TestPullRequestReviewBodyIsClampedAfterScrubbing(t *testing.T) {
+	ghpTok := "ghp_" + "1234567890abcdefghij1234567890abcdef"
+	for _, pad := range []int{MaxPullRequestReviewBodyBytes - 25, MaxPullRequestReviewBodyBytes - 26} {
+		body := strings.Repeat("a", pad) + " " + ghpTok + " " + strings.Repeat("\u00e9", 5000)
+		straddling := postedReviewBody(t, body)
+		if strings.Contains(straddling, "ghp_") {
+			t.Errorf("pad %d: a token fragment survived the cut: %q", pad, straddling[len(straddling)-60:])
+		}
+
+		body = strings.Repeat("a", pad-100) + strings.Repeat("\u00e9", 5000)
+		for name, got := range map[string]string{"token": straddling, "runes": postedReviewBody(t, body)} {
+			if len(got) > MaxPullRequestReviewBodyBytes || len(got) < MaxPullRequestReviewBodyBytes-1 {
+				t.Errorf("pad %d, %s: %d bytes, want the %d-byte cap filled", pad, name, len(got), MaxPullRequestReviewBodyBytes)
+			}
+			if !utf8.ValidString(got) || !strings.HasSuffix(got, "_(truncated)_") {
+				t.Errorf("pad %d, %s: bad ending %q", pad, name, got[len(got)-30:])
+			}
+		}
+	}
+
+	exact := strings.Repeat("a", MaxPullRequestReviewBodyBytes)
+	if got := postedReviewBody(t, exact); got != exact {
+		t.Errorf("a body of exactly the cap was changed to %d bytes", len(got))
+	}
 }

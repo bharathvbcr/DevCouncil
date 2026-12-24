@@ -124,14 +124,15 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                         })
                     })
                     .collect();
-                emit_json(
-                    cli,
-                    &serde_json::json!({
-                        "repos": repos,
-                        "registry_root": root,
-                        "root_confinement": workspace.root_confinement,
-                    }),
-                )?;
+                let mut payload = serde_json::json!({
+                    "repos": repos,
+                    "registry_root": root,
+                    "root_confinement": workspace.root_confinement,
+                });
+                if let Some(freshness) = workspace.source_freshness() {
+                    payload["source_freshness"] = serde_json::to_value(freshness)?;
+                }
+                emit_json(cli, &payload)?;
                 return Ok(());
             }
             if rows.is_empty() {
@@ -160,6 +161,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     ),
                 };
                 outln!("{:<16} {:<34} {}", row.repo, state, row.root);
+            }
+            if let Some(freshness) = workspace.source_freshness() {
+                outln!("source freshness not verified: {}", freshness.reason);
             }
             if workspace.root_confinement.confined {
                 outln!("roots confined: {}", workspace.root_confinement.reason);

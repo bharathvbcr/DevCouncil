@@ -19,7 +19,6 @@
 //! - Dropping `PayloadStagingDb` (whether on success, error, or panic) closes
 //!   the connection and removes the temporary SQLite file.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -53,7 +52,6 @@ struct PreparedStagedFile {
     route_count: i64,
     clone_block_count: i64,
     is_secret_file: bool,
-    has_insertable_literals: bool,
     nodes: Vec<PreparedNode>,
     clone_blocks: Vec<PreparedCloneBlock>,
     literals: Vec<PreparedLiteral>,
@@ -163,7 +161,7 @@ fn prepare_staged_file(ord: usize, extraction: &Extraction) -> Result<PreparedSt
     let scanned_route_sites = extraction
         .source_code
         .as_deref()
-        .map(devmap_extract::route_sites::scan_source);
+        .map(|text| devmap_extract::route_sites::scan_file(&extraction.file_path, text));
     let route_sites_bytes = scanned_route_sites
         .as_ref()
         .map(|s| i64::try_from(s.source_bytes).unwrap_or(i64::MAX));
@@ -256,12 +254,15 @@ fn prepare_staged_file(ord: usize, extraction: &Extraction) -> Result<PreparedSt
         literals.push(PreparedLiteral {
             line: i64::from(lit.line),
             span_start: i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
-            value: lit.value.clone(),
+            value: if is_secret_file {
+                devmap_extract::secret::WITHHELD_LITERAL_VALUE.to_string()
+            } else {
+                lit.value.clone()
+            },
             qualified_name: lit.enclosing_qualified_name.clone(),
             symbol_name: lit.enclosing_name.clone(),
         });
     }
-    let has_insertable_literals = !literals.is_empty();
 
     let mut routes = Vec::with_capacity(extraction.routes.len());
     for (ord_in_file, route) in extraction.routes.iter().enumerate() {
@@ -318,7 +319,6 @@ fn prepare_staged_file(ord: usize, extraction: &Extraction) -> Result<PreparedSt
         route_count: extraction.routes.len() as i64,
         clone_block_count: extraction.clone_blocks.len() as i64,
         is_secret_file,
-        has_insertable_literals,
         nodes,
         clone_blocks,
         literals,
@@ -338,7 +338,6 @@ pub struct PayloadStagingDb {
     conn: Option<Connection>,
     next_ord: usize,
     clone_coverage: CloneCoverage,
-    any_insertable_literals: bool,
 }
 
 impl PayloadStagingDb {
@@ -380,8 +379,7 @@ impl PayloadStagingDb {
                  symbol_count INTEGER NOT NULL,
                  route_count INTEGER NOT NULL,
                  clone_block_count INTEGER NOT NULL,
-                 is_secret_file INTEGER NOT NULL,
-                 has_insertable_literals INTEGER NOT NULL
+                 is_secret_file INTEGER NOT NULL
              );
              CREATE TABLE staged_nodes (
                  ord INTEGER NOT NULL,
@@ -449,7 +447,6 @@ impl PayloadStagingDb {
             conn: Some(conn),
             next_ord: 0,
             clone_coverage: CloneCoverage::default(),
-            any_insertable_literals: false,
         })
     }
 
@@ -467,10 +464,6 @@ impl PayloadStagingDb {
 
     pub fn clone_coverage(&self) -> CloneCoverage {
         self.clone_coverage.clone()
-    }
-
-    pub fn has_insertable_literals(&self) -> bool {
-        self.any_insertable_literals
     }
 
     pub(crate) fn connection(&self) -> &Connection {
@@ -505,8 +498,8 @@ impl PayloadStagingDb {
                     (ord, file_path, content_hash, language, grammar_version, analyzer_version,
                      parse_outcome_json, engine_json, extraction_frame, entry_wiring_json,
                      payload_digest, route_sites_bytes, symbol_count, route_count,
-                     clone_block_count, is_secret_file, has_insertable_literals)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                     clone_block_count, is_secret_file)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             )?;
             let mut ins_node = tx.prepare_cached(
                 "INSERT INTO staged_nodes
@@ -541,7 +534,6 @@ impl PayloadStagingDb {
             for file in &prepared {
                 self.clone_coverage.signed_symbols += file.signed_symbols;
                 self.clone_coverage.unsigned_symbols += file.unsigned_symbols;
-                self.any_insertable_literals |= file.has_insertable_literals;
 
                 ins_payload.execute(params![
                     file.ord,
@@ -560,7 +552,6 @@ impl PayloadStagingDb {
                     file.route_count,
                     file.clone_block_count,
                     file.is_secret_file as i32,
-                    file.has_insertable_literals as i32,
                 ])?;
 
                 for node in &file.nodes {
@@ -682,29 +673,90 @@ impl PayloadStagingDb {
             .collect()
     }
 
-    /// Returns whether any staged file matching `!skip_paths.contains(path)`
-    /// has insertable literals.
-    pub(crate) fn has_insertable_literals_excluding(
-        &self,
-        skip_paths: &HashSet<String>,
-    ) -> Result<bool> {
-        if !self.any_insertable_literals {
-            return Ok(false);
+    /// Batch-resolve minimum call/reference `span.start_byte` offsets for
+    /// `(file_path, caller_symbol, callee_name)` tuples from staged extraction
+    /// frames so Stage 3 liveness can attach exact call-site byte offsets even
+    /// after [`Extraction::into_liveness_projection`] clears `calls`.
+    pub fn lookup_call_site_bytes_batch(&self, queries: &[(&str, &str, &str)]) -> Vec<Option<u32>> {
+        if queries.is_empty() {
+            return Vec::new();
         }
-        if skip_paths.is_empty() {
-            return Ok(true);
+        let mut by_file: std::collections::HashMap<&str, Vec<(usize, &str, &str)>> =
+            std::collections::HashMap::new();
+        for (idx, &(file_path, caller_symbol, callee_name)) in queries.iter().enumerate() {
+            by_file
+                .entry(file_path)
+                .or_default()
+                .push((idx, caller_symbol, callee_name));
         }
+
         let conn = self.connection();
-        let mut stmt = conn
-            .prepare("SELECT file_path FROM staged_payloads WHERE has_insertable_literals = 1")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let path: String = row.get(0)?;
-            if !skip_paths.contains(&path) {
-                return Ok(true);
+        let mut stmt = match conn.prepare_cached(
+            "SELECT extraction_frame FROM staged_payloads WHERE file_path = ?1 LIMIT 1",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return vec![None; queries.len()],
+        };
+        // `(query index, caller, callee)` for each call asked about in a file.
+        type FileQueries<'q> = Vec<(usize, &'q str, &'q str)>;
+        let mut raw_tasks: Vec<(&str, Vec<u8>, FileQueries<'_>)> =
+            Vec::with_capacity(by_file.len());
+        for (file_path, file_queries) in by_file {
+            let frame_opt: Option<Vec<u8>> = stmt
+                .query_row(params![file_path], |row| row.get::<_, Vec<u8>>(0))
+                .ok();
+            if let Some(frame) = frame_opt {
+                raw_tasks.push((file_path, frame, file_queries));
             }
         }
-        Ok(false)
+        drop(stmt);
+
+        let per_file: Vec<Vec<(usize, Option<u32>)>> = raw_tasks
+            .into_par_iter()
+            .map(|(file_path, frame, file_queries)| {
+                let Ok(json) = inflate_json_frame(&frame, file_path) else {
+                    return Vec::new();
+                };
+                let Ok(ext) = serde_json::from_str::<Extraction>(&json) else {
+                    return Vec::new();
+                };
+                file_queries
+                    .into_iter()
+                    .map(|(idx, caller_symbol, callee_name)| {
+                        let call_byte = ext
+                            .calls
+                            .iter()
+                            .filter(|c| {
+                                c.callee_name == callee_name
+                                    && c.caller_symbol.as_deref() == Some(caller_symbol)
+                            })
+                            .map(|c| c.span.start_byte)
+                            .min()
+                            .and_then(|b| u32::try_from(b).ok());
+                        let byte = call_byte.or_else(|| {
+                            ext.references
+                                .iter()
+                                .filter(|r| {
+                                    r.name == callee_name
+                                        && r.enclosing_symbol.as_deref() == Some(caller_symbol)
+                                })
+                                .map(|r| r.span.start_byte)
+                                .min()
+                                .and_then(|b| u32::try_from(b).ok())
+                        });
+                        (idx, byte)
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let mut results = vec![None; queries.len()];
+        for entries in per_file {
+            for (idx, byte) in entries {
+                results[idx] = byte;
+            }
+        }
+        results
     }
 }
 

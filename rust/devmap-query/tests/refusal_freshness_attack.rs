@@ -161,6 +161,15 @@ pub(crate) fn sweep(engine: &StoreQueryEngine) -> (Seen, Vec<String>) {
             engine.dependencies_at_rung(req(q, 3), Some(Rung::Deterministic), None)
         );
         resp!(format!("impact({q:?})"), engine.impact(req(q, 3)));
+        // Budgets that hide edges and that hold them all: both exits are answers.
+        for budget in [25, 2_000] {
+            let mut request = req(q, 3);
+            request.token_budget = budget;
+            resp!(
+                format!("impact_with_direct_accesses({q:?}, {budget})"),
+                engine.impact_with_direct_accesses(request)
+            );
+        }
         resp!(
             format!("impact_at_rung({q:?})"),
             engine.impact_at_rung(req(q, 3), Some(Rung::Deterministic), None)

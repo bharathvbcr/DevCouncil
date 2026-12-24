@@ -66,7 +66,8 @@ func scopeCmd(args []string, stdout io.Writer) (int, error) {
 		if u.Kind == "" {
 			return full("a blast limit could not be read (missing kind)")
 		}
-		unavailable = append(unavailable, devmap.BlastUnavailable{Kind: u.Kind, Raw: raw})
+		reason, found := devmap.DecodeBlastDetail(raw)
+		unavailable = append(unavailable, devmap.BlastUnavailable{Kind: u.Kind, Found: found, Reason: reason, Raw: raw})
 	}
 	unattributed := make([]devmap.BlastUnattributed, 0, len(plan.Blast.Unattributed))
 	for _, u := range plan.Blast.Unattributed {
@@ -90,7 +91,11 @@ func scopeCmd(args []string, stdout io.Writer) (int, error) {
 			// Benign: ownership is unused for selection and outside_every_symbol
 			// is widened to its owning crate/package.
 		case devmap.BlastSignalCapLimit:
-			return full("the blast stopped at its cap (" + sig.RawKind + "), so the selection is a lower bound")
+			limit := sig.RawKind
+			if why := devmap.BlastReasonText(sig.Reason); why != "" {
+				limit += ": " + why
+			}
+			return full("the blast stopped at its cap (" + limit + "), so the selection is a lower bound")
 		default:
 			return full(describeScopeBlastRejection(sig))
 		}

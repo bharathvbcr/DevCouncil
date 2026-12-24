@@ -14,7 +14,9 @@ import {
   formatPrimaryWithSpread,
   formatSpread,
   loadRunManifest,
+  renderComparisonSummaryBlock,
   renderNoiseGatedLatencyBlock,
+  renderReadmeSummaryBlock,
   renderScipAccuracyBlock,
   renderV022AbSummaryBlock,
   renderV022HeadlinesBlock,
@@ -173,6 +175,8 @@ describe("drift detection (--check)", () => {
         "benchmarks/results/accuracy/20261216-multirepo/summary.json",
         "benchmarks/results/accuracy/20261221-multirepo/REPORT.md",
         "benchmarks/results/accuracy/20261221-multirepo/summary.json",
+        "benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/REPORT.md",
+        "benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/summary.json",
       ]) {
         const dst = path.join(tmp, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -212,6 +216,20 @@ describe("drift detection (--check)", () => {
 });
 
 describe("gated SCIP accuracy and noise-gated latency blocks", () => {
+  it("keeps citing the gated six-tool run after a newer parity refresh", () => {
+    const runs = discoverRuns();
+    const refresh = structuredClone(runs.find((r) => r.run_id === "20261221-parity-refresh"));
+    refresh.run_id = refresh.session_id = "20991231-parity-refresh";
+    refresh.run_date = "2099-12-31";
+    const unfinished = structuredClone(refresh);
+    unfinished.metrics = unfinished.metrics.filter((m) => !(m.stage === "edit" && m.tool === "gitnexus"));
+    for (const newer of [refresh, unfinished]) {
+      for (const render of [renderReadmeSummaryBlock, renderComparisonSummaryBlock]) {
+        assert.equal(render([newer, ...runs]), render(runs));
+      }
+    }
+  });
+
   it("discovers committed gated accuracy and latency runs", () => {
     const gated = discoverGatedRuns(COMPETITION_DIR);
     const accuracy = gated.find((r) => r.mode === "accuracy");
@@ -396,6 +414,8 @@ describe("validateComparisonClaims", () => {
         "benchmarks/results/accuracy/20261216-multirepo/summary.json",
         "benchmarks/results/accuracy/20261221-multirepo/REPORT.md",
         "benchmarks/results/accuracy/20261221-multirepo/summary.json",
+        "benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/REPORT.md",
+        "benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/summary.json",
       ]) {
         const dst = path.join(tmp, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });

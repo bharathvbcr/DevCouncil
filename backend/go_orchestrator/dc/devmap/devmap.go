@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -499,6 +500,24 @@ func (n NeighborEntry) identified() bool { return n.Target != "" }
 
 type neighborsResult struct {
 	Neighbors []NeighborEntry `json:"neighbors"`
+}
+
+// annotations lifts each direction's note and partial-walk mark onto the whole
+// answer. They sit per entry on the wire, so without this Result.Clean reports a
+// partial walk as complete. Repeats are listed once.
+func (r neighborsResult) annotations() (string, string) {
+	var notes, incompletes []string
+	for _, entry := range r.Neighbors {
+		for _, direction := range []edgeResult{entry.Callers, entry.Callees} {
+			if direction.Note != "" && !slices.Contains(notes, direction.Note) {
+				notes = append(notes, direction.Note)
+			}
+			if direction.WalkIncomplete != "" && !slices.Contains(incompletes, direction.WalkIncomplete) {
+				incompletes = append(incompletes, direction.WalkIncomplete)
+			}
+		}
+	}
+	return strings.Join(notes, "; "), strings.Join(incompletes, "; ")
 }
 
 // Result wraps any answer with what the caller needs to judge it.

@@ -79,12 +79,29 @@ fn corpus_with(
     refused: &[&str],
     shape: impl FnOnce(&mut devmap_analyze::model::AnalysisSummary),
 ) -> Store {
+    let store = Store::open_in_memory().expect("in-memory store");
+    write_corpus(&store, refused, &[], shape);
+    store
+}
+
+/// Writes the corpus, plus `extra` files, into `store`.
+fn write_corpus(
+    store: &Store,
+    refused: &[&str],
+    extra: &[(&str, &str)],
+    shape: impl FnOnce(&mut devmap_analyze::model::AnalysisSummary),
+) {
     let mut extractions = vec![
         extract_file("src/lib.rs", HOST),
         extract_file("kernels/k.metal", KERNELS),
         extract_file("kernels/other.metal", OTHER_KERNELS),
         extract_file("src/other.rs", OTHER_RUST),
     ];
+    extractions.extend(
+        extra
+            .iter()
+            .map(|(path, source)| extract_file(path, source)),
+    );
     for extraction in &mut extractions {
         if refused.contains(&extraction.file_path.as_str()) {
             refuse(extraction);
@@ -99,7 +116,6 @@ fn corpus_with(
         DiscoveryInventory::default().coverage(),
     );
     shape(&mut analysis);
-    let store = Store::open_in_memory().expect("in-memory store");
     store
         .save_generation_with_opts(
             &extractions,
@@ -112,7 +128,6 @@ fn corpus_with(
             },
         )
         .expect("generation writes");
-    store
 }
 
 fn request(query: &str) -> Request<String> {
@@ -204,6 +219,48 @@ fn host_code_naming_a_kernel_keeps_the_clause_for_its_callees() {
         "helper writes no kernel name: {:?}",
         plain[0].callees.walk_incomplete
     );
+}
+
+/// The store answers "does this host write a kernel name" by scanning its
+/// literal sites, so it is asked only when a `.metal` hole could use the answer.
+/// The sites here are unreadable: a read of them fails the walk.
+#[test]
+fn literal_sites_are_not_read_when_no_metal_file_is_unread() {
+    // Its own directory: the store writes sidecars beside the database.
+    let dir = std::env::temp_dir().join(format!("devmap-literal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("devmap.sqlite");
+    let store = Store::open(&db).expect("store");
+    write_corpus(
+        &store,
+        // A second, clean Go file: a language with no read file at all leaves
+        // the analysis `Ok`.
+        &["src/gen.go"],
+        &[
+            (
+                "src/gen.go",
+                "package tools\n\nfunc Gen() int { return 1 }\n",
+            ),
+            ("src/ok.go", "package tools\n\nfunc Ok() int { return 2 }\n"),
+        ],
+        |_| {},
+    );
+    let changed = rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE literal_values SET text = CAST(text AS BLOB)", [])
+        .unwrap();
+    assert!(changed > 0, "the host writes a kernel name");
+    let engine = StoreQueryEngine::new(&store);
+    let neighbors = engine.neighbors(&["src/lib.rs::entry".to_string()], 20_000, 0.0, 3);
+    drop(engine);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+    let neighbors = neighbors.expect("no literal site is read");
+    assert!(neighbors[0].callees.shown > 0, "entry calls helper");
+    assert!(!carries_corpus_clause(
+        neighbors[0].callees.walk_incomplete.as_deref()
+    ));
 }
 
 /// The Rust walk the clean case above answers without the clause, asked of a

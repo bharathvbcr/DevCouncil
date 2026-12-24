@@ -20,6 +20,9 @@
 //!   stated rather than inherited from whatever the next layer happens to
 //!   enforce.
 
+#[path = "support/v45_shape.rs"]
+mod v45_shape;
+
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -691,6 +694,7 @@ fn the_extraction_cache_fallback_uses_an_index_rather_than_scanning() {
     fs::copy(&db_path, &legacy).unwrap();
     {
         let conn = rusqlite::Connection::open(&legacy).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
         conn.execute_batch("DROP INDEX IF EXISTS idx_generation_files_cache_identity")
             .unwrap();
         conn.execute("PRAGMA user_version = 12", []).unwrap();
@@ -2633,7 +2637,7 @@ fn busy_writer_pause() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.busy_timeout(Duration::from_millis(300)).unwrap();
     let t = Instant::now();
-    let r = conn.execute("DELETE FROM unresolved_rows", []);
+    let r = conn.execute("DELETE FROM ledger_rows", []);
     STARVE_LOG.with(|slot| *slot.borrow_mut() = vec![("raw_delete", t.elapsed(), step_outcome(r))]);
 }
 

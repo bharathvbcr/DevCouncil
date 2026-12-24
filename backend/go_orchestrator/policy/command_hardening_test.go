@@ -599,12 +599,34 @@ func TestStructuredGitPushAndResetSafety(t *testing.T) {
 		{"push_valued_opt_then_plus_refspec", `git push -o ci.skip origin +HEAD:main`, RuleCommandForcePush},
 		{"push_long_valued_opt_then_plus_refspec", `git push --push-option ci.skip origin +HEAD:main`, RuleCommandForcePush},
 		{"push_repo_opt_then_plus_refspec", `git push --repo origin +HEAD:main`, RuleCommandForcePush},
+		{"push_mirror", `git push --mirror`, RuleCommandForcePush},
+		{"push_mirror_after_remote", `git push origin --mirror`, RuleCommandForcePush},
+		{"push_mirror_quoted", `git push "--mirror" origin`, RuleCommandForcePush},
+		{"push_mirror_abbreviated", `git push --m origin`, RuleCommandForcePush},
+		{"push_mirror_dry_run", `git push --dry-run --mirror origin`, RuleCommandForcePush},
+		{"push_mirror_in_a_shell", `sh -c 'git push --mirror origin'`, RuleCommandForcePush},
+		{"push_mirror_in_a_subshell", `(git push --mirror)`, RuleCommandForcePush},
+		{"push_prune", `git push --prune origin 'refs/heads/*'`, RuleCommandForcePush},
+		{"push_all_prune", `git push --all --prune origin`, RuleCommandForcePush},
+		{"push_prune_abbreviated", `git push --pru origin 'refs/heads/*'`, RuleCommandForcePush},
 		{"push_quoted_clustered_uf", `git push -u'f' origin main`, RuleCommandForcePush},
 		{"push_redirect_then_uf", `git push 2>/dev/null -uf origin main`, RuleCommandForcePush},
 		{"reset_quiet_hard_master", `git reset --quiet --hard master`, RuleCommandProtectedReset},
 		{"reset_hard_refs_remotes_origin_main", `git reset --hard refs/remotes/origin/main`, RuleCommandProtectedReset},
 		{"reset_redirect_q_hard_refs_heads_main", `git reset 2>/dev/null -q --hard refs/heads/main`, RuleCommandProtectedReset},
 		{"reset_global_opt_q_hard_main", `git -C . reset -q --hard main`, RuleCommandProtectedReset},
+
+		// Force flags beside dry-run, behind a global option, or quoted whole.
+		{"push_clustered_fn", `git push -fn origin main`, RuleCommandForcePush},
+		{"push_global_opt_clustered_uf", `git --no-pager push -uf origin main`, RuleCommandForcePush},
+		{"push_wholly_quoted_clustered_uf", `git push "-uf" origin main`, RuleCommandForcePush},
+		{"push_dry_run_force_if_includes", `git push --dry-run --force-if-includes origin main`, RuleCommandForcePush},
+		{"push_dry_run_force_with_lease_empty_expect", `git push --dry-run --force-with-lease=main: origin main`, RuleCommandForcePush},
+
+		// Full ref names for protected branches.
+		{"reset_hard_refs_heads_master", `git reset --hard refs/heads/master`, RuleCommandProtectedReset},
+		{"reset_hard_refs_remotes_upstream_master", `git reset --hard refs/remotes/upstream/master`, RuleCommandProtectedReset},
+		{"reset_q_hard_dashdash_refs_heads_main", `git reset -q --hard -- refs/heads/main`, RuleCommandProtectedReset},
 	}
 
 	for _, tc := range denied {
@@ -637,11 +659,20 @@ func TestStructuredGitPushAndResetSafety(t *testing.T) {
 		{"push_dry_run_push_option_plus", `git push --dry-run --push-option +foo origin feat`},
 		{"push_dry_run_repo_plus", `git push --dry-run --repo +foo origin feat`},
 		{"push_dry_run_receive_pack_plus", `git push --dry-run --receive-pack +foo origin feat`},
+		{"push_dry_run_push_option_mirror", `git push --dry-run --push-option --mirror origin feat`},
+		{"push_dry_run_progress", `git push --dry-run --progress origin feat`},
+		{"push_dry_run_branch_called_mirror", `git push --dry-run origin mirror`},
+		{"fetch_prune", `git fetch --prune origin`},
 		{"push_dry_run_exec_plus", `git push --dry-run --exec +foo origin feat`},
 		{"reset_soft_main", `git reset --soft main`},
 		{"reset_hard_feature", `git reset --hard feature`},
 		{"reset_hard_feature_branch", `git reset --hard feature-branch`},
 		{"reset_hard_main_feature", `git reset --hard main-feature`},
+		{"push_dry_run_clustered_uv", `git push --dry-run -uv origin feat`},
+		{"push_dry_run_branch_with_inner_plus", `git push --dry-run origin feat+1`},
+		{"reset_hard_head_tilde", `git reset --hard HEAD~1`},
+		{"reset_q_hard_slash_branch", `git reset -q --hard feat/my-branch`},
+		{"reset_hard_dashdash_branch_ending_main", `git reset --hard -- feat/main`},
 	}
 
 	for _, tc := range allowed {

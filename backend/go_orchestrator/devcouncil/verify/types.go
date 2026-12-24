@@ -251,6 +251,29 @@ const VerifyEnvConfigInvalid = dc.VerifyEnvConfigInvalid
 // execution.* setting in .devcouncil/config.yaml.
 const VerificationConfigInvalid = dc.VerificationConfigInvalid
 
+// EvidenceBundle names one recorded evidence run and the independent facts it
+// must match. The expected values come from whoever admitted the contract,
+// never from the bundle itself; dcverify evidence-check compares the two.
+type EvidenceBundle struct {
+	ContractPath             string
+	BundlePath               string
+	ArtifactsRoot            string
+	ExpectedContractSHA256   string
+	ExpectedCapabilitySHA256 string
+	ExpectedRunID            string
+	ExpectedSessionID        string
+	ExpectedEpoch            uint64
+}
+
+// VerifyOptions carries the opt-in parts of a verify. The zero value is the
+// default run, the one VerifyTask and RunCLI make.
+type VerifyOptions struct {
+	// Evidence, when set, must prove each of the task's unit_test,
+	// integration_test and static_check criteria in addition to the
+	// verification commands discharging it. It never replaces the commands.
+	Evidence *EvidenceBundle
+}
+
 // Input is everything orchestration needs from the outside world.
 type Input struct {
 	Root       string
@@ -308,6 +331,16 @@ type Input struct {
 	// Left zero by a caller whose task claims none; a claimed llm_review
 	// criterion with zero evidence blocks, it is never discharged.
 	Reviews ReviewEvidence
+
+	// Evidence opts the run into per-criterion proof: Run has Rigor check the
+	// bundle, and each unit_test, integration_test and static_check criterion
+	// must pass on its own verdict in it as well as being discharged by the
+	// verification commands. Nil, the default, leaves them to the commands.
+	Evidence *EvidenceBundle
+	// EvidenceReport and EvidenceErr are that check already made. When either
+	// is set, Run uses it and does not call Rigor for one.
+	EvidenceReport *dcverify.EvidenceCheckResponse
+	EvidenceErr    error
 
 	// StubWaivers and StubSigners authorize inline `allow-stub` findings in
 	// enforce mode via out-of-band signed waivers (`.devcouncil/stub_waivers.json`

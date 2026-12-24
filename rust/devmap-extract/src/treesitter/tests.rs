@@ -2154,9 +2154,11 @@ fn parse_python_all_exports(source: &str) -> std::collections::BTreeSet<String> 
     parser
         .set_language(&language)
         .expect("python grammar must load");
-    let tree = parser
-        .parse(source, None)
-        .expect("python source must parse");
+    let tree = crate::syntax::Tree::new(
+        parser
+            .parse(source, None)
+            .expect("python source must parse"),
+    );
     python_all_exports(tree.root_node(), source)
 }
 
@@ -4354,7 +4356,7 @@ fn kotlin_root_outcome(lost: &crate::kotlinloss::LostScan) -> (usize, ParseOutco
     let (_, language) = grammar_for("kotlin").expect("kotlin grammar");
     let mut parser = Parser::new();
     parser.set_language(&language).expect("load grammar");
-    let tree = parser.parse(source, None).expect("tree");
+    let tree = crate::syntax::Tree::new(parser.parse(source, None).expect("tree"));
     (
         source.len(),
         parse_outcome_of(tree.root_node(), source, false, false, true, lost),
@@ -4854,6 +4856,29 @@ fn js_private_property_ident_is_js_ts_scoped_and_preserves_is_user_ident() {
         assert!(
             !js_private_property_ident("typescript", invalid),
             "expected {invalid:?} rejected by js_private_property_ident"
+        );
+    }
+}
+
+/// Every link of a dotted chain in a macro is a read whose receiver holds the
+/// links before it, so uncapped receivers grow with the square of the chain.
+#[test]
+fn macro_field_receivers_are_bounded() {
+    let chain = vec!["a"; 20_000].join(".");
+    // The second body is not an argument list, so the token scan reads it.
+    for body in [chain.clone(), format!("{{ \"k\": {chain} }}")] {
+        let source = format!("fn f() {{ m!({body}); }}\n");
+        let extraction = crate::extract_file("src/lib.rs", &source);
+        let receivers: Vec<&str> = extraction
+            .references
+            .iter()
+            .filter_map(|r| r.receiver_expr.as_deref())
+            .collect();
+        assert!(!receivers.is_empty());
+        assert!(
+            receivers.iter().all(|r| r.chars().count() <= 65),
+            "longest receiver: {:?}",
+            receivers.iter().map(|r| r.len()).max()
         );
     }
 }
