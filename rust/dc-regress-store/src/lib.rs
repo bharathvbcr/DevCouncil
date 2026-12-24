@@ -1128,10 +1128,6 @@ mod tests {
         }
     }
 
-    /// Regression test: `StoreGraph::impacted` must consume unsampled blast bands
-    /// so every caller past `BLAST_LAYER_NODE_SAMPLE = 50` (including paths
-    /// starting with `src/` and `zapcore/`) is returned with
-    /// `WalkCompleteness::Complete`.
     /// A graph over a plain store reads the files it is asked about, and each
     /// holds what a read of the whole generation puts in it.
     #[test]
@@ -1191,6 +1187,10 @@ mod tests {
         );
     }
 
+    /// Regression test: `StoreGraph::impacted` must consume unsampled blast bands
+    /// so every caller past `BLAST_LAYER_NODE_SAMPLE = 50` (including paths
+    /// starting with `src/` and `zapcore/`) is returned with
+    /// `WalkCompleteness::Complete`.
     #[test]
     fn impacted_returns_all_callers_past_50_per_band_with_complete_walk() {
         let seed = "core/hub.rs::hub";
