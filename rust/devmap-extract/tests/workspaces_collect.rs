@@ -256,3 +256,27 @@ fn a_member_manifest_read_past_an_ignore_rule_is_listed_with_its_identity() {
     assert_ne!(before[0].1, after[0].1, "the identity follows the bytes");
     assert_eq!(before, read(&first), "and is stable for the same bytes");
 }
+
+/// SvelteKit writes `.svelte-kit/tsconfig.json`, ignores it, and has the
+/// project's own config extend it.
+#[test]
+fn a_config_reached_through_extends_is_listed_with_its_identity() {
+    let read = |target: &str| {
+        let generated = format!(
+            r#"{{"compilerOptions":{{"baseUrl":"..","paths":{{"@lib/*":["{target}/*"]}}}}}}"#
+        );
+        let dir = tree(&[
+            ("tsconfig.json", r#"{"extends":"./gen/tsconfig.json"}"#),
+            ("gen/tsconfig.json", &generated),
+            (".gitignore", "gen\n"),
+        ]);
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        collect_project_manifests(dir.path())
+            .unwrap()
+            .unindexed_manifests
+    };
+    let (before, after) = (read("a"), read("b"));
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert_eq!(before[0].0, "gen/tsconfig.json");
+    assert_ne!(before, after, "the identity follows the bytes");
+}

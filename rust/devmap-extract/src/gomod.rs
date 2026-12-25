@@ -210,8 +210,9 @@ pub struct ProjectManifests {
     /// referenced local bundle scripts). Sorted and deduplicated.
     pub asset_bundles: Vec<AssetBundleMapping>,
     /// Each `package.json` read past an ignore rule (see
-    /// `read_ignored_members`), with the identity of the bytes read, sorted by
-    /// path.
+    /// `read_ignored_members`) and each TypeScript config reached only through
+    /// another's `extends` or `references`, with the identity of the bytes
+    /// read, sorted by path.
     ///
     /// Discovery never admits these, so no file hash covers them, and the
     /// package fingerprint holds a member's name and directory but not its
@@ -1283,7 +1284,7 @@ pub(crate) fn finalize_project_manifests(
     // looked there, so "names no package.json" would be a false gap; the
     // exclusion itself is already in the discovery report.
     let excluded = |dir: &str| policy.evaluate_dir(dir).is_some() && repo.root().join(dir).is_dir();
-    let ignored = read_ignored_members(
+    let mut ignored = read_ignored_members(
         repo,
         excluded,
         &mut package_manifests,
@@ -1320,6 +1321,13 @@ pub(crate) fn finalize_project_manifests(
     contracts.dedup();
     let ts = crate::tsconfig::build_ts_projects(repo, &ts_configs);
     examined.extend(ts.examined);
+    // Those the walk found are indexed files, whose hashes answer for them.
+    ignored.read.extend(
+        ts.read
+            .into_iter()
+            .filter(|(path, _)| ts_configs.binary_search(path).is_err()),
+    );
+    ignored.read.sort();
     refusals.extend(
         ts.unreadable
             .into_iter()

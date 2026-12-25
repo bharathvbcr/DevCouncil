@@ -5700,6 +5700,62 @@ fn an_edit_of_an_ignored_member_manifest_is_not_an_unchanged_tree() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A generated config a project's own `tsconfig.json` extends (SvelteKit's
+/// `.svelte-kit/tsconfig.json`) is as invisible to discovery, and its `paths`
+/// decide what an aliased import binds.
+#[test]
+fn an_edit_of_an_ignored_config_reached_through_extends_is_not_an_unchanged_tree() {
+    let generated = |target: &str| {
+        format!(
+            "{{\"compilerOptions\":{{\"baseUrl\":\"..\",\"paths\":{{\"@lib/*\":[\"{target}/*\"]}}}}}}"
+        )
+    };
+    let root = scratch("ignored-extends");
+    for dir in ["a", "b", "gen"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for dir in ["a", "b"] {
+        std::fs::write(
+            root.join(dir).join("m.ts"),
+            "export function f() { return 1; }\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(root.join(".gitignore"), "gen\n").unwrap();
+    std::fs::write(
+        root.join("tsconfig.json"),
+        "{\"extends\":\"./gen/tsconfig.json\"}",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("u.ts"),
+        "import { f } from '@lib/m';\nexport function go() { return f(); }\n",
+    )
+    .unwrap();
+    let init = Command::new("git")
+        .args(["init", "-q", "."])
+        .current_dir(&root)
+        .output()
+        .expect("git init");
+    assert!(init.status.success(), "git init failed");
+    for target in ["a", "b", "a"] {
+        std::fs::write(root.join("gen/tsconfig.json"), generated(target)).unwrap();
+        build(&root);
+        let bound = format!(">{target}/m.ts::f:");
+        let edges = graph(&root);
+        assert!(
+            edges
+                .iter()
+                .any(|row| row.starts_with("u.ts::go>") && row.contains(&bound)),
+            "the alias maps to `{target}`: {edges:?}"
+        );
+        assert_matches_cold(&root);
+        let settled = build_json(&root);
+        assert_eq!(settled["unchanged"].as_bool(), Some(true), "{settled}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// What is above an object shape moves where it is written and not what it
 /// holds, so only a changed shape, or a changed name of another file's import,
 /// indexes the corpus again.

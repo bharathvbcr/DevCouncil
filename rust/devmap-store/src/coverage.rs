@@ -458,7 +458,7 @@ pub fn excluded_by_policy_inventory(report: &DiscoveryReport) -> Vec<DiscoveryRe
         .collect()
 }
 
-/// One row per manifest the manifest pass read past an ignore rule, by path,
+/// One row per manifest or TypeScript config read past an ignore rule, by path,
 /// with the identity of the bytes it read as the reason.
 ///
 /// Discovery never admits such a file, so the generation's file hashes cannot
