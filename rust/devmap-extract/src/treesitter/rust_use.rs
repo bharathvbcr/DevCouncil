@@ -1392,6 +1392,13 @@ const RUST_DECLARING_KEYWORDS: &[&str] = &[
     "macro_rules",
 ];
 
+/// The reserved words that can stand before the operator `!`. A macro cannot
+/// have a reserved word for its name.
+const RUST_KEYWORDS_BEFORE_A_NOT: &[&str] = &[
+    "as", "async", "await", "box", "break", "const", "do", "dyn", "else", "false", "if", "in",
+    "loop", "match", "move", "mut", "ref", "return", "true", "unsafe", "where", "while", "yield",
+];
+
 /// Whether the tokens under `root` (a `macro_rules!` definition, or the token
 /// tree of an invocation) hold nothing that can declare a name: `Some` with the
 /// macros invoked among them when no token is one of
@@ -1414,13 +1421,13 @@ fn rust_tokens_declare_nothing(root: Node, source: &str) -> Option<Vec<String>> 
             return None;
         }
         let kind = node.kind();
+        // `name ! /* why */ ( .. )` is an invocation too.
+        if matches!(kind, "line_comment" | "block_comment") {
+            continue;
+        }
         if matches!(
             kind,
-            "string_literal"
-                | "raw_string_literal"
-                | "char_literal"
-                | "line_comment"
-                | "block_comment"
+            "string_literal" | "raw_string_literal" | "char_literal"
         ) {
             pending_bang = None;
             previous = [previous[1], Some((kind, ""))];
@@ -1458,7 +1465,12 @@ fn rust_tokens_declare_nothing(root: Node, source: &str) -> Option<Vec<String>> 
                 if prev_kind == "metavariable" {
                     return None;
                 }
-                if prev_kind == "identifier" {
+                // Any other word names a macro. The grammar has kinds of
+                // their own for some words a macro may be called (`str`, `u8`,
+                // `gen`, `default`), so the kind alone does not say.
+                if prev_text.starts_with(|c: char| c == '_' || c.is_alphabetic())
+                    && !RUST_KEYWORDS_BEFORE_A_NOT.contains(&prev_text)
+                {
                     // A path (`a::b!`, `$crate::b!`) names a macro this reader
                     // cannot place.
                     if previous[0].is_some_and(|(_, before)| before.ends_with("::")) {

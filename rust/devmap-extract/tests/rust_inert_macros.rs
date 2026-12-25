@@ -95,6 +95,36 @@ fn every_definition_of_a_name_in_the_file_must_be_inert() {
     );
 }
 
+/// The grammar gives some words a kind of their own, and a comment may stand
+/// between any two tokens. The macro is invoked all the same.
+#[test]
+fn a_macro_is_seen_whatever_word_names_it_and_whatever_comment_splits_it() {
+    for (body, invoked) in [
+        ("gen!($n);", "gen"),
+        ("gen![$n];", "gen"),
+        ("default! { $n }", "default"),
+        ("str!($n);", "str"),
+        ("u8!($n);", "u8"),
+        ("r#make!($n);", "r#make"),
+        ("make! /* why */ ($n);", "make"),
+        ("make /* why */ !($n);", "make"),
+        ("make! // why\n ($n);", "make"),
+    ] {
+        assert_eq!(
+            inert(&format!(
+                "macro_rules! m {{ ($n:ident) => {{ {body} }}; }}\n"
+            )),
+            vec![("m".to_string(), vec![invoked.to_string()])],
+            "{body}"
+        );
+    }
+    assert!(inert("macro_rules! m { () => { dep:: /* why */ make!() }; }\n").is_empty());
+    assert_eq!(
+        inert("macro_rules! m { ($a:expr) => { if !($a) { return !($a); } while !($a) {} }; }\n"),
+        vec![("m".to_string(), Vec::new())]
+    );
+}
+
 #[test]
 fn an_invocation_says_whether_its_own_tokens_can_declare() {
     assert_eq!(
