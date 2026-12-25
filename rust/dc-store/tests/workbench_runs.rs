@@ -1051,9 +1051,9 @@ fn preparation_limits_and_pagination_preserve_counts_without_copying_source_bodi
 }
 
 #[test]
-fn grok_and_antigravity_are_supported_terminal_providers() {
+fn grok_antigravity_and_manvi_are_supported_providers() {
     let (store, _) = fixture();
-    for provider in ["grok", "agy"] {
+    for provider in ["grok", "agy", "manvi"] {
         let input = PREPARE
             .replace(r#""id":"run""#, &format!(r#""id":"run-{provider}""#))
             .replace(
