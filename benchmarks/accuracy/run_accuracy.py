@@ -739,6 +739,28 @@ def extract_peer_caller_files(stdout: str, worktree: Path, def_file: str) -> lis
     return sorted(f for f in candidates if f != def_file)
 
 
+def _maps_impact(adapter: PeerBlastAdapter) -> bool:
+    return type(adapter.plugin).impact_files is not PeerAdapterPlugin.impact_files
+
+
+def run_peer_lifecycle(
+    adapter: PeerBlastAdapter, binary: Path, worktree: Path, state_dir: Path, project_name: str, phase: str
+) -> None:
+    """Start or stop the resident daemon a peer documents for CLI use."""
+    ctx = PeerContext(binary=str(binary), root=worktree, state=state_dir, project=project_name)
+    for spec in getattr(adapter.plugin, f"{phase}_commands")(ctx):
+        try:
+            run_cmd(spec.argv, cwd=worktree, timeout=60.0, extra_env=adapter.env_overrides(state_dir))
+        except subprocess.TimeoutExpired:
+            pass
+    ready = adapter.plugin.ready_command(ctx) if phase == "start" else None
+    deadline = time.monotonic() + 60
+    while ready is not None and time.monotonic() < deadline:
+        if run_cmd(ready.argv, cwd=worktree, extra_env=adapter.env_overrides(state_dir)).returncode == 0:
+            break
+        time.sleep(0.5)
+
+
 def run_peer_blast_adapter(
     adapter: PeerBlastAdapter,
     binary: Path,
@@ -807,7 +829,15 @@ def run_peer_blast_adapter(
             "files": [],
             "wall_s": wall,
         }
-    files = extract_peer_caller_files(proc.stdout, worktree, def_file)
+    try:
+        tracked = run_cmd(["git", "ls-files"], cwd=worktree).stdout.splitlines()
+        mapped = adapter.plugin.impact_files(json.loads(proc.stdout), tracked, worktree) if _maps_impact(adapter) else None
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        return {"ok": False, "error": f"unrecognized impact output: {exc!r}"[-300:], "files": [], "wall_s": wall}
+    if mapped is None:
+        files = extract_peer_caller_files(proc.stdout, worktree, def_file)
+    else:
+        files = sorted(f for f in mapped if f != def_file)
     return {
         "ok": True,
         "error": None,
@@ -1444,6 +1474,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lsp-timeout", type=float, default=12.0)
     parser.add_argument("--limit-blast", type=int, default=0)
     parser.add_argument("--limit-suspects", type=int, default=0)
+    parser.add_argument("--jobs", type=int, default=0,
+                        help="repositories to run at once (default: all); lower it when the host has few cores")
     parser.add_argument(
         "--repeats",
         type=int,
@@ -1663,6 +1695,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     build_ok = True
                     build_err: str | None = None
+                    run_peer_lifecycle(adapter, bin_path, wt, peer_state, peer_proj, "start")
                     if build_argv is not None:
                         try:
                             bp = run_cmd(
@@ -1693,6 +1726,7 @@ def main(argv: list[str] | None = None) -> int:
                             "files": [],
                             **compute_wall_stats([]),
                         }
+                    run_peer_lifecycle(adapter, bin_path, wt, peer_state, peer_proj, "stop")
                     p_repeat_metrics = [
                         {
                             **compute_prf(set(rep.get("files", [])), gt),
@@ -1930,7 +1964,7 @@ def main(argv: list[str] | None = None) -> int:
 
             return local_blast, local_susp, local_loads
 
-        with ThreadPoolExecutor(max_workers=max(1, len(repo_by_name))) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs or len(repo_by_name))) as pool:
             futures = [pool.submit(eval_repo, rname) for rname in sorted(repo_by_name)]
             for fut in futures:
                 lb, ls, ll = fut.result()

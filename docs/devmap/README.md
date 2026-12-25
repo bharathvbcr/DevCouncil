@@ -186,8 +186,7 @@ For the full per-tool breakdown, caveats, and methodology, see
 <!-- BEGIN GENERATED: devmap-readme-benchmarks -->
 **Short answer (separate dated sessions — do not mix numbers across sessions or corpora):**
 
-- **Latest gated six-tool session (2026-12-21, DevMap 0.2.5 vs CodeGraph, codebase-memory-mcp, GitNexus, Graphify, and Gortex, 6 counterbalanced rounds on `devcouncil_scripts`):** Under A/A noise-floor calibration (`mde_ms=87.2` ms) and quiescent host load gate (passed, 0 rejected), DevMap 0.2.5 led one-file edit median at **406.0 ms** vs CodeGraph (880.0 ms), Graphify (2,262.0 ms), codebase-memory-mcp (9,636.7 ms), and GitNexus (14953.0 ms; Gortex unverified without daemon), while Graphify (3.3 MiB) and CodeGraph (10.2 MiB) kept smaller stores than DevMap (18.0 MiB). On SCIP-verified caller accuracy (`devcouncil`), Graphify CLI led F1 (**0.688**, 16 unverified) ahead of DevMap CLI/MCP (**0.639**, 9 unverified) and CodeGraph CLI (**0.092**, 0 unverified), while `cbm`, `gitnexus`, and `gortex` were unverified. Sources: [REPORT.md](../../benchmarks/results/competition/20261221-sixtool/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261221-sixtool/summary.json) · [provenance.json](../../benchmarks/results/competition/20261221-sixtool/provenance.json) · [latency](../../benchmarks/results/competition/20261221-sixtool-latency/REPORT.md) · [accuracy](../../benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md).
-- **Latest Orbit session (2026-11-05, DevMap 0.2.5 schema 29 vs `orbit 0.163.0-38-g3d379c2`, 5 repositories, min of 5 interleaved reps):** Orbit beat DevMap 0.2.5 on **4/5 cold indexes** (1.7×–2.7× faster), **4/5 one-file edits** (1.3×–3.2× faster), **4/8 symbol queries** (median of 5), **5/5 store sizes** (3.4×–4.7× smaller), and **3/5 cold peak RSS** cells. DevMap 0.2.5 led **4/5 unchanged refreshes** (Orbit led `scholarlm` 0.17 s vs 0.34 s) and `scholarlm` cold index (7.39 s vs 10.70 s) and one-file edit (3.20 s vs 18.08 s). In the 2026-11-19 follow-up (4 repos), DevMap `main` retired **2.3×–9.9×** Orbit's instructions on one-file edits. Sources: [REPORT.md](../../benchmarks/results/competition/20261105-orbit/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261105-orbit/summary.json) · [provenance.json](../../benchmarks/results/competition/20261105-orbit/provenance.json).
+- **Latest Orbit session (2026-11-05, DevMap 0.2.5 schema 29 vs `orbit 0.163.0-38-g3d379c2`, 5 repositories, min of 5 interleaved reps):** Orbit beat DevMap 0.2.5 on **4/5 cold indexes** (1.7×–2.7× faster), **4/5 one-file edits** (1.3×–3.2× faster), **4/8 symbol queries** (median of 5), **5/5 store sizes** (3.4×–4.7× smaller), and **3/5 cold peak RSS** cells. DevMap 0.2.5 led **4/5 unchanged refreshes** (Orbit led `scholarlm` 0.17 s vs 0.34 s) and `scholarlm` cold index (7.39 s vs 10.70 s) and one-file edit (3.20 s vs 18.08 s). In the 2026-11-19 follow-up (4 repos), DevMap `290e355b` retired **2.3×–9.9×** Orbit's instructions on one-file edits. Sources: [REPORT.md](../../benchmarks/results/competition/20261105-orbit/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261105-orbit/summary.json) · [provenance.json](../../benchmarks/results/competition/20261105-orbit/provenance.json).
 
 ### Latest noise-gated six-tool latency
 
@@ -210,24 +209,9 @@ Session: `20261221-sixtool-latency` (2026-12-21, corpus: `devcouncil_scripts`, a
 
 ### Latest SCIP-verified caller accuracy
 
-Session: `20261221-sixtool-accuracy` (2026-12-21, corpus: `devcouncil`, measured: `devmap`, `codegraph`, `cbm`, `gitnexus`, `graphify`, `gortex`). Raw data: [REPORT.md](../../benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261221-sixtool-accuracy/summary.json) · [accuracy.json](../../benchmarks/results/competition/20261221-sixtool-accuracy/accuracy.json).
-
 | Tool | Transport | Direct P / R / F1 | Namesake P / R / F1 | Interface P / R / F1 | Unverified cells |
 |---|---|---|---|---|---:|
-| codebase-memory-mcp | CLI | — (26 unverified) | — (1 unverified) | — (1 unverified) | 27 |
-| codebase-memory-mcp | MCP | — (26 unverified) | — (1 unverified) | — (1 unverified) | 27 |
-| CodeGraph | CLI | 0.046 / 0.914 / 0.088 | 0.000 / 0.000 / 0.000 | 1.000 / 1.000 / 1.000 | 0 |
-| CodeGraph | MCP | — (26 unverified) | — (1 unverified) | — (1 unverified) | 27 |
-| **DevMap** | CLI | 0.457 / 1.000 / 0.627 | — (1 unverified) | 0.667 / 1.000 / 0.800 | 9 |
-| **DevMap** | MCP | 0.457 / 1.000 / 0.627 | — (1 unverified) | 0.667 / 1.000 / 0.800 | 9 |
-| GitNexus | CLI | — (26 unverified) | — (1 unverified) | — (1 unverified) | 27 |
-| GitNexus | MCP | not supported | not supported | not supported | 0 |
-| Gortex | CLI | — (26 unverified) | — (1 unverified) | — (1 unverified) | 27 |
-| Gortex | MCP | not supported | not supported | not supported | 0 |
-| Graphify | CLI | 0.500 / 0.900 / 0.643 | — (1 unverified) | 1.000 / 1.000 / 1.000 | 16 |
-| Graphify | MCP | not supported | not supported | not supported | 0 |
-
-*Skipped peers (not installed on host):* `serena`, `aider`, `scip`, `codeql`, `semgrep`.
+| — | — | No SCIP accuracy run committed yet | — | — | 0 |
 
 ### Latest Orbit session: DevMap 0.2.5 vs Orbit (2026-11-05)
 
@@ -283,9 +267,9 @@ Session: `20261105-orbit` (2026-11-05, Apple M5 Pro (Mac17,8), 18 cores, 64 GB, 
 
 ### One-file edit instruction retirement (2026-11-19)
 
-Session: `20261119-orbit` (2026-11-19, Apple M5 Pro 18 cores 64 GB macOS 27.2 (shared; load1 20-81 during run)). Wall times in this session were load-skewed (load1 20–81) and are not comparable to `20261105-orbit`; retired instruction counts are load-independent. DevMap `main` retired **2.3×–9.9×** Orbit's instructions on one-file edits across the 4 tested repos. Raw data: [REPORT.md](../../benchmarks/results/competition/20261119-orbit/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261119-orbit/summary.json) · [provenance.json](../../benchmarks/results/competition/20261119-orbit/provenance.json).
+Session: `20261119-orbit` (2026-11-19, Apple M5 Pro 18 cores 64 GB macOS 27.2 (shared; load1 20-81 during run)). Wall times in this session were load-skewed (load1 20–81) and are not comparable to `20261105-orbit`; retired instruction counts are load-independent. DevMap `290e355b` retired **2.3×–9.9×** Orbit's instructions on one-file edits across the 4 tested repos. Raw data: [REPORT.md](../../benchmarks/results/competition/20261119-orbit/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261119-orbit/summary.json) · [provenance.json](../../benchmarks/results/competition/20261119-orbit/provenance.json).
 
-| Repo | DevMap `main` (min / med / max) | DevMap schema 29 (min / med / max) | Orbit (min / med / max) | `main` / Orbit | s29 / Orbit |
+| Repo | DevMap `290e355b` (min / med / max) | DevMap schema 29 (min / med / max) | Orbit (min / med / max) | `290e355b` / Orbit | s29 / Orbit |
 |---|---:|---:|---:|---:|---:|
 | DevPrism | 7.75 / 7.81 / 7.89 B | 10.96 / 11.07 / 11.12 B | 2.57 / 2.76 / 2.97 B | **3.0×** | 4.3× |
 | DevCouncil | 29.00 / 30.07 / 30.46 B | 45.63 / 47.08 / 47.38 B | 5.37 / 5.53 / 5.85 B | **5.4×** | 8.5× |
@@ -299,8 +283,9 @@ Session: `20261119-orbit` (2026-11-19, Apple M5 Pro 18 cores 64 GB macOS 27.2 (s
 **Historical v0.2.2 headlines (`20260914-v0.2.2`, 2026-09-14):** In the controlled same-session v0.2.1 → v0.2.2 A/B, cold indexing was **1.14–1.40× faster**, `scholarlm`'s one-file edit **1.37× faster**, and the store was **16–19% smaller** for an **identical** extracted graph on all 4 corpora — while **query latency and caller accuracy were unchanged** (every query A/B cell fell within measurement spread, showing that apparent cross-report query speedups came from campaign conditions). Against those gains sit one measured regression (`DevPrism`'s unchanged refresh (+12.5%, ~5 ms)) and two areas where DevMap did not lead: Graphify used less cold peak RSS on `scholarlm` (1458 MiB vs 1725 MiB), and CodeGraph won one-file edits on **4/4 corpora**. Sources: [REPORT.md](../../benchmarks/results/competition/20260914-v0.2.2/REPORT.md) · [summary.json](../../benchmarks/results/competition/20260914-v0.2.2/summary.json) · [comparison.json](../../benchmarks/results/competition/20260914-v0.2.2/comparison.json) · [ab-measurements.jsonl](../../benchmarks/results/competition/20260914-v0.2.2/ab-measurements.jsonl) · [query-ab.jsonl](../../benchmarks/results/competition/20260914-v0.2.2/query-ab.jsonl).
 <!-- END GENERATED: devmap-readme-v022-ab -->
 
-**Competitors:** CBM also returned all five inspected caller pairs. Graphify
-had the smallest measured store. Gortex returned four pairs by default and
+**Competitors:** In the September 2026 runs (DevMap 0.2.1–0.2.2, five
+hand-inspected caller pairs), CBM also returned all five pairs. Graphify had
+the smallest measured store. Gortex returned four pairs by default and
 five with explicit lower-confidence inclusion; exact-ID lookups proved
 deletion after capped fuzzy searches were inconclusive. GitNexus again kept
 a deleted probe across two ordinary refreshes; a forced rebuild cleared it.
@@ -903,7 +888,10 @@ devmap serve .    # index over IPC, watching the tree for changes
 devmap mcp        # speak MCP on stdin/stdout, for an agent host
 ```
 
-`devmap mcp` publishes twenty-four read-only tools: `devmap_status`, `devmap_search`,
+`devmap mcp` has 39 read-only tools in its catalog. It serves the 11-tool core
+set by default and all 39 with `--tools all`; the
+[CLI reference](../cli-reference.md#complete-devmap-mcp-tool-reference) lists
+every one. They include `devmap_status`, `devmap_search`,
 `devmap_ask`, `devmap_ask_evidence`, `devmap_dependencies`, `devmap_impact`,
 `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_skeleton`,
 `devmap_clones`, `devmap_preview`, `devmap_explore`, `devmap_literals`,

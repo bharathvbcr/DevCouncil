@@ -1,6 +1,6 @@
 {
   "schema_version": 4,
-  "updated_date": "2026-12-24",
+  "updated_date": "2026-12-25",
   "tools": [
     {
       "id": "devmap",
@@ -121,13 +121,9 @@
     {
       "tool_id": "devmap",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "verified",
-      "summary": "SCIP caller oracle (devcouncil): 0.469 P / 1.000 R / 0.639 F1 across CLI and MCP (9 unverified cells, 0 capped)",
-      "pinned_version": "0.2.5",
-      "verified_date": "2026-12-21",
-      "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "The 2026-12-21 figures are withdrawn: their truth manifest records no indexer digest and names indexer versions that were never released. Needs a run against a verified SCIP oracle"
     },
     {
       "tool_id": "devmap",
@@ -177,11 +173,11 @@
       "tool_id": "devmap",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "39 native MCP tools served via devmap mcp over stdio",
-      "pinned_version": "0.2.5",
-      "verified_date": "2026-12-21",
+      "summary": "39 native MCP tools in the read-only catalog, 11 of them in the core set; `devmap mcp` serves the core set by default and all 39 with `--tools all` ([flag source](https://github.com/bharathvbcr/DevCouncil/blob/fd3b27d139840fd33878d870a54e24cf9e1f2368/rust/devmap-cli/src/commands/mcp.rs))",
+      "pinned_version": "fd3b27d139840fd33878d870a54e24cf9e1f2368",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "docs/STACK.md"
+      "source_ref": "https://github.com/bharathvbcr/DevCouncil/blob/fd3b27d139840fd33878d870a54e24cf9e1f2368/docs/cli-reference.md"
     },
     {
       "tool_id": "devmap",
@@ -198,21 +194,21 @@
       "tool_id": "devmap",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Embeddable Rust crates (read-side store/query/analyze crates vendored by Waylode), standalone CLI binary, and stdio MCP server",
-      "pinned_version": "0.2.5",
-      "verified_date": "2026-12-21",
+      "summary": "Two documented host seams: link the read-only devmap-query Rust crate (path dependency), or invoke the devmap CLI and consume its JSON contract",
+      "pinned_version": "v0.2.3",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "docs/STACK.md"
+      "source_ref": "https://github.com/bharathvbcr/DevCouncil/blob/v0.2.3/docs/devmap/HOST_INTEGRATION.md"
     },
     {
       "tool_id": "sourcegraph-scip",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Compiler-backed SCIP indexers for TypeScript/JavaScript, Go, Rust (rust-analyzer), Python, Java/Scala/Kotlin, C/C++, Ruby, and C#",
-      "pinned_version": "v0.10.0",
-      "verified_date": "2026-12-18",
+      "summary": "Sourcegraph docs list generally available SCIP indexers for Go, TypeScript/JavaScript, C/C++/CUDA, Java/Kotlin/Scala, Rust (rust-analyzer), Python, Ruby, and C#/Visual Basic",
+      "pinned_version": "8.1",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/sourcegraph/scip/releases/tag/v0.10.0"
+      "source_ref": "https://8.1.sourcegraph.com/code-navigation/precise-code-navigation.md"
     },
     {
       "tool_id": "sourcegraph-scip",
@@ -253,41 +249,41 @@
       "tool_id": "sourcegraph-scip",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "Index format and CLI; no built-in MCP server (consumed by external tools or Sourcegraph)",
-      "pinned_version": "v0.10.0",
-      "verified_date": "2026-12-18",
+      "summary": "Sourcegraph (Enterprise plans) ships an MCP server; the 8.1 docs describe 16 tools, including `go_to_definition` and `find_references`",
+      "pinned_version": "8.1",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/sourcegraph/scip/releases/tag/v0.10.0"
+      "source_ref": "https://8.1.sourcegraph.com/api/mcp.md"
     },
     {
       "tool_id": "sourcegraph-scip",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Per-language SCIP indexer binaries (scip-go, scip-typescript, scip-python, rust-analyzer) plus language toolchains",
+      "summary": "Separate indexer per language (e.g. scip-typescript, scip-python, scip-java, scip-clang, rust-analyzer), plus an optional scip CLI available as a binary or built with Go",
       "pinned_version": "v0.10.0",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/sourcegraph/scip/releases/tag/v0.10.0"
+      "source_ref": "https://raw.githubusercontent.com/sourcegraph/scip/v0.10.0/README.md"
     },
     {
       "tool_id": "sourcegraph-scip",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Protobuf SCIP index schema with Go/Rust/TS bindings; indexers run as standalone CLIs rather than an in-process library",
+      "summary": "Protobuf index schema with rich Go and Rust bindings and generated TypeScript and Haskell bindings for reading or writing indexes; the README documents no in-process indexer API",
       "pinned_version": "v0.10.0",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/sourcegraph/scip/releases/tag/v0.10.0"
+      "source_ref": "https://raw.githubusercontent.com/sourcegraph/scip/v0.10.0/README.md"
     },
     {
       "tool_id": "github-codeql",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "C/C++, C#, Go, Java/Kotlin, JavaScript/TypeScript, Python, Ruby, Swift, and GitHub Actions",
+      "summary": "C/C++, C#, Go, Java/Kotlin, JavaScript/TypeScript, Python, Ruby, Rust, Swift (macOS only), and GitHub Actions workflows",
       "pinned_version": "v2.27.7",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/github/codeql-cli-binaries/releases/tag/v2.27.7"
+      "source_ref": "https://raw.githubusercontent.com/github/codeql/codeql-cli/v2.27.7/docs/codeql/reusables/supported-versions-compilers.rst"
     },
     {
       "tool_id": "github-codeql",
@@ -328,41 +324,41 @@
       "tool_id": "github-codeql",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "CLI and VS Code extension for database creation and QL queries; no built-in MCP server",
+      "summary": "Separate npm package, `codeql-development-mcp-server`, maintained by GitHub's CodeQL Expert Services team, wraps CodeQL CLI query, test and database commands as MCP tools; the CodeQL CLI is installed separately",
       "pinned_version": "v2.27.7",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/github/codeql-cli-binaries/releases/tag/v2.27.7"
+      "source_ref": "https://raw.githubusercontent.com/advanced-security/codeql-development-mcp-server/v2.27.7/README.md"
     },
     {
       "tool_id": "github-codeql",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Standalone CodeQL CLI bundle (JVM-based extractors and query packs) plus build toolchains for compiled languages",
+      "summary": "Compiled languages need a working build, and extraction has per-language needs (Node.js for TypeScript, Python 3 for Python, rustup and cargo for Rust, a JDK for Java, macOS for Swift)",
       "pinned_version": "v2.27.7",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/github/codeql-cli-binaries/releases/tag/v2.27.7"
+      "source_ref": "https://raw.githubusercontent.com/github/codeql/codeql-cli/v2.27.7/docs/codeql/codeql-overview/system-requirements.rst"
     },
     {
       "tool_id": "github-codeql",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Standalone CLI and VS Code extension only; no embeddable library API for third-party hosts",
-      "pinned_version": "v2.27.7",
-      "verified_date": "2026-12-20",
+      "summary": "Used through CLI commands; the CLI manual index, read at this github/docs commit, also lists `execute language-server` and `execute query-server`, and lists no library API",
+      "pinned_version": "4810584fb4e8cbac9a162cda0bdcad0b35de0dea",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/github/codeql-cli-binaries/releases/tag/v2.27.7"
+      "source_ref": "https://raw.githubusercontent.com/github/docs/4810584fb4e8cbac9a162cda0bdcad0b35de0dea/content/code-security/reference/code-scanning/codeql/codeql-cli-manual/index.md"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "30+ languages (including Go, Python, JS/TS, Java, Rust, C/C++, C#, Ruby, Swift) plus generic pattern mode",
+      "summary": "30+ languages (including Go, Python, JavaScript/TypeScript, Java, Rust, C/C++, C#, Ruby, Swift) plus a generic mode",
       "pinned_version": "v1.190.0",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/semgrep/semgrep/releases/tag/v1.190.0"
+      "source_ref": "https://raw.githubusercontent.com/semgrep/semgrep/v1.190.0/README.md"
     },
     {
       "tool_id": "semgrep",
@@ -403,41 +399,41 @@
       "tool_id": "semgrep",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "Official Semgrep MCP server for static analysis scanning, rule checks, and AST inspection",
+      "summary": "Built-in `semgrep mcp` server; source registers 9 tools (7 on local stdio), covering scans, custom rules, supply chain, findings, rule schema, languages and AST",
       "pinned_version": "v1.190.0",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/semgrep/semgrep/releases/tag/v1.190.0"
+      "source_ref": "https://raw.githubusercontent.com/semgrep/semgrep/v1.190.0/cli/src/semgrep/mcp/server.py"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Python CLI package (pip/Homebrew) wrapping native OCaml/Rust semgrep-core binary",
+      "summary": "Python CLI (pip or Homebrew, per the [README](https://github.com/semgrep/semgrep/blob/v1.190.0/README.md)) plus native OCaml semgrep-core engine",
       "pinned_version": "v1.190.0",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/semgrep/semgrep/releases/tag/v1.190.0"
+      "source_ref": "https://raw.githubusercontent.com/semgrep/semgrep/v1.190.0/AGENTS.md"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "CLI, Python package, and official MCP server; native OCaml/Rust engine is invoked via subprocess rather than embedded as a library",
+      "summary": "Integrate by wrapping the CLI: a source comment steers external users away from the internal Python scan function, which it says was part of an unofficial Python API",
       "pinned_version": "v1.190.0",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/semgrep/semgrep/releases/tag/v1.190.0"
+      "source_ref": "https://raw.githubusercontent.com/semgrep/semgrep/v1.190.0/cli/src/semgrep/run_scan.py"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Tree-sitter tag-based repo map covering Python, JS/TS, Go, Rust, Java, C/C++, C#, Ruby, and other tree-sitter languages",
-      "pinned_version": "v0.86.0",
-      "verified_date": "2026-12-18",
+      "summary": "Repo map marked supported for 39 language ids in the docs table, including Python, JavaScript, TypeScript, Go, Rust, Java, C, C++, C#, Ruby, PHP, Kotlin, Scala and Swift",
+      "pinned_version": "v0.86.2",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/Aider-AI/aider/releases/tag/v0.86.0"
+      "source_ref": "https://github.com/Aider-AI/aider/blob/v0.86.2/aider/website/docs/languages.md"
     },
     {
       "tool_id": "aider-repo-map",
@@ -478,41 +474,41 @@
       "tool_id": "aider-repo-map",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "Internal prompt-context builder inside Aider CLI; not exposed as a standalone MCP server",
-      "pinned_version": "v0.86.0",
-      "verified_date": "2026-12-18",
+      "summary": "Repo map is sent to the LLM as prompt context with each change request; the repo-map docs page describes no MCP server",
+      "pinned_version": "v0.86.2",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/Aider-AI/aider/releases/tag/v0.86.0"
+      "source_ref": "https://github.com/Aider-AI/aider/blob/v0.86.2/aider/website/docs/repomap.md"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Installed as part of the Python aider-chat package with tree-sitter and networkx dependencies",
-      "pinned_version": "v0.86.0",
-      "verified_date": "2026-12-18",
+      "summary": "Part of aider, a Python tool; aider's pinned requirements include networkx 3.4.2, tree-sitter and tree-sitter-language-pack 0.13.0; installed size not measured",
+      "pinned_version": "v0.86.2",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/Aider-AI/aider/releases/tag/v0.86.0"
+      "source_ref": "https://github.com/Aider-AI/aider/blob/v0.86.2/requirements.txt"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Python module (`aider.repomap`) embedded inside aider-chat; importable from Python but not packaged as a standalone library or MCP server",
-      "pinned_version": "v0.86.0",
-      "verified_date": "2026-12-20",
+      "summary": "Aider can be scripted from Python, but the docs call that API unsupported and subject to change; the repo map is the `RepoMap` class in [aider/repomap.py](https://github.com/Aider-AI/aider/blob/v0.86.2/aider/repomap.py)",
+      "pinned_version": "v0.86.2",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/Aider-AI/aider/releases/tag/v0.86.0"
+      "source_ref": "https://github.com/Aider-AI/aider/blob/v0.86.2/aider/website/docs/scripting.md"
     },
     {
       "tool_id": "serena",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Multi-language semantic code navigation backed by language servers (Python, TS/JS, Go, Rust, Java, C/C++, C#, Ruby, PHP, etc.)",
+      "summary": "Over 40 programming languages through language servers per the README, including Python, TypeScript, JavaScript, Go, Rust, Java, C/C++, C#, Ruby and PHP; optional JetBrains backend",
       "pinned_version": "v2.1.0",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/oraios/serena/releases/tag/v2.1.0"
+      "source_ref": "https://github.com/oraios/serena/blob/v2.1.0/README.md"
     },
     {
       "tool_id": "serena",
@@ -553,31 +549,31 @@
       "tool_id": "serena",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "MCP server exposing LSP-backed symbol lookup, reference search, and symbol-level editing tools",
+      "summary": "MCP server with tools for finding symbols and referencing symbols, and for symbol-level editing (replace body, insert before or after, rename)",
       "pinned_version": "v2.1.0",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/oraios/serena/releases/tag/v2.1.0"
+      "source_ref": "https://github.com/oraios/serena/blob/v2.1.0/README.md"
     },
     {
       "tool_id": "serena",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Python/uvx package that spawns per-language LSP servers on demand",
+      "summary": "Python package installed with uv (uv tool install -p 3.13 serena-agent); many language-server dependencies are installed on the fly, some languages need manual installs",
       "pinned_version": "v2.1.0",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/oraios/serena/releases/tag/v2.1.0"
+      "source_ref": "https://github.com/oraios/serena/blob/v2.1.0/docs/02-usage/010_installation.md"
     },
     {
       "tool_id": "serena",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Python MCP server and CLI wrapping external per-language LSP processes; embeddable via MCP or Python agent toolkit",
+      "summary": "Embeddable in Python without MCP through the reference Agno integration (`SerenaAgnoToolkit`); other agent frameworks need a tool adapter",
       "pinned_version": "v2.1.0",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/oraios/serena/releases/tag/v2.1.0"
+      "source_ref": "https://github.com/oraios/serena/blob/v2.1.0/docs/03-special-guides/custom_agent.md"
     },
     {
       "tool_id": "codegraph",
@@ -593,13 +589,9 @@
     {
       "tool_id": "codegraph",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "verified",
-      "summary": "SCIP caller oracle (devcouncil CLI): 0.049 P / 0.895 R / 0.092 F1 (0 unverified cells, 0 capped; MCP 27 unverified)",
-      "pinned_version": "1.6.7",
-      "verified_date": "2026-12-21",
-      "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "The 2026-12-21 figures are withdrawn: their truth manifest records no indexer digest and names indexer versions that were never released. Needs a run against a verified SCIP oracle"
     },
     {
       "tool_id": "codegraph",
@@ -645,31 +637,31 @@
       "tool_id": "codegraph",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "MCP stdio server (`codegraph serve --mcp`) exposing `codegraph_explore` by default; 7 additional tools (`node`, `search`, `callers`, `callees`, `impact`, `files`, `status`) opt-in via `CODEGRAPH_MCP_TOOLS`",
+      "summary": "MCP stdio server (`codegraph serve --mcp`) listing 1 tool by default (`codegraph_explore`); 7 more (`node`, `search`, `callers`, `callees`, `impact`, `files`, `status`) opt-in via `CODEGRAPH_MCP_TOOLS`",
       "pinned_version": "v1.6.0",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/colbymchenry/codegraph/releases/tag/v1.6.0"
+      "source_ref": "https://github.com/colbymchenry/codegraph/blob/v1.6.0/README.md"
     },
     {
       "tool_id": "codegraph",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Standalone release archive with bundled Node runtime (`codegraph-linux-x64.tar.gz`)",
+      "summary": "Self-contained bundle with a vendored Node runtime; no Node.js or build tools required; the [linux-x64 archive](https://github.com/colbymchenry/codegraph/releases/download/v1.6.7/codegraph-linux-x64.tar.gz) is 65.2 MB (measured by HTTP HEAD); [npm install](https://github.com/colbymchenry/codegraph/blob/v1.6.7/README.md) also documented",
       "pinned_version": "v1.6.7",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/colbymchenry/codegraph/releases/tag/v1.6.7"
+      "source_ref": "https://github.com/colbymchenry/codegraph/blob/v1.6.7/install.sh"
     },
     {
       "tool_id": "codegraph",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Standalone native CLI and stdio MCP server (`codegraph serve --mcp`); no published embeddable library crate",
+      "summary": "Embeddable in-process from JS/TS: npm `@colbymchenry/codegraph` exports a typed `CodeGraph` API (needs Node 22.5+); also a CLI and stdio MCP server",
       "pinned_version": "v1.6.0",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/colbymchenry/codegraph/releases/tag/v1.6.0"
+      "source_ref": "https://github.com/colbymchenry/codegraph/blob/v1.6.0/README.md"
     },
     {
       "tool_id": "codebase-memory-mcp",
@@ -685,13 +677,9 @@
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "verified",
-      "summary": "SCIP caller oracle (devcouncil): 27/27 cells unverified across CLI and MCP in 20261221-sixtool-accuracy",
-      "pinned_version": "0.13.0",
-      "verified_date": "2026-12-21",
-      "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "The 2026-12-21 figures are withdrawn: their truth manifest records no indexer digest and names indexer versions that were never released. Needs a run against a verified SCIP oracle"
     },
     {
       "tool_id": "codebase-memory-mcp",
@@ -737,31 +725,31 @@
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "15 native MCP tools over stdio (search, call-path trace, architecture, impact analysis, Cypher queries, dead-code detection, and ADR management) backed by a shared local daemon",
+      "summary": "15 MCP tools over stdio (search, call-path trace, architecture, git-diff impact, index-coverage checks, Cypher-like queries, dead-code detection, ADR management, trace ingest), backed by a shared per-account daemon",
       "pinned_version": "v0.10.8",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.10.8"
+      "source_ref": "https://github.com/DeusData/codebase-memory-mcp/blob/v0.10.8/README.md"
     },
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Single native C binary with vendored tree-sitter grammars (~40 MB release archive; no language runtime); cold peak RSS unstable under 50 ms sampling",
+      "summary": "One self-contained native executable with 158 vendored tree-sitter grammars compiled in; no language runtime needed",
       "pinned_version": "v0.10.8",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.10.8"
+      "source_ref": "https://github.com/DeusData/codebase-memory-mcp/blob/v0.10.8/README.md"
     },
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Standalone native C binary with stdio MCP server and shared local daemon; no embeddable library API",
+      "summary": "Ships as one self-contained executable (CLI and stdio MCP server, shared daemon); no embeddable library API documented in the README",
       "pinned_version": "v0.10.8",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.10.8"
+      "source_ref": "https://github.com/DeusData/codebase-memory-mcp/blob/v0.10.8/README.md"
     },
     {
       "tool_id": "graphify",
@@ -777,13 +765,9 @@
     {
       "tool_id": "graphify",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "verified",
-      "summary": "SCIP caller oracle (devcouncil CLI): 0.550 P / 0.917 R / 0.688 F1 (16 unverified cells, 0 capped; MCP not supported)",
-      "pinned_version": "0.9.132",
-      "verified_date": "2026-12-21",
-      "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "The 2026-12-21 figures are withdrawn: their truth manifest records no indexer digest and names indexer versions that were never released. Needs a run against a verified SCIP oracle"
     },
     {
       "tool_id": "graphify",
@@ -869,13 +853,9 @@
     {
       "tool_id": "gitnexus",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "verified",
-      "summary": "SCIP caller oracle (devcouncil CLI): 27/27 cells unverified (cold index timed out at 180 s); restore check failed post-revert absence on devcouncil_scripts",
-      "pinned_version": "1.6.12",
-      "verified_date": "2026-12-21",
-      "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "The 2026-12-21 figures are withdrawn: their truth manifest records no indexer digest and names indexer versions that were never released. Needs a run against a verified SCIP oracle"
     },
     {
       "tool_id": "gitnexus",
@@ -921,11 +901,11 @@
       "tool_id": "gitnexus",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "Built-in MCP server (`gitnexus mcp`) exposing graph query, symbol context, blast-radius impact, and Cypher query tools over stdio",
+      "summary": "Built-in MCP server (`gitnexus mcp`, stdio) with 17 tools, including `query`, `context`, `impact`, `trace`, `detect_changes`, `rename` and `cypher`; [`--http`](https://github.com/abhigyanpatwari/GitNexus/blob/v1.6.9/gitnexus/src/cli/index.ts) serves it over HTTP instead",
       "pinned_version": "1.6.9",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/abhigyanpatwari/GitNexus/releases/tag/v1.6.9"
+      "source_ref": "https://github.com/abhigyanpatwari/GitNexus/blob/v1.6.9/gitnexus/README.md"
     },
     {
       "tool_id": "gitnexus",
@@ -941,21 +921,21 @@
       "tool_id": "gitnexus",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Standalone CLI and stdio MCP server (`gitnexus mcp`); not packaged as an embeddable in-process library",
+      "summary": "npm package exposes only a `gitnexus` CLI bin (which includes the MCP server); no `main`, `exports` or `types` entry point declared in package.json",
       "pinned_version": "1.6.9",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/abhigyanpatwari/GitNexus/releases/tag/v1.6.9"
+      "source_ref": "https://github.com/abhigyanpatwari/GitNexus/blob/v1.6.9/gitnexus/package.json"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Multi-language AST/graph indexing via resident Go daemon (Rust, Go, TypeScript/JS, Python, Swift, Java, C/C++)",
+      "summary": "Docs state 258 languages in three tiers: ~31 bespoke tree-sitter (incl. Go, TS/JS, Python, Rust, Java, C/C++, C#, Swift), ~60 regex, ~165 signature-only; count not independently reproduced",
       "pinned_version": "v0.64.14",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/zzet/gortex/releases/tag/v0.64.14"
+      "source_ref": "https://github.com/zzet/gortex/blob/v0.64.14/docs/languages.md"
     },
     {
       "tool_id": "gortex",
@@ -996,31 +976,31 @@
       "tool_id": "gortex",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "16+ native MCP tools served via the Gortex daemon (`index_repository`, `reindex_repository`, `get_symbol`, `search_symbols`, `get_callers`, `get_call_chain`, `find_usages`, `find_implementations`, etc.)",
+      "summary": "Docs state 100+ MCP tools, 18 resources and 3 prompts over stdio, daemon socket or Streamable HTTP; named clients get a compact 21-tool surface by default",
       "pinned_version": "v0.64.3",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/zzet/gortex/releases/tag/v0.64.3"
+      "source_ref": "https://github.com/zzet/gortex/blob/v0.64.3/docs/mcp.md"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Single signed native Go binary (~51 MB release archive; Homebrew/tarball/deb/rpm/Scoop) running a resident background daemon; cold peak RSS not CLI-comparable",
+      "summary": "Cosign-signed self-contained binary via Homebrew, tarball, .deb, .rpm, .apk or Scoop, run with a [background daemon](https://github.com/zzet/gortex/blob/v0.64.3/README.md); archives measured by HTTP HEAD: [linux-amd64](https://github.com/zzet/gortex/releases/download/v0.64.3/gortex_linux_amd64.tar.gz) 52.9 MB, [darwin-arm64](https://github.com/zzet/gortex/releases/download/v0.64.3/gortex_darwin_arm64.tar.gz) 50.9 MB",
       "pinned_version": "v0.64.3",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/zzet/gortex/releases/tag/v0.64.3"
+      "source_ref": "https://github.com/zzet/gortex/blob/v0.64.3/docs/installation.md"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Standalone Go binary and resident daemon exposing CLI and MCP tools; Go packages live under `internal/` and are not externally importable",
+      "summary": "Embeddable from Go: public package `github.com/zzet/gortex/pkg/gortex` exposes an `Engine` API (`New`, `Close`, options)",
       "pinned_version": "v0.64.3",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/zzet/gortex/releases/tag/v0.64.3"
+      "source_ref": "https://github.com/zzet/gortex/blob/v0.64.3/pkg/gortex/api.go"
     }
   ]
 }

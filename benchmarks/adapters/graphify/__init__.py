@@ -43,7 +43,7 @@ class GraphifyPlugin(PeerAdapterPlugin):
         return PreflightSpec(
             version_args=("--version",),
             help_probes=(
-                HelpProbe(("--help",), ("extract", "explain", "affected", "mcp"), "top-level subcommands"),
+                HelpProbe(("--help",), ("extract", "explain", "affected"), "top-level subcommands"),
                 HelpProbe(("extract", "--help"), ("--code-only", "--no-cluster"), "extract flags"),
                 HelpProbe(("affected", "--help"), ("--relation", "--depth", "--graph"), "affected flags"),
             ),
@@ -80,7 +80,8 @@ class GraphifyPlugin(PeerAdapterPlugin):
 
     def server_command(self, ctx: PeerContext) -> CommandSpec:
         return CommandSpec(
-            argv=[ctx.binary, "mcp", "--graph", str(ctx.root / "graphify-out" / "graph.json")],
+            # Ships as its own entry point, installed by the graphifyy[mcp] extra.
+            argv=[str(Path(ctx.binary).with_name("graphify-mcp")), str(ctx.root / "graphify-out" / "graph.json")],
             cwd=ctx.root,
         )
 

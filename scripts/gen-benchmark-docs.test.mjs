@@ -13,9 +13,11 @@ import {
   discoverRuns,
   formatPrimaryWithSpread,
   formatSpread,
+  hasVerifiedOracle,
   loadRunManifest,
   renderComparisonSummaryBlock,
   renderNoiseGatedLatencyBlock,
+  renderPeerStagesBlock,
   renderReadmeSummaryBlock,
   renderScipAccuracyBlock,
   renderV022AbSummaryBlock,
@@ -216,20 +218,6 @@ describe("drift detection (--check)", () => {
 });
 
 describe("gated SCIP accuracy and noise-gated latency blocks", () => {
-  it("keeps citing the gated six-tool run after a newer parity refresh", () => {
-    const runs = discoverRuns();
-    const refresh = structuredClone(runs.find((r) => r.run_id === "20261221-parity-refresh"));
-    refresh.run_id = refresh.session_id = "20991231-parity-refresh";
-    refresh.run_date = "2099-12-31";
-    const unfinished = structuredClone(refresh);
-    unfinished.metrics = unfinished.metrics.filter((m) => !(m.stage === "edit" && m.tool === "gitnexus"));
-    for (const newer of [refresh, unfinished]) {
-      for (const render of [renderReadmeSummaryBlock, renderComparisonSummaryBlock]) {
-        assert.equal(render([newer, ...runs]), render(runs));
-      }
-    }
-  });
-
   it("discovers committed gated accuracy and latency runs", () => {
     const gated = discoverGatedRuns(COMPETITION_DIR);
     const accuracy = gated.find((r) => r.mode === "accuracy");
@@ -266,6 +254,60 @@ describe("gated SCIP accuracy and noise-gated latency blocks", () => {
     assert.match(rendered, /\*\*DevMap\*\* \| CLI \| 0\.900 \/ 1\.000 \/ 0\.947/);
     assert.match(rendered, /Semgrep \| MCP \| not supported \| not supported \| not supported \| 0/);
     assert.doesNotMatch(rendered, /pending/i);
+  });
+
+  it("does not count an accuracy run whose oracle names no indexer binary", () => {
+    const committed = discoverGatedRuns(COMPETITION_DIR).find((r) => r.run_id === "20261221-sixtool-accuracy");
+    assert.equal(hasVerifiedOracle(committed), false);
+    const oracle = [{ name: "scip-python", version: "0.6.8", sha256: "a".repeat(64) }];
+    assert.equal(hasVerifiedOracle({ repositories: ["click"], oracles: { click: oracle } }), true);
+    assert.equal(hasVerifiedOracle({ repositories: ["click", "zap"], oracles: { click: oracle } }), false);
+  });
+
+  it("names whichever tool did best in the headline and pools accuracy over repositories", () => {
+    const metric = (corpus, stage, tool, min, extra = {}) => ({ corpus, stage, tool, unit: "s", n: 3, min, median: min, max: min, ...extra });
+    const stages = makeValidManifest({
+      run_id: "20991231-peer-stages",
+      run_date: "2099-12-31",
+      tools: { devmap: { label: "DevMap", version: "1" }, gortex: { label: "Gortex", version: "2" } },
+      corpora: [{ name: "click", commit: "abc", files: 10 }, { name: "zap", commit: "def", files: 20 }],
+      metrics: [
+        metric("click", "cold", "devmap", 2, { store_mib: 5 }),
+        metric("click", "cold", "gortex", 1, { store_mib: 9 }),
+        metric("zap", "cold", "devmap", 3),
+        metric("zap", "cold", "gortex", 4),
+      ],
+    });
+    const cell = (expected, returned, hits, unverified) => ({
+      status: "verified", expected, returned, true_positives: hits, symbols: 5, unverified_cells: unverified, by_stratum: {},
+    });
+    const accuracy = {
+      run_id: "20991231-peer-accuracy",
+      run_date: "2099-12-31",
+      session_id: "20991231-peer-accuracy",
+      report_path: "REPORT.md",
+      repositories: ["click", "zap"],
+      tools: ["devmap", "gortex"],
+      cells: {
+        "click/devmap/cli": cell(4, 8, 4, 0),
+        "zap/devmap/cli": cell(6, 2, 2, 1),
+        "click/gortex/mcp": cell(4, 4, 4, 0),
+        "zap/gortex/mcp": { ...cell(0, 0, 0, 5) },
+        "click/graphify/cli": cell(4, 3, 0, 0),
+      },
+    };
+    const runs = [stages, ...discoverRuns()];
+    for (const render of [renderReadmeSummaryBlock, renderComparisonSummaryBlock]) {
+      const text = render(runs, "base", { latestAccuracy: accuracy });
+      assert.match(text, /cold index: DevMap on 1, Gortex on 1/);
+      assert.match(text, /Smallest store: DevMap on 1/);
+      assert.match(text, /Gortex 1\.000 \(5 of 10 symbols unverified\), DevMap 0\.600 \(1 of 10/);
+      assert.match(text, /Graphify 0\.000/); // All wrong is a score, not a gap.
+    }
+    const table = renderPeerStagesBlock(runs, "base");
+    assert.match(table, /### click \(10 files\)/);
+    assert.match(table, /\| Gortex \| 1\.00 \(1\.00, 1\.00\) \| — \|/);
+    assert.match(renderScipAccuracyBlock(accuracy, "base"), /\*\*DevMap\*\* \| CLI \| 0\.600 \| 0\.600 \| 0\.600 \| 1\/10/);
   });
 
   it("renders noise-gated latency comparisons with CI, MDE, load gate, and verdict", () => {

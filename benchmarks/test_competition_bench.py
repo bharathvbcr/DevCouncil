@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import stat
 import sys
@@ -359,6 +360,104 @@ class CallersProjectionTests(unittest.TestCase):
         self.assertFalse(incomplete)
 
 
+class RealPeerOutputTests(unittest.TestCase):
+    """Shapes captured from the pinned peer binaries on pallets/click, trimmed.
+
+    Each one was scored "unverified", or scored wrong, before the projection
+    was corrected: a harness fault that read as a peer fault.
+    """
+
+    def test_cbm_callers_resolve_files_from_qualified_name_prefix(self):
+        native = {"function": "make_context", "callers_total": 2, "callers": {
+            "cols": ["name", "hop"], "groups": [
+                {"qn_prefix": "click.src.click.core.Command", "rows": [["main", 1]]},
+                {"qn_prefix": "click.src.click.shell_completion", "rows": [["_resolve_context", 1], ["complete", 2]]}]}}
+        files = ["src/click/core.py", "src/click/shell_completion.py", "src/click/__init__.py"]
+        rows, incomplete, aside = callers_projection("cbm", "make_context", native, files=files)
+        self.assertEqual(rows, {("src/click/core.py", "main"), ("src/click/shell_completion.py", "_resolve_context")})
+        self.assertFalse(incomplete)
+        self.assertEqual(aside, {"transitive_rows": 1, "non_function_rows": 0})
+
+    def test_codegraph_mcp_answers_in_markdown(self):
+        text = ("**Callers of leaf (3 found)**\n\n- decorator (function) - src/a.py:342\n"
+                "- pager (function) - src/b.py:461, 475\n- test_x.py (file) - tests/test_x.py:5 — via callback registration")
+        rows, incomplete, aside = callers_projection("codegraph", "leaf", {"content": [{"type": "text", "text": text}]})
+        self.assertEqual(rows, {("src/a.py", "decorator"), ("src/b.py", "pager")})
+        self.assertFalse(incomplete)
+        self.assertEqual(aside, {"non_function_rows": 1})
+        self.assertTrue(callers_projection("codegraph", "leaf", {"native_text": text.replace("(3 found)", "(9 found)")})[1])
+
+    def test_gitnexus_mcp_appends_a_hint_after_its_json(self):
+        body = json.dumps({"status": "found", "epistemic": "exact", "symbol": {"name": "leaf", "filePath": "b.py"},
+                           "incoming": {"calls": [{"name": "c1", "filePath": "a.py"}]}})
+        native = {"content": [{"type": "text", "text": body + "\n\n---\n**Next:** use impact(...)"}]}
+        self.assertEqual(callers_projection("gitnexus", "leaf", native)[0], {("a.py", "c1")})
+
+    def test_gitnexus_omits_calls_for_a_symbol_without_callers(self):
+        native = {"status": "found", "epistemic": "exact", "symbol": {"name": "leaf", "filePath": "b.py"}, "incoming": {}}
+        self.assertEqual(callers_projection("gitnexus", "leaf", native)[0], set())
+
+    def test_graphify_lists_every_call_line(self):
+        text = "Affected nodes for _nullpager()\n- _pager_contextmanager() [calls] src/click/_termui_impl.py:L461,L475,L484\n"
+        self.assertEqual(callers_projection("graphify", "_nullpager", {"native_text": text})[0],
+                         {("src/click/_termui_impl.py", "_pager_contextmanager")})
+
+    def test_graphify_mcp_neighbors_keep_incoming_calls_only(self):
+        text = ("Neighbors of .leaf():\n  --> other() [calls] [EXTRACTED] at=a.py:L9\n  <-- Command [method] [EXTRACTED] at=a.py:L1\n"
+                "  <-- .main() [calls] [EXTRACTED] at=a.py:L20\n  <-- test_x() [indirect_call] [INFERRED 0.85] at=t.py:L4\n"
+                "  <-- Map each short name, and collect\u2026 [rationale_for] [EXTRACTED] at=a.py:L2")
+        rows, _, aside = callers_projection("graphify", "leaf", {"content": [{"type": "text", "text": text}]})
+        self.assertEqual(rows, {("a.py", "main")})
+        self.assertEqual(aside, {"non_call_edges": 3})
+
+    def test_cbm_prefix_that_matches_no_file_is_unverified(self):
+        native = {"callers": {"cols": ["name", "hop"], "groups": [{"qn_prefix": "click.gone", "rows": [["x", 1]]}]}}
+        with self.assertRaises(BenchError):
+            callers_projection("cbm", "leaf", native, files=["src/a.py"])
+
+    def test_cbm_prefix_that_matches_two_files_is_unverified(self):
+        native = {"callers": {"cols": ["name", "hop"], "groups": [{"qn_prefix": "p.src.a", "rows": [["x", 1]]}]}}
+        with self.assertRaises(BenchError):
+            callers_projection("cbm", "leaf", native, files=["src/a.py", "src/a.ts"])
+
+    def test_graphify_method_callers_header_has_a_leading_dot(self):
+        text = ("Affected nodes for .make_context()\nRelations: calls\nDepth: 1\n"
+                "- .main() [calls] src/click/core.py:L1997\n"
+                "- _resolve_context() [calls] src/click/shell_completion.py:L709\n")
+        rows, _, _ = callers_projection("graphify", "make_context", {"native_text": text})
+        self.assertEqual(rows, {("src/click/core.py", "main"), ("src/click/shell_completion.py", "_resolve_context")})
+
+    def test_graphify_search_strips_the_method_dot(self):
+        text = "Node: .make_context()\n  ID:        x\n  Source:    src/click/core.py L1345\n"
+        self.assertEqual(search_projection("graphify", {"native_text": text}),
+                         ({("src/click/core.py", "make_context")}, False))
+
+    def test_gortex_overload_suffix_is_not_part_of_the_name(self):
+        native = {"edges": [{
+            "from": "click/src/click/core.py::Command.main_L1921", "kind": "calls", "line": 1997,
+            "to": "click/src/click/core.py::Command.make_context"}],
+            "nodes": [{"id": "click/src/click/core.py::Command.main_L1921", "repo_prefix": "click"}]}
+        rows, _, _ = callers_projection("gortex", "make_context", native)
+        self.assertEqual(rows, {("src/click/core.py", "main")})
+
+    def test_serena_symbols_and_references(self):
+        found = json.dumps([{"name_path": "Command/make_context", "kind": "Method",
+                             "relative_path": "src/click/core.py", "body_location": {"start_line": 1344}}])
+        native = {"content": [{"type": "text", "text": found}], "structuredContent": {"result": found}}
+        self.assertEqual(search_projection("serena", native), ({("src/click/core.py", "make_context")}, False))
+        refs = json.dumps({"src/click/core.py": {
+            "Method": [{"name_path": "Command/main"}, {"name_path": "Group/invoke"}],
+            "Variable": [{"name_path": "Group/invoke/sub_ctx"}, {"name_path": "Command/parse/opts"}]},
+            "src/click/shell_completion.py": {"Function": [{"name_path": "_resolve_context"}]}})
+        native = {"content": [{"type": "text", "text": refs}], "structuredContent": {"result": refs}}
+        rows, incomplete, aside = callers_projection("serena", "make_context", native)
+        self.assertEqual(rows, {("src/click/core.py", "main"), ("src/click/core.py", "invoke"),
+                                ("src/click/core.py", "parse"),  # opts = make_context(...) inside parse
+                                ("src/click/shell_completion.py", "_resolve_context")})
+        self.assertFalse(incomplete)
+        self.assertEqual(aside, {"non_function_rows": 0})
+
+
 def _pb_varint(value: int) -> bytes:
     out = bytearray()
     if value < 0:
@@ -409,14 +508,149 @@ def _encode_scip_index(documents: list[dict]) -> bytes:
                 rel_bytes += _pb_len(1, rel["symbol"].encode())
                 if rel.get("is_implementation"):
                     rel_bytes += _pb_varint_field(3, 1)
-                info_bytes += _pb_len(3, bytes(rel_bytes))
+                info_bytes += _pb_len(4, bytes(rel_bytes))
             if info.get("kind"):
-                info_bytes += _pb_varint_field(4, info["kind"])
+                info_bytes += _pb_varint_field(5, info["kind"])
             if info.get("display_name"):
-                info_bytes += _pb_len(5, info["display_name"].encode())
+                info_bytes += _pb_len(6, info["display_name"].encode())
             doc_bytes += _pb_len(3, bytes(info_bytes))
         chunks.append(_pb_len(2, bytes(doc_bytes)))
     return b"".join(chunks)
+
+
+SCIP_FIXTURES = Path(__file__).resolve().parent / "testdata" / "scip"
+
+
+class RealScipIndexTests(unittest.TestCase):
+    """Indexes written by the real indexers, so the decoder is held to scip.proto
+    rather than to an encoder written alongside it."""
+
+    def _edges(self, name: str, language: str) -> set[tuple[str, str]]:
+        index = scip_oracle.load_scip_index(SCIP_FIXTURES / name)
+        truth = scip_oracle.extract_caller_truth(index, language=language)
+        return {(e["caller"]["symbol"], e["callee"]["symbol"]) for e in truth["edges"]}
+
+    def test_real_scip_python_index(self):
+        # Impl() resolves to the class symbol, which is not a callable descriptor.
+        self.assertEqual(self._edges("scip-python-0.6.8.scip", "python"), {
+            ("__init__", "leaf"), ("handle", "leaf"), ("entry", "handle"), ("entry", "leaf"),
+        })
+
+    def test_scip_peer_searches_definitions_in_a_real_index(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            shutil.copy2(SCIP_FIXTURES / "scip-python-0.6.8.scip", state / "index.scip")
+            adapter = Adapter("scip", "/usr/bin/scip-python", state, state, "p", language="python")
+            found = adapter.execute_search_pipeline("leaf", None, "s", {})
+            self.assertEqual(found["payload"]["definitions"], [{"file": "pkg/svc.py", "symbol": "leaf"}])
+
+    def test_real_scip_go_index_with_typed_ranges(self):
+        self.assertEqual(self._edges("scip-go-0.2.10.scip", "go"), {
+            ("Handle", "leaf"), ("Entry", "Handle"), ("Entry", "leaf"),
+        })
+
+
+class ScipSamplingTests(unittest.TestCase):
+    def _manifest(self) -> dict:
+        def edge(callee: str, line: int, stratum: str = "direct") -> dict:
+            return {"caller": {"file": "c.py", "symbol": f"use_{callee}", "line": 1},
+                    "callee": {"file": "a.py", "symbol": callee, "line": line}, "stratum": stratum}
+        return {
+            "schema": scip_oracle.SCHEMA_VERSION,
+            "definitions": [["a.py", "alpha", 1], ["a.py", "beta", 2], ["b.py", "beta", 9],
+                            ["a.py", "gamma", 3], ["a.py", "delta", 4]],
+            "edges": [edge("alpha", 1), edge("beta", 2, "namesake"), edge("gamma", 3), edge("delta", 4)],
+            "unattributed_callees": [["a.py", "gamma", 3]],
+        }
+
+    def test_sample_skips_namesakes_and_callees_with_unattributed_references(self):
+        sample = scip_oracle.sample_callees(self._manifest(), 10)
+        self.assertEqual(set(sample["callers"]), {"alpha", "delta"})
+        self.assertEqual(sample["sampling"]["eligible"], 2)
+
+    def test_caller_in_a_file_the_indexer_never_covered_is_set_aside(self):
+        manifest = {"edges": [self._manifest()["edges"][0]], "indexed_files": ["a.py", "c.py"]}
+        score = score_stratified_callers(manifest, {"alpha": {
+            "status": "measured", "returned": {("c.py", "use_alpha"), ("bench/x.py", "other")}}})
+        self.assertEqual((score["precision"], score["recall"], score["outside_truth"]), (1.0, 1.0, 1))
+
+    def test_sample_skips_a_name_declared_again_outside_the_index(self):
+        sample = scip_oracle.sample_callees(self._manifest(), 10, declared={"alpha": 2, "delta": 1})
+        self.assertEqual(set(sample["callers"]), {"delta"})
+
+    def test_sample_skips_a_callee_passed_as_a_value(self):
+        # runner.invoke(leaf) is a reference in SCIP but not a call of leaf.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = "def leaf():\n    pass\ndef other():\n    pass\ndef use():\n    leaf()\n    run(leaf)\n    other()\n"
+            (root / "a.py").write_text(source)
+            index = {"documents": [{"relative_path": "a.py", "language": "python", "occurrences": [
+                {"range": [0, 4, 8], "symbol": "x a/leaf().", "symbol_roles": 1, "enclosing_range": [0, 0, 1, 8]},
+                {"range": [2, 4, 9], "symbol": "x a/other().", "symbol_roles": 1, "enclosing_range": [2, 0, 3, 8]},
+                {"range": [4, 4, 7], "symbol": "x a/use().", "symbol_roles": 1, "enclosing_range": [4, 0, 7, 11]},
+                {"range": [5, 4, 8], "symbol": "x a/leaf()."},
+                {"range": [6, 8, 12], "symbol": "x a/leaf()."},
+                {"range": [7, 4, 9], "symbol": "x a/other()."},
+            ]}]}
+            truth = scip_oracle.extract_caller_truth(index, language="python", source_root=root)
+            self.assertEqual(truth["value_referenced_callees"], [["a.py", "leaf", 1]])
+            self.assertEqual(set(scip_oracle.sample_callees(truth, 10)["callers"]), {"other"})
+
+    def test_sample_skips_a_callee_used_in_a_decorator(self):
+        # skipif(not leaf()) runs at module level, but the indexer's span for the test
+        # starts at the decorator, so it would name the test as the caller.
+        index = {"documents": [{"relative_path": "a.py", "language": "python", "occurrences": [
+            {"range": [0, 4, 8], "symbol": "x a/leaf().", "symbol_roles": 1, "enclosing_range": [0, 0, 1, 8]},
+            {"range": [2, 8, 12], "symbol": "x a/leaf()."},
+            {"range": [3, 4, 8], "symbol": "x a/test().", "symbol_roles": 1, "enclosing_range": [2, 0, 4, 8]},
+        ]}]}
+        truth = scip_oracle.extract_caller_truth(index, language="python")
+        self.assertEqual((truth["edges"], truth["unattributed_callees"]), ([], [["a.py", "leaf", 1]]))
+
+    def test_sample_skips_a_callee_with_a_use_the_indexer_could_not_resolve(self):
+        # Without `src` on its path scip-python names the package differently in the
+        # tests, so their calls point at a symbol nothing defines. A file outside the
+        # build has no index at all. Both would turn a tool's right answer into a wrong one.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", "."], cwd=root, check=True)
+            (root / "a.py").write_text("def leaf():\n    pass\ndef other():\n    pass\ndef lone():\n    pass\n"
+                                       "def use():\n    leaf(); other(); lone()\n")
+            (root / "t.py").write_text("def test():\n    m.leaf()\n    # lone() is only mentioned here\n")
+            (root / "windows.py").write_text("def win():\n    other()\n")
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            define = lambda line, end, name: {"range": [line, 4, end], "symbol": f"s python p 1 `src.a`/{name}().",
+                                              "symbol_roles": 1, "enclosing_range": [line, 0, line + 1, 30]}
+            index = {"documents": [
+                {"relative_path": "a.py", "language": "python", "occurrences": [
+                    define(0, 8, "leaf"), define(2, 9, "other"), define(4, 8, "lone"), define(6, 7, "use"),
+                    {"range": [7, 4, 8], "symbol": "s python p 1 `src.a`/leaf()."},
+                    {"range": [7, 12, 17], "symbol": "s python p 1 `src.a`/other()."},
+                    {"range": [7, 21, 25], "symbol": "s python p 1 `src.a`/lone()."}]},
+                {"relative_path": "t.py", "language": "python", "occurrences": [
+                    {**define(0, 8, "test"), "symbol": "s python p 1 t/test()."},
+                    {"range": [1, 6, 10], "symbol": "s python p 1 `a`/leaf()."}]},
+            ]}
+            self.assertEqual(scip_oracle.unresolved_names(index, root, "python"), {"leaf", "other"})
+            truth = scip_oracle.extract_caller_truth(index, language="python", source_root=root)
+            truth["unresolved_names"] = sorted(scip_oracle.unresolved_names(index, root, "python"))
+            self.assertEqual(set(scip_oracle.sample_callees(truth, 10)["callers"]), {"lone"})
+
+    def test_sample_is_deterministic_and_bounded(self):
+        first = scip_oracle.sample_callees(self._manifest(), 1)
+        self.assertEqual(first, scip_oracle.sample_callees(self._manifest(), 1))
+        self.assertEqual(len(first["callers"]), 1)
+
+    def test_manifest_without_verified_indexer_digest_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "truth.json"
+            manifest = {**self._manifest(), "indexer": {"name": "scip-python", "version": "0.6.48", "sha256": None}}
+            path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(BenchError, "digest"):
+                load_scip_manifest(path)
+            manifest["indexer"]["sha256"] = "a" * 64
+            path.write_text(json.dumps(manifest))
+            self.assertEqual(len(load_scip_manifest(path)["edges"]), 4)
 
 
 class ScipOracleTests(unittest.TestCase):
@@ -554,7 +788,7 @@ class ScipOracleTests(unittest.TestCase):
 class AccuracyScoringTests(unittest.TestCase):
     def _manifest(self) -> dict:
         return {
-            "schema": scip_oracle.SCHEMA_VERSION,
+            "schema": scip_oracle.SCHEMA_VERSION, "indexer": {"name": "fixture", "sha256": "0" * 64},
             "edges": [
                 {"caller": {"file": "a.py", "symbol": "c1", "line": 10},
                  "callee": {"file": "b.py", "symbol": "direct_fn", "line": 2},
@@ -574,7 +808,7 @@ class AccuracyScoringTests(unittest.TestCase):
             p.write_text(json.dumps({"schema": "wrong/v0", "edges": []}))
             with self.assertRaisesRegex(BenchError, "unsupported SCIP manifest"):
                 load_scip_manifest(p)
-            p.write_text(json.dumps({"schema": scip_oracle.SCHEMA_VERSION, "edges": [
+            p.write_text(json.dumps({"schema": scip_oracle.SCHEMA_VERSION, "indexer": {"name": "fixture", "sha256": "0" * 64}, "edges": [
                 {"caller": {"file": "a.py", "symbol": "c"}, "callee": {"file": "b.py", "symbol": "d"}, "stratum": "bogus"}
             ]}))
             with self.assertRaisesRegex(BenchError, "invalid edge stratum"):
@@ -1030,7 +1264,7 @@ class MultiPeerEndToEndTests(unittest.TestCase):
             repo, commit = self._make_repo(root)
             manifest_path = root / "truth.json"
             manifest_path.write_text(json.dumps({
-                "schema": scip_oracle.SCHEMA_VERSION,
+                "schema": scip_oracle.SCHEMA_VERSION, "indexer": {"name": "fixture", "sha256": "0" * 64},
                 "edges": [
                     {"caller": {"file": "a.py", "symbol": "c1", "line": 1},
                      "callee": {"file": "b.py", "symbol": "direct_fn", "line": 1},
@@ -1095,7 +1329,10 @@ class MultiPeerEndToEndTests(unittest.TestCase):
                 "        elif m == 'tools/list':\n"
                 "            res = {'tools': [{'name': 'find_symbol'}, {'name': 'find_referencing_symbols'}]}\n"
                 "        elif m == 'tools/call':\n"
-                "            res = {'structuredContent': {'references': [{'relative_path': 'a.py', 'caller_symbol': 'c1'}], 'truncated': False}}\n"
+                "            if req['params']['name'] == 'find_symbol':\n"
+                "                res = {'structuredContent': {'result': json.dumps([{'name_path': req['params']['arguments']['name_path_pattern'], 'relative_path': 'b.py'}])}}\n"
+                "            else:\n"
+                "                res = {'structuredContent': {'result': json.dumps({'a.py': {'Function': [{'name_path': 'c1'}]}})}}\n"
                 "        else:\n"
                 "            res = {}\n"
                 "        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n"
@@ -1227,24 +1464,25 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
         self.assertEqual(gn.callers("foo"), ["/usr/bin/gitnexus", "context", "foo", "-r", str(root), "-l", "1000", "--content"])
         self.assertEqual(gn.server(), ["/usr/bin/gitnexus", "mcp"])
         self.assertEqual(gn.search_call("foo")[0], "context")
-        self.assertEqual(gn.callers_call("foo")[0], "impact")
+        self.assertEqual(gn.callers_call("foo")[0], "context")
 
         gr = Adapter("graphify", "/usr/bin/graphify", root, state, "proj")
         self.assertEqual(gr.build(True), ["/usr/bin/graphify", "extract", str(root), "--code-only", "--no-cluster"])
         graph_path = str(root / "graphify-out" / "graph.json")
         self.assertEqual(gr.search("foo"), ["/usr/bin/graphify", "explain", "foo", "--graph", graph_path])
         self.assertEqual(gr.callers("foo"), ["/usr/bin/graphify", "affected", "foo", "--relation", "calls", "--depth", "1", "--graph", graph_path])
-        self.assertEqual(gr.server(), ["/usr/bin/graphify", "mcp", "--graph", graph_path])
+        self.assertEqual(gr.server(), ["/usr/bin/graphify-mcp", graph_path])
         self.assertEqual(gr.search_call("foo")[0], "get_node")
         self.assertEqual(gr.callers_call("foo")[0], "get_neighbors")
 
         gx = Adapter("gortex", "/usr/bin/gortex", root, state, "proj")
-        self.assertEqual(gx.build(True), ["/usr/bin/gortex", "call", "reindex_repository", "--arg", f"path={root}"])
+        self.assertEqual(gx.build(True), ["/usr/bin/gortex", "track", str(root), "--name", "proj", "--wait"])
+        self.assertEqual(gx.build(), ["/usr/bin/gortex", "call", "reindex_repository", "--arg", f"path={root}", "--index", str(root)])
         self.assertEqual(gx.search("foo"), ["/usr/bin/gortex", "query", "symbol", "foo", "--index", str(root), "--format", "json", "--limit", "100"])
         self.assertEqual(gx.callers("foo"), ["/usr/bin/gortex", "query", "callers", "foo", "--index", str(root), "--format", "json", "--depth", "1", "--limit", "1000"])
         self.assertEqual(gx.server(), ["/usr/bin/gortex", "mcp"])
-        self.assertEqual(gx.search_call("foo")[0], "search_symbols")
-        self.assertEqual(gx.callers_call("foo")[0], "get_callers")
+        self.assertEqual(gx.search_call("foo"), ("search", {"operation": "symbols", "query": "foo", "options": {"limit": 100}}))
+        self.assertEqual(gx.callers_call("foo")[0], "relations")
 
     def test_gitnexus_search_and_callers_projections_and_refusals(self):
         found = {
@@ -1257,10 +1495,14 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
         self.assertEqual(rows, {("src/a.py", "caller_a")})
         self.assertFalse(incomplete)
 
-        # Explicit symbol-not-found error maps to empty set, not generic error.
+        # "Not found" answers a search, but says nothing about who the callers are.
         not_found = {"error": "Symbol 'missing_fn' not found"}
         self.assertEqual(search_projection("gitnexus", not_found), (set(), False))
-        self.assertEqual(callers_projection("gitnexus", "missing_fn", not_found), (set(), False, {}))
+        for tool, native in (("gitnexus", not_found), ("graphify", {"native_text": "No node found for missing_fn"})):
+            with self.subTest(tool=tool), self.assertRaises(BenchError):
+                callers_projection(tool, "missing_fn", native)
+        full = {"status": "found", "incoming": {"calls": [{"name": "c", "filePath": "a.py"}], "uses": [{}] * 29}}
+        self.assertTrue(callers_projection("gitnexus", "leaf", full)[1])
 
         # Generic/malformed errors MUST be refused.
         for bad in ({"error": "unavailable"}, {"status": "found", "symbol": {}}, {"status": "unknown"}):
@@ -1293,6 +1535,62 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
                     {"native_text": "Affected nodes for leaf():\n- malformed line\n"}):
             with self.subTest(bad=bad), self.assertRaises(BenchError):
                 callers_projection("graphify", "leaf", bad)
+
+    def test_a_call_at_module_level_is_set_aside_for_every_tool(self):
+        # The same fact from six tools. Charging it to some of them as a wrong answer
+        # gave DevMap a precision its peers could not reach.
+        answers = {
+            "devmap": {"resolution": "Available", "truncated": False, "items": [
+                {"edge_kind": "Calls", "target_symbol": "src/b.py::leaf", "source_symbol": "tests/t.py", "source_file": "tests/t.py"}]},
+            "codegraph": {"callers": [{"filePath": "tests/t.py", "name": "t.py", "kind": "file"}]},
+            "gortex": {"repo_prefix": "demo", "edges": [
+                {"kind": "calls", "from": "demo/tests/t.py", "to": "demo/src/b.py::leaf"}]},
+            "gitnexus": {"status": "found", "incoming": {"calls": [
+                {"uid": "File:tests/t.py", "name": "t.py", "filePath": "tests/t.py"}]}},
+            "cbm": {"callers": {"cols": ["name", "hop"], "groups": [{"qn_prefix": "demo.tests", "rows": [["t", 1]]}]}},
+            "graphify": {"native_text": "Affected nodes for leaf()\n- t.py [calls] tests/t.py:L3"},
+            "serena": {"tests/t.py": {"File": [{"name_path": "t"}], "Variable": [{"name_path": "TOP"}]}},
+        }
+        for tool, native in answers.items():
+            with self.subTest(tool=tool):
+                rows, _incomplete, aside = callers_projection(tool, "leaf", native, files=["tests/t.py", "tests/__init__.py"])
+                self.assertEqual(rows, set())
+                self.assertGreaterEqual(sum(aside.values()), 1)
+
+    def test_a_tool_that_reports_recursion_loses_nothing(self):
+        manifest = {"edges": [{"stratum": "direct", "caller": {"file": "a.py", "symbol": "use"},
+                               "callee": {"file": "a.py", "symbol": "leaf"}}]}
+        score = score_stratified_callers(manifest, {"leaf": {
+            "status": "measured", "returned": {("a.py", "use"), ("a.py", "leaf")}}})
+        self.assertEqual((score["precision"], score["recall"]), (1.0, 1.0))
+        self.assertEqual(score["by_stratum"]["direct"]["precision"], 1.0)
+
+    def test_cbm_go_rows_name_the_package_not_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "core").mkdir()
+            (root / "core/enc.go").write_text("package core\nfunc (e *jsonEncoder) Clone() {}\nfunc (o *other) Free() {}\n")
+            (root / "core/other.go").write_text("package core\nfunc (o other) Clone() {}\nfunc build[T any]() {}\n")
+            (root / "main_test.go").write_text("package main\nfunc TestMain(t *testing.T) {}\n")
+            native = {"callers": {"cols": ["name", "hop"], "groups": [
+                {"qn_prefix": "p.core.jsonEncoder", "rows": [["Clone", 1]]},
+                {"qn_prefix": "p.core", "rows": [["build", 1]]},
+                {"qn_prefix": "p", "rows": [["TestMain", 1]]}]}}
+            files = ["core/enc.go", "core/other.go", "main_test.go"]
+            rows, _incomplete, _aside = callers_projection("cbm", "leaf", native, files=files, root=root)
+            self.assertEqual(rows, {("core/enc.go", "Clone"), ("core/other.go", "build"), ("main_test.go", "TestMain")})
+            native["callers"]["groups"] = [{"qn_prefix": "p.core", "rows": [["Clone", 1]]}]
+            with self.assertRaises(BenchError):
+                callers_projection("cbm", "leaf", native, files=files, root=root)
+
+    def test_mcp_server_sees_the_repository_in_pwd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            session = MCP([sys.executable, "-c", "import os, sys; sys.stderr.write(os.environ['PWD'])"], root,
+                          {"PWD": "/elsewhere"}, root / "mcp.stderr")
+            session.process.wait(timeout=10)
+            session.close()
+            self.assertEqual((root / "mcp.stderr").read_text(), str(root))
 
     def test_gortex_search_and_callers_projections_and_refusals(self):
         search_res = {
@@ -1391,7 +1689,7 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
             commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
 
             manifest_data = {
-                "schema": scip_oracle.SCHEMA_VERSION,
+                "schema": scip_oracle.SCHEMA_VERSION, "indexer": {"name": "fixture", "sha256": "0" * 64},
                 "edges": [
                     {"caller": {"file": "a.py", "symbol": "c1", "line": 1},
                      "callee": {"file": "b.py", "symbol": "direct_fn", "line": 1},
@@ -1427,7 +1725,7 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
                 "        if m == 'initialize': res = {'protocolVersion': '2025-11-25', 'capabilities': {}}\n"
                 "        elif m == 'tools/list': res = {'tools': [{'name': 'context'}, {'name': 'impact'}]}\n"
                 "        elif m == 'tools/call':\n"
-                "            sym = req['params']['arguments']['target']\n"
+                "            sym = req['params']['arguments']['name']\n"
                 "            res = {'structuredContent': {'status': 'found', 'symbol': {'name': sym, 'filePath': 'b.py'}, "
                 "'incoming': {'calls': [{'name': 'c1', 'filePath': 'a.py'}]}}}\n"
                 "        else: res = {}\n"
@@ -1442,7 +1740,7 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
                 "elif args[0] == 'affected':\n"
                 "    sym = args[1]\n"
                 "    print(f'Affected nodes for {sym}():\\n- c1() [calls] a.py:L1')\n"
-                "elif args[0] == 'mcp':\n"
+                "else:\n"
                 "    for line in sys.stdin:\n"
                 "        req = json.loads(line)\n"
                 "        if 'id' not in req: continue\n"
@@ -1454,6 +1752,7 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
                 "        else: res = {}\n"
                 "        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n",
             )
+            shutil.copy2(gr_stub, Path(gr_stub).with_name("graphify-mcp"))
             gx_stub = make_stub(
                 "gortex",
                 "import json, sys\n"
@@ -1470,9 +1769,9 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
                 "        if 'id' not in req: continue\n"
                 "        m = req['method']\n"
                 "        if m == 'initialize': res = {'protocolVersion': '2025-11-25', 'capabilities': {}}\n"
-                "        elif m == 'tools/list': res = {'tools': [{'name': 'search_symbols'}, {'name': 'get_callers'}]}\n"
+                "        elif m == 'tools/list': res = {'tools': [{'name': 'search'}, {'name': 'relations'}]}\n"
                 "        elif m == 'tools/call':\n"
-                "            sym = req['params']['arguments']['symbol']\n"
+                "            sym = req['params']['arguments']['target']['symbol']\n"
                 "            res = {'structuredContent': {'repo_prefix': 'demo-gortex', 'edges': ["
                 "{'kind': 'calls', 'from': 'demo-gortex/a.py::c1', 'to': f'demo-gortex/b.py::{sym}'}]}}\n"
                 "        else: res = {}\n"

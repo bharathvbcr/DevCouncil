@@ -14,6 +14,7 @@ from ..base import (
     PeerCapabilities,
     PeerContext,
     PreflightSpec,
+    detect_repo_language,
 )
 from ..mcp_stdio import McpStdioClient, McpStdioError, unwrap_mcp_result
 
@@ -38,7 +39,11 @@ def _extract_serena_files(payload: Any, worktree: Path, def_file: str) -> list[s
         if rel and not rel.startswith("../") and rel != def_file:
             files.add(rel)
 
-    if isinstance(unwrapped, dict):
+    if isinstance(unwrapped, dict) and unwrapped and all(isinstance(v, dict) for v in unwrapped.values()):
+        # 2.x: {file: {kind: [reference, ...]}}
+        for path in unwrapped:
+            _add(path)
+    elif isinstance(unwrapped, dict):
         for key in ("references", "symbols", "results", "items"):
             rows = unwrapped.get(key)
             if isinstance(rows, list):
@@ -74,7 +79,26 @@ class SerenaPlugin(PeerAdapterPlugin):
         )
 
     def env_overrides(self, state: Path) -> dict[str, str]:
-        return {"SERENA_HOME": str(state / "serena")}
+        return {
+            "SERENA_HOME": str(state / "serena"),
+            # It launches pinned language servers through uvx. A private cache would
+            # charge their download to the index, so use the one they were installed in.
+            "UV_CACHE_DIR": os.environ.get("UV_CACHE_DIR", str(Path.home() / ".cache" / "uv")),
+            # uv asks the package index again once its cached answer is a few minutes
+            # old, and the isolated environment has no network.
+            "UV_OFFLINE": "1",
+        }
+
+    def start_commands(self, ctx: PeerContext) -> list[CommandSpec]:
+        # Servers not run through uvx are installed under SERENA_HOME: share those too.
+        shared = os.environ.get("SERENA_LANGUAGE_SERVERS")
+        if not shared:
+            return []
+        home = ctx.state / "serena"
+        return [
+            CommandSpec(argv=["mkdir", "-p", str(home)], cwd=ctx.root),
+            CommandSpec(argv=["ln", "-sfn", shared, str(home / "language_servers")], cwd=ctx.root),
+        ]
 
     def preflight_spec(self, ctx: PeerContext | None = None) -> PreflightSpec:
         return PreflightSpec(
@@ -82,20 +106,29 @@ class SerenaPlugin(PeerAdapterPlugin):
             help_probes=(
                 HelpProbe(("--help",), ("project", "start-mcp-server"), "top-level subcommands"),
                 HelpProbe(("project", "--help"), ("index",), "project index subcommand"),
-                HelpProbe(("start-mcp-server", "--help"), ("--project",), "start-mcp-server flags"),
+                HelpProbe(("start-mcp-server", "--help"), ("--project", "--agent-interface"), "start-mcp-server flags"),
             ),
             required_mcp_tools=("find_symbol", "find_referencing_symbols"),
         )
 
     def build_command(self, ctx: PeerContext, *, cold: bool = False) -> CommandSpec:
         return CommandSpec(
-            argv=[ctx.binary, "project", "index", str(ctx.root)],
+            argv=[
+                ctx.binary, "project", "index", str(ctx.root),
+                # Unset, it prompts for each language found and dies on a closed stdin.
+                "--language", detect_repo_language(ctx.root, explicit=ctx.language),
+            ],
             cwd=ctx.root,
         )
 
     def server_command(self, ctx: PeerContext) -> CommandSpec:
         return CommandSpec(
-            argv=[ctx.binary, "start-mcp-server", "--project", str(ctx.root)],
+            argv=[
+                ctx.binary, "start-mcp-server", "--project", str(ctx.root),
+                # 2.x defaults to a single Python REPL tool.
+                "--agent-interface", "tools",
+                "--enable-web-dashboard", "false", "--open-web-dashboard", "false",
+            ],
             cwd=ctx.root,
         )
 
@@ -107,6 +140,22 @@ class SerenaPlugin(PeerAdapterPlugin):
         if ctx.def_file:
             args["relative_path"] = ctx.def_file
         return McpCallSpec("find_referencing_symbols", args)
+
+    def callers_mcp_after_search(self, ctx: PeerContext, symbol: str, found: Any) -> McpCallSpec | None:
+        # find_referencing_symbols requires the defining file; find_symbol returns it.
+        rows = unwrap_mcp_result(found)
+        if not isinstance(rows, list):
+            raise ValueError("Serena find_symbol returned no symbol list")
+        exact = [
+            row for row in rows
+            if isinstance(row, dict) and str(row.get("name_path", "")).rsplit("/", 1)[-1] == symbol
+        ]
+        if len(exact) != 1:
+            raise ValueError(f"Serena find_symbol matched {len(exact)} definitions of {symbol!r}")
+        return McpCallSpec(
+            "find_referencing_symbols",
+            {"name_path": exact[0]["name_path"], "relative_path": exact[0]["relative_path"]},
+        )
 
     def execute_blast_callers(
         self,

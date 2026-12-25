@@ -869,10 +869,28 @@ export function renderScipAccuracyBlock(accuracyRun, relCompBase = "../../benchm
     );
   }
 
+  const pooled = (multiRepo ? pooledAccuracy(accuracyRun) : []).map(
+    (r) =>
+      `| ${labelForTool(r.tool)} | ${r.transport.toUpperCase()} | ${[r.precision, r.recall, r.f1]
+        .map((v) => (v === null ? "—" : v.toFixed(3)))
+        .join(" | ")} | ${r.unverified}/${r.symbols} |`
+  );
   const skipped = Array.isArray(accuracyRun.skipped_tools) ? accuracyRun.skipped_tools : [];
   const lines = [
     `Session: \`${accuracyRun.session_id}\` (${accuracyRun.run_date}, corpus: ${repos.map((r) => `\`${r}\``).join(", ")}, measured: ${accuracyRun.tools.map((t) => `\`${t}\``).join(", ")}). Raw data: ${links.join(" · ")}.`,
     "",
+    ...(pooled.length > 0
+      ? [
+          "All repositories pooled. A symbol a tool refused, or answered in a shape the harness cannot read, is unverified and leaves that tool's score, so read F1 together with the last column.",
+          "",
+          "| Tool | Transport | Precision | Recall | F1 | Unverified symbols |",
+          "|---|---|---:|---:|---:|---:|",
+          ...pooled,
+          "",
+          "By repository:",
+          "",
+        ]
+      : []),
     "| Tool | Transport | Direct P / R / F1 | Namesake P / R / F1 | Interface P / R / F1 | Unverified cells |",
     "|---|---|---|---|---|---:|",
     ...rows,
@@ -1072,55 +1090,144 @@ function summarize1119InstructionRatios(run1119) {
   };
 }
 
-/**
- * The newest session that the summary blocks may call a noise-gated,
- * SCIP-verified six-tool run. A refresh by `refresh-parity-matrix.mjs` times
- * the same tools, but in two rounds without a noise floor, and it may lack a
- * stage that a peer did not finish. It feeds the parity matrix only.
- */
-function findLatestSixToolRun(runs) {
-  return runs.find(
-    (r) =>
-      r.run_id !== "20260914-v0.2.2" &&
-      !r.run_id.endsWith("-parity-refresh") &&
-      !isPreGateCompetitionRun(r.run_id, r.run_date) &&
-      r.tools &&
-      r.tools.devmap &&
-      r.tools.codegraph &&
-      r.tools.cbm &&
-      r.tools.graphify &&
-      r.tools.gitnexus
+const STAGES = [
+  { key: "cold", label: "Cold index", digits: 2 },
+  { key: "refresh", label: "Unchanged refresh", digits: 2 },
+  { key: "edit", label: "One-file edit", digits: 0 },
+  { key: "query_search", label: "CLI symbol search", digits: 0 },
+  { key: "callers", label: "CLI callers", digits: 0 },
+  { key: "mcp_search", label: "Warm MCP search", digits: 1 },
+];
+
+/** Newest run written by benchmarks/peer_stages.py. */
+function findPeerStagesRun(runs) {
+  return runs.find((r) => r.run_id.endsWith("-peer-stages")) ?? null;
+}
+
+/** An accuracy run counts only if every oracle names the indexer binary it came from. */
+export function hasVerifiedOracle(run) {
+  const repos = Array.isArray(run.repositories) ? run.repositories : [];
+  return (
+    repos.length > 0 &&
+    repos.every((repo) => {
+      const indexers = run.oracles?.[repo] ?? [];
+      return indexers.length > 0 && indexers.every((i) => /^[0-9a-f]{64}$/.test(i?.sha256 ?? ""));
+    })
   );
 }
 
-function summarizeSixToolRun(sixToolRun, latestLatency, latestAccuracy) {
-  const editTools = ["codegraph", "graphify", "cbm", "gitnexus"];
-  const dmEdit = getMetric(sixToolRun, sixToolRun.corpora[0].name, "edit", "devmap");
-  const dmCold = getMetric(sixToolRun, sixToolRun.corpora[0].name, "cold", "devmap");
-  const compEditMedians = editTools.map((t) => ({
-    tool: t,
-    m: getMetric(sixToolRun, sixToolRun.corpora[0].name, "edit", t),
-  }));
-  const fastestCompEdit = compEditMedians.reduce((a, b) => (a.m.median <= b.m.median ? a : b));
-  const slowestCompEdit = compEditMedians.reduce((a, b) => (a.m.median >= b.m.median ? a : b));
-  const nf = latestLatency?.noise_floor;
-  const lg = latestLatency?.load_gate;
-  const dmAcc = latestAccuracy?.cells?.["devcouncil/devmap/cli"];
-  const cgAcc = latestAccuracy?.cells?.["devcouncil/codegraph/cli"];
-  const grAcc = latestAccuracy?.cells?.["devcouncil/graphify/cli"];
-  return {
-    corpus: sixToolRun.corpora[0],
-    dmEdit,
-    dmCold,
-    fastestCompEdit,
-    slowestCompEdit,
-    nf,
-    lg,
-    dmAcc,
-    cgAcc,
-    grAcc,
-  };
+const plainLabel = (toolId) => labelForTool(toolId).replaceAll("*", "");
+
+/** "Gortex on 3, DevMap on 1": who had the lowest value on how many corpora. */
+function leaders(corpora, valuesFor) {
+  const wins = new Map();
+  for (const corpus of corpora) {
+    const ranked = valuesFor(corpus).sort((a, b) => a.value - b.value);
+    if (ranked.length > 0) wins.set(ranked[0].tool, (wins.get(ranked[0].tool) ?? 0) + 1);
+  }
+  return [...wins.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([tool, n]) => `${plainLabel(tool)} on ${n}`)
+    .join(", ");
 }
+
+/** Caller accuracy pooled over all repositories, per tool and transport. */
+function pooledAccuracy(accuracyRun) {
+  const pooled = new Map();
+  for (const [key, cell] of Object.entries(accuracyRun.cells)) {
+    const [, tool, transport] = key.split("/");
+    if (cell.status === "not_supported") continue;
+    const row = pooled.get(`${tool}/${transport}`) ?? {
+      tool, transport, expected: 0, returned: 0, hits: 0, unverified: 0, symbols: 0,
+    };
+    row.expected += cell.expected;
+    row.returned += cell.returned;
+    row.hits += cell.true_positives;
+    row.unverified += cell.unverified_cells;
+    row.symbols += cell.symbols;
+    pooled.set(`${tool}/${transport}`, row);
+  }
+  return [...pooled.values()]
+    .map((r) => {
+      const precision = r.returned ? r.hits / r.returned : null;
+      const recall = r.expected ? r.hits / r.expected : null;
+      return { ...r, precision, recall, f1: precision === null || recall === null ? null : (2 * precision * recall) / (precision + recall || 1) };
+    })
+    .sort((a, b) => (b.f1 ?? -1) - (a.f1 ?? -1) || `${a.tool}/${a.transport}`.localeCompare(`${b.tool}/${b.transport}`));
+}
+
+function peerStagesHeadline(run, relCompBase) {
+  const names = run.corpora.map((c) => c.name);
+  const lowest = (stage) =>
+    leaders(names, (corpus) =>
+      run.metrics.filter((m) => m.corpus === corpus && m.stage === stage).map((m) => ({ tool: m.tool, value: m.min }))
+    );
+  const smallest = leaders(names, (corpus) =>
+    run.metrics
+      .filter((m) => m.corpus === corpus && m.stage === "cold" && typeof m.store_mib === "number")
+      .map((m) => ({ tool: m.tool, value: m.store_mib }))
+  );
+  return (
+    `**${run.run_date}: ${Object.keys(run.tools).length} local tools on ${names.map((n) => `\`${n}\``).join(", ")} ` +
+    `(min of ${run.repeat_count} interleaved repetitions).** Lowest time by number of repositories: ` +
+    STAGES.map((s) => `${s.label.replace(/^[A-Z](?=[a-z])/, (c) => c.toLowerCase())}: ${lowest(s.key)}`).join("; ") +
+    `. Smallest store: ${smallest}. Raw data: ${rawLinksMarkdown(relCompBase, run)}.`
+  );
+}
+
+function accuracyHeadline(accuracyRun, relCompBase) {
+  const best = new Map();
+  for (const row of pooledAccuracy(accuracyRun)) {
+    if (row.f1 !== null && !best.has(row.tool)) best.set(row.tool, row);
+  }
+  const ranked = [...best.values()].map(
+    (r) => `${plainLabel(r.tool)} ${r.f1.toFixed(3)}${r.unverified ? ` (${r.unverified} of ${r.symbols} symbols unverified)` : ""}`
+  );
+  return (
+    `**${accuracyRun.run_date}: direct-caller F1 against compiler indexes of ${accuracyRun.repositories.map((n) => `\`${n}\``).join(", ")}, ` +
+    `better of CLI and MCP:** ${ranked.join(", ")}. Raw data: [REPORT.md](${joinLink(relCompBase, accuracyRun.run_id, "REPORT.md")}).`
+  );
+}
+
+/** Headline bullets for the newest peer runs; empty when neither is committed. */
+function peerHeadlines(runs, latestAccuracy, relCompBase) {
+  const stages = findPeerStagesRun(runs);
+  return [
+    stages && peerStagesHeadline(stages, relCompBase),
+    latestAccuracy && accuracyHeadline(latestAccuracy, relCompBase),
+  ].filter(Boolean);
+}
+
+/** Render the per-repository stage tables of the newest peer_stages.py run. */
+export function renderPeerStagesBlock(runs, relCompBase = "../../benchmarks/results/competition") {
+  const run = findPeerStagesRun(runs);
+  if (!run) return "No peer stage run committed yet.";
+  const lines = [
+    `Session: \`${run.session_id}\` (${run.run_date}, ${run.host}). Each cell is the min of ${run.repeat_count} interleaved repetitions, with median and max in brackets. "—" means unverified or not applicable; the report says which. Raw data: ${rawLinksMarkdown(relCompBase, run)}.`,
+  ];
+  for (const corpus of run.corpora) {
+    lines.push(
+      "",
+      `### ${corpus.name} (${corpus.files.toLocaleString("en-US")} files)`,
+      "",
+      `| Tool | ${STAGES.map((s) => `${s.label} (${STAGE_UNIT[s.key]})`).join(" | ")} | Store (MiB) | Peak RSS (MiB) |`,
+      `|---|${STAGES.map(() => "---:|").join("")}---:|---:|`
+    );
+    for (const tool of Object.keys(run.tools)) {
+      const find = (stage) => run.metrics.find((m) => m.corpus === corpus.name && m.stage === stage && m.tool === tool);
+      const cells = STAGES.map(({ key, digits }) => {
+        const m = find(key);
+        return m ? `${m.min.toFixed(digits)} (${m.median.toFixed(digits)}, ${m.max.toFixed(digits)})` : "—";
+      });
+      const cold = find("cold");
+      lines.push(`| ${labelForTool(tool)} | ${cells.join(" | ")} | ${cold?.store_mib ?? "—"} | ${cold?.peak_rss_mib ?? "—"} |`);
+    }
+  }
+  if (run.notes?.length) lines.push("", ...run.notes.map((note) => `- ${note}`));
+  return lines.join("\n");
+}
+
+const STAGE_UNIT = { cold: "s", refresh: "s", edit: "ms", query_search: "ms", callers: "ms", mcp_search: "ms" };
 
 /**
  * Render the concise README.md benchmark summary block.
@@ -1128,13 +1235,12 @@ function summarizeSixToolRun(sixToolRun, latestLatency, latestAccuracy) {
 export function renderReadmeSummaryBlock(
   runs,
   relCompBase = "benchmarks/results/competition",
-  { latestLatency = null, latestAccuracy = null } = {}
+  { latestAccuracy = null } = {}
 ) {
   const orbit1105 = runs.find((r) => r.run_id === "20261105-orbit");
   const orbit1119 = runs.find((r) => r.run_id === "20261119-orbit");
-  const sixTool = findLatestSixToolRun(runs);
-  if (!orbit1105 || !sixTool) {
-    throw new Error("Required runs 20261105-orbit and a qualifying non-pre-gate six-tool run must be present");
+  if (!orbit1105) {
+    throw new Error("Required run 20261105-orbit must be present");
   }
 
   const coldW = countWins(orbit1105, "cold", "devmap", "orbit");
@@ -1151,25 +1257,12 @@ export function renderReadmeSummaryBlock(
   const schEditDm = getMetric(orbit1105, "scholarlm", "edit", "devmap");
   const schEditOrb = getMetric(orbit1105, "scholarlm", "edit", "orbit");
 
-  const st = summarizeSixToolRun(sixTool, latestLatency, latestAccuracy);
-  const gatedBits = [];
-  if (st.nf?.status === "calibrated" && typeof st.nf.mde_ms === "number") {
-    gatedBits.push(`A/A noise floor \`mde_ms=${st.nf.mde_ms.toFixed(1)} ms\``);
-  }
-  if (st.lg?.passed) {
-    gatedBits.push(`host load gate passed (max ${st.lg.max_load}, ${st.lg.rounds_rejected} rejected)`);
-  }
-  const accSummary =
-    st.dmAcc && st.cgAcc && st.grAcc
-      ? ` On the SCIP caller-truth oracle (\`devcouncil\`), DevMap CLI/MCP scored **${st.dmAcc.precision.toFixed(3)} P / ${st.dmAcc.recall.toFixed(3)} R / ${st.dmAcc.f1.toFixed(3)} F1** (${st.dmAcc.unverified_cells} unverified), Graphify scored **${st.grAcc.precision.toFixed(3)} P / ${st.grAcc.recall.toFixed(3)} R / ${st.grAcc.f1.toFixed(3)} F1** (${st.grAcc.unverified_cells} unverified), and CodeGraph CLI scored **${st.cgAcc.precision.toFixed(3)} P / ${st.cgAcc.recall.toFixed(3)} R / ${st.cgAcc.f1.toFixed(3)} F1** (${st.cgAcc.unverified_cells} unverified); \`cbm\`, \`gitnexus\`, and \`gortex\` were unverified.`
-      : "";
-
   const lines = [
     "- **Measured performance (including losses).** Benchmarks live in separate dated sessions and are never mixed across corpora or builds:",
-    `  - **${sixTool.run_date} — Noise-gated & SCIP-verified six-tool run (DevMap 0.2.5 vs CodeGraph, codebase-memory-mcp, GitNexus, Graphify, and Gortex, ${sixTool.repeat_count} counterbalanced rounds on \`${st.corpus.name}\`):** With ${gatedBits.join(" and ")}, DevMap 0.2.5 led one-file edit median at **${(st.dmEdit.median * 1000).toFixed(1)} ms** vs CodeGraph (${(st.fastestCompEdit.m.median * 1000).toFixed(1)} ms) through GitNexus (${(st.slowestCompEdit.m.median * 1000).toFixed(1)} ms; Gortex unverified without daemon), while Graphify (3.3 MiB) and CodeGraph (10.2 MiB) kept smaller stores than DevMap (18.0 MiB).${accSummary} Raw data: ${rawLinksMarkdown(relCompBase, sixTool)}${latestLatency ? ` · [latency](${joinLink(relCompBase, latestLatency.run_id, "REPORT.md")})` : ""}${latestAccuracy ? ` · [accuracy](${joinLink(relCompBase, latestAccuracy.run_id, "REPORT.md")})` : ""}.`,
+    ...peerHeadlines(runs, latestAccuracy, relCompBase).map((line) => `  - ${line}`),
     `  - **${orbit1105.run_date} — DevMap 0.2.5 (schema 29) vs Orbit (\`${orbit1105.tools.orbit.version}\`), ${orbit1105.corpora.length} repositories, min of ${orbit1105.repeat_count} interleaved reps:** Orbit beat DevMap on **${coldW.bWins}/${coldW.total} cold indexes** (${coldW.bFactorRange[0].toFixed(1)}×–${coldW.bFactorRange[1].toFixed(1)}× faster), **${editW.bWins}/${editW.total} one-file edits** (${editW.bFactorRange[0].toFixed(1)}×–${editW.bFactorRange[1].toFixed(1)}× faster), **${qSum.orbitWins}/${qSum.total} symbol queries** (median of 5), **${fpSum.orbitSmallerStore}/${fpSum.total} store sizes** (${fpSum.storeFactorMin.toFixed(1)}×–${fpSum.storeFactorMax.toFixed(1)}× smaller), and **${fpSum.orbitLowerRss}/${fpSum.total} cold peak RSS** cells. DevMap led **${refW.aWins}/${refW.total} unchanged refreshes** (Orbit led \`scholarlm\` at ${schRefOrb.min.toFixed(2)} s vs ${schRefDm.min.toFixed(2)} s) and \`scholarlm\` cold index (${schColdDm.min.toFixed(2)} s vs ${schColdOrb.min.toFixed(2)} s) and one-file edit (${schEditDm.min.toFixed(2)} s vs ${schEditOrb.min.toFixed(2)} s).${
       instr1119
-        ? ` In the ${orbit1119.run_date} follow-up on ${instr1119.corpusCount} repos, DevMap \`main\` retired **${instr1119.minRatio.toFixed(1)}×–${instr1119.maxRatio.toFixed(1)}×** Orbit's instructions on one-file edits.`
+        ? ` In the ${orbit1119.run_date} follow-up on ${instr1119.corpusCount} repos, DevMap \`290e355b\` retired **${instr1119.minRatio.toFixed(1)}×–${instr1119.maxRatio.toFixed(1)}×** Orbit's instructions on one-file edits.`
         : ""
     } Raw data: ${rawLinksMarkdown(relCompBase, orbit1105)}.`,
     "  - Full per-tool tables, min/median/max spreads, historical pre-gate archive (`20260914-v0.2.2`), and methodology: [DevMap benchmark comparison](docs/devmap/comparison.md) · [Competition run index](benchmarks/results/competition/README.md).",
@@ -1183,13 +1276,12 @@ export function renderReadmeSummaryBlock(
 export function renderComparisonSummaryBlock(
   runs,
   relCompBase = "../../benchmarks/results/competition",
-  { latestLatency = null, latestAccuracy = null } = {}
+  { latestAccuracy = null } = {}
 ) {
   const orbit1105 = runs.find((r) => r.run_id === "20261105-orbit");
   const orbit1119 = runs.find((r) => r.run_id === "20261119-orbit");
-  const sixTool = findLatestSixToolRun(runs);
-  if (!orbit1105 || !sixTool) {
-    throw new Error("Required runs 20261105-orbit and a qualifying non-pre-gate six-tool run must be present");
+  if (!orbit1105) {
+    throw new Error("Required run 20261105-orbit must be present");
   }
   const coldW = countWins(orbit1105, "cold", "devmap", "orbit");
   const refW = countWins(orbit1105, "refresh", "devmap", "orbit");
@@ -1197,15 +1289,14 @@ export function renderComparisonSummaryBlock(
   const qSum = summarizeOrbitQueries(orbit1105);
   const fpSum = summarizeOrbitFootprint(orbit1105);
   const instr1119 = orbit1119 ? summarize1119InstructionRatios(orbit1119) : null;
-  const st = summarizeSixToolRun(sixTool, latestLatency, latestAccuracy);
 
   return [
     `**Short answer (separate dated sessions — do not mix numbers across sessions or corpora):**`,
     "",
-    `- **Latest gated six-tool session (${sixTool.run_date}, DevMap 0.2.5 vs CodeGraph, codebase-memory-mcp, GitNexus, Graphify, and Gortex, ${sixTool.repeat_count} counterbalanced rounds on \`${st.corpus.name}\`):** Under A/A noise-floor calibration (\`mde_ms=${st.nf?.mde_ms?.toFixed(1) ?? "—"}\` ms) and quiescent host load gate (passed, 0 rejected), DevMap 0.2.5 led one-file edit median at **${(st.dmEdit.median * 1000).toFixed(1)} ms** vs CodeGraph (${(st.fastestCompEdit.m.median * 1000).toFixed(1)} ms), Graphify (2,262.0 ms), codebase-memory-mcp (9,636.7 ms), and GitNexus (${(st.slowestCompEdit.m.median * 1000).toFixed(1)} ms; Gortex unverified without daemon), while Graphify (3.3 MiB) and CodeGraph (10.2 MiB) kept smaller stores than DevMap (18.0 MiB). On SCIP-verified caller accuracy (\`devcouncil\`), Graphify CLI led F1 (**0.688**, 16 unverified) ahead of DevMap CLI/MCP (**0.639**, 9 unverified) and CodeGraph CLI (**0.092**, 0 unverified), while \`cbm\`, \`gitnexus\`, and \`gortex\` were unverified. Sources: ${rawLinksMarkdown(relCompBase, sixTool)}${latestLatency ? ` · [latency](${joinLink(relCompBase, latestLatency.run_id, "REPORT.md")})` : ""}${latestAccuracy ? ` · [accuracy](${joinLink(relCompBase, latestAccuracy.run_id, "REPORT.md")})` : ""}.`,
+    ...peerHeadlines(runs, latestAccuracy, relCompBase).map((line) => `- ${line}`),
     `- **Latest Orbit session (${orbit1105.run_date}, DevMap 0.2.5 schema 29 vs \`${orbit1105.tools.orbit.version}\`, ${orbit1105.corpora.length} repositories, min of ${orbit1105.repeat_count} interleaved reps):** Orbit beat DevMap 0.2.5 on **${coldW.bWins}/${coldW.total} cold indexes** (${coldW.bFactorRange[0].toFixed(1)}×–${coldW.bFactorRange[1].toFixed(1)}× faster), **${editW.bWins}/${editW.total} one-file edits** (${editW.bFactorRange[0].toFixed(1)}×–${editW.bFactorRange[1].toFixed(1)}× faster), **${qSum.orbitWins}/${qSum.total} symbol queries** (median of 5), **${fpSum.orbitSmallerStore}/${fpSum.total} store sizes** (${fpSum.storeFactorMin.toFixed(1)}×–${fpSum.storeFactorMax.toFixed(1)}× smaller), and **${fpSum.orbitLowerRss}/${fpSum.total} cold peak RSS** cells. DevMap 0.2.5 led **${refW.aWins}/${refW.total} unchanged refreshes** (Orbit led \`scholarlm\` 0.17 s vs 0.34 s) and \`scholarlm\` cold index (7.39 s vs 10.70 s) and one-file edit (3.20 s vs 18.08 s).${
       instr1119
-        ? ` In the ${orbit1119.run_date} follow-up (${instr1119.corpusCount} repos), DevMap \`main\` retired **${instr1119.minRatio.toFixed(1)}×–${instr1119.maxRatio.toFixed(1)}×** Orbit's instructions on one-file edits.`
+        ? ` In the ${orbit1119.run_date} follow-up (${instr1119.corpusCount} repos), DevMap \`290e355b\` retired **${instr1119.minRatio.toFixed(1)}×–${instr1119.maxRatio.toFixed(1)}×** Orbit's instructions on one-file edits.`
         : ""
     } Sources: ${rawLinksMarkdown(relCompBase, orbit1105)}.`,
   ].join("\n");
@@ -1631,9 +1722,9 @@ export function renderOrbit20261119Block(run1119, relCompBase = "../../benchmark
 
   const ratioSummary = summarize1119InstructionRatios(run1119);
   return [
-    `Session: \`${run1119.session_id}\` (${run1119.run_date}, ${run1119.host}). Wall times in this session were load-skewed (load1 20–81) and are not comparable to \`20261105-orbit\`; retired instruction counts are load-independent. DevMap \`main\` retired **${ratioSummary.minRatio.toFixed(1)}×–${ratioSummary.maxRatio.toFixed(1)}×** Orbit's instructions on one-file edits across the ${ratioSummary.corpusCount} tested repos. Raw data: ${rawLinksMarkdown(relCompBase, run1119)}.`,
+    `Session: \`${run1119.session_id}\` (${run1119.run_date}, ${run1119.host}). Wall times in this session were load-skewed (load1 20–81) and are not comparable to \`20261105-orbit\`; retired instruction counts are load-independent. DevMap \`290e355b\` retired **${ratioSummary.minRatio.toFixed(1)}×–${ratioSummary.maxRatio.toFixed(1)}×** Orbit's instructions on one-file edits across the ${ratioSummary.corpusCount} tested repos. Raw data: ${rawLinksMarkdown(relCompBase, run1119)}.`,
     "",
-    "| Repo | DevMap `main` (min / med / max) | DevMap schema 29 (min / med / max) | Orbit (min / med / max) | `main` / Orbit | s29 / Orbit |",
+    "| Repo | DevMap `290e355b` (min / med / max) | DevMap schema 29 (min / med / max) | Orbit (min / med / max) | `290e355b` / Orbit | s29 / Orbit |",
     "|---|---:|---:|---:|---:|---:|",
     ...rows,
   ].join("\n");
@@ -1651,7 +1742,7 @@ export function renderDevmapReadmeBlock(
   const orbit1119 = runs.find((r) => r.run_id === "20261119-orbit");
 
   const parts = [
-    renderComparisonSummaryBlock(runs, relCompBase, { latestLatency, latestAccuracy }),
+    renderComparisonSummaryBlock(runs, relCompBase, { latestAccuracy }),
     "",
     "### Latest noise-gated six-tool latency",
     "",
@@ -1717,7 +1808,8 @@ export function renderCompetitionIndexBlock(runs, relCompBase = ".", gatedRuns =
       ]
         .filter(Boolean)
         .join(" · ");
-      gatedSection.push(`| \`${gr.run_id}\` | ${gr.run_date} | \`${gr.mode}\` | ${repos} | ${participants} | ${links} |`);
+      const mode = gr.mode === "accuracy" && !hasVerifiedOracle(gr) ? "`accuracy`, withdrawn: oracle not verified" : `\`${gr.mode}\``;
+      gatedSection.push(`| \`${gr.run_id}\` | ${gr.run_date} | ${mode} | ${repos} | ${participants} | ${links} |`);
     }
   }
 
@@ -1737,7 +1829,7 @@ export function renderCompetitionIndexBlock(runs, relCompBase = ".", gatedRuns =
       ? `- **${orbit1105.run_date} (\`20261105-orbit\`, DevMap 0.2.5 vs Orbit):** Orbit beat DevMap schema 29 on **${coldW.bWins}/${coldW.total} cold indexes** (${coldW.bFactorRange[0].toFixed(1)}×–${coldW.bFactorRange[1].toFixed(1)}× faster) and **${editW.bWins}/${editW.total} one-file edits** (${editW.bFactorRange[0].toFixed(1)}×–${editW.bFactorRange[1].toFixed(1)}× faster); DevMap led **${refW.aWins}/${refW.total} unchanged refreshes** and \`scholarlm\` cold/edit.`
       : null,
     orbit1119
-      ? `- **${orbit1119.run_date} (\`20261119-orbit\`, edit instruction follow-up):** DevMap \`main\` retired **${instr.minRatio.toFixed(1)}×–${instr.maxRatio.toFixed(1)}×** Orbit's instructions on one-file edits across ${instr.corpusCount} repos (load-independent metric).`
+      ? `- **${orbit1119.run_date} (\`20261119-orbit\`, edit instruction follow-up):** DevMap \`290e355b\` retired **${instr.minRatio.toFixed(1)}×–${instr.maxRatio.toFixed(1)}×** Orbit's instructions on one-file edits across ${instr.corpusCount} repos (load-independent metric).`
       : null,
     v022
       ? `- **${v022.run_date} (\`20260914-v0.2.2\`, six-tool matrix):** DevMap 0.2.2 led cold index and unchanged refresh across 4 corpora against the 4 other standalone CLIs, and lost one-file edit to CodeGraph on all 4 corpora.`
@@ -1800,7 +1892,7 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
   const compDir = path.join(repoRoot, "benchmarks", "results", "competition");
   const runs = discoverRuns(compDir);
   const gatedRuns = discoverGatedRuns(compDir);
-  const latestAccuracy = gatedRuns.find((r) => r.mode === "accuracy") ?? null;
+  const latestAccuracy = gatedRuns.find((r) => r.mode === "accuracy" && hasVerifiedOracle(r)) ?? null;
   const latestLatency = gatedRuns.find((r) => r.mode === "latency") ?? null;
   const orbit1105 = runs.find((r) => r.run_id === "20261105-orbit");
   const orbit1119 = runs.find((r) => r.run_id === "20261119-orbit");
@@ -1812,10 +1904,7 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
       blocks: [
         {
           id: "benchmark-summary",
-          body: renderReadmeSummaryBlock(runs, "benchmarks/results/competition", {
-            latestLatency,
-            latestAccuracy,
-          }),
+          body: renderReadmeSummaryBlock(runs, "benchmarks/results/competition", { latestAccuracy }),
         },
       ],
     },
@@ -1824,10 +1913,11 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
       blocks: [
         {
           id: "devmap-comparison-summary",
-          body: renderComparisonSummaryBlock(runs, "../../benchmarks/results/competition", {
-            latestLatency,
-            latestAccuracy,
-          }),
+          body: renderComparisonSummaryBlock(runs, "../../benchmarks/results/competition", { latestAccuracy }),
+        },
+        {
+          id: "devmap-peer-stages",
+          body: renderPeerStagesBlock(runs, "../../benchmarks/results/competition"),
         },
         {
           id: "devmap-v022-indexing",

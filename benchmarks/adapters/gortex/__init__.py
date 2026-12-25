@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from ..base import (
     CALLERS_LIMIT,
@@ -35,21 +36,46 @@ class GortexPlugin(PeerAdapterPlugin):
         )
 
     def env_overrides(self, state: Path) -> dict[str, str]:
-        return {"GORTEX_HOME": str(state / "gortex")}
+        return {
+            "GORTEX_HOME": str(state / "gortex"),
+            # The store and the daemon socket follow XDG, not GORTEX_HOME.
+            "XDG_CONFIG_HOME": str(state / "config"),
+            "XDG_CACHE_HOME": str(state / "cache"),
+            "XDG_DATA_HOME": str(state / "data"),
+        }
 
     def preflight_spec(self, ctx: PeerContext | None = None) -> PreflightSpec:
         return PreflightSpec(
             version_args=("version",),
             help_probes=(
-                HelpProbe(("--help",), ("call", "query", "mcp"), "top-level subcommands"),
+                HelpProbe(("--help",), ("call", "query", "mcp", "track", "daemon"), "top-level subcommands"),
                 HelpProbe(("query", "--help"), ("symbol", "callers"), "query subcommands"),
             ),
-            required_mcp_tools=("search_symbols", "get_callers"),
+            required_mcp_tools=("search", "relations"),
         )
 
+    def start_commands(self, ctx: PeerContext) -> list[CommandSpec]:
+        # Every query goes through this daemon; without it each call exits 1.
+        return [CommandSpec(argv=[ctx.binary, "daemon", "start", "--detach"], cwd=ctx.root)]
+
+    def ready_command(self, ctx: PeerContext) -> CommandSpec:
+        # `track` ignores --loading-wait while the new daemon opens its store.
+        return CommandSpec(argv=[ctx.binary, "daemon", "status"], cwd=ctx.root)
+
+    def stop_commands(self, ctx: PeerContext) -> list[CommandSpec]:
+        return [CommandSpec(argv=[ctx.binary, "daemon", "stop"], cwd=ctx.root)]
+
     def build_command(self, ctx: PeerContext, *, cold: bool = False) -> CommandSpec:
+        if cold:
+            return CommandSpec(
+                argv=[ctx.binary, "track", str(ctx.root), "--name", ctx.project, "--wait"],
+                cwd=ctx.root,
+            )
         return CommandSpec(
-            argv=[ctx.binary, "call", "reindex_repository", "--arg", f"path={ctx.root}"],
+            argv=[
+                ctx.binary, "call", "reindex_repository",
+                "--arg", f"path={ctx.root}", "--index", str(ctx.root),
+            ],
             cwd=ctx.root,
         )
 
@@ -65,12 +91,20 @@ class GortexPlugin(PeerAdapterPlugin):
         )
 
     def callers_command(self, ctx: PeerContext, symbol: str) -> CommandSpec:
+        return self.impact_command(ctx, symbol, depth=1)
+
+    def impact_files(self, payload: Any, source_files: list[str], root: Path) -> set[str]:
+        prefixes = {node["id"]: node.get("repo_prefix", "") for node in payload["nodes"]}
+        sources = {edge["from"] for edge in payload["edges"]}
+        return {src.split("::", 1)[0].removeprefix(prefixes.get(src, "") + "/") for src in sources}
+
+    def impact_command(self, ctx: PeerContext, symbol: str, *, depth: int = 3) -> CommandSpec:
         return CommandSpec(
             argv=[
                 ctx.binary, "query", "callers", symbol,
                 "--index", str(ctx.root),
                 "--format", "json",
-                "--depth", "1",
+                "--depth", str(depth),
                 "--limit", str(CALLERS_LIMIT),
             ],
             cwd=ctx.root,
@@ -80,10 +114,13 @@ class GortexPlugin(PeerAdapterPlugin):
         return CommandSpec(argv=[ctx.binary, "mcp"], cwd=ctx.root)
 
     def search_mcp(self, ctx: PeerContext, query: str) -> McpCallSpec:
-        return McpCallSpec("search_symbols", {"query": query, "limit": 100})
+        return McpCallSpec("search", {"operation": "symbols", "query": query, "options": {"limit": 100}})
 
     def callers_mcp(self, ctx: PeerContext, symbol: str) -> McpCallSpec:
-        return McpCallSpec("get_callers", {"symbol": symbol, "depth": 1, "limit": CALLERS_LIMIT})
+        return McpCallSpec("relations", {
+            "operation": "callers", "target": {"symbol": symbol},
+            "options": {"depth": 1, "limit": CALLERS_LIMIT},
+        })
 
 
 PLUGIN = GortexPlugin()

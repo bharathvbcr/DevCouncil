@@ -47,7 +47,7 @@ def codeql_language(ctx: PeerContext) -> str:
 def query_file_for(kind: str, lang: str) -> Path:
     """Return the checked-in `.ql` query path for `kind` ('definitions' or 'callers') and `lang`."""
     family = _QUERY_FAMILY_MAP.get(lang, "python")
-    path = _QUERIES_DIR / f"{family}_{kind}.ql"
+    path = _QUERIES_DIR / family / f"{kind}.ql"
     if not path.is_file():
         raise FileNotFoundError(f"missing checked-in CodeQL query file: {path}")
     return path
@@ -106,7 +106,7 @@ class CodeQLPlugin(PeerAdapterPlugin):
             version_args=("version",),
             help_probes=(
                 HelpProbe(("--help",), ("database", "query", "bqrs"), "top-level subcommands"),
-                HelpProbe(("database", "create", "--help"), ("--language", "--source-root", "--overwrite"), "database create flags"),
+                HelpProbe(("database", "create", "--help"), ("--language", "--source-root"), "database create flags"),
                 HelpProbe(("query", "run", "--help"), ("--database", "--output"), "query run flags"),
                 HelpProbe(("bqrs", "decode", "--help"), ("--format",), "bqrs decode flags"),
             ),

@@ -675,8 +675,8 @@ class AccuracyMetricsTest(unittest.TestCase):
                 "  echo 'offline env missing' >&2; exit 2\n"
                 "fi\n"
                 "if [ \"$1\" = \"init\" ]; then exit 0; fi\n"
-                "if [ \"$1\" = \"callers\" ]; then\n"
-                "  echo '{\"callers\": [{\"file_path\": \"caller.rs\"}, {\"file_path\": \"lib.rs\"}]}'\n"
+                "if [ \"$1\" = \"impact\" ]; then\n"
+                "  echo '{\"affected\": [{\"filePath\": \"caller.rs\"}, {\"filePath\": \"lib.rs\"}]}'\n"
                 "  exit 0\n"
                 "fi\n"
                 "exit 1\n"
@@ -705,13 +705,13 @@ class AccuracyMetricsTest(unittest.TestCase):
                 "        p.mkdir(parents=True, exist_ok=True)\n"
                 "        (p / f'{proj}.json').write_text(json.dumps({'indexed': True}))\n"
                 "    sys.exit(0)\n"
-                "if len(args) >= 2 and args[0] == 'cli' and args[1] == 'trace_call_path':\n"
+                "if len(args) >= 2 and args[0] == 'cli' and args[1] == 'trace_path':\n"
                 "    proj = args[args.index('--project') + 1]\n"
                 "    idx_file = pathlib.Path(cache_dir) / f'{proj}.json'\n"
                 "    if not idx_file.is_file():\n"
                 "        print('project not indexed (persistence was false)', file=sys.stderr)\n"
                 "        sys.exit(3)\n"
-                "    print(json.dumps({'results': [{'file': 'caller.rs'}]}))\n"
+                "    print(json.dumps({'callers': {'cols': ['name', 'hop'], 'groups': [{'file': 'caller.rs', 'rows': [['c', 1]]}]}}))\n"
                 "    sys.exit(0)\n"
                 "sys.exit(1)\n"
             )
@@ -1053,12 +1053,12 @@ class AccuracyMetricsTest(unittest.TestCase):
                 "        cache.mkdir(parents=True, exist_ok=True)\n"
                 "        (cache / f'{proj}.idx').write_text('ok')\n"
                 "    sys.exit(0)\n"
-                "if args[:2] == ['cli', 'trace_call_path']:\n"
+                "if args[:2] == ['cli', 'trace_path']:\n"
                 "    proj = args[args.index('--project') + 1]\n"
                 "    if not (cache / f'{proj}.idx').is_file():\n"
                 "        print('missing index', file=sys.stderr)\n"
                 "        sys.exit(2)\n"
-                "    print(json.dumps({'results': [{'file': 'caller.py'}]}))\n"
+                "    print(json.dumps({'callers': {'cols': ['name', 'hop'], 'groups': [{'file': 'caller.py', 'rows': [['c', 1]]}]}}))\n"
                 "    sys.exit(0)\n"
                 "sys.exit(1)\n"
             )
@@ -1101,14 +1101,14 @@ class AccuracyMetricsTest(unittest.TestCase):
             self.assertFalse(aider_res["ok"])
             self.assertIs(aider_res.get("supported"), False)
 
-            # 2. Semgrep passes --lang and rejects missing --lang.
+            # 2. Semgrep scans with a rule scoped to one language.
             fake_semgrep = root / "fake-semgrep"
             fake_semgrep.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, sys\n"
                 "args = sys.argv[1:]\n"
-                "if '--lang' not in args:\n"
-                "    print('missing --lang', file=sys.stderr)\n"
+                "rule = json.load(open(args[args.index('--config') + 1]))['rules'][0]\n"
+                "if rule['languages'] != ['python']:\n"
                 "    sys.exit(2)\n"
                 "print(json.dumps({'results': [{'path': 'caller.py'}], 'errors': []}))\n"
             )
@@ -1507,7 +1507,7 @@ class AccuracyMetricsTest(unittest.TestCase):
         cbm_cmd = cbm.query_cmd(Path("/usr/bin/codebase-memory-mcp"), wt, st, "proj", "target", "src/lib.py")
         self.assertIsNotNone(cbm_cmd)
         assert cbm_cmd is not None
-        self.assertIn("trace_call_path", cbm_cmd)
+        self.assertIn("trace_path", cbm_cmd)
         self.assertIn("--depth", cbm_cmd)
         self.assertEqual(cbm_cmd[cbm_cmd.index("--depth") + 1], "3")
 
@@ -1515,7 +1515,7 @@ class AccuracyMetricsTest(unittest.TestCase):
         cg_cmd = cg.query_cmd(Path("/usr/bin/codegraph"), wt, st, "proj", "target", "src/lib.py")
         self.assertIsNotNone(cg_cmd)
         assert cg_cmd is not None
-        self.assertIn("callers", cg_cmd)
+        self.assertIn("impact", cg_cmd)
         self.assertIn("--json", cg_cmd)
 
     def test_extract_peer_caller_files_handles_graphify_text_and_cbm_json(self) -> None:

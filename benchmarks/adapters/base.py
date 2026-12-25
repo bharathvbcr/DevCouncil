@@ -203,6 +203,26 @@ class PeerAdapterPlugin(ABC):
             timeout=timeout,
         )
 
+    def start_commands(self, ctx: PeerContext) -> list[CommandSpec]:
+        """Commands that bring up a resident daemon the peer documents for CLI use.
+
+        Run untimed before the first build; the harness records their cost separately.
+        """
+        return []
+
+    def ready_command(self, ctx: PeerContext) -> CommandSpec | None:
+        """Command that exits 0 once a daemon started by start_commands accepts work."""
+        return None
+
+    def stop_commands(self, ctx: PeerContext) -> list[CommandSpec]:
+        """Commands that shut down whatever start_commands brought up."""
+        return []
+
+    def callers_mcp_after_search(self, ctx: PeerContext, symbol: str, found: Any) -> McpCallSpec | None:
+        """For a peer whose callers tool needs the definition's location: build that
+        call from the peer's own search answer. None means callers_mcp suffices."""
+        return None
+
     def build_command(self, ctx: PeerContext, *, cold: bool = False) -> CommandSpec | None:
         """Return the direct CLI build/index command, or None if no build step is needed."""
         return None
@@ -220,6 +240,14 @@ class PeerAdapterPlugin(ABC):
     ) -> CommandSpec | None:
         """Return the transitive blast-radius/impact CLI command (defaults to callers_command)."""
         return self.callers_command(ctx, symbol)
+
+    def impact_files(self, payload: Any, source_files: list[str], root: Path) -> set[str] | None:
+        """Repository-relative files named by this peer's impact_command JSON.
+
+        None means the generic path collector is right for this peer. A payload whose
+        shape is not recognized must raise: zero files is a real, scoreable answer.
+        """
+        return None
 
     def server_command(self, ctx: PeerContext) -> CommandSpec | None:
         """Return the stdio MCP server command, or None if mcp_server=False."""

@@ -440,7 +440,17 @@ function loadManifestReadOnly(absPath, cache) {
       if (!runDate) {
         result = { error: "SCIP-accuracy manifest is missing a resolvable run_date" };
       } else {
-        result = { manifest: { schema_version: 1, format: "scip_accuracy", run_date: runDate, tools } };
+        result = {
+          manifest: {
+            schema_version: 1,
+            format: "scip_accuracy",
+            run_date: runDate,
+            tools,
+            cells: raw.cells,
+            repositories: raw.repositories,
+            oracles: raw.oracles,
+          },
+        };
       }
     } else if (raw && typeof raw.summary === "object") {
       const normalized = loadRunManifest(path.dirname(absPath));
@@ -484,6 +494,43 @@ function findManifestTool(manifest, toolId, toolName) {
     }
   }
   return null;
+}
+
+/** Which timed stages back each benchmark dimension of a canonical v1 run. */
+const DIMENSION_METRICS = {
+  index_build_incremental_time: (m) => ["cold", "refresh", "edit"].includes(m.stage),
+  store_size: (m) => typeof m.store_mib === "number",
+  query_latency: (m) => ["query_search", "callers", "mcp_search"].includes(m.stage) || (typeof m.symbol === "string" && typeof m.median === "number"),
+};
+
+/**
+ * Explains why a run does not back a cell, or returns null when it does.
+ * Naming a tool in a manifest is not a result: a run lists the tools it failed to measure too.
+ *
+ * @param {Record<string, any>} manifest
+ * @param {string} toolKey key of the tool in manifest.tools
+ * @param {string} dimensionId
+ * @returns {string | null}
+ */
+function missingEvidence(manifest, toolKey, dimensionId) {
+  if (dimensionId === "symbol_reference_accuracy") {
+    if (manifest.format !== "scip_accuracy") return "is not an accuracy run";
+    const measured = Object.entries(manifest.cells).filter(
+      ([key, cell]) => key.split("/")[1] === toolKey && typeof cell?.f1 === "number"
+    );
+    if (measured.length === 0) return "has no measured accuracy for this tool";
+    for (const repo of new Set(measured.map(([key]) => key.split("/")[0]))) {
+      const indexers = manifest.oracles?.[repo] ?? [];
+      if (indexers.length === 0 || !indexers.every((i) => /^[0-9a-f]{64}$/.test(i?.sha256 ?? ""))) {
+        return `records no indexer digest for the ${repo} oracle`;
+      }
+    }
+    return null;
+  }
+  const backs = DIMENSION_METRICS[dimensionId];
+  if (!backs) return null;
+  const rows = [...(manifest.metrics ?? []), ...(manifest.queries ?? [])];
+  return rows.some((m) => m.tool === toolKey && backs(m)) ? null : "has no measured result for this tool";
 }
 
 /**
@@ -758,6 +805,11 @@ export function validateParityMatrix(data, options = {}) {
                 errors.push(
                   `${prefix}: "pinned_version" (${c.pinned_version}) does not match manifest tool version (${toolInfo.version}) in ${c.manifest_ref}`
                 );
+              }
+              const toolKey = Object.keys(manifest.tools).find((key) => manifest.tools[key] === toolInfo);
+              const gap = toolKey === undefined ? null : missingEvidence(manifest, toolKey, dimId);
+              if (gap) {
+                errors.push(`${prefix}: ${c.manifest_ref} ${gap}`);
               }
             }
           }

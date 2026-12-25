@@ -1,6 +1,7 @@
 """Semgrep peer adapter plugin with explicit `--lang` language targeting."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Callable
 
@@ -90,10 +91,10 @@ class SemgrepPlugin(PeerAdapterPlugin):
             argv=[
                 ctx.binary, "scan",
                 "--json",
-                "--metrics", "off",
+                "--metrics", "off", "--disable-version-check",
                 "--lang", lang,
                 "--pattern", _semgrep_def_pattern(lang, query),
-                str(ctx.root),
+                ".",  # relative to cwd, so result paths are too
             ],
             cwd=ctx.root,
         )
@@ -104,14 +105,20 @@ class SemgrepPlugin(PeerAdapterPlugin):
 
     def blast_pattern_command(self, ctx: PeerContext, symbol: str) -> CommandSpec:
         """Language-scoped call-pattern scan used for blast-radius comparison in run_accuracy.py."""
-        lang = _semgrep_lang(ctx)
+        # One --pattern cannot also match a method call, so write both as a rule.
+        rule = {"rules": [{
+            "id": "callers", "message": "call", "severity": "INFO", "languages": [_semgrep_lang(ctx)],
+            "pattern-either": [{"pattern": f"{symbol}(...)"}, {"pattern": f"$RECEIVER.{symbol}(...)"}],
+        }]}
+        config = ctx.state / "semgrep-callers.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps(rule), encoding="utf-8")
         return CommandSpec(
             argv=[
                 ctx.binary, "scan",
                 "--json",
-                "--metrics", "off",
-                "--lang", lang,
-                "--pattern", f"{symbol}(...)",
+                "--metrics", "off", "--disable-version-check",
+                "--config", str(config),
                 str(ctx.root),
             ],
             cwd=ctx.root,
@@ -126,7 +133,6 @@ class SemgrepPlugin(PeerAdapterPlugin):
         *,
         timeout: float = 120.0,
     ) -> dict[str, Any]:
-        import json
         import time
 
         spec = self.blast_pattern_command(

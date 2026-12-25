@@ -20,14 +20,14 @@ Each row is a separate benchmark session. **Do not compare cells across sessions
 | Run | Date | Mode | Corpora | Measured tools / arms | Artifacts |
 |---|---|---|---:|---|---|
 | `20261221-sixtool-latency` | 2026-12-21 | `latency` | 1 | devmap, codegraph, cbm, gitnexus, graphify, gortex | [REPORT.md](20261221-sixtool-latency/REPORT.md) · [summary.json](20261221-sixtool-latency/summary.json) · [latency.json](20261221-sixtool-latency/latency.json) |
-| `20261221-sixtool-accuracy` | 2026-12-21 | `accuracy` | 1 | devmap, codegraph, cbm, gitnexus, graphify, gortex | [REPORT.md](20261221-sixtool-accuracy/REPORT.md) · [summary.json](20261221-sixtool-accuracy/summary.json) · [accuracy.json](20261221-sixtool-accuracy/accuracy.json) |
-| `20261218-scip-accuracy` | 2026-12-18 | `accuracy` | 1 | devmap | [REPORT.md](20261218-scip-accuracy/REPORT.md) · [summary.json](20261218-scip-accuracy/summary.json) · [accuracy.json](20261218-scip-accuracy/accuracy.json) |
+| `20261221-sixtool-accuracy` | 2026-12-21 | `accuracy`, withdrawn: oracle not verified | 1 | devmap, codegraph, cbm, gitnexus, graphify, gortex | [REPORT.md](20261221-sixtool-accuracy/REPORT.md) · [summary.json](20261221-sixtool-accuracy/summary.json) · [accuracy.json](20261221-sixtool-accuracy/accuracy.json) |
+| `20261218-scip-accuracy` | 2026-12-18 | `accuracy`, withdrawn: oracle not verified | 1 | devmap | [REPORT.md](20261218-scip-accuracy/REPORT.md) · [summary.json](20261218-scip-accuracy/summary.json) · [accuracy.json](20261218-scip-accuracy/accuracy.json) |
 | `20261218-noise-gated-latency` | 2026-12-18 | `latency` | 1 | devmap, devmap_b | [REPORT.md](20261218-noise-gated-latency/REPORT.md) · [summary.json](20261218-noise-gated-latency/summary.json) · [latency.json](20261218-noise-gated-latency/latency.json) |
 
 ### Latest session headlines
 
 - **2026-11-05 (`20261105-orbit`, DevMap 0.2.5 vs Orbit):** Orbit beat DevMap schema 29 on **4/5 cold indexes** (1.7×–2.7× faster) and **4/5 one-file edits** (1.3×–3.2× faster); DevMap led **4/5 unchanged refreshes** and `scholarlm` cold/edit.
-- **2026-11-19 (`20261119-orbit`, edit instruction follow-up):** DevMap `main` retired **2.3×–9.9×** Orbit's instructions on one-file edits across 4 repos (load-independent metric).
+- **2026-11-19 (`20261119-orbit`, edit instruction follow-up):** DevMap `290e355b` retired **2.3×–9.9×** Orbit's instructions on one-file edits across 4 repos (load-independent metric).
 - **2026-09-14 (`20260914-v0.2.2`, six-tool matrix):** DevMap 0.2.2 led cold index and unchanged refresh across 4 corpora against the 4 other standalone CLIs, and lost one-file edit to CodeGraph on all 4 corpora.
 <!-- END GENERATED: competition-index -->
 
@@ -39,7 +39,7 @@ Each row is a separate benchmark session. **Do not compare cells across sessions
 - [Prior v0.2.0 expanded comparison — Graphify, Gortex, GitNexus, CodeGraph, codebase-memory-mcp, and ripgrep](20260912-expanded/REPORT.md)
 - [Initial DevMap/GitNexus comparison and Rust verification](20260912-52d63a1a/REPORT.md)
 
-The build-`48cd3c7` report is the latest source for per-tool **positives,
+The build-`48cd3c7` report (2026-09-13) covers per-tool **positives,
 negatives, and comparisons**: indexing and query latency with explicit
 “× faster/slower” factors, memory and storage, caller checks, update/deletion
 behavior, warnings and recovery, methodology, unverified scenarios, and
