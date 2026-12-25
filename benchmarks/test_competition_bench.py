@@ -13,6 +13,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from adapters import PeerContext, get_plugin
 from competition_bench import (
     ARMS, Adapter, BenchError, MCP, Recorder, TOOLS, accuracy_mode, bench_env,
     bootstrap_median_ci, callers_projection, check_host_load,
@@ -595,6 +596,24 @@ class ScipSamplingTests(unittest.TestCase):
             truth = scip_oracle.extract_caller_truth(index, language="python", source_root=root)
             self.assertEqual(truth["value_referenced_callees"], [["a.py", "leaf", 1]])
             self.assertEqual(set(scip_oracle.sample_callees(truth, 10)["callers"]), {"other"})
+
+    def test_sample_skips_a_callee_called_from_a_function_the_index_does_not_define(self):
+        # click's type_cast_value defines `convert` in three branches; scip-python
+        # defines it once, so the other calls were credited to type_cast_value.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "a.py").write_text("def leaf():\n    pass\ndef other():\n    pass\ndef cast():\n    if x:\n"
+                                       "        def convert(v):\n\n            return leaf()\n    return other()\n")
+            index = {"documents": [{"relative_path": "a.py", "language": "python", "occurrences": [
+                {"range": [0, 4, 8], "symbol": "x a/leaf().", "symbol_roles": 1, "enclosing_range": [0, 0, 1, 8]},
+                {"range": [2, 4, 9], "symbol": "x a/other().", "symbol_roles": 1, "enclosing_range": [2, 0, 3, 8]},
+                {"range": [4, 4, 8], "symbol": "x a/cast().", "symbol_roles": 1, "enclosing_range": [4, 0, 9, 18]},
+                {"range": [8, 19, 23], "symbol": "x a/leaf()."},
+                {"range": [9, 11, 16], "symbol": "x a/other()."},
+            ]}]}
+            truth = scip_oracle.extract_caller_truth(index, language="python", source_root=root)
+            self.assertEqual(truth["unattributed_callees"], [["a.py", "leaf", 1]])
+            self.assertEqual([edge["caller"]["symbol"] for edge in truth["edges"]], ["cast"])
 
     def test_sample_skips_a_callee_used_in_a_decorator(self):
         # skipif(not leaf()) runs at module level, but the indexer's span for the test
@@ -1480,7 +1499,7 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
         self.assertEqual(gx.build(), ["/usr/bin/gortex", "call", "reindex_repository", "--arg", f"path={root}", "--index", str(root)])
         self.assertEqual(gx.search("foo"), ["/usr/bin/gortex", "query", "symbol", "foo", "--index", str(root), "--format", "json", "--limit", "100"])
         self.assertEqual(gx.callers("foo"), ["/usr/bin/gortex", "query", "callers", "foo", "--index", str(root), "--format", "json", "--depth", "1", "--limit", "1000"])
-        self.assertEqual(gx.server(), ["/usr/bin/gortex", "mcp"])
+        self.assertEqual(gx.server()[-2:], ["/usr/bin/gortex", "mcp"])
         self.assertEqual(gx.search_call("foo"), ("search", {"operation": "symbols", "query": "foo", "options": {"limit": 100}}))
         self.assertEqual(gx.callers_call("foo")[0], "relations")
 
@@ -1583,14 +1602,17 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
             with self.assertRaises(BenchError):
                 callers_projection("cbm", "leaf", native, files=files, root=root)
 
-    def test_mcp_server_sees_the_repository_in_pwd(self):
+    def test_gortex_mcp_server_has_a_parent_inside_the_repository(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            session = MCP([sys.executable, "-c", "import os, sys; sys.stderr.write(os.environ['PWD'])"], root,
-                          {"PWD": "/elsewhere"}, root / "mcp.stderr")
-            session.process.wait(timeout=10)
-            session.close()
-            self.assertEqual((root / "mcp.stderr").read_text(), str(root))
+            fake = root / "gortex"
+            fake.write_text(f"#!{sys.executable}\nimport os, sys\n"
+                            "sys.stderr.write(os.readlink(f'/proc/{os.getppid()}/cwd') + ' ' + ' '.join(sys.argv[1:]))\n")
+            fake.chmod(0o755)
+            ctx = PeerContext(binary=str(fake), root=root, state=root, project="p")
+            spec = get_plugin("gortex").server_command(ctx)
+            done = subprocess.run(spec.argv, cwd=spec.cwd, capture_output=True, text=True, check=True)
+            self.assertEqual(done.stderr, f"{root} mcp")
 
     def test_gortex_search_and_callers_projections_and_refusals(self):
         search_res = {

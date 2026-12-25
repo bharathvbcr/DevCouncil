@@ -111,7 +111,9 @@ class GortexPlugin(PeerAdapterPlugin):
         )
 
     def server_command(self, ctx: PeerContext) -> CommandSpec:
-        return CommandSpec(argv=[ctx.binary, "mcp"], cwd=ctx.root)
+        # It serves the repository its parent process stands in, as an editor would, not
+        # its own directory. The shell is that parent; `exit` keeps it from exec'ing.
+        return CommandSpec(argv=["sh", "-c", '"$0" "$@"; exit $?', ctx.binary, "mcp"], cwd=ctx.root)
 
     def search_mcp(self, ctx: PeerContext, query: str) -> McpCallSpec:
         return McpCallSpec("search", {"operation": "symbols", "query": query, "options": {"limit": 100}})

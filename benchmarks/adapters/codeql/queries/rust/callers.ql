@@ -17,6 +17,7 @@ Function named(AstNode n) {
 from Function caller, Call call, Function callee
 where
   callee = call.getStaticTarget() and
+  callee.fromSource() and
   caller = named(call)
 select caller.getLocation().getFile().getRelativePath(), caller.getName().getText(),
   callee.getName().getText()

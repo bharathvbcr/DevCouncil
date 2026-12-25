@@ -277,9 +277,7 @@ class MCP:
         self.started = time.perf_counter()
         self.stderr = stderr.open("wb")
         self.frames = stderr.with_suffix(".frames.jsonl").open("ab")
-        # Popen moves the child without updating PWD, and Gortex trusts PWD to tell which
-        # repository it is serving.
-        self.process = subprocess.Popen(argv, cwd=cwd, env={**env, "PWD": str(cwd)}, stdin=subprocess.PIPE,
+        self.process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=self.stderr,
                                         start_new_session=True)
         self.selector = selectors.DefaultSelector()

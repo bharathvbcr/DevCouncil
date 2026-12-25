@@ -171,6 +171,12 @@ class FabricatedFlagRejectionTests(unittest.TestCase):
         sample_map = "src/service.py:\n⋮...\n│def direct_target():\n⋮...\n"
         self.assertEqual(parse_aider_repo_map(sample_map), {("src/service.py", "direct_target")})
 
+    def test_codeql_go_database_includes_test_files(self) -> None:
+        for language, included in (("go", True), ("python", False)):
+            ctx = PeerContext(binary="/bin/codeql", root=Path("/r"), state=Path("/s"), project="p", language=language)
+            argv = get_plugin("codeql").build_command(ctx).argv
+            self.assertEqual("--extractor-option=go.extract_tests=true" in argv, included)
+
     def test_impact_names_the_defining_file_and_cbm_owns_its_daemon(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
@@ -309,7 +315,8 @@ class PreflightAndDirectTimingTests(unittest.TestCase):
             self.assertEqual(adapter.search("sym")[0], bin_path, peer)
             self.assertEqual(adapter.callers("sym")[0], bin_path, peer)
             server = "/opt/peers/graphify-mcp" if peer == "graphify" else bin_path
-            self.assertEqual(adapter.server()[0], server, peer)
+            # Gortex needs a shell as its parent; only warm MCP calls are timed.
+            self.assertEqual(adapter.server()[3 if peer == "gortex" else 0], server, peer)
 
 
 if __name__ == "__main__":

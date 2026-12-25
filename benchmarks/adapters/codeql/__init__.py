@@ -123,6 +123,8 @@ class CodeQLPlugin(PeerAdapterPlugin):
                 f"--language={lang}",
                 "--source-root", str(ctx.root),
                 "--overwrite",
+                # Test files are left out of a Go database by default; the truth has them.
+                *(["--extractor-option=go.extract_tests=true"] if lang == "go" else []),
             ],
             cwd=ctx.root,
         )

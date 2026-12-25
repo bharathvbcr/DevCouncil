@@ -501,6 +501,34 @@ def _is_call_site(lines: list[str], span: tuple[int, int, int, int]) -> bool:
     return end_line < len(lines) and _CALL_RE.match(lines[end_line], end_col) is not None
 
 
+_FUNCTION_RE = re.compile(
+    r"\b(?:def|func|fn|function)\s+([A-Za-z_]\w*)|\b(?:const|let|var)\s+([A-Za-z_]\w*)\b.*(?:=>|\bfunction\b)")
+
+
+def _inside_undefined_function(
+    lines: list[str], line: int, caller_line: int, defined: set[tuple[int, int]]
+) -> bool:
+    """Whether a function the index has no definition for encloses `line`, by indentation.
+
+    An indexer may keep a nested function as an unnamed local, or define a name once
+    that the source defines three times. Its calls would then be credited to the outer
+    function, and a tool that names the real caller marked wrong.
+    """
+    def indent(text: str) -> int:
+        return len(text) - len(text.lstrip())
+
+    depth = indent(lines[line])
+    for number in range(line - 1, caller_line, -1):
+        text = lines[number]
+        if not text.strip() or indent(text) >= depth:
+            continue
+        depth = indent(text)
+        match = _FUNCTION_RE.search(text)
+        if match and (number, match.start(match.lastindex)) not in defined:
+            return True
+    return False
+
+
 def extract_caller_truth(
     scip_index: dict[str, Any],
     *,
@@ -625,6 +653,7 @@ def extract_caller_truth(
         )
         callable_defs = [d for d in local_defs if d["callable"]]
         enclosing_pool = callable_defs
+        defined_at = {d["range"][:2] for d in callable_defs}
 
         for occ in occurrences:
             roles = int(occ.get("symbol_roles") or 0)
@@ -653,7 +682,8 @@ def extract_caller_truth(
                 unattributed.add((callee["file"], callee["symbol"], callee["line"]))
                 continue
             caller = min(enclosing, key=lambda d: _span_size(d["enclosing_range"]))
-            if occ_span[:2] < caller["range"][:2]:
+            if occ_span[:2] < caller["range"][:2] or (source_lines is not None and _inside_undefined_function(
+                    source_lines, occ_line, caller["range"][0], defined_at)):
                 # A decorator or attribute sits in the definition's span but runs
                 # outside it, so tools rightly differ on who the caller is.
                 unattributed.add((callee["file"], callee["symbol"], callee["line"]))
