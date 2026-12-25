@@ -1139,6 +1139,53 @@ fn assert_matches_cold(root: &std::path::Path) {
     assert_eq!(incremental_analysis, analysis(root));
 }
 
+/// `#[cfg(test)]` on a `mod` declaration decides the scope of another file. An
+/// edit that adds or removes it must reach that file's dead rows, and those of
+/// the modules it declares, though neither changed.
+#[test]
+fn an_edit_of_a_test_only_mod_declaration_reaches_the_files_it_mounts() {
+    let root = scratch("test-mod");
+    write_independent_tree(&root);
+    let krate = root.join("crate/src");
+    std::fs::create_dir_all(krate.join("suite")).unwrap();
+    std::fs::write(
+        root.join("crate/Cargo.toml"),
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let lib = krate.join("lib.rs");
+    let plain = "mod suite;\npub fn entry() -> u32 { 1 }\n";
+    let gated = format!("#[cfg(test)]\n{plain}");
+    std::fs::write(&lib, plain).unwrap();
+    std::fs::write(
+        krate.join("suite/mod.rs"),
+        "mod helpers;\nfn unused_in_suite() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        krate.join("suite/helpers.rs"),
+        "fn unused_in_helpers() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    build(&root);
+    let before = dead(&root);
+    std::fs::write(&lib, &gated).unwrap();
+    build(&root);
+    assert_ne!(before, dead(&root), "the gate must change the dead rows");
+    let gated_rows = dead(&root);
+    assert_matches_cold(&root);
+    std::fs::write(&lib, plain).unwrap();
+    build(&root);
+    assert_ne!(
+        gated_rows,
+        dead(&root),
+        "removing the gate must change them back"
+    );
+    assert_matches_cold(&root);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A contract artifact's node belongs to no source file, so an incremental
 /// build that reloads the graph file by file has to put it back.
 #[test]

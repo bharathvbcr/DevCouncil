@@ -3469,77 +3469,54 @@ fn resolve_rust_mod_file<'a>(
     known_files.get(as_mod.as_str()).copied()
 }
 
-/// Rust files declared exclusively via `#[cfg(test)] mod <name>;` (and any
-/// submodules nested inside them). These files do not carry `#[cfg(test)]`
-/// internally, so their test scope must be propagated from their parent module.
-fn rust_cfg_test_mod_files(extractions: &[Extraction]) -> HashSet<String> {
-    let known_rust: HashSet<&str> = extractions
-        .iter()
-        .filter(|e| e.language == "rust")
-        .map(|e| e.file_path.as_str())
-        .collect();
-    if known_rust.is_empty() {
+/// Rust files only a test build compiles: every `mod` declaration that mounts
+/// one is under `#[cfg(test)]`, or is written in a file of this set. The file
+/// itself does not say so, so the scope has to come from its parents.
+pub(crate) fn rust_cfg_test_mod_files(extractions: &[Extraction]) -> HashSet<String> {
+    const TEST_SCOPED: &str = "#[cfg(test)] ";
+    let rust = || extractions.iter().filter(|ext| ext.language == "rust");
+    let is_test_scoped = |raw_import: &str| raw_import.trim_start().starts_with(TEST_SCOPED);
+    if !rust().any(|ext| {
+        ext.imports
+            .iter()
+            .any(|import| is_test_scoped(&import.raw_import))
+    }) {
         return HashSet::new();
     }
-    let by_path: HashMap<&str, &Extraction> = extractions
-        .iter()
-        .filter(|e| e.language == "rust")
-        .map(|e| (e.file_path.as_str(), e))
-        .collect();
-
-    let mut cfg_test_targets: HashSet<&str> = HashSet::new();
-    let mut non_test_targets: HashSet<&str> = HashSet::new();
-
-    for ext in extractions.iter().filter(|e| e.language == "rust") {
-        for imp in &ext.imports {
-            let trimmed = imp.raw_import.trim_start();
-            let is_cfg_test_mod = trimmed.starts_with("#[cfg(test)] ");
-            let is_plain_mod = !is_cfg_test_mod
-                && (trimmed.starts_with("mod ")
-                    || trimmed.starts_with("pub mod ")
-                    || trimmed.starts_with("pub("));
-            if !is_cfg_test_mod && !is_plain_mod {
+    let known: HashSet<&str> = rust().map(|ext| ext.file_path.as_str()).collect();
+    // Mounted file -> the files declaring it, and whether the declaration is
+    // itself test-only; and the other way round.
+    let mut mounts: HashMap<&str, Vec<(&str, bool)>> = HashMap::new();
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for ext in rust() {
+        let parent = ext.file_path.as_str();
+        for import in &ext.imports {
+            if rust_mod_declaration_name(&import.raw_import).is_none() {
                 continue;
             }
-            if let Some(target) =
-                resolve_rust_mod_file(&ext.file_path, &imp.module_specifier, &known_rust)
-            {
-                if is_cfg_test_mod {
-                    cfg_test_targets.insert(target);
-                } else if is_plain_mod && imp.raw_import.contains("mod ") {
-                    non_test_targets.insert(target);
-                }
+            if let Some(target) = resolve_rust_mod_file(parent, &import.module_specifier, &known) {
+                mounts
+                    .entry(target)
+                    .or_default()
+                    .push((parent, is_test_scoped(&import.raw_import)));
+                children.entry(parent).or_default().push(target);
             }
         }
     }
-
-    // Only mark files that are not also mounted as non-test modules elsewhere.
-    let mut result: HashSet<String> = cfg_test_targets
-        .into_iter()
-        .filter(|target| !non_test_targets.contains(target))
-        .map(str::to_string)
-        .collect();
-
-    // Propagate transitively to child `mod` files declared inside a test module.
-    let mut queue: Vec<String> = result.iter().cloned().collect();
-    while let Some(file) = queue.pop() {
-        let Some(ext) = by_path.get(file.as_str()) else {
+    let mut test_only: HashSet<&str> = HashSet::new();
+    let mut pending: Vec<&str> = mounts.keys().copied().collect();
+    while let Some(file) = pending.pop() {
+        if test_only.contains(file)
+            || !mounts[file]
+                .iter()
+                .all(|(parent, test_scoped)| *test_scoped || test_only.contains(parent))
+        {
             continue;
-        };
-        for imp in &ext.imports {
-            if !imp.raw_import.contains("mod ") {
-                continue;
-            }
-            if let Some(target) =
-                resolve_rust_mod_file(&ext.file_path, &imp.module_specifier, &known_rust)
-            {
-                if !non_test_targets.contains(target) && result.insert(target.to_string()) {
-                    queue.push(target.to_string());
-                }
-            }
         }
+        test_only.insert(file);
+        pending.extend(children.get(file).into_iter().flatten().copied());
     }
-    result
+    test_only.into_iter().map(str::to_string).collect()
 }
 
 /// The symbols of one file, as a `pub use` of a module written in it finds them.
