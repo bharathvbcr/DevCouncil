@@ -85,17 +85,20 @@ type prGateJob struct {
 	crossRepository bool
 	prTitle         string
 	prBody          string
+	// toolVersion is read once, when the job starts, and keys every verdict the
+	// job looks up or stores: a tool replaced while the job runs must not file
+	// the old tool's result under the new version.
+	toolVersion string
 }
 
 // Server serves GitHub App webhooks and runs PR Gate analyses asynchronously on
 // a bounded worker pool so webhook responses always beat GitHub's 10s timeout.
 type Server struct {
-	cfg         ServerConfig
-	deliveries  *DeliveryCache
-	verdicts    *VerdictCache
-	toolVersion string
-	limiter     *KeyedRateLimiter
-	jobTimeout  time.Duration
+	cfg        ServerConfig
+	deliveries *DeliveryCache
+	verdicts   *VerdictCache
+	limiter    *KeyedRateLimiter
+	jobTimeout time.Duration
 
 	mu       sync.RWMutex
 	closed   bool
@@ -116,15 +119,6 @@ func NewServer(cfg ServerConfig) *Server {
 	verdicts := cfg.Verdicts
 	if verdicts == nil {
 		verdicts = NewVerdictCache(DefaultVerdictTTL, DefaultVerdictMaxEntries)
-	}
-	toolVersion := strings.TrimSpace(cfg.ToolVersion)
-	if toolVersion == "" {
-		if provider, ok := cfg.Runner.(ToolVersionProvider); ok {
-			toolVersion = strings.TrimSpace(provider.ToolVersion())
-		}
-	}
-	if toolVersion == "" {
-		toolVersion = "default"
 	}
 	limiter := cfg.RateLimiter
 	if limiter == nil {
@@ -174,15 +168,14 @@ func NewServer(cfg ServerConfig) *Server {
 
 	baseCtx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:         cfg,
-		deliveries:  deliveries,
-		verdicts:    verdicts,
-		toolVersion: toolVersion,
-		limiter:     limiter,
-		jobTimeout:  jobTimeout,
-		jobs:        make(chan prGateJob, queueCap),
-		baseCtx:     baseCtx,
-		cancel:      cancel,
+		cfg:        cfg,
+		deliveries: deliveries,
+		verdicts:   verdicts,
+		limiter:    limiter,
+		jobTimeout: jobTimeout,
+		jobs:       make(chan prGateJob, queueCap),
+		baseCtx:    baseCtx,
+		cancel:     cancel,
 	}
 	for i := 0; i < workers; i++ {
 		s.wg.Add(1)
@@ -312,9 +305,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
 			return
 		}
-		switch ev.Action {
-		case "opened", "synchronize", "reopened":
-		default:
+		if !ev.RequestsRun() {
 			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
 			return
 		}
@@ -450,6 +441,21 @@ func (s *Server) workerLoop() {
 	}
 }
 
+// currentToolVersion returns the configured version, or asks the runner for the
+// version of the tools as they are now, since a binary may be upgraded in place
+// under a running server.
+func (s *Server) currentToolVersion() string {
+	if v := strings.TrimSpace(s.cfg.ToolVersion); v != "" {
+		return v
+	}
+	if provider, ok := s.cfg.Runner.(ToolVersionProvider); ok {
+		if v := strings.TrimSpace(provider.ToolVersion()); v != "" {
+			return v
+		}
+	}
+	return "default"
+}
+
 // publishContext bounds rendering or posting a final Check Run. It derives from
 // the server context, not the job's: a job that used up its whole timeout must
 // still complete the check it left in_progress, while a forced Shutdown still
@@ -462,6 +468,7 @@ func (s *Server) publishContext() (context.Context, context.CancelFunc) {
 // inline reviews, the relay notification and review dispatch keep the job
 // context, so they are skipped once it has expired.
 func (s *Server) processJob(job prGateJob) {
+	job.toolVersion = s.currentToolVersion()
 	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
 	defer cancel()
 
@@ -548,7 +555,7 @@ func (s *Server) processJob(job prGateJob) {
 		Repo:           job.repoName,
 		BaseSHA:        job.baseSHA,
 		HeadSHA:        job.headSHA,
-		ToolVersion:    s.toolVersion,
+		ToolVersion:    job.toolVersion,
 	}
 
 	if cached, hit := s.verdicts.GetByCommit(commitKey); hit {
@@ -595,7 +602,7 @@ func (s *Server) processJob(job prGateJob) {
 				InspectedSiblings: inspectedCount,
 				DedupDegraded:     dedupDegraded,
 				VerdictCache:      s.verdicts,
-				ToolVersion:       s.toolVersion,
+				ToolVersion:       job.toolVersion,
 			}
 			freshDedup, dedupErr := dedupRunner.RunDedupOnly(ctx, runReq)
 			renderCtx, renderCancel := s.publishContext()
@@ -644,7 +651,7 @@ func (s *Server) processJob(job prGateJob) {
 			InspectedSiblings: inspectedCount,
 			DedupDegraded:     dedupDegraded,
 			VerdictCache:      s.verdicts,
-			ToolVersion:       s.toolVersion,
+			ToolVersion:       job.toolVersion,
 		}
 
 		if suiteRunner, ok := s.cfg.Runner.(SuiteRunner); ok {
@@ -681,7 +688,7 @@ func (s *Server) processJob(job prGateJob) {
 							Repo:            job.repoName,
 							BaseRef:         job.baseRef,
 							ExactDiffDigest: suite.ExactDiffDigest,
-							ToolVersion:     s.toolVersion,
+							ToolVersion:     job.toolVersion,
 						}
 					}
 					var impactedFiles, touchedSymbols []string
@@ -813,7 +820,7 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 		EventType:      job.eventType,
 		Private:        !job.repository.IsPublic(),
 		VerdictCache:   s.verdicts,
-		ToolVersion:    s.toolVersion,
+		ToolVersion:    job.toolVersion,
 	}
 
 	var devMapSlices []ReviewDispatchDevMapSlice
@@ -1058,6 +1065,15 @@ func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGat
 				targetSet[path] = struct{}{}
 			}
 		}
+		if targetPR.HasRenames {
+			oldPaths, renameErr := s.renamedFromPaths(ctx, token, job, job.pullNumber)
+			if renameErr != nil {
+				degraded = append(degraded, "list_target_pr_files_failed")
+			}
+			for _, path := range oldPaths {
+				targetSet[path] = struct{}{}
+			}
+		}
 	} else {
 		targetFiles, fileErr := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, job.pullNumber, MaxPRFilesPerPR)
 		if fileErr != nil {
@@ -1069,6 +1085,9 @@ func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGat
 				targetSet[f.Filename] = struct{}{}
 			}
 		}
+		for _, path := range previousPaths(targetFiles) {
+			targetSet[path] = struct{}{}
+		}
 	}
 	if len(targetSet) == 0 {
 		return nil, len(candidates), dedupAndSortStrings(degraded)
@@ -1079,15 +1098,14 @@ func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGat
 		if pr.FilesHasNextPage {
 			degraded = append(degraded, fmt.Sprintf("sibling_files_truncated_pr_%d", pr.Number))
 		}
-		var shared []string
-		seenPath := make(map[string]struct{})
-		for _, path := range pr.Files {
-			if _, ok := targetSet[path]; ok {
-				if _, dup := seenPath[path]; !dup {
-					seenPath[path] = struct{}{}
-					shared = append(shared, path)
-				}
+		shared := sharedPaths(pr.Files, targetSet)
+		// Only a sibling that is not already selected needs the extra request.
+		if len(shared) == 0 && pr.HasRenames {
+			oldPaths, renameErr := s.renamedFromPaths(ctx, token, job, pr.Number)
+			if renameErr != nil {
+				degraded = append(degraded, fmt.Sprintf("list_sibling_pr_files_failed_pr_%d", pr.Number))
 			}
+			shared = sharedPaths(oldPaths, targetSet)
 		}
 		if len(shared) == 0 {
 			continue

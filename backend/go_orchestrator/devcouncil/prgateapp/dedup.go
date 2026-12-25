@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"go/parser"
 	"go/scanner"
@@ -58,6 +59,10 @@ type SiblingOverlap struct {
 	OverlappingPaths     []string `json:"overlapping_paths,omitempty"`
 	HasConflict          bool     `json:"has_conflict"`
 	ConflictPaths        []string `json:"conflict_paths,omitempty"`
+
+	// PatchIDOnlyMatch marks an equal patch-id whose change is not the same one,
+	// or could not be shown to be. It is advisory and never set with DuplicatePatch.
+	PatchIDOnlyMatch bool `json:"patch_id_only_match,omitempty"`
 }
 
 // DedupReport summarizes pre-CI deduplication and merge collision checks.
@@ -74,13 +79,18 @@ type DedupReport struct {
 	Degraded          []string                     `json:"degraded,omitempty"`
 	MergeQueuePlan    *devmap.MergeQueuePlanReport `json:"merge_queue_plan,omitempty"`
 	MergeQueueLabels  map[string]string            `json:"merge_queue_labels,omitempty"`
+
+	// Advisory holds codes for optional comparisons that did not run. Unlike
+	// Degraded they never fail the check.
+	Advisory []string `json:"advisory,omitempty"`
 }
 
 // HasBlockingCollision reports whether the dedup report detected a duplicate
-// patch (exact patch-id or safe Type-1 AST duplicate), a 3-way merge conflict
-// with any open sibling pull request, or a blocking/unverified DevMap Stage 4
-// merge-queue plan. Type-2 structural matches and Type-3 MinHash near-clones
-// are advisory only and do not trigger auto-close or blocking collision.
+// patch (the same change by patch-id and resulting tree, or a safe Type-1 AST
+// duplicate), a 3-way merge conflict with any open sibling pull request, or a
+// blocking/unverified DevMap Stage 4 merge-queue plan. Type-2 structural matches
+// and Type-3 MinHash near-clones are advisory only and do not trigger auto-close
+// or blocking collision.
 func (r DedupReport) HasBlockingCollision() bool {
 	for _, ov := range r.Overlaps {
 		if ov.DuplicatePatch || ov.HasConflict {
@@ -167,7 +177,8 @@ func runLocalDedup(
 }
 
 // runLocalDedupWithDevMap runs 2-stage PR deduplication strictly locally:
-// Stage 1 runs fast `git patch-id --stable` matching; Stage 2 invokes
+// Stage 1 runs fast `git patch-id --stable` matching, confirmed by comparing the
+// trees both changes produce on one base; Stage 2 invokes
 // `devmap diff-fingerprint --json` on non-matching sibling PRs when devmapBin
 // is provided, recording Type-1 exact AST matches, Type-2 structural matches,
 // and Type-3 MinHash Jaccard near-clones.
@@ -226,6 +237,11 @@ func runLocalDedupWithDevMap(
 	)
 	if strings.TrimSpace(devmapBin) != "" {
 		dmClient = devmap.New(devmapBin, repoDir)
+		// devmap parses an untrusted checkout: it gets the checkout's allowlisted
+		// environment, never the server's, which holds the webhook secret.
+		if noAuthGitEnv != nil {
+			dmClient.Env = append(append([]string(nil), noAuthGitEnv...), "GOTOOLCHAIN=local")
+		}
 	}
 
 	// Deterministic order by PR number ascending.
@@ -283,25 +299,42 @@ func runLocalDedupWithDevMap(
 			report.Degraded = append(report.Degraded, fmt.Sprintf("sibling_patch_id_failed_pr_%d", sib.Number))
 		} else {
 			ov.PatchID = sibPatchID
-			if targetPatchID != "" && sibPatchID != "" && targetPatchID == sibPatchID {
-				ov.DuplicatePatch = true
-				ov.SafeAutoClose = true
-				ov.SimilarityScore = 1.0
+			if targetPatchID != "" && targetPatchID == sibPatchID {
+				same, sameErr := sameChangeOnBase(ctx, repoDir, noAuthGitEnv, targetBase, headSHA, sibBase, sib.HeadSHA)
+				switch {
+				case sameErr != nil:
+					report.Degraded = append(report.Degraded, fmt.Sprintf("sibling_duplicate_check_failed_pr_%d", sib.Number))
+				case same:
+					ov.DuplicatePatch = true
+					ov.SafeAutoClose = true
+					ov.SimilarityScore = 1.0
+				default:
+					ov.PatchIDOnlyMatch = true
+				}
 			}
 		}
 
 		// Stage 2: AST diff-fingerprint comparison on non-matching patch-ids or overlapping paths.
-		if !ov.DuplicatePatch && dmClient != nil && (len(ov.OverlappingPaths) > 0 || targetPatchID != sibPatchID) {
+		// Fingerprints ignore whitespace and position too, so they cannot overrule
+		// Stage 1 having found two different changes under one patch-id.
+		var sibFP *devmap.DiffFingerprint
+		if !ov.DuplicatePatch && !ov.PatchIDOnlyMatch && dmClient != nil && (len(ov.OverlappingPaths) > 0 || targetPatchID != sibPatchID) {
 			if !targetFPComputed {
 				targetFPComputed = true
 				if fp, fpErr := dmClient.DiffFingerprint(ctx, targetBase, headSHA); fpErr == nil {
 					targetFP = fp
 					report.TargetType1Hash = fp.Type1Hash
 					report.TargetType2Hash = fp.Type2Hash
+				} else {
+					report.Advisory = append(report.Advisory, "target_fingerprint_failed")
 				}
 			}
 			if targetFP != nil {
-				if sibFP, sibErr := dmClient.DiffFingerprint(ctx, sibBase, sib.HeadSHA); sibErr == nil {
+				fp, fpErr := dmClient.DiffFingerprint(ctx, sibBase, sib.HeadSHA)
+				if fpErr != nil {
+					report.Advisory = append(report.Advisory, fmt.Sprintf("sibling_fingerprint_failed_pr_%d", sib.Number))
+				} else {
+					sibFP = fp
 					cmp := devmap.CompareDiffFingerprints(targetFP, sibFP, devmap.DefaultType3JaccardThreshold)
 					switch cmp.MatchKind {
 					case devmap.DiffMatchType1Exact:
@@ -327,11 +360,11 @@ func runLocalDedupWithDevMap(
 			}
 		}
 
-		// Stage 2 fallback: without a DevMap fingerprint for the target, sibling
+		// Stage 2 fallback: without a DevMap fingerprint for both sides, sibling
 		// PRs that change exactly the same Go files are compared by their
 		// comment- and whitespace-immune Go token streams (Type-1 only). Any
 		// non-Go file, parse error or path mismatch fails closed to no match.
-		if !ov.DuplicatePatch && targetFP == nil && targetFilesErr == nil && sibFilesErr == nil &&
+		if !ov.DuplicatePatch && (targetFP == nil || sibFP == nil) && targetFilesErr == nil && sibFilesErr == nil &&
 			len(targetFiles) > 0 && sameStringSet(targetFiles, sibFiles) &&
 			goType1DuplicatePRs(ctx, repoDir, noAuthGitEnv, headSHA, sib.HeadSHA, targetFiles) {
 			// Every file is byte-equal or Go-token-equal, the same guarantee
@@ -341,6 +374,7 @@ func runLocalDedupWithDevMap(
 			ov.SimilarityScore = 1.0
 			ov.SafeAutoClose = true
 			ov.DuplicatePatch = true
+			ov.PatchIDOnlyMatch = false
 		}
 
 		// Quarantined 3-way merge-tree check against the common ancestor of
@@ -364,7 +398,69 @@ func runLocalDedupWithDevMap(
 	}
 
 	report.Degraded = dedupAndSortStrings(report.Degraded)
+	report.Advisory = dedupAndSortStrings(report.Advisory)
 	return report
+}
+
+// sameChangeOnBase reports whether the sibling's change (sibBase..sibHead),
+// applied to targetBase, gives exactly the target's tree. An equal patch-id does
+// not show that: it ignores whitespace and line numbers, so one line added to
+// two different sections has a single id. A change that does not apply cleanly
+// is not shown to be the same.
+func sameChangeOnBase(ctx context.Context, repoDir string, env []string, targetBase, headSHA, sibBase, sibHead string) (bool, error) {
+	targetTree, err := runHardenedGitBytes(ctx, repoDir, env, maxGitOutputBytes, "rev-parse", "--verify", headSHA+"^{tree}")
+	if err != nil {
+		return false, err
+	}
+	sibTree, err := runHardenedGitBytes(ctx, repoDir, env, maxGitOutputBytes,
+		"merge-tree", "--write-tree", "--no-messages", "--merge-base="+sibBase, targetBase, sibHead)
+	if err != nil {
+		// merge-tree exits 1 for a conflict and higher for a failure.
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return false, nil
+		}
+		return false, err
+	}
+	return bytes.Equal(bytes.TrimSpace(targetTree), bytes.TrimSpace(sibTree)), nil
+}
+
+// previousPaths returns the valid old paths of the renamed files in files.
+func previousPaths(files []PullRequestFile) []string {
+	var out []string
+	for _, f := range files {
+		if f.Status == "renamed" && f.PreviousFilename != "" && gitrev.CheckRepoPath(f.PreviousFilename) == nil {
+			out = append(out, f.PreviousFilename)
+		}
+	}
+	return out
+}
+
+// renamedFromPaths fetches the old paths of a pull request's renamed files. An
+// edit to the old path of a file another pull request renames can conflict with
+// it, and GraphQL reports only the new path.
+func (s *Server) renamedFromPaths(ctx context.Context, token string, job prGateJob, pullNumber int) ([]string, error) {
+	files, err := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, pullNumber, MaxPRFilesPerPR)
+	if err != nil {
+		return nil, err
+	}
+	return previousPaths(files), nil
+}
+
+// sharedPaths returns the distinct paths that are in set, in their given order.
+func sharedPaths(paths []string, set map[string]struct{}) []string {
+	var shared []string
+	seen := make(map[string]struct{})
+	for _, path := range paths {
+		if _, ok := set[path]; !ok {
+			continue
+		}
+		if _, dup := seen[path]; !dup {
+			seen[path] = struct{}{}
+			shared = append(shared, path)
+		}
+	}
+	return shared
 }
 
 // sameStringSet reports whether a and b hold the same strings, ignoring order.
@@ -673,7 +769,7 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 	case len(report.Overlaps) > 0:
 		title = fmt.Sprintf("DevCouncil PR Dedup: clean merge (%d sibling PR(s) edit overlapping paths)%s", len(report.Overlaps), planMeta)
 	default:
-		title = fmt.Sprintf("DevCouncil PR Dedup: clean (%d open sibling PR(s) checked)%s", report.InspectedSiblings, planMeta)
+		title = fmt.Sprintf("DevCouncil PR Dedup: clean (%d of %d open sibling PR(s) compared)%s", report.FetchedSiblings, report.InspectedSiblings, planMeta)
 	}
 
 	var b strings.Builder
@@ -736,6 +832,20 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 		for _, code := range report.Degraded {
 			fmt.Fprintf(&b, "- `%s`: pre-CI deduplication check could not complete cleanly.\n", sanitizeCode(code))
 		}
+	}
+
+	var notes []string
+	for _, ov := range report.Overlaps {
+		if ov.PatchIDOnlyMatch {
+			notes = append(notes, fmt.Sprintf("- Sibling PR #%d has the same patch-id but was not confirmed as the same change; patch-id ignores whitespace and position.\n", ov.Number))
+		}
+	}
+	for _, code := range report.Advisory {
+		notes = append(notes, fmt.Sprintf("- `%s`: optional AST duplicate comparison did not run.\n", sanitizeCode(code)))
+	}
+	if len(notes) > 0 {
+		b.WriteString("\n#### Advisory Notes (Not Blocking)\n\n")
+		b.WriteString(strings.Join(notes, ""))
 	}
 
 	if report.MergeQueuePlan != nil {

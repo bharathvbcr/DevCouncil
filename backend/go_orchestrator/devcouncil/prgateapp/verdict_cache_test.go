@@ -101,6 +101,44 @@ func sampleCleanSuite(baseSHA, headSHA, baseRef, patchID string, changedFiles []
 	}
 }
 
+// upgradedRunner reports the version of a tool that is replaced while its first
+// run is in progress.
+type upgradedRunner struct {
+	trackingSuiteRunner
+	version string
+}
+
+func (r *upgradedRunner) ToolVersion() string { return r.version }
+
+func (r *upgradedRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, error) {
+	r.version = "v2"
+	return r.trackingSuiteRunner.RunSuite(ctx, req)
+}
+
+func TestVerdictCacheMissesAfterToolUpgradeInPlace(t *testing.T) {
+	runner := &upgradedRunner{version: "v1"}
+	runner.suiteResult = sampleCleanSuite(testBaseSHA, testHeadSHA, "main", "aaaa111122223333444455556666777788889999", []string{"src/app.go"})
+	srv := NewServer(ServerConfig{WebhookSecret: testSecret, GitHub: &fakeGitHub{}, Runner: runner})
+	defer srv.Shutdown(context.Background())
+
+	body := makePRPayload(t, false, "public")
+	// The first verdict belongs to v1, so the second run is needed; the third
+	// has a v2 verdict to reuse.
+	for i, wantRuns := range []int{1, 2, 2} {
+		rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), fmt.Sprintf("delivery-upgrade-%d", i), "pull_request")
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("delivery %d: status %d", i, rec.Code)
+		}
+		waitIdle(t, srv)
+		if got, _ := runner.counts(); got != wantRuns {
+			t.Fatalf("after delivery %d: %d suite runs, want %d", i, got, wantRuns)
+		}
+	}
+	if first, second := runner.suiteCalls[0].ToolVersion, runner.suiteCalls[1].ToolVersion; first != "v1" || second != "v2" {
+		t.Fatalf("runs were given versions %q and %q, want v1 and v2", first, second)
+	}
+}
+
 func TestVerdictCacheExactHitOnReopenAndMergeGroup(t *testing.T) {
 	gh := &fakeGitHub{}
 	runner := &trackingSuiteRunner{

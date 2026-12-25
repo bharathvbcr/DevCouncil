@@ -118,8 +118,9 @@ type OpenPullRequest struct {
 // PullRequestFile is the subset of GitHub's `GET /repos/{owner}/{repo}/pulls/{pull_number}/files`
 // item needed to detect overlapping edited paths before fetching sibling commits.
 type PullRequestFile struct {
-	Filename string `json:"filename"`
-	Status   string `json:"status,omitempty"`
+	Filename         string `json:"filename"`
+	Status           string `json:"status,omitempty"`
+	PreviousFilename string `json:"previous_filename,omitempty"`
 }
 
 // GraphQLPullRequest holds one open pull request node returned by the single-round-trip
@@ -130,6 +131,9 @@ type GraphQLPullRequest struct {
 	BaseSHA          string
 	Files            []string
 	FilesHasNextPage bool
+	// HasRenames reports a renamed file. GraphQL lists only its new path; the
+	// old one is in PullRequestFile.PreviousFilename.
+	HasRenames bool
 }
 
 // SiblingDiscoverySnapshot holds open pull requests targeting a base branch,
@@ -546,6 +550,7 @@ const siblingDiscoveryWithMergeQueueQuery = `query($owner: String!, $repo: Strin
         files(first: $maxFiles) {
           nodes {
             path
+            changeType
           }
           pageInfo {
             hasNextPage
@@ -569,6 +574,7 @@ const siblingDiscoveryFallbackQuery = `query($owner: String!, $repo: String!, $b
         files(first: $maxFiles) {
           nodes {
             path
+            changeType
           }
           pageInfo {
             hasNextPage
@@ -711,7 +717,8 @@ type siblingDiscoveryGraphQLData struct {
 				BaseRefOid string `json:"baseRefOid"`
 				Files      *struct {
 					Nodes []*struct {
-						Path string `json:"path"`
+						Path       string `json:"path"`
+						ChangeType string `json:"changeType"`
 					} `json:"nodes"`
 					PageInfo struct {
 						HasNextPage bool `json:"hasNextPage"`
@@ -811,6 +818,7 @@ func (c *HTTPGitHubClient) QuerySiblingPRs(ctx context.Context, token, owner, re
 				for _, f := range node.Files.Nodes {
 					if f != nil && f.Path != "" {
 						item.Files = append(item.Files, f.Path)
+						item.HasRenames = item.HasRenames || f.ChangeType == "RENAMED"
 					}
 				}
 			}

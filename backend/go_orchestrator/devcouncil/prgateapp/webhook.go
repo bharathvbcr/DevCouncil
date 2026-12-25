@@ -45,11 +45,33 @@ const (
 // PullRequestEvent is the subset of GitHub's `pull_request` webhook payload
 // consumed by the PR Gate GitHub App.
 type PullRequestEvent struct {
-	Action       string          `json:"action"`
-	Number       int             `json:"number"`
-	PullRequest  PullRequestBody `json:"pull_request"`
-	Repository   RepositoryBody  `json:"repository"`
-	Installation InstallationRef `json:"installation"`
+	Action       string              `json:"action"`
+	Number       int                 `json:"number"`
+	PullRequest  PullRequestBody     `json:"pull_request"`
+	Changes      *PullRequestChanges `json:"changes,omitempty"`
+	Repository   RepositoryBody      `json:"repository"`
+	Installation InstallationRef     `json:"installation"`
+}
+
+// PullRequestChanges names what an `edited` action changed. Base is present
+// only when the pull request was retargeted onto another branch.
+type PullRequestChanges struct {
+	Base *struct{} `json:"base,omitempty"`
+}
+
+// RequestsRun reports whether the event can change the gate's verdict. A
+// retarget keeps the head commit, so without a run the checks posted for the
+// old base branch would go on standing for the new one. Other edits touch only
+// the title or description.
+func (e PullRequestEvent) RequestsRun() bool {
+	switch e.Action {
+	case "opened", "synchronize", "reopened":
+		return true
+	case "edited":
+		return e.Changes != nil && e.Changes.Base != nil
+	default:
+		return false
+	}
 }
 
 // MergeGroupEvent is the subset of GitHub's `merge_group` webhook payload
