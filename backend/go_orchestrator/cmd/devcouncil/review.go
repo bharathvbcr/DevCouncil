@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
@@ -359,6 +360,9 @@ func runReviewWaiveStub(args []string) int {
 // maxStubSource bounds the source file declaresStub reads.
 const maxStubSource = 16 << 20
 
+// stubMarker is the declaration dcverify looks for, which it matches in any case.
+var stubMarker = regexp.MustCompile(`(?i)allow-stub`)
+
 // declaresStub reports whether a line of the file at path declares a stub with
 // this reason. It is a hint for the person signing: verify decides from the
 // comment itself. A file that cannot be read declares nothing.
@@ -371,7 +375,7 @@ func declaresStub(path, reason string) bool {
 		return false
 	}
 	for _, line := range strings.Split(string(data), "\n") {
-		if _, declared, found := strings.Cut(line, "allow-stub"); found && strings.Contains(declared, reason) {
+		if at := stubMarker.FindStringIndex(line); at != nil && strings.Contains(line[at[1]:], reason) {
 			return true
 		}
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
@@ -281,6 +284,72 @@ func TestReviewWaiveStubWritesAWaiverVerifyHonours(t *testing.T) {
 	}
 }
 
+// dcverify trims comment punctuation from both ends of a declared reason before
+// verify matches it. The text a person copies from the comment must still sign a
+// waiver that covers the stub, so each row goes through the real dcverify.
+func TestReviewWaiveStubCoversAReasonDcverifyTrims(t *testing.T) {
+	bin := testsupport.DCVerify(t)
+	for _, tc := range []struct{ name, path, open, reason, end string }{
+		{"plain", "a.py", "# allow-stub: ", "waiting on the v2 API", ""},
+		{"closing parenthesis", "a.py", "# allow-stub: ", "waiting on the parser rewrite (v2)", ""},
+		{"trailing slash", "a.py", "# allow-stub: ", "see https://tracker.example/issue/12/", ""},
+		{"trailing star", "a.py", "# allow-stub: ", "port from C*", ""},
+		{"trailing arrow", "a.py", "# allow-stub: ", "moves to the new parser ->", ""},
+		{"opening parenthesis", "a.py", "# allow-stub: ", "(v2) parser rewrite", ""},
+		{"leading equals", "a.py", "# allow-stub: ", "== the old parser", ""},
+		{"marker in capitals", "a.py", "# ALLOW-STUB: ", "waiting on the v2 API", ""},
+		{"block comment", "a.rs", "/* allow-stub: ", "waiting on the parser (v2)", " */"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, key := waiverRoot(t)
+			marker := "    " + tc.open + tc.reason + tc.end
+			lines := []string{"def parse():", marker, "    raise NotImplementedError"}
+			if tc.path == "a.rs" {
+				lines = []string{"pub fn parse() {", marker, "    todo!()", "}"}
+			}
+			if err := os.WriteFile(filepath.Join(root, tc.path), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, out := cli(t, "review", "waive-stub", "--path", tc.path, "--reason", tc.reason, "--sign-key", key, "--project-root", root, "--json")
+			if code != 0 || !strings.Contains(strings.ReplaceAll(out, " ", ""), `"marker_found":true`) {
+				t.Fatalf("exit %d: %s", code, out)
+			}
+
+			in := verify.Input{
+				Task:     &store.Task{ID: "TASK-1", PlannedFiles: []dc.PlannedFile{{Path: tc.path, AllowedChange: dc.ChangeCreate}}},
+				GateMode: "enforce", ChangedFiles: []string{tc.path}, WorkPresent: true, Rigor: dcverify.New(bin, root),
+				DiffContent: fmt.Sprintf("diff --git a/%[1]s b/%[1]s\nnew file mode 100644\n--- /dev/null\n+++ b/%[1]s\n@@ -0,0 +1,%[2]d @@\n+%[3]s\n",
+					tc.path, len(lines), strings.Join(lines, "\n+")),
+			}
+			stubGaps := func() (declared, blocking int) {
+				gaps, _ := verify.Run(context.Background(), in)
+				for _, g := range gaps {
+					if strings.HasPrefix(g.GapType, "stub_") {
+						declared++
+						if g.Blocking {
+							blocking++
+						}
+					}
+				}
+				return declared, blocking
+			}
+			if declared, blocking := stubGaps(); declared == 0 || blocking == 0 {
+				t.Fatalf("without a waiver: %d stub gaps, %d blocking; want the stub to block", declared, blocking)
+			}
+			var err error
+			if in.StubWaivers, err = dc.LoadStubWaivers(root); err != nil {
+				t.Fatal(err)
+			}
+			if in.StubSigners, err = dc.LoadReviewSigners(root); err != nil {
+				t.Fatal(err)
+			}
+			if declared, blocking := stubGaps(); declared == 0 || blocking != 0 {
+				t.Errorf("with waiver %+v: %d stub gaps, %d blocking; want the stub waived", in.StubWaivers.Waivers, declared, blocking)
+			}
+		})
+	}
+}
+
 // Whatever would leave a waiver verify does not honour, or a waivers file it
 // cannot trust, is refused and leaves the file as it was.
 func TestReviewWaiveStubRefusesAndWritesNothing(t *testing.T) {
@@ -297,6 +366,7 @@ func TestReviewWaiveStubRefusesAndWritesNothing(t *testing.T) {
 		"no key":            {[]string{"--path", "a.py", "--reason", "r"}, 2},
 		"no reason":         {[]string{"--path", "a.py", "--sign-key", key}, 2},
 		"blank reason":      {[]string{"--path", "a.py", "--reason", "  ", "--sign-key", key}, 2},
+		"only punctuation":  {[]string{"--path", "a.py", "--reason", "(-->)", "--sign-key", key}, 2},
 		"two-line reason":   {[]string{"--path", "a.py", "--reason", "a\nb", "--sign-key", key}, 2},
 		"reason not UTF-8":  {[]string{"--path", "a.py", "--reason", "a\xffb", "--sign-key", key}, 2},
 		"absolute path":     {[]string{"--path", "/etc/passwd", "--reason", "r", "--sign-key", key}, 2},

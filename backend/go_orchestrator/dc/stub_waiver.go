@@ -78,7 +78,8 @@ func (w *StubWaiver) Sign(keyID string, priv ed25519.PrivateKey) error {
 // NewStubWaiver is an unsigned waiver for the stubs in path declared with
 // reason, for one task or, with an empty taskID, for every task. It refuses
 // what could never match a finding, or would not survive the round trip
-// through JSON that a signature is checked after.
+// through JSON that a signature is checked after. The waiver's reason is reason
+// as declaredStubReason gives it, which is how findings report it.
 func NewStubWaiver(taskID, path, reason string) (StubWaiver, error) {
 	if err := safefile.ValidRepoPath(path); err != nil {
 		return StubWaiver{}, fmt.Errorf("stub waiver path %w", err)
@@ -87,9 +88,9 @@ func NewStubWaiver(taskID, path, reason string) (StubWaiver, error) {
 	if clean == "." {
 		return StubWaiver{}, fmt.Errorf("stub waiver path %q names the repository, not a file in it", path)
 	}
-	reason = strings.TrimSpace(reason)
+	reason = declaredStubReason(reason)
 	if reason == "" {
-		return StubWaiver{}, fmt.Errorf("stub waiver reason must not be empty")
+		return StubWaiver{}, fmt.Errorf("stub waiver reason must not be empty or only comment punctuation")
 	}
 	for name, value := range map[string]string{"reason": reason, "task_id": taskID} {
 		if !utf8.ValidString(value) {
@@ -100,6 +101,15 @@ func NewStubWaiver(taskID, path, reason string) (StubWaiver, error) {
 		}
 	}
 	return StubWaiver{TaskID: taskID, Path: clean, Reason: reason}, nil
+}
+
+// declaredStubReason is reason without the comment punctuation dcverify trims
+// from both ends of an allow-stub comment's text (allow_stub_reason_from_rest
+// in dc-verify/src/rigor.rs). A finding's message holds only the trimmed text,
+// so a waiver signed over the comment as written would never match it.
+func declaredStubReason(reason string) string {
+	reason = strings.TrimLeft(strings.TrimSpace(reason), ":( \t=")
+	return strings.TrimSpace(strings.TrimRight(reason, "*/)>- \t"))
 }
 
 // VerifySignature reports whether the waiver is signed by a trusted key in
