@@ -1639,11 +1639,29 @@ pub fn rust_container_accesses(
         !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     };
     let is_chain = |chain: &str| !chain.is_empty() && chain.split('.').all(is_plain_ident);
+    // The bracket opened first has to be the one closed last: in
+    // `self.rows[i].cells[j]` and `self.m[i][j]` it is not, and what is read is
+    // no element of the container before it.
+    let is_one_index = |index: &str| {
+        let mut depth = 0usize;
+        index.chars().all(|c| match c {
+            '[' => {
+                depth += 1;
+                true
+            }
+            ']' => {
+                let open = depth > 0;
+                depth = depth.saturating_sub(1);
+                open
+            }
+            _ => true,
+        })
+    };
     // A range yields a slice, not an element.
     let indexed = receiver
         .strip_suffix(']')
         .and_then(|text| text.split_once('['))
-        .filter(|(chain, index)| is_chain(chain) && !index.contains(".."))
+        .filter(|(chain, index)| is_chain(chain) && !index.contains("..") && is_one_index(index))
         .and_then(|(chain, _)| Some((chain, "get", rust_container_slots("[]", false)?)));
     let opened = receiver
         .strip_suffix(".unwrap")

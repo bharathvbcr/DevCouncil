@@ -372,3 +372,18 @@ fn a_container_the_corpus_declares_itself_is_not_the_standard_one() {
     );
     assert!(calls.is_empty(), "{calls:?}");
 }
+
+/// `self.items[i].parts[j]` and `self.items[i][j]` end in a bracket too, and
+/// neither is an element of `items`.
+#[test]
+fn an_index_past_the_first_element_is_not_that_element() {
+    for body in [
+        "self.items[0].parts[1].hit();",
+        "self.items[0][1].hit();",
+        "self.map[\"k\"].parts[1].hit();",
+        "let s = &self.items[0][1]; s.hit();",
+    ] {
+        binds_nothing("&self", body);
+    }
+    binds("&self, at: [usize; 2]", "self.items[at[0]].hit();");
+}
