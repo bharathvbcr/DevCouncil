@@ -19,6 +19,7 @@ import {
   featureOffConfigs,
   featureOffGaps,
   runBodies,
+  secretGuardsAfterPublish,
   structuralFailures,
   testsupportPathsMissing,
   supplyChainFailures,
@@ -175,6 +176,55 @@ describe("check:workflows", () => {
       /if \[\[ -z "\$\{WAYLODE_RELEASE_MANIFEST_SIGNING_KEY:-\}" \]\]; then[\s\S]*?exit 1/,
       "release.yml must fail closed when WAYLODE_RELEASE_MANIFEST_SIGNING_KEY is unset on real publishes",
     );
+  });
+
+  describe("a secret that a release needs", () => {
+    const job = (...steps) => "on: push\njobs:\n  host:\n    steps:\n" + steps.join("");
+    const publish = (command) => `      - run: |\n          set -euo pipefail\n          ${command}\n`;
+    const guard = (...lines) =>
+      "      - env:\n          KEY: ${{ secrets.SIGNING_KEY }}\n          HAS_KEY: ${{ secrets.SIGNING_KEY != '' }}\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n" +
+      `        run: |\n${lines.map((l) => `          ${l}\n`).join("")}`;
+    const flags = (...steps) => secretGuardsAfterPublish({ "a.yml": job(...steps) }).length === 1;
+    const release = publish('dist host --steps=upload --steps=release --tag="$DIST_TAG" > dist-manifest.json');
+    const empty = guard('if [[ -z "${KEY:-}" ]]; then', '  echo "::error::KEY is required" >&2', "  exit 1", "fi");
+
+    it("must be checked before the job publishes, not after (#673)", () => {
+      assert.equal(flags(release, empty), true);
+      assert.equal(flags(empty, release), false);
+      // Another job's publish is another job's order.
+      assert.deepEqual(secretGuardsAfterPublish({ "a.yml": job(release) + "  sign:\n    steps:\n" + empty }), []);
+      assert.deepEqual(secretGuardsAfterPublish(readWorkflows(fileURLToPath(new URL("../.github/workflows", import.meta.url)))), []);
+    });
+
+    it("is found after every command that publishes, and after nothing else", () => {
+      for (const command of ["gh release create v1 a.zip", "npm publish --access public", "npm --silent publish", "cargo publish -p a", "if ! npm publish; then exit 1; fi", "dist host --steps release", "dist host \\\n            --steps=release"]) {
+        assert.equal(flags(publish(command), empty), true, command);
+      }
+      for (const command of ["dist host --steps=create", "npm publish --dry-run", "npm run publish", "gh release view v1", "# npm publish", 'echo "then npm publish"', "npm pack"]) {
+        assert.equal(flags(publish(command), empty), false, command);
+      }
+    });
+
+    it("counts each way to fail on an empty secret, and not a skip or an unrelated failure", () => {
+      for (const lines of [
+        ['if [ "$HAS_KEY" != "true" ]; then exit 1; fi'],
+        ['[ -n "$KEY" ] || exit 1'],
+        ['[[ -z "$KEY" ]] && { echo missing; exit 1; }'],
+        [': "${KEY:?is required}"'],
+        ['if [ -n "$KEY" ]; then', "  sign", "else", "  exit 1", "fi"],
+      ]) {
+        assert.equal(flags(release, guard(...lines)), true, lines.join("; "));
+      }
+      for (const lines of [
+        ['if [ -z "$KEY" ]; then', "  echo skipped", "  exit 0", "fi"],
+        ['if [ -n "$KEY" ]; then', "  exit 1", "fi"],
+        ['if [ -z "$KEY" ]; then echo skipped; fi', "[ -s out.json ] || exit 1"],
+        ['if [ -z "$GH_TOKEN" ]; then exit 1; fi'],
+        ["if [ ! -s out.json ]; then", "  exit 1", "fi"],
+      ]) {
+        assert.equal(flags(release, guard(...lines)), false, lines.join("; "));
+      }
+    });
   });
 
   describe("feature-off compile jobs", () => {

@@ -1094,7 +1094,7 @@ function realizedPermissions(block) {
 
 /**
  * @param {string} yaml
- * @returns {{ id: string, condition: string, permissions: { found: boolean, writeAll: boolean, readAll: boolean, contents: string | null, idToken: string | null } }[]}
+ * @returns {{ id: string, body: string, condition: string, permissions: { found: boolean, writeAll: boolean, readAll: boolean, contents: string | null, idToken: string | null } }[]}
  */
 function jobsOf(yaml) {
   const start = yaml.search(/^jobs\s*:/m);
@@ -1140,7 +1140,7 @@ function jobsOf(yaml) {
       }
       break;
     }
-    return { id: job.id, condition, permissions: permissionsAt(body, 4) };
+    return { id: job.id, body, condition, permissions: permissionsAt(body, 4) };
   });
 }
 
@@ -1305,6 +1305,121 @@ export function supplyChainFailures(files) {
   return failures;
 }
 
+/** Words that can stand before a command without being one. */
+const SHELL_PREFIXES = new Set(["if", "elif", "then", "else", "do", "while", "until", "!", "time", "command", "exec"]);
+
+/**
+ * Whether one shell command makes something public that a later step cannot take
+ * back. `dist host --steps=create` and `--dry-run` publish nothing.
+ *
+ * @param {string[]} words
+ */
+function publishes(words) {
+  let at = 0;
+  while (at < words.length && (SHELL_PREFIXES.has(words[at]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[at]))) at++;
+  const [tool, ...args] = words.slice(at);
+  if (!tool || args.includes("--dry-run")) return false;
+  const plain = args.filter((arg) => !/^[-+]/.test(arg));
+  switch (tool.split("/").pop()) {
+    case "npm":
+      return plain[0] !== "run" && plain.includes("publish");
+    case "cargo":
+      return plain[0] === "publish";
+    case "gh":
+      return plain[0] === "release" && plain[1] === "create";
+    case "dist":
+      return plain[0] === "host" && /(?:^|\s)--steps[=\s](?:\S*,)?release\b/.test(args.join(" "));
+    default:
+      return false;
+  }
+}
+
+/**
+ * What one line says about an empty secret held in the variables `names`:
+ * "empty" when it opens the branch taken for an empty one, "set" when it opens
+ * the branch taken for a present one, "exit" when the line itself exits on an
+ * empty one, null when it does not test one. `HAS_X: ${{ secrets.X != '' }}`
+ * holds true or false, so a comparison with either counts.
+ *
+ * @param {string} line
+ * @param {string[]} names
+ * @returns {"empty" | "set" | "exit" | null}
+ */
+function secretTest(line, names) {
+  for (const name of names) {
+    const value = `"?\\$(?:${name}\\b|\\{${name}(?::-)?\\})"?`;
+    if (new RegExp(`\\$\\{${name}:?\\?`).test(line)) return "exit";
+    const empty = new RegExp(`-z\\s+${value}|${value}\\s*==?\\s*(?:""|''|["']?false\\b)|${value}\\s*!=\\s*["']?true\\b`).test(line);
+    const set = new RegExp(`-n\\s+${value}|${value}\\s*!=\\s*(?:""|''|["']?false\\b)|${value}\\s*==?\\s*["']?true\\b`).test(line);
+    if (!empty && !set) continue;
+    const exits = (/** @type {string} */ op) => line.split(op).slice(1).some((rest) => /\bexit\s+[1-9]/.test(rest));
+    if (exits(empty ? "&&" : "||")) return "exit";
+    return empty ? "empty" : "set";
+  }
+  return null;
+}
+
+/**
+ * Jobs, as `file: job`, in which a run step fails on an empty secret after an
+ * earlier command in the same job has published. The failure then leaves a
+ * release that is public and incomplete, and a retry finds the version taken
+ * (#673: the signing key was checked after `dist host --steps=release`). The
+ * check belongs before the publish. A step that skips on an empty secret
+ * (exit 0) is fine, and so is any other failure after publishing: only a secret
+ * can be known to be missing beforehand. GITHUB_TOKEN is always set.
+ *
+ * It reads one job at a time and only the workflow's own shell, so it cannot see
+ * a guard inside a called script or a publish in another workflow.
+ *
+ * @param {Record<string, string>} workflows
+ * @returns {string[]}
+ */
+export function secretGuardsAfterPublish(workflows) {
+  const bad = [];
+  for (const [file, yaml] of Object.entries(workflows)) {
+    const names = [
+      ...new Set(
+        [...yaml.matchAll(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*["']?\$\{\{.*\bsecrets\.(\w+)/gm)]
+          .filter((m) => m[2] !== "GITHUB_TOKEN")
+          .map((m) => m[1]),
+      ),
+    ];
+    if (names.length === 0) continue;
+    for (const job of jobsOf(yaml)) {
+      let published = "";
+      let guarded = false;
+      for (const body of runBodies(job.body)) {
+        // One entry per open `if`: which secret state its current branch is for.
+        /** @type {("empty" | "set" | null)[]} */
+        const branches = [];
+        for (const line of body.replace(/\\\r?\n/g, " ").split(/\r?\n/)) {
+          if (/^\s*#/.test(line)) continue;
+          const test = secretTest(line, names);
+          let exits = test === "exit";
+          for (const words of shellCommands(line)) {
+            const publish = publishes(words);
+            if (publish) published ||= words.join(" ");
+            if (words[0] === "if") branches.push(test === "exit" ? null : test);
+            else if (words[0] === "elif" && branches.length > 0) branches[branches.length - 1] = test === "exit" ? null : test;
+            else if (words[0] === "else" && branches.length > 0) {
+              const was = branches[branches.length - 1];
+              branches[branches.length - 1] = was === "empty" ? "set" : was === "set" ? "empty" : null;
+            }
+            const command = words.filter((word) => !SHELL_PREFIXES.has(word));
+            if (command[0] === "exit" && /^[1-9]/.test(command[1] ?? "") && branches.includes("empty")) exits = true;
+            if (words[0] === "fi") branches.pop();
+          }
+          if (exits && published && !guarded) {
+            bad.push(`${file}: job ${job.id} fails on an empty secret after it has already run \`${published}\`; check the secret before publishing`);
+            guarded = true;
+          }
+        }
+      }
+    }
+  }
+  return bad;
+}
+
 /**
  * Structural checks that need no actionlint. Returns the failures.
  * @param {string} repoRoot
@@ -1375,6 +1490,7 @@ export function structuralFailures(repoRoot) {
   } else {
     failures.push(...cargoStepsMissingLocked(readFileSync(verifyPath, "utf8"), "rust/verify.sh"));
   }
+  failures.push(...secretGuardsAfterPublish(workflows));
   failures.push(...supplyChainFailures({ ...workflows, ...readCompositeActions(repoRoot) }));
   return failures;
 }
