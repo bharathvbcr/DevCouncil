@@ -270,7 +270,12 @@ use super::*;
 /// 47: a Rust type name belongs to the crate that wrote it, so bindings that
 /// crossed crates to a namesake are gone, and a Go file's surface digest no
 /// longer covers byte positions, so digests and models saved before it differ.
-pub const RESOLUTION_REUSE_EPOCH: &str = "47";
+/// 49: a Go package that names several workspace binaries gets a low-confidence
+/// `WiredTo` edge to each, two names for one binary count once, and a C# or PHP
+/// `new T()` binds the type its namespace names in stored extractions too, so
+/// stored seam edges and C# and PHP edges are stale. 48 is used by other work in
+/// progress for a different change.
+pub const RESOLUTION_REUSE_EPOCH: &str = "49";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

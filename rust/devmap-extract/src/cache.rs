@@ -1311,7 +1311,11 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///
 /// 155 withholds more string values from the text it keeps, and a TypeScript
 /// string literal return type keeps its quotes. A v154 payload has neither.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "155";
+///
+/// 158 keeps the Constructor references of C# and PHP in the stored payload. A
+/// v155 payload cannot say whether a call is `new T()` or `T()`. 156 and 157
+/// are used by other work in progress on different payloads.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "158";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

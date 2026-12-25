@@ -4186,6 +4186,9 @@ impl Extraction {
     /// cache. Re-resolve needs symbols, imports, calls, and name/type
     /// references. It does not need source text, matcher diagnostics, or the
     /// call-kind references that duplicate `calls`.
+    ///
+    /// The resolver must read nothing this drops: a build over stored rows and
+    /// one over fresh extractions give the same graph.
     pub fn for_durable_store(&self) -> Self {
         let mut durable = self.clone();
         durable.source_code = None;
@@ -4202,6 +4205,11 @@ impl Extraction {
                 .capabilities()
                 .contains(crate::languages::Capability::Calls)
                 || matches!(self.parse_outcome, ParseOutcome::Fallback { .. }));
+        // C# and PHP read a constructed type by the namespace the call is written
+        // in, and a method or function by other rules. `calls` holds `new T()`
+        // and `T()` alike, so in these two the Constructor reference is the only
+        // record of which one was written.
+        let constructor_is_the_record = matches!(self.language.as_str(), "csharp" | "php");
         durable.references.retain(|reference| {
             // A call-kind reference duplicates an entry in `calls` and carries
             // no extra information — *unless* it records a receiver binding.
@@ -4215,6 +4223,7 @@ impl Extraction {
             // converged (SC16).
             reference.assigned_to.is_some()
                 || (call_site_is_the_reference && reference.kind == ReferenceKind::Call)
+                || (constructor_is_the_record && reference.kind == ReferenceKind::Constructor)
                 || !matches!(
                     reference.kind,
                     ReferenceKind::Call | ReferenceKind::Constructor | ReferenceKind::JsxTag
