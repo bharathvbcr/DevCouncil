@@ -26,6 +26,7 @@ summary below.
 <!-- BEGIN GENERATED: devmap-comparison-summary -->
 **Short answer (separate dated sessions — do not mix numbers across sessions or corpora):**
 
+- **2026-12-25: 11 local tools on `click`, `zap`, `ripgrep`, `zod` (min of 3 interleaved repetitions).** Lowest time by number of repositories: cold index: DevMap on 4; unchanged refresh: DevMap on 4; one-file edit: DevMap on 3, Gortex on 1; CLI symbol search: DevMap on 4; CLI callers: DevMap on 4; warm MCP search: Graphify on 4. Smallest store: Aider on 4. Raw data: [REPORT.md](../../benchmarks/results/competition/20261225-peer-stages/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261225-peer-stages/summary.json) · [provenance.json](../../benchmarks/results/competition/20261225-peer-stages/provenance.json).
 - **2026-12-25: direct-caller F1 against compiler indexes of `click`, `zap`, `ripgrep`, `zod`, better of CLI and MCP:** CodeQL 1.000, CodeGraph 0.988, Serena 0.968 (1 of 120 symbols unverified), DevMap 0.949, Graphify 0.901, Gortex 0.901, codebase-memory-mcp 0.891, GitNexus 0.839. Raw data: [REPORT.md](../../benchmarks/results/competition/20261225-peer-accuracy/REPORT.md).
 - **Latest Orbit session (2026-11-05, DevMap 0.2.5 schema 29 vs `orbit 0.163.0-38-g3d379c2`, 5 repositories, min of 5 interleaved reps):** Orbit beat DevMap 0.2.5 on **4/5 cold indexes** (1.7×–2.7× faster), **4/5 one-file edits** (1.3×–3.2× faster), **4/8 symbol queries** (median of 5), **5/5 store sizes** (3.4×–4.7× smaller), and **3/5 cold peak RSS** cells. DevMap 0.2.5 led **4/5 unchanged refreshes** (Orbit led `scholarlm` 0.17 s vs 0.34 s) and `scholarlm` cold index (7.39 s vs 10.70 s) and one-file edit (3.20 s vs 18.08 s). In the 2026-11-19 follow-up (4 repos), DevMap `290e355b` retired **2.3×–9.9×** Orbit's instructions on one-file edits. Sources: [REPORT.md](../../benchmarks/results/competition/20261105-orbit/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261105-orbit/summary.json) · [provenance.json](../../benchmarks/results/competition/20261105-orbit/provenance.json).
 <!-- END GENERATED: devmap-comparison-summary -->
@@ -37,21 +38,21 @@ caveats, and limits before quoting any figure.
 ## 10-Peer Parity Coverage
 
 <!-- BEGIN GENERATED: devmap-parity-overview -->
-Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2026-12-25) · **Coverage:** 74/99 total cells verified · 65/90 competitor cells verified · **Stale (>90d):** 0 · **Unverified paths:** 4 `accuracy_harness`, 21 `competition_bench` ([Unverified Cells](../parity/devmap.md#unverified-cells)). Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
+Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2026-12-25) · **Coverage:** 88/99 total cells verified · 79/90 competitor cells verified · **Stale (>90d):** 0 · **Unverified paths:** 4 `accuracy_harness`, 3 `competition_bench`, 4 `not_applicable` ([Unverified Cells](../parity/devmap.md#unverified-cells)). Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
 
 | Tool | Peer group | Verified cells | Stale cells | Pinned versions | Source types |
 | --- | --- | ---: | ---: | --- | --- |
 | **DevMap** | `internal` | 9/9 | 0 | `0.2.5`, `fd3b27d139840fd33878d870a54e24cf9e1f2368`, `v0.2.3` | `reproduced_run`, `public_doc` |
-| Sourcegraph/SCIP | `code_intelligence` | 4/9 | 0 | `8.1`, `v0.10.0` | `public_doc` |
-| GitHub CodeQL | `code_intelligence` | 5/9 | 0 | `v2.27.7`, `2.27.7`, `4810584fb4e8cbac9a162cda0bdcad0b35de0dea` | `public_doc`, `reproduced_run` |
-| Semgrep | `code_intelligence` | 5/9 | 0 | `v1.190.0`, `1.190.0` | `public_doc`, `reproduced_run` |
-| Aider repo-map | `code_intelligence` | 4/9 | 0 | `v0.86.2` | `public_doc` |
-| Serena | `code_intelligence` | 5/9 | 0 | `v2.1.0`, `2.1.0` | `public_doc`, `reproduced_run` |
+| Sourcegraph/SCIP | `code_intelligence` | 6/9 | 0 | `8.1`, `0.6.8`, `v0.10.0` | `public_doc`, `reproduced_run` |
+| GitHub CodeQL | `code_intelligence` | 8/9 | 0 | `v2.27.7`, `2.27.7`, `4810584fb4e8cbac9a162cda0bdcad0b35de0dea` | `public_doc`, `reproduced_run` |
+| Semgrep | `code_intelligence` | 6/9 | 0 | `v1.190.0`, `1.190.0` | `public_doc`, `reproduced_run` |
+| Aider repo-map | `code_intelligence` | 6/9 | 0 | `v0.86.2`, `0.86.2` | `public_doc`, `reproduced_run` |
+| Serena | `code_intelligence` | 8/9 | 0 | `v2.1.0`, `2.1.0` | `public_doc`, `reproduced_run` |
 | CodeGraph | `local_graph` | 9/9 | 0 | `1.6.7`, `v1.6.0`, `v1.6.7` | `reproduced_run`, `public_doc` |
 | codebase-memory-mcp | `local_graph` | 9/9 | 0 | `0.13.0`, `v0.10.8` | `reproduced_run`, `public_doc` |
 | Graphify | `local_graph` | 9/9 | 0 | `0.9.132`, `0.9.133`, `0.9.59` | `reproduced_run`, `public_doc` |
 | GitNexus | `local_graph` | 9/9 | 0 | `1.6.12`, `1.6.9` | `reproduced_run`, `public_doc` |
-| Gortex | `local_graph` | 6/9 | 0 | `v0.64.14`, `v0.64.14+9c9e5c224`, `v0.64.3` | `public_doc`, `reproduced_run` |
+| Gortex | `local_graph` | 9/9 | 0 | `v0.64.14`, `v0.64.14+9c9e5c224`, `v0.64.3` | `public_doc`, `reproduced_run` |
 <!-- END GENERATED: devmap-parity-overview -->
 
 ## Latest session: DevMap 0.2.5 vs Orbit (2026-11-05)
@@ -201,7 +202,78 @@ an idle CPU before each cycle. A tool that does not find an added function after
 an edit gets no edit time.
 
 <!-- BEGIN GENERATED: devmap-peer-stages -->
-No peer stage run committed yet.
+Session: `20261225-peer-stages` (2026-12-25, Linux 6.18.44-fc-v5705 x86_64, 4 cores, 15.7 GiB RAM). Each cell is the min of 3 interleaved repetitions, with median and max in brackets. "—" means unverified or not applicable; the report says which. Raw data: [REPORT.md](../../benchmarks/results/competition/20261225-peer-stages/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261225-peer-stages/summary.json) · [provenance.json](../../benchmarks/results/competition/20261225-peer-stages/provenance.json).
+
+### click (179 files)
+
+| Tool | Cold index (s) | Unchanged refresh (s) | One-file edit (ms) | CLI symbol search (ms) | CLI callers (ms) | Warm MCP search (ms) | Store (MiB) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **DevMap** | 0.79 (0.80, 0.81) | 0.04 (0.04, 0.04) | 278 (291, 358) | 34 (34, 37) | 38 (39, 42) | 2.3 (2.5, 3.6) | 11.02 | 132.9 |
+| CodeGraph | 2.34 (2.43, 2.47) | 0.42 (0.43, 0.45) | 821 (823, 841) | 143 (144, 149) | 148 (150, 154) | 2.1 (2.3, 2.9) | 7.96 | 342.6 |
+| codebase-memory-mcp | 2.43 (2.43, 2.68) | 1.43 (1.44, 1.44) | 2432 (2692, 2702) | 682 (683, 688) | 682 (682, 682) | 12.8 (13.1, 13.1) | 18.74 | 169.5 |
+| GitNexus | 12.32 (12.52, 12.79) | 3.44 (3.47, 3.65) | 7550 (7902, 8230) | 466 (468, 559) | 461 (466, 498) | 64.3 (69.1, 69.5) | 37.22 | 1104 |
+| Graphify | 2.65 (2.66, 3.27) | 0.51 (0.51, 0.54) | 1682 (1704, 1760) | 371 (374, 402) | 373 (376, 401) | 1.4 (1.5, 1.7) | 6.61 | 257.3 |
+| Gortex | 19.29 (19.36, 19.54) | 0.12 (0.12, 0.12) | 392 (398, 437) | 181 (197, 240) | 113 (114, 123) | 6.2 (6.6, 8.9) | 50.42 | 1238.4 |
+| Serena | 3.91 (4.56, 4.64) | 3.01 (3.05, 3.99) | 2957 (3901, 3929) | — | — | 136.8 (137.7, 138.8) | 4.29 | 354.8 |
+| Aider | 4.33 (4.47, 4.58) | 3.73 (3.78, 3.92) | — | — | — | — | 0.37 | 285.5 |
+| CodeQL | 10.06 (10.09, 10.40) | — | 9160 (9248, 9702) | 7311 (7606, 7826) | 10292 (10380, 10684) | — | 6.49 | 411 |
+| Semgrep | — | — | — | 1716 (1792, 1824) | — | — | — | — |
+| SCIP | 17.52 (17.92, 19.13) | — | 18090 (18182, 18749) | — | — | — | 4.51 | 648 |
+
+### zap (174 files)
+
+| Tool | Cold index (s) | Unchanged refresh (s) | One-file edit (ms) | CLI symbol search (ms) | CLI callers (ms) | Warm MCP search (ms) | Store (MiB) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **DevMap** | 0.61 (0.79, 0.79) | 0.05 (0.05, 0.05) | 490 (492, 542) | 39 (40, 40) | 42 (42, 44) | 2.4 (2.6, 2.6) | 8.23 | 112.6 |
+| CodeGraph | 1.97 (2.02, 2.25) | 0.46 (0.49, 0.53) | 917 (1012, 1112) | 163 (164, 185) | 158 (178, 183) | 2.5 (4.1, 4.5) | 7.29 | 349.3 |
+| codebase-memory-mcp | 2.20 (2.21, 2.77) | 1.45 (1.45, 1.50) | 2208 (2476, 2749) | 703 (704, 754) | 706 (714, 765) | 13.1 (13.2, 14.7) | 12.79 | 145.2 |
+| GitNexus | 12.40 (12.55, 13.17) | 3.60 (3.66, 3.71) | 8799 (8875, 9519) | 475 (504, 524) | 481 (513, 521) | 65.5 (67.1, 68.1) | 36.19 | 1129.1 |
+| Graphify | 1.26 (1.37, 1.47) | 0.51 (0.53, 0.55) | 1336 (1482, 1541) | 319 (346, 362) | 329 (338, 365) | 1.3 (1.9, 2.4) | 5.94 | 163.7 |
+| Gortex | 16.43 (18.82, 19.88) | 0.12 (0.14, 0.16) | 1098 (1153, 1156) | 198 (242, 262) | 176 (271, 496) | 27.9 (29.8, 32.6) | 163.75 | 714.3 |
+| Serena | 10.19 (11.26, 11.36) | 2.01 (2.09, 2.14) | 1949 (2082, 2241) | — | — | 483.0 (521.7, 521.9) | 18.2 | 1376.1 |
+| Aider | 4.93 (5.00, 5.06) | 4.06 (4.09, 4.25) | — | — | — | — | 0.53 | 282.5 |
+| CodeQL | 100.36 (113.38, 114.73) | — | 23904 (27653, 30890) | 4607 (5357, 5605) | 4797 (5615, 6302) | — | 400.37 | 1089.5 |
+| Semgrep | — | — | — | 1809 (2016, 2127) | — | — | — | — |
+| SCIP | 15.53 (18.28, 19.45) | — | 1637 (2054, 2055) | — | — | — | 137.54 | 402.8 |
+
+### ripgrep (231 files)
+
+| Tool | Cold index (s) | Unchanged refresh (s) | One-file edit (ms) | CLI symbol search (ms) | CLI callers (ms) | Warm MCP search (ms) | Store (MiB) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **DevMap** | 1.52 (1.76, 2.11) | 0.04 (0.05, 0.06) | 1029 (1167, 1345) | 36 (43, 43) | 42 (48, 51) | 3.5 (3.7, 4.2) | 16.62 | 197.1 |
+| CodeGraph | 3.08 (3.10, 4.34) | 0.45 (0.46, 0.59) | 1235 (1283, 1597) | 148 (156, 183) | 163 (175, 213) | 2.4 (3.2, 3.8) | 16.68 | 560.4 |
+| codebase-memory-mcp | 3.19 (3.19, 4.26) | 1.43 (1.44, 1.74) | 3186 (3190, 4458) | 683 (684, 750) | 685 (690, 745) | 12.9 (12.9, 13.9) | 26.62 | 188.5 |
+| GitNexus | 18.29 (22.79, 23.23) | 3.40 (4.27, 4.58) | 11523 (15047, 15247) | 494 (576, 611) | 476 (587, 629) | 65.3 (93.0, 95.5) | 52.88 | 1214.6 |
+| Graphify | 1.98 (2.36, 2.73) | 0.57 (0.65, 0.76) | 1877 (2082, 2135) | 428 (467, 534) | 425 (469, 527) | 1.3 (2.3, 2.6) | 9.16 | 328.6 |
+| Gortex | 7.44 (8.56, 9.13) | 0.12 (0.17, 0.17) | 2235 (3277, 3291) | 191 (251, 266) | 108 (162, 174) | 11.4 (14.0, 19.8) | 105.74 | 805.1 |
+| Serena | 9.01 (11.55, 12.02) | 4.00 (4.00, 4.04) | 3781 (4079, 4459) | — | — | 161.0 (183.8, 192.7) | 196.83 | 972.8 |
+| Aider | 5.62 (6.56, 6.88) | 3.97 (4.57, 4.86) | — | — | — | — | 0.76 | 305.5 |
+| CodeQL | 114.89 (115.32, 145.74) | — | 126277 (127424, 133186) | 26339 (26360, 32559) | 117470 (128180, 142453) | — | 96.78 | 2098.2 |
+| Semgrep | — | — | — | 2046 (2078, 2778) | — | — | — | — |
+| SCIP | 16.29 (17.80, 22.92) | — | 11761 (12152, 15729) | — | — | — | 186.89 | 1209.2 |
+
+### zod (748 files)
+
+| Tool | Cold index (s) | Unchanged refresh (s) | One-file edit (ms) | CLI symbol search (ms) | CLI callers (ms) | Warm MCP search (ms) | Store (MiB) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **DevMap** | 3.31 (3.47, 3.76) | 0.05 (0.06, 0.06) | 2157 (2451, 2539) | 42 (46, 49) | 55 (59, 63) | 5.0 (5.6, 6.0) | 30.27 | 246.9 |
+| CodeGraph | 7.12 (7.29, 8.22) | 0.57 (0.60, 0.69) | 2286 (2496, 2817) | 151 (157, 174) | 159 (161, 178) | 1.9 (2.9, 3.2) | 43.86 | 793.6 |
+| codebase-memory-mcp | 3.94 (4.98, 5.00) | 1.68 (1.71, 1.99) | 4449 (4467, 5496) | 686 (719, 756) | 699 (704, 742) | 13.2 (13.4, 13.5) | 27.73 | 196.4 |
+| GitNexus | 32.71 (32.72, 41.38) | 3.55 (3.69, 4.39) | 13452 (14388, 18529) | 505 (552, 631) | 497 (576, 640) | 97.9 (103.4, 130.7) | 120.73 | 1427.1 |
+| Graphify | 6.08 (6.11, 7.33) | 2.70 (2.74, 3.00) | 3832 (3855, 4333) | 525 (531, 598) | 526 (530, 606) | 1.4 (1.7, 2.5) | 5.26 | 445.9 |
+| Gortex | 14.72 (14.75, 18.13) | 0.20 (0.22, 0.24) | 1275 (1340, 1500) | 174 (193, 238) | 99 (112, 171) | 6.4 (7.7, 9.5) | 195.19 | 1163.8 |
+| Serena | 10.82 (11.16, 13.16) | 4.95 (4.99, 5.00) | 4484 (5430, 5448) | — | — | 374.2 (412.6, 451.0) | 25.68 | 1587.3 |
+| Aider | 11.08 (11.83, 12.73) | 4.17 (4.33, 4.97) | — | — | — | — | 1.37 | 307.3 |
+| CodeQL | 33.73 (40.54, 42.20) | — | 35619 (35847, 41836) | 6994 (9392, 9565) | 40869 (46494, 49876) | — | 38.69 | 1207.4 |
+| Semgrep | — | — | — | 2157 (2376, 2555) | — | — | — | — |
+| SCIP | 16.21 (18.74, 19.49) | — | 16484 (18238, 20579) | — | — | — | 16.73 | 967.3 |
+
+- codebase-memory-mcp and Gortex ran with their resident daemon already started, as both document. Its start-up is in no timing. Every other tool starts a new process for each command.
+- Edit time is the re-index after one function is added to one file; it counts only if the tool then finds that function. A caller query counts only if it returns a true caller.
+- The function asked about is, per repository, the first in alphabetical order that has at least two callers, is not defined in a test file, and had a true caller found by every tool in the 20261225-peer-accuracy run. Speed is compared on a question all of them can answer.
+- SCIP has no query command, so it has no search or caller time. CodeQL had compiled its queries before the run, and its index is rebuilt in full after an edit.
+- Still returned the removed symbol after the edit was reverted and the index refreshed: GitNexus on click, GitNexus on ripgrep, GitNexus on zap, GitNexus on zod.
+- The caller time of a resident daemon is its second caller query; the first asks about another function. First queries that took over five times as long: Gortex on zap 7.9 s.
 <!-- END GENERATED: devmap-peer-stages -->
 
 ## SCIP-verified caller accuracy
@@ -415,7 +487,10 @@ cold peak RSS across all four repositories.
 DevMap 0.2.5 won on the
 [73-file `devcouncil_scripts` corpus](../../benchmarks/results/competition/20261221-sixtool/REPORT.md) and on an
 [846-file fixture](../../benchmarks/results/competition/20261221-parity-refresh/REPORT.md)
-(both 2026-12-21; the fixture at schema 45). The cause of the
+(both 2026-12-21; the fixture at schema 45), and on `click`, `zap` and `ripgrep`;
+Gortex won on `zod` (1.28 s vs 2.16 s,
+[2026-12-25, schema 47](../../benchmarks/results/competition/20261225-peer-stages/REPORT.md)).
+The cause of the
 v0.2.2 losses was measured: a large share of a DevMap incremental build is
 whole-tree work that does not shrink with the change set, because resolution deliberately covers the
 whole tree so liveness and community detection mean the same thing on both

@@ -7,6 +7,7 @@ Each row is a separate benchmark session. **Do not compare cells across sessions
 
 | Run | Date | Corpora | Statistic | Tools | Artifacts |
 |---|---|---:|---|---|---|
+| `20261225-peer-stages` | 2026-12-25 | 4 | min-of-3 interleaved | DevMap, CodeGraph, codebase-memory-mcp, GitNexus, Graphify, Gortex, Serena, Aider repo-map, GitHub CodeQL, Semgrep, Sourcegraph/SCIP indexers | [REPORT.md](20261225-peer-stages/REPORT.md) · [summary.json](20261225-peer-stages/summary.json) · [provenance.json](20261225-peer-stages/provenance.json) |
 | `20261224-parity-refresh` | 2026-12-24 | 1 | min-of-2 interleaved | DevMap 0.2.5 (schema 47), CodeGraph, codebase-memory-mcp, Graphify, GitNexus, Gortex | [REPORT.md](20261224-parity-refresh/REPORT.md) · [summary.json](20261224-parity-refresh/summary.json) · [provenance.json](20261224-parity-refresh/provenance.json) |
 | `20261221-sixtool` | 2026-12-21 | 1 | median-of-6 interleaved | DevMap 0.2.5, CodeGraph, codebase-memory-mcp, Graphify, GitNexus, Gortex | [REPORT.md](20261221-sixtool/REPORT.md) · [summary.json](20261221-sixtool/summary.json) · [provenance.json](20261221-sixtool/provenance.json) |
 | `20261221-parity-refresh` | 2026-12-21 | 1 | min-of-2 interleaved | DevMap 0.2.5 (schema 45), CodeGraph, codebase-memory-mcp, Graphify, GitNexus, Gortex | [REPORT.md](20261221-parity-refresh/REPORT.md) · [summary.json](20261221-parity-refresh/summary.json) · [provenance.json](20261221-parity-refresh/provenance.json) |
