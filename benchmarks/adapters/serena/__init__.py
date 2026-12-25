@@ -151,7 +151,8 @@ class SerenaPlugin(PeerAdapterPlugin):
             if isinstance(row, dict) and str(row.get("name_path", "")).rsplit("/", 1)[-1] == symbol
         ]
         if len(exact) > 1 and ctx.def_file:
-            exact = [row for row in exact if row.get("relative_path") == ctx.def_file]
+            exact = [row for row in exact if row.get("relative_path") == ctx.def_file
+                     and row.get("kind") not in ("Variable", "Constant")]
         if len(exact) != 1:
             raise ValueError(f"Serena find_symbol matched {len(exact)} definitions of {symbol!r}")
         return McpCallSpec(

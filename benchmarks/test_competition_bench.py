@@ -1618,19 +1618,23 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
         graphify = get_plugin("graphify")
         self.assertEqual(graphify.callers_requalified(ctx("graphify"), "bstr", {"native_text": "Ambiguous: 'bstr' matches"}),
                          "src/a.rs::bstr")
+        two = {"native_text": "Ambiguous: 'src/a.rs::bstr' matches 2 nodes in src/a.rs.\n  L3\n    id: a_bstr\n"
+                              "  L9\n    id: a_bstr_68\nRetry with the full node id."}
+        lined = PeerContext(binary="g", root=Path("/r"), state=Path("/s"), project="p", def_file="src/a.rs", def_line=9)
+        self.assertEqual(graphify.callers_requalified(lined, "bstr", two), "a_bstr_68")
         self.assertIsNone(get_plugin("devmap").callers_requalified(ctx("devmap"), "bstr", candidates))
 
     def test_requalified_answer_replaces_the_unreadable_one(self):
         class Fake:
             tool, custom_spec, root = "graphify", None, Path("/r")
             def source_files(self): return ["src/a.rs"]
-            def callers_requalified(self, symbol, payload, def_file): return f"{def_file}::{symbol}"
+            def callers_requalified(self, symbol, payload, definition): return f"{definition[0]}::{symbol}"
         asked = []
         def ask(name):
             asked.append(name)
             return {"native_text": "Ambiguous: 'b' matches 2 nodes" if name == "b"
                     else "Affected nodes for .b()\nRelations: calls\nDepth: 1\n- .c() [calls] src/a.rs:L3"}
-        observed = ask_callers(Fake(), "b", "src/a.rs", ask)
+        observed = ask_callers(Fake(), "b", ("src/a.rs", 3), ask)
         self.assertEqual((asked, observed["returned"]), (["b", "src/a.rs::b"], {("src/a.rs", "c")}))
 
     def test_codegraph_answer_with_several_definitions_is_read(self):
@@ -1639,7 +1643,7 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
         self.assertEqual(callers_projection("codegraph", "b", {"native_text": text})[0], {("a.rs", "c")})
 
     def test_serena_anonymous_callback_is_not_a_caller_name(self):
-        value = {"a.ts": {"Function": [{"name_path": "outer/indented() callback"}, {"name_path": "outer"}]}}
+        value = {"a.ts": {"Function": [{"name_path": "outer/doc.indented() callback[0]"}, {"name_path": "outer"}]}}
         rows, _, aside = callers_projection("serena", "indented", value)
         self.assertEqual((rows, aside["non_function_rows"]), ({("a.ts", "outer")}, 0))
 

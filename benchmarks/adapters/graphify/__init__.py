@@ -1,6 +1,7 @@
 """Graphify peer adapter plugin with CLI and stdio MCP support."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +65,11 @@ class GraphifyPlugin(PeerAdapterPlugin):
         )
 
     def callers_requalified(self, ctx: PeerContext, symbol: str, payload: Any) -> str | None:
+        text = payload.get("native_text", "") if isinstance(payload, dict) else ""
+        # `  <file or L<line>>\n    id: <node id>`, one pair per candidate.
+        ids = dict(re.findall(r"^  (\S.*)\n    id: (\S+)$", text, re.M))
+        if f"L{ctx.def_line}" in ids:
+            return ids[f"L{ctx.def_line}"]
         return f"{ctx.def_file}::{symbol}" if ctx.def_file else None
 
     def callers_command(self, ctx: PeerContext, symbol: str) -> CommandSpec:

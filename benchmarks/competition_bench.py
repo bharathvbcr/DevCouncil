@@ -257,7 +257,9 @@ class Recorder:
         return json.loads(path.read_bytes())
 
     def read_output(self, record: dict, tool: str) -> object:
-        if not record["ok"]:
+        # Graphify exits 1 when a name is ambiguous and prints the candidates.
+        ambiguous = tool == "graphify" and (self.out / record["stdout"]).read_bytes().startswith(b"Ambiguous: ")
+        if not record["ok"] and not ambiguous:
             raise BenchError(f"failed cell: {record['label']}; see {record['stderr']}")
         path = self.out / record["stdout"]
         if path.stat().st_size > MAX_RESPONSE:
@@ -771,7 +773,7 @@ class Adapter:
             self.plugin = self.spec.plugin
             self.capabilities = self.spec.capabilities
 
-    def _ctx(self, *, def_file: str | None = None) -> PeerContext:
+    def _ctx(self, *, def_file: str | None = None, def_line: int | None = None) -> PeerContext:
         return PeerContext(
             binary=self.binary,
             root=self.root,
@@ -780,6 +782,7 @@ class Adapter:
             db=self.db,
             language=self.language,
             def_file=def_file,
+            def_line=def_line,
             cbm_persistence=self.cbm_persistence,
         )
 
@@ -829,10 +832,11 @@ class Adapter:
             self._source_files = [row["path"] for row in manifest(self.root)]
         return self._source_files
 
-    def callers_requalified(self, symbol: str, payload: object, def_file: str | None) -> str | None:
-        if self.plugin is None or def_file is None:
+    def callers_requalified(self, symbol: str, payload: object, definition: tuple[str, int] | None) -> str | None:
+        if self.plugin is None or definition is None:
             return None
-        return self.plugin.callers_requalified(self._ctx(def_file=def_file), symbol, unwrap(payload))
+        ctx = self._ctx(def_file=definition[0], def_line=definition[1])
+        return self.plugin.callers_requalified(ctx, symbol, unwrap(payload))
 
     def callers_call_after_search(
         self, symbol: str, found: object, def_file: str | None = None
@@ -951,22 +955,25 @@ def measure_search(recorder: Recorder, adapter: Adapter, label: str, env: dict,
     return sample, checked
 
 
-def ask_callers(adapter: Adapter, symbol: str, def_file: str | None, ask: Callable[[str], object]) -> dict:
+def ask_callers(adapter: Adapter, symbol: str, definition: tuple[str, int] | None,
+                ask: Callable[[str], object]) -> dict:
     """One tool's callers of `symbol`. A tool that answers "ambiguous, name one" is asked
-    once more for the definition the truth is about, as an agent would."""
+    again for the definition the truth is about, as an agent would: Graphify may want the
+    file first and then the line."""
     payload = ask(symbol)
-    for last in (False, True):
+    asked = {symbol}
+    while True:
         try:
             returned, incomplete, _ = callers_projection(
                 adapter.tool, symbol, payload, custom_spec=adapter.custom_spec,
                 files=adapter.source_files(), root=adapter.root)
             return {"status": "measured", "returned": returned, "incomplete": incomplete}
         except BenchError:
-            name = None if last else adapter.callers_requalified(symbol, payload, def_file)
-            if name is None:
+            name = adapter.callers_requalified(symbol, payload, definition)
+            if name is None or name in asked:
                 raise
+            asked.add(name)
             payload = ask(name)
-    raise AssertionError("unreachable")
 
 
 def _serena_name(name_path: str) -> str:
@@ -1196,8 +1203,8 @@ def callers_projection(
                         raise BenchError("malformed Serena reference row")
                     if kind in ("Function", "Method", "Constructor"):
                         # `render/map() callback` is an arrow function passed to map().
-                        name_path = re.sub(r"(?:/[^/]*\(\) callback)+$", "", ref["name_path"])
-                        if name_path.endswith("() callback"):
+                        name_path = re.sub(r"(?:/[^/]*\(\) callback(?:\[\d+\])?)+$", "", ref["name_path"])
+                        if "() callback" in name_path:
                             other += 1
                             continue
                         rows.add((path, _serena_name(name_path)))
@@ -1919,7 +1926,8 @@ def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: R
             for indexer in scip_manifest.get("indexers") or [scip_manifest["indexer"]]
         ]
         callee_symbols = sorted({edge["callee"]["symbol"] for edge in scip_manifest["edges"]})
-        def_files = {edge["callee"]["symbol"]: edge["callee"]["file"] for edge in scip_manifest["edges"]}
+        definitions = {edge["callee"]["symbol"]: (edge["callee"]["file"], edge["callee"]["line"])
+                       for edge in scip_manifest["edges"]}
 
         repo_entry: dict = {
             "name": name,
@@ -2024,7 +2032,7 @@ def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: R
                             return recorder.read_output(sample, tool)
 
                         try:
-                            cli_obs[symbol] = ask_callers(adapter, symbol, def_files.get(symbol), ask_cli)
+                            cli_obs[symbol] = ask_callers(adapter, symbol, definitions[symbol], ask_cli)
                         except (BenchError, ValueError, KeyError, TypeError) as exc:
                             cli_obs[symbol] = {"status": "unverified", "error": str(exc)}
                     cli_score = score_stratified_callers(scip_manifest, cli_obs)
@@ -2061,7 +2069,7 @@ def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: R
                             if found_call and adapter.plugin and type(adapter.plugin).callers_mcp_after_search \
                                     is not PeerAdapterPlugin.callers_mcp_after_search:
                                 located = adapter.callers_call_after_search(
-                                    name, session.call(*found_call), def_files.get(symbol))
+                                    name, session.call(*found_call), definitions[symbol][0])
                                 call_name, call_args = located or (call_name, call_args)
                             native = session.call(call_name, call_args)
                             elapsed = (time.perf_counter() - before) * 1000
@@ -2074,7 +2082,7 @@ def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: R
 
                         for symbol in callee_symbols:
                             try:
-                                mcp_obs[symbol] = ask_callers(adapter, symbol, def_files.get(symbol), ask_mcp)
+                                mcp_obs[symbol] = ask_callers(adapter, symbol, definitions[symbol], ask_mcp)
                             except (BenchError, ValueError, KeyError, TypeError, OSError) as exc:
                                 mcp_obs[symbol] = {"status": "unverified", "error": str(exc)}
                     except (BenchError, ValueError, OSError, KeyError) as exc:

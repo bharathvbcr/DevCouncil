@@ -41,6 +41,7 @@ class PeerContext:
     db: Path | None = None
     language: str | None = None
     def_file: str | None = None
+    def_line: int | None = None
     cbm_persistence: bool = True
 
     def __post_init__(self) -> None:
