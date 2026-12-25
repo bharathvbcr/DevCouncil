@@ -871,6 +871,41 @@ impl Store {
         }
     }
 
+    /// Run `peek`, a read of the store at `path` through
+    /// [`Self::open_owner_peek`], and repeat it when it fails over a file that
+    /// changed while it ran.
+    ///
+    /// An immutable peek takes no lock. An opener that migrates the store
+    /// meanwhile rewrites its pages under the peek, which then reports a whole
+    /// store as malformed. That says nothing about the file, so the answer is
+    /// asked for again: the writer's `-wal` is there by then, and with it the
+    /// peek is a locked read. A file that did not change is reported as it was
+    /// read.
+    pub(super) fn peek_a_still_file<T>(path: &Path, peek: impl Fn() -> Result<T>) -> Result<T> {
+        const ATTEMPTS: u32 = 5;
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push("-wal");
+        let state = || {
+            let main = std::fs::metadata(path)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok()));
+            (main, Path::new(&wal).is_file())
+        };
+        let mut before = state();
+        for _ in 1..ATTEMPTS {
+            let answer = peek();
+            if answer.is_ok() {
+                return answer;
+            }
+            let now = state();
+            if now == before {
+                return answer;
+            }
+            before = now;
+        }
+        peek()
+    }
+
     /// Whether `conn`'s database, at `path`, is a WAL database, from the
     /// write-version byte.
     ///
@@ -941,6 +976,10 @@ impl Store {
     /// that proof, and it is returned as SQLite's corruption error so the
     /// caller can say the store was left where it is.
     pub(super) fn refuse_writes_when_owner_unreadable(path: &Path) -> Result<()> {
+        Self::peek_a_still_file(path, || Self::owner_is_readable(path))
+    }
+
+    fn owner_is_readable(path: &Path) -> Result<()> {
         if !path.is_file() {
             return Ok(());
         }
@@ -983,10 +1022,12 @@ impl Store {
         let resolved = devmap_extract::safe_fs::resolve_file_alias(path)
             .map_err(|error| refusal(error.to_string()))?;
         let path = resolved.as_path();
-        let conn = Self::open_owner_peek(path)?;
-        conn.execute_batch("PRAGMA trusted_schema = OFF;")?;
-        let stamped: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        Self::admit_reader_schema(&conn, &path.display().to_string(), stamped)
+        Self::peek_a_still_file(path, || {
+            let conn = Self::open_owner_peek(path)?;
+            conn.execute_batch("PRAGMA trusted_schema = OFF;")?;
+            let stamped: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            Self::admit_reader_schema(&conn, &path.display().to_string(), stamped)
+        })
     }
 
     /// Whether this store can only be read. See the `read_only` field.

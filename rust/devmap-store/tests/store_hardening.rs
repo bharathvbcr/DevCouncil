@@ -531,7 +531,7 @@ fn test_s2_migration_v5_to_v6_preserves_graph_and_adds_history() {
         // Reconstruct the exact v5 shape from a current database: v6 added
         // only build_history, so removing it and stamping 5 is lossless.
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_TO_V45).unwrap();
         conn.execute_batch(
             "DROP TABLE build_history;
              PRAGMA user_version = 5;",
