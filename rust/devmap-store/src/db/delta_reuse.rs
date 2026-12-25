@@ -335,9 +335,9 @@ pub(crate) fn sweep_orphaned_build_temps(dir: &Path) {
 
 /// Hint the system allocator on Linux/glibc to return freed heap pages
 /// (including non-main-arena pages from short-lived streaming reader threads)
-/// back to the OS at Stage 4 sub-phase boundaries.
+/// back to the OS where a build drops much of what it holds.
 #[cfg(all(feature = "parse", target_os = "linux", target_env = "gnu"))]
-pub(crate) fn release_freed_heap_pages() {
+pub fn release_freed_heap_pages() {
     extern "C" {
         fn malloc_trim(pad: usize) -> i32;
     }
@@ -347,7 +347,7 @@ pub(crate) fn release_freed_heap_pages() {
 }
 
 #[cfg(all(feature = "parse", not(all(target_os = "linux", target_env = "gnu"))))]
-pub(crate) fn release_freed_heap_pages() {}
+pub fn release_freed_heap_pages() {}
 
 /// RAII temporary file beside the store holding a pre-encoded blob
 /// (such as the compressed `resolver_snapshot_blob`) so large buffers do not

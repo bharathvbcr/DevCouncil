@@ -1493,6 +1493,8 @@ fn run_build(
             Ok(())
         };
         progress.timed("extract:files", || staging_db.append_while(extract_batches))?;
+        // Parse trees and whole extractions are gone; the index is built next.
+        devmap_store::release_freed_heap_pages();
         drop(scanned_hashes);
         if !interrupt.settle() {
             return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
@@ -1530,6 +1532,9 @@ fn run_build(
             .into_iter()
             .map(devmap_extract::Extraction::into_liveness_projection)
             .collect();
+        // The rows just dropped were allocated on the extraction threads, whose
+        // arenas would keep them resident through the resolve.
+        devmap_store::release_freed_heap_pages();
         let change_state = if *full {
             None
         } else {
@@ -1575,6 +1580,21 @@ fn run_build(
             .map_err(|err| anyhow::anyhow!("stage 2 sidecar stream init failed: {err}"))?;
         let mut chunk_sink = InterningResolutionChunkSink::with_sidecar(sidecar_writer);
         let staged_file_count = staging_db.len();
+        // Each chunk's extractions are freed beside the interned edges that
+        // outlive them, which leaves whole free pages between the edges for the
+        // rest of the resolve. Handing them back is worth a pass over the heap
+        // now and then, not one a chunk.
+        const CHUNKS_PER_HEAP_RELEASE: usize = 4;
+        let load_chunk = |start: usize, count: usize| {
+            if start > 0
+                && (start / DEFAULT_RESOLUTION_CHUNK_SIZE).is_multiple_of(CHUNKS_PER_HEAP_RELEASE)
+            {
+                devmap_store::release_freed_heap_pages();
+            }
+            staging_db
+                .load_extractions_range(start, count)
+                .map_err(|err| err.to_string())
+        };
         let mut summary = resolver
             .resolve_all_streaming_from_chunks_with_limits_reusing(
                 staged_file_count,
@@ -1582,11 +1602,7 @@ fn run_build(
                 limits,
                 &reused_files,
                 DEFAULT_RESOLUTION_CHUNK_SIZE,
-                |start, count| {
-                    staging_db
-                        .load_extractions_range(start, count)
-                        .map_err(|err| err.to_string())
-                },
+                load_chunk,
                 &mut chunk_sink,
             )
             .map_err(|err| anyhow::anyhow!("{err}"))?;
@@ -1620,11 +1636,7 @@ fn run_build(
                     limits,
                     &empty_reused,
                     DEFAULT_RESOLUTION_CHUNK_SIZE,
-                    |start, count| {
-                        staging_db
-                            .load_extractions_range(start, count)
-                            .map_err(|err| err.to_string())
-                    },
+                    load_chunk,
                     &mut chunk_sink,
                 )
                 .map_err(|err| anyhow::anyhow!("{err}"))?;
