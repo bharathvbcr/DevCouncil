@@ -283,6 +283,8 @@ mod semantic_scope_and_identity;
 #[cfg(feature = "parse")]
 mod shell_source_resolves;
 #[cfg(feature = "parse")]
+mod stored_extractions_resolve_like_fresh_ones;
+#[cfg(feature = "parse")]
 mod structural_object_types;
 #[cfg(feature = "parse")]
 mod svelte5_runes_each_and_ts_alias_fields;
