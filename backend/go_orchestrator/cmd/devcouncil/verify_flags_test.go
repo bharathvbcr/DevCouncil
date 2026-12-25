@@ -1,9 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 )
 
@@ -92,6 +94,15 @@ func TestVerifyUsageTextsAgreeOnTheSandbox(t *testing.T) {
 		if strings.Contains(text, "docker") || strings.Contains(text, "nix]") {
 			t.Errorf("a usage text still advertises an isolation that does not exist")
 		}
+	}
+}
+
+// The mcp help said eight while the host served nine.
+func TestMCPHelpCountsTheServedTools(t *testing.T) {
+	code, out := cli(t, "mcp", "--help")
+	want := fmt.Sprintf("All %d devcouncil_* MCP tools", len(devcouncil.ServedToolNames()))
+	if code != 0 || !strings.Contains(out, want) {
+		t.Errorf("mcp --help: exit %d, want %q in %q", code, want, out)
 	}
 }
 

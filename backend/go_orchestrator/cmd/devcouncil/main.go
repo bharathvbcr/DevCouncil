@@ -289,7 +289,13 @@ func projectRootFlag(args []string, i int) (root string, ok bool) {
 	return root, true
 }
 
-const mcpHelp = `devcouncil mcp — run the DevCouncil MCP stdio server
+// mcpHelp counts the tools rather than naming a number, so serving another one
+// cannot leave the help text behind.
+func mcpHelp() string {
+	return fmt.Sprintf(mcpHelpFormat, len(devcouncil.ServedToolNames()))
+}
+
+const mcpHelpFormat = `devcouncil mcp — run the DevCouncil MCP stdio server
 
 Usage:
   devcouncil mcp [--project-root DIR]
@@ -299,7 +305,7 @@ Options:
                        (defaults to DEVCOUNCIL_PROJECT_ROOT or current working directory)
   -h, --help           Print this help message and exit
 
-All eight devcouncil_* MCP tools also accept an optional repo_path (alias: root)
+All %d devcouncil_* MCP tools also accept an optional repo_path (alias: root)
 argument so a single global server can serve multiple repositories.
 `
 
@@ -329,7 +335,7 @@ func runMCPServe(args []string, lg *durablelog.Logger) int {
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "-h", "--help", "help":
-			console.Error(mcpHelp)
+			console.Error(mcpHelp())
 			return 0
 		case "--project-root":
 			i++
@@ -341,14 +347,14 @@ func runMCPServe(args []string, lg *durablelog.Logger) int {
 		case "serve":
 			if sawServe {
 				console.Errorf("devcouncil mcp: unexpected argument: %s\n", args[i])
-				console.Error(mcpHelp)
+				console.Error(mcpHelp())
 				return 2
 			}
 			sawServe = true
 			console.Errorln(`devcouncil mcp: "serve" subcommand is deprecated; invoke "devcouncil mcp" directly`)
 		default:
 			console.Errorf("devcouncil mcp: unknown argument: %s\n", args[i])
-			console.Error(mcpHelp)
+			console.Error(mcpHelp())
 			return 2
 		}
 	}

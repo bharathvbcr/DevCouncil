@@ -97,10 +97,10 @@ own versions and qualification requirements.
 server serve multiple workspaces: clients send `repo_path` and verify the
 returned `repository.root` before using the answer.
 
-`devcouncil mcp` serves eight task/policy tools from
+`devcouncil mcp` serves the task/policy tools in
 [`Registry.Specs`](../backend/go_orchestrator/devcouncil/registry.go): diff,
 checkout, renew lease, release, next task, verify task, get gaps and check write
-policy. It binds to the project root resolved by the Go host. It is not an
+and command policy. It binds to the project root resolved by the Go host. It is not an
 arbitrary shell/file-edit server. Ordinary editor writes are not intercepted
 by the retired DevCouncil lifecycle hooks.
 
