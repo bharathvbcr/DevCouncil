@@ -17,6 +17,10 @@ from ..base import (
 )
 
 
+# Files that can share a source file's name but never hold a caller.
+_DATA_SUFFIXES = (".cfg", ".gitignore", ".ini", ".json", ".lock", ".md", ".rst", ".toml", ".txt", ".yaml", ".yml")
+
+
 def file_for_qualified_prefix(prefix: str, files: list[str]) -> str:
     """Map `<project>.<dir>.<module>[.<Class>...]` to the one source file it names."""
     dotted: dict[str, set[str]] = {}
@@ -53,8 +57,20 @@ def _go_file(parts: list[str], name: str, files: list[str], root: Path) -> str |
     return None
 
 
+def _defining_c_file(prefix: str, name: str, files: list[str], root: Path | None) -> str | None:
+    """`lib/a.c` and `lib/a.h` share one CBM name: the function is in the one with its body."""
+    stem = prefix.partition(".")[2].replace(".", "/")
+    pair = [p for p in files if p.rpartition(".")[0].replace(".", "/") == stem and p.endswith((".c", ".h"))]
+    if root is None or len(pair) != 2:
+        return None
+    body = re.compile(rf"\b{re.escape(name)}\s*\([^;{{}}]*\)\s*\{{")
+    found = [p for p in pair if body.search((root / p).read_text(encoding="utf-8", errors="replace"))]
+    return found[0] if len(found) == 1 else None
+
+
 def locate_caller(prefix: str, name: str, files: list[str], root: Path | None) -> tuple[str, bool]:
     """The source file of a CBM row, and whether the row is the module itself."""
+    files = [p for p in files if not p.endswith(_DATA_SUFFIXES)]
     dotted = ".".join([*prefix.split(".")[1:], name])
     modules = [p for p in files if "." in p.rpartition("/")[2] and p.rpartition(".")[0].replace("/", ".") == dotted]
     if len(modules) == 1 and not modules[0].endswith(".go"):
@@ -63,7 +79,7 @@ def locate_caller(prefix: str, name: str, files: list[str], root: Path | None) -
         found = _go_file(prefix.split(".")[1:], name, files, root)
         if found is not None:
             return found, False
-    return file_for_qualified_prefix(prefix, files), False
+    return _defining_c_file(prefix, name, files, root) or file_for_qualified_prefix(prefix, files), False
 
 
 class CbmPlugin(PeerAdapterPlugin):
@@ -157,6 +173,10 @@ class CbmPlugin(PeerAdapterPlugin):
             ],
             cwd=ctx.root,
         )
+
+    def impact_candidates(self, payload: Any) -> list[tuple[str, str]]:
+        rows = payload["suggestions"] if payload.get("status") == "ambiguous" else []
+        return [(row["file_path"], row["qualified_name"]) for row in rows]
 
     def impact_files(self, payload: Any, source_files: list[str], root: Path) -> set[str]:
         callers = payload["callers"]

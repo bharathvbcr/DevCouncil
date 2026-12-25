@@ -255,6 +255,11 @@ class PeerAdapterPlugin(ABC):
         """
         return None
 
+    def impact_candidates(self, payload: Any) -> list[tuple[str, str]]:
+        """(file, identifier) of every definition offered when the peer answered that the
+        name is ambiguous. impact_command must accept the identifier as its symbol."""
+        return []
+
     def server_command(self, ctx: PeerContext) -> CommandSpec | None:
         """Return the stdio MCP server command, or None if mcp_server=False."""
         return None

@@ -72,6 +72,21 @@ class GraphifyPlugin(PeerAdapterPlugin):
             return ids[f"L{ctx.def_line}"]
         return f"{ctx.def_file}::{symbol}" if ctx.def_file else None
 
+    def impact_candidates(self, payload: Any) -> list[tuple[str, str]]:
+        text = payload.get("native_text", "") if isinstance(payload, dict) else ""
+        return re.findall(r"^  (\S.*)\n    id: (\S+)$", text, re.M)
+
+    def impact_files(self, payload: Any, source_files: list[str], root: Path) -> set[str]:
+        text = payload["native_text"]
+        if not text.startswith("Affected nodes for"):
+            raise ValueError(f"Graphify named no affected nodes: {text.strip()[:200]}")
+        rows = [line for line in text.splitlines() if line.startswith("- ")]
+        # `- name() [calls] path/to/file.py:L68,L69`
+        found = [re.search(r"\] (\S.*?):L\d+(?:,L\d+)*$", line) for line in rows]
+        if None in found or not (rows or "No affected nodes found." in text):
+            raise ValueError(f"unrecognized Graphify answer: {text[:200]}")
+        return {match[1] for match in found if match}
+
     def callers_command(self, ctx: PeerContext, symbol: str) -> CommandSpec:
         return self.impact_command(ctx, symbol, depth=1)
 

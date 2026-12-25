@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -79,15 +80,20 @@ def run_cmd(
         for k, v in extra_env.items():
             if k not in ("GIT_TERMINAL_PROMPT", "GIT_CONFIG_GLOBAL", "GOPROXY", "CARGO_NET_OFFLINE", "NO_PROXY"):
                 env[k] = v
-    return subprocess.run(
-        cmd,
-        cwd=str(cwd) if cwd else None,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        timeout=timeout,
+    # A file, not a pipe: GitNexus exits before a pipe has taken more than 64 KiB.
+    with tempfile.TemporaryFile() as out:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            stdout=out,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=timeout,
+        )
+        out.seek(0)
+        stdout = out.read()
+    return subprocess.CompletedProcess(
+        cmd, proc.returncode, stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
     )
 
 
@@ -802,47 +808,71 @@ def run_peer_blast_adapter(
         return custom_result
 
     extra_env = adapter.env_overrides(state_dir)
-    cmd = adapter.query_cmd(binary, worktree, state_dir, project_name, symbol, def_file, language=language)
-    if cmd is None:
-        return {
-            "ok": False,
-            "supported": False,
-            "error": f"{adapter.name} does not support callers/impact queries",
-            "files": [],
-            "wall_s": 0.0,
-        }
-    t0 = time.perf_counter()
+    tracked = run_cmd(["git", "ls-files"], cwd=worktree).stdout.splitlines()
+    seconds = 0.0
+    asked: list[list[str]] = []
+
+    def ask(name: str, file: str) -> tuple[set[str] | None, object, str | None]:
+        """Files one question names, the parsed answer, and why there are none."""
+        nonlocal seconds
+        cmd = adapter.query_cmd(binary, worktree, state_dir, project_name, name, file, language=language)
+        if cmd is None:
+            return None, None, "unsupported"
+        if cmd in asked:
+            return None, None, None
+        asked.append(cmd)
+        t0 = time.perf_counter()
+        try:
+            proc = run_cmd(cmd, cwd=worktree, timeout=max(timeout - seconds, 0.1), extra_env=extra_env)
+        finally:
+            seconds += time.perf_counter() - t0
+        # Graphify lists the definitions it cannot choose between on stderr, with exit 3.
+        text = proc.stdout if proc.stdout.strip() else proc.stderr
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            payload = {"native_text": text}
+        if proc.returncode != 0:
+            return None, payload, (proc.stdout.strip() or proc.stderr.strip() or f"exit {proc.returncode}")[-300:]
+        if not _maps_impact(adapter):
+            return set(extract_peer_caller_files(proc.stdout, worktree, def_file)), payload, None
+        try:
+            return adapter.plugin.impact_files(payload, tracked, worktree), payload, None
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            return None, payload, f"unrecognized impact output: {exc!r}"[-300:]
+
+    # DevMap is asked about every definition of the name in the file, and about the bare
+    # name when that finds none. A peer that answers "ambiguous" or "not found" gets both.
+    files, error = None, None
     try:
-        proc = run_cmd(cmd, cwd=worktree, timeout=timeout, extra_env=extra_env)
-        wall = time.perf_counter() - t0
+        for file in (def_file, ""):
+            files, payload, why = ask(symbol, file)
+            if files is not None:
+                break
+            if why == "unsupported":
+                return {
+                    "ok": False,
+                    "supported": False,
+                    "error": f"{adapter.name} does not support callers/impact queries",
+                    "files": [],
+                    "wall_s": 0.0,
+                }
+            error = error or why
+            offered = adapter.plugin.impact_candidates(payload) if isinstance(payload, dict) else []
+            ids = [i for f, i in offered if f == def_file or re.fullmatch(r"L\d+", f)] or [i for _, i in offered]
+            answers = [ask(i, "") for i in ids]
+            if answers and all(found is not None for found, _, _ in answers):
+                files = set().union(*(found for found, _, _ in answers))
+                break
+            error = next((why for found, _, why in answers if found is None and why), error)
     except subprocess.TimeoutExpired:
-        return {
-            "ok": False,
-            "error": f"timeout after {timeout}s",
-            "files": [],
-            "wall_s": time.perf_counter() - t0,
-        }
-    if proc.returncode != 0:
-        return {
-            "ok": False,
-            "error": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-300:],
-            "files": [],
-            "wall_s": wall,
-        }
-    try:
-        tracked = run_cmd(["git", "ls-files"], cwd=worktree).stdout.splitlines()
-        mapped = adapter.plugin.impact_files(json.loads(proc.stdout), tracked, worktree) if _maps_impact(adapter) else None
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
-        return {"ok": False, "error": f"unrecognized impact output: {exc!r}"[-300:], "files": [], "wall_s": wall}
-    if mapped is None:
-        files = extract_peer_caller_files(proc.stdout, worktree, def_file)
-    else:
-        files = sorted(f for f in mapped if f != def_file)
+        files, error = None, f"timeout after {timeout}s"
     return {
-        "ok": True,
-        "error": None,
-        "files": files,
-        "wall_s": wall,
+        "ok": files is not None,
+        "error": None if files is not None else error,
+        "files": sorted(f for f in files or () if f != def_file),
+        "questions": len(asked),
+        "wall_s": seconds,
     }
 
 
@@ -1685,7 +1715,8 @@ def main(argv: list[str] | None = None) -> int:
 
                 peer_results: dict[str, dict] = {}
                 for adapter, bin_path in peer_adapters:
-                    peer_state = scratch_root / f"peer-{adapter.name}-{rname}-{idx}"
+                    # Short: CBM's socket lives in here, and a socket path has a length limit.
+                    peer_state = scratch_root / f"p{zlib.crc32(f'{adapter.name}-{rname}-{idx}'.encode()):08x}"
                     if peer_state.exists():
                         shutil.rmtree(peer_state, ignore_errors=True)
                     peer_state.mkdir(parents=True, exist_ok=True)

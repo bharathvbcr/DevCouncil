@@ -100,6 +100,11 @@ class GortexPlugin(PeerAdapterPlugin):
                and row["name"] == symbol and row["file_path"].partition("/")[2] == ctx.def_file]
         return ids[0] if len(ids) == 1 else None
 
+    def impact_candidates(self, payload: Any) -> list[tuple[str, str]]:
+        rows = payload["candidates"] if payload.get("ambiguous") else []
+        # `annotation::python::x` is a use of the decorator x, not a definition.
+        return [(row["file_path"].partition("/")[2], row["id"]) for row in rows if "/annotation::" not in row["id"]]
+
     def impact_files(self, payload: Any, source_files: list[str], root: Path) -> set[str]:
         prefixes = {node["id"]: node.get("repo_prefix", "") for node in payload["nodes"]}
         sources = {edge["from"] for edge in payload["edges"]}

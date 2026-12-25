@@ -1491,6 +1491,99 @@ class AccuracyMetricsTest(unittest.TestCase):
             self.assertFalse(ok_null)
             self.assertTrue(any("micro_recall" in e for e in errs_null), errs_null)
 
+    def _ask_fake_peer(self, name: str, script: str, files: dict[str, str], def_file: str) -> dict:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp) / "wt"
+            for path, body in files.items():
+                (wt / path).parent.mkdir(parents=True, exist_ok=True)
+                (wt / path).write_text(body)
+            ra.run_cmd(["git", "init", "-q"], cwd=wt)
+            ra.run_cmd(["git", "add", "-A"], cwd=wt)
+            binary = Path(tmp) / "peer"
+            binary.write_text("#!/usr/bin/env python3\nimport json, sys\na = sys.argv[1:]\n" + script)
+            binary.chmod(0o755)
+            return ra.run_peer_blast_adapter(
+                ra.PEER_ADAPTER_REGISTRY[name], binary, wt, Path(tmp) / "st", "proj", "f", def_file)
+
+    def test_ambiguous_peer_is_asked_about_every_definition_in_the_file(self) -> None:
+        files = {"a.py": "", "b.py": "", "x.py": "", "y.py": ""}
+        ids = {"A.f": "x.py", "B.f": "y.py", "other": "b.py"}
+        cases = {
+            "gortex": f"""
+ids = {ids!r}
+if a[2] in ids:
+    print(json.dumps({{"nodes": [], "edges": [{{"from": ids[a[2]] + "::c"}}]}}))
+else:
+    print(json.dumps({{"ambiguous": True, "candidates": [
+        {{"file_path": "r/" + ("b.py" if i == "other" else "a.py"), "id": i}} for i in ids]}}))
+""",
+            "gitnexus": f"""
+ids = {{"Method:a.py:" + k: v for k, v in {ids!r}.items()}}
+if "--uid" in a:
+    print(json.dumps({{"byDepth": {{"1": [{{"filePath": ids[a[a.index("--uid") + 1]]}}]}}}}))
+else:
+    print(json.dumps({{"status": "ambiguous", "candidates": [
+        {{"filePath": "b.py" if i.endswith("other") else "a.py", "uid": i}} for i in ids]}}))
+""",
+            "codebase-memory-mcp": f"""
+ids = {ids!r}
+name = a[a.index("--function-name") + 1]
+if name in ids:
+    print(json.dumps({{"callers": {{"cols": ["name"], "groups": [{{"file": ids[name], "rows": [["c"]]}}]}}}}))
+else:
+    print(json.dumps({{"status": "ambiguous", "suggestions": [
+        {{"file_path": "b.py" if i == "other" else "a.py", "qualified_name": i}} for i in ids]}}))
+""",
+            "graphify": f"""
+ids = {ids!r}
+if a[1] in ids:
+    print("Affected nodes for f\\nRelations: calls\\nDepth: 3\\n- .c() [calls] " + ids[a[1]] + ":L3,L9")
+else:
+    print("Ambiguous: 'f' matches 3 nodes in different files.\\n" + "\\n".join(
+        ("  b.py" if i == "other" else "  a.py") + "\\n    id: " + i for i in ids), file=sys.stderr)
+    sys.exit(3)
+""",
+        }
+        for name, script in cases.items():
+            with self.subTest(name):
+                res = self._ask_fake_peer(name, script, files, "a.py")
+                self.assertTrue(res["ok"], res["error"])
+                self.assertEqual(res["files"], ["x.py", "y.py"])
+                self.assertEqual(res["questions"], 3)
+
+    def test_peer_without_the_name_in_that_file_is_asked_for_the_bare_name(self) -> None:
+        script = """
+if "--file" in a:
+    print(json.dumps({"error": "not found"}))
+    sys.exit(1)
+print(json.dumps({"byDepth": {"1": [{"filePath": "x.c"}]}}))
+"""
+        res = self._ask_fake_peer("gitnexus", script, {"a.h": "", "x.c": ""}, "a.h")
+        self.assertEqual((res["ok"], res["files"]), (True, ["x.c"]))
+
+    def test_a_long_answer_survives_a_peer_that_exits_before_a_pipe_drains(self) -> None:
+        # What node does on process.exit(): whatever a pipe has not taken is lost.
+        script = "import os\nos.set_blocking(1, False)\nos.write(1, b'x' * 300000)\nos._exit(0)\n"
+        proc = ra.run_cmd([sys.executable, "-c", script])
+        self.assertEqual(len(proc.stdout), 300000)
+
+    def test_cbm_module_is_not_confused_with_a_data_file_of_the_same_name(self) -> None:
+        script = """
+print(json.dumps({"callers": {"cols": ["name"], "groups": [{"qn_prefix": "proj.app", "rows": [["main"]]}]}}))
+"""
+        res = self._ask_fake_peer("codebase-memory-mcp", script, {"a.py": "", "app/main.py": "", "app/main.ini": ""}, "a.py")
+        self.assertEqual((res["ok"], res["files"]), (True, ["app/main.py"]))
+
+    def test_cbm_c_function_is_in_the_file_with_its_body(self) -> None:
+        script = """
+print(json.dumps({"callers": {"cols": ["name"], "groups": [{"qn_prefix": "proj.lib.io", "rows": [["g"]]}]}}))
+"""
+        files = {"lib/a.c": "", "lib/io.h": "int g(int x);\n", "lib/io.c": "int g(int x)\n{ return f(x); }\n"}
+        res = self._ask_fake_peer("codebase-memory-mcp", script, files, "lib/a.c")
+        self.assertEqual((res["ok"], res["files"]), (True, ["lib/io.c"]))
+
     def test_local_peer_adapters_use_transitive_impact_commands(self) -> None:
         wt = Path("/tmp/wt")
         st = Path("/tmp/st")
