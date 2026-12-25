@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1157,6 +1158,116 @@ describe("check:workflows adversarial pins", () => {
     assert.ok(files.length > 0);
     for (const name of files) {
       assert.doesNotMatch(readFileSync(path.join(dir, name), "utf8"), /\$\{\{\s*env\.PATH\s*\}\}/, name);
+    }
+  });
+});
+
+describe("pr-gate-post.yml progress and settle jobs", () => {
+  const text = readFileSync(fileURLToPath(new URL("../.github/workflows/pr-gate-post.yml", import.meta.url)), "utf8");
+  // Comments out, so that prose about a job never satisfies a check on it.
+  const code = text.replace(/^\s*#.*\n/gm, "");
+  const job = (id) => {
+    const found = code.slice(code.indexOf("\njobs:\n")).match(new RegExp(`\\n  ${id}:\\n([\\s\\S]*?)(?=\\n  [a-z]+:\\n|$)`));
+    assert.ok(found, `job ${id} exists`);
+    return found[1];
+  };
+  // A folded (`>-`) or one-line value of a job key, on one line.
+  const value = (block, key) => {
+    const found = block.match(new RegExp(`^ {4}${key}: (?:>-\\n((?: {6,}.*\\n)+)|(.*))`, "m"));
+    assert.ok(found, `${key} is set`);
+    return (found[1] ?? found[2]).trim().replace(/\s+/g, " ");
+  };
+  const permissions = (id) => job(id).match(/^ {4}permissions:\n((?: {6}.*\n)+)/m)[1].trim().split(/\n\s+/).sort();
+  const WRITER = ["contents: read", "pull-requests: write", "statuses: write"];
+
+  it("keeps write access away from the job that fetches pull request content", () => {
+    assert.deepEqual(permissions("analysis"), ["contents: read", "pull-requests: read"]);
+    for (const id of ["announce", "post", "settle"]) {
+      assert.deepEqual(permissions(id), WRITER, id);
+      assert.doesNotMatch(job(id), /_pr_head|refs\/pull/, id);
+    }
+    assert.deepEqual(job("announce").match(/^ {10}ref: .*$/gm), ["          ref: ${{ github.sha }}"]);
+    for (const id of ["post", "settle"]) assert.doesNotMatch(job(id), /actions\/checkout|uses: \.\//, id);
+  });
+
+  it("announces without waiting, and never decides the result", () => {
+    const announce = job("announce");
+    assert.doesNotMatch(announce, /^ {4}needs:/m);
+    assert.equal(value(announce, "continue-on-error"), "true");
+    assert.equal(value(announce, "if"), value(job("analysis"), "if"), "both start for exactly the same runs");
+    // The Rust release build is what this job exists to avoid.
+    assert.match(announce, /setup-gusset\n {8}with:\n {10}build-engine: "false"/);
+    assert.match(announce, /CGO_ENABLED: "0"/);
+    // settle needs the binary and its digest for anything begin has written.
+    const order = ["progress_sha256=", "name: pr-gate-progress-bin", "devcouncil-pr-progress\" begin"].map((s) => announce.indexOf(s));
+    assert.ok(order[0] > 0 && order[0] < order[1] && order[1] < order[2], String(order));
+  });
+
+  it("posts the result after the announcement, whether or not that worked", () => {
+    const post = job("post");
+    assert.equal(value(post, "needs"), "[announce, analysis]");
+    const cond = value(post, "if");
+    assert.match(cond, /^always\(\) && !cancelled\(\) && needs\.analysis\.result != 'skipped' && /);
+    assert.doesNotMatch(cond, /needs\.announce\.result/);
+    assert.match(cond, /\(needs\.analysis\.result != 'cancelled' \|\| needs\.announce\.outputs\.status_pending != 'true'\)$/);
+  });
+
+  it("settles on every path that has no result", () => {
+    const settle = job("settle");
+    assert.equal(value(settle, "needs"), "[announce, analysis, post]");
+    assert.equal(value(settle, "if"), "always() && needs.post.result != 'success' && needs.announce.outputs.pr_number != ''");
+  });
+
+  it("lets a newer push cancel only an analysis of the same head branch", () => {
+    const analysis = job("analysis");
+    const concurrency = analysis.match(/^ {4}concurrency:\n {6}group: >-\n((?: {8}.*\n)+) {6}cancel-in-progress: true$/m);
+    assert.ok(concurrency, "analysis has a cancelling group");
+    const group = concurrency[1].trim().replace(/\s+/g, " ");
+    // Skipped runs must not join, so the group repeats the job's condition.
+    assert.equal(
+      group,
+      "pr-gate-analysis-${{ github.event.workflow_run.head_repository.id }}-${{ " +
+        value(analysis, "if") +
+        " && format('refs/heads/{0}', github.event.workflow_run.head_branch) || github.run_id }}",
+    );
+    for (const id of ["announce", "post", "settle"]) assert.doesNotMatch(job(id), /^ {4}concurrency:/m, id);
+  });
+
+  it("settle runs only the binary announce built", () => {
+    const script = job("settle")
+      .slice(job("settle").indexOf("        run: |\n") + "        run: |\n".length)
+      .replace(/^ {10}/gm, "");
+    const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "settle-")));
+    try {
+      const bin = path.join(dir, "devcouncil-pr-progress");
+      const marker = path.join(dir, "ran");
+      const body = `#!/bin/sh\necho "$@" > ${marker}\n`;
+      const digest = createHash("sha256").update(body).digest("hex");
+      const run = (expected) =>
+        spawnSync("bash", ["-c", script], {
+          encoding: "utf8",
+          env: { PATH: process.env.PATH, BIN_PATH: bin, EXPECTED_PROGRESS_SHA256: expected },
+        });
+      const refused = (expected, why) => {
+        const result = run(expected);
+        assert.equal(result.status, 2, why + result.stdout + result.stderr);
+        assert.ok(!existsSync(marker), why);
+      };
+      refused(digest, "missing file");
+      writeFileSync(bin, body);
+      refused("", "no digest");
+      refused("0".repeat(64), "wrong digest");
+      const real = path.join(dir, "real");
+      renameSync(bin, real);
+      symlinkSync(real, bin);
+      refused(digest, "symlink");
+      rmSync(bin);
+      renameSync(real, bin);
+      const ok = run(digest);
+      assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+      assert.equal(readFileSync(marker, "utf8"), "settle\n");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
