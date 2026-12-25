@@ -4474,9 +4474,17 @@ impl Extraction {
     /// full `Extraction` has been staged to SQLite and ingested into
     /// `SeamIndexState`. Body signatures stay: they are stored inline, so
     /// clearing them frees nothing, and the store reads symbol sizes from them.
+    ///
+    /// The string `"__all__"` is kept: in a Python file it says that code may
+    /// read or set the export list by name, which the index has to know.
     pub fn into_index_projection(mut self) -> Self {
         self.source_code = None;
-        self.literals = Vec::new();
+        if self.language == "python" {
+            self.literals.retain(|literal| literal.value == "__all__");
+            self.literals.shrink_to_fit();
+        } else {
+            self.literals = Vec::new();
+        }
         self.diagnostics = Vec::new();
         self.routes = Vec::new();
         self.clone_blocks = Vec::new();

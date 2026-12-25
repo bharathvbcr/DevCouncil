@@ -204,6 +204,8 @@ mod python_residue_attack;
 #[cfg(feature = "parse")]
 mod python_residue_attack2;
 #[cfg(feature = "parse")]
+mod python_star_import_all;
+#[cfg(feature = "parse")]
 mod python_sys_path_imports;
 #[cfg(feature = "parse")]
 mod qualified_module_paths;

@@ -1186,6 +1186,50 @@ fn an_edit_of_a_test_only_mod_declaration_reaches_the_files_it_mounts() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// What `from m import *` binds is decided by the `__all__` of another file, and
+/// an edit of that list must reach the importer, which did not change.
+#[test]
+fn an_edit_of_a_literal_all_reaches_the_star_importers() {
+    let root = scratch("literal-all");
+    write_independent_tree(&root);
+    let module = |all: &str| {
+        format!(
+            "{all}\n\n\ndef first_name():\n    return 1\n\n\ndef second_name():\n    return 2\n"
+        )
+    };
+    let names = root.join("src/names.py");
+    std::fs::write(&names, module("__all__ = ['first_name']")).unwrap();
+    std::fs::write(
+        root.join("src/reader.py"),
+        "from names import *\n\n\ndef read():\n    return first_name() + second_name()\n",
+    )
+    .unwrap();
+    let bound = |root: &std::path::Path| {
+        ["first_name", "second_name"].map(|name| {
+            let edge = format!("src/reader.py::read>src/names.py::{name}:Calls");
+            graph(root).iter().any(|row| row.starts_with(&edge))
+        })
+    };
+    build(&root);
+    assert_eq!(bound(&root), [true, false], "cold: {:?}", graph(&root));
+    for (all, expected) in [
+        ("__all__ = ['first_name', 'second_name']", [true, true]),
+        ("__all__ = ['second_name']", [false, true]),
+        ("__all__ = [n for n in dir()]", [true, true]),
+        ("__all__ = ['first_name']", [true, false]),
+        ("", [true, true]),
+    ] {
+        std::fs::write(&names, module(all)).unwrap();
+        build(&root);
+        assert_eq!(bound(&root), expected, "{all}: {:?}", graph(&root));
+        // Keep the incremental chain: the cold build is made in a copy.
+        let cold = scratch("literal-all-cold");
+        assert_eq!(generation(&root), cold_generation(&root, &cold), "{all}");
+        let _ = std::fs::remove_dir_all(&cold);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A contract artifact's node belongs to no source file, so an incremental
 /// build that reloads the graph file by file has to put it back.
 #[test]

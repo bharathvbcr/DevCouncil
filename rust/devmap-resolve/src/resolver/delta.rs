@@ -200,6 +200,11 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
     // 5. Python global tables (`python_dynamic_all`, star imports).
     if family == LangFamily::Python {
         super::pytypes::python_all_is_dynamic(ext).hash(&mut h);
+        // What `from m import *` binds in every file that writes it.
+        let all_scope = format!("{}::__all__", ext.file_path);
+        for (_, name) in ext.scope_locals.iter().filter(|(s, _)| *s == all_scope) {
+            name.fingerprint(&mut h);
+        }
         for imp in &ext.imports {
             if imp.alias.as_deref() == Some(".") || imp.imported_names.iter().any(|n| n == "*") {
                 imp.raw_import.fingerprint(&mut h);

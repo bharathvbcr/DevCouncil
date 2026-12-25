@@ -917,6 +917,13 @@ impl Resolver {
             self.scope_locals
                 .insert((ext.file_path.clone(), scope.clone(), local.clone()));
         }
+        // With the scope locals, and before any file's imports are bound: what a
+        // star import takes from this file depends on both.
+        if LangFamily::from_lang(&ext.language) == LangFamily::Python
+            && pytypes::python_all_is_dynamic(ext)
+        {
+            self.python_dynamic_all.insert(ext.file_path.clone());
+        }
         if LangFamily::from_lang(&ext.language) == LangFamily::JsTs
             && ext
                 .exports
@@ -1686,11 +1693,17 @@ impl Resolver {
                 // * an indexed source binds the names it declares at file
                 //   level, as Python does — public ones only, and never over
                 //   an explicit import, which `or_insert_with` keeps.
+                //   A module with a literal `__all__` gives the names it lists
+                //   instead, underscored ones included.
                 if alias == Some(STAR_IMPORT) {
                     for file in targets.iter().filter(|file| **file != ext.file_path) {
+                        let listed = self.python_literal_all(file);
                         for symbol in self.file_symbols.get(file).into_iter().flatten() {
-                            if !symbol.starts_with('_') && self.declared_at_file_level(file, symbol)
-                            {
+                            let taken = match &listed {
+                                Some(names) => names.contains(symbol.as_str()),
+                                None => !symbol.starts_with('_'),
+                            };
+                            if taken && self.declared_at_file_level(file, symbol) {
                                 file_bindings
                                     .entry(symbol.clone())
                                     .or_insert_with(|| (file.clone(), symbol.clone()));
@@ -2002,9 +2015,6 @@ impl Resolver {
             if !binds.is_empty() {
                 self.python_import_binds
                     .insert(ext.file_path.clone(), binds);
-            }
-            if pytypes::python_all_is_dynamic(ext) {
-                self.python_dynamic_all.insert(ext.file_path.clone());
             }
             for callable in pytypes::python_decorated_callables(ext) {
                 self.python_decorated
