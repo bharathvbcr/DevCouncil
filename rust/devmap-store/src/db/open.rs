@@ -861,14 +861,55 @@ impl Store {
                 return Ok(peek);
             }
         }
-        match Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
+        let locked_read = || {
+            Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+        };
+        match locked_read() {
+            Ok(conn) if Self::awaits_rollback(&conn) => {
+                drop(conn);
+                Self::roll_back_a_killed_first_write(path)?;
+                locked_read()
+            }
             Ok(conn) => Ok(conn),
             Err(error) if Self::directory_refused_the_wal(&error) => Self::open_immutable(path),
             Err(error) => Err(error),
         }
+    }
+
+    /// `SQLITE_READONLY_ROLLBACK`: a writer died inside a transaction, its
+    /// rollback journal is still beside the store, and this connection may not
+    /// write what the journal holds back into it. Spelled out for the reason
+    /// `SQLITE_READONLY_DIRECTORY` is.
+    const SQLITE_READONLY_ROLLBACK: i32 = 776;
+
+    fn awaits_rollback(conn: &Connection) -> bool {
+        matches!(
+            conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0)),
+            Err(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.extended_code == Self::SQLITE_READONLY_ROLLBACK
+        )
+    }
+
+    /// Return a store whose first build was killed while it wrote its rows to
+    /// the empty store it began with.
+    ///
+    /// Only that write uses a rollback journal
+    /// (`try_enter_cold_rollback_journal`), and until it is played back no
+    /// reader can say anything about the file. SQLite plays it back on the
+    /// first read of any connection that may write, under its own locks, and
+    /// leaves the journal of a writer that is still alive alone.
+    fn roll_back_a_killed_first_write(path: &Path) -> Result<()> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Self::BUSY_TIMEOUT)?;
+        conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))
+            .map(drop)
     }
 
     /// Run `peek`, a read of the store at `path` through

@@ -1493,9 +1493,9 @@ impl Store {
             let _charge = charge(&mut spent.fts);
             self.fts_whole_before_write(&conn)?
         };
-        let used_memory_journal = if self.db_path.is_some() {
+        let used_rollback_journal = if self.db_path.is_some() {
             let _charge = charge(&mut spent.commit);
-            Self::try_enter_cold_memory_journal(&conn)?
+            Self::try_enter_cold_rollback_journal(&conn)?
         } else {
             false
         };
@@ -1516,10 +1516,10 @@ impl Store {
         );
         // Back to WAL whether or not the write worked, following the
         // restore-on-failure pattern in `Store::convert_page_size`.
-        let restored = if used_memory_journal {
+        let restored = if used_rollback_journal {
             let _charge = charge(&mut spent.commit);
             Self::enable_wal(&conn).and_then(|()| {
-                // Switching from MEMORY back to WAL updates the database header
+                // Switching from DELETE back to WAL updates the database header
                 // without opening the WAL pager handle until the next
                 // transaction. Trigger a read transaction now so an immediate
                 // `checkpoint_wal()` does not hit SQLITE_LOCKED on SQLite's
@@ -1548,17 +1548,24 @@ impl Store {
         Ok((gen_id, spent))
     }
 
-    /// Switch an empty file-backed store to `MEMORY` journal mode for its
+    /// Switch an empty file-backed store to `DELETE` journal mode for its
     /// initial cold generation commit so SQLite writes pages directly to the
     /// main file once instead of double-writing through the WAL and running a
     /// synchronous auto-checkpoint on commit.
     ///
+    /// The rollback journal is on disk, not in memory: pages reach the main file
+    /// before the commit, and a build killed after the first of them (Ctrl-C is
+    /// enough) left a malformed store that no later build could open. A journal
+    /// holds only pages that existed when the transaction began, which in an
+    /// empty store is the schema, so it stays small, and the next connection
+    /// that can write rolls the store back to empty from it.
+    ///
     /// Returns `Ok(true)` only when the database had zero generations and
-    /// SQLite confirmed `memory` mode. Lock contention (`SQLITE_BUSY` /
-    /// `SQLITE_LOCKED`) or any non-`memory` reply is treated as a no-op so the
-    /// write proceeds safely in `WAL` mode.
+    /// SQLite confirmed `delete` mode. Lock contention (`SQLITE_BUSY` /
+    /// `SQLITE_LOCKED`) or any other reply is treated as a no-op so the write
+    /// proceeds safely in `WAL` mode.
     #[cfg(feature = "parse")]
-    fn try_enter_cold_memory_journal(conn: &Connection) -> Result<bool> {
+    pub(super) fn try_enter_cold_rollback_journal(conn: &Connection) -> Result<bool> {
         let has_generation = conn
             .query_row("SELECT 1 FROM generations LIMIT 1", [], |_| Ok(()))
             .optional()?
@@ -1566,10 +1573,10 @@ impl Store {
         if has_generation {
             return Ok(false);
         }
-        match conn.query_row("PRAGMA journal_mode = MEMORY", [], |row| {
+        match conn.query_row("PRAGMA journal_mode = DELETE", [], |row| {
             row.get::<_, String>(0)
         }) {
-            Ok(mode) => Ok(mode.eq_ignore_ascii_case("memory")),
+            Ok(mode) => Ok(mode.eq_ignore_ascii_case("delete")),
             Err(error)
                 if matches!(
                     error.sqlite_error_code(),

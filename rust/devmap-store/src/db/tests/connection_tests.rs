@@ -889,12 +889,12 @@ fn wal_file_bytes(db_path: &std::path::Path) -> u64 {
 }
 
 /// An initial cold generation write on an empty file-backed store commits in
-/// `MEMORY` journal mode (bypassing the WAL) and restores `WAL` mode
+/// `DELETE` journal mode (bypassing the WAL) and restores `WAL` mode
 /// immediately after commit, leaving zero WAL bytes behind.
 #[cfg(feature = "parse")]
 #[test]
-fn cold_generation_commit_uses_memory_journal_and_restores_wal_with_zero_wal_bytes() {
-    let dir = scratch("cold-memory-journal");
+fn cold_generation_commit_uses_a_rollback_journal_and_restores_wal_with_zero_wal_bytes() {
+    let dir = scratch("cold-rollback-journal");
     let db_path = dir.join("devmap.sqlite");
     let store = Store::open(&db_path).expect("store");
 
@@ -937,12 +937,85 @@ fn cold_generation_commit_uses_memory_journal_and_restores_wal_with_zero_wal_byt
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A first build killed while it writes leaves its pages in the main file. The
+/// next open of the store, by a writer or a reader, finds the empty store the
+/// build began with, never a malformed one that only deleting the file clears.
+#[cfg(feature = "parse")]
+#[test]
+fn a_first_build_killed_while_it_writes_leaves_a_store_the_next_open_repairs() {
+    let dir = scratch("cold-rollback-journal-killed");
+    let db_path = dir.join("devmap.sqlite");
+    let store = Store::open(&db_path).expect("store");
+    let conn = lock_conn(&store.conn).expect("connection");
+    assert!(Store::try_enter_cold_rollback_journal(&conn).expect("journal mode"));
+    // Small enough that pages spill to the main file long before a commit, and
+    // a second table so that the first one's root page is among them.
+    conn.execute_batch(
+        "PRAGMA cache_size = 8; BEGIN IMMEDIATE;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60000)
+         INSERT INTO paths (path) SELECT 'some/long/directory/name/file-' || i || '.rs' FROM n;
+         CREATE TABLE next (i INTEGER);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60000)
+         INSERT INTO next SELECT i FROM n;",
+    )
+    .expect("uncommitted rows");
+    // What the disk holds if the process dies here.
+    let left_behind = |name: &str| {
+        let copy = dir.join(name);
+        std::fs::create_dir_all(&copy).expect("copy dir");
+        for file in ["devmap.sqlite", "devmap.sqlite-journal"] {
+            if dir.join(file).exists() {
+                std::fs::copy(dir.join(file), copy.join(file)).expect("copy");
+            }
+        }
+        copy.join("devmap.sqlite")
+    };
+    let (for_writer, for_reader) = (left_behind("writer"), left_behind("reader"));
+    conn.execute_batch("ROLLBACK").expect("rollback");
+    drop(conn);
+    let empty = std::fs::metadata(&db_path).expect("store").len();
+    assert!(
+        std::fs::metadata(&for_writer).expect("copy").len() > 2 * empty,
+        "nothing reached the main file, so this kills nothing mid-write"
+    );
+
+    let paths = |store: &Store| -> i64 {
+        lock_conn(&store.conn)
+            .expect("connection")
+            .query_row("SELECT COUNT(*) FROM paths", [], |row| row.get(0))
+            .expect("paths")
+    };
+    let reader = Store::open_read_only(&for_reader).expect("a reader opens the store");
+    assert_eq!(reader.latest_generation_id().expect("generation"), None);
+    assert_eq!(paths(&reader), 0);
+
+    let writer = Store::open(&for_writer).expect("a writer opens the store");
+    assert_eq!(paths(&writer), 0);
+    let (extractions, resolution, analysis) =
+        cold_commit_fixture(&[("a.py", "def alpha():\n    return 1\n")]);
+    let (generation, _) = writer
+        .save_generation_timed_with_policy(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+            "0000000000000000000000000000000000000001",
+            None,
+            None,
+        )
+        .expect("the next build");
+    assert_eq!(generation, 1);
+
+    drop((reader, writer, store));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A cold generation write that errors mid-transaction rolls back cleanly in
-/// `MEMORY` journal mode and unconditionally restores `WAL` mode.
+/// `DELETE` journal mode and unconditionally restores `WAL` mode.
 #[cfg(feature = "parse")]
 #[test]
 fn failed_cold_generation_commit_rolls_back_and_restores_wal() {
-    let dir = scratch("cold-memory-journal-rollback");
+    let dir = scratch("cold-rollback-journal-rollback");
     let db_path = dir.join("devmap.sqlite");
     let store = Store::open(&db_path).expect("store");
 
@@ -993,12 +1066,12 @@ fn failed_cold_generation_commit_rolls_back_and_restores_wal() {
 }
 
 /// If a concurrent reader already holds a read lock on the empty database when
-/// the cold commit starts, switching to `MEMORY` journal mode falls back to
+/// the cold commit starts, switching to `DELETE` journal mode falls back to
 /// `WAL` rather than failing the build.
 #[cfg(feature = "parse")]
 #[test]
 fn cold_generation_commit_falls_back_to_wal_under_concurrent_reader_lock() {
-    let dir = scratch("cold-memory-journal-busy");
+    let dir = scratch("cold-rollback-journal-busy");
     let db_path = dir.join("devmap.sqlite");
     let store = Store::open(&db_path).expect("store");
 
