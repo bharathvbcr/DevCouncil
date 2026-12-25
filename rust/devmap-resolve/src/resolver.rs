@@ -377,12 +377,6 @@ impl Fingerprint for rust_site_scope::CrateMacros {
     }
 }
 
-impl Fingerprint for rust_site_scope::RustFileScope {
-    fn fingerprint(&self, h: &mut deps::DetHasher) {
-        deps::fingerprint_debug(self, h);
-    }
-}
-
 impl Fingerprint for rust_site_scope::RustImplRecord {
     fn fingerprint(&self, h: &mut deps::DetHasher) {
         deps::fingerprint_debug(self, h);

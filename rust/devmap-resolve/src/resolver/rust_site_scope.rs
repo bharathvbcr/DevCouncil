@@ -550,6 +550,109 @@ pub(super) struct RustFileScope {
     exports: BTreeSet<String>,
 }
 
+/// What another file can learn from a file's scopes.
+///
+/// No byte offset goes in, so an edit that only moves text leaves the file's
+/// readers alone. A position is looked up in the scopes of the file it was read
+/// from, and that file is resolved again whenever it is edited. Another file asks
+/// which scopes there are and what each holds, and it follows an import, a glob
+/// or a scope of this one from where that stands: what a lookup there answers is
+/// hashed in place of the position. The target of an import and the names a
+/// block glob provides it reads from `rust_import_targets` and
+/// `rust_glob_names` under the position of the `use`: when that moves the entry
+/// goes, and the reader with it.
+///
+/// Every field is named, so a new one has to be placed on one side or the other.
+impl Fingerprint for RustFileScope {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        let Self {
+            known,
+            scopes,
+            decls,
+            mod_decls,
+            item_vis,
+            named,
+            globs,
+            cfg_spans,
+            cfg_attr_spans,
+            absorbed_super_sites: _,
+            macro_scopes,
+            exports,
+        } = self;
+        deps::fingerprint_debug(
+            &(known, decls, mod_decls, item_vis, macro_scopes, exports),
+            h,
+        );
+        let standing = |at: usize| {
+            (
+                self.scope_at(at),
+                self.absorbed_super_at(at),
+                // Which `cfg`s a position is under, so that two positions
+                // compare as they do in the file.
+                cfg_spans
+                    .iter()
+                    .chain(cfg_attr_spans)
+                    .enumerate()
+                    .filter(|(_, (from, to))| *from <= at && at < *to)
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        scopes.len().fingerprint(h);
+        for Scope {
+            module,
+            name,
+            start,
+            end: _,
+            parent,
+            cfg_gated,
+            twin_cfg,
+        } in scopes
+        {
+            deps::fingerprint_debug(
+                &(module, name, parent, cfg_gated, twin_cfg, standing(*start)),
+                h,
+            );
+        }
+        named.len().fingerprint(h);
+        for (local, imports) in named {
+            local.fingerprint(h);
+            imports.len().fingerprint(h);
+            for NamedImport {
+                scope,
+                at,
+                imported,
+                in_file_target,
+                specifier,
+                cfg_gated,
+            } in imports
+            {
+                deps::fingerprint_debug(
+                    &(
+                        scope,
+                        imported,
+                        in_file_target,
+                        specifier,
+                        cfg_gated,
+                        standing(*at),
+                    ),
+                    h,
+                );
+            }
+        }
+        globs.len().fingerprint(h);
+        for GlobImport {
+            scope,
+            in_file_supers,
+            at,
+            specifier,
+        } in globs
+        {
+            deps::fingerprint_debug(&(scope, in_file_supers, specifier, standing(*at)), h);
+        }
+    }
+}
+
 fn leading_supers(raw_import: &str) -> usize {
     let text = raw_import.trim();
     let text = text

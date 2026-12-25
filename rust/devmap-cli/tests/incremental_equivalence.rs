@@ -5882,3 +5882,90 @@ fn a_script_table_in_a_manifest_moves_its_entry_point_flag_on_the_delta_path() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Text that only moves inside a Rust file is no news to the files that read
+/// its declarations, its re-exports or its impls. Each reader used to resolve
+/// again, because the byte offsets of the file's scopes were part of what it
+/// had read. An edit that changes what a reader is told still reaches it.
+#[test]
+fn an_edit_that_moves_rust_items_resolves_the_edited_file_alone() {
+    let root = scratch("rust-moved-items");
+    let body = |vis: &str, attr: &str| {
+        format!(
+            "pub struct Thing {{ pub n: u32 }}\n\npub mod nested {{\n    pub use super::super::deep::deepest;\n    pub fn inside() -> u32 {{ 1 }}\n}}\n\n{attr}pub(crate) use crate::deep::deepest as lifted;\n\nimpl Thing {{\n    pub fn new() -> Self {{ Thing {{ n: helper() }} }}\n    {vis}fn grow(&self) -> u32 {{ self.n }}\n}}\n\npub fn helper() -> u32 {{ 2 }}\n"
+        )
+    };
+    let mut files = vec![
+        (
+            "Cargo.toml".to_string(),
+            "[package]\nname = \"moved\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_string(),
+        ),
+        (
+            "src/lib.rs".to_string(),
+            "pub mod core_items;\npub mod deep;\nmod r0;\nmod r1;\nmod r2;\nmod r3;\n".to_string(),
+        ),
+        (
+            "src/deep.rs".to_string(),
+            "pub fn deepest() -> u32 { 3 }\n".to_string(),
+        ),
+        ("src/core_items.rs".to_string(), body("pub ", "")),
+    ];
+    for index in 0..4 {
+        files.push((
+            format!("src/r{index}.rs"),
+            format!("use crate::core_items::{{helper, lifted, nested, Thing}};\n\npub fn go{index}() -> u32 {{\n    let thing = Thing::new();\n    thing.grow() + helper() + lifted() + nested::inside() + nested::deepest()\n}}\n"),
+        ));
+    }
+    for (path, text) in &files {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    build(&root);
+    let edited = root.join("src/core_items.rs");
+    let grown =
+        body("pub ", "").replace("Thing { n: helper() }", "Thing { n: helper() + helper() }");
+    for (what, text, delta, alone) in [
+        (
+            "a comment above everything",
+            format!("// a longer first line\n{}", body("pub ", "")),
+            true,
+            true,
+        ),
+        (
+            "a comment between items",
+            body("pub ", "").replace("\nimpl Thing", "\n// what a thing does\nimpl Thing"),
+            true,
+            true,
+        ),
+        ("a longer body", grown, true, true),
+        (
+            "a private item more",
+            format!("{}\nfn spare() {{}}\n", body("pub ", "")),
+            true,
+            false,
+        ),
+        ("a method turns private", body("", ""), false, false),
+        (
+            "a re-export under a cfg",
+            body("pub ", "#[cfg(unix)]\n"),
+            false,
+            false,
+        ),
+    ] {
+        std::fs::write(&edited, &text).unwrap();
+        let out = build_json(&root);
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(delta),
+            "{what}: {out}"
+        );
+        assert_eq!(
+            out["files_resolved"].as_u64() == Some(1),
+            alone,
+            "{what}: {out}"
+        );
+        assert_full_build_and_query_parity_with_cold(&root, "rust-moved-items");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
