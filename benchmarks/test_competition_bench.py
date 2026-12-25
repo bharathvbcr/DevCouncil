@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from adapters import PeerContext, get_plugin
 from competition_bench import (
+    Recorder,
     ask_callers,
     ARMS, Adapter, BenchError, MCP, Recorder, TOOLS, accuracy_mode, bench_env,
     bootstrap_median_ci, callers_projection, check_host_load,
@@ -1623,6 +1624,18 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
         lined = PeerContext(binary="g", root=Path("/r"), state=Path("/s"), project="p", def_file="src/a.rs", def_line=9)
         self.assertEqual(graphify.callers_requalified(lined, "bstr", two), "a_bstr_68")
         self.assertIsNone(get_plugin("devmap").callers_requalified(ctx("devmap"), "bstr", candidates))
+
+    def test_graphify_ambiguity_on_stderr_is_an_answer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            recorder = Recorder.__new__(Recorder)
+            recorder.out = out
+            (out / "o").write_text("")
+            (out / "e").write_text("Ambiguous: 'b' matches 2 nodes in a.py.\n")
+            record = {"ok": False, "stdout": "o", "stderr": "e", "label": "x"}
+            self.assertIn("Ambiguous", recorder.read_output(record, "graphify")["native_text"])
+            with self.assertRaises(BenchError):
+                recorder.read_output(record, "gortex")
 
     def test_requalified_answer_replaces_the_unreadable_one(self):
         class Fake:
