@@ -83,6 +83,10 @@ pub struct WarmWorkspaceEntry {
     /// Project manifests (`tsconfig.json`, `go.mod`, `Cargo.toml`, etc.)
     /// indexed into `resolver`.
     pub project_manifests: ProjectManifests,
+    /// Go package directories `resolver` was told hold files the index lacks
+    /// ([`devmap_extract::go_dirs_with_unindexed_files`]): read from the disk,
+    /// so no comparison of extractions can say that it still holds.
+    pub go_dirs_incomplete: Vec<String>,
     /// Pre-indexed resolver matching `extractions`, `project_manifests`, and
     /// `key.package_manifest_fingerprint`.
     pub resolver: Resolver,
@@ -218,50 +222,31 @@ pub fn update_symbol_sizes(
     sizes
 }
 
-/// Return `true` when `old` and `new` have identical resolver-indexed inputs
-/// (symbols, imports, exports, references, wiring, language, parse outcome, etc.),
-/// allowing the warm [`Resolver`] index to be reused without calling
-/// `index_extractions`.
+/// Return `true` when nothing `Resolver::index_extractions` reads differs
+/// between `old` and `new`, so the warm [`Resolver`] index can be reused
+/// without calling it again.
+///
+/// Compares [`Extraction::into_index_projection`] of both, whole. That
+/// projection is the one statement of what the index passes read, a cold build
+/// indexes from nothing else, and `index_projection_parity.rs` in
+/// `devmap-resolve` checks it. A list of fields kept here instead went stale:
+/// it missed what struct fields, containers and macros are typed from, and the
+/// daemon stored edges a cold build of the same tree does not have. Comparing
+/// the serialized form means a field added to [`Extraction`] is compared from
+/// the day it exists.
+///
+/// Byte offsets are part of what the index keeps, so an edit that moves the
+/// declarations below it reindexes. Resolutions of the untouched files are
+/// still reused then, each one checked against the new index.
 pub fn extraction_index_inputs_unchanged(old: &Extraction, new: &Extraction) -> bool {
-    if old.file_path != new.file_path
-        || old.language != new.language
-        || old.engine != new.engine
-        || old.parse_outcome != new.parse_outcome
-        || old.go_package != new.go_package
-        || old.symbols.len() != new.symbols.len()
-        || old.imports.len() != new.imports.len()
-        || old.exports.len() != new.exports.len()
-        || old.routes.len() != new.routes.len()
-    {
-        return false;
-    }
-    for (a, b) in old.symbols.iter().zip(new.symbols.iter()) {
-        if a.name != b.name
-            || a.qualified_name != b.qualified_name
-            || a.kind != b.kind
-            || a.is_exported != b.is_exported
-            || a.is_test_scoped != b.is_test_scoped
-            || a.signature != b.signature
-            || a.parent_symbol != b.parent_symbol
-        {
-            return false;
-        }
-    }
-    let old_sig = serde_json::to_vec(&(
-        &old.imports,
-        &old.exports,
-        &old.wiring,
-        &old.go_interface_methods,
-        &old.routes,
-    ));
-    let new_sig = serde_json::to_vec(&(
-        &new.imports,
-        &new.exports,
-        &new.wiring,
-        &new.go_interface_methods,
-        &new.routes,
-    ));
-    matches!((old_sig, new_sig), (Ok(a), Ok(b)) if a == b)
+    let index_inputs = |extraction: &Extraction| {
+        let mut projection = extraction.clone().into_index_projection();
+        // The identity of the file's bytes, which differs on every edit and
+        // which no index pass reads.
+        projection.content_hash = 0;
+        serde_json::to_vec(&projection)
+    };
+    matches!((index_inputs(old), index_inputs(new)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Observable telemetry counters for [`WarmWorkspaceCache`].
@@ -493,6 +478,7 @@ mod tests {
             },
             extractions: Vec::new(),
             project_manifests: ProjectManifests::default(),
+            go_dirs_incomplete: Vec::new(),
             resolver,
             resolution,
             reused_files: BTreeMap::new(),
@@ -504,6 +490,59 @@ mod tests {
             estimated_bytes,
             last_accessed: Instant::now(),
         }
+    }
+
+    /// Every edit here changes what the index holds for the file; the last one
+    /// changes nothing the index reads.
+    #[test]
+    fn the_warm_index_is_kept_only_while_its_inputs_stand() {
+        let same = |path: &str, old: &str, new: &str| {
+            extraction_index_inputs_unchanged(
+                &devmap_extract::extract_file(path, old),
+                &devmap_extract::extract_file(path, new),
+            )
+        };
+        for (path, old, new) in [
+            (
+                "a.rs",
+                "pub struct H { pub a: A }\n",
+                "pub struct H { pub a: B }\n",
+            ),
+            (
+                "a.rs",
+                "pub struct H { pub a: Vec<A> }\n",
+                "pub struct H { pub a: Vec<B> }\n",
+            ),
+            (
+                "a.rs",
+                "macro_rules! m { () => { f(); } }\n",
+                "macro_rules! m { () => { fn f() {} } }\n",
+            ),
+            (
+                "a.ts",
+                "export class H { a: A }\n",
+                "export class H { a: B }\n",
+            ),
+            (
+                "a.go",
+                "package p\ntype H struct{ a A }\n",
+                "package p\ntype H struct{ a B }\n",
+            ),
+            ("a.kt", "package p\nclass H\n", "package q\nclass H\n"),
+            (
+                "a.py",
+                "__all__ = ['f']\ndef f(): pass\n",
+                "__all__ = ['g']\ndef f(): pass\n",
+            ),
+            (
+                "a.rs",
+                "fn a() {}\nfn b() {}\n",
+                "// moved\nfn a() {}\nfn b() {}\n",
+            ),
+        ] {
+            assert!(!same(path, old, new), "{old:?} -> {new:?}");
+        }
+        assert!(same("a.rs", "fn a() -> u8 { 1 }\n", "fn a() -> u8 { 2 }\n"));
     }
 
     #[test]

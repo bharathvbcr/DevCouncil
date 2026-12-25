@@ -2129,9 +2129,14 @@ impl Daemon {
         // Determine if warm resolver index inputs are completely unchanged so we
         // can skip `resolver.index_extractions` and reuse in-memory per-file
         // resolution blobs without touching disk.
+        let go_dirs_incomplete = devmap_extract::go_dirs_with_unindexed_files(
+            &self.root,
+            extractions.iter().map(|ext| ext.file_path.as_str()),
+        );
         let warm_index_unchanged = warm_entry.as_ref().is_some_and(|w| {
             !full_resolve_scope
                 && !manifest_changed
+                && w.go_dirs_incomplete == go_dirs_incomplete
                 && scope_deleted.is_empty()
                 && w.extractions.len() == extractions.len()
                 && {
@@ -2154,75 +2159,64 @@ impl Daemon {
                 }
         });
 
-        let resolver = if warm_index_unchanged {
-            if let Some(entry) = warm_entry.as_mut() {
-                std::mem::replace(&mut entry.resolver, Resolver::new())
-            } else {
-                let mut r = Resolver::new();
-                r.index_project_manifests(&manifests);
-                r.index_extractions(&extractions);
-                r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
-                    &self.root,
-                    extractions.iter().map(|ext| ext.file_path.as_str()),
-                ));
-                r
-            }
-        } else {
+        let reindexed = || {
             let mut r = Resolver::new();
             r.index_project_manifests(&manifests);
             r.index_extractions(&extractions);
             // After `index_extractions`, which resets the set this extends.
-            r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
-                &self.root,
-                extractions.iter().map(|ext| ext.file_path.as_str()),
-            ));
+            r.mark_go_dirs_incomplete(go_dirs_incomplete.iter().cloned());
             r
+        };
+        let resolver = match warm_entry.as_mut() {
+            Some(entry) if warm_index_unchanged => {
+                std::mem::replace(&mut entry.resolver, Resolver::new())
+            }
+            _ => reindexed(),
         };
         let resolver_degraded_reason = resolver.degraded_reason();
         let disabled_rung = resolver_degraded_reason
             .as_deref()
             .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
 
-        let (reused_files, mut reused_lsp_files, saved_usage) =
-            if warm_index_unchanged && !lsp_enabled && !disabled_rung {
-                if let Some(entry) = warm_entry.as_mut() {
-                    let mut in_mem = std::mem::take(&mut entry.reused_files);
-                    for path in &scope_affected {
-                        in_mem.remove(path);
-                    }
-                    let usage = entry.reuse_usage;
-                    (in_mem, std::collections::BTreeMap::new(), usage)
-                } else {
-                    (
-                        std::collections::BTreeMap::new(),
-                        std::collections::BTreeMap::new(),
-                        None,
-                    )
-                }
+        let (reused_files, mut reused_lsp_files, saved_usage) = if let Some(entry) =
+            warm_entry.as_mut().filter(|entry| {
+                // A build this daemon ran for the CLI retains no resolutions;
+                // the shared cache on disk has them.
+                warm_index_unchanged
+                    && !lsp_enabled
+                    && !disabled_rung
+                    && !entry.reused_files.is_empty()
+            }) {
+            let mut in_mem = std::mem::take(&mut entry.reused_files);
+            for path in &scope_affected {
+                in_mem.remove(path);
+            }
+            let usage = entry.reuse_usage;
+            (in_mem, std::collections::BTreeMap::new(), usage)
+        } else {
+            let force_full_resolve = full_resolve_scope || manifest_changed;
+            let reuse_change_state = if force_full_resolve {
+                None
             } else {
-                let force_full_resolve = full_resolve_scope || manifest_changed;
-                let reuse_change_state = if force_full_resolve {
-                    None
-                } else {
-                    Some(changed_file_state(&self.store, &extractions)?)
-                };
-                let loaded = load_resolution_reuse_with_path(
-                    &self.root,
-                    &self.store,
-                    &resolver,
-                    &extractions,
-                    reuse_change_state.as_ref(),
-                    force_full_resolve,
-                    lsp_enabled,
-                    lsp_path_override,
-                    disabled_rung,
-                    &limits,
-                )?;
-                for line in &loaded.diagnostics {
-                    debug!("{line}");
-                }
-                (loaded.files, loaded.lsp_files, loaded.usage)
+                Some(changed_file_state(&self.store, &extractions)?)
             };
+            let loaded = load_resolution_reuse_with_path(
+                &self.root,
+                &self.store,
+                &resolver,
+                &extractions,
+                reuse_change_state.as_ref(),
+                force_full_resolve,
+                lsp_enabled,
+                lsp_path_override,
+                disabled_rung,
+                &limits,
+            )?;
+            for line in &loaded.diagnostics {
+                debug!("{line}");
+            }
+            (loaded.files, loaded.lsp_files, loaded.usage)
+        };
 
         let mut retained_reused_files: std::collections::BTreeMap<
             String,
@@ -2298,6 +2292,11 @@ impl Daemon {
 
         let (mut analysis, architecture, precomputed_intel, symbol_sizes) =
             if let Some(prev) = warm_entry.take() {
+                // The edited files, and the files the edit made resolve
+                // differently: the passes below compare only what this names.
+                let mut analysis_affected =
+                    devmap_analyze::files_with_moved_resolution(&prev.resolution, &resolution);
+                analysis_affected.extend(scope_affected.iter().cloned());
                 let inc =
                     devmap_analyze::analyze_incremental(devmap_analyze::IncrementalAnalysisInput {
                         prev_extractions: &prev.extractions,
@@ -2307,7 +2306,7 @@ impl Daemon {
                         new_resolution: &resolution,
                         discovery,
                         packages: Some(&package_manifests),
-                        affected_files: &scope_affected,
+                        affected_files: &analysis_affected,
                         deleted_files: &scope_deleted,
                         full: full_resolve_scope,
                         manifest_changed,
@@ -2326,7 +2325,7 @@ impl Daemon {
                         &prev.resolution,
                         &resolution,
                         &inc.summary,
-                        &scope_affected,
+                        &analysis_affected,
                         &scope_deleted,
                         inc.communities_changed || full_resolve_scope || manifest_changed,
                     );
@@ -2356,7 +2355,7 @@ impl Daemon {
                         &prev.symbol_sizes,
                         &symbol_sizes,
                         &live_files,
-                        &scope_affected,
+                        &analysis_affected,
                         &scope_deleted,
                     )
                 };
@@ -2503,6 +2502,7 @@ impl Daemon {
                 },
                 extractions,
                 project_manifests: manifests,
+                go_dirs_incomplete,
                 resolver,
                 resolution,
                 reused_files: retained_reused_files,
@@ -2769,9 +2769,14 @@ impl Daemon {
                 .as_ref()
                 .is_some_and(|w| w.key.package_manifest_fingerprint != manifest_fingerprint);
 
+        let go_dirs_incomplete = devmap_extract::go_dirs_with_unindexed_files(
+            &self.root,
+            extractions.iter().map(|ext| ext.file_path.as_str()),
+        );
         let warm_index_unchanged = warm_entry.as_ref().is_some_and(|w| {
             !full_scope
                 && !manifest_changed
+                && w.go_dirs_incomplete == go_dirs_incomplete
                 && deleted_set.is_empty()
                 && w.extractions.len() == extractions.len()
                 && {
@@ -2794,28 +2799,19 @@ impl Daemon {
                 }
         });
 
-        let resolver = if warm_index_unchanged {
-            if let Some(entry) = warm_entry.as_mut() {
-                std::mem::replace(&mut entry.resolver, Resolver::new())
-            } else {
-                let mut r = Resolver::new();
-                r.index_project_manifests(&manifests);
-                r.index_extractions(&extractions);
-                r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
-                    &self.root,
-                    extractions.iter().map(|ext| ext.file_path.as_str()),
-                ));
-                r
-            }
-        } else {
+        let reindexed = || {
             let mut r = Resolver::new();
             r.index_project_manifests(&manifests);
             r.index_extractions(&extractions);
-            r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
-                &self.root,
-                extractions.iter().map(|ext| ext.file_path.as_str()),
-            ));
+            // After `index_extractions`, which resets the set this extends.
+            r.mark_go_dirs_incomplete(go_dirs_incomplete.iter().cloned());
             r
+        };
+        let resolver = match warm_entry.as_mut() {
+            Some(entry) if warm_index_unchanged => {
+                std::mem::replace(&mut entry.resolver, Resolver::new())
+            }
+            _ => reindexed(),
         };
 
         let resolver_degraded_reason = resolver.degraded_reason();
@@ -2866,6 +2862,11 @@ impl Daemon {
         let analyze_started = std::time::Instant::now();
         let (mut analysis, architecture, precomputed_intel, symbol_sizes, incremental_analysis) =
             if let Some(prev) = warm_entry.take() {
+                // The edited files, and the files the edit made resolve
+                // differently: the passes below compare only what this names.
+                let mut analysis_affected =
+                    devmap_analyze::files_with_moved_resolution(&prev.resolution, &resolution);
+                analysis_affected.extend(affected_set.iter().cloned());
                 let inc =
                     devmap_analyze::analyze_incremental(devmap_analyze::IncrementalAnalysisInput {
                         prev_extractions: &prev.extractions,
@@ -2875,7 +2876,7 @@ impl Daemon {
                         new_resolution: &resolution,
                         discovery,
                         packages: Some(&package_manifests),
-                        affected_files: &affected_set,
+                        affected_files: &analysis_affected,
                         deleted_files: &deleted_set,
                         full: full_scope,
                         manifest_changed,
@@ -2894,7 +2895,7 @@ impl Daemon {
                         &prev.resolution,
                         &resolution,
                         &inc.summary,
-                        &affected_set,
+                        &analysis_affected,
                         &deleted_set,
                         inc.communities_changed || full_scope || manifest_changed,
                     );
@@ -2924,7 +2925,7 @@ impl Daemon {
                         &prev.symbol_sizes,
                         &symbol_sizes,
                         &live_files,
-                        &affected_set,
+                        &analysis_affected,
                         &deleted_set,
                     )
                 };
@@ -3080,6 +3081,7 @@ impl Daemon {
                 },
                 extractions,
                 project_manifests: manifests,
+                go_dirs_incomplete,
                 resolver,
                 resolution,
                 reused_files: retained_reused_files,

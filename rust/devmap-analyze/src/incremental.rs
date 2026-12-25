@@ -83,6 +83,8 @@ pub struct IncrementalAnalysisInput<'a, R = ResolutionResult> {
     pub new_resolution: &'a R,
     pub discovery: DiscoveryCoverage,
     pub packages: Option<&'a PackageManifestSet>,
+    /// The edited files and every other file whose resolution moved with them
+    /// ([`files_with_moved_resolution`]).
     pub affected_files: &'a BTreeSet<String>,
     pub deleted_files: &'a BTreeSet<String>,
     pub full: bool,
@@ -118,6 +120,55 @@ pub struct IncrementalAnalysisOutcome {
     /// `true` when `summary.communities` may have changed relative to
     /// `prev_analysis.communities` (used by incremental architecture updates).
     pub communities_changed: bool,
+}
+
+/// The files whose resolution differs between two generations: whose uses reach
+/// another target, or leave another set of unresolved rows.
+///
+/// Wider than the set of edited files. An edit can move an edge that has
+/// neither end in an edited file: point `p/__init__.py` at another module and
+/// every caller that imported the name through it calls a different file. The
+/// `affected_files` of every incremental pass has to name those callers as well.
+pub fn files_with_moved_resolution(
+    prev: &ResolutionResult,
+    new: &ResolutionResult,
+) -> BTreeSet<String> {
+    type EdgeRow<'a> = (
+        (&'a str, &'a str, &'a str),
+        (&'static str, u32),
+        (Option<&'a Resolution>, Option<&'a str>),
+    );
+    #[derive(Default, PartialEq)]
+    struct Rows<'a> {
+        edges: Vec<EdgeRow<'a>>,
+        unresolved: Vec<&'a UnresolvedReference>,
+    }
+    fn by_source(resolution: &ResolutionResult) -> HashMap<&str, Rows<'_>> {
+        let mut out: HashMap<&str, Rows<'_>> = HashMap::new();
+        for edge in &resolution.edges {
+            out.entry(&edge.source_file).or_default().edges.push((
+                (&edge.source_symbol, &edge.target_file, &edge.target_symbol),
+                (edge_kind_key(edge.edge_kind), edge.confidence.0.to_bits()),
+                (edge.resolution.as_deref(), edge.details.as_deref()),
+            ));
+        }
+        for row in &resolution.unresolved {
+            out.entry(&row.source_file)
+                .or_default()
+                .unresolved
+                .push(row);
+        }
+        out
+    }
+    let (prev, new) = (by_source(prev), by_source(new));
+    let moved = new
+        .iter()
+        .filter(|(file, rows)| prev.get(*file) != Some(*rows));
+    let gone = prev.iter().filter(|(file, _)| !new.contains_key(*file));
+    moved
+        .chain(gone)
+        .map(|(file, _)| file.to_string())
+        .collect()
 }
 
 fn fallback_full<R: ResolutionView>(
@@ -1670,7 +1721,8 @@ pub fn analyze_incremental_view<R: ResolutionView>(
 
 /// Incrementally update [`PrecomputedGraphIntel`] (god-node degrees, import
 /// cycles, and file coupling) for `affected_files ∪ deleted_files` and their
-/// caller/callee neighborhoods.
+/// caller/callee neighborhoods. `affected_files` has to name every file whose
+/// metric edges moved, edited or not: [`files_with_moved_resolution`].
 ///
 /// Produces results byte-for-byte identical to [`compute_precomputed_intel`].
 #[allow(clippy::too_many_arguments)]
