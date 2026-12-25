@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 func writeExecutable(t *testing.T, path, body string) string {
@@ -171,5 +172,21 @@ func TestCLIRunnerRunsABareToolNameFromPATH(t *testing.T) {
 	}
 	if calls, err := os.ReadFile(counter); err != nil || !strings.Contains(string(calls), "prgate-bundle") {
 		t.Fatalf("devmap calls = %q, %v", calls, err)
+	}
+}
+
+func TestToolVersionFollowsBareNameOnPath(t *testing.T) {
+	testsupport.RequireShellFakes(t)
+	dir := t.TempDir()
+	bin := writeExecutable(t, filepath.Join(dir, "devmap"), "#!/bin/sh\n")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if found, err := exec.LookPath("devmap"); err != nil || found != bin {
+		t.Fatalf("lookup found %q, %v", found, err)
+	}
+	r := &CLIRunner{DevMapBin: "devmap"}
+	before := r.ToolVersion()
+	writeExecutable(t, bin, "#!/bin/sh\n# upgraded\n")
+	if after := r.ToolVersion(); after == before {
+		t.Fatalf("version stayed %q after the binary was replaced", after)
 	}
 }

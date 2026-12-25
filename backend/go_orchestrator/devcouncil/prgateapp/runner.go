@@ -1224,7 +1224,13 @@ func (r *CLIRunner) ToolVersion() string {
 		if p == "" {
 			continue
 		}
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+		// A bare name runs from PATH, so stat what the lookup finds, not a file
+		// of that name in the working directory.
+		file := p
+		if !strings.ContainsAny(p, `/\`) {
+			file, _ = exec.LookPath(p)
+		}
+		if info, err := os.Stat(file); err == nil && !info.IsDir() {
 			parts = append(parts, fmt.Sprintf("%s:%d:%d", pair.name, info.Size(), info.ModTime().UnixNano()))
 		} else {
 			parts = append(parts, fmt.Sprintf("%s:%s", pair.name, p))

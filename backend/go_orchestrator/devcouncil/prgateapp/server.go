@@ -85,17 +85,20 @@ type prGateJob struct {
 	crossRepository bool
 	prTitle         string
 	prBody          string
+	// toolVersion is read once, when the job starts, and keys every verdict the
+	// job looks up or stores: a tool replaced while the job runs must not file
+	// the old tool's result under the new version.
+	toolVersion string
 }
 
 // Server serves GitHub App webhooks and runs PR Gate analyses asynchronously on
 // a bounded worker pool so webhook responses always beat GitHub's 10s timeout.
 type Server struct {
-	cfg         ServerConfig
-	deliveries  *DeliveryCache
-	verdicts    *VerdictCache
-	toolVersion string
-	limiter     *KeyedRateLimiter
-	jobTimeout  time.Duration
+	cfg        ServerConfig
+	deliveries *DeliveryCache
+	verdicts   *VerdictCache
+	limiter    *KeyedRateLimiter
+	jobTimeout time.Duration
 
 	mu       sync.RWMutex
 	closed   bool
@@ -116,15 +119,6 @@ func NewServer(cfg ServerConfig) *Server {
 	verdicts := cfg.Verdicts
 	if verdicts == nil {
 		verdicts = NewVerdictCache(DefaultVerdictTTL, DefaultVerdictMaxEntries)
-	}
-	toolVersion := strings.TrimSpace(cfg.ToolVersion)
-	if toolVersion == "" {
-		if provider, ok := cfg.Runner.(ToolVersionProvider); ok {
-			toolVersion = strings.TrimSpace(provider.ToolVersion())
-		}
-	}
-	if toolVersion == "" {
-		toolVersion = "default"
 	}
 	limiter := cfg.RateLimiter
 	if limiter == nil {
@@ -174,15 +168,14 @@ func NewServer(cfg ServerConfig) *Server {
 
 	baseCtx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:         cfg,
-		deliveries:  deliveries,
-		verdicts:    verdicts,
-		toolVersion: toolVersion,
-		limiter:     limiter,
-		jobTimeout:  jobTimeout,
-		jobs:        make(chan prGateJob, queueCap),
-		baseCtx:     baseCtx,
-		cancel:      cancel,
+		cfg:        cfg,
+		deliveries: deliveries,
+		verdicts:   verdicts,
+		limiter:    limiter,
+		jobTimeout: jobTimeout,
+		jobs:       make(chan prGateJob, queueCap),
+		baseCtx:    baseCtx,
+		cancel:     cancel,
 	}
 	for i := 0; i < workers; i++ {
 		s.wg.Add(1)
@@ -448,6 +441,21 @@ func (s *Server) workerLoop() {
 	}
 }
 
+// currentToolVersion returns the configured version, or asks the runner for the
+// version of the tools as they are now, since a binary may be upgraded in place
+// under a running server.
+func (s *Server) currentToolVersion() string {
+	if v := strings.TrimSpace(s.cfg.ToolVersion); v != "" {
+		return v
+	}
+	if provider, ok := s.cfg.Runner.(ToolVersionProvider); ok {
+		if v := strings.TrimSpace(provider.ToolVersion()); v != "" {
+			return v
+		}
+	}
+	return "default"
+}
+
 // publishContext bounds rendering or posting a final Check Run. It derives from
 // the server context, not the job's: a job that used up its whole timeout must
 // still complete the check it left in_progress, while a forced Shutdown still
@@ -460,6 +468,7 @@ func (s *Server) publishContext() (context.Context, context.CancelFunc) {
 // inline reviews, the relay notification and review dispatch keep the job
 // context, so they are skipped once it has expired.
 func (s *Server) processJob(job prGateJob) {
+	job.toolVersion = s.currentToolVersion()
 	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
 	defer cancel()
 
@@ -546,7 +555,7 @@ func (s *Server) processJob(job prGateJob) {
 		Repo:           job.repoName,
 		BaseSHA:        job.baseSHA,
 		HeadSHA:        job.headSHA,
-		ToolVersion:    s.toolVersion,
+		ToolVersion:    job.toolVersion,
 	}
 
 	if cached, hit := s.verdicts.GetByCommit(commitKey); hit {
@@ -593,7 +602,7 @@ func (s *Server) processJob(job prGateJob) {
 				InspectedSiblings: inspectedCount,
 				DedupDegraded:     dedupDegraded,
 				VerdictCache:      s.verdicts,
-				ToolVersion:       s.toolVersion,
+				ToolVersion:       job.toolVersion,
 			}
 			freshDedup, dedupErr := dedupRunner.RunDedupOnly(ctx, runReq)
 			renderCtx, renderCancel := s.publishContext()
@@ -642,7 +651,7 @@ func (s *Server) processJob(job prGateJob) {
 			InspectedSiblings: inspectedCount,
 			DedupDegraded:     dedupDegraded,
 			VerdictCache:      s.verdicts,
-			ToolVersion:       s.toolVersion,
+			ToolVersion:       job.toolVersion,
 		}
 
 		if suiteRunner, ok := s.cfg.Runner.(SuiteRunner); ok {
@@ -679,7 +688,7 @@ func (s *Server) processJob(job prGateJob) {
 							Repo:            job.repoName,
 							BaseRef:         job.baseRef,
 							ExactDiffDigest: suite.ExactDiffDigest,
-							ToolVersion:     s.toolVersion,
+							ToolVersion:     job.toolVersion,
 						}
 					}
 					var impactedFiles, touchedSymbols []string
@@ -811,7 +820,7 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 		EventType:      job.eventType,
 		Private:        !job.repository.IsPublic(),
 		VerdictCache:   s.verdicts,
-		ToolVersion:    s.toolVersion,
+		ToolVersion:    job.toolVersion,
 	}
 
 	var devMapSlices []ReviewDispatchDevMapSlice
