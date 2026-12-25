@@ -312,9 +312,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
 			return
 		}
-		switch ev.Action {
-		case "opened", "synchronize", "reopened":
-		default:
+		if !ev.RequestsRun() {
 			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
 			return
 		}
