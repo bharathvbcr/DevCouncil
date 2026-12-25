@@ -236,11 +236,13 @@ func startMCPSession(ctx, owner context.Context, binary, root string, env []stri
 	cmd.Dir = root
 	// This session asks for tools outside the default `core` set, such as
 	// devmap_dependencies, and an inherited DEVMAP_MCP_TOOLS must not hide them.
+	// Its answers feed gates, which must see the lists the CLI prints rather than
+	// the shorter ones cut for a model. An older devmap ignores the variable.
 	// A client that restricts its environment restricts this process too.
 	if env == nil {
 		env = os.Environ()
 	}
-	cmd.Env = append(append([]string(nil), env...), "DEVMAP_MCP_TOOLS=all")
+	cmd.Env = append(append([]string(nil), env...), "DEVMAP_MCP_TOOLS=all", "DEVMAP_MCP_ANSWERS=full")
 	cmd.WaitDelay = 500 * time.Millisecond
 
 	stdin, err := cmd.StdinPipe()

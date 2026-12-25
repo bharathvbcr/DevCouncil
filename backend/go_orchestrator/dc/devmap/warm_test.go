@@ -1139,3 +1139,45 @@ func TestHostContractGoldenStatusFixtures(t *testing.T) {
 		})
 	}
 }
+
+// The gates reach devmap through a warm session, and `devmap mcp` shortens its
+// answers for a model by default. Losing callers that way would shrink a test
+// cone without saying so, so the warm answer must list what the CLI lists.
+func TestWarmMCPListsEveryCallerTheCLILists(t *testing.T) {
+	t.Setenv("DEVMAP_MCP_ANSWERS", "compact")
+	bin := devmapBinary(t)
+	root := fixtureRepo(t)
+	for i := range 60 {
+		body := fmt.Sprintf("package pkgb\n\nimport \"example.com/m/pkga\"\n\nfunc Caller%02d() int { return pkga.Alpha() }\n", i)
+		if err := os.WriteFile(filepath.Join(root, "pkgb", fmt.Sprintf("caller_number_%02d.go", i)), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cold := New(bin, root)
+	cold.Timeout = 60 * time.Second
+	warm := NewWarm(bin, root)
+	warm.Timeout = 60 * time.Second
+	defer warm.Close()
+	if _, err := cold.Build(context.Background(), 2*time.Minute); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	callers := func(c *Client) int {
+		t.Helper()
+		found, err := c.Neighbors(WithCall(context.Background()), 1, "Alpha")
+		if err != nil {
+			t.Fatalf("neighbors: %v", err)
+		}
+		if len(found.Items) != 1 {
+			t.Fatalf("neighbors named %d targets, want 1", len(found.Items))
+		}
+		return len(found.Items[0].Callers.Items)
+	}
+	want, got := callers(cold), callers(warm)
+	if !warm.hasLiveWarmSession() {
+		t.Fatal("the warm client answered from the CLI, so this compared nothing")
+	}
+	if want < 40 || got != want {
+		t.Fatalf("warm neighbors listed %d callers, the CLI lists %d", got, want)
+	}
+}
