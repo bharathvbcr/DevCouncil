@@ -3465,8 +3465,6 @@ impl RustModuleGraph {
 
         // `instances` entries reference `crate_roots[crate_id]`, so include the
         // resolved `CrateRootInfo` in each file's fingerprint.
-        let mut whole_inst = deps::DetHasher::new();
-        self.instances.as_untracked().len().hash(&mut whole_inst);
         for (file, insts) in self.instances.as_untracked() {
             let mut h = deps::DetHasher::new();
             insts.len().hash(&mut h);
@@ -3476,22 +3474,16 @@ impl RustModuleGraph {
                     deps::fingerprint_debug(root, &mut h);
                 }
             }
-            let bid = deps::bucket_id(TableId::RustModuleGraphInstances, file);
-            let fp = h.finish_non_zero();
-            deps::put_fingerprint(out, bid, fp);
-            bid.hash(&mut whole_inst);
-            fp.hash(&mut whole_inst);
+            deps::write_entry(
+                out,
+                TableId::RustModuleGraphInstances,
+                file,
+                h.finish_non_zero(),
+            );
         }
-        deps::put_fingerprint(
-            out,
-            deps::whole_bucket_id(TableId::RustModuleGraphInstances),
-            whole_inst.finish_non_zero(),
-        );
 
         // `crate_set_of` maps file -> index into `crate_sets`; hash the
         // resolved crate set so set-content changes always invalidate.
-        let mut whole_set = deps::DetHasher::new();
-        self.crate_set_of.as_untracked().len().hash(&mut whole_set);
         for (file, &set_id) in self.crate_set_of.as_untracked() {
             let mut h = deps::DetHasher::new();
             set_id.hash(&mut h);
@@ -3503,17 +3495,13 @@ impl RustModuleGraph {
                     }
                 }
             }
-            let bid = deps::bucket_id(TableId::RustModuleGraphCrateSetOf, file);
-            let fp = h.finish_non_zero();
-            deps::put_fingerprint(out, bid, fp);
-            bid.hash(&mut whole_set);
-            fp.hash(&mut whole_set);
+            deps::write_entry(
+                out,
+                TableId::RustModuleGraphCrateSetOf,
+                file,
+                h.finish_non_zero(),
+            );
         }
-        deps::put_fingerprint(
-            out,
-            deps::whole_bucket_id(TableId::RustModuleGraphCrateSetOf),
-            whole_set.finish_non_zero(),
-        );
     }
     fn dir_of(file: &str) -> String {
         file.rsplit_once('/')
