@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use devmap_serve::mcp::{handle_line, structured_content_violation, StoreSlot, ToolSet};
+use devmap_serve::mcp::{
+    handle_line, structured_content_violation, tool_specs_in, StoreSlot, ToolSet,
+};
 use devmap_store::Store;
 use serde_json::{json, Value};
 
@@ -384,6 +386,47 @@ async fn ask_evidence_lists_ten_ranked_files_and_counts_the_rest() {
 }
 
 #[tokio::test]
+async fn a_wrong_type_names_the_argument_and_shows_the_right_one() {
+    let fixture = fixture("types", false);
+    for (tool, arguments, expected) in [
+        (
+            "devmap_affected_tests",
+            json!({"targets": "hub"}),
+            "`targets` must be an array, for example [\"hub\"], got a string",
+        ),
+        (
+            "devmap_search",
+            json!({"query": "hub", "kinds": "function"}),
+            "`kinds` must be an array, for example [\"function\"], got a string",
+        ),
+        (
+            "devmap_impact",
+            json!({"target": "hub", "budget": "2000"}),
+            "`budget` must be an integer, for example 2000, got a string",
+        ),
+        (
+            "devmap_affected_tests",
+            json!({"targets": [7]}),
+            "`targets[0]` must be a string, got a number",
+        ),
+    ] {
+        assert_eq!(fixture.refusal(tool, arguments).await, expected);
+    }
+}
+
+#[tokio::test]
+async fn affected_tests_for_an_unknown_name_says_what_to_try() {
+    let fixture = fixture("unknown", false);
+    let answer = fixture
+        .answer("devmap_affected_tests", json!({"targets": ["caller_00"]}))
+        .await;
+    let recovery = &answer["tests"]["recovery"];
+    assert_eq!(recovery["kind"], json!("symbol_not_found"), "{answer}");
+    assert!(len(&recovery["suggestions"]) > 0, "{recovery}");
+    assert_eq!(recovery["next_tool"], json!("devmap_search"));
+}
+
+#[tokio::test]
 async fn a_walk_that_stopped_where_it_was_told_to_says_so() {
     let fixture = fixture("depth", false);
     let impact = |arguments: Value| fixture.answer("devmap_impact", arguments);
@@ -423,4 +466,29 @@ async fn full_answers_are_not_cut_or_reworded() {
         )
         .await;
     assert!(len(&evidence["ranked_files"]) > 10);
+}
+
+#[test]
+fn every_core_tool_opens_with_the_question_it_answers() {
+    let specs = tool_specs_in(ToolSet::Core);
+    let mut against_grep = 0;
+    for spec in &specs {
+        let (name, description) = (&spec["name"], spec["description"].as_str().unwrap());
+        assert_eq!(description.matches("`repo_path`").count(), 1, "{name}");
+        assert!(
+            !description.contains("Always pass"),
+            "{name}: {description}"
+        );
+        if name == "devmap_status" {
+            continue;
+        }
+        let question = description.split_once("? ");
+        let (question, _) = question.unwrap_or_else(|| panic!("{name}: {description}"));
+        assert!(!question.contains(". "), "{name}: {description}");
+        against_grep += usize::from(description.contains("grep"));
+    }
+    assert!(
+        against_grep >= 6,
+        "only {against_grep} say when to use grep"
+    );
 }

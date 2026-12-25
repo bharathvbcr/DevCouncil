@@ -2850,7 +2850,7 @@ and provenance flags), or a unified diff-scoped `snapshot`. Select one \
 check via `check`. Supports full dead-symbol filters (`path`/`paths`, `language`/`languages`, \
 `kind`/`kinds`, `min_confidence`), full clone filters (`clone_kind`, `min_nodes`, `path`/`paths`, \
 `include_tests`, `cross_file_only`, `min_similarity`, `granularity`), `no_churn` (for `snapshot`), \
-and baseline delta comparison (`since`, `delta`). Always pass `repo_path`.",
+and baseline delta comparison (`since`, `delta`).",
             json!({
                 "type": "object",
                 "properties": {
@@ -3512,13 +3512,10 @@ fn with_repo_scope_args(mut schema: Value) -> Value {
 /// binary upgrade. The argument still exists; a description that names it is
 /// the one field that still reaches the model when the property list does not.
 fn with_repo_path_guidance(description: &str) -> String {
-    if description.contains("repository.root") && description.contains("Cursor") {
-        description.to_string()
-    } else {
-        format!(
-            "{description} Always pass `repo_path` with the absolute repository path and check `repository.root` in the answer — Cursor shares one process across tabs."
-        )
-    }
+    format!(
+        "{description} Pass an absolute `repo_path` when several repositories are open (Cursor \
+shares one process across tabs), and check `repository.root` in the answer."
+    )
 }
 
 /// Optional structured recovery guidance attached to built-index misses,
@@ -5010,15 +5007,62 @@ round trip, and the budget division across the four parts is reported in `budget
     }
 }
 
+/// The first thing a core tool's description says: the question it answers, and
+/// where a text search would do better or worse.
+///
+/// A model reading the list is choosing between these tools and grep, and the
+/// mechanics that follow do not help it choose. Shared by both profiles, so it
+/// names no tool that only one of them serves.
+fn leading_question(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        "search" => {
+            "Where is this name defined? Returns the definitions alone, where grep also returns \
+every use, comment and string; use grep for text that is not a symbol name."
+        }
+        "ask_evidence" => {
+            "How does this behaviour work, when you do not know what it is called? grep needs the \
+exact word; this does not."
+        }
+        "impact" => {
+            "What breaks if I change this symbol? Finds its callers and their callers in turn, \
+each with the line to open; grep for the name stops at the direct uses."
+        }
+        "trace" => {
+            "How does control get from this symbol to that one? grep shows one call at a time; \
+this follows the chain."
+        }
+        "explore" => {
+            "What is this symbol, who calls it and what does it call? One call, where grep takes \
+a search and a read per name."
+        }
+        "affected" => {
+            "Which tests cover this symbol? Includes tests that reach it only through other code, \
+which never mention its name for grep to find."
+        }
+        "dead" => "What is never called? grep cannot answer this one name at a time.",
+        "clones" => {
+            "Is this code copied somewhere else? Finds copies whose names were changed, which \
+grep misses."
+        }
+        "diagnostics" => "What is structurally wrong with this code?",
+        "architecture" => "How is this repository laid out, and which part depends on which?",
+        _ => return None,
+    })
+}
+
 fn build_tool_spec(name: &str, cmd: &str, tool_set: ToolSet) -> Value {
     let (default_description, schema) = describe(cmd);
     let description = match tool_set {
         ToolSet::All => default_description,
         ToolSet::Core => core_description_override(cmd).unwrap_or(default_description),
     };
+    let description = match leading_question(cmd) {
+        Some(question) => format!("{question} {description}"),
+        None => description.to_string(),
+    };
     json!({
         "name": name,
-        "description": with_repo_path_guidance(description),
+        "description": with_repo_path_guidance(&description),
         "inputSchema": schema,
         // Declared because this server emits `structuredContent` on
         // every successful call, and structured content a client cannot
@@ -5338,10 +5382,10 @@ fn schema_properties(tool: &str) -> Vec<String> {
 /// it is enforced. Constraints absent from a property are simply not checked —
 /// this validates what the schema claims, and claims nothing itself.
 fn check_constraints(key: &str, value: &Value, rules: &Value) -> Result<(), String> {
+    check_type(key, value, rules)?;
     if let Some(minimum) = rules.get("minimum").and_then(Value::as_f64) {
         // `as_f64` covers integers too, so one branch serves both declared
-        // types. A non-numeric value here is left to serde, whose type error
-        // names the expected type better than anything this could say.
+        // types. `check_type` has already refused a non-numeric value.
         if let Some(actual) = value.as_f64() {
             if actual < minimum {
                 return Err(format!("{key} must be at least {minimum}, got {actual}"));
@@ -5388,6 +5432,7 @@ nothing.",
             let case_insensitive = key == "kinds";
             for (index, item) in items.iter().enumerate() {
                 let item_key = format!("{key}[{index}]");
+                check_type(&item_key, item, item_rules)?;
                 check_string_length(&item_key, item, item_rules)?;
                 check_item_enum(&item_key, item, item_rules, case_insensitive)?;
             }
@@ -5439,6 +5484,42 @@ nothing.",
     check_string_length(key, value, rules)?;
     check_item_enum(key, value, rules, key == "kind")?;
     Ok(())
+}
+
+/// Refuse a value whose JSON type is not one the property declares, naming the
+/// argument. serde would refuse it too, but its message ("expected a sequence")
+/// does not say which argument it is about.
+fn check_type(key: &str, value: &Value, rules: &Value) -> Result<(), String> {
+    let declared: Vec<&str> = match rules.get("type") {
+        Some(Value::String(one)) => vec![one],
+        Some(Value::Array(many)) => many.iter().filter_map(Value::as_str).collect(),
+        _ => return Ok(()),
+    };
+    let fits = declared.iter().any(|name| match *name {
+        "integer" => value.is_i64() || value.is_u64(),
+        other => other == kind_of(value),
+    });
+    let Some(expected) = declared.first().filter(|_| !fits) else {
+        return Ok(());
+    };
+    let article = if matches!(*expected, "array" | "integer" | "object") {
+        "an"
+    } else {
+        "a"
+    };
+    // The bare value where a list was wanted is the common slip, so the
+    // correction is spelled with the value the caller already has.
+    let example = match (*expected, value) {
+        ("array", Value::String(_)) => format!(", for example [{value}]"),
+        ("integer" | "number", Value::String(text)) if text.parse::<f64>().is_ok() => {
+            format!(", for example {text}")
+        }
+        _ => String::new(),
+    };
+    Err(format!(
+        "`{key}` must be {article} {expected}{example}, got {}",
+        devmap_query::json_value_kind_article(value)
+    ))
 }
 
 fn blast_cursor_prop(description: &str) -> Value {
@@ -5709,34 +5790,24 @@ if empty or missing, inspect devmap_status and read source files directly.",
         .as_str()
 }
 
-/// Shorter connect-time guidance for `DEVMAP_MCP_TOOLS=core`, assembled
-/// programmatically from [`TOOLS`] filtered by [`CORE_TOOL_NAMES`].
-fn instructions_core() -> &'static str {
-    static INSTRUCTIONS_CORE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    INSTRUCTIONS_CORE
-        .get_or_init(|| {
-            let items: Vec<String> = TOOLS
-                .iter()
-                .filter(|t| t.category != ToolCategory::Status && ToolSet::Core.serves(t.name))
-                .map(format_prompt_tool)
-                .collect();
-            format!(
-                "DevMap answers code-structure questions from a local index. Pass \
-absolute repo_path on every call and verify repository.root (Cursor shares one process across \
-tabs).\n\
-Core tools: {}.\n\
-Check truncated and walk_incomplete before treating empty results as absence; if answers are \
-empty or missing, inspect devmap_status and read source files directly.",
-                items.join(", ")
-            )
-        })
-        .as_str()
-}
+/// Shorter connect-time guidance for `DEVMAP_MCP_TOOLS=core`: which tool answers
+/// which question. A unit test holds it to every core tool and to its byte
+/// budget, so a tool added to the profile has to be given a question here.
+const INSTRUCTIONS_CORE: &str =
+    "DevMap answers code questions from a local index. grep finds text; \
+these follow definitions and calls.\n\
+- What breaks if I change X? devmap_impact. Which tests? devmap_affected_tests.\n\
+- What is X, who uses it? devmap_explore. Name only: devmap_search. Call path: devmap_trace.\n\
+- How does Y work? devmap_ask_evidence. Layout: devmap_architecture.\n\
+- Unused, copied or unhealthy code? devmap_dead_symbols, devmap_clones, devmap_diagnostics.\n\
+Pass absolute repo_path when several repositories are open; verify repository.root. Check \
+truncated and walk_incomplete before reading an empty result as absence; if empty or missing, \
+inspect devmap_status and read source files directly.";
 
 fn instructions_for(tool_set: ToolSet) -> &'static str {
     match tool_set {
         ToolSet::All => instructions_all(),
-        ToolSet::Core => instructions_core(),
+        ToolSet::Core => INSTRUCTIONS_CORE,
     }
 }
 
