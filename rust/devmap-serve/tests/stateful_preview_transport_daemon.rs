@@ -172,6 +172,14 @@ fn build_generation_from_disk(
     Ok((extractions, resolution, gen_id))
 }
 
+/// A server that sends what the engine wrote, as it does to a program: the
+/// default shape is cut for a model after the dispatch these suites compare.
+fn full_answer_slot(db: &Path, store: &Arc<Store>) -> StoreSlot {
+    StoreSlot::ready(db, Arc::clone(store))
+        .with_tool_set(ToolSet::All)
+        .with_full_answers(true)
+}
+
 async fn ipc_request(
     action: &'static str,
     store: Arc<Store>,
@@ -595,8 +603,7 @@ impl SuiteAState {
         let store = Arc::new(Store::open(&db_path).expect("open suite-a store"));
         let (extractions, resolution, gen_id) =
             build_generation_from_disk(&store, &root).expect("initial build");
-        let slot =
-            Arc::new(StoreSlot::ready(&db_path, Arc::clone(&store)).with_tool_set(ToolSet::All));
+        let slot = Arc::new(full_answer_slot(&db_path, &store));
         Self {
             root,
             shadow_root,
@@ -2360,8 +2367,7 @@ fn run_suite_b_scenario(
         }
 
         // 5. Cross-transport parity for `blast` and `suspects` (Direct == IPC == MCP)
-        let slot =
-            Arc::new(StoreSlot::ready(&db_path, Arc::clone(&store)).with_tool_set(ToolSet::All));
+        let slot = Arc::new(full_answer_slot(&db_path, &store));
         let direct_blast = normalize_transport_json(serde_json::to_value(&blast_last).unwrap());
         let ipc_blast_raw = match rt.block_on(ipc_request(
             "DualityCheck",
@@ -3722,9 +3728,7 @@ class Ledger:
 
     let store = Arc::new(Store::open_in_memory().expect("open in-memory store"));
     let _ = build_generation_from_disk(&store, root).expect("build generation");
-    let slot = Arc::new(
-        StoreSlot::ready(root.join("index.db"), Arc::clone(&store)).with_tool_set(ToolSet::All),
-    );
+    let slot = Arc::new(full_answer_slot(&root.join("index.db"), &store));
 
     let edited = "class Ledger:\n    def keep(self):\n        return 2\n";
     let budget = 4_000u32;

@@ -56,6 +56,7 @@ use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::admission::Admission;
+use crate::mcp_answer::AnswerShape;
 use crate::protocol::{
     dispatch, dispatch_with_stacked, validate_request, IpcCommand, IpcRequest, PROTOCOL_VERSION,
 };
@@ -171,6 +172,9 @@ pub struct StoreSlot {
     /// repository its registry lists. `devmap mcp --workspace-tools` opts in.
     /// An unpinned server is not affected.
     workspace_tools_on_pin: bool,
+    /// Whether answers go out as the engine wrote them, for a program that reads
+    /// them; see [`Self::with_full_answers`].
+    full_answers: bool,
     #[cfg(test)]
     stat_probes: AtomicUsize,
 }
@@ -229,6 +233,7 @@ untracked registry lists, or call through an unpinned server.",
             started_as: crate::binary_identity::executable_identity(),
             tool_set: ToolSet::default(),
             workspace_tools_on_pin: false,
+            full_answers: false,
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
         }
@@ -269,6 +274,7 @@ untracked registry lists, or call through an unpinned server.",
             started_as: crate::binary_identity::executable_identity(),
             tool_set: ToolSet::default(),
             workspace_tools_on_pin: false,
+            full_answers: false,
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
         }
@@ -304,9 +310,20 @@ untracked registry lists, or call through an unpinned server.",
             started_as: crate::binary_identity::executable_identity(),
             tool_set: ToolSet::default(),
             workspace_tools_on_pin: false,
+            full_answers: false,
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
         }
+    }
+
+    /// Send answers as the engine wrote them (`devmap mcp --answers full`).
+    ///
+    /// The default shape is for a model that pays for every byte: it lists fewer
+    /// rows for the same `budget`. A program deciding from the lists (a gate, a
+    /// verifier) reads what the CLI would have told it instead.
+    pub fn with_full_answers(mut self, full: bool) -> Self {
+        self.full_answers = full;
+        self
     }
 
     /// Serve `tool_set` instead of every tool.
@@ -3682,6 +3699,11 @@ re-ranked by personalized PageRank over call edges. Read `truncated` and `walk_i
         ranked symbol hit plus `qualified_name`, `role`, optional `calls` / `called_by` (other hits, over admitted \
         call edges) and optional `contained_in` (the enclosing unit that shows its source; its own \
         `source_span` is then empty)."},
+                "ranked_files": {"type": "array",
+                    "description": "Where to look next: the ten best-ranked files, whether or not `budget` \
+        left room for their source. Each: `file_path`, `role`, `score`, `top_symbols`. \
+        `ranked_files_total` counts the whole ranking."},
+                "ranked_files_total": {"type": "integer"},
                 "related_tests": {"type": "object",
                     "description": "Test files reaching the implementation hits, as a budgeted \
         envelope of its own (`items`, `shown`, `hidden`, `total`, `truncated`, `walk_incomplete`). Each \
@@ -4045,14 +4067,19 @@ Candidate list to verify, not a delete list.",
         as a top-level constant and guessing between them would fabricate an edge."},
                 "impacted": {"type": "array",
                     "description": "Symbols the inbound walk reached, nearest first, excluding \
-        the seeds themselves."},
+        the seeds themselves. `line` is where the symbol starts, when that is known."},
                 "files": {"type": "array",
                     "description": "Rolled up per file, including the changed files at distance \
         zero — the file you edited is affected."},
                 "modules": {"type": "array",
                     "description": "Rolled up per directory."},
                 "tests": {"type": "array",
-                    "description": "Test files the inbound walk reached — which tests to run."},
+                    "description": "Test files the inbound walk reached — which tests to run. The \
+        nearest ones when there are many; `tests_total` counts them all."},
+                "files_total": {"type": "integer",
+                    "description": "Files the walk reached, of which `files` lists the nearest."},
+                "tests_total": {"type": "integer",
+                    "description": "Test files the walk reached, of which `tests` lists the nearest."},
                 "unavailable": {"type": "array",
                     "description": "Everything that could not be done. Non-empty means every \
         list above is a lower bound."},
@@ -5860,6 +5887,7 @@ async fn call_tool(
     let mut outcome = run_dispatch(
         target,
         store.lanes.clone(),
+        store.full_answers,
         request,
         &cancel,
         CALL_TIMEOUT.saturating_sub(started.elapsed()),
@@ -6158,6 +6186,7 @@ async fn recover_from_damage(
             },
         ),
         slot.lanes.clone(),
+        slot.full_answers,
         IpcRequest {
             version: PROTOCOL_VERSION,
             command,
@@ -6233,6 +6262,7 @@ async fn recover_from_lane_poison(
             },
         ),
         slot.lanes.clone(),
+        slot.full_answers,
         IpcRequest {
             version: PROTOCOL_VERSION,
             command,
@@ -6296,6 +6326,7 @@ async fn recover_from_poison(
             },
         ),
         slot.lanes.clone(),
+        slot.full_answers,
         IpcRequest {
             version: PROTOCOL_VERSION,
             command,
@@ -6382,6 +6413,7 @@ async fn recover_from_full_text_damage(
             },
         ),
         slot.lanes.clone(),
+        slot.full_answers,
         IpcRequest {
             version: PROTOCOL_VERSION,
             command,
@@ -6420,7 +6452,7 @@ async fn recover_from_full_text_damage(
 
 /// Fallback index health derived from the checked-out store for tools whose
 /// underlying query struct does not carry `index_state`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct StoreHealthVerdict {
     index_state: devmap_store::IndexState,
     recovery_action: Option<devmap_store::RecoveryAction>,
@@ -6477,30 +6509,24 @@ fn heavy_blocking_runtime() -> Option<&'static tokio::runtime::Runtime> {
 async fn run_dispatch(
     target: CheckedOutTarget,
     lanes: LaneCache,
-    request: IpcRequest,
+    full_answers: bool,
+    mut request: IpcRequest,
     cancel: &devmap_query::Cancel,
     budget: Duration,
 ) -> DispatchOutcome {
     let worker_cancel = cancel.clone();
     let unapplied = crate::protocol::UnappliedEdits::default();
     let heavy = is_heavy_command(&request.command);
+    let shape = if full_answers {
+        AnswerShape::Full
+    } else {
+        AnswerShape::of(&mut request.command)
+    };
     let task = move || {
         // The lease (when store-backed) moves into the worker so it returns to
         // the pool when the blocking task finishes, including on panic unwind.
         let target = target;
-        let is_status = matches!(request.command, IpcCommand::Status { .. });
-        let is_workspace = crate::workspace_tools::is_workspace_command(&request.command);
-        let value =
-            dispatch_with_stacked_overlay(&target, &lanes, request, &worker_cancel, &unapplied)?;
-        let store_health = if is_status || is_workspace {
-            None
-        } else {
-            derive_store_fallback_health(&target, &value)
-        };
-        Ok(DispatchPayload {
-            value,
-            store_health,
-        })
+        dispatch_with_stacked_overlay(&target, &lanes, request, shape, &worker_cancel, &unapplied)
     };
     let handle = if heavy {
         if let Some(rt) = heavy_blocking_runtime() {
@@ -6514,16 +6540,50 @@ async fn run_dispatch(
     tokio::time::timeout(budget, handle).await
 }
 
+/// Stamp `value` with the target's index health and give it its MCP shape.
+///
+/// The stamp comes first because the shape drops an inner envelope's health
+/// only where it repeats the outer one. `tool_success` stamps again from the
+/// same verdict, which changes nothing that is already there.
+fn shaped_payload(
+    target: &CheckedOutTarget,
+    store: &Store,
+    stacked: Option<&devmap_query::stacked::StackedStore>,
+    mut value: Value,
+    shape: AnswerShape,
+    cancel: &devmap_query::Cancel,
+) -> anyhow::Result<DispatchPayload> {
+    let store_health = derive_store_fallback_health(target, &value);
+    devmap_query::contract::stamp_json_index_health(
+        &mut value,
+        &target.attribution().root,
+        store_health
+            .clone()
+            .map(|v| (v.index_state, v.recovery_action)),
+    );
+    crate::mcp_answer::shape(&mut value, shape, store, stacked, cancel)?;
+    Ok(DispatchPayload {
+        value,
+        store_health,
+    })
+}
+
 fn dispatch_with_stacked_overlay(
     target: &CheckedOutTarget,
     lanes: &LaneCache,
     request: IpcRequest,
+    shape: AnswerShape,
     cancel: &devmap_query::Cancel,
     unapplied: &crate::protocol::UnappliedEdits,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<DispatchPayload> {
+    let unshaped = |value| DispatchPayload {
+        value,
+        store_health: None,
+    };
+    let is_status = matches!(request.command, IpcCommand::Status { .. });
     match target {
         CheckedOutTarget::WorkspaceOnly(attr) => {
-            crate::workspace_tools::answer(&attr.root, &request.command, cancel)
+            crate::workspace_tools::answer(&attr.root, &request.command, cancel).map(unshaped)
         }
         CheckedOutTarget::Store(engine, attr) => {
             // The lane opens its own base and delta, never the cached `engine`, and the
@@ -6532,7 +6592,8 @@ fn dispatch_with_stacked_overlay(
             // Answered from the call's own repository, before any lane: a lane's base
             // store belongs to another worktree, and the registry is this one's.
             if crate::workspace_tools::is_workspace_command(&request.command) {
-                return crate::workspace_tools::answer(&attr.root, &request.command, cancel);
+                return crate::workspace_tools::answer(&attr.root, &request.command, cancel)
+                    .map(unshaped);
             }
             let attr_root = &attr.root;
             let Some(store_path) = attr.store.as_deref() else {
@@ -6557,7 +6618,11 @@ fn dispatch_with_stacked_overlay(
                             attr_root.display(),
                         );
                     }
-                    return dispatch(engine, request, cancel, unapplied);
+                    let value = dispatch(engine, request, cancel, unapplied)?;
+                    if is_status {
+                        return Ok(unshaped(value));
+                    }
+                    return shaped_payload(target, engine, None, value, shape, cancel);
                 }
                 Err(error) => {
                     if is_lane_evictable_error(&error) {
@@ -6566,12 +6631,20 @@ fn dispatch_with_stacked_overlay(
                     return Err(name_lane_damage(attr_root, error));
                 }
             };
-            lane_answer(&stacked, request, cancel, unapplied).map_err(|error| {
-                if is_lane_evictable_error(&error) {
-                    lanes.evict(attr_root);
-                }
-                name_lane_damage(attr_root, error)
-            })
+            lane_answer(&stacked, request, cancel, unapplied)
+                .and_then(|value| {
+                    if is_status {
+                        return Ok(unshaped(value));
+                    }
+                    let base = stacked.base_store();
+                    shaped_payload(target, base, Some(&stacked), value, shape, cancel)
+                })
+                .map_err(|error| {
+                    if is_lane_evictable_error(&error) {
+                        lanes.evict(attr_root);
+                    }
+                    name_lane_damage(attr_root, error)
+                })
         }
     }
 }
@@ -12206,6 +12279,7 @@ pub fn entry() -> i32 {
                     no_freshness_walk: false,
                 },
             },
+            super::AnswerShape::Plain,
             &cancel,
             &unapplied,
         )
@@ -12244,11 +12318,16 @@ pub fn entry() -> i32 {
                     no_freshness_walk: false,
                 },
             },
+            super::AnswerShape::Plain,
             &cancel,
             &unapplied,
         )
         .expect("non-stacked devmap.sqlite must dispatch normally when no lane lease exists");
-        assert!(ok.is_object(), "expected status JSON object: {ok}");
+        assert!(
+            ok.value.is_object(),
+            "expected status JSON object: {}",
+            ok.value
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

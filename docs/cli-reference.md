@@ -476,6 +476,7 @@ devmap session-report [--last]
 devmap map-html             # Subsystem map (.devmap/map.html or .devcouncil/map.html); see code-graph.md
 devmap html                 # Symbol graph HTML
 devmap mcp                  # DevMap MCP stdio (read-only tools; see generated catalog below)
+devmap mcp --answers full   # MCP answers as the CLI prints them, for a program; the default `compact` shape is cut for a model
 devmap mcp --http <ADDR>   # MCP 2026-07-28 over HTTP (bare port = 127.0.0.1); also serves GET /map_preview.html and GET /code_graph.html, read-only; see HOST_INTEGRATION.md
 devmap export               # GraphML
 devmap integrate <HOST>     # Register DevMap guides, Cursor rules, skills, and MCP

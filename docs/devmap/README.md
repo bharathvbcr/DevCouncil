@@ -916,6 +916,32 @@ server validates its own answers against the schema it published before emitting
 `devmap_dead_symbols` carries `dead_clusters`, the component pass that finds
 subsystems whose functions only call each other.
 
+An MCP answer is shaped for a model, which pays for every byte, so it is not the
+CLI's JSON row for row:
+
+- Caller rows carry the line their symbol starts on (`source_line` on an edge,
+  `line` on a `devmap_blast` row) and leave out unset fields. A row has no line
+  when the file changed since it was indexed.
+- `budget` counts what an edge really costs, at four bytes a token, so
+  `devmap_impact`, `devmap_trace`, `devmap_explore`, `devmap_dependencies` and
+  `devmap_neighbors` list fewer edges for the same `budget` than the CLI does.
+  Every list keeps its first row, and `hidden` and `truncated` count the rest.
+- `devmap_blast` lists the 50 nearest `files` and `tests`, fewer under a small
+  `budget`; `files_total` and `tests_total` count them all. A revision git cannot
+  resolve is an error, not an empty report.
+- `devmap_ask_evidence` lists ten `ranked_files` and counts them in
+  `ranked_files_total`.
+- A caveat that `walk_incomplete` already spells out, and an inner envelope's
+  index health equal to the answer's own, are not repeated. A stale index is still
+  marked on every part.
+
+A program that decides from these lists should start the server with
+`devmap mcp --answers full` (or `DEVMAP_MCP_ANSWERS=full`), which sends what the
+CLI prints. DevCouncil's own gates do.
+
+`degraded` without a `recovery_action` means files this build of `devmap` cannot
+read in full: another build would say the same, so none is suggested.
+
 `devmap_workspace_search`, `devmap_workspace_links` and `devmap_federate_impact`
 answer across the repositories the calling repository's own registry declares
 (`devmap workspace add` writes it). They are the only tools that read outside the
