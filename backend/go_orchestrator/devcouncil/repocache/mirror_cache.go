@@ -55,6 +55,11 @@ const (
 	defaultInitialFetchDepth = 50
 	defaultMaxFetchDepth     = 2000
 	defaultMaxDeepenAttempts = 8
+
+	// trashDirName is the CacheRoot subdirectory holding evicted tenant
+	// directories until they are deleted. It is outside repos/, which
+	// RunJanitor scans for tenants.
+	trashDirName = "trash"
 )
 
 // RepoCacheConfig configures persistent per-repository warm bare git mirrors
@@ -114,6 +119,8 @@ func NewRepoCacheManager(cfg RepoCacheConfig) (*RepoCacheManager, error) {
 	if err := os.MkdirAll(reposRoot, 0o700); err != nil {
 		return nil, fmt.Errorf("create cache root: %w", err)
 	}
+	// Deletions a previous process did not finish.
+	removeAllWritable(filepath.Join(absRoot, trashDirName))
 	maxMirrors := cfg.MaxMirrors
 	if maxMirrors <= 0 {
 		maxMirrors = DefaultMaxCachedMirrors
@@ -206,16 +213,16 @@ func (m *RepoCacheManager) RunJanitor(ctx context.Context) error {
 		mirrorDir := filepath.Join(repoDir, "mirror.git")
 		info, statErr := os.Stat(mirrorDir)
 		if statErr != nil || !info.IsDir() {
+			trash := ""
 			m.mu.Lock()
-			entry, exists := m.mirrors[tenantKey]
-			pinned := exists && entry.pins > 0
-			if !pinned {
-				delete(m.mirrors, tenantKey)
+			if entry, exists := m.mirrors[tenantKey]; !exists || entry.pins == 0 {
+				if moved, err := m.trashTenantLocked(repoDir); err == nil {
+					trash = moved
+					delete(m.mirrors, tenantKey)
+				}
 			}
 			m.mu.Unlock()
-			if !pinned {
-				removeAllWritable(repoDir)
-			}
+			removeAllWritable(trash)
 			continue
 		}
 
@@ -563,11 +570,13 @@ func (m *RepoCacheManager) AcquireRepo(installationID int64, owner, repo string)
 	tenantKey := TenantKey(installationID, owner, repo)
 	repoDir := filepath.Join(m.root, "repos", tenantKey)
 	mirrorDir := filepath.Join(repoDir, "mirror.git")
-	if err := os.MkdirAll(repoDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create tenant cache dir: %w", err)
-	}
 
 	m.mu.Lock()
+	// Under m.mu, so an eviction cannot move the directory away before the pin.
+	if err := os.MkdirAll(repoDir, 0o700); err != nil {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("create tenant cache dir: %w", err)
+	}
 	entry, ok := m.mirrors[tenantKey]
 	if !ok {
 		entry = &mirrorEntry{
@@ -928,7 +937,32 @@ func writeTarGzDir(w io.Writer, rootDir string) error {
 	return gz.Close()
 }
 
-func (m *RepoCacheManager) evictMirrorsLocked() []*mirrorEntry {
+// trashTenantLocked moves a tenant directory out of repos/ to a unique trash
+// path, which the caller deletes after releasing m.mu. A later AcquireRepo of
+// the same tenant then starts from a fresh directory instead of sharing a path
+// with the deletion. A directory that is already gone returns "".
+func (m *RepoCacheManager) trashTenantLocked(repoDir string) (string, error) {
+	trashRoot := filepath.Join(m.root, trashDirName)
+	if err := os.MkdirAll(trashRoot, 0o700); err != nil {
+		return "", err
+	}
+	slot, err := os.MkdirTemp(trashRoot, "evicted-*")
+	if err != nil {
+		return "", err
+	}
+	if err := os.Rename(repoDir, filepath.Join(slot, filepath.Base(repoDir))); err != nil {
+		_ = os.Remove(slot)
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	return slot, nil
+}
+
+// evictMirrorsLocked drops unpinned mirrors until the limits hold and returns
+// their trash paths for cleanupEvictedMirrors.
+func (m *RepoCacheManager) evictMirrorsLocked() []string {
 	overCount := len(m.mirrors) > m.maxMirrors
 	overBytes := m.maxBytes > 0 && m.totalBytesLocked() > m.maxBytes
 	if !overCount && !overBytes {
@@ -948,22 +982,27 @@ func (m *RepoCacheManager) evictMirrorsLocked() []*mirrorEntry {
 	sort.Slice(cands, func(i, j int) bool {
 		return cands[i].lastUsed.Before(cands[j].lastUsed)
 	})
-	var evicted []*mirrorEntry
+	var evicted []string
 	for _, c := range cands {
 		if len(m.mirrors) <= m.maxMirrors && (m.maxBytes <= 0 || m.totalBytesLocked() <= m.maxBytes) {
 			break
 		}
+		trash, err := m.trashTenantLocked(c.entry.repoDir)
+		if err != nil {
+			// Still on disk, so it stays tracked and counted.
+			continue
+		}
 		delete(m.mirrors, c.key)
-		evicted = append(evicted, c.entry)
+		evicted = append(evicted, trash)
 	}
 	return evicted
 }
 
-func (m *RepoCacheManager) cleanupEvictedMirrors(evicted []*mirrorEntry) {
-	for _, entry := range evicted {
-		entry.mu.Lock()
-		removeAllWritable(entry.repoDir)
-		entry.mu.Unlock()
+// cleanupEvictedMirrors deletes trash paths. It needs no lock: nothing else
+// refers to them.
+func (m *RepoCacheManager) cleanupEvictedMirrors(trash []string) {
+	for _, p := range trash {
+		removeAllWritable(p)
 	}
 }
 
