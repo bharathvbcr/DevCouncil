@@ -47,16 +47,15 @@ fn plan(conn: &Connection, sql: &str) -> Vec<String> {
 /// the persisted edge snapshot and the status summary. v36 (#295) added the four
 /// normalized architecture tables, each with `generation_id` leading its
 /// primary key, v39 the three package boundary tables, keyed the same way,
-/// v41 (#417) the per-generation summary snapshot, v43 the scoped attribution
-/// buckets table, and v44 the four precomputed graph-intelligence summary
-/// tables. The analysis meta row is keyed by `generation_id` too.
-const PRUNED_PER_GENERATION: [&str; 18] = [
+/// v41 (#417) the per-generation summary snapshot, and v44 the four precomputed
+/// graph-intelligence summary tables. Since v48 a generation's dead symbols are
+/// one row that names a list, and its attribution buckets are ranges. The analysis meta row is keyed by `generation_id` too.
+const PRUNED_PER_GENERATION: [&str; 17] = [
     "generation_analysis_meta",
     "generation_coverage_gaps",
-    "generation_dead_symbols",
+    "dead_lists",
     "generation_edge_snapshots",
     "generation_summary_snapshots",
-    "generation_scoped_attribution_buckets",
     "generation_intel_meta",
     "generation_god_nodes",
     "generation_import_cycles",
@@ -362,10 +361,7 @@ fn b6_the_plan_check_is_not_vacuous() {
     let path = scratch_db("b6-plan-detector");
     drop(Store::open(&path).expect("fresh store"));
     let conn = Connection::open(&path).expect("inspect connection");
-    let unindexed = plan(
-        &conn,
-        "DELETE FROM generation_dead_symbols WHERE symbol_name = ?1",
-    );
+    let unindexed = plan(&conn, "DELETE FROM dead_reports WHERE symbol_name = ?1");
     assert!(
         unindexed.iter().any(|step| step.contains("SCAN")),
         "a delete on an unindexed column must read as a scan, got {unindexed:?}"
@@ -484,9 +480,14 @@ fn b9_no_primary_key_carries_a_column_its_ordinal_already_determines() {
         if key.iter().any(|column| column == "ordinal") {
             // (generation_id, ordinal) already identifies a row; anything more
             // is the redundant column B9 retired (`payload_hash` in the plan).
+            // A dead list is named by the generation that wrote it (v48).
+            let owner = match table.as_str() {
+                "dead_reports" => "list_id",
+                _ => "generation_id",
+            };
             assert_eq!(
                 key,
-                ["generation_id", "ordinal"],
+                [owner, "ordinal"],
                 "{table} primary key carries a redundant column"
             );
             checked += 1;

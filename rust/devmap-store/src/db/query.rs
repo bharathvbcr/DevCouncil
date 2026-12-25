@@ -2135,10 +2135,10 @@ impl Store {
     /// for `generation`.
     ///
     /// Returns `Ok(None)` when `generation` does not exist (pruned mid-query),
-    /// when `generation_scoped_attribution_buckets` is absent (pre-v43 store),
-    /// or when `generation` has no persisted bucket rows (e.g. an unmigrated
-    /// v42 generation or a clean generation with zero unattributed sites) — in
-    /// all such cases callers fall back deterministically to
+    /// when a stored run does not decode, or when `generation` has no persisted
+    /// buckets (e.g. a generation written before v43 or a clean generation with
+    /// zero unattributed sites) — in all such cases callers fall back
+    /// deterministically to
     /// [`Self::unattributed_sites_naming`].
     pub fn scoped_attribution_index(
         &self,
@@ -2171,45 +2171,9 @@ impl Store {
             let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
                 return Ok(None);
             };
-            if !Self::relation_is_table(&snapshot, "generation_scoped_attribution_buckets")? {
+            let Some(buckets) = crate::attribution_chunks::load_all(&snapshot, generation)? else {
                 return Ok(None);
-            }
-            let mut stmt = snapshot.prepare(
-                "SELECT scope_kind, scope_id, callee_name, sites_json, overflow_count
-                   FROM generation_scoped_attribution_buckets
-                  WHERE generation_id = ?1",
-            )?;
-            let mut rows = stmt.query(params![generation])?;
-            let mut buckets = std::collections::HashMap::new();
-            while let Some(row) = rows.next()? {
-                super::record_scoped_attribution_row_scan();
-                let kind_str: String = row.get(0)?;
-                let Some(scope_kind) =
-                    crate::scoped_attribution::AttributionScopeKind::parse(&kind_str)
-                else {
-                    continue;
-                };
-                let scope_id: String = row.get(1)?;
-                let callee_name: String = row.get(2)?;
-                let sites_json: String = row.get(3)?;
-                let overflow_count: i64 = row.get(4)?;
-                let sites: Vec<crate::scoped_attribution::ScopedAttributionSite> =
-                    match serde_json::from_str(&sites_json) {
-                        Ok(parsed) => parsed,
-                        Err(_) => return Ok(None),
-                    };
-                buckets.insert(
-                    crate::scoped_attribution::ScopedBucketKey {
-                        scope_kind,
-                        scope_id,
-                        callee_name,
-                    },
-                    crate::scoped_attribution::ScopedAttributionBucket {
-                        sites,
-                        overflow_count: u32::try_from(overflow_count.max(0)).unwrap_or(u32::MAX),
-                    },
-                );
-            }
+            };
             if buckets.is_empty() {
                 return Ok(None);
             }
@@ -2225,12 +2189,12 @@ impl Store {
     }
 
     /// Batch-probe specific `(scope_kind, scope_id, callee_name)` buckets at
-    /// `generation` directly on the `WITHOUT ROWID` primary key.
+    /// `generation`, decoding only the stored runs that hold them.
     ///
-    /// Returns `Ok(None)` when `generation` is absent, the v43 table does not
-    /// exist, `generation` has no v43 bucket rows at all, or any probed row
-    /// contains malformed `sites_json` — in all such cases callers fall back
-    /// deterministically to [`Self::unattributed_sites_naming`].
+    /// Returns `Ok(None)` when `generation` is absent, `generation` has no
+    /// buckets at all, or any run read for a probe does not decode — in all such
+    /// cases callers fall back deterministically to
+    /// [`Self::unattributed_sites_naming`].
     pub fn scoped_attribution_buckets(
         &self,
         generation: u32,
@@ -2247,67 +2211,10 @@ impl Store {
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
-        if !Self::relation_is_table(&snapshot, "generation_scoped_attribution_buckets")? {
+        if !crate::attribution_chunks::has_buckets(&snapshot, generation)? {
             return Ok(None);
         }
-        let has_rows: bool = snapshot.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM generation_scoped_attribution_buckets
-                  WHERE generation_id = ?1
-             )",
-            params![generation],
-            |row| row.get(0),
-        )?;
-        if !has_rows {
-            return Ok(None);
-        }
-        if keys.is_empty() {
-            return Ok(Some(std::collections::BTreeMap::new()));
-        }
-
-        let mut stmt = snapshot.prepare(
-            "SELECT sites_json, overflow_count
-               FROM generation_scoped_attribution_buckets
-              WHERE generation_id = ?1
-                AND scope_kind = ?2
-                AND scope_id = ?3
-                AND callee_name = ?4",
-        )?;
-        let mut out = std::collections::BTreeMap::new();
-        let mut seen = std::collections::HashSet::with_capacity(keys.len());
-        for key in keys {
-            if !seen.insert(key) {
-                continue;
-            }
-            let Some((sites_json, overflow_count)) = stmt
-                .query_row(
-                    params![
-                        generation,
-                        key.scope_kind.as_str(),
-                        key.scope_id.as_str(),
-                        key.callee_name.as_str()
-                    ],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-                )
-                .optional()?
-            else {
-                continue;
-            };
-            super::record_scoped_attribution_row_scan();
-            let sites: Vec<crate::scoped_attribution::ScopedAttributionSite> =
-                match serde_json::from_str(&sites_json) {
-                    Ok(parsed) => parsed,
-                    Err(_) => return Ok(None),
-                };
-            out.insert(
-                key.clone(),
-                crate::scoped_attribution::ScopedAttributionBucket {
-                    sites,
-                    overflow_count: u32::try_from(overflow_count.max(0)).unwrap_or(u32::MAX),
-                },
-            );
-        }
-        Ok(Some(out))
+        crate::attribution_chunks::load_keys(&snapshot, generation, keys)
     }
 
     /// Batch-lookup `is_exported` for `(qualified_name, file)` pairs at

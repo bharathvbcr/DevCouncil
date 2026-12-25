@@ -302,8 +302,8 @@ pub(super) fn record_scoped_attribution_row_scan() {
 pub(super) fn record_scoped_attribution_row_scan() {}
 
 /// Runs `f` and returns `(output, QueryReadCounts)` counting decoded
-/// `extraction_json` blobs and scanned `generation_scoped_attribution_buckets`
-/// rows on the current thread.
+/// `extraction_json` blobs and attribution buckets read out of
+/// `attribution_chunks` on the current thread.
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub fn count_query_reads<T>(f: impl FnOnce() -> T) -> (T, QueryReadCounts) {
@@ -2692,7 +2692,7 @@ pub struct GenerationSidecars {
     /// inserts.
     pub streamed_delta_file_state: Option<std::sync::Arc<StreamedDeltaFileState>>,
     /// Optional Stage 2 unresolved sidecar streamed directly into
-    /// `unresolved_rows`, `generation_scoped_attribution_buckets`, and
+    /// `ledger_rows`, `attribution_chunks`, and
     /// `generation_summary_snapshots` without materializing
     /// `Vec<UnresolvedReference>` on the heap.
     #[cfg(feature = "parse")]
@@ -2709,10 +2709,10 @@ pub struct PersistFastPathStats {
     /// `generation_edge_snapshots` was updated by patching the prior snapshot
     /// (header-only or `patch_files`) instead of rebuilding `GenerationEdgesBuilder`.
     pub edge_snapshot_patched: bool,
-    /// `generation_summary_snapshots` and `generation_scoped_attribution_buckets`
-    /// were carried forward from the prior generation.
+    /// `generation_summary_snapshots` was carried forward from the prior generation,
+    /// and its `attribution_chunks` left open.
     pub summary_snapshot_carried: bool,
-    /// `generation_dead_symbols` rows were carried forward from the prior generation.
+    /// The prior generation's dead list was kept without deriving what it depends on.
     pub dead_symbols_carried: bool,
     /// `generation_layers`, `generation_subsystems`, `generation_file_subsystems`,
     /// and `generation_subsystem_edges` were carried forward from the prior generation.
@@ -2723,8 +2723,8 @@ pub struct PersistFastPathStats {
     /// `generation_packages`, `generation_package_members`, and
     /// `generation_package_deps` were carried forward from the prior generation.
     pub packages_carried: bool,
-    /// `generation_scoped_attribution_buckets` and `generation_summary_snapshots`
-    /// were streamed via `ScopedAttributionStreamBuilder` and
+    /// `attribution_chunks` and `generation_summary_snapshots` were streamed
+    /// via `ScopedAttributionStreamBuilder` and
     /// `GenerationSummarySnapshotBuilder` from `streamed_unresolved`.
     #[serde(default)]
     pub streamed_attribution_and_summary: bool,
@@ -2794,7 +2794,7 @@ pub struct WriteBreakdown {
     /// `generation_file_subsystems`, `generation_subsystem_edges`), whether
     /// carried from the previous generation or derived and inserted.
     pub architecture: f64,
-    /// `generation_dead_symbols`.
+    /// `dead_lists`, `dead_reports` and `dead_labels`.
     pub dead: f64,
     /// `build_history` and the aggregate queries it is computed from.
     pub history: f64,
@@ -3861,6 +3861,38 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     (
         "generation_summary_snapshots",
         &["generation_id", "format_version", "snapshot_blob"],
+    ),
+    (
+        "attribution_chunks",
+        &[
+            "chunk_id",
+            "scope_kind",
+            "scope_id",
+            "first_callee",
+            "bucket_count",
+            "valid_from",
+            "valid_to",
+            "buckets",
+        ],
+    ),
+    ("dead_labels", &["id", "text"]),
+    ("dead_lists", &["generation_id", "list_id"]),
+    (
+        "dead_reports",
+        &[
+            "list_id",
+            "ordinal",
+            "file_id",
+            "symbol_name",
+            "confidence",
+            "is_exempt",
+            "exemption_reason_id",
+            "evidence_sites",
+            "evidence_path_id",
+            "evidence_byte",
+            "test_reachability_id",
+            "test_caller_count",
+        ],
     ),
     (
         "generation_scoped_attribution_buckets",

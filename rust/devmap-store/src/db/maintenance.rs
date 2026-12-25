@@ -1273,7 +1273,7 @@ impl Store {
                 params![old_gen],
             )?;
             tx.execute(
-                "DELETE FROM generation_dead_symbols WHERE generation_id = ?1",
+                "DELETE FROM dead_lists WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute(
@@ -1282,10 +1282,6 @@ impl Store {
             )?;
             tx.execute(
                 "DELETE FROM generation_summary_snapshots WHERE generation_id = ?1",
-                params![old_gen],
-            )?;
-            tx.execute(
-                "DELETE FROM generation_scoped_attribution_buckets WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute(
@@ -1382,6 +1378,29 @@ impl Store {
             "DELETE FROM digest_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
         )?;
+        tx.execute(
+            "DELETE FROM attribution_chunks WHERE valid_to IS NOT NULL AND valid_to <= ?1",
+            params![cutoff],
+        )?;
+        // A dead list outlives the generation that wrote it for as long as a
+        // retained one still points at it, and a label for as long as a list
+        // names it.
+        let dead_rows_deleted = tx.execute(
+            "DELETE FROM dead_reports WHERE list_id NOT IN (SELECT list_id FROM dead_lists)",
+            [],
+        )?;
+        if dead_rows_deleted > 0 {
+            tx.execute(
+                "DELETE FROM dead_labels WHERE id NOT IN (
+                     SELECT exemption_reason_id FROM dead_reports
+                      WHERE exemption_reason_id IS NOT NULL
+                      UNION SELECT evidence_path_id FROM dead_reports
+                      WHERE evidence_path_id IS NOT NULL
+                      UNION SELECT test_reachability_id FROM dead_reports
+                      WHERE test_reachability_id IS NOT NULL)",
+                [],
+            )?;
+        }
 
         // A payload outlives its generations only for as long as some range
         // still names it. Closing and deleting the ranges above frees nothing on
@@ -1462,7 +1481,8 @@ impl Store {
                 AND id NOT IN (SELECT source_file_id FROM edge_facts)
                 AND id NOT IN (SELECT target_file_id FROM edge_facts)
                 AND id NOT IN (SELECT source_file_id FROM ledger_rows)
-                AND id NOT IN (SELECT file_id FROM ledger_texts)",
+                AND id NOT IN (SELECT file_id FROM ledger_texts)
+                AND id NOT IN (SELECT file_id FROM dead_reports)",
             [],
         )?;
 

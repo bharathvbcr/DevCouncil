@@ -22,7 +22,7 @@ use crate::schema::{
     SEED_REBIND_TABLE, SKIPPED_SCHEMA_VERSIONS, V47_EDGE_BACKFILL, V47_EDGE_SWAP, V47_EDGE_TABLES,
     V47_LEDGER_INDEXES, V47_LEDGER_SWAP, V47_LEDGER_TABLES, V47_LITERAL_INDEXES,
     V47_PAYLOAD_BACKFILL, V47_PAYLOAD_SWAP, V47_PAYLOAD_TABLES, V47_PAYLOAD_VERSION_INDEX,
-    V47_SYMBOL_TEXTS, VALIDITY_RANGE_TABLES,
+    V47_SYMBOL_TEXTS, V48_DEAD_BACKFILL, V48_DEAD_SWAP, V48_TABLES, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -647,6 +647,64 @@ impl Store {
         // Every pair it held is in `delta_file_state.deps_blob` too.
         conn.execute_batch("DROP TABLE IF EXISTS delta_bucket_deps;")?;
         conn.execute_batch(V47_PAYLOAD_VERSION_INDEX)
+    }
+
+    /// The v48 rung: attribution buckets, dead lists and the superseded
+    /// analysis documents' copies of them, each held once ([`V48_TABLES`]).
+    ///
+    /// Guarded on the shape and counted on both sides like the v47 rung: the
+    /// dead rows and the buckets of every generation, by generation.
+    fn migrate_to_v48(conn: &Connection) -> Result<()> {
+        conn.execute_batch(V48_TABLES)?;
+        if !Self::relation_is_table(conn, "generation_dead_symbols")? {
+            return Ok(());
+        }
+        let dead_rows = || -> Result<Vec<(i64, i64)>> {
+            conn.prepare(
+                "SELECT generation_id, COUNT(*) FROM generation_dead_symbols
+                  GROUP BY generation_id ORDER BY generation_id",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+        };
+        let before = dead_rows()?;
+        conn.execute_batch(V48_DEAD_BACKFILL)?;
+        conn.execute_batch(V48_DEAD_SWAP)?;
+        let after = dead_rows()?;
+        if before != after {
+            return Err(refusal(format!(
+                "moving `generation_dead_symbols` to schema 48 changed its rows per generation: \
+                 {before:?} before, {after:?} after; the store has been left unmigrated"
+            )));
+        }
+        crate::attribution_chunks::convert_bucket_rows(conn)?;
+        let newest: i64 =
+            conn.query_row("SELECT COALESCE(MAX(id), 0) FROM generations", [], |row| {
+                row.get(0)
+            })?;
+        Self::drop_dead_lists_before(conn, newest)
+    }
+
+    /// Take the dead-symbol list out of the analysis document of every
+    /// generation before `newest`.
+    ///
+    /// The list is 8.0 of the document's 8.5 MB on this repository, and
+    /// `dead_reports` holds it too. Only the newest generation's document is
+    /// ever read as a whole summary (`Store::latest_analysis`, in this binary
+    /// and in every binary back to the reader floor), so that one keeps it. The
+    /// field goes rather than becoming `[]`: a summary without it does not
+    /// parse, where an empty list would read as a generation with no dead code.
+    pub(super) fn drop_dead_lists_before(conn: &Connection, newest: i64) -> Result<()> {
+        conn.execute(
+            "UPDATE generations
+                SET analysis_json = json_remove(analysis_json, '$.dead_symbols')
+              WHERE id < ?1
+                AND CASE WHEN json_valid(analysis_json)
+                         THEN json_type(analysis_json, '$.dead_symbols') IS NOT NULL
+                         ELSE 0 END",
+            params![newest],
+        )?;
+        Ok(())
     }
 
     /// Populate `ask_body_fts` for every stored payload, reading one file at a
@@ -1474,6 +1532,7 @@ impl Store {
             Self::migrate_to_v44(tx)?;
             Self::migrate_to_v45(tx)?;
             Self::migrate_to_v47(tx)?;
+            Self::migrate_to_v48(tx)?;
             // v28 drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1983,6 +2042,11 @@ impl Store {
             Self::migrate_to_v47(conn)?;
             conn.execute("PRAGMA user_version = 47", [])?;
             version = 47;
+        }
+        if version == 47 {
+            Self::migrate_to_v48(conn)?;
+            conn.execute("PRAGMA user_version = 48", [])?;
+            version = 48;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

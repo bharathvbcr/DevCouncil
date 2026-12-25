@@ -110,7 +110,7 @@ fn a_v45_store_migrates_in_place_and_answers_as_it_did() {
     let fresh = moved_rows(&db);
     {
         let conn = Connection::open(&db).unwrap();
-        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_TO_V45).unwrap();
         for table in [
             "edge_rows",
             "unresolved_rows",
@@ -188,7 +188,7 @@ fn large_v45_store(db: &Path) -> Vec<Vec<String>> {
     }
     {
         let conn = Connection::open(db).unwrap();
-        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_TO_V45).unwrap();
         conn.execute_batch(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
              INSERT INTO payload_literals
@@ -527,7 +527,7 @@ fn a_v45_store_with_reasons_and_no_rows_migrates_with_its_symbol_index() {
     ];
     {
         let conn = Connection::open(&db).unwrap();
-        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_TO_V45).unwrap();
         conn.execute("INSERT INTO paths (path) VALUES ('app.py')", [])
             .unwrap();
         for reason in reasons {
@@ -619,7 +619,7 @@ fn a_damaged_search_index_migrates_and_can_be_repaired() {
     }
     {
         let conn = Connection::open(&db).unwrap();
-        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_TO_V45).unwrap();
         let (root, page): (i64, i64) = conn
             .query_row(
                 "SELECT rootpage, (SELECT page_size FROM pragma_page_size)

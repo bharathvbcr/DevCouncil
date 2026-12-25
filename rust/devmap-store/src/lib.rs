@@ -3,6 +3,7 @@ include!("../../testsupport/scratch.rs");
 
 pub mod architecture;
 pub mod ask_fts;
+pub(crate) mod attribution_chunks;
 pub mod coverage;
 pub mod csr;
 pub mod db;
