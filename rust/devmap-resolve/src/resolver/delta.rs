@@ -31,10 +31,34 @@ use super::snapshot::{DeltaIndexOutcome, FileSurfaceDigest};
 use super::{LangFamily, Resolver};
 
 /// Languages whose per-file indexing is supported by `update_extractions_delta`.
-fn is_delta_supported_language(language: &str) -> bool {
+///
+/// The second list is the data, markup and script languages that contribute
+/// nothing to the index beyond the tables every file writes (symbols,
+/// selectors, members, scope locals, import bindings), all of which the update
+/// removes and re-inserts, the names it compares for whoever imports them, and
+/// the heritage, exports and parse loss the surface hash covers. It names
+/// languages, not families: a language nobody has checked lands in `Generic`
+/// too, and has to be read against `index_file_pass1` and `index_file_pass2`
+/// before it is added. Not here, because a corpus-wide table is built from
+/// their facts and this update does not maintain it: Java, Kotlin and Scala
+/// (`jvm_*`), Swift, the C family, C#, PHP and Ruby.
+pub(super) fn is_delta_supported_language(language: &str) -> bool {
     matches!(
         LangFamily::from_lang(language),
         LangFamily::JsTs | LangFamily::Rust | LangFamily::Python | LangFamily::Go
+    ) || matches!(
+        language,
+        "markdown"
+            | "json"
+            | "yaml"
+            | "toml"
+            | "config"
+            | "css"
+            | "shell"
+            | "sql"
+            | "hcl"
+            | "protobuf"
+            | "powershell"
     )
 }
 

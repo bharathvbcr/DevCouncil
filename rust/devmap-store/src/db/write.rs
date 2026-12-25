@@ -2081,7 +2081,7 @@ impl Store {
             && !files_membership_changed
             && fresh.len() <= 64
         {
-            compare_fresh_against_prev(&tx, &fresh, &open_rows, &path_ids)?
+            compare_fresh_against_prev(&tx, prev_gen, &fresh, &open_rows, &path_ids)?
         } else {
             FreshComparison::all_changed()
         };
@@ -6488,6 +6488,7 @@ impl FreshComparison {
 #[cfg(feature = "parse")]
 fn compare_fresh_against_prev(
     tx: &rusqlite::Transaction<'_>,
+    prev_gen: Option<u32>,
     fresh: &[&Extraction],
     open_rows: &std::collections::HashMap<u32, (i64, i64)>,
     path_ids: &std::collections::HashMap<String, u32>,
@@ -6504,6 +6505,10 @@ fn compare_fresh_against_prev(
         "SELECT language, engine_json, parse_outcome_json, entry_wiring_json
            FROM file_payloads WHERE payload_id = ?1",
     )?;
+    let mut entry_point_stmt = tx.prepare_cached(
+        "SELECT is_entry_point FROM generation_file_subsystems
+          WHERE generation_id = ?1 AND file_id = ?2",
+    )?;
     let mut nodes_stmt = tx.prepare_cached(
         "SELECT name, qualified_name, kind, span_start, span_end, is_exported, body_nodes
            FROM payload_nodes WHERE payload_id = ?1",
@@ -6516,6 +6521,14 @@ fn compare_fresh_against_prev(
         let Some(&(_, old_pid)) = open_rows.get(&file_id) else {
             return Ok(FreshComparison::all_changed());
         };
+        // Which wiring makes a file an entry point of its subsystem is wider
+        // than the entry wiring the payload carries, so the flag itself is read.
+        let was_entry_point: Option<bool> = entry_point_stmt
+            .query_row(params![prev_gen, file_id], |row| row.get(0))
+            .optional()?;
+        if was_entry_point != Some(crate::architecture::is_entry_point_extraction(ext)) {
+            arch_inputs_unchanged = false;
+        }
         let new_pid: Option<i64> = cur_payload_stmt
             .query_row(params![file_id], |row| row.get(0))
             .optional()?;

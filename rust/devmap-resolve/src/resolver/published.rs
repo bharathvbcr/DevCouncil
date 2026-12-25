@@ -46,13 +46,14 @@ fn import_key(file: &str, name: &str) -> u64 {
     h.finish_non_zero()
 }
 
-/// Whether what an edit of a file of `family` publishes is compared by name.
-/// A Go file's declarations are all in its surface hash already.
-fn publishes_by_name(family: LangFamily) -> bool {
-    matches!(
-        family,
-        LangFamily::JsTs | LangFamily::Rust | LangFamily::Python
-    )
+/// Whether what a file of `language` asks of others is recorded, and what an
+/// edit of it publishes compared by name. A Go file's declarations are all in
+/// its surface hash already; a language the narrow update does not take has
+/// every edit of its files index the corpus, but a file of one that it does
+/// take can still be imported by any of these.
+fn publishes_by_name(language: &str) -> bool {
+    LangFamily::from_lang(language) != LangFamily::Go
+        && super::delta::is_delta_supported_language(language)
 }
 
 /// The identifiers written in `text`.
@@ -77,7 +78,7 @@ impl Resolver {
     pub(super) fn imported_keys(&self, ext: &Extraction) -> BTreeSet<u64> {
         let family = LangFamily::from_lang(&ext.language);
         let mut keys = BTreeSet::new();
-        if !publishes_by_name(family) {
+        if !publishes_by_name(&ext.language) {
             return keys;
         }
         if !ext.structural_shapes.is_empty() {
@@ -174,7 +175,8 @@ impl Resolver {
             LangFamily::JsTs => self.js_published(ext),
             LangFamily::Rust => self.rust_published(ext),
             LangFamily::Python => self.python_published(ext),
-            _ => Published::new(),
+            LangFamily::Go => Published::new(),
+            _ => self.declared_published(ext),
         };
         moved_name(&published(prior), &published(next))
             .map(|name| format!("`{name}`, which another file imports, changed"))
@@ -220,6 +222,27 @@ impl Resolver {
                     || (handle && sym.kind == SymbolKind::Class)
                     || self.is_imported(file, &sym.name))
             {
+                published
+                    .entry(sym.name.clone())
+                    .or_default()
+                    .push(format!("{:?} {:?}", sym.kind, sym.parent_symbol));
+            }
+        }
+        for facts in published.values_mut() {
+            facts.sort();
+        }
+        published
+    }
+
+    /// The names of a script or data file another file's imports may bind: every
+    /// symbol asked for by name, and all of them where the file is sourced
+    /// whole (`. ./lib.sh`).
+    fn declared_published(&self, ext: &Extraction) -> Published {
+        let file = ext.file_path.as_str();
+        let every_name = self.is_imported(file, STAR_IMPORT);
+        let mut published = Published::new();
+        for sym in &ext.symbols {
+            if sym.kind != SymbolKind::File && (every_name || self.is_imported(file, &sym.name)) {
                 published
                     .entry(sym.name.clone())
                     .or_default()

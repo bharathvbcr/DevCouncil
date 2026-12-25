@@ -312,6 +312,118 @@ fn a_return_type_is_published_to_object_shapes_alone() {
     );
 }
 
+/// A script that sources another binds every name the other declares when it is
+/// itself indexed, so an edit that adds or drops one is refused while the file
+/// is sourced and taken when nothing sources it.
+#[test]
+fn scripts_and_data_files_are_taken_by_name() {
+    edits_equal_a_cold_index(
+        &[
+            ("lib.sh", "start() { echo hi; }\n"),
+            ("run.sh", ". ./lib.sh\nstart\nstop\n"),
+            ("alone.sh", "go() { echo go; }\ngo\n"),
+            ("Lib.ps1", "function Start-It { Write-Host hi }\n"),
+            ("Run.ps1", ". ./Lib.ps1\nStart-It\nStop-It\n"),
+            ("README.md", "# Title\n\nSee [guide](docs/guide.md).\n"),
+            ("docs/guide.md", "# Guide\n"),
+            ("data.json", "{\"alpha\": 1}\n"),
+            ("deploy.yaml", "name: demo\n"),
+            ("settings.toml", "[demo]\nname = \"demo\"\n"),
+            ("schema.sql", "CREATE TABLE a (id INTEGER);\n"),
+            ("site.css", ".a { color: red; }\n"),
+            (
+                "main.tf",
+                "variable \"region\" {}\noutput \"o\" { value = var.region }\n",
+            ),
+            (
+                "api.proto",
+                "syntax = \"proto3\";\nimport \"base.proto\";\nmessage A { B b = 1; }\n",
+            ),
+            (
+                "base.proto",
+                "syntax = \"proto3\";\nmessage B { string id = 1; }\n",
+            ),
+            (
+                "page.ts",
+                "import data from './data.json';\nexport function f() { return data.alpha; }\n",
+            ),
+        ],
+        &[
+            delta(
+                "a comment in a sourced script",
+                "lib.sh",
+                "# lib\nstart() { echo hi; }\n",
+            ),
+            full(
+                "a sourced script gains a function",
+                "lib.sh",
+                "start() { echo hi; }\nstop() { echo no; }\n",
+            ),
+            full(
+                "a sourced script loses a function",
+                "lib.sh",
+                "start() { echo hi; }\n",
+            ),
+            delta(
+                "a script nothing sources",
+                "alone.sh",
+                "go() { echo go; }\nstop() { go; }\nstop\n",
+            ),
+            full(
+                "a sourced PowerShell script gains a function",
+                "Lib.ps1",
+                "function Start-It { Write-Host hi }\nfunction Stop-It { Write-Host no }\n",
+            ),
+            delta(
+                "a heading and a link",
+                "README.md",
+                "# Title\n\nSee [guide](docs/guide.md).\n\n## Added\n\n[data](data.json)\n",
+            ),
+            delta("a JSON key", "data.json", "{\"alpha\": 1, \"beta\": 2}\n"),
+            delta(
+                "a YAML key",
+                "deploy.yaml",
+                "name: demo\njobs:\n  start: 1\n",
+            ),
+            delta(
+                "a TOML table",
+                "settings.toml",
+                "[demo]\nname = \"demo\"\n\n[tool.other]\nx = 1\n",
+            ),
+            delta(
+                "a SQL column",
+                "schema.sql",
+                "-- tables\nCREATE TABLE a (id INTEGER, n TEXT);\n",
+            ),
+            full(
+                "a SQL table, the one type of its name",
+                "schema.sql",
+                "CREATE TABLE a (id INTEGER);\nCREATE TABLE b (id INTEGER REFERENCES a(id));\n",
+            ),
+            delta(
+                "a CSS rule",
+                "site.css",
+                ".a { color: red; }\n#b { color: blue; }\n",
+            ),
+            delta(
+                "a Terraform variable",
+                "main.tf",
+                "variable \"region\" {}\nvariable \"zone\" {}\noutput \"o\" { value = var.zone }\n",
+            ),
+            delta(
+                "a protobuf field",
+                "base.proto",
+                "syntax = \"proto3\";\nmessage B { string id = 1; int32 n = 2; }\n",
+            ),
+            full(
+                "a protobuf message, the one type of its name",
+                "base.proto",
+                "syntax = \"proto3\";\nmessage B { string id = 1; }\nmessage C { B b = 1; }\n",
+            ),
+        ],
+    );
+}
+
 /// `export * from` publishes every name of the file it names and of no other,
 /// so a barrel somewhere in the corpus does not decide for the rest.
 #[test]

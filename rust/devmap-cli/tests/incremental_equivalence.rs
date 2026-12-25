@@ -4177,8 +4177,8 @@ fn persisted_delta_sidecars_multi_language_incremental_build_matches_cold_rebuil
     );
     assert_full_build_and_query_parity_with_cold(&root, "delta-sidecar-inc2");
 
-    // 4. inc3: adding a new JS/TS export mutates the global export surface,
-    //    cleanly falling back to full indexing while preserving exact cold parity.
+    // 4. inc3: a new JS/TS export no other file imports is in none of the tables
+    //    another file is resolved from, so it stays on the delta path.
     std::fs::write(
         src.join("filler.ts"),
         "function fillerTsHelper(): number { return 40 + 2; }\n\
@@ -4189,8 +4189,8 @@ fn persisted_delta_sidecars_multi_language_incremental_build_matches_cold_rebuil
     let inc3 = build_json(&root);
     assert_eq!(
         inc3["delta_index_used"].as_bool(),
-        Some(false),
-        "inc3 export surface change must cleanly fall back to full index: {inc3}"
+        Some(true),
+        "a new export under its own name must stay on the delta path: {inc3}"
     );
     assert_full_build_and_query_parity_with_cold(&root, "delta-sidecar-inc3");
 
@@ -5785,4 +5785,100 @@ export function makeApi(): Api {
             ),
         ],
     );
+}
+
+/// An edit to a document, a configuration file or a script applies in place
+/// like an edit to source: only that file is resolved, and the store matches a
+/// cold build. Such a file used to force the whole repository through the
+/// resolver because its language was not on the delta path's list.
+#[test]
+fn an_edit_to_a_document_or_configuration_file_stays_on_the_delta_path() {
+    let root = scratch("delta-data-languages");
+    write_fixture(&root.join("src"), 6);
+    let files: [(&str, &str, &str); 8] = [
+        (
+            "README.md",
+            "# Title\n\nSee [guide](docs/guide.md).\n",
+            "\n## Added\n\n`leaf_1` and [src](src/mod_1.py)\n",
+        ),
+        ("docs/guide.md", "# Guide\n\nText.\n", "\nMore.\n"),
+        ("data/table.json", "{\"alpha\": 1}\n", "\n"),
+        ("deploy.yaml", "name: demo\n", "added: leaf_1\n"),
+        (
+            "settings.toml",
+            "[demo]\nname = \"demo\"\n",
+            "extra = \"leaf_2\"\n",
+        ),
+        (
+            "schema.sql",
+            "CREATE TABLE a (id INTEGER);\n",
+            "-- one table\nCREATE INDEX a_id ON a (id);\n",
+        ),
+        ("site.css", ".a { color: red; }\n", ".b { color: blue; }\n"),
+        (
+            "run.sh",
+            "#!/bin/sh\nstart() { echo hi; }\nstart\n",
+            "stop() { start; }\nstop\n",
+        ),
+    ];
+    for (path, text, _) in &files {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    let cold = build_json(&root);
+    assert_eq!(cold["delta_index_used"].as_bool(), Some(false));
+    for (path, text, added) in &files {
+        std::fs::write(root.join(path), format!("{text}{added}")).unwrap();
+        let out = build_json(&root);
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(true),
+            "{path}: {out}"
+        );
+        assert_eq!(out["files_resolved"].as_u64(), Some(1), "{path}: {out}");
+    }
+    assert_full_build_and_query_parity_with_cold(&root, "delta-data-languages");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A script table makes a manifest an entry point of its subsystem. Adding or
+/// removing one reaches the stored row though the edit is applied in place and
+/// changes no symbol: the wiring the payload keeps does not list that kind.
+#[test]
+fn a_script_table_in_a_manifest_moves_its_entry_point_flag_on_the_delta_path() {
+    let root = scratch("delta-entry-point");
+    write_fixture(&root.join("src"), 3);
+    let plain = "[project]\nname = \"demo\"\nversion = \"1.0\"\n";
+    let scripted = format!("{plain}\n[project.scripts]\ndemo = \"src.hub:hub\"\n");
+    let manifest = root.join("pyproject.toml");
+    let entry_points = |root: &std::path::Path| -> Vec<String> {
+        let conn = rusqlite::Connection::open(db_path(root)).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.path FROM generation_file_subsystems s
+                   JOIN paths p ON p.id = s.file_id
+                  WHERE s.is_entry_point = 1
+                    AND s.generation_id = (SELECT MAX(id) FROM generations)
+                  ORDER BY p.path",
+            )
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    };
+    std::fs::write(&manifest, plain).unwrap();
+    build_json(&root);
+    let without = entry_points(&root);
+    for (text, listed) in [(scripted.as_str(), true), (plain, false)] {
+        std::fs::write(&manifest, text).unwrap();
+        let out = build_json(&root);
+        assert_eq!(out["delta_index_used"].as_bool(), Some(true), "{out}");
+        let now = entry_points(&root);
+        assert_eq!(now.contains(&"pyproject.toml".to_string()), listed);
+        if !listed {
+            assert_eq!(now, without);
+        }
+        assert_full_build_and_query_parity_with_cold(&root, "delta-entry-point");
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
