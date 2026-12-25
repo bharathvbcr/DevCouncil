@@ -312,6 +312,40 @@ fn a_return_type_is_published_to_object_shapes_alone() {
     );
 }
 
+/// `export * from` publishes every name of the file it names and of no other,
+/// so a barrel somewhere in the corpus does not decide for the rest.
+#[test]
+fn a_star_re_export_speaks_for_its_own_target() {
+    edits_equal_a_cold_index(
+        &[
+            ("barrel.ts", "export * from './a';\n"),
+            ("a.ts", "export function one() { return 1; }\n"),
+            ("b.ts", "export function two() { return 2; }\n"),
+            (
+                "use.ts",
+                "import { one, late } from './barrel';\nimport { two } from './b';\nexport function u() { return one() + two() + late(); }\n",
+            ),
+        ],
+        &[
+            delta(
+                "a file no barrel names exports another function",
+                "b.ts",
+                "export function two() { return 2; }\nexport function three() { return 3; }\n",
+            ),
+            full(
+                "an export takes the name of an import",
+                "b.ts",
+                "import { one } from './a';\nexport function two() { return one(); }\nexport { one };\n",
+            ),
+            full(
+                "the barrel's target exports another function",
+                "a.ts",
+                "export function one() { return 1; }\nexport function late() { return 3; }\n",
+            ),
+        ],
+    );
+}
+
 /// What a glob inside a block provides is held under where the glob is written,
 /// so an edit above it in the same file moves the entry.
 #[test]

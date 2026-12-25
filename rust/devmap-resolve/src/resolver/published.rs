@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use devmap_extract::model::{CallIndex, Extraction, ReferenceKind, SymbolKind};
+use devmap_extract::model::{CallIndex, ExtractedExport, Extraction, ReferenceKind, SymbolKind};
 
 use super::deps::{self, Fingerprint};
 use super::{LangFamily, ResolvedImportTarget, Resolver, STAR_IMPORT};
@@ -299,7 +299,11 @@ impl Resolver {
             }
         }
 
-        for export in &ext.exports {
+        // One published under its own name is read by whoever imports it alone.
+        let renamed = |export: &&ExtractedExport| {
+            export.local_name.as_deref() != Some(export.exported_name.as_str())
+        };
+        for export in ext.exports.iter().filter(renamed) {
             pending.extend(export.local_name.clone());
             pending.insert(export.exported_name.clone());
         }

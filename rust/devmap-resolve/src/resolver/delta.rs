@@ -79,8 +79,18 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
     if family == LangFamily::JsTs {
         Resolver::is_js_module(ext).hash(&mut h);
     }
-    ext.exports.len().hash(&mut h);
-    for export in &ext.exports {
+    //
+    //    A symbol published under its own name is left out: it is in no such
+    //    table. Whoever imports it is found by name
+    //    ([`Resolver::published_names_moved`]), and one that republishes an
+    //    import is hashed with that import below. Rust keeps them, because a
+    //    crate's exported names are in `rust_crate_macros`.
+    let feeds_a_table = |export: &&devmap_extract::model::ExtractedExport| {
+        family == LangFamily::Rust
+            || export.module_specifier.is_some()
+            || export.local_name.as_deref() != Some(export.exported_name.as_str())
+    };
+    for export in ext.exports.iter().filter(feeds_a_table) {
         export.exported_name.fingerprint(&mut h);
         export.local_name.fingerprint(&mut h);
         export.module_specifier.fingerprint(&mut h);
@@ -669,7 +679,9 @@ impl Resolver {
         }
     }
 
-    /// Check whether `file_path` is a target of any glob re-export in the corpus.
+    /// Check whether `file_path` is a target of any Rust glob re-export in the
+    /// corpus. A JS/TS `export * from` asks for every name of its target, which
+    /// [`Self::published_names_moved`] compares.
     fn is_glob_reexport_target(&self, file_path: &str) -> bool {
         if self
             .rust_module_globs
@@ -687,10 +699,7 @@ impl Resolver {
         {
             return true;
         }
-        // Conservative check for JS/TS `export * from ...`: if any barrel file
-        // has `star_export_files` and this is a JS/TS file, changing its
-        // exported names could alter `reexport_chains`.
-        !self.star_export_files.as_untracked().is_empty()
+        false
     }
 
     /// Apply a file-scoped delta update to this already-indexed [`Resolver`].
