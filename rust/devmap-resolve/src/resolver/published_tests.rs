@@ -311,3 +311,41 @@ fn a_return_type_is_published_to_object_shapes_alone() {
         &[full("the type a shape was missing", "other.ts", "export const nothing = 1;\ninterface Api { load(): void }\n")],
     );
 }
+
+/// What a glob inside a block provides is held under where the glob is written,
+/// so an edit above it in the same file moves the entry.
+#[test]
+fn a_rust_block_glob_moves_with_its_file() {
+    edits_equal_a_cold_index(
+        &[
+            ("src/lib.rs", "mod kinds;\nmod user;\n"),
+            ("src/kinds.rs", "pub enum Kind { A }\npub fn make() {}\n"),
+            (
+                "src/user.rs",
+                "pub fn one() {\n    use crate::kinds::*;\n    make();\n}\npub fn make() {}\n",
+            ),
+        ],
+        &[
+            delta(
+                "a comment above the glob",
+                "src/user.rs",
+                "// a longer first line\npub fn one() {\n    use crate::kinds::*;\n    make();\n}\npub fn make() {}\n",
+            ),
+            full(
+                "the glob moves out of the block",
+                "src/user.rs",
+                "// a longer first line\nuse crate::kinds::*;\npub fn one() {\n    make();\n}\npub fn make() {}\n",
+            ),
+            full(
+                "and back",
+                "src/user.rs",
+                "// a longer first line\npub fn one() {\n    use crate::kinds::*;\n    make();\n}\npub fn make() {}\n",
+            ),
+            delta(
+                "a comment below it",
+                "src/user.rs",
+                "// a longer first line\npub fn one() {\n    use crate::kinds::*;\n    make();\n}\npub fn make() {}\n// end\n",
+            ),
+        ],
+    );
+}

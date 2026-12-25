@@ -123,9 +123,21 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
         // `rust_aliased_names`, `rust_module_graph` (`mod` decls),
         // `rust_scope_globs`, `rust_scope_named`, `rust_glob_names`,
         // `rust_crate_macros` (`use` / `extern crate` / globs).
+        // Which of them stand in the file's own module, and which globs in a
+        // block of it, decides the tables an import feeds.
+        let scope = super::rust_site_scope::RustFileScope::build(ext);
         for imp in &ext.imports {
+            let at = imp.span.start_byte;
+            scope.is_root_scope_at(at).hash(&mut h);
             let is_mod_decl = rust_mod_declaration_name(&imp.raw_import).is_some();
             let is_glob = imp.alias.as_deref() == Some(".") && !is_mod_decl;
+            if is_glob {
+                (
+                    scope.is_root_block_glob(at),
+                    scope.has_cross_file_glob_at(at),
+                )
+                    .hash(&mut h);
+            }
             let is_pub = imp.raw_import.trim_start().starts_with("pub");
             let is_alias = imp.alias.is_some()
                 || imp
@@ -869,6 +881,29 @@ impl Resolver {
         // small (shader entry points): every name in it is noted.
         for k in self.entry_names.as_untracked().keys() {
             self.entry_names.note_fingerprint(k, &mut before);
+        }
+
+        // What a block glob provides is held under the position of its `use`. The
+        // surface hash has the file's imports in order, so the nth is the nth.
+        let mut t_rust_glob_names: BTreeSet<(String, usize)> = BTreeSet::new();
+        for (prior, next) in prior_exts.iter().zip(changed) {
+            let mut moved = Vec::new();
+            for (was, is) in prior.imports.iter().zip(&next.imports) {
+                let (was, is) = (was.span.start_byte, is.span.start_byte);
+                let key = (next.file_path.clone(), was);
+                if was != is && self.rust_glob_names.as_untracked().contains_key(&key) {
+                    moved.push((key, (next.file_path.clone(), is)));
+                }
+            }
+            for key in moved.iter().flat_map(|(was, is)| [was, is]) {
+                self.rust_glob_names.note_fingerprint(key, &mut before);
+                t_rust_glob_names.insert(key.clone());
+            }
+            let held: Vec<_> = moved
+                .into_iter()
+                .filter_map(|(was, is)| Some((is, self.rust_glob_names.remove(&was)?)))
+                .collect();
+            self.rust_glob_names.extend(held);
         }
 
         // Build Pass2Universe once before mutating per-file entries (file path
@@ -1727,6 +1762,13 @@ impl Resolver {
         refresh_map_keys(
             &self.module_value_factories,
             &t_module_value_factories,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &self.rust_glob_names,
+            &t_rust_glob_names,
             &before,
             fps,
             &mut mutated,
