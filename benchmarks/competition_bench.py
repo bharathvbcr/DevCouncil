@@ -616,8 +616,9 @@ def search_projection(
                 rows.add((item["file"], item["symbol"]))
             return rows, bool(value.get("truncated"))
     if tool == "semgrep" and isinstance(value, dict) and isinstance(value.get("results"), list) and isinstance(value.get("errors"), list):
-        if value["errors"]:
-            raise BenchError(f"Semgrep reported errors: {value['errors']}")
+        errors = [e for e in value["errors"] if not (isinstance(e, dict) and e.get("level") == "warn")]
+        if errors:
+            raise BenchError(f"Semgrep reported errors: {errors}")
         rows = set()
         for item in value["results"]:
             if not isinstance(item, dict) or not isinstance(item.get("path"), str):

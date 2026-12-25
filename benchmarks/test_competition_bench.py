@@ -1220,6 +1220,12 @@ class NewPeerProjectionTests(unittest.TestCase):
             search_projection("semgrep", {"results": [{"path": "a.py", "extra": {"metavars": {"$NAME": {"abstract_content": "fn"}}}}], "errors": []}),
             ({("a.py", "fn")}, False),
         )
+        found = {"path": "a.ts", "extra": {"message": "function fn(...) { ... }"}}
+        # A file it could only partly parse is a warning beside a real answer; a bad pattern is not.
+        warning = {"level": "warn", "type": ["PartialParsing", []]}
+        self.assertEqual(search_projection("semgrep", {"results": [found], "errors": [warning]}), ({("a.ts", "fn")}, False))
+        with self.assertRaisesRegex(BenchError, "Semgrep reported errors"):
+            search_projection("semgrep", {"results": [], "errors": [{"level": "error", "type": "Rule parse error"}]})
 
 
 class ScipPinnedDigestTests(unittest.TestCase):

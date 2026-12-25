@@ -2,8 +2,8 @@
 """Interleaved min-of-N stage timings for every peer that runs locally.
 
 Each repetition gives every tool one whole cycle on its own fresh clone and
-private state: cold index, unchanged refresh, one-file edit, restore, symbol
-search, callers, and warm MCP search. Tool order rotates between repetitions
+private state: cold index, symbol search, callers, warm MCP search, unchanged
+refresh, one-file edit, and restore. Tool order rotates between repetitions
 and alternate repetitions run it backwards, so drift does not favour one tool.
 
 A sample counts only when its answer is right: a search must return the
@@ -318,14 +318,16 @@ def run_cycle(recorder: Recorder, out: Path, repo: dict, tool: str, spec: dict, 
         cold["peak_rss_mib"] = round(rss.peak_kib / 1024, 1)
         cold["store_mib"] = round((measure_directory_bytes(state) - before) / 2**20, 2)
         if cold["verified"] or cold.get("not_applicable"):
+            answers = tool != "aider"  # A ranked, truncated map: it answers no symbol query.
+            if answers:
+                # Before the refresh: some tools re-analyse in the background after one.
+                cycle.checked("query_search", cycle.search)
+                cycle.checked("callers", cycle.callers)
+                cycle.checked("mcp_search", cycle.mcp_search)
             if tool not in FULL_REBUILD:
                 cycle.index("refresh")
-            if tool == "aider":
-                return cycle.samples  # A ranked, truncated map: it answers no symbol query.
-            cycle.checked("query_search", cycle.search)
-            cycle.checked("callers", cycle.callers)
-            cycle.checked("mcp_search", cycle.mcp_search)
-            cycle.checked("edit", cycle.edit)
+            if answers:
+                cycle.checked("edit", cycle.edit)
     finally:
         adapter.stop(recorder, env, cycle.label)
         rss.reap()

@@ -146,6 +146,8 @@ class FabricatedFlagRejectionTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--lang") + 1], lang)
             pat = cmd[cmd.index("--pattern") + 1]
             self.assertTrue(pat.startswith(expected_prefix), (lang, pat))
+            # `func target(...) ...` is a syntax error to Semgrep, and the Rust form matches nothing.
+            self.assertTrue(pat.endswith(": ..." if lang == "python" else "{ ... }"), (lang, pat))
 
             blast_cmd = plugin.blast_pattern_command(ctx, "target").argv
             rule = json.loads(Path(blast_cmd[blast_cmd.index("--config") + 1]).read_text())["rules"][0]

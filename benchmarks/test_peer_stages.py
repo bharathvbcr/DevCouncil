@@ -79,6 +79,14 @@ class PeerStagesTests(unittest.TestCase):
             self.assertIn("query_search", stages)
             self.assertIn("edit", (out / "REPORT.md").read_text().split("## Unverified cells")[1])
 
+    def test_queries_run_before_the_refresh(self) -> None:
+        # Gortex re-analyses in the background after a refresh, and its next caller query waits for that.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = _run(Path(tmp), stale=False)
+            stages = [row["stage"] for row in json.loads((out / "samples.json").read_text()) if row["rep"] == 0]
+            self.assertLess(stages.index("query_search"), stages.index("refresh"))
+            self.assertLess(stages.index("refresh"), stages.index("edit"))
+
     def _cycle(self, tool: str = "devmap") -> ps.Cycle:
         adapter = mock.Mock(tool=tool)
         adapter.has_custom_callers_pipeline.return_value = False

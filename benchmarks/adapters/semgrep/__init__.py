@@ -38,9 +38,9 @@ def _semgrep_def_pattern(lang: str, symbol: str) -> str:
     if lang == "python":
         return f"def {symbol}(...): ..."
     if lang == "go":
-        return f"func {symbol}(...) ..."
+        return f"func {symbol}(...) {{ ... }}"
     if lang == "rust":
-        return f"fn {symbol}(...) ..."
+        return f"fn {symbol}(...) {{ ... }}"
     if lang in ("typescript", "javascript"):
         return f"function {symbol}(...) {{ ... }}"
     if lang == "ruby":
