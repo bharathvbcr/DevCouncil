@@ -926,6 +926,8 @@ CLI's JSON row for row:
   `devmap_impact`, `devmap_trace`, `devmap_explore`, `devmap_dependencies` and
   `devmap_neighbors` list fewer edges for the same `budget` than the CLI does.
   Every list keeps its first row, and `hidden` and `truncated` count the rest.
+  `devmap_trace` with `to` is the exception: its path is whole or, under a budget
+  too small for it, absent with `truncated` set. `tokens_used` says what it cost.
 - `devmap_blast` lists the 50 nearest `files` and `tests`, fewer under a small
   `budget`; `files_total` and `tests_total` count them all. A revision git cannot
   resolve is an error, not an empty report.

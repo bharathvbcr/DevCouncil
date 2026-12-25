@@ -13,6 +13,9 @@ use serde_json::{json, Value};
 /// Files that call the hub, each with a test file that calls it.
 const CALLERS: usize = 80;
 
+/// Hops of the call chain in `chain.py`, which reaches nothing else.
+const HOPS: usize = 29;
+
 struct TempDir(PathBuf);
 
 impl Drop for TempDir {
@@ -74,6 +77,14 @@ fn fixture(tag: &str, broken: bool) -> Fixture {
             ),
         ));
     }
+    let mut chain = format!("def step_function_{HOPS:02}(x):\n    return x\n");
+    for i in 0..HOPS {
+        let next = i + 1;
+        chain.push_str(&format!(
+            "\n\ndef step_function_{i:02}(x):\n    return step_function_{next:02}(x)\n"
+        ));
+    }
+    sources.push(("chain.py".into(), chain));
     if broken {
         sources.push((
             "broken.py".into(),
@@ -434,6 +445,51 @@ async fn a_walk_that_stopped_where_it_was_told_to_says_so() {
     let told = asked["walk_incomplete"].as_str().expect("still flagged");
     assert!(told.contains("direct edges only (`depth` 1)"), "{told}");
     assert_eq!(mentions(&asked, "did not complete"), 0, "{asked}");
+}
+
+/// Half a path answers a question nobody asked, so a path between two symbols
+/// is whole or absent, whatever its rows cost.
+#[tokio::test]
+async fn a_path_between_two_symbols_is_whole_or_absent() {
+    let fixture = fixture("path", false);
+    let trace = |to: usize, budget: usize| {
+        let arguments = json!({
+            "from": "chain.py::step_function_00",
+            "to": format!("chain.py::step_function_{to:02}"),
+            "depth": 40,
+            "budget": budget,
+        });
+        fixture.answer("devmap_trace", arguments)
+    };
+    for (to, budget) in [(HOPS, 2000), (6, 500), (6, 150)] {
+        let path = trace(to, budget).await;
+        let rows = path["items"].as_array().unwrap();
+        assert_eq!(rows.len(), to, "budget {budget}: {path}");
+        assert_eq!(
+            rows[to - 1]["target_symbol"],
+            json!(format!("chain.py::step_function_{to:02}"))
+        );
+        assert_eq!(path["truncated"], json!(false), "{path}");
+        assert_eq!(path["shown"], json!(to), "{path}");
+        assert!(rows.iter().all(|row| row["source_line"].is_u64()), "{path}");
+        // What it cost is still told, though nothing was cut to meet it.
+        let spent = path["tokens_used"].as_u64().unwrap() as usize;
+        assert!(spent * 4 >= path["items"].to_string().len() - 2, "{path}");
+    }
+    let refused = trace(HOPS, 500).await;
+    assert_eq!(len(&refused["items"]), 0, "{refused}");
+    assert_eq!(refused["truncated"], json!(true));
+    assert_eq!(refused["hidden"], json!(HOPS));
+
+    // Without `to` the answer is a ranked list, and is cut like one.
+    let walk = fixture
+        .answer(
+            "devmap_trace",
+            json!({"from": "chain.py::step_function_00", "depth": 40, "budget": 500}),
+        )
+        .await;
+    assert_eq!(walk["truncated"], json!(true), "{walk}");
+    assert!((1..HOPS).contains(&len(&walk["items"])), "{walk}");
 }
 
 /// A gate decides from these lists, so the server it starts sends what the

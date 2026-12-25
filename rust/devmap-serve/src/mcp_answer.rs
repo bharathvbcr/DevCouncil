@@ -38,6 +38,8 @@ pub(crate) enum AnswerShape {
     Edges { budget: u32 },
     /// Edge rows where `budget` buys each list separately (`neighbors`).
     EdgesPerList { budget: u32 },
+    /// One path between two symbols: every edge the engine returned, or none.
+    Path,
     /// A diff's blast radius under an optional caller budget.
     Blast { budget: Option<u32> },
     /// An evidence pack.
@@ -57,6 +59,7 @@ impl AnswerShape {
     /// after the roll-ups are trimmed.
     pub(crate) fn of(command: &mut IpcCommand) -> Self {
         match command {
+            IpcCommand::Trace { to: Some(_), .. } => Self::Path,
             IpcCommand::Impact { budget, .. }
             | IpcCommand::Trace { budget, .. }
             | IpcCommand::Deps { budget, .. }
@@ -92,6 +95,15 @@ pub(crate) fn shape(
         AnswerShape::EdgesPerList { budget } => {
             for pointer in edge_lists(value) {
                 cut_edge_list(value, &pointer, budget_bytes(budget));
+            }
+            add_lines(value, store, stacked, cancel)?;
+        }
+        // The engine already withholds a path its own charge finds too dear, and
+        // a prefix of one ends at a symbol nobody asked about. So no edge is cut
+        // here, and `tokens_used` says what the path really costs.
+        AnswerShape::Path => {
+            for pointer in edge_lists(value) {
+                keep_rows(value, &pointer, usize::MAX);
             }
             add_lines(value, store, stacked, cancel)?;
         }
