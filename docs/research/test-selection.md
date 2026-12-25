@@ -148,6 +148,11 @@ because no fix changes them.
 - `just` fails two tests in every clean run in this container. They are ignored
   under the protocol's "never failed in three clean runs" rule.
 
+- A mutant that allocated without end in `just` exhausted this machine's memory.
+  Each test process now has a data limit (1 GiB for Rust, 4 GiB for Python, Go
+  and TypeScript), so such a fault fails its own test. Clean runs pass unchanged
+  under the limits; the `just` mutants run before the limit were redone.
+
 *Selectors*
 
 - Revert locations used the old commit's line numbers. They are now computed

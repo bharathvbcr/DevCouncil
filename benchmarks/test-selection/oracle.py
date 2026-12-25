@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import re
+import resource
 import shutil
 import signal
 import subprocess
@@ -36,11 +37,14 @@ def corpus():
     return {r["name"]: r for r in json.loads((HERE / "corpus.json").read_text())["repositories"]}
 
 
-def sh(argv, cwd, timeout=TIMEOUT, env=None):
+def sh(argv, cwd, timeout=TIMEOUT, env=None, memory=None):
+    """memory: data-segment limit in GiB for each process, so a fault that
+    allocates without end fails its own test instead of exhausting the machine."""
     e = dict(os.environ, GOPROXY="off", GOFLAGS="-mod=mod", CARGO_NET_OFFLINE="true", CARGO_BUILD_JOBS="2",
              CARGO_TERM_COLOR="never", CI="1", GIT_TERMINAL_PROMPT="0", GOMAXPROCS="2", **(env or {}))
     p = subprocess.Popen(argv, cwd=cwd, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                         errors="replace", start_new_session=True)
+                         errors="replace", start_new_session=True,
+                         preexec_fn=memory and (lambda: resource.setrlimit(resource.RLIMIT_DATA, (memory << 30, memory << 30))))
     try:
         out, _ = p.communicate(timeout=timeout)
         return p.returncode, out, False
@@ -73,7 +77,7 @@ def run_python(root, repo, only):
     rc, out, late = sh([str(py), "-m", "pytest", "-q", "-p", "no:cacheprovider", "--timeout", "20",
                         "--continue-on-collection-errors", "-o",
                         "junit_family=xunit1", f"--junitxml={xml}", *(only or [])], root,
-                       env={"PYTHONPATH": str(root / "src"), "PYTHONDONTWRITEBYTECODE": "1"})
+                       env={"PYTHONPATH": str(root / "src"), "PYTHONDONTWRITEBYTECODE": "1"}, memory=4)
     if late or not xml.exists():
         r = Result("timeout" if late else "crash")
         r.note = out[-400:]
@@ -101,7 +105,7 @@ def run_go(root, repo, only, pattern=None):
     module = re.search(r"^module (\S+)", (root / "go.mod").read_text(), re.M).group(1)
     pk = sorted({"./" + os.path.dirname(f) for f in only}) if only else ["./..."]
     rc, out, late = sh(["go", "test", "-count=1", "-vet=off", "-timeout", "120s", "-json",
-                        *(["-run", pattern] if pattern else []), *pk], root)
+                        *(["-run", pattern] if pattern else []), *pk], root, memory=4)
     if late:
         return Result("timeout")
     index, r = go_index(root), Result("ok")
@@ -164,7 +168,7 @@ def run_rust(root, repo, only):
             m = json.loads(line)
             if m.get("executable") and m.get("profile", {}).get("test"):
                 source[os.path.basename(m["executable"])] = os.path.relpath(m["target"]["src_path"], root)
-    rc, out, late = sh(["cargo", "test", *kinds, "--no-fail-fast"], root)
+    rc, out, late = sh(["cargo", "test", *kinds, "--no-fail-fast"], root, memory=1)
     if late:
         return Result("timeout")
     r, target = Result("ok"), None
@@ -185,7 +189,7 @@ def run_ts(root, repo, only):
     js = root / ".rts-vitest.json"
     js.unlink(missing_ok=True)
     rc, out, late = sh([*repo["runner"], "--maxWorkers=2", "--typecheck.enabled=false", "--testTimeout=10000", "--reporter=json",
-                        f"--outputFile={js}", *(only or [])], root)
+                        f"--outputFile={js}", *(only or [])], root, memory=4)
     if late or not js.exists():
         r = Result("timeout" if late else "crash")
         r.note = out[-400:]
