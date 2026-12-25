@@ -225,6 +225,30 @@ describe("check:workflows", () => {
         assert.equal(flags(release, guard(...lines)), false, lines.join("; "));
       }
     });
+
+    it("is checked first by release.yml and by npm-publish.yml, which starts on the same tag", () => {
+      const workflow = (name) => readFileSync(fileURLToPath(new URL(`../.github/workflows/${name}`, import.meta.url)), "utf8");
+      const step = (yaml, jobName) => {
+        const block = yaml.slice(yaml.indexOf(`\n  ${jobName}:\n`));
+        const first = block.slice(block.indexOf("    steps:\n"));
+        return first.slice(first.indexOf("- name:"), first.indexOf("- name: ", first.indexOf("- name:") + 1)).split("- uses:")[0];
+      };
+      const early = step(workflow("release.yml"), "identity");
+      const npm = step(workflow("npm-publish.yml"), "publish");
+      assert.match(early, /if: \$\{\{ github\.event_name != 'pull_request' \}\}/, "a tag push and a dry run both check it");
+      assert.doesNotMatch(npm, /\bif: /);
+      for (const text of [early, npm]) {
+        assert.match(text, /SIGNING_KEY_IS_SET: \$\{\{ secrets\.WAYLODE_RELEASE_MANIFEST_SIGNING_KEY != '' \}\}/);
+        // Presence only: the value itself never reaches the step.
+        assert.doesNotMatch(text, /secrets\.\w+ \}\}/);
+        const [body] = runBodies(text);
+        const run = (value) => spawnSync("bash", ["-e", "-c", body], { encoding: "utf8", env: { ...process.env, SIGNING_KEY_IS_SET: value } });
+        assert.equal(run("true").status, 0);
+        assert.equal(run("false").status, 1);
+        assert.match(run("false").stdout, /WAYLODE_RELEASE_MANIFEST_SIGNING_KEY secret is not set/);
+        assert.equal(run("").status, 1, "an unknown state is not a pass");
+      }
+    });
   });
 
   describe("feature-off compile jobs", () => {
