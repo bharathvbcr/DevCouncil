@@ -7,12 +7,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 // ctxGitHub refuses calls made on a finished context, as the HTTP client does.
@@ -59,42 +61,58 @@ func (deadlineSuiteRunner) RunSuite(ctx context.Context, _ RunRequest) (SuiteRes
 
 const echoDCRedactEnv = "DEVCOUNCIL_TEST_ECHO_DCREDACT"
 
-// writeEchoDCRedact writes a dcredact stand-in, this test binary re-run as
-// TestEchoDCRedactHelper, that answers the redact protocol with its input.
+// TestMain is the stand-in writeEchoDCRedact makes, when it is started as one.
+func TestMain(m *testing.M) {
+	if os.Getenv(echoDCRedactEnv) != "" || filepath.Base(os.Args[0]) == "dcredact.exe" {
+		os.Exit(echoDCRedact())
+	}
+	os.Exit(m.Run())
+}
+
+// writeEchoDCRedact writes a dcredact stand-in, this test binary started again,
+// that answers the redact protocol with its input.
 func writeEchoDCRedact(t *testing.T) string {
 	t.Helper()
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	bin := filepath.Join(t.TempDir(), "dcredact")
-	// A race-built binary sleeps for a second at exit unless told not to, and
-	// one job scrubs enough strings for that to outlast waitIdle.
-	script := fmt.Sprintf("#!/bin/sh\nGORACE=\"$GORACE atexit_sleep_ms=0\" %s=1 exec '%s' -test.run='^TestEchoDCRedactHelper$'\n", echoDCRedactEnv, self)
-	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+	bin := filepath.Join(t.TempDir(), testsupport.ExecutableName("dcredact"))
+	var program []byte
+	if runtime.GOOS == "windows" {
+		// It starts no script, so the stand-in is a copy that goes by its name.
+		if program, err = os.ReadFile(self); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		// A race-built binary sleeps for a second at exit unless told not to, and
+		// one job scrubs enough strings for that to outlast waitIdle.
+		program = fmt.Appendf(nil, "#!/bin/sh\nGORACE=\"$GORACE atexit_sleep_ms=0\" %s=1 exec '%s'\n", echoDCRedactEnv, self)
+	}
+	if err := os.WriteFile(bin, program, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return bin
 }
 
-// TestEchoDCRedactHelper is the body of writeEchoDCRedact's stand-in, not a test.
-func TestEchoDCRedactHelper(t *testing.T) {
-	if os.Getenv(echoDCRedactEnv) == "" {
-		return
-	}
+// echoDCRedact is the stand-in's program. It returns the exit code.
+func echoDCRedact() int {
 	var req struct {
 		Text string `json:"text"`
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&req); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		return 1
 	}
 	schema := redact.SchemaVersion
-	_ = json.NewEncoder(os.Stdout).Encode(redact.Result{
+	if err := json.NewEncoder(os.Stdout).Encode(redact.Result{
 		OK: true, ID: redact.ComponentID, Component: redact.Identity, SchemaVersion: &schema,
 		RedactionRan: true, Text: req.Text, InputBytes: len(req.Text), OutputBytes: len(req.Text),
-	})
-	os.Exit(0)
+	}); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
 }
 
 // TestJobTimeoutStillPublishesFinalCheckRuns covers a gate that consumes the

@@ -15,11 +15,13 @@ pub mod index_state;
 // never touches them.
 #[cfg(feature = "parse")]
 pub mod extract_cache;
+pub mod full_text;
 pub(crate) mod payload_codec;
 #[cfg(feature = "parse")]
 pub mod payload_stage;
 #[cfg(feature = "parse")]
 pub mod reuse_cache;
+pub(crate) mod route_site_rows;
 pub mod schema;
 pub mod scoped_attribution;
 pub mod seed;

@@ -1240,10 +1240,10 @@ impl Store {
         self.prune_generations(keep_generations, pinned_head_shas, false)
     }
 
-    /// [`Self::prune_generations_keeping`]; `thorough` also takes out what a
-    /// prune leaves for later because nothing reads it: dictionary texts below
-    /// the sweep's threshold, and the words of deleted rows in every full-text
-    /// index. It does so when there is no generation to delete, too.
+    /// [`Self::prune_generations_keeping`]; `thorough` also takes out the
+    /// dictionary texts that a prune leaves for later because nothing reads
+    /// them, when there is no generation to delete, too. The full-text indexes
+    /// are left to its caller, who makes them anew.
     pub(super) fn prune_generations(
         &self,
         keep_generations: usize,
@@ -1553,15 +1553,12 @@ impl Store {
         // prune that deleted nothing from the index. A one-file edit retires one
         // payload's rows, and the rows it adds are a small new segment the
         // index merges on its own schedule.
-        if fts_rows_removed > 0 || thorough {
+        //
+        // After a thorough prune the indexes are made anew: a merge can keep the
+        // words, see `full_text.rs`.
+        if fts_rows_removed > 0 && !thorough {
             tx.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('optimize')", [])?;
             tx.execute("INSERT INTO ask_fts(ask_fts) VALUES('optimize')", [])?;
-        }
-        if thorough {
-            tx.execute(
-                "INSERT INTO ask_body_fts(ask_body_fts) VALUES('optimize')",
-                [],
-            )?;
         }
 
         tx.commit()?;

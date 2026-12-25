@@ -48,6 +48,10 @@ export function f(p = "@jsdefault@") {
   document.querySelector("#@jsselector@").focus();
   el.addEventListener("@jsevent@", go); throw new Error("@jserror@");
 }
+export async function g() {
+  const answer = await fetch("/api/y", { method: "@jsverb@" });
+  return answer["@jskey@"];
+}
 app.get("/x", auth("@jsmiddle@"), f);
 register(connect("@jsobject@").create({ run() { f(); } }));
 "##,
@@ -335,6 +339,9 @@ fn look_into_store(path: &Path, look: &mut impl FnMut(&str, &[u8])) {
         }
     }
     for index in tables.iter().filter(|table| table.ends_with("_fts")) {
+        for word in devmap_store::full_text::words_of_deleted_rows(&conn, index).unwrap() {
+            look(&format!("{index}, a word of a deleted row"), &word);
+        }
         conn.execute_batch(&format!(
             "CREATE VIRTUAL TABLE temp.terms USING fts5vocab(main, {index}, row)"
         ))
@@ -444,13 +451,19 @@ fn a_build_on_an_unpacked_store_finds_what_a_fresh_one_does() {
     let _ = fs::remove_dir_all(&copies);
 }
 
-/// Make the store look like one an earlier extractor wrote.
+/// Make the store look like one an earlier extractor wrote, before there was a
+/// mark for a clean one.
 fn age(root: &Path) {
-    age_to(root, 148);
+    age_to(root, 148, 0);
 }
 
-/// [`age`] to an extractor of choice. One that knew the mark left its own.
-fn age_to(root: &Path, extractor: i32) {
+fn current_extractor() -> i32 {
+    let version = devmap_extract::cache::EXTRACTION_SCHEMA_VERSION;
+    version.parse().unwrap()
+}
+
+/// [`age`] to an extractor of choice, and the mark its clean-up left.
+fn age_to(root: &Path, extractor: i32, mark: i32) {
     let conn = Connection::open(store_of(root)).unwrap();
     let aged = conn
         .execute(
@@ -461,7 +474,6 @@ fn age_to(root: &Path, extractor: i32) {
         )
         .unwrap();
     assert!(aged > 0);
-    let mark = if extractor < 155 { 0 } else { extractor };
     conn.pragma_update(None, "application_id", mark).unwrap();
 }
 
@@ -530,15 +542,28 @@ fn a_packed_store_holds_no_literal() {
 #[test]
 fn the_first_build_after_an_earlier_extractor_leaves_nothing_it_stored() {
     // 155 was handed out twice: main's withheld less than the one that marked
-    // its stores.
-    for extractor in [148, 155] {
-        leaves_nothing_of(extractor);
+    // its stores. A mark is the bare number of the extractor, or that and the
+    // number of the clean-up. A store of the current extractor can bear the
+    // mark of an earlier clean-up, but not one that vouches for it.
+    let current = current_extractor();
+    let stores = BTreeSet::from([
+        (148, 0),
+        (155, 0),
+        (155, 155),
+        (156, 156),
+        (156, 15601),
+        (current, current),
+    ]);
+    for (extractor, mark) in stores {
+        if mark <= current * 100 {
+            leaves_nothing_of(extractor, mark);
+        }
     }
 }
 
-fn leaves_nothing_of(extractor: i32) {
+fn leaves_nothing_of(extractor: i32, mark: i32) {
     let (root, words) = project("aged");
-    age_to(&root, extractor);
+    age_to(&root, extractor, mark);
     // Two caches of what a resolver read, as a build with a language server
     // leaves them.
     let state = root.join(".devmap");
@@ -568,8 +593,8 @@ fn leaves_nothing_of(extractor: i32) {
     fs::write(root.join("left.py"), "def left():\n    return 1\n").unwrap();
     succeed(&root, &["build", "--manifest"]);
     let after = found(&root.join(".devmap"), &words);
-    assert!(after.is_empty(), "the store still holds {after:#?}");
-    assert_eq!(pending_before, true);
+    assert!(after.is_empty(), "from {extractor}/{mark}: {after:#?}");
+    assert_eq!(pending_before, true, "from {extractor}/{mark}");
     assert_eq!(older_text_pending(&root), false);
     assert!(succeed(&root, &["search", "left", "--json"]).contains("left.py"));
     let _ = fs::remove_dir_all(&root);
@@ -941,6 +966,86 @@ fn an_import_in_a_secret_file_is_stored_without_its_arguments() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// The rows of `path`'s client calls, as one text each.
+fn calls_of(root: &Path, path: &str) -> Vec<String> {
+    let conn = Connection::open(store_of(root)).unwrap();
+    let mut rows = conn
+        .prepare(
+            "SELECT s.url || ' ' || s.verb || ' ' || s.response_var || ' ' || s.keys_json
+               FROM payload_route_sites s
+               JOIN file_payloads f USING (payload_id) JOIN paths p ON p.id = f.file_id
+              WHERE p.path = ?1 ORDER BY s.payload_id, s.ord_in_file",
+        )
+        .unwrap();
+    let rows = rows.query_map([path], |row| row.get(0)).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+/// Of a client call in a secret file only the place and the verb are stored: in
+/// a new store, and by the first build on one that says more.
+#[test]
+fn a_call_in_a_secret_file_is_stored_without_its_texts() {
+    const CALLS: &str = r#"export async function f() {
+  const reply = await fetch("/api/@url@", { method: "@verb@" });
+  use(reply["@quoted@"], reply['@single@'], reply.dotted);
+  const { first, second: renamed } = await reply.json();
+  return "const reply = fetch, const { @part@, b } = await";
+}
+export const g = (u) => fetch(u);
+"#;
+    let root = scratch("secret-calls");
+    let (text, mut words) = filled(CALLS);
+    fs::write(root.join(".gitignore"), ".devmap/\n").unwrap();
+    for dir in ["secrets", "src"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("client.js"), &text).unwrap();
+    }
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "x"]);
+    succeed(&root, &["build", "--manifest"]);
+    let ordinary = calls_of(&root, "src/client.js").join("\n").to_lowercase();
+    for word in words.iter().map(String::as_str).chain(["dotted", "first"]) {
+        assert!(ordinary.contains(word), "premise, {word}: {ordinary}");
+    }
+    let withheld = format!("{} ANY  []", devmap_extract::secret::WITHHELD_LITERAL_VALUE);
+    assert_eq!(
+        calls_of(&root, "secrets/client.js"),
+        [withheld.as_str(), "   []"]
+    );
+
+    // A route states its verb in a string as well.
+    let (route, verb) = filled("@app.route('/x', methods=['@routeverb@'])\ndef f(): pass\n");
+    fs::write(root.join("secrets/routes.py"), route).unwrap();
+    words.extend(verb);
+    // Without the ordinary file, whose texts stay, nothing says them.
+    fs::remove_file(root.join("src/client.js")).unwrap();
+    for (older, mark) in [(148, 0), (current_extractor(), current_extractor())] {
+        let planted = Connection::open(store_of(&root))
+            .unwrap()
+            .execute(
+                "UPDATE payload_route_sites
+                    SET url = CASE url WHEN '' THEN '' ELSE ?1 END,
+                        verb = upper(?1), response_var = ?1, keys_json = json_array(?1)",
+                [words.join("_")],
+            )
+            .unwrap();
+        assert!(planted > 0);
+        age_to(&root, older, mark);
+        assert!(!found(&root.join(".devmap"), &words).is_empty());
+        let more = format!("def more():\n    return {older}\n");
+        fs::write(root.join("more.py"), more).unwrap();
+        succeed(&root, &["build", "--manifest"]);
+        assert_eq!(
+            calls_of(&root, "secrets/client.js"),
+            [withheld.as_str(), "   []"]
+        );
+        let after = found(&root.join(".devmap"), &words);
+        assert!(after.is_empty(), "from {older}: {after:#?}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// The body index is filled from the source itself, where no extraction rule
 /// has been.
 #[test]
@@ -965,5 +1070,93 @@ fn a_credential_in_an_ordinary_file_is_not_a_search_term() {
         !found(&state, &["plainword".to_string()]).is_empty(),
         "the rest of the body is still indexed"
     );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The same wherever in a text it stands, and where a cut can fall into it. The
+/// store is a new one: nothing is left for a clean-up to find.
+#[test]
+fn a_new_store_holds_no_credential_of_an_ordinary_file() {
+    let root = scratch("credentials");
+    // Split, so that this file holds nothing a scanner takes for one.
+    let begin = ["AKIA", "Q7XK2MNP4"].concat();
+    let mut count = 0u32;
+    let mut next = || {
+        count += 1;
+        let digit = |place: u32| char::from(b'A' + (count / 26u32.pow(place) % 26) as u8);
+        format!("{begin}{}{}{}RST4", digit(2), digit(1), digit(0))
+    };
+    let mut texts: Vec<String> = (0..130)
+        .map(|padding| format!("\"{}{}\"", "x ".repeat(padding), "KEY"))
+        .collect();
+    texts.push(r#""say \"KEY\" now""#.to_string());
+    texts.push(r#""\"KEY""#.to_string());
+    texts.push(r#""id=KEY;next=KEY""#.to_string());
+    type Function = fn(usize, &str) -> String;
+    let languages: [(&str, &str, Function, &str); 4] = [
+        (
+            "py",
+            "",
+            |n, text| {
+                format!("def f{n}():\n    # KEY\n    plainword = {text}\n    return g(plainword)\n")
+            },
+            "",
+        ),
+        (
+            "rs",
+            "",
+            |n, text| {
+                format!("fn f{n}() {{\n    // KEY\n    let plainword = {text};\n    g(plainword);\n}}\n")
+            },
+            "",
+        ),
+        (
+            "ts",
+            "",
+            |n, text| {
+                format!("async function f{n}() {{\n  // KEY\n  const plainword = {text};\n  g(plainword);\n  const r{n} = await fetch(\"/api/x\", {{ method: \"KEY\" }});\n  g(r{n}[\"KEY\"]);\n}}\n")
+            },
+            "",
+        ),
+        (
+            "java",
+            "class C {\n",
+            |n, text| {
+                format!("  void f{n}() {{\n    // KEY\n    String plainword = {text};\n    g(plainword);\n  }}\n")
+            },
+            "}\n",
+        ),
+    ];
+    fs::write(root.join(".gitignore"), ".devmap/\n").unwrap();
+    for (extension, open, function, close) in languages {
+        let mut source = open.to_string();
+        for (n, text) in texts.iter().enumerate() {
+            let mut code = function(n, text);
+            while let Some(at) = code.find("KEY") {
+                code.replace_range(at..at + 3, &next());
+            }
+            source.push_str(&code);
+        }
+        source.push_str(close);
+        fs::write(root.join(format!("app.{extension}")), source).unwrap();
+    }
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "x"]);
+    succeed(&root, &["build", "--manifest"]);
+    let state = root.join(".devmap");
+    // All of them begin alike, so a part that a cut left is found as well.
+    let after = found(&state, &[begin.to_lowercase()]);
+    assert!(after.is_empty(), "{after:#?}");
+    let bodies: i64 = Connection::open(store_of(&root))
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM ask_body_fts_content WHERE c0 LIKE '%plainword%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(bodies >= 4 * 133, "every body is indexed: {bodies}");
+    assert_eq!(calls_of(&root, "app.ts").len(), 133, "every call is stored");
     let _ = fs::remove_dir_all(&root);
 }

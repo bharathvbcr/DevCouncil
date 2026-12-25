@@ -357,7 +357,7 @@ func checkGitlinks(ctx context.Context, git *proc.GitSession, env []string, head
 	// reports only tracked changes.)
 	var dirty []string
 	for _, p := range links {
-		changed, err := gitlinkHasChanges(ctx, filepath.Join(git.Root(), filepath.FromSlash(p)))
+		changed, err := gitlinkHasChanges(ctx, git, filepath.Join(git.Root(), filepath.FromSlash(p)))
 		if err != nil {
 			return fmt.Errorf("reading the state of %s: %w", p, err)
 		}
@@ -376,7 +376,7 @@ func checkGitlinks(ctx context.Context, git *proc.GitSession, env []string, head
 // change of its own, untracked files included. A gitlink with nothing checked
 // out (an uninitialised submodule: an empty directory, or none) has no
 // content to hide.
-func gitlinkHasChanges(ctx context.Context, dir string) (bool, error) {
+func gitlinkHasChanges(ctx context.Context, git *proc.GitSession, dir string) (bool, error) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) || (err == nil && len(entries) == 0) {
 		return false, nil
@@ -392,10 +392,7 @@ func gitlinkHasChanges(ctx context.Context, dir string) (bool, error) {
 		return false, fmt.Errorf("the directory holds files but no repository of its own, so its content " +
 			"is neither in the tree nor in a submodule")
 	}
-	sub, err := proc.NewGitSession(dir)
-	if err != nil {
-		return false, err
-	}
+	sub := git.In(dir)
 	top, err := runGit(ctx, sub, 1<<12, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return false, err

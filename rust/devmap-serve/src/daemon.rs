@@ -1118,6 +1118,9 @@ impl Daemon {
                          the repository root, so it is absent from the graph and is NOT queued"
                     );
                 }
+                DiscoverySkipReason::LinksToSecret => {
+                    warn!("connect-time sweep refused {path:?} ({reason}); it is NOT queued");
+                }
                 DiscoverySkipReason::Oversized { .. } => {
                     // Never queued as *retryable* work: no retry shrinks a
                     // file. K1(c) found the 30 MB vendored `parser.c` queued
@@ -1302,8 +1305,10 @@ impl Daemon {
             // replaced, or a real directory it replaced — are deleted, by the
             // same rule the Refused and over-limit arms apply. Naming the path
             // affected with no extraction and no deletion is what the store
-            // refuses as a silent drop.
-            devmap_extract::CandidateKind::LinkedDirectory => {
+            // refuses as a silent drop. The same holds for any other name a full
+            // build has no rows under.
+            devmap_extract::CandidateKind::LinkedDirectory
+            | devmap_extract::CandidateKind::NotUnderThisName => {
                 let under = format!("{relative}/");
                 for extraction in previous {
                     if extraction.file_path.starts_with(&under) {
@@ -1398,7 +1403,53 @@ impl Daemon {
             } else {
                 format!("{directory_prefix}/")
             };
-            let (sources, discovery) = collect_sources_with_report(&canonical)?;
+            // Discovery reports paths relative to the changed directory;
+            // stored rows are relative to the daemon root. Map through the same
+            // prefix the sources below use, or the deletion guard misses them.
+            let at_root = |path: &str| format!("{prefix}{path}");
+            // The walk took the changed directory for the root, so for a link it
+            // knew neither where the repository ends nor the names in full. Each
+            // file, and each link it refused, is judged again as a build does.
+            let (walked, mut discovery) = collect_sources_with_report(&canonical)?;
+            let mut sources = Vec::with_capacity(walked.len());
+            let (again, mut skipped): (Vec<_>, Vec<_>) = discovery
+                .skipped_paths
+                .into_iter()
+                .partition(|(_, reason)| reason.is_containment_refusal());
+            let read = walked
+                .into_iter()
+                .map(|(path, source)| (path, Some(source)));
+            for (path, source) in read.chain(again.into_iter().map(|(path, _)| (path, None))) {
+                match devmap_extract::candidate_kind(root, &root.join(at_root(&path))) {
+                    devmap_extract::CandidateKind::Refused(reason) => skipped.push((path, reason)),
+                    devmap_extract::CandidateKind::File { bytes } if bytes > MAX_SOURCE_BYTES => {
+                        let limit = MAX_SOURCE_BYTES;
+                        skipped.push((path, DiscoverySkipReason::Oversized { bytes, limit }));
+                    }
+                    devmap_extract::CandidateKind::File { .. } => {
+                        let source = source.map_or_else(
+                            || devmap_extract::read_listed_source(root, &at_root(&path)),
+                            Ok,
+                        );
+                        match source {
+                            Ok(source) => sources.push((path, source)),
+                            Err(error) => {
+                                let reason = error.to_string();
+                                skipped.push((path, DiscoverySkipReason::Unreadable { reason }));
+                            }
+                        }
+                    }
+                    devmap_extract::CandidateKind::Undecidable(reason) => {
+                        skipped.push((path, DiscoverySkipReason::Unreadable { reason }));
+                    }
+                    devmap_extract::CandidateKind::Directory
+                    | devmap_extract::CandidateKind::LinkedDirectory
+                    | devmap_extract::CandidateKind::NotUnderThisName
+                    | devmap_extract::CandidateKind::Other
+                    | devmap_extract::CandidateKind::Absent => {}
+                }
+            }
+            discovery.skipped_paths = skipped;
             // Discovery refusals inside a changed directory degrade to
             // skipping that one path. Bailing the whole batch made a single
             // poison file permanently block its directory — the watcher then
@@ -1418,16 +1469,6 @@ impl Daemon {
             for (path, reason) in discovery.refusals() {
                 warn!("refused source {path:?} in changed directory {canonical:?}: {reason:?}");
             }
-            // Discovery reports paths relative to the changed directory;
-            // stored rows are relative to the daemon root. Map through the same
-            // prefix the sources below use, or the deletion guard misses them.
-            let at_root = |path: &String| {
-                if prefix.is_empty() {
-                    path.clone()
-                } else {
-                    format!("{prefix}{path}")
-                }
-            };
             delta.refused.extend(
                 discovery
                     .refusals()
@@ -1527,6 +1568,10 @@ impl Daemon {
         };
         if !canonical.starts_with(root) {
             anyhow::bail!("watched file resolves outside daemon root: {canonical:?}");
+        }
+        // Redirected since it was classified above. The next attempt sees that.
+        if devmap_extract::hides_a_secret_file(root, &canonical, std::path::Path::new(&relative)) {
+            anyhow::bail!("changed source {relative:?} became a link to a secret file");
         }
         // Same rule as the existence check above: `is_file()` is another stat,
         // and swallowing its failure into `false` turns "I could not look" into
@@ -2288,9 +2333,9 @@ impl Daemon {
             if needs_live_lsp {
                 let mut sources = std::collections::BTreeMap::new();
                 for extraction in &extractions {
-                    let abs = self.root.join(&extraction.file_path);
-                    if let Ok(source) = devmap_extract::read_source(&abs) {
-                        sources.insert(extraction.file_path.clone(), source);
+                    let path = &extraction.file_path;
+                    if let Ok(source) = devmap_extract::read_listed_source(&self.root, path) {
+                        sources.insert(path.clone(), source);
                     }
                 }
                 let lsp_outcome = enrich_with_language_servers_with_reuse(
@@ -2753,7 +2798,9 @@ impl Daemon {
             let mut fresh = Vec::with_capacity(affected_set.len());
             for rel in &affected_set {
                 let abs = root.join(rel);
-                let source = read_stable_source(&abs, rel)?;
+                let source = read_stable_source_with(&abs, rel, || {
+                    devmap_extract::read_listed_source(&root, rel)
+                })?;
                 fresh.push(extract_file(rel, &source));
             }
             let mut merged: Vec<devmap_extract::Extraction> = previous_extractions

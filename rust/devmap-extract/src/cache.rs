@@ -1315,7 +1315,11 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 156 withholds by one list that names every text of an extraction, reads past
 /// comments, and leaves texts that a second pass does not change. A v155
 /// payload was written before any of that.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "156";
+///
+/// 157 withholds more in secret files, among it what a route or a client call
+/// names, and lists a link to such a file as not read. States before it were
+/// built under 156 as well, so no payload under that number says which it holds.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "157";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

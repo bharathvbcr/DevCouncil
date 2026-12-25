@@ -514,3 +514,33 @@ fn a_capped_inventory_digest_carries_inventory_capped_from_and_is_never_fresh() 
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A link to a secret file is indexed under the file's own name only, so the
+/// inventory does not list the link either.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_secret_file_is_absent_from_the_inventory_too() {
+    let root = tagged_cache_repo("linked-secret");
+    std::fs::create_dir_all(root.join("secrets")).unwrap();
+    std::fs::write(root.join("secrets/db.py"), "def opened():\n    return 1\n").unwrap();
+    std::os::unix::fs::symlink("../secrets/db.py", root.join("src/db.py")).unwrap();
+    for args in [["init", "-q"], ["add", "-A"]] {
+        let status = Command::new("git").args(args).current_dir(&root).status();
+        assert!(status.unwrap().success());
+    }
+    let listing = inventory(&root, InventoryLimits::default());
+    assert!(matches!(listing.source, InventorySource::Git));
+    for (path, listed) in [("secrets/db.py", true), ("src/db.py", false)] {
+        assert_eq!(
+            listing.files.iter().any(|file| file == path),
+            listed,
+            "{path}"
+        );
+        assert_eq!(
+            discovered(&root).iter().any(|file| file == path),
+            listed,
+            "{path}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -3916,8 +3916,10 @@ impl StackedStore {
         if policy.is_excluded(&normalized) || !policy.evaluate(&normalized).is_indexable() {
             return Ok(None);
         }
-        let full = self.worktree_root.join(&normalized);
-        let bytes = fs::read(&full).with_context(|| format!("cannot read {}", full.display()))?;
+        let bytes = devmap_extract::read_listed_with(&self.worktree_root, &normalized, |full| {
+            fs::read(full)
+        })
+        .with_context(|| format!("cannot read {normalized}"))?;
         let Ok(source_str) = std::str::from_utf8(&bytes) else {
             return Ok(None);
         };
@@ -3982,11 +3984,13 @@ impl StackedStore {
                 };
             }
         }
-        let full = self.worktree_root.join(&normalized);
         if !policy.evaluate(&normalized).is_indexable() {
             return Ok(());
         }
-        let bytes = fs::read(&full).with_context(|| format!("cannot read {}", full.display()))?;
+        let bytes = devmap_extract::read_listed_with(&self.worktree_root, &normalized, |full| {
+            fs::read(full)
+        })
+        .with_context(|| format!("cannot read {normalized}"))?;
         let Ok(source_str) = std::str::from_utf8(&bytes) else {
             return Ok(());
         };
@@ -5037,7 +5041,7 @@ impl StackedStore {
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
-                    .or_else(|| std::fs::read_to_string(self.worktree_root.join(path)).ok())
+                    .or_else(|| devmap_extract::read_listed_source(&self.worktree_root, path).ok())
             };
 
             let has_non_file_symbols = ext
@@ -6092,6 +6096,7 @@ fn classify_worktree_file(
         | devmap_extract::CandidateKind::Absent
         | devmap_extract::CandidateKind::Directory
         | devmap_extract::CandidateKind::LinkedDirectory
+        | devmap_extract::CandidateKind::NotUnderThisName
         | devmap_extract::CandidateKind::Other => WorktreeSource::Gone,
         devmap_extract::CandidateKind::Undecidable(reason) => {
             bail!("cannot stat {}: {reason}", full.display())
@@ -10899,7 +10904,7 @@ mod tests {
         let (root, stacked) = dirty_stacked_lane("seed-again");
         drop(stacked);
         let (anchor, lane) = (root.join("anchor"), root.join("lane-1"));
-        assert!(stack_delta_path(&lane.canonicalize().unwrap()).exists());
+        assert!(stack_delta_path(lane.canonicalize().unwrap()).exists());
         provision_stacked_worktree(&anchor, &lane).unwrap();
         let mut stacked = StackedStore::open(&lane).unwrap();
         stacked.sync_worktree().unwrap();
@@ -19457,7 +19462,7 @@ mod tests {
         let lane = add_lane(&anchor, &root, "lane");
         let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
         let base = lease.base_sqlite_path();
-        let lease_path = stack_lease_path(&lane.canonicalize().unwrap());
+        let lease_path = stack_lease_path(lane.canonicalize().unwrap());
         let honest = fs::read(&base).unwrap();
         // The new modification time is set, not waited for.
         fn rewrite(base: &Path, bytes: &[u8], mtime_s: u64) {

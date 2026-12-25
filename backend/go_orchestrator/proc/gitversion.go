@@ -91,38 +91,39 @@ func ParseGitVersion(line string) (GitVersion, error) {
 	return GitVersion{Major: numbers[0], Minor: numbers[1], Patch: numbers[2], Raw: line}, nil
 }
 
-// gitBinaryKey identifies a git binary by path and by what is at the path,
+// gitBinaryKey identifies a git binary by path, by PATH and by what is at the path,
 // so a git upgraded in place is asked again.
 type gitBinaryKey struct {
-	path  string
-	size  int64
-	mtime int64
+	path string
+	// A git that is a script may start another git for another PATH.
+	searchPath string
+	size       int64
+	mtime      int64
 }
 
 var gitVersions sync.Map // gitBinaryKey -> GitVersion
 
-// DetectGitVersion asks git (an absolute path, as LookPathOutside returns
-// it) for its version, once per binary per process. `git version` reads no
+// DetectGitVersion asks git, as SearchOutside found it, for its version, once per binary per process. `git version` reads no
 // repository, so it runs nothing a repository names; it gets the same
 // environment as every other git DevCouncil runs all the same.
 //
 // A git that runs but gives no version this can read comes back as the zero
 // GitVersion (Raw empty), which honours nothing — the cautious reading. A
 // git that could not be run at all is an error.
-func DetectGitVersion(ctx context.Context, git string) (GitVersion, error) {
-	info, err := os.Stat(git)
+func DetectGitVersion(ctx context.Context, git OutsideProgram) (GitVersion, error) {
+	info, err := os.Stat(git.Path)
 	if err != nil {
 		return GitVersion{}, err
 	}
-	key := gitBinaryKey{path: git, size: info.Size(), mtime: info.ModTime().UnixNano()}
+	key := gitBinaryKey{path: git.Path, searchPath: git.SearchPath, size: info.Size(), mtime: info.ModTime().UnixNano()}
 	if v, ok := gitVersions.Load(key); ok {
 		return v.(GitVersion), nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, git, "version")
+	cmd := exec.CommandContext(ctx, git.Path, "version")
 	ConfigureGroup(cmd)
-	cmd.Env = gitEnv()
+	cmd.Env = gitEnv(git)
 	cmd.Dir = os.TempDir()
 	out := &CappedBuffer{Limit: 4096}
 	var stderr bytes.Buffer
@@ -131,7 +132,7 @@ func DetectGitVersion(ctx context.Context, git string) (GitVersion, error) {
 	cmd.WaitDelay = 2 * time.Second
 	err, timedOut := RunBounded(ctx, cmd.Run)
 	if timedOut {
-		return GitVersion{}, fmt.Errorf("%s version did not finish: %w", git, ctx.Err())
+		return GitVersion{}, fmt.Errorf("%s version did not finish: %w", git.Path, ctx.Err())
 	}
 	var v GitVersion
 	var exit *exec.ExitError
@@ -142,7 +143,7 @@ func DetectGitVersion(ctx context.Context, git string) (GitVersion, error) {
 		}
 	case err == nil, errors.As(err, &exit):
 	default:
-		return GitVersion{}, fmt.Errorf("%s version: %w: %s", git, err, strings.TrimSpace(stderr.String()))
+		return GitVersion{}, fmt.Errorf("%s version: %w: %s", git.Path, err, strings.TrimSpace(stderr.String()))
 	}
 	gitVersions.Store(key, v)
 	return v, nil
@@ -181,8 +182,9 @@ var repositoryLocatingEnv = []string{
 // environment without the repository-locating variables, no terminal prompt,
 // no optional index lock (a read must never leave index.lock in someone's
 // checkout), and no lazy fetch from a promisor remote, so a missing object
-// fails the read loudly instead of fetching.
-func gitEnv() []string {
+// fails the read loudly instead of fetching. PATH is the one git was found
+// with, so that a script called git starts nothing of the repository either.
+func gitEnv(git OutsideProgram) []string {
 	env := os.Environ()
 	kept := make([]string, 0, len(env)+3)
 	for _, entry := range env {
@@ -192,5 +194,5 @@ func gitEnv() []string {
 		}
 		kept = append(kept, entry)
 	}
-	return append(kept, "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1")
+	return append(kept, "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "PATH="+git.SearchPath)
 }

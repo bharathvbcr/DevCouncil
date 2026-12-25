@@ -18,6 +18,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::db::{payload_digest, Store};
+use crate::full_text;
 use crate::payload_codec::{compress_document, decode_value};
 use crate::seed::{sidecar, SQLITE_SIDECARS};
 
@@ -144,12 +145,7 @@ pub fn strip_staged_literals(staged: &Path) -> Result<()> {
         bail!("table `{table}` is not known to be free of literals; the archive was not written");
     }
     Store::retire_symbol_texts(&tx, true)?;
-    for index in ["ask_fts", "ask_body_fts"] {
-        tx.execute(
-            &format!("INSERT INTO {index}({index}) VALUES('optimize')"),
-            [],
-        )?;
-    }
+    full_text::rebuild(&tx)?;
     tx.commit()?;
     let target = vacuumed
         .to_str()
@@ -163,7 +159,15 @@ pub fn strip_staged_literals(staged: &Path) -> Result<()> {
         let mut finished = Connection::open(&vacuumed)?;
         let tx = finished.transaction()?;
         // Rolled back on drop: this pass only counts.
-        rewrite(&tx, &mut said, Some(&mut places))?
+        let mut left = rewrite(&tx, &mut said, Some(&mut places))?;
+        for index in full_text::INDEXES {
+            let words = full_text::words_of_deleted_rows(&tx, index)?.len();
+            if words > 0 {
+                places.insert(format!("{index} (words of deleted rows)"));
+            }
+            left += words;
+        }
+        left
     };
     if left > 0 {
         let _ = std::fs::remove_file(&vacuumed);
@@ -427,10 +431,7 @@ fn first_line(text: &str) -> Option<String> {
 }
 
 fn rewrite_routes(conn: &Connection) -> Result<usize> {
-    let mut changed = conn.execute(
-        "UPDATE payload_route_sites SET url = ?1 WHERE url <> ?1",
-        [WITHHELD_LITERAL_VALUE],
-    )?;
+    let mut changed = crate::route_site_rows::withhold(conn, None)?;
     let chains = conn
         .prepare(
             "SELECT r.payload_id, r.ord_in_file, p.language, r.middleware_json

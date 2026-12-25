@@ -6,6 +6,7 @@ mod v45_shape;
 use devmap_analyze::analyze;
 use devmap_extract::{extract_file, Extraction, SymbolKind};
 use devmap_resolve::Resolver;
+use devmap_store::full_text;
 use devmap_store::payload_stage::PayloadStagingDb;
 use devmap_store::{
     interruption, GenerationSidecars, GenerationWriteOpts, Store, VacuumAction,
@@ -847,7 +848,10 @@ fn stripping_a_snapshot_leaves_no_byte_of_any_literal() {
             .any(|at| at == planted.as_bytes())
     };
     assert!(holds(&db), "the value must be there to strip");
+    full_text::leave_words_of_deleted_rows(&Connection::open(&db).unwrap(), "zq9gone").unwrap();
+    assert_eq!(deleted_words(&db), [300; 3]);
     devmap_store::strip::strip_staged_literals(&db).unwrap();
+    assert_eq!(deleted_words(&db), [0; 3]);
     assert_absent(&db, planted, "the stripped snapshot");
     assert!(literal_values(&db).is_empty());
     let conn = Connection::open(&db).unwrap();
@@ -907,7 +911,18 @@ fn store_with_leftovers(db: &Path) {
     let conn = Connection::open(db).unwrap();
     conn.execute("INSERT INTO symbol_texts (text) VALUES (?1)", [LEFTOVER])
         .unwrap();
+    full_text::leave_words_of_deleted_rows(&conn, "zq9leftword").unwrap();
     conn.pragma_update(None, "application_id", 0).unwrap();
+}
+
+/// How many words of deleted rows each full-text index of the store holds.
+fn deleted_words(db: &Path) -> [usize; 3] {
+    let conn = Connection::open(db).unwrap();
+    full_text::INDEXES.map(|index| {
+        full_text::words_of_deleted_rows(&conn, index)
+            .unwrap()
+            .len()
+    })
 }
 
 const LEFTOVER: &str = "zq9-left-over-5e1c";
@@ -920,12 +935,14 @@ fn older_text_is_taken_out_once() {
     let db = dir.join("store.sqlite");
     assert!(!Store::open(&db).unwrap().may_hold_older_text().unwrap());
     store_with_leftovers(&db);
+    assert_eq!(deleted_words(&db), [300; 3], "a merge does not drop them");
     let store = Store::open(&db).unwrap();
     assert!(store.may_hold_older_text().unwrap());
     assert!(store.freelist_needs_vacuum_without_checkpoint().unwrap());
     let cleaned = store.vacuum_if_needed().unwrap();
     assert_eq!(cleaned.action, VacuumAction::CleanedOlderText);
     assert_absent(&db, LEFTOVER, "the cleaned store");
+    assert_eq!(deleted_words(&db), [0; 3]);
     assert_eq!(store.generation_count().unwrap(), 1);
     assert!(!store.may_hold_older_text().unwrap());
     assert_eq!(
@@ -935,6 +952,27 @@ fn older_text_is_taken_out_once() {
     // Still a store to write to.
     commit(&store, &extractions(2));
     assert!(!store.may_hold_older_text().unwrap());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A store without a generation has nothing to prune, and can hold words all
+/// the same.
+#[test]
+fn a_store_without_a_generation_is_cleaned_too() {
+    let dir = scratch("older-text-empty");
+    let db = dir.join("store.sqlite");
+    drop(Store::open(&db).unwrap());
+    {
+        let conn = Connection::open(&db).unwrap();
+        full_text::leave_words_of_deleted_rows(&conn, "zq9leftword").unwrap();
+        conn.pragma_update(None, "application_id", 0).unwrap();
+    }
+    assert_eq!(deleted_words(&db), [300; 3]);
+    let store = Store::open(&db).unwrap();
+    assert_eq!(store.take_out_older_text().unwrap(), None);
+    assert!(!store.may_hold_older_text().unwrap());
+    drop(store);
+    assert_eq!(deleted_words(&db), [0; 3]);
     let _ = fs::remove_dir_all(&dir);
 }
 

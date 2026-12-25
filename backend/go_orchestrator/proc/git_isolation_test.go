@@ -291,9 +291,9 @@ func assertPartialCloneReadDoesNotFetch(t *testing.T, root, marker string, conta
 	}
 }
 
-func mustLookGit(t *testing.T, root string) string {
+func mustLookGit(t *testing.T, root string) OutsideProgram {
 	t.Helper()
-	git, err := LookPathOutside("git", root)
+	git, err := SearchOutside(t.Context(), "git", os.Getenv("PATH"), root)
 	if err != nil {
 		t.Fatal(err)
 	}

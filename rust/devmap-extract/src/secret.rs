@@ -90,11 +90,29 @@ enum Text {
     /// Why code counts as used, in the index's own words. Where it quotes code,
     /// it is source text.
     Reason,
+    /// The verb of a route or of a client call. It is read from a string, which
+    /// can say anything, so a secret file keeps only the words of [`VERBS`].
+    Verb,
     /// Text kept as the source wrote it. The rule holds inside its string
     /// literals, and what is outside them is structure.
     Source,
     /// A field [`kind_of`] doesn't name. A secret file keeps nothing of it.
     Unlisted,
+}
+
+/// The verbs a route or a client call can state. `ANY` stands for one that is
+/// not known.
+const VERBS: [&str; 10] = [
+    "ANY", "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT",
+];
+
+/// What a secret file keeps of `verb`.
+pub(crate) fn known_verb(verb: &str) -> &str {
+    if verb.is_empty() || VERBS.contains(&verb) {
+        verb
+    } else {
+        VERBS[0]
+    }
 }
 
 /// The languages whose import statements the resolver reads: Rust's `mod`,
@@ -137,6 +155,7 @@ fn kind_of(list: &str, field: &str) -> Text {
             "details" => Text::Reason,
             "command_literal" | "docstring" => Text::Value,
             "path_pattern" | "asset_path" => Text::Path,
+            "http_method" | "verb" => Text::Verb,
             "module_specifier" => Text::Specifier,
             "raw_import" => Text::Statement,
             // A symbol's name is written in many fields and joined on across
@@ -183,8 +202,6 @@ fn kind_of(list: &str, field: &str) -> Text {
             | "receiver"
             | "segments"
             | "assigned_to"
-            | "http_method"
-            | "verb"
             | "qualifier"
             | "expression"
             | "type_params"
@@ -266,17 +283,17 @@ fn holds_credential(text: &str) -> bool {
     dc_redact::contains_secret(&rest)
 }
 
-/// A sentence of the index with the code it quotes replaced, unless that is a
-/// name. Such code can hold the quotes the sentence puts around it, so all from
-/// the first quote to the last one is taken for it.
+/// A sentence of the index with the code it quotes replaced. A value can look
+/// like a name, so what it looks like doesn't matter. Such code can hold the
+/// quotes the sentence puts around it, so all from the first quote to the last
+/// one is taken for it.
 fn withhold_quoted_code(text: &str) -> Cow<'_, str> {
     let Some(first) = text.find(QUOTES) else {
         return Cow::Borrowed(text);
     };
     let last = text.rfind(QUOTES).filter(|last| *last > first);
     let code = &text[first + 1..last.unwrap_or(text.len())];
-    let name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '$');
-    if code == WITHHELD_LITERAL_VALUE || code.chars().all(name) {
+    if code == WITHHELD_LITERAL_VALUE {
         return Cow::Borrowed(text);
     }
     let after = last.map_or("", |last| &text[last..]);
@@ -299,16 +316,6 @@ impl Rule<'_> {
     /// changes nothing.
     fn kept(&self, kind: Text, text: &str) -> Option<String> {
         self.settled(text, |text| self.judged(kind, text))
-    }
-
-    /// [`Rule::kept`] for a decorator's line. It is source text whether or not
-    /// it quotes something, and the line can be in another language than the
-    /// file it stands in, whose quotes the file's language does not have.
-    fn kept_decorator(&self, line: &str) -> Option<String> {
-        self.settled(line, |line| {
-            self.judged(Text::Source, line)
-                .or_else(|| self.judged(Text::Reason, line))
-        })
     }
 
     fn settled(&self, text: &str, judge: impl Fn(&str) -> Option<String>) -> Option<String> {
@@ -351,7 +358,7 @@ impl Rule<'_> {
                 Text::Unlisted
             }
             Text::Specifier | Text::Statement if is_expression(text) => Text::Source,
-            Text::Unlisted if !self.secret => Text::Source,
+            Text::Unlisted | Text::Verb if !self.secret => Text::Source,
             kind => kind,
         };
         let kept = match kind {
@@ -360,6 +367,7 @@ impl Rule<'_> {
             Text::Source if self.secret => withhold_string_contents(self.language, text),
             Text::Source => redact_string_contents(self.language, text),
             Text::Reason => withhold_quoted_code(text),
+            Text::Verb => Cow::Borrowed(known_verb(text)),
             Text::Name | Text::Path | Text::Specifier | Text::Statement => Cow::Borrowed(text),
         };
         let kept = if holds_credential(&kept) {
@@ -399,13 +407,15 @@ impl Rule<'_> {
     /// also loses its docstrings, which are its own prose.
     fn extraction(&self, payload: &mut serde_json::Value) -> bool {
         let mut changed = false;
-        for note in rows(payload, "wiring") {
+        // A decorator's line is any line that starts like one, also inside a
+        // string or a comment, so nothing in it is known to be code.
+        for note in rows(payload, "wiring").filter(|_| self.secret) {
             if note.get("kind").and_then(|kind| kind.as_str()) != Some("FrameworkDecorator") {
                 continue;
             }
-            if let Some(serde_json::Value::String(line)) = note.get_mut("details") {
-                if let Some(kept) = self.kept_decorator(line) {
-                    *line = kept;
+            if let Some(line) = note.get_mut("details") {
+                if line.as_str() != Some(WITHHELD_LITERAL_VALUE) {
+                    *line = serde_json::Value::from(WITHHELD_LITERAL_VALUE);
                     changed = true;
                 }
             }
@@ -998,27 +1008,28 @@ pub fn show() {
             Text::Specifier,
             Text::Statement,
             Text::Reason,
+            Text::Verb,
             Text::Source,
             Text::Unlisted,
         ];
-        for (secret, language, text) in [true, false].into_iter().flat_map(|secret| {
+        for (withheld, language, text) in [true, false].into_iter().flat_map(|withheld| {
             ["java", "rust", "typescript", "python", "scala", "r"]
                 .into_iter()
-                .flat_map(move |language| texts.map(|text| (secret, language, text)))
+                .flat_map(move |language| texts.map(|text| (withheld, language, text)))
         }) {
             let rule = Rule {
-                secret,
+                secret: withheld,
                 path: "secrets/a",
                 language,
             };
             for kind in kinds {
                 if let Some(kept) = rule.kept(kind, text) {
-                    assert_eq!(rule.kept(kind, &kept), None, "{secret} {language}: {text}");
+                    assert_eq!(
+                        rule.kept(kind, &kept),
+                        None,
+                        "{withheld} {language}: {text}"
+                    );
                 }
-            }
-            if let Some(kept) = rule.kept_decorator(text) {
-                assert_eq!(rule.kept_decorator(&kept), None, "{language}: {text}");
-                assert_eq!(rule.kept(Text::Reason, &kept), None, "{language}: {text}");
             }
         }
     }
@@ -1027,7 +1038,13 @@ pub fn show() {
     #[test]
     fn a_decorator_quoted_in_another_language_loses_its_values() {
         // A file's wiring holds its first decorator only.
-        for line in ["@app.get('~')\\n\\", "@app.route('/x', \\\"~\\\")\\n\\"] {
+        for line in [
+            "@app.get('~')\\n\\",
+            "@app.get('/x', name='~')\\n\\",
+            "@app.get(name='~', other=1)\\n\\",
+            "@app.get(\\\"~\\\")\\n\\",
+            "@app.route('/x', \\\"~\\\")\\n\\",
+        ] {
             let source = format!("const S: &str = \"\\n\\\n{line}\ndef a(): pass\\n\";\n");
             let source = source.replace('~', PLANTED[3]);
             let extraction = crate::extract_file("secrets/a.rs", &source);
@@ -1037,6 +1054,85 @@ pub fn show() {
             assert!(wired.contains("FrameworkDecorator"), "premise: {json}");
             assert!(!json.to_string().contains(PLANTED[3]), "{json}");
             assert!(!withhold_secret_values_json("secrets/a.rs", &mut json));
+        }
+    }
+
+    /// A verb is read from a string, and any word can stand there.
+    #[test]
+    fn a_verb_in_a_secret_file_is_one_or_unknown() {
+        let sources = [
+            (
+                "py",
+                "from flask import Flask\n@app.route('/x', methods=['~', 'put'])\ndef f(): pass\n",
+                "routes",
+                "http_method",
+                ["ANY", "PUT"],
+            ),
+            (
+                "js",
+                "async function f() {\n  await fetch('/api/x', { method: '~' });\n  await fetch('/api/y', { method: 'put' });\n}\n",
+                "http_client_calls",
+                "verb",
+                ["ANY", "PUT"],
+            ),
+        ];
+        for (extension, source, list, field, kept) in sources {
+            let source = source.replace('~', PLANTED[3]);
+            let verbs = |path: &str| {
+                let extraction = crate::extract_file(&format!("{path}.{extension}"), &source);
+                let mut json = serde_json::to_value(extraction).unwrap();
+                json["source_code"] = serde_json::Value::Null;
+                let rows = json[list].as_array().unwrap();
+                let verbs: Vec<String> = rows
+                    .iter()
+                    .map(|row| row[field].as_str().unwrap().to_string())
+                    .collect();
+                (verbs, json.to_string().to_lowercase())
+            };
+            let value = PLANTED[3].to_uppercase();
+            let (ordinary, _) = verbs("src/a");
+            assert_eq!(ordinary, [value.as_str(), "PUT"], "premise");
+            let (secret, json) = verbs("secrets/a");
+            assert_eq!(secret, kept);
+            assert!(!json.contains(PLANTED[3]), "{json}");
+        }
+    }
+
+    /// A line inside a string or a comment can start like a decorator, and then
+    /// say a value without any quotes.
+    #[test]
+    fn a_line_that_looks_like_a_decorator_keeps_nothing() {
+        for line in [
+            "@task the password is ~",
+            "@app.get(~)",
+            "@app.get('/x', ~)",
+            "@task",
+        ] {
+            for (extension, written) in [
+                ("py", "NOTE = \"\"\"\n#\n\"\"\"\n"),
+                ("rs", "const NOTE: &str = \"\n#\n\";\n"),
+                ("rs", "/*\n#\n*/\nfn f() {}\n"),
+                ("ts", "export const note = `\n#\n`;\n"),
+            ] {
+                let source = written.replace('#', line).replace('~', PLANTED[3]);
+                let path = format!("secrets/a.{extension}");
+                let limit = std::time::Duration::from_secs(30);
+                let raw = crate::extract_file_unfiltered(&path, &source, limit);
+                // What an older build stored is held to the same rule.
+                for extraction in [raw, crate::extract_file(&path, &source)] {
+                    let mut json = serde_json::to_value(extraction).unwrap();
+                    json["source_code"] = serde_json::Value::Null;
+                    withhold_secret_values_json(&path, &mut json);
+                    let notes = json["wiring"].as_array().unwrap();
+                    let note = notes
+                        .iter()
+                        .find(|note| note["kind"] == "FrameworkDecorator");
+                    let note = note.unwrap_or_else(|| panic!("premise: {json}"));
+                    assert_eq!(note["details"], WITHHELD_LITERAL_VALUE, "{path}: {line}");
+                    assert!(!json.to_string().contains(PLANTED[3]), "{path}: {json}");
+                    assert!(!withhold_secret_values_json(&path, &mut json));
+                }
+            }
         }
     }
 
@@ -1279,12 +1375,13 @@ pub fn show() {
     }
 
     #[test]
-    fn a_reason_keeps_the_name_it_quotes_and_no_other_code() {
+    fn a_reason_keeps_no_code_it_quotes() {
         let w = WITHHELD_LITERAL_VALUE;
         for (reason, kept) in [
+            ("passed to `app.use` — it runs", "passed to `#` — it runs"),
             (
-                "passed to `app.use` — it runs",
-                "passed to `app.use` — it runs",
+                "decorated by `~`, a parameter",
+                "decorated by `#`, a parameter",
             ),
             ("test harness invokes it", "test harness invokes it"),
             (

@@ -1,6 +1,7 @@
 package proc
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -15,7 +16,8 @@ import (
 var ErrRepositoryLocal = errors.New("candidate is inside the repository under analysis")
 
 // LookPathOutside resolves `name` on PATH and refuses any candidate whose
-// canonical location is inside the repository `root` is in.
+// canonical location is inside the repository `root` is in, or inside another
+// checkout of it: SearchOutside says which those are.
 //
 // The boundary is the repository's top, not `root` itself: a command run from
 // repo/backend analyzes the whole checkout, and a program planted at
@@ -39,15 +41,11 @@ var ErrRepositoryLocal = errors.New("candidate is inside the repository under an
 // An empty `root` means the current working directory, which is the root a
 // command without an explicit `--project-root` is already operating on.
 func LookPathOutside(name, root string) (string, error) {
-	rootDir, err := resolveRoot(root)
-	if err != nil {
-		return "", err
-	}
 	candidate, err := exec.LookPath(name)
 	if err != nil {
 		return "", err
 	}
-	return outsideRoot(name, candidate, rootDir)
+	return outside(name, candidate, root)
 }
 
 // Override is an operator's explicit path for a component, and the flag or
@@ -121,37 +119,7 @@ func ResolveComponent(name, root string, override Override) (string, error) {
 		}
 		return "", localErr
 	}
-	rootDir, err := resolveRoot(root)
-	if err != nil {
-		return "", err
-	}
-	return outsideRoot(name, candidate, rootDir)
-}
-
-// resolveRoot identifies the containment boundary for root, where empty means
-// the working directory: the repository root sits in, as repositoryTop finds
-// it. A root that does not exist yields nil: it contains no program, and the
-// caller's own command reports the missing root.
-func resolveRoot(root string) (os.FileInfo, error) {
-	if root == "" {
-		var err error
-		root, err = os.Getwd()
-		if err != nil {
-			return nil, err
-		}
-	}
-	start, err := canonicalAbs(root)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	top, err := repositoryTop(start)
-	if err != nil {
-		return nil, err
-	}
-	return os.Stat(top)
+	return outside(name, candidate, root)
 }
 
 // repositoryTop returns the top of the repository dir is in, found from the
@@ -199,91 +167,40 @@ func repositoryTop(dir string) (string, error) {
 	return dir, nil
 }
 
-// maxLinkHops bounds the symlink chain outsideRoot follows, matching the
+// maxLinkHops bounds the symlink chain a search follows, matching the
 // limit POSIX systems apply to path resolution.
 const maxLinkHops = 40
 
-// outsideRoot returns candidate's canonical path, refusing it when any name
-// on the way to it is bound inside the directory rootDir identifies, or when
-// it is not a regular file.
+// outside returns the canonical path of candidate, an existing program, refusing
+// it when it, or any name on the way to it, is where SearchOutside would not
+// look for root, or when it is not a regular file.
 //
 // Every link in candidate's chain is checked, not only where it ends. A
 // repository need not ship a program to choose one: a link it carries,
 // named git and pointing at /usr/bin/true, is a git that exits 0 with no
 // output, and verification would read that as "nothing changed". The
 // binding is repository content even when the bytes it points at are not.
-func outsideRoot(name, candidate string, rootDir os.FileInfo) (string, error) {
-	current, err := filepath.Abs(candidate)
+func outside(name, candidate, root string) (string, error) {
+	b := boundary{known: map[string]bool{}}
+	if err := b.add(context.Background(), root); err != nil {
+		return "", err
+	}
+	start, err := filepath.Abs(candidate)
 	if err != nil {
 		return "", err
 	}
-	for hops := 0; ; hops++ {
-		if hops > maxLinkHops {
-			return "", fmt.Errorf("%s resolves through more than %d links from %s", name, maxLinkHops, candidate)
-		}
-		// The directory that holds a name decides what the name means.
-		holder, err := canonicalAbs(filepath.Dir(current))
-		if err != nil {
-			return "", err
-		}
-		inside, err := within(holder, rootDir)
-		if err != nil {
-			return "", fmt.Errorf("%s resolves through %s, whose location could not be checked: %w", name, current, err)
-		}
-		if inside {
-			return "", fmt.Errorf("%s resolves through %s: %w", name, filepath.Join(holder, filepath.Base(current)), ErrRepositoryLocal)
-		}
-		link, err := os.Lstat(current)
-		if err != nil {
-			return "", err
-		}
-		if link.Mode()&os.ModeSymlink == 0 {
-			break
-		}
-		target, err := os.Readlink(current)
-		if err != nil {
-			return "", err
-		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(holder, target)
-		}
-		current = target
-	}
-	resolved, err := canonicalAbs(current)
+	program, err := b.resolve(start)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%s: %w", name, err)
 	}
-	info, err := os.Stat(resolved)
+	info, err := os.Stat(program)
 	if err != nil {
 		return "", err
 	}
 	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("%s resolves to %s, which is not a regular file", name, resolved)
+		return "", fmt.Errorf("%s resolves to %s, which is not a regular file", name, program)
 	}
-	return resolved, nil
-}
-
-// within reports whether path, or any directory above it, is dir. Each
-// ancestor is compared by identity; one that cannot be examined is an error,
-// never an answer of "outside". A nil dir is a root that does not exist.
-func within(path string, dir os.FileInfo) (bool, error) {
-	if dir == nil {
-		return false, nil
-	}
-	for current := path; ; {
-		info, err := os.Stat(current)
-		if err != nil {
-			return false, err
-		}
-		if os.SameFile(info, dir) {
-			return true, nil
-		}
-		parent := filepath.Dir(current)
-		if parent == current {
-			return false, nil
-		}
-		current = parent
-	}
+	return canonicalAbs(program)
 }
 
 func canonicalAbs(path string) (string, error) {

@@ -206,27 +206,35 @@ func relocatedWorktree(t *testing.T) (repo, worktree string) {
 	return filepath.Join(after, "repo"), filepath.Join(after, "side")
 }
 
-// A machine too busy to say which git it has may say so later.
+// A machine too busy to say which git it has may say so later, and what one git
+// says is no answer for another.
 func TestOnlyAnAnswerAboutTheVersionIsKept(t *testing.T) {
-	known, supported, timeout := gitRelativePathsKnown, gitRelativePathsOK, gitVersionTimeout
-	t.Cleanup(func() {
-		gitRelativePathsKnown, gitRelativePathsOK, gitVersionTimeout = known, supported, timeout
-	})
-	gitRelativePathsKnown, gitRelativePathsOK, gitVersionTimeout = false, false, time.Second
+	timeout := gitVersionTimeout
+	t.Cleanup(func() { gitVersionTimeout = timeout })
+	gitVersionTimeout = time.Second
+	root := t.TempDir()
+	supported := func() bool {
+		t.Helper()
+		git, err := findGit(t.Context(), root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return gitSupportsRelativeWorktreePaths(git)
+	}
 	path := os.Getenv("PATH")
 	standInGit(t, "exec sleep 60")
-	if gitSupportsRelativeWorktreePaths() {
+	if supported() {
 		t.Error("no answer was taken for a yes")
 	}
 	t.Setenv("PATH", path)
 	gitVersionTimeout = timeout
 	standInGit(t, "echo git version 2.48.0")
-	if !gitSupportsRelativeWorktreePaths() {
+	if !supported() {
 		t.Error("the answer that did not come was kept")
 	}
 	t.Setenv("PATH", path)
 	standInGit(t, "echo git version 2.30.0")
-	if !gitSupportsRelativeWorktreePaths() {
-		t.Error("the answer was not kept")
+	if supported() {
+		t.Error("the answer of another git was used")
 	}
 }

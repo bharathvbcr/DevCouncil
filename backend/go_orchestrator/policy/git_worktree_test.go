@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 func setupRegisteredWorktreeEnv(t *testing.T) (baseDir, mainRoot, wtB, otherRepo, plainDir string) {
@@ -400,12 +401,12 @@ func TestParseGitVersionAndRelativePathsSupport(t *testing.T) {
 		{"", false, false},
 	}
 	for _, tc := range cases {
-		maj, min, _, ok := parseGitVersion(tc.line)
-		if ok != tc.wantOK {
-			t.Errorf("parseGitVersion(%q) ok=%v; want %v", tc.line, ok, tc.wantOK)
+		version, err := proc.ParseGitVersion(tc.line)
+		if ok := err == nil; ok != tc.wantOK {
+			t.Errorf("ParseGitVersion(%q) ok=%v; want %v", tc.line, ok, tc.wantOK)
 			continue
 		}
-		if ok && versionSupportsRelativeWorktreePaths(maj, min) != tc.wantSupp {
+		if err == nil && versionSupportsRelativeWorktreePaths(version.Major, version.Minor) != tc.wantSupp {
 			t.Errorf("versionSupportsRelativeWorktreePaths(%q) = %v; want %v", tc.line, !tc.wantSupp, tc.wantSupp)
 		}
 	}
@@ -502,7 +503,11 @@ func TestRelocatedLegacyWorktreeRepairsBoundedAndRejectsForgedPointers(t *testin
 	if strings.Contains(string(afterDotGit), written) {
 		t.Fatalf("expected stale pointer to be repaired, still got %q", string(afterDotGit))
 	}
-	if gitSupportsRelativeWorktreePaths() {
+	git, err := findGit(t.Context(), newMain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gitSupportsRelativeWorktreePaths(git) {
 		rawTarget := strings.TrimSpace(strings.TrimPrefix(string(afterDotGit), "gitdir: "))
 		if filepath.IsAbs(rawTarget) {
 			t.Fatalf("expected relative gitdir pointer after repair on Git >= 2.48, got %q", rawTarget)

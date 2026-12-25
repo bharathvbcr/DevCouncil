@@ -440,13 +440,22 @@ redacted afterwards.
   the cache or the store. In every file, texts taken from the source lose what
   is shaped like a `dc_redact` credential. `devmap_extract::secret` decides this
   for every text of an extraction, at any depth. Names and paths stay in a
-  secret file, because they are what the index is for: symbols, object keys,
-  import, route and asset paths, headings and labels. Source text keeps only
+  secret file, because they are what the index is for: symbols, called commands,
+  object keys, HTML ids, import, route and asset paths, and Terraform labels.
+  That holds where the source writes one as a string, too. Numbers in source
+  text stay as well, such as a default in a signature. Headings are not stored.
+  A link to a secret file, or a path through a linked directory, is not indexed
+  under that name, only the file under its own. A hard link can't be told. A line that starts like a decorator is withheld as a
+  whole. The verb of a route or of a client call stays if it is one of HTTP's;
+  any other word there becomes `ANY`. Of a client call neither the keys it reads
+  nor the variable it fills stay. Source text keeps only
   what stands outside string literals and comments, and in a language whose
   quotes the module doesn't know, only a single word. An import statement is
   shortened to the module it names, except in Rust, Java and Kotlin, where the
   resolver reads its keywords. A field the module doesn't name is withheld
   completely, and a test fails until it is named.
+  In an ordinary file only what looks like a credential is recognised, so treat
+  the index like the source it was made from.
   Known limits: an ordinary string in an ordinary file stays, a regular
   expression's text counts as code, and a token made of a known prefix and
   lowercase words only is taken for a name. Each generation write
@@ -457,7 +466,7 @@ redacted afterwards.
   items `withheld: secret_path` and return no source for them.
   The first build with an extractor that withholds more than the one before
   also cleans the rest of the file: it keeps the latest generation only, sweeps
-  the text dictionaries, merges the full-text indexes and rewrites the store,
+  the text dictionaries, rebuilds the full-text indexes and rewrites the store,
   so freed pages go as well. That takes free space of about twice the store,
   and once its size on the disk of the temporary folder. Without it, or while
   another process is reading, the build says that the clean-up waits, `devmap

@@ -285,6 +285,17 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	lineAllowance = 10 * time.Minute // see shippedLineAllowance
+	// After a commit git may tidy up in the background and prune the record of a
+	// worktree that the next command is still adding.
+	for name, value := range map[string]string{
+		"GIT_CONFIG_COUNT": "2",
+		"GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false",
+		"GIT_CONFIG_KEY_1": "gc.auto", "GIT_CONFIG_VALUE_1": "0",
+	} {
+		if err := os.Setenv(name, value); err != nil {
+			panic(err)
+		}
+	}
 	os.Exit(m.Run())
 }
 

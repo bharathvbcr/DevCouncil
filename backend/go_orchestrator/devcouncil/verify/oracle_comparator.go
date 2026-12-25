@@ -213,10 +213,10 @@ func ComputeGoTestClosure(ctx context.Context, root string, pkgPatterns []string
 	defer cancel()
 
 	args := append([]string{"list", "-deps", "-test", "-json"}, pkgPatterns...)
-	cmd := exec.CommandContext(cctx, "go", args...)
-	proc.ConfigureGroup(cmd)
-	cmd.Dir = absRoot
-	cmd.Env = append(os.Environ(), "GOWORK=off")
+	cmd, err := proc.CommandOutside(cctx, "go", absRoot, append(os.Environ(), "GOWORK=off"), args...)
+	if err != nil {
+		return nil, fmt.Errorf("go list -deps -test: %w", err)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

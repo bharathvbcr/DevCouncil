@@ -3,10 +3,10 @@
 //! An extraction rule that withholds more only reaches what is extracted after
 //! it. The generations kept from before hold the text as it was, the shared
 //! dictionaries hold it for as long as nobody sweeps them, the full-text
-//! indexes hold its words until their segments are merged, and the file holds
+//! indexes can hold its words whatever is merged (see `full_text.rs`), and the file holds
 //! its bytes in every page that was freed and not used again. So a store
 //! written across such a change is cleaned once: everything but the latest
-//! generation goes, the dictionaries are swept, the indexes merged, and the
+//! generation goes, the dictionaries are swept, the indexes made anew, and the
 //! file is rewritten without its free space.
 //!
 //! Whether that has happened is a property of the file, not of the run that
@@ -22,7 +22,13 @@ use std::path::Path;
 /// The first extraction number that stores no text a later rule withholds.
 /// Raise it together with `EXTRACTION_SCHEMA_VERSION` when a rule withholds
 /// more than the one before.
-const CLEAN_SINCE_EXTRACTION: i32 = 156;
+const CLEAN_SINCE_EXTRACTION: i32 = 157;
+
+/// What a clean store is marked with: the number above, and in the last two
+/// digits which clean-up it went through. Raise those when the clean-up itself
+/// takes out more, so that a store that went through an earlier one is cleaned
+/// again. The first one marked a store with the bare number.
+const CLEAN_MARK: i32 = CLEAN_SINCE_EXTRACTION * 100 + 1;
 
 /// What a build exports into the state directory.
 const EXPORTS_OF_A_BUILD: [&str; 3] = [
@@ -68,12 +74,12 @@ impl Store {
     /// Stamp a store as holding nothing written before
     /// [`CLEAN_SINCE_EXTRACTION`].
     fn stamp_clean(conn: &Connection) -> Result<()> {
-        conn.pragma_update(None, "application_id", CLEAN_SINCE_EXTRACTION)
+        conn.pragma_update(None, "application_id", CLEAN_MARK)
     }
 
     fn is_stamped_clean(conn: &Connection) -> Result<bool> {
         let stamp: i32 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
-        Ok(stamp >= CLEAN_SINCE_EXTRACTION)
+        Ok(stamp >= CLEAN_MARK)
     }
 
     /// Whether this store may still hold text that an earlier extractor stored
@@ -181,6 +187,9 @@ impl Store {
             let mut conn = lock_conn(&self.conn)?;
             let tx = conn.transaction()?;
             crate::strip::empty_what_outlives_its_generation(&tx)?;
+            // The last change before the rewrite, and made whether or not the
+            // prune found something to delete.
+            crate::full_text::rebuild(&tx)?;
             tx.commit()?;
         }
         interruption::point("the rows are gone")?;
@@ -196,6 +205,11 @@ impl Store {
             super::sweep_orphaned_build_temps(dir);
         }
         let conn = lock_conn(&self.conn)?;
+        for index in crate::full_text::INDEXES {
+            if !crate::full_text::words_of_deleted_rows(&conn, index)?.is_empty() {
+                return Ok(Some(format!("`{index}` still holds words of deleted rows")));
+            }
+        }
         Self::stamp_clean(&conn)?;
         Ok(None)
     }

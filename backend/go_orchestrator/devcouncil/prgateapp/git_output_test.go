@@ -8,6 +8,8 @@ import (
 	"math/rand"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -73,5 +75,26 @@ func TestStreamedDiffDigestsMatchGit(t *testing.T) {
 		if got, err := compute(ctx, fx.workDir, os.Environ(), baseSHA, missing); got != "" || err == nil {
 			t.Errorf("%s of a failed diff = %q, %v", name, got, err)
 		}
+	}
+}
+
+func TestHardenedGitIsNotTheCheckouts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the planted git is a shell script")
+	}
+	fx := newGitHTTPFixture(t, "")
+	fx.commitFile("a.txt", "a", "a")
+	bin := filepath.Join(fx.workDir, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G306 -- an executable stand-in; the execute bit is the point.
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\necho made up\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	got, err := runHardenedGit(t.Context(), fx.workDir, os.Environ(), "show", "HEAD:a.txt")
+	if err != nil || got != "a" {
+		t.Fatalf("git said %q (%v), want a", got, err)
 	}
 }

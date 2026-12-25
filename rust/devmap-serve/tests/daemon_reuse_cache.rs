@@ -269,7 +269,7 @@ fn a_warm_analysis_follows_the_files_that_were_resolved_again() {
             ),
             (
                 "factory.ts",
-                format!("import { Alpha } from './models';\nexport function make(): {returned} {\n  return new Alpha();\n}\n"),
+                format!("import {{ Alpha }} from './models';\nexport function make(): {returned} {{\n  return new Alpha();\n}}\n"),
             ),
             (
                 "caller.ts",
@@ -280,13 +280,31 @@ fn a_warm_analysis_follows_the_files_that_were_resolved_again() {
         }
     };
     let full = || devmap_serve::DaemonBuildRequest { full: true };
+    // The rows come in no order, and a warm build writes them in another one.
     let said = |store: &Store| {
         let analysis = serde_json::to_value(store.latest_analysis().unwrap()).unwrap();
-        (
+        let dead = analysis["dead_symbols"].as_array().unwrap();
+        let mut said = [
             store.latest_edges_for_test().unwrap(),
-            analysis["dead_symbols"].clone(),
-            analysis["resolution_rate"].clone(),
-        )
+            dead.iter().map(|symbol| symbol.to_string()).collect(),
+            vec![analysis["resolution_rate"].to_string()],
+        ];
+        said.iter_mut()
+            .for_each(|rows: &mut Vec<String>| rows.sort());
+        said
+    };
+    // Every row counts as often as it is there.
+    let only_in = |rows: &[String], others: &[String]| {
+        let mut others = others.to_vec();
+        let mut only = rows.to_vec();
+        only.retain(|row| match others.iter().position(|other| other == row) {
+            Some(at) => {
+                others.swap_remove(at);
+                false
+            }
+            None => true,
+        });
+        only
     };
     let mut wrong = Vec::new();
     for (before, after) in [("Alpha | string", "Alpha"), ("Alpha", "Alpha | string")] {
@@ -312,11 +330,19 @@ fn a_warm_analysis_follows_the_files_that_were_resolved_again() {
             write(&cold, after);
             cold.daemon().run_incremental_build(full()).unwrap();
             let (warm, cold) = (said(&warm.store()), said(&cold.store()));
-            assert_ne!(first.0, cold.0, "premise: the edges differ");
-            assert_ne!(first.1, cold.1, "premise: the dead symbols differ");
-            assert_eq!(warm.0, cold.0, "the edges come from the resolver");
-            if warm != cold {
-                wrong.push(format!("{before} to {after}, drained: {drained}"));
+            assert_ne!(first[0], cold[0], "premise: the edges differ");
+            assert_ne!(first[1], cold[1], "premise: the dead symbols differ");
+            for (what, (warm, cold)) in ["edges", "dead symbols", "resolution rate"]
+                .into_iter()
+                .zip(warm.iter().zip(&cold))
+            {
+                if warm != cold {
+                    wrong.push(format!(
+                        "{what}, {before} to {after}, drained: {drained}: only warm {:?}, only cold {:?}",
+                        only_in(warm, cold),
+                        only_in(cold, warm)
+                    ));
+                }
             }
         }
     }

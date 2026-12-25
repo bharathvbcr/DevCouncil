@@ -851,6 +851,18 @@ fn classify_pending_entry(
              are queued under their own names"
                 .to_string(),
         ),
+        // As for a refused path below: work only while the graph has rows for it.
+        devmap_extract::CandidateKind::NotUnderThisName => {
+            if still_claimed(canonical, indexed) {
+                Ok(())
+            } else {
+                Err(
+                    "reached through a linked directory, which discovery never descends; a file \
+                     in the repository is queued under its own name"
+                        .to_string(),
+                )
+            }
+        }
         // A socket, fifo or device. Never a source this build reads.
         devmap_extract::CandidateKind::Other => Err("not a regular file or directory".to_string()),
         // Refused by discovery — a link out of the repository, or one whose
