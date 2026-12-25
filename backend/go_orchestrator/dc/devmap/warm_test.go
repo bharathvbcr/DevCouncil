@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -761,6 +762,48 @@ func TestWarmMCPOwnerContextCancelKillsProcess(t *testing.T) {
 	cancel()
 	if !waitPidGone(t, pids[0], 2*time.Second) {
 		t.Fatalf("mcp pid %d survived cancellation of its owner context", pids[0])
+	}
+}
+
+func TestWarmMCPSessionUsesClientEnv(t *testing.T) {
+	t.Setenv("DEVCOUNCIL_WEBHOOK_SECRET", "topsecret")
+	root := t.TempDir()
+	helper := writeWarmHelperWrapper(t, "ok", root, filepath.Join(t.TempDir(), "spawns.log"))
+	envLog := filepath.Join(t.TempDir(), "env.log")
+	bin := filepath.Join(t.TempDir(), "devmap")
+	script := fmt.Sprintf("#!/bin/sh\necho \"${DEVCOUNCIL_WEBHOOK_SECRET:-unset} ${CLIENT_MARK:-unset} ${DEVMAP_MCP_TOOLS:-unset}\" >> %q\nexec %q \"$@\"\n", envLog, helper)
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		env  []string
+		want string
+	}{
+		{"inherited", nil, "topsecret unset all"},
+		{"restricted", []string{"PATH=" + os.Getenv("PATH"), "CLIENT_MARK=mine", "DEVMAP_MCP_TOOLS=core"}, "unset mine all"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(envLog, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			c := NewWarm(bin, root)
+			c.Env = tc.env
+			defer c.Close()
+			if _, err := c.Search(WithCall(context.Background()), "Alpha"); err != nil {
+				t.Fatalf("search: %v", err)
+			}
+			raw, err := os.ReadFile(envLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if lines := strings.Split(strings.TrimSpace(string(raw)), "\n"); !slices.Contains(lines, tc.want) {
+				t.Fatalf("no devmap process ran with %q, got %q", tc.want, lines)
+			}
+			if tc.env != nil && strings.Contains(string(raw), "topsecret") {
+				t.Fatalf("the restricted client leaked the parent environment: %q", raw)
+			}
+		})
 	}
 }
 

@@ -212,7 +212,7 @@ type mcpSession struct {
 	reaped atomic.Bool
 }
 
-func startMCPSession(ctx, owner context.Context, binary, root string, maxOut, maxErr int) (*mcpSession, error) {
+func startMCPSession(ctx, owner context.Context, binary, root string, env []string, maxOut, maxErr int) (*mcpSession, error) {
 	if binary == "" {
 		return nil, errors.New("no devmap binary configured")
 	}
@@ -236,7 +236,11 @@ func startMCPSession(ctx, owner context.Context, binary, root string, maxOut, ma
 	cmd.Dir = root
 	// This session asks for tools outside the default `core` set, such as
 	// devmap_dependencies, and an inherited DEVMAP_MCP_TOOLS must not hide them.
-	cmd.Env = append(os.Environ(), "DEVMAP_MCP_TOOLS=all")
+	// A client that restricts its environment restricts this process too.
+	if env == nil {
+		env = os.Environ()
+	}
+	cmd.Env = append(append([]string(nil), env...), "DEVMAP_MCP_TOOLS=all")
 	cmd.WaitDelay = 500 * time.Millisecond
 
 	stdin, err := cmd.StdinPipe()
@@ -743,7 +747,7 @@ func (c *Client) getOrStartWarmSession(ctx context.Context) (*mcpSession, error)
 	if c.warm != nil && c.warm.isAlive() {
 		return c.warm, nil
 	}
-	sess, err := startMCPSession(ctx, c.ownerCtx, c.Binary, c.Root, c.maxOutput, c.maxStderr)
+	sess, err := startMCPSession(ctx, c.ownerCtx, c.Binary, c.Root, c.Env, c.maxOutput, c.maxStderr)
 	if err != nil {
 		return nil, err
 	}
