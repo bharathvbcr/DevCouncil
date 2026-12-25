@@ -12,7 +12,7 @@
 | `codeql` | CLI | 1.000 | 1.000 | 1.000 | 288 of 288 | 0 of 288 | 0 of 120 |
 | `codegraph` | CLI | 1.000 | 0.976 | 0.988 | 281 of 281 | 7 of 288 | 0 of 120 |
 | `codegraph` | MCP | 1.000 | 0.976 | 0.988 | 281 of 281 | 7 of 288 | 0 of 120 |
-| `serena` | MCP | 1.000 | 0.930 | 0.964 | 267 of 267 | 20 of 287 | 1 of 120 |
+| `serena` | MCP | 1.000 | 0.937 | 0.968 | 269 of 269 | 18 of 287 | 1 of 120 |
 | `devmap` | CLI | 1.000 | 0.903 | 0.949 | 260 of 260 | 28 of 288 | 0 of 120 |
 | `devmap` | MCP | 1.000 | 0.903 | 0.949 | 260 of 260 | 28 of 288 | 0 of 120 |
 | `graphify` | MCP | 0.996 | 0.823 | 0.901 | 237 of 238 | 51 of 288 | 0 of 120 |
@@ -46,7 +46,7 @@ An unverified name is one whose answer could not be read or was not given. It co
 | `graphify` | MCP | 1.000 / 0.755 | 1.000 / 0.929 | 0.975 / 0.549 | 1.000 / 1.000 |
 | `gortex` | CLI | 1.000 / 0.755 | 0.980 / 1.000 | 0.956 / 0.915 | 1.000 / 0.571 |
 | `gortex` | MCP | 1.000 / 0.755 | 0.980 / 1.000 | 0.956 / 0.915 | 1.000 / 0.571 |
-| `serena` | MCP | 1.000 / 0.750 | 1.000 / 1.000 | 1.000 / 0.915 | 1.000 / 0.971 |
+| `serena` | MCP | 1.000 / 0.750 | 1.000 / 1.000 | 1.000 / 0.915 | 1.000 / 1.000 |
 | `codeql` | CLI | 1.000 / 1.000 | 1.000 / 1.000 | 1.000 / 1.000 | 1.000 / 1.000 |
 
 ## What the misses are
@@ -56,7 +56,7 @@ An unverified name is one whose answer could not be read or was not given. It co
 - **click's `get_help_extra`** has 11 callers that hold the object in a variable. CodeGraph and CodeQL find all of them, DevMap 9, and the other tools none.
 - **zod's `core._float32(…)`** and similar calls go through a namespace re-export. codebase-memory-mcp, GitNexus and Gortex miss them all.
 - **Wrong callers** (codebase-memory-mcp 8, Gortex 5, GitNexus 1, Graphify 1) are mostly calls to a standard-library function with the same name.
-- **Serena** returned an empty answer for zod's `_float32` in 2 of 4 runs of this harness, this one included. It never found click's `_is_console`, which is unverified here.
+- **Serena** finds every caller in zod here, but its answer can depend on load. In 5 runs of this harness it returned nothing for zod's `_float32` twice, both times with other heavy work on the machine. The zod figures are from a repeat with nothing else running. It never found click's `_is_console`, which is unverified here.
 - **Graphify's CLI** answers "no unique node match" for click's `_handle_parse_result` even in the form its own message asks for. Its MCP server resolves the same name.
 
 ## Reference
@@ -76,7 +76,7 @@ A name is eligible only if the repository defines it once as a function and ever
 - Names defined more than once are excluded, so this does not test how a tool tells namesakes apart.
 - A tool that answered "ambiguous" was asked again with the definition's file and line. Tools that need a file from the start (Serena) got it from their own search.
 - SCIP is the reference, so it is not scored. Aider has no caller query. Semgrep has no call graph.
-- The timings in the raw data are not a benchmark: two repositories ran at once.
+- The timings in the raw data are not a benchmark: click, zap and ripgrep shared the machine with other runs.
 
 ## Tools
 

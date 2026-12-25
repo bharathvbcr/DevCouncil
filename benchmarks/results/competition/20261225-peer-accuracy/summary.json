@@ -3413,12 +3413,12 @@
         "direct": {
           "capped_answers": 0,
           "expected": 70,
-          "f1": 0.9855072463768115,
+          "f1": 1.0,
           "precision": 1.0,
-          "recall": 0.9714285714285714,
-          "returned": 68,
+          "recall": 1.0,
+          "returned": 70,
           "symbols": 30,
-          "true_positives": 68,
+          "true_positives": 70,
           "unverified_cells": 0
         },
         "interface": {
@@ -3446,14 +3446,14 @@
       },
       "capped_answers": 0,
       "expected": 70,
-      "f1": 0.9855072463768115,
+      "f1": 1.0,
       "outside_truth": 0,
       "precision": 1.0,
-      "recall": 0.9714285714285714,
-      "returned": 68,
+      "recall": 1.0,
+      "returned": 70,
       "status": "measured",
       "symbols": 30,
-      "true_positives": 68,
+      "true_positives": 70,
       "unverified_cells": 0
     }
   },

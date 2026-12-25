@@ -186,7 +186,7 @@ For the full per-tool breakdown, caveats, and methodology, see
 <!-- BEGIN GENERATED: devmap-readme-benchmarks -->
 **Short answer (separate dated sessions — do not mix numbers across sessions or corpora):**
 
-- **2026-12-25: direct-caller F1 against compiler indexes of `click`, `zap`, `ripgrep`, `zod`, better of CLI and MCP:** CodeQL 1.000, CodeGraph 0.988, Serena 0.964 (1 of 120 symbols unverified), DevMap 0.949, Graphify 0.901, Gortex 0.901, codebase-memory-mcp 0.891, GitNexus 0.839. Raw data: [REPORT.md](../../benchmarks/results/competition/20261225-peer-accuracy/REPORT.md).
+- **2026-12-25: direct-caller F1 against compiler indexes of `click`, `zap`, `ripgrep`, `zod`, better of CLI and MCP:** CodeQL 1.000, CodeGraph 0.988, Serena 0.968 (1 of 120 symbols unverified), DevMap 0.949, Graphify 0.901, Gortex 0.901, codebase-memory-mcp 0.891, GitNexus 0.839. Raw data: [REPORT.md](../../benchmarks/results/competition/20261225-peer-accuracy/REPORT.md).
 - **Latest Orbit session (2026-11-05, DevMap 0.2.5 schema 29 vs `orbit 0.163.0-38-g3d379c2`, 5 repositories, min of 5 interleaved reps):** Orbit beat DevMap 0.2.5 on **4/5 cold indexes** (1.7×–2.7× faster), **4/5 one-file edits** (1.3×–3.2× faster), **4/8 symbol queries** (median of 5), **5/5 store sizes** (3.4×–4.7× smaller), and **3/5 cold peak RSS** cells. DevMap 0.2.5 led **4/5 unchanged refreshes** (Orbit led `scholarlm` 0.17 s vs 0.34 s) and `scholarlm` cold index (7.39 s vs 10.70 s) and one-file edit (3.20 s vs 18.08 s). In the 2026-11-19 follow-up (4 repos), DevMap `290e355b` retired **2.3×–9.9×** Orbit's instructions on one-file edits. Sources: [REPORT.md](../../benchmarks/results/competition/20261105-orbit/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261105-orbit/summary.json) · [provenance.json](../../benchmarks/results/competition/20261105-orbit/provenance.json).
 
 ### Latest noise-gated six-tool latency
@@ -219,7 +219,7 @@ All repositories pooled. A symbol a tool refused, or answered in a shape the har
 | CodeQL | CLI | 1.000 | 1.000 | 1.000 | 0/120 |
 | CodeGraph | CLI | 1.000 | 0.976 | 0.988 | 0/120 |
 | CodeGraph | MCP | 1.000 | 0.976 | 0.988 | 0/120 |
-| Serena | MCP | 1.000 | 0.930 | 0.964 | 1/120 |
+| Serena | MCP | 1.000 | 0.937 | 0.968 | 1/120 |
 | **DevMap** | CLI | 1.000 | 0.903 | 0.949 | 0/120 |
 | **DevMap** | MCP | 1.000 | 0.903 | 0.949 | 0/120 |
 | Graphify | MCP | 0.996 | 0.823 | 0.901 | 0/120 |
@@ -306,7 +306,7 @@ By repository:
 | Graphify (zod) | CLI | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
 | Graphify (zod) | MCP | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
 | Serena (zod) | CLI | not supported | not supported | not supported | 0 |
-| Serena (zod) | MCP | 1.000 / 0.971 / 0.986 | — (0 symbols) | — (0 symbols) | 0 |
+| Serena (zod) | MCP | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
 
 *Peers not asked in this run:* `scip`, `semgrep`.
 

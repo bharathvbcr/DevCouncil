@@ -27589,12 +27589,12 @@
        "direct": {
         "capped_answers": 0,
         "expected": 70,
-        "f1": 0.9855072463768115,
+        "f1": 1.0,
         "precision": 1.0,
-        "recall": 0.9714285714285714,
-        "returned": 68,
+        "recall": 1.0,
+        "returned": 70,
         "symbols": 30,
-        "true_positives": 68,
+        "true_positives": 70,
         "unverified_cells": 0
        },
        "interface": {
@@ -27622,7 +27622,7 @@
       },
       "capped_answers": 0,
       "expected": 70,
-      "f1": 0.9855072463768115,
+      "f1": 1.0,
       "outside_truth": 0,
       "per_symbol": [
        {
@@ -27719,24 +27719,15 @@
        {
         "expected": 2,
         "extra": [],
-        "f1": null,
+        "f1": 1.0,
         "incomplete": false,
-        "missed": [
-         [
-          "packages/zod/src/v4/classic/schemas.ts",
-          "never"
-         ],
-         [
-          "packages/zod/src/v4/mini/schemas.ts",
-          "never"
-         ]
-        ],
-        "precision": null,
-        "recall": 0.0,
-        "returned": 0,
+        "missed": [],
+        "precision": 1.0,
+        "recall": 1.0,
+        "returned": 2,
         "status": "measured",
         "symbol": "_never",
-        "true_positives": 0
+        "true_positives": 2
        },
        {
         "expected": 2,
@@ -28026,20 +28017,20 @@
        }
       ],
       "precision": 1.0,
-      "recall": 0.9714285714285714,
-      "returned": 68,
+      "recall": 1.0,
+      "returned": 70,
       "status": "measured",
       "symbols": 30,
-      "true_positives": 68,
+      "true_positives": 70,
       "unverified_cells": 0
      }
     }
    },
    "store_sizes": {
     "cbm": {
-     "cache_dir_bytes": 25101199,
-     "repo_artifact_bytes": 3636957,
-     "total_bytes": 28738156
+     "cache_dir_bytes": 25166735,
+     "repo_artifact_bytes": 3640785,
+     "total_bytes": 28807520
     }
    }
   }

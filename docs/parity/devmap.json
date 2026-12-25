@@ -522,7 +522,7 @@
       "tool_id": "serena",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "MCP found 267 of 287 direct callers with 0 wrong (precision 1.000, recall 0.930, 1 name unverified) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
+      "summary": "MCP found 269 of 287 direct callers with 0 wrong (precision 1.000, recall 0.937, 1 name unverified) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
       "pinned_version": "2.1.0",
       "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
