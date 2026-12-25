@@ -142,7 +142,7 @@ type WorktreesUnreadError struct {
 
 func (e *WorktreesUnreadError) Error() string {
 	return fmt.Sprintf("%v, or in a worktree of it that is not known, because %s could not be read (%v): "+
-		"`git worktree repair` mends it, and `git worktree prune` drops the record of a worktree that is gone",
+		"`git worktree repair`, run by you in a terminal, mends it, and `git worktree prune` drops the record of a worktree that is gone",
 		ErrRepositoryLocal, e.Record, e.Reason)
 }
 

@@ -268,7 +268,7 @@ func wantUnread(t *testing.T, got string, err error, record string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want = filepath.Join(want, filepath.Base(record)); unread.Record != want || !strings.Contains(unread.Error(), "git worktree repair") {
+	if want = filepath.Join(want, filepath.Base(record)); unread.Record != want || !strings.Contains(unread.Error(), "`git worktree repair`, run by you in a terminal") {
 		t.Errorf("the error is %q about %s, want one about %s that says what to do", unread, unread.Record, want)
 	}
 }

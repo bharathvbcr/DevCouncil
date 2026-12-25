@@ -39,7 +39,11 @@ tools' `dc_proc::repository_top` is the same rule. The other checkouts of the
 repository, which its worktree records name, are inside as well. When a record
 cannot be read, even a moment later, the host takes only a program that the user
 can change neither itself nor through a directory or link on the way to it, or
-one named explicitly; the refusal names the record and how to mend it. The host's git runners (`get_diff`, repository
+one named explicitly; the refusal names the record and how to mend it. On Windows
+the host does not ask who can change a program, and an account that can change
+every file, root's, has none it cannot: there one such record stops every search
+by name, git's included, until it is mended. The policy gate can refuse the
+repair to an agent for the same record, so the user runs it. The host's git runners (`get_diff`, repository
 probing and verification's diff) resolve `git` through `proc.LookPathOutside`
 too.
 
