@@ -258,7 +258,7 @@ class Recorder:
 
     def read_output(self, record: dict, tool: str) -> object:
         if not record["ok"]:
-            # Graphify exits 1 when a name is ambiguous, with the candidates on stderr.
+            # Graphify fails when a name is ambiguous, with the candidates on stderr.
             said = (self.out / record["stderr"]).read_text(encoding="utf-8", errors="replace")
             if tool == "graphify" and said.startswith("Ambiguous: "):
                 return {"native_text": said}

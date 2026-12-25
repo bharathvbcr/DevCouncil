@@ -121,9 +121,13 @@
     {
       "tool_id": "devmap",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "The 2026-12-21 figures are withdrawn: their truth manifest records no indexer digest and names indexer versions that were never released. Needs a run against a verified SCIP oracle"
+      "status": "verified",
+      "summary": "CLI and MCP each found 260 of 288 direct callers with 0 wrong (precision 1.000, recall 0.903) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
+      "pinned_version": "0.2.5",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-accuracy/summary.json"
     },
     {
       "tool_id": "devmap",
@@ -215,7 +219,7 @@
       "dimension_id": "symbol_reference_accuracy",
       "status": "unverified",
       "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Sourcegraph/SCIP binary on the benchmark corpora to measure symbol and reference accuracy"
+      "blocker_reason": "Its indexes are the reference the other tools are scored against, so it cannot be scored by the same run"
     },
     {
       "tool_id": "sourcegraph-scip",
@@ -288,9 +292,13 @@
     {
       "tool_id": "github-codeql",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned GitHub CodeQL binary on the benchmark corpora to measure symbol and reference accuracy"
+      "status": "verified",
+      "summary": "CLI found 288 of 288 direct callers with 0 wrong (precision 1.000, recall 1.000) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
+      "pinned_version": "2.27.7",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-accuracy/summary.json"
     },
     {
       "tool_id": "github-codeql",
@@ -365,7 +373,7 @@
       "dimension_id": "symbol_reference_accuracy",
       "status": "unverified",
       "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Semgrep binary on the benchmark corpora to measure symbol and reference accuracy"
+      "blocker_reason": "Semgrep CE has no caller query, so the caller benchmark has nothing to ask it"
     },
     {
       "tool_id": "semgrep",
@@ -440,7 +448,7 @@
       "dimension_id": "symbol_reference_accuracy",
       "status": "unverified",
       "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Aider repo-map binary on the benchmark corpora to measure symbol and reference accuracy"
+      "blocker_reason": "Aider's repo map has no caller query, so the caller benchmark has nothing to ask it"
     },
     {
       "tool_id": "aider-repo-map",
@@ -513,9 +521,13 @@
     {
       "tool_id": "serena",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Serena binary on the benchmark corpora to measure symbol and reference accuracy"
+      "status": "verified",
+      "summary": "MCP found 267 of 287 direct callers with 0 wrong (precision 1.000, recall 0.930, 1 name unverified) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
+      "pinned_version": "2.1.0",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-accuracy/summary.json"
     },
     {
       "tool_id": "serena",
@@ -589,9 +601,13 @@
     {
       "tool_id": "codegraph",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "The 2026-12-21 figures are withdrawn: their truth manifest records no indexer digest and names indexer versions that were never released. Needs a run against a verified SCIP oracle"
+      "status": "verified",
+      "summary": "CLI and MCP each found 281 of 288 direct callers with 0 wrong (precision 1.000, recall 0.976) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
+      "pinned_version": "1.6.7",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-accuracy/summary.json"
     },
     {
       "tool_id": "codegraph",
@@ -677,9 +693,13 @@
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "The 2026-12-21 figures are withdrawn: their truth manifest records no indexer digest and names indexer versions that were never released. Needs a run against a verified SCIP oracle"
+      "status": "verified",
+      "summary": "CLI and MCP each found 238 of 288 direct callers with 8 wrong (precision 0.967, recall 0.826) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
+      "pinned_version": "0.13.0",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-accuracy/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
@@ -765,9 +785,13 @@
     {
       "tool_id": "graphify",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "The 2026-12-21 figures are withdrawn: their truth manifest records no indexer digest and names indexer versions that were never released. Needs a run against a verified SCIP oracle"
+      "status": "verified",
+      "summary": "CLI found 236 of 287 direct callers with 1 wrong (precision 0.996, recall 0.822, 1 name unverified); MCP found 237 of 288 direct callers with 1 wrong (precision 0.996, recall 0.823) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
+      "pinned_version": "0.9.133",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-accuracy/summary.json"
     },
     {
       "tool_id": "graphify",
@@ -853,9 +877,13 @@
     {
       "tool_id": "gitnexus",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "The 2026-12-21 figures are withdrawn: their truth manifest records no indexer digest and names indexer versions that were never released. Needs a run against a verified SCIP oracle"
+      "status": "verified",
+      "summary": "CLI and MCP each found 209 of 288 direct callers with 1 wrong (precision 0.995, recall 0.726) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
+      "pinned_version": "1.6.12",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-accuracy/summary.json"
     },
     {
       "tool_id": "gitnexus",
@@ -940,9 +968,13 @@
     {
       "tool_id": "gortex",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Gortex v0.64.14 requires a running resident daemon; isolated per-arm GORTEX_HOME cold reindex exited non-zero in 20261221-sixtool-accuracy"
+      "status": "verified",
+      "summary": "CLI and MCP each found 240 of 288 direct callers with 5 wrong (precision 0.980, recall 0.833) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
+      "pinned_version": "v0.64.14+9c9e5c224",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-accuracy/summary.json"
     },
     {
       "tool_id": "gortex",

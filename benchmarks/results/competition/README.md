@@ -19,6 +19,7 @@ Each row is a separate benchmark session. **Do not compare cells across sessions
 
 | Run | Date | Mode | Corpora | Measured tools / arms | Artifacts |
 |---|---|---|---:|---|---|
+| `20261225-peer-accuracy` | 2026-12-25 | `accuracy` | 4 | devmap, codegraph, cbm, gitnexus, graphify, gortex, serena, aider, codeql | [REPORT.md](20261225-peer-accuracy/REPORT.md) · [summary.json](20261225-peer-accuracy/summary.json) · [accuracy.json](20261225-peer-accuracy/accuracy.json) |
 | `20261221-sixtool-latency` | 2026-12-21 | `latency` | 1 | devmap, codegraph, cbm, gitnexus, graphify, gortex | [REPORT.md](20261221-sixtool-latency/REPORT.md) · [summary.json](20261221-sixtool-latency/summary.json) · [latency.json](20261221-sixtool-latency/latency.json) |
 | `20261221-sixtool-accuracy` | 2026-12-21 | `accuracy`, withdrawn: oracle not verified | 1 | devmap, codegraph, cbm, gitnexus, graphify, gortex | [REPORT.md](20261221-sixtool-accuracy/REPORT.md) · [summary.json](20261221-sixtool-accuracy/summary.json) · [accuracy.json](20261221-sixtool-accuracy/accuracy.json) |
 | `20261218-scip-accuracy` | 2026-12-18 | `accuracy`, withdrawn: oracle not verified | 1 | devmap | [REPORT.md](20261218-scip-accuracy/REPORT.md) · [summary.json](20261218-scip-accuracy/summary.json) · [accuracy.json](20261218-scip-accuracy/accuracy.json) |

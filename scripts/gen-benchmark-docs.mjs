@@ -898,7 +898,7 @@ export function renderScipAccuracyBlock(accuracyRun, relCompBase = "../../benchm
   if (skipped.length > 0) {
     lines.push(
       "",
-      `*Skipped peers (not installed on host):* ${skipped.map((t) => `\`${t}\``).join(", ")}.`
+      `*Peers not asked in this run:* ${skipped.map((t) => `\`${t}\``).join(", ")}.`
     );
   }
   return lines.join("\n");

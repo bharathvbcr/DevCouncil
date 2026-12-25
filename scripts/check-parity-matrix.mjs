@@ -86,6 +86,7 @@ const SEMVER_OR_TAG_RE =
 const COMMIT_HASH_RE = /^[0-9a-f]{7,40}$/i;
 
 const MANIFEST_TOOL_ALIASES = {
+  "github-codeql": ["codeql"],
   "codebase-memory-mcp": ["cbm"],
 };
 
@@ -245,8 +246,8 @@ function matchesManifestVersion(pinnedVersion, manifestVersion) {
 
   // Handle verbose CLI version banners such as:
   // "devmap 0.2.5 (store schema 29, code graph schema 2, extract schema 98, build 5a4a15e7a6ff)"
-  // or "orbit 0.163.0-38-g3d379c2"
-  const bannerVerMatch = /^[a-z0-9._-]+\s+(v?\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?:\s|$)/i.exec(
+  // or "orbit 0.163.0-38-g3d379c2" or "CodeQL command-line toolchain release 2.27.7."
+  const bannerVerMatch = /^[a-z0-9._-]+(?:\s+command-line toolchain release)?\s+(v?\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\.?(?:\s|$)/i.exec(
     recorded
   );
   if (bannerVerMatch && stripLeadingV(pinned) === stripLeadingV(bannerVerMatch[1])) {

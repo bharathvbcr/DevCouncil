@@ -26,6 +26,7 @@ summary below.
 <!-- BEGIN GENERATED: devmap-comparison-summary -->
 **Short answer (separate dated sessions — do not mix numbers across sessions or corpora):**
 
+- **2026-12-25: direct-caller F1 against compiler indexes of `click`, `zap`, `ripgrep`, `zod`, better of CLI and MCP:** CodeQL 1.000, CodeGraph 0.988, Serena 0.964 (1 of 120 symbols unverified), DevMap 0.949, Graphify 0.901, Gortex 0.901, codebase-memory-mcp 0.891, GitNexus 0.839. Raw data: [REPORT.md](../../benchmarks/results/competition/20261225-peer-accuracy/REPORT.md).
 - **Latest Orbit session (2026-11-05, DevMap 0.2.5 schema 29 vs `orbit 0.163.0-38-g3d379c2`, 5 repositories, min of 5 interleaved reps):** Orbit beat DevMap 0.2.5 on **4/5 cold indexes** (1.7×–2.7× faster), **4/5 one-file edits** (1.3×–3.2× faster), **4/8 symbol queries** (median of 5), **5/5 store sizes** (3.4×–4.7× smaller), and **3/5 cold peak RSS** cells. DevMap 0.2.5 led **4/5 unchanged refreshes** (Orbit led `scholarlm` 0.17 s vs 0.34 s) and `scholarlm` cold index (7.39 s vs 10.70 s) and one-file edit (3.20 s vs 18.08 s). In the 2026-11-19 follow-up (4 repos), DevMap `290e355b` retired **2.3×–9.9×** Orbit's instructions on one-file edits. Sources: [REPORT.md](../../benchmarks/results/competition/20261105-orbit/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261105-orbit/summary.json) · [provenance.json](../../benchmarks/results/competition/20261105-orbit/provenance.json).
 <!-- END GENERATED: devmap-comparison-summary -->
 
@@ -36,21 +37,21 @@ caveats, and limits before quoting any figure.
 ## 10-Peer Parity Coverage
 
 <!-- BEGIN GENERATED: devmap-parity-overview -->
-Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2026-12-25) · **Coverage:** 60/99 total cells verified · 52/90 competitor cells verified · **Stale (>90d):** 0 · **Unverified paths:** 10 `accuracy_harness`, 29 `competition_bench` ([Unverified Cells](../parity/devmap.md#unverified-cells)). Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
+Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2026-12-25) · **Coverage:** 68/99 total cells verified · 59/90 competitor cells verified · **Stale (>90d):** 0 · **Unverified paths:** 10 `accuracy_harness`, 21 `competition_bench` ([Unverified Cells](../parity/devmap.md#unverified-cells)). Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
 
 | Tool | Peer group | Verified cells | Stale cells | Pinned versions | Source types |
 | --- | --- | ---: | ---: | --- | --- |
-| **DevMap** | `internal` | 8/9 | 0 | `0.2.5`, `fd3b27d139840fd33878d870a54e24cf9e1f2368`, `v0.2.3` | `reproduced_run`, `public_doc` |
+| **DevMap** | `internal` | 9/9 | 0 | `0.2.5`, `fd3b27d139840fd33878d870a54e24cf9e1f2368`, `v0.2.3` | `reproduced_run`, `public_doc` |
 | Sourcegraph/SCIP | `code_intelligence` | 4/9 | 0 | `8.1`, `v0.10.0` | `public_doc` |
-| GitHub CodeQL | `code_intelligence` | 4/9 | 0 | `v2.27.7`, `4810584fb4e8cbac9a162cda0bdcad0b35de0dea` | `public_doc` |
+| GitHub CodeQL | `code_intelligence` | 5/9 | 0 | `v2.27.7`, `2.27.7`, `4810584fb4e8cbac9a162cda0bdcad0b35de0dea` | `public_doc`, `reproduced_run` |
 | Semgrep | `code_intelligence` | 4/9 | 0 | `v1.190.0` | `public_doc` |
 | Aider repo-map | `code_intelligence` | 4/9 | 0 | `v0.86.2` | `public_doc` |
-| Serena | `code_intelligence` | 4/9 | 0 | `v2.1.0` | `public_doc` |
-| CodeGraph | `local_graph` | 7/9 | 0 | `1.6.7`, `v1.6.0`, `v1.6.7` | `reproduced_run`, `public_doc` |
-| codebase-memory-mcp | `local_graph` | 7/9 | 0 | `0.13.0`, `v0.10.8` | `reproduced_run`, `public_doc` |
-| Graphify | `local_graph` | 7/9 | 0 | `0.9.132`, `0.9.59` | `reproduced_run`, `public_doc` |
-| GitNexus | `local_graph` | 7/9 | 0 | `1.6.12`, `1.6.9` | `reproduced_run`, `public_doc` |
-| Gortex | `local_graph` | 4/9 | 0 | `v0.64.14`, `v0.64.3` | `public_doc` |
+| Serena | `code_intelligence` | 5/9 | 0 | `v2.1.0`, `2.1.0` | `public_doc`, `reproduced_run` |
+| CodeGraph | `local_graph` | 8/9 | 0 | `1.6.7`, `v1.6.0`, `v1.6.7` | `reproduced_run`, `public_doc` |
+| codebase-memory-mcp | `local_graph` | 8/9 | 0 | `0.13.0`, `v0.10.8` | `reproduced_run`, `public_doc` |
+| Graphify | `local_graph` | 8/9 | 0 | `0.9.132`, `0.9.133`, `0.9.59` | `reproduced_run`, `public_doc` |
+| GitNexus | `local_graph` | 8/9 | 0 | `1.6.12`, `1.6.9` | `reproduced_run`, `public_doc` |
+| Gortex | `local_graph` | 5/9 | 0 | `v0.64.14`, `v0.64.14+9c9e5c224`, `v0.64.3` | `public_doc`, `reproduced_run` |
 <!-- END GENERATED: devmap-parity-overview -->
 
 ## Latest session: DevMap 0.2.5 vs Orbit (2026-11-05)
@@ -227,9 +228,105 @@ them. The same runs marked several peers unverified because the harness
 could not read their output.
 
 <!-- BEGIN GENERATED: devmap-scip-accuracy -->
+Session: `20261225-peer-accuracy` (2026-12-25, corpus: `click`, `zap`, `ripgrep`, `zod`, measured: `devmap`, `codegraph`, `cbm`, `gitnexus`, `graphify`, `gortex`, `serena`, `aider`, `codeql`). Raw data: [REPORT.md](../../benchmarks/results/competition/20261225-peer-accuracy/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261225-peer-accuracy/summary.json) · [accuracy.json](../../benchmarks/results/competition/20261225-peer-accuracy/accuracy.json).
+
+All repositories pooled. A symbol a tool refused, or answered in a shape the harness cannot read, is unverified and leaves that tool's score, so read F1 together with the last column.
+
+| Tool | Transport | Precision | Recall | F1 | Unverified symbols |
+|---|---|---:|---:|---:|---:|
+| CodeQL | CLI | 1.000 | 1.000 | 1.000 | 0/120 |
+| CodeGraph | CLI | 1.000 | 0.976 | 0.988 | 0/120 |
+| CodeGraph | MCP | 1.000 | 0.976 | 0.988 | 0/120 |
+| Serena | MCP | 1.000 | 0.930 | 0.964 | 1/120 |
+| **DevMap** | CLI | 1.000 | 0.903 | 0.949 | 0/120 |
+| **DevMap** | MCP | 1.000 | 0.903 | 0.949 | 0/120 |
+| Graphify | MCP | 0.996 | 0.823 | 0.901 | 0/120 |
+| Graphify | CLI | 0.996 | 0.822 | 0.901 | 1/120 |
+| Gortex | CLI | 0.980 | 0.833 | 0.901 | 0/120 |
+| Gortex | MCP | 0.980 | 0.833 | 0.901 | 0/120 |
+| codebase-memory-mcp | CLI | 0.967 | 0.826 | 0.891 | 0/120 |
+| codebase-memory-mcp | MCP | 0.967 | 0.826 | 0.891 | 0/120 |
+| GitNexus | CLI | 0.995 | 0.726 | 0.839 | 0/120 |
+| GitNexus | MCP | 0.995 | 0.726 | 0.839 | 0/120 |
+
+By repository:
+
 | Tool | Transport | Direct P / R / F1 | Namesake P / R / F1 | Interface P / R / F1 | Unverified cells |
 |---|---|---|---|---|---:|
-| — | — | No SCIP accuracy run committed yet | — | — | 0 |
+| Aider (click) | CLI | not supported | not supported | not supported | 0 |
+| Aider (click) | MCP | not supported | not supported | not supported | 0 |
+| codebase-memory-mcp (click) | CLI | 1.000 / 0.755 / 0.860 | — (0 symbols) | — (0 symbols) | 0 |
+| codebase-memory-mcp (click) | MCP | 1.000 / 0.755 / 0.860 | — (0 symbols) | — (0 symbols) | 0 |
+| CodeGraph (click) | CLI | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
+| CodeGraph (click) | MCP | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
+| CodeQL (click) | CLI | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
+| CodeQL (click) | MCP | not supported | not supported | not supported | 0 |
+| **DevMap** (click) | CLI | 1.000 / 0.959 / 0.979 | — (0 symbols) | — (0 symbols) | 0 |
+| **DevMap** (click) | MCP | 1.000 / 0.959 / 0.979 | — (0 symbols) | — (0 symbols) | 0 |
+| GitNexus (click) | CLI | 1.000 / 0.755 / 0.860 | — (0 symbols) | — (0 symbols) | 0 |
+| GitNexus (click) | MCP | 1.000 / 0.755 / 0.860 | — (0 symbols) | — (0 symbols) | 0 |
+| Gortex (click) | CLI | 1.000 / 0.755 / 0.860 | — (0 symbols) | — (0 symbols) | 0 |
+| Gortex (click) | MCP | 1.000 / 0.755 / 0.860 | — (0 symbols) | — (0 symbols) | 0 |
+| Graphify (click) | CLI | 1.000 / 0.750 / 0.857 | — (0 symbols) | — (0 symbols) | 1 |
+| Graphify (click) | MCP | 1.000 / 0.755 / 0.860 | — (0 symbols) | — (0 symbols) | 0 |
+| Serena (click) | CLI | not supported | not supported | not supported | 0 |
+| Serena (click) | MCP | 1.000 / 0.750 / 0.857 | — (0 symbols) | — (0 symbols) | 1 |
+| Aider (ripgrep) | CLI | not supported | not supported | not supported | 0 |
+| Aider (ripgrep) | MCP | not supported | not supported | not supported | 0 |
+| codebase-memory-mcp (ripgrep) | CLI | 0.903 / 0.915 / 0.909 | — (0 symbols) | — (0 symbols) | 0 |
+| codebase-memory-mcp (ripgrep) | MCP | 0.903 / 0.915 / 0.909 | — (0 symbols) | — (0 symbols) | 0 |
+| CodeGraph (ripgrep) | CLI | 1.000 / 0.915 / 0.956 | — (0 symbols) | — (0 symbols) | 0 |
+| CodeGraph (ripgrep) | MCP | 1.000 / 0.915 / 0.956 | — (0 symbols) | — (0 symbols) | 0 |
+| CodeQL (ripgrep) | CLI | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
+| CodeQL (ripgrep) | MCP | not supported | not supported | not supported | 0 |
+| **DevMap** (ripgrep) | CLI | 1.000 / 0.634 / 0.776 | — (0 symbols) | — (0 symbols) | 0 |
+| **DevMap** (ripgrep) | MCP | 1.000 / 0.634 / 0.776 | — (0 symbols) | — (0 symbols) | 0 |
+| GitNexus (ripgrep) | CLI | 0.977 / 0.592 / 0.737 | — (0 symbols) | — (0 symbols) | 0 |
+| GitNexus (ripgrep) | MCP | 0.977 / 0.592 / 0.737 | — (0 symbols) | — (0 symbols) | 0 |
+| Gortex (ripgrep) | CLI | 0.956 / 0.915 / 0.935 | — (0 symbols) | — (0 symbols) | 0 |
+| Gortex (ripgrep) | MCP | 0.956 / 0.915 / 0.935 | — (0 symbols) | — (0 symbols) | 0 |
+| Graphify (ripgrep) | CLI | 0.975 / 0.549 / 0.703 | — (0 symbols) | — (0 symbols) | 0 |
+| Graphify (ripgrep) | MCP | 0.975 / 0.549 / 0.703 | — (0 symbols) | — (0 symbols) | 0 |
+| Serena (ripgrep) | CLI | not supported | not supported | not supported | 0 |
+| Serena (ripgrep) | MCP | 1.000 / 0.915 / 0.956 | — (0 symbols) | — (0 symbols) | 0 |
+| Aider (zap) | CLI | not supported | not supported | not supported | 0 |
+| Aider (zap) | MCP | not supported | not supported | not supported | 0 |
+| codebase-memory-mcp (zap) | CLI | 0.990 / 0.980 / 0.985 | — (0 symbols) | — (0 symbols) | 0 |
+| codebase-memory-mcp (zap) | MCP | 0.990 / 0.980 / 0.985 | — (0 symbols) | — (0 symbols) | 0 |
+| CodeGraph (zap) | CLI | 1.000 / 0.990 / 0.995 | — (0 symbols) | — (0 symbols) | 0 |
+| CodeGraph (zap) | MCP | 1.000 / 0.990 / 0.995 | — (0 symbols) | — (0 symbols) | 0 |
+| CodeQL (zap) | CLI | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
+| CodeQL (zap) | MCP | not supported | not supported | not supported | 0 |
+| **DevMap** (zap) | CLI | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
+| **DevMap** (zap) | MCP | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
+| GitNexus (zap) | CLI | 1.000 / 0.918 / 0.957 | — (0 symbols) | — (0 symbols) | 0 |
+| GitNexus (zap) | MCP | 1.000 / 0.918 / 0.957 | — (0 symbols) | — (0 symbols) | 0 |
+| Gortex (zap) | CLI | 0.980 / 1.000 / 0.990 | — (0 symbols) | — (0 symbols) | 0 |
+| Gortex (zap) | MCP | 0.980 / 1.000 / 0.990 | — (0 symbols) | — (0 symbols) | 0 |
+| Graphify (zap) | CLI | 1.000 / 0.929 / 0.963 | — (0 symbols) | — (0 symbols) | 0 |
+| Graphify (zap) | MCP | 1.000 / 0.929 / 0.963 | — (0 symbols) | — (0 symbols) | 0 |
+| Serena (zap) | CLI | not supported | not supported | not supported | 0 |
+| Serena (zap) | MCP | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
+| Aider (zod) | CLI | not supported | not supported | not supported | 0 |
+| Aider (zod) | MCP | not supported | not supported | not supported | 0 |
+| codebase-memory-mcp (zod) | CLI | 1.000 / 0.571 / 0.727 | — (0 symbols) | — (0 symbols) | 0 |
+| codebase-memory-mcp (zod) | MCP | 1.000 / 0.571 / 0.727 | — (0 symbols) | — (0 symbols) | 0 |
+| CodeGraph (zod) | CLI | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
+| CodeGraph (zod) | MCP | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
+| CodeQL (zod) | CLI | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
+| CodeQL (zod) | MCP | not supported | not supported | not supported | 0 |
+| **DevMap** (zod) | CLI | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
+| **DevMap** (zod) | MCP | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
+| GitNexus (zod) | CLI | 1.000 / 0.571 / 0.727 | — (0 symbols) | — (0 symbols) | 0 |
+| GitNexus (zod) | MCP | 1.000 / 0.571 / 0.727 | — (0 symbols) | — (0 symbols) | 0 |
+| Gortex (zod) | CLI | 1.000 / 0.571 / 0.727 | — (0 symbols) | — (0 symbols) | 0 |
+| Gortex (zod) | MCP | 1.000 / 0.571 / 0.727 | — (0 symbols) | — (0 symbols) | 0 |
+| Graphify (zod) | CLI | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
+| Graphify (zod) | MCP | 1.000 / 1.000 / 1.000 | — (0 symbols) | — (0 symbols) | 0 |
+| Serena (zod) | CLI | not supported | not supported | not supported | 0 |
+| Serena (zod) | MCP | 1.000 / 0.971 / 0.986 | — (0 symbols) | — (0 symbols) | 0 |
+
+*Peers not asked in this run:* `scip`, `semgrep`.
 <!-- END GENERATED: devmap-scip-accuracy -->
 
 ## Noise-gated latency and host quiescence
