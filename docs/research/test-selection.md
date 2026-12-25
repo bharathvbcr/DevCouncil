@@ -187,7 +187,39 @@ because no fix changes them.
 
 ## Baseline comparison
 
-Pending: no fault had been executed when this section was committed.
+### Tuning repositories (stage 1)
+
+124 usable mutants and 34 usable reverts from `click`, `zap`, `hono` and
+`ripgrep`. No placebo failed; 49 of 9,403 first-run failures (0.5%) did not
+repeat.
+
+`blast` missed 10.5% of mutants [5.6%, 15.8%] while selecting 24.0% of test
+files. Every miss was in `ripgrep` (13 of 24 mutants, 3 of 4 reverts); `click`,
+`zap` and `hono` had none. In 14 of the 16 misses the list was empty. Each miss
+had at least one of these causes:
+
+1. the walk stopped at depth 3 without reaching a test;
+2. the failing test was inline in the changed Rust file itself;
+3. the failing test runs the compiled program, so no call edge leads from it to
+   the code.
+
+### The prototype
+
+`rust/devmap-cli/src/commands/test_widen.rs`, on only when
+`DEVMAP_EXP_TEST_SELECTION=1`, has one rule per cause: walk to depth 16 when the
+first walk finds no test; select a changed Rust file that has inline tests; and
+select the `tests/` of every Cargo package that builds a binary from the changed
+package, directly or through workspace dependencies. With the flag off, the
+selections of all four repositories are identical to those of the unmodified
+build.
+
+On the tuning repositories, which it was designed on, it missed none of the 124
+mutants or 34 reverts while selecting 28.0% of test files (mutants). That is an
+in-sample figure and decides nothing.
+
+### Held-out repositories (stage 2)
+
+Pending: not scored when this section was committed, which froze the prototype.
 
 ## Decision
 

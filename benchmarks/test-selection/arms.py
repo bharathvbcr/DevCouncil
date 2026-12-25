@@ -394,6 +394,7 @@ def main():
             row = {"id": f["id"], "arms": {}}
             for arm, (files, complete, ms, why) in {
                 "blast": dm.blast(locs),
+                "prototype": dm.blast(locs, env={"DEVMAP_EXP_TEST_SELECTION": "1"}),
                 "blast_deep": dm.blast(locs, "--depth", "16"),
                 "affected": dm.affected(locs),
                 "affected_wide": dm.affected(locs, "--budget", "100000", "--depth", "16"),
