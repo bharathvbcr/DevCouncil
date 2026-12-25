@@ -36,7 +36,7 @@
 //! *not* what was indexed. That is exactly the case the basis check exists to
 //! catch, and it surfaces as a `BlobMismatch` rather than as a wrong answer.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use dc_regress::history::HistoryRefusal;
@@ -338,7 +338,7 @@ impl<'a> StoreGraph<'a> {
                     .iter()
                     .map(|(symbol, _)| (symbol.as_str(), band.depth))
             })
-            .chain(seeds.iter().map(|seed| (seed.as_str(), 0)))
+            .chain(walk.seeds.iter().map(|(symbol, _)| (symbol.as_str(), 0)))
             .collect();
         let edges = match self.stacked {
             Some(stacked) => stacked
@@ -349,6 +349,26 @@ impl<'a> StoreGraph<'a> {
         let Some(edges) = edges else {
             return Ok(None);
         };
+        // Whether the walk that stopped at `depth` left out anything above `user`.
+        // A nearby client is not enough to say it did not: its tests may sit
+        // behind wrappers of their own.
+        let cut_above = |user: &str| {
+            let mut seen = HashSet::from([user]);
+            let mut pending = vec![user];
+            while let Some(symbol) = pending.pop() {
+                // Absent means further than this walk went as well.
+                if distances.get(symbol).is_none_or(|&at| at > depth) {
+                    return true;
+                }
+                for &id in edges.into_target_symbol(symbol) {
+                    let caller = edges.source_symbol(id);
+                    if seen.insert(caller) {
+                        pending.push(caller);
+                    }
+                }
+            }
+            false
+        };
         // Keyed by distance first, so the bounded reason names the nearest seams.
         let mut users: BTreeMap<(usize, &str), BTreeSet<&str>> = BTreeMap::new();
         for id in 0..edges.len() as u32 {
@@ -358,15 +378,14 @@ impl<'a> StoreGraph<'a> {
                 continue;
             }
             // The walk must have come through the seam: a client may also start
-            // a binary that the change is not compiled into. A user nearer than
-            // `depth` had its own callers walked already.
+            // a binary that the change is not compiled into.
             let (Some(&target), Some(&user)) = (
                 distances.get(edges.target_symbol(id)),
                 distances.get(edges.source_symbol(id)),
             ) else {
                 continue;
             };
-            if target < user && user >= depth {
+            if target < user && cut_above(edges.source_symbol(id)) {
                 let file = edges.source_file(id);
                 users
                     .entry((target, edges.target_file(id)))
@@ -1262,6 +1281,71 @@ mod tests {
         let (_, incomplete, reason) = ask("rust/other/src/m0.rs::g", 3);
         assert!(incomplete);
         assert!(!reason.contains("run or embed"), "{reason}");
+    }
+
+    /// A change in the binary's own root file reaches the client early, while a
+    /// test two wrappers above that client is still past the depth.
+    #[test]
+    fn a_client_inside_the_depth_is_named_when_tests_above_it_are_cut() {
+        let mut edges = vec![
+            call_edge("rust/tool/src/main.rs", "rust/tool/src/main.rs::run", 1.0),
+            call_edge(
+                "go/tool/client.go::Client.invoke",
+                "rust/tool/src/main.rs",
+                1.0,
+            ),
+            call_edge(
+                "go/tool/client.go::Client.Build",
+                "go/tool/client.go::Client.invoke",
+                1.0,
+            ),
+            call_edge(
+                "go/app/app.go::build",
+                "go/tool/client.go::Client.Build",
+                1.0,
+            ),
+            call_edge("go/app/app_test.go::TestApp", "go/app/app.go::build", 1.0),
+            // A second binary, whose client has nothing above it but one test.
+            call_edge("rust/near/src/main.rs", "rust/near/src/main.rs::run", 1.0),
+            call_edge(
+                "go/near/client.go::Near.invoke",
+                "rust/near/src/main.rs",
+                1.0,
+            ),
+            call_edge(
+                "go/near/near_test.go::TestNear",
+                "go/near/client.go::Near.invoke",
+                1.0,
+            ),
+        ];
+        edges[0].edge_kind = devmap_extract::model::EdgeKind::Contains;
+        edges[1].edge_kind = devmap_extract::model::EdgeKind::WiredTo;
+        edges[5].edge_kind = devmap_extract::model::EdgeKind::Contains;
+        edges[6].edge_kind = devmap_extract::model::EdgeKind::WiredTo;
+        let store = store_of(edges);
+        let graph = super::StoreGraph::new(&store, std::path::Path::new(".")).unwrap();
+        // Both files change, so the first binary's cut walk is no reason to name
+        // the second, whose tests are all listed.
+        let seeds = [
+            "rust/tool/src/main.rs::run".to_string(),
+            "rust/near/src/main.rs::run".to_string(),
+        ];
+        for depth in [3, 4] {
+            let (tests, completeness) =
+                dc_regress::CodeGraph::affected_tests(&graph, &seeds, depth);
+            let paths: Vec<String> = tests.into_iter().map(|t| t.path).collect();
+            assert_eq!(paths, ["go/near/near_test.go"], "depth {depth}");
+            let reason = completeness.reason().unwrap_or_default();
+            assert!(
+                reason.contains("rust/tool/src/main.rs (used by go/tool)"),
+                "depth {depth}: {reason}"
+            );
+            assert!(!reason.contains("rust/near"), "depth {depth}: {reason}");
+        }
+
+        let (tests, completeness) = dc_regress::CodeGraph::affected_tests(&graph, &seeds, 5);
+        assert_eq!(tests.len(), 2, "{tests:?}");
+        assert_eq!(completeness, dc_regress::WalkCompleteness::Complete);
     }
 
     /// Regression test: `StoreGraph::impacted` must consume unsampled blast bands
