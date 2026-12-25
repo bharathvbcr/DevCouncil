@@ -458,6 +458,15 @@ func (l *RepoLease) RepoDir() string {
 	return l.entry.repoDir
 }
 
+// FetchScratchDir returns the path reserved for History.ScratchDir. It sits
+// beside mirror.git so that eviction removes both.
+func (l *RepoLease) FetchScratchDir() string {
+	if l == nil || l.entry == nil {
+		return ""
+	}
+	return filepath.Join(l.entry.repoDir, "fetch.git")
+}
+
 // TenantKey returns the hashed tenant partition key for this lease.
 func (l *RepoLease) TenantKey() string {
 	if l == nil || l.entry == nil {
@@ -726,52 +735,18 @@ func (m *RepoCacheManager) SyncMirror(ctx context.Context, p SyncMirrorParams) e
 		}
 	}
 
-	hasBase := commitExists(ctx, mirrorDir, noAuthEnv, p.BaseSHA)
-	hasHead := commitExists(ctx, mirrorDir, noAuthEnv, p.HeadSHA)
-	if !hasBase || !hasHead {
-		if _, err := mirrorGit(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--depth=%d", initialDepth), "origin", p.BaseSHA, p.HeadSHA); err != nil {
-			return err
-		}
+	h := &History{
+		GitDir:            mirrorDir,
+		ScratchDir:        lease.FetchScratchDir(),
+		RemoteURL:         cloneURL,
+		FetchEnv:          fetchEnv,
+		NoAuthEnv:         noAuthEnv,
+		InitialDepth:      initialDepth,
+		MaxDepth:          maxDepth,
+		MaxDeepenAttempts: maxDeepen,
+		Maintain:          true,
 	}
-
-	shallowPath := filepath.Join(mirrorDir, "shallow")
-	fetchedDepth := initialDepth
-	deepenStep := initialDepth
-	for attempt := 0; ; attempt++ {
-		mb, mbErr := mirrorGit(noAuthEnv, "merge-base", p.BaseSHA, p.HeadSHA)
-		if mbErr == nil && gitrev.IsSHA40(mb) {
-			break
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if _, statErr := os.Stat(shallowPath); statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) {
-				if mbErr != nil {
-					return fmt.Errorf("git merge-base failed after full history fetch: %w", mbErr)
-				}
-				return fmt.Errorf("git merge-base returned invalid SHA %q", mb)
-			}
-			return fmt.Errorf("stat shallow marker: %w", statErr)
-		}
-		if attempt >= maxDeepen || fetchedDepth >= maxDepth {
-			if mbErr != nil {
-				return fmt.Errorf("git merge-base did not resolve within depth limit (%d): %w", fetchedDepth, mbErr)
-			}
-			return fmt.Errorf("git merge-base returned invalid SHA %q within depth limit (%d)", mb, fetchedDepth)
-		}
-		step := deepenStep
-		if remaining := maxDepth - fetchedDepth; step > remaining {
-			step = remaining
-		}
-		if _, err := mirrorGit(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--deepen=%d", step), "origin", p.BaseSHA, p.HeadSHA); err != nil {
-			return err
-		}
-		fetchedDepth += step
-		deepenStep *= 2
-	}
-
-	return nil
+	return h.EnsureMergeBases(ctx, RevPair{A: p.BaseSHA, B: p.HeadSHA})
 }
 
 // ExportCheckoutArchive materializes a self-contained, credential-free git
@@ -822,6 +797,12 @@ func (m *RepoCacheManager) ExportCheckoutArchive(
 	if !commitExists(ctx, mirrorDir, noAuthEnv, baseSHA) || !commitExists(ctx, mirrorDir, noAuthEnv, headSHA) {
 		lease.Unlock()
 		return fmt.Errorf("requested commits (%s, %s) are not present in warm mirror", baseSHA, headSHA)
+	}
+	// The mirror synced for this lease may since have been evicted and rebuilt
+	// with less history, and the archive inherits its shallow boundary.
+	if _, err := VerifiedMergeBase(ctx, mirrorDir, noAuthEnv, baseSHA, headSHA); err != nil {
+		lease.Unlock()
+		return err
 	}
 
 	if _, err := RunHardenedGit(ctx, repoDir, noAuthEnv, "init", "--quiet"); err != nil {

@@ -195,6 +195,10 @@ func runLocalDedupWithDevMap(
 	targetBase := baseSHA
 	if mb, err := gitMergeBase(ctx, repoDir, noAuthGitEnv, baseSHA, headSHA); err == nil {
 		targetBase = mb
+	} else {
+		// The base tip also holds changes the pull request did not make, so a
+		// comparison against it must not read as a complete check.
+		report.Degraded = append(report.Degraded, "target_merge_base_failed")
 	}
 
 	targetPatchID, patchIDErr := computeGitPatchID(ctx, repoDir, noAuthGitEnv, targetBase, headSHA)
