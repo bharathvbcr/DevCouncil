@@ -376,7 +376,8 @@ type Input struct {
 	Lappi *lappi.Asker
 
 	// Sandbox names the resolved command execution sandbox ("local" by default,
-	// or "seatbelt-ro" on darwin when requested and validated by ParseSandbox).
+	// or the host's read-only one, "bwrap-ro" or "seatbelt-ro", when requested
+	// and validated by ParseSandbox).
 	Sandbox string
 
 	// OracleSnapshot is an optional pre-captured held-out oracle commitment

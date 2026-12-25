@@ -179,7 +179,7 @@ Usage:
   devcouncil skills list
   devcouncil skills scaffold [--skill NAME] [--project-root DIR] [--dry-run] [--check]
                                    --check writes nothing and exits 1 if any file is missing or differs
-  devcouncil verify TASK_ID [--json] [--mode off|advisory|enforce] [--sandbox local] [--coverage PATH]
+  devcouncil verify TASK_ID [--json] [--mode off|advisory|enforce] [--sandbox local|readonly] [--coverage PATH]
                     [--evidence-contract PATH --evidence-bundle PATH --evidence-artifacts-root DIR
                      --expected-contract-sha256 HEX --expected-capability-sha256 HEX
                      --expected-run-id ID --expected-session-id ID --expected-epoch N]
@@ -1187,7 +1187,7 @@ func runVerify(args []string) int {
 			root = r
 		case "-h", "--help":
 			console.Errorln("usage: devcouncil verify TASK_ID [--json] [--mode off|advisory|enforce] " +
-				"[--sandbox local] [--coverage PATH] " +
+				"[--sandbox local|readonly] [--coverage PATH] " +
 				"[--evidence-contract PATH --evidence-bundle PATH --evidence-artifacts-root DIR " +
 				"--expected-contract-sha256 HEX --expected-capability-sha256 HEX " +
 				"--expected-run-id ID --expected-session-id ID --expected-epoch N]")

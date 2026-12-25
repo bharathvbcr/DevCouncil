@@ -111,7 +111,8 @@ profile through CLI `--coverage PATH` enables changed-line coverage evaluation;
 the MCP verify tool does not take a profile.
 
 A lease coordinates cooperating clients; a release is not itself a successful
-verification. The host’s `--sandbox` flag does not isolate commands. The
+verification. The host’s `--sandbox readonly` keeps commands from writing
+to the repository; no `--sandbox` value isolates them from the host. The
 [task loop contract](hero-loop.md) explains those boundaries and repair signals.
 
 ## Hand off with evidence

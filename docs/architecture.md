@@ -210,8 +210,9 @@ skip; a configured verifier that fails produces an unavailable-check gap.
 The gate mode governs the verdict. Default `off` reports verification skipped;
 `advisory` and `enforce` have different blocking policies. A success-shaped
 response or process exit alone does not establish that all checks ran.
-Expected commands run in a local shell. The sandbox selector does not implement
-Docker or Nix isolation. See the [task loop contract](hero-loop.md).
+Expected commands run in a local shell. The CLI's `--sandbox readonly`
+keeps them from writing to the repository where the host has `bwrap` or
+`sandbox-exec`; there is no Docker or Nix isolation. See the [task loop contract](hero-loop.md).
 
 ```mermaid
 sequenceDiagram
