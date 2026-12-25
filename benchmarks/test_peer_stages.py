@@ -79,14 +79,6 @@ class PeerStagesTests(unittest.TestCase):
             self.assertIn("query_search", stages)
             self.assertIn("edit", (out / "REPORT.md").read_text().split("## Unverified cells")[1])
 
-    def test_queries_run_before_the_refresh(self) -> None:
-        # Gortex re-analyses in the background after a refresh, and its next caller query waits for that.
-        with tempfile.TemporaryDirectory() as tmp:
-            out = _run(Path(tmp), stale=False)
-            stages = [row["stage"] for row in json.loads((out / "samples.json").read_text()) if row["rep"] == 0]
-            self.assertLess(stages.index("query_search"), stages.index("refresh"))
-            self.assertLess(stages.index("refresh"), stages.index("edit"))
-
     def _cycle(self, tool: str = "devmap") -> ps.Cycle:
         adapter = mock.Mock(tool=tool)
         adapter.has_custom_callers_pipeline.return_value = False
@@ -105,6 +97,27 @@ class PeerStagesTests(unittest.TestCase):
                 {"edge_kind": "Calls", "target_symbol": "a.py::leaf", "source_symbol": source, "source_file": "a.py"}]}
             cycle.callers()
             self.assertEqual(cycle.samples[-1]["verified"], expected)
+
+    def test_a_daemons_first_caller_query_is_kept_apart(self) -> None:
+        # Gortex starts a language server on its first caller query, once per daemon.
+        def ask(cycle: ps.Cycle) -> tuple[list[str], dict]:
+            cycle.adapter.custom_spec = None
+            cycle.adapter.callers.side_effect = lambda symbol: ["callers", symbol]
+            cycle.recorder.command.side_effect = [{"ok": True, "wall_ms": wall, "exit_code": 0, "stderr": ""} for wall in (7000.0, 90.0)]
+            cycle.recorder.read_output.return_value = {}
+            with mock.patch.object(ps, "callers_projection", return_value=({("a.py", "use")}, False, None)):
+                cycle.callers()
+            return [call.args[1][1] for call in cycle.recorder.command.call_args_list], cycle.samples[-1]
+
+        cycle = self._cycle("gortex")
+        cycle.repo["warmup_symbol"] = "other"
+        asked, row = ask(cycle)
+        self.assertEqual((asked, row["wall_ms"], row["first_query_ms"]), (["other", "leaf"], 90.0, 7000.0))
+        # A tool that starts a new process per command has nothing to warm up.
+        cycle = self._cycle("codegraph")
+        cycle.repo["warmup_symbol"] = "other"
+        asked, row = ask(cycle)
+        self.assertEqual((asked, row["wall_ms"], "first_query_ms" in row), (["leaf"], 7000.0, False))
 
     def test_an_edit_check_that_crashes_is_not_a_timing(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

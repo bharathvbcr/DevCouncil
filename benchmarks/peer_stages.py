@@ -2,8 +2,8 @@
 """Interleaved min-of-N stage timings for every peer that runs locally.
 
 Each repetition gives every tool one whole cycle on its own fresh clone and
-private state: cold index, symbol search, callers, warm MCP search, unchanged
-refresh, one-file edit, and restore. Tool order rotates between repetitions
+private state: cold index, unchanged refresh, one-file edit, restore, symbol
+search, callers, and warm MCP search. Tool order rotates between repetitions
 and alternate repetitions run it backwards, so drift does not favour one tool.
 
 A sample counts only when its answer is right: a search must return the
@@ -57,6 +57,9 @@ STAGE_UNITS = {"cold": "s", "refresh": "s", "edit": "ms", "query_search": "ms", 
 WARM_CALLS = 5
 # These have no incremental path: one index command, always from scratch.
 FULL_REBUILD = {"codeql", "scip"}
+# These answer from a resident daemon, whose first caller query can include starting a
+# language server. That query asks about another function and is reported apart.
+DAEMONS = {"cbm", "gortex"}
 
 
 def rotated_orders(tools: list[str], reps: int) -> list[list[str]]:
@@ -222,7 +225,7 @@ class Cycle:
             self.add("query_search", wall, found, **({} if found else {"error": f"definition not returned: {sorted(rows)[:3]}"}))
 
     def callers(self) -> None:
-        adapter, symbol = self.adapter, self.repo["query_symbol"]
+        adapter, symbol, first = self.adapter, self.repo["query_symbol"], {}
         if adapter.tool == "scip":
             self.add("callers", None, False, not_applicable="an index format with no query command")
             return
@@ -236,12 +239,16 @@ class Cycle:
             if argv is None:
                 self.add("callers", None, False, not_applicable="no CLI caller query")
                 return
+            if adapter.tool in DAEMONS and self.repo.get("warmup_symbol"):
+                warmup = self.recorder.command(f"{self.label}-callers-first", adapter.callers(self.repo["warmup_symbol"]),
+                                               adapter.root, self.env, timeout=self.timeout)
+                first = {"first_query_ms": warmup["wall_ms"]}
             record = self.recorder.command(f"{self.label}-callers", argv, adapter.root, self.env, timeout=self.timeout)
             wall, native = record["wall_ms"], self.recorder.read_output(record, adapter.tool)
         rows, _, _ = callers_projection(adapter.tool, symbol, native, custom_spec=adapter.custom_spec,
                                         files=adapter.source_files(), root=adapter.root)
         found = bool(rows & {tuple(row) for row in self.repo["query_callers"]})
-        self.add("callers", wall, found, **({} if found else {"error": f"no true caller returned: {sorted(rows)[:3]}"}))
+        self.add("callers", wall, found, **first, **({} if found else {"error": f"no true caller returned: {sorted(rows)[:3]}"}))
 
     def mcp_search(self) -> None:
         call = self.adapter.search_call(self.repo["query_symbol"])
@@ -318,16 +325,14 @@ def run_cycle(recorder: Recorder, out: Path, repo: dict, tool: str, spec: dict, 
         cold["peak_rss_mib"] = round(rss.peak_kib / 1024, 1)
         cold["store_mib"] = round((measure_directory_bytes(state) - before) / 2**20, 2)
         if cold["verified"] or cold.get("not_applicable"):
-            answers = tool != "aider"  # A ranked, truncated map: it answers no symbol query.
-            if answers:
-                # Before the refresh: some tools re-analyse in the background after one.
-                cycle.checked("query_search", cycle.search)
-                cycle.checked("callers", cycle.callers)
-                cycle.checked("mcp_search", cycle.mcp_search)
             if tool not in FULL_REBUILD:
                 cycle.index("refresh")
-            if answers:
-                cycle.checked("edit", cycle.edit)
+            if tool == "aider":
+                return cycle.samples  # A ranked, truncated map: it answers no symbol query.
+            cycle.checked("query_search", cycle.search)
+            cycle.checked("callers", cycle.callers)
+            cycle.checked("mcp_search", cycle.mcp_search)
+            cycle.checked("edit", cycle.edit)
     finally:
         adapter.stop(recorder, env, cycle.label)
         rss.reap()
@@ -457,6 +462,14 @@ def main(argv: list[str] | None = None) -> int:
     if stale:
         config["notes"].append("Still returned the removed symbol after the edit was reverted and the index refreshed: "
                                + ", ".join(stale) + ".")
+    slow_first: dict[tuple[str, str], list[float]] = {}
+    for s in samples:
+        if s["verified"] and s.get("first_query_ms", 0) > 5 * s["wall_ms"]:
+            slow_first.setdefault((tools[s["tool"]]["label"], s["repo"]), []).append(s["first_query_ms"] / 1000)
+    if slow_first:
+        config["notes"].append("The caller time of a resident daemon is its second caller query; the first asks about another function. "
+                               "First queries that took over five times as long: "
+                               + ", ".join(f"{label} on {repo} {min(v):.1f} s" for (label, repo), v in sorted(slow_first.items())) + ".")
     memory = int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
                       if line.startswith("MemTotal:"))) / 2**20
     summary = {
