@@ -29,7 +29,8 @@ use crate::graph_intel::{
     PrecomputedGraphIntel,
 };
 use crate::liveness::{
-    ambiguous_ledger_rows, analyze_liveness_with_coverage, is_namesake_veto_row, DiscoveryCoverage,
+    ambiguous_ledger_rows, analyze_liveness_with_coverage, is_namesake_veto_row,
+    rust_cfg_test_mod_files, DiscoveryCoverage,
 };
 use crate::model::{AnalysisStatus, AnalysisSummary};
 use crate::resolution_rate::{
@@ -1422,7 +1423,19 @@ pub fn analyze_incremental_view<R: ResolutionView>(
         }
         false
     });
-    if external_exemption_hits_component {
+    // Whether a Rust file is test-only is decided by the files that mount it,
+    // and theirs by the files above. The mount edges normally hold all of them in
+    // one component; where they do not, the component alone would read the file
+    // as production code, or keep the old verdict of a file outside it.
+    let test_mods = rust_cfg_test_mod_files(input.new_extractions);
+    let test_mods_differ = test_mods != rust_cfg_test_mod_files(input.prev_extractions)
+        || (!test_mods.is_empty() && {
+            let own = rust_cfg_test_mod_files(&component_extractions);
+            component_files
+                .iter()
+                .any(|file| test_mods.contains(file) != own.contains(file))
+        });
+    if external_exemption_hits_component || test_mods_differ {
         return fallback_full(
             &input,
             precomputed_clone_coverage,
@@ -2328,6 +2341,58 @@ mod tests {
         let broken = "def ok():\n    return 1\n\ndef broken(:\n    pass )(\n";
         let (_, outcome, _) = edit(&[("src/a.py", broken), HOLE], &format!("# c\n{broken}"));
         assert!(!outcome.incremental);
+    }
+
+    /// What mounts a Rust file decides whether it is a test file. A component
+    /// that holds the file and not what mounts it must not answer for it.
+    #[test]
+    fn a_component_without_the_mounting_file_does_not_answer_for_a_test_module() {
+        let mounts = [
+            extract_file("src/lib.rs", "#[cfg(test)]\nmod suite;\n"),
+            extract_file("src/suite.rs", "mod helpers;\n"),
+        ];
+        let helpers = |body: &str| extract_file("src/suite/helpers.rs", body);
+        let unlinked = |extractions: &[Extraction]| {
+            let mut resolution = resolve(extractions);
+            resolution
+                .edges
+                .retain(|edge| edge.edge_kind != EdgeKind::Imports);
+            resolution
+        };
+        let mut e1 = mounts.to_vec();
+        e1.push(helpers("fn one() -> u32 { 1 }\n"));
+        let r1 = unlinked(&e1);
+        let a1 = crate::analyze_with_packages(&e1, &r1, DiscoveryCoverage::none(), None);
+        let mut e2 = mounts.to_vec();
+        e2.push(helpers("fn one() -> u32 { 1 }\nfn two() -> u32 { 2 }\n"));
+        let r2 = unlinked(&e2);
+        let full = crate::analyze_with_packages(&e2, &r2, DiscoveryCoverage::none(), None);
+        assert!(
+            full.dead_symbols
+                .iter()
+                .any(|row| row.symbol_name.ends_with("two") && row.is_exempt),
+            "{:?}",
+            full.dead_symbols
+        );
+        let affected = BTreeSet::from(["src/suite/helpers.rs".to_string()]);
+        let deleted = BTreeSet::new();
+        let outcome = analyze_incremental(IncrementalAnalysisInput {
+            prev_extractions: &e1,
+            prev_resolution: &r1,
+            prev_analysis: &a1,
+            new_extractions: &e2,
+            new_resolution: &r2,
+            discovery: DiscoveryCoverage::none(),
+            packages: None,
+            affected_files: &affected,
+            deleted_files: &deleted,
+            full: false,
+            manifest_changed: false,
+        });
+        assert_eq!(
+            serde_json::to_string(&outcome.summary.dead_symbols).unwrap(),
+            serde_json::to_string(&full.dead_symbols).unwrap(),
+        );
     }
 
     #[test]

@@ -16,14 +16,15 @@ mod breaking_cache;
 mod delta_reuse;
 #[cfg(feature = "parse")]
 pub(crate) use delta_reuse::{
-    create_private_temp, encode_raw_deps_blob, encode_zst_bincode, release_freed_heap_pages,
-    sweep_orphaned_build_temps, unique_temp_path, STAGE2_DELTA_STATE_TEMP_PREFIX,
-    STAGE2_UNRESOLVED_TEMP_PREFIX,
+    create_private_temp, encode_raw_deps_blob, encode_zst_bincode, sweep_orphaned_build_temps,
+    unique_temp_path, STAGE2_DELTA_STATE_TEMP_PREFIX, STAGE2_UNRESOLVED_TEMP_PREFIX,
+    STAGING_DB_PREFIX,
 };
 #[cfg(feature = "parse")]
 pub use delta_reuse::{
     encode_resolver_snapshot_zst, encode_resolver_snapshot_zst_to_temp_file, encode_seam_state_zst,
-    serialize_delta_limits_json, serialize_delta_usage_json, store_names_its_resolver_snapshot,
+    release_freed_heap_pages, serialize_delta_limits_json, serialize_delta_usage_json,
+    store_names_its_resolver_snapshot,
 };
 pub use delta_reuse::{
     resolver_snapshot_sidecar_path, DeltaGenerationPersist, DeltaResolverPatchPersist,

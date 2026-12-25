@@ -1311,7 +1311,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///
 /// 155 withholds more string values from the text it keeps, and a TypeScript
 /// string literal return type keeps its quotes. A v154 payload has neither.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "155";
+///
+/// 156 records which `macro_rules!` definitions and invocations cannot declare a
+/// name (`RustMacroFacts::inert`, `RustMacroCall::plain_arguments`), what a Rust
+/// container field, parameter or local holds, and the element type of a JS/TS
+/// collection field read through a typed name; and `*` under a Python file's
+/// `{file}::__all__` when the list is not only the literals written in it. A
+/// v155 payload has none of them.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "156";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

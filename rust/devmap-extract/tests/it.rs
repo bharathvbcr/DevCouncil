@@ -188,6 +188,8 @@ mod reliability_source_reads;
 #[cfg(feature = "parse")]
 mod retry_phase_deadline_is_a_hard_bound;
 #[cfg(feature = "parse")]
+mod rust_inert_macros;
+#[cfg(feature = "parse")]
 mod rust_method_impls;
 #[cfg(feature = "parse")]
 mod rust_path_qualifiers;
