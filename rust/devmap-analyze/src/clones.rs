@@ -1525,7 +1525,6 @@ mod ranking_regressions {
     use super::{group_clones, CloneCandidate, MAX_GROUP_MEMBERS};
     use devmap_extract::model::SymbolKind;
 
-    // R4/R7: rank the population before applying the member sample cap.
     #[test]
     fn signature_hashes_spread_over_the_bits_a_map_uses() {
         // Small and regular keys, which are what candidate places are.
@@ -1544,6 +1543,7 @@ mod ranking_regressions {
         assert_ne!(state.hash_one((true, 5u64)), state.hash_one((false, 5u64)));
     }
 
+    // R4/R7: rank the population before applying the member sample cap.
     #[test]
     fn clone_ranking_uses_all_members_before_the_display_cap() {
         let sizes = [2, 31, 32, 33, 65, 1_000];
