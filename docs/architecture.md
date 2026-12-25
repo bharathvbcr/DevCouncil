@@ -97,10 +97,10 @@ own versions and qualification requirements.
 server serve multiple workspaces: clients send `repo_path` and verify the
 returned `repository.root` before using the answer.
 
-`devcouncil mcp` serves eight task/policy tools from
+`devcouncil mcp` serves the task/policy tools in
 [`Registry.Specs`](../backend/go_orchestrator/devcouncil/registry.go): diff,
 checkout, renew lease, release, next task, verify task, get gaps and check write
-policy. It binds to the project root resolved by the Go host. It is not an
+and command policy. It binds to the project root resolved by the Go host. It is not an
 arbitrary shell/file-edit server. Ordinary editor writes are not intercepted
 by the retired DevCouncil lifecycle hooks.
 
@@ -203,15 +203,17 @@ Verification rigor encompasses:
 
 Go scope findings retain their existing owner; the rigor adapter does not
 report a second independent scope verdict. Result metadata names applied gates
-and skipped reasons. CLI `--coverage PATH` supplies a profile; the host MCP
-verify tool does not expose that field. Missing `dcverify` is reported as a
+and skipped reasons. CLI `--coverage PATH` or
+`verification.diff_coverage.profile_path` supplies a profile; the host MCP verify
+tool uses the configured one and takes no coverage argument. Missing `dcverify` is reported as a
 skip; a configured verifier that fails produces an unavailable-check gap.
 
 The gate mode governs the verdict. Default `off` reports verification skipped;
 `advisory` and `enforce` have different blocking policies. A success-shaped
 response or process exit alone does not establish that all checks ran.
-Expected commands run in a local shell. The sandbox selector does not implement
-Docker or Nix isolation. See the [task loop contract](hero-loop.md).
+Expected commands run in a local shell. The CLI's `--sandbox readonly`
+keeps them from writing to the repository where the host has `bwrap` or
+`sandbox-exec`; there is no Docker or Nix isolation. See the [task loop contract](hero-loop.md).
 
 ```mermaid
 sequenceDiagram

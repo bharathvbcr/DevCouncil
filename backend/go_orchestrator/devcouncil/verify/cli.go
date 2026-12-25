@@ -12,9 +12,9 @@ import (
 )
 
 // RunCLI implements
-// `devcouncil verify [TASK_ID] [--json] [--sandbox local] [--coverage PATH]`.
+// `devcouncil verify [TASK_ID] [--json] [--sandbox local|readonly] [--coverage PATH]`.
 //
-// A sandbox other than local is refused with exit 2; see ParseSandbox.
+// A sandbox this host cannot provide is refused with exit 2; see ParseSandbox.
 //
 // coveragePath is empty unless the operator names a profile. The rigor gates
 // that read added lines run regardless; only the diff∩coverage gate needs one,

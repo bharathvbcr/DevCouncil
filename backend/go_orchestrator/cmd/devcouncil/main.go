@@ -155,6 +155,9 @@ Usage:
   devcouncil review list --task ID [--criterion AC] [--json] [--project-root DIR]
                                    Independent reviews that prove llm_review criteria; record is the
                                    harness's (refused in agent shells)
+  devcouncil review waive-stub --path P --reason R [--task ID] --sign-key KEY.json [--json] [--project-root DIR]
+                                   Sign a waiver for one declared stub (allow-stub); a person's command,
+                                   refused in agent shells
   devcouncil doctor [--json] [--mcp] [--project-root DIR]
                                    Which store next_task reads, and how many ready items it holds;
                                    --mcp also starts each MCP server and times its handshake and tools/list
@@ -176,7 +179,7 @@ Usage:
   devcouncil skills list
   devcouncil skills scaffold [--skill NAME] [--project-root DIR] [--dry-run] [--check]
                                    --check writes nothing and exits 1 if any file is missing or differs
-  devcouncil verify TASK_ID [--json] [--mode off|advisory|enforce] [--sandbox local] [--coverage PATH]
+  devcouncil verify TASK_ID [--json] [--mode off|advisory|enforce] [--sandbox local|readonly] [--coverage PATH]
                     [--evidence-contract PATH --evidence-bundle PATH --evidence-artifacts-root DIR
                      --expected-contract-sha256 HEX --expected-capability-sha256 HEX
                      --expected-run-id ID --expected-session-id ID --expected-epoch N]
@@ -286,7 +289,13 @@ func projectRootFlag(args []string, i int) (root string, ok bool) {
 	return root, true
 }
 
-const mcpHelp = `devcouncil mcp — run the DevCouncil MCP stdio server
+// mcpHelp counts the tools rather than naming a number, so serving another one
+// cannot leave the help text behind.
+func mcpHelp() string {
+	return fmt.Sprintf(mcpHelpFormat, len(devcouncil.ServedToolNames()))
+}
+
+const mcpHelpFormat = `devcouncil mcp — run the DevCouncil MCP stdio server
 
 Usage:
   devcouncil mcp [--project-root DIR]
@@ -296,7 +305,7 @@ Options:
                        (defaults to DEVCOUNCIL_PROJECT_ROOT or current working directory)
   -h, --help           Print this help message and exit
 
-All eight devcouncil_* MCP tools also accept an optional repo_path (alias: root)
+All %d devcouncil_* MCP tools also accept an optional repo_path (alias: root)
 argument so a single global server can serve multiple repositories.
 `
 
@@ -326,7 +335,7 @@ func runMCPServe(args []string, lg *durablelog.Logger) int {
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "-h", "--help", "help":
-			console.Error(mcpHelp)
+			console.Error(mcpHelp())
 			return 0
 		case "--project-root":
 			i++
@@ -338,14 +347,14 @@ func runMCPServe(args []string, lg *durablelog.Logger) int {
 		case "serve":
 			if sawServe {
 				console.Errorf("devcouncil mcp: unexpected argument: %s\n", args[i])
-				console.Error(mcpHelp)
+				console.Error(mcpHelp())
 				return 2
 			}
 			sawServe = true
 			console.Errorln(`devcouncil mcp: "serve" subcommand is deprecated; invoke "devcouncil mcp" directly`)
 		default:
 			console.Errorf("devcouncil mcp: unknown argument: %s\n", args[i])
-			console.Error(mcpHelp)
+			console.Error(mcpHelp())
 			return 2
 		}
 	}
@@ -1184,7 +1193,7 @@ func runVerify(args []string) int {
 			root = r
 		case "-h", "--help":
 			console.Errorln("usage: devcouncil verify TASK_ID [--json] [--mode off|advisory|enforce] " +
-				"[--sandbox local] [--coverage PATH] " +
+				"[--sandbox local|readonly] [--coverage PATH] " +
 				"[--evidence-contract PATH --evidence-bundle PATH --evidence-artifacts-root DIR " +
 				"--expected-contract-sha256 HEX --expected-capability-sha256 HEX " +
 				"--expected-run-id ID --expected-session-id ID --expected-epoch N]")

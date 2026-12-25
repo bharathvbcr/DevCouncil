@@ -68,8 +68,8 @@ block release.
 ## Rigor gates
 
 The stub, secret and diff↔coverage gates run in the `dcverify` binary, which
-verification spawns whenever it is installed. What blocks is fixed by the gate, not
-by configuration or task difficulty:
+verification spawns whenever it is installed. A gate mode in the last column names
+the modes the finding blocks in; `off` runs no quality verification:
 
 | Finding | Gap type | Blocks? |
 |---|---|---|
@@ -77,26 +77,46 @@ by configuration or task difficulty:
 | Added function with an empty body and a comment inside saying it is unfinished | `stub_detected` | Yes |
 | Added function with an empty body and no such comment | `stub_detected` (low) | No |
 | Added `TODO` / `FIXME` / placeholder marker in a comment or string | `stub_detected` (low) | No |
-| Added test that is unconditionally skipped | `skipped_test` | No |
-| Added test that asserts nothing | `assert_free_test` | No |
-| A stub covered by an `allow-stub: <reason>` marker | `stub_declared` | No |
+| Added test that is unconditionally skipped | `skipped_test` | In `enforce`; demoted in `advisory` |
+| Added test that asserts nothing | `assert_free_test` | In `enforce`; demoted in `advisory` |
+| A stub declared by an `allow-stub: <reason>` marker, with no trusted signed waiver | `stub_detected` | Yes |
+| The same stub, covered by a trusted signed waiver | `stub_declared` | No |
 | Added line shaped like a credential (vendor token, private key block) | `security_risk` | Yes |
-| Changed lines no test executed | `diff_not_exercised` | No |
+| Added code that ends the test run or forges its exit status (`os.Exit(0)`, `os._exit`, `TestMain` without `m.Run()`) | `runner_hijack` | Yes |
+| Added Lean code that escapes the proof kernel (`sorry`, `admit`, `axiom`) | `lean_tcb` | Yes |
+| Changed lines no test executed | `diff_not_exercised` | No, unless coverage enforcement is configured; then in `enforce` |
 | Diff that is mostly relocation, repetition or generated output | `low_substance` | No |
 | `dcverify` configured but failed to answer | `rigor_check_unavailable` | Yes |
 
-The blocking rows are hard-safety gap types (`devcouncil/gating/policy.go`), so
-`advisory` does not demote them. An `allow-stub` marker goes on the stub's line or
-above its function and must give a reason (`// allow-stub: waiting on the v2 API`);
-a bare marker is ignored, and no marker covers a credential. Where `dcverify` can
+The `Yes` rows are hard-safety gap types (`devcouncil/gating/policy.go`), so
+`advisory` does not demote them. The two test gates and enforced coverage are not:
+they block in `enforce` only.
+
+An `allow-stub` marker goes on the stub's line or above its function and must give a
+reason (`// allow-stub: waiting on the v2 API`). It records the stub but does not
+waive it: that takes a waiver in `.devcouncil/stub_waivers.json` signed by a key
+`.devcouncil/review_signers.json` trusts. A person adds one with `devcouncil review
+waive-stub --path P --reason R [--task ID] --sign-key KEY.json`. The command is
+refused in an agent's shell and the file is refused to an agent's writes, so
+implement the stub, or say it is declared and ask for the waiver. A marker without a
+reason covers nothing and is itself reported; no marker covers a credential, a skipped or
+assertion-free test, or a test-runner bypass. Where `dcverify` can
 parse the file, stubs and tests are judged from its syntax tree; elsewhere it
 falls back to matching lines.
 
 **Diff↔coverage** only counts a passing suite if it **executed the changed lines**, by
-intersecting a coverage profile with the diff hunks. It runs only when a profile is
-supplied — `dev verify TASK-ID --coverage PATH`; the MCP tool supplies none — and the
-`coverage_skipped_reason` field says when it did not run. Its gap is always advisory:
-no setting promotes it to blocking.
+intersecting a coverage profile with the diff hunks. The profile comes from
+`dev verify TASK-ID --coverage PATH` or, for the CLI and the MCP tool alike, from
+`verification.diff_coverage.profile_path` in `.devcouncil/config.yaml`. The MCP tool
+takes no coverage argument. `coverage_skipped_reason` says when the gate did not run,
+including when the configured profile is missing or older than the change.
+
+Its gap is advisory unless `.devcouncil/config.yaml` enforces coverage:
+`verification.diff_coverage.enforce: true` for every task, or
+`verification.rigor.enforce_coverage_on_hard: true` for tasks of `hard` difficulty.
+Then a file blocks in `enforce` when the share of its added lines that ran is below
+`verification.diff_coverage.min_ratio` (when that is 0, any unexecuted added line
+blocks), and a run that measured no coverage is `degraded`, never passed.
 
 A blocked verification records those gaps in the store and returns `blocking_gaps`
 and `next_actions` on `devcouncil_verify_task` (queryable afterward via
