@@ -608,7 +608,7 @@ func (s *Server) processJob(job prGateJob) {
 			renderCtx, renderCancel := s.publishContext()
 			defer renderCancel()
 			if dedupErr != nil {
-				dedupReq = buildDegradedDedupCheckRun(job.headSHA, "PR Dedup evaluation failed to complete cleanly; failing closed")
+				dedupReq = buildDegradedDedupCheckRun(job.headSHA, "PR Dedup evaluation "+runFailureText(dedupErr))
 			} else if freshDedup.HasBlockingCollision() {
 				shortCircuited = true
 				runReport = nil
@@ -659,9 +659,9 @@ func (s *Server) processJob(job prGateJob) {
 			renderCtx, renderCancel := s.publishContext()
 			defer renderCancel()
 			if runErr != nil {
-				prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
-				verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "Manvi verification failed to complete cleanly; failing closed")
-				dedupReq = buildDegradedDedupCheckRun(job.headSHA, "PR Dedup evaluation failed to complete cleanly; failing closed")
+				prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation "+runFailureText(runErr))
+				verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "Manvi verification "+runFailureText(runErr))
+				dedupReq = buildDegradedDedupCheckRun(job.headSHA, "PR Dedup evaluation "+runFailureText(runErr))
 			} else if suite.ShortCircuitedByDedup {
 				shortCircuited = true
 				prGateReq = s.buildShortCircuitedPRGateCheckRun(renderCtx, job.headSHA, suite.Dedup)
