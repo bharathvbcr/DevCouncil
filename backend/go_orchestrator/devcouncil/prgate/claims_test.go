@@ -274,3 +274,153 @@ func TestCheckRemoteClaimCollisionsRealGitRepo(t *testing.T) {
 		t.Fatalf("cut seeds: %+v", res)
 	}
 }
+
+// claimRepo is a base commit, a peer branch that edits a.go and carries a claim
+// on a.Foo, and a current PR head that edits a.go too.
+type claimRepo struct {
+	dir, base, peer, head string
+	git                   *proc.GitSession
+	blast                 *devmap.Blast
+	run                   func(args ...string) string
+	write                 func(body string)
+}
+
+func newClaimRepo(t *testing.T) claimRepo {
+	t.Helper()
+	r := claimRepo{dir: t.TempDir()}
+	r.run = func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(context.Background(), "git", args...)
+		proc.ConfigureGroup(cmd)
+		cmd.Dir = r.dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	r.write = func(body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(r.dir, "a.go"), []byte("package a\nfunc Foo() { "+body+" }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.run("init", "-b", "main")
+	r.write("")
+	r.run("add", "a.go")
+	r.run("commit", "-m", "base")
+	r.base = r.run("rev-parse", "HEAD")
+
+	r.run("checkout", "-b", "feat-peer")
+	r.write("_ = 1")
+	r.run("commit", "-am", "peer edit")
+	r.peer = r.run("rev-parse", "HEAD")
+	r.run("update-ref", "refs/remotes/origin/feat-peer", r.peer)
+	claim, err := json.Marshal(BranchSymbolClaim{
+		Schema: ClaimsSchemaVersion, Branch: "refs/heads/feat-peer", HeadSHA: r.peer,
+		ChangedFiles: []string{"a.go"}, SymbolHashes: []string{HashSymbolKey("", "a.go", "a.Foo")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.run("notes", "--ref="+ClaimsNotesRef, "add", "-m", string(claim), r.peer)
+	r.head = r.commitHead(r.base)
+
+	if r.git, err = proc.NewGitSession(r.dir); err != nil {
+		t.Fatal(err)
+	}
+	r.blast = &devmap.Blast{Complete: true, Seeds: []devmap.BlastSeed{{FilePath: "a.go", QualifiedName: "a.Foo", StartLine: 2, EndLine: 2}}}
+	return r
+}
+
+// commitHead commits the PR's edit of a.go on top of from.
+func (r claimRepo) commitHead(from string) string {
+	r.run("checkout", "-B", "feat-current", from)
+	r.write("_ = 2")
+	r.run("commit", "-am", "current PR edit")
+	return r.run("rev-parse", "HEAD")
+}
+
+func (r claimRepo) check(ctx context.Context, head, base string) CollisionCheckResult {
+	return CheckRemoteClaimCollisions(ctx, r.git, r.blast, head, base)
+}
+
+func TestCheckRemoteClaimCollisionsUnreadableNotesRefIsIncomplete(t *testing.T) {
+	r := newClaimRepo(t)
+	if res := r.check(context.Background(), r.head, r.base); len(res.Collisions) != 1 || res.Incomplete {
+		t.Fatalf("live check: %+v", res)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if res := r.check(ctx, r.head, r.base); !res.Incomplete {
+		t.Fatalf("cancelled check read as notes ref absent: %+v", res)
+	}
+
+	notesRef := filepath.Join(r.dir, ".git", filepath.FromSlash(ClaimsNotesRef))
+	if err := os.WriteFile(notesRef, []byte("not an object id\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res := r.check(context.Background(), r.head, r.base); !res.Incomplete {
+		t.Fatalf("broken notes ref read as absent: %+v", res)
+	}
+
+	if err := os.Remove(notesRef); err != nil {
+		t.Fatal(err)
+	}
+	if res := r.check(context.Background(), r.head, r.base); res.Incomplete || res.NotesRefFound {
+		t.Fatalf("absent notes ref: %+v", res)
+	}
+}
+
+func TestCheckRemoteClaimCollisionsIgnoresLandedPeers(t *testing.T) {
+	t.Run("merged into base", func(t *testing.T) {
+		r := newClaimRepo(t)
+		r.run("checkout", "main")
+		r.run("merge", "--no-ff", "-m", "merge peer", r.peer)
+		base := r.run("rev-parse", "HEAD")
+		res := r.check(context.Background(), r.commitHead(base), base)
+		if len(res.Collisions) != 0 || res.Incomplete || res.PeerBranchesChecked != 0 {
+			t.Fatalf("merged peer still active: %+v", res)
+		}
+	})
+	t.Run("contained in head only", func(t *testing.T) {
+		r := newClaimRepo(t)
+		res := r.check(context.Background(), r.commitHead(r.peer), r.base)
+		if len(res.Collisions) != 0 || res.Incomplete {
+			t.Fatalf("the PR's own older commit collides with it: %+v", res)
+		}
+	})
+	t.Run("squash-merged into base", func(t *testing.T) {
+		r := newClaimRepo(t)
+		r.run("checkout", "main")
+		r.run("merge", "--squash", r.peer)
+		r.run("commit", "-m", "squash peer")
+		base := r.run("rev-parse", "HEAD")
+		res := r.check(context.Background(), r.commitHead(base), base)
+		if len(res.Collisions) != 0 || res.Incomplete {
+			t.Fatalf("squash-merged peer still active: %+v", res)
+		}
+	})
+	t.Run("open peer behind a moved base", func(t *testing.T) {
+		r := newClaimRepo(t)
+		r.run("checkout", "main")
+		r.run("commit", "--allow-empty", "-m", "base moves")
+		base := r.run("rev-parse", "HEAD")
+		res := r.check(context.Background(), r.commitHead(base), base)
+		if len(res.Collisions) != 1 {
+			t.Fatalf("open peer was dropped: %+v", res)
+		}
+	})
+	t.Run("ancestry unavailable", func(t *testing.T) {
+		r := newClaimRepo(t)
+		res := r.check(context.Background(), r.head, strings.Repeat("a", 40))
+		if len(res.Collisions) != 1 {
+			t.Fatalf("a base git cannot read dropped a peer: %+v", res)
+		}
+	})
+}
