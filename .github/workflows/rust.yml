@@ -45,6 +45,7 @@ on:
       - "rust/Cargo.lock"
       - "rust/.gitignore"
       - ".github/workflows/rust.yml"
+      - "scripts/report-configs.sh"
       - ".github/actions/setup-gusset/**"
       - ".github/actions/setup-rust/**"
       - "rust-toolchain.toml"
@@ -93,6 +94,7 @@ on:
       - "rust/Cargo.lock"
       - "rust/.gitignore"
       - ".github/workflows/rust.yml"
+      - "scripts/report-configs.sh"
       - ".github/actions/setup-gusset/**"
       - ".github/actions/setup-rust/**"
       - "rust-toolchain.toml"
@@ -245,13 +247,32 @@ jobs:
   # shared graph. The workspace-wide spelling is a check that cannot fail for
   # this class — it reports the same green as a check that actually ran.
   #
-  # `cargo test` runs alongside `cargo check` on purpose: `required-features`
-  # means "skip", so gating is coverage removed, and the tests that do survive
-  # feature-off are the only ones proving that configuration works at all.
+  # Tests run as well as checks on purpose: `required-features` means "skip", so
+  # gating is coverage removed, and the tests that do survive feature-off are the
+  # only ones proving that configuration works at all.
+  #
+  # All checks come first, in a step of their own, and neither loop stops at a
+  # failure. One loop that checked and then tested each crate stopped at the
+  # first failing test, so the crates after it were never compiled and a build
+  # that did not compile looked like one flaky test. The last step names every
+  # crate that failed or was never reached.
   feature-off:
     name: embedder shape (--no-default-features)
-    timeout-minutes: 60
+    timeout-minutes: 90
     runs-on: ubuntu-latest
+    env:
+      # Every library crate in the workspace, not five of thirteen: the first
+      # five were once the only ones checked, so `devmap-cli`, `devmap-serve` and
+      # all the `dc-*` crates could lose their feature-off shape with nothing to
+      # say so. scripts/check-workflows.mjs fails when a crate that has default
+      # features is missing here; compile.yml checks every member.
+      # devmap-cli comes before devmap-serve because devmap-serve's
+      # package_manifest_parity integration test invokes the devmap binary.
+      CRATE_CONFIGS: >-
+        devmap-extract devmap-resolve devmap-analyze devmap-store devmap-query
+        dc-glob dc-proc dc-redact dc-redact-cli dc-grep dc-store dc-verify
+        dc-evidence dc-regress dc-regress-store dc-lappi dc-breaking-check
+        mcp-negotiation devmap-cli devmap-serve
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-rust
@@ -263,40 +284,70 @@ jobs:
           # most never warm one and every rerun rebuilds from nothing.
           cache-on-failure: true
           workspaces: rust
-      # `dc-verify` is in the loop below, and its json_contract test drives the
+      - name: Check every crate feature-off
+        timeout-minutes: 30
+        run: |
+          set -uo pipefail
+          results="$RUNNER_TEMP/feature-off-check"
+          bad=0
+          for crate in $CRATE_CONFIGS; do
+            echo "::group::cargo check $crate"
+            if cargo check --locked -p "$crate" --no-default-features --all-targets; then
+              echo "ok $crate" >> "$results"
+            else
+              echo "failed $crate" >> "$results"
+              bad=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$bad"
+      # `dc-verify` is in the test loop below, and its json_contract test drives the
       # Go host binary as a real process rather than skipping when it is
       # missing. Feature-off is still the thing under test here; the host is
       # a fixture. It links the Gusset umbrella archive, so that sibling and
-      # staticlib have to exist before `go build`.
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      # staticlib have to exist before `go build`. These steps and the tests run
+      # after a failed check too: a compile error in one crate says nothing about
+      # the others' tests.
+      - if: ${{ !cancelled() }}
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: backend/go_orchestrator/go.mod
           cache-dependency-path: backend/go_orchestrator/go.mod
       - name: Set up Gusset
+        if: ${{ !cancelled() }}
         uses: ./.github/actions/setup-gusset
       - name: Build the DevCouncil host
+        if: ${{ !cancelled() }}
         working-directory: backend/go_orchestrator
         run: go build -o bin/ ./cmd/devcouncil
-      - name: Per-crate feature-off build and test
+      - name: Test every crate feature-off
+        if: ${{ !cancelled() }}
+        timeout-minutes: 45
         run: |
-          set -euo pipefail
-          # Every library crate in the workspace, not five of thirteen (only the
-          # devmap-soak harness binary is left out). The five below were
-          # the only ones checked, so `devmap-cli`, `devmap-serve` and all the
-          # `dc-*` crates — including `dc-proc`, added after this job was
-          # written — could lose their feature-off shape with nothing to say
-          # so. Measured 2026-09-12: all eight added here already pass, so this
-          # pins a green state rather than importing a backlog.
-          # Run devmap-cli before devmap-serve because devmap-serve's
-          # package_manifest_parity integration test invokes the devmap binary.
-          for crate in devmap-extract devmap-resolve devmap-analyze devmap-store devmap-query \
-                       dc-glob dc-proc dc-redact dc-redact-cli dc-grep dc-store dc-verify dc-evidence \
-                       dc-regress dc-regress-store dc-lappi mcp-negotiation devmap-cli devmap-serve; do
-            echo "::group::$crate"
-            cargo check --locked -p "$crate" --no-default-features --all-targets
-            cargo test --locked -p "$crate" --no-default-features
+          set -uo pipefail
+          results="$RUNNER_TEMP/feature-off-test"
+          bad=0
+          for crate in $CRATE_CONFIGS; do
+            echo "::group::cargo test $crate"
+            if cargo test --locked -p "$crate" --no-default-features --no-fail-fast; then
+              echo "ok $crate" >> "$results"
+            else
+              echo "failed $crate" >> "$results"
+              bad=1
+            fi
             echo "::endgroup::"
           done
+          exit "$bad"
+      - name: Every crate, by name
+        if: ${{ always() }}
+        run: |
+          set -uo pipefail
+          bad=0
+          # shellcheck disable=SC2086 # one argument per configuration
+          bash ../scripts/report-configs.sh "feature-off check" "$RUNNER_TEMP/feature-off-check" $CRATE_CONFIGS || bad=1
+          # shellcheck disable=SC2086 # one argument per configuration
+          bash ../scripts/report-configs.sh "feature-off test" "$RUNNER_TEMP/feature-off-test" $CRATE_CONFIGS || bad=1
+          exit "$bad"
 
   gates:
     name: verify.sh gates

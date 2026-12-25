@@ -135,6 +135,13 @@ pass, and the final line lists every NOT RUN step. For Rust changes also run
 `cargo fmt --all -- --check` and the clippy command from
 `.github/workflows/rust.yml` in `rust/`.
 
+On every pull request the `compile` workflow also type-checks the Go host and
+its tests for Linux, Windows and macOS (less `cmd/devcouncil` and `gussetfn` on
+macOS, which need cgo), and every Rust crate with its default features off. It
+runs no tests. A crate added to the workspace, or a feature its `default` does
+not turn on, has to be named in `CRATE_CONFIGS` in
+`.github/workflows/compile.yml`; `npm run check:workflows` fails until it is.
+
 By default `ci:local` stops at the first failing step. To see every result,
 for example to compare a branch with a `main` that is already red, run
 `npm run ci:local -- --continue`. It runs every step whose prerequisites
@@ -160,7 +167,12 @@ other revision (`rust/gusset-engine/check-pin.sh`).
    when the local tag is at HEAD and fails for a tag at any other commit.
 3. `docs/releases/<tag>.md` names the schema numbers at the release commit
    (store, extraction, workbench) and the work since the previous notes.
-4. Only the owner creates and pushes the tag and the GitHub Release.
+4. The repository has the `WAYLODE_RELEASE_MANIFEST_SIGNING_KEY` secret. A
+   manual run of the Release workflow (a dry run, which publishes nothing) fails
+   in its first step when it does not. So does a tag push, and no npm package is
+   published for that tag. After setting the secret, re-run the failed Release
+   and npm Publish runs; the tag does not change.
+5. Only the owner creates and pushes the tag and the GitHub Release.
 
 ### Bumping the pinned toolchains
 
