@@ -1170,6 +1170,9 @@ impl Resolver {
 
             sink.accept_chunk(chunk_outputs)
                 .map_err(StreamedResolutionError::Sink)?;
+            // In parallel: a chunk's extractions are many small allocations, and
+            // the next chunk waits for them to be freed.
+            chunk_exts.into_par_iter().for_each(drop);
         }
 
         let budget = {
