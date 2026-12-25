@@ -347,6 +347,20 @@ An `llm_review` acceptance criterion is proved the way the Elephant-Goldfish Mod
 - **Who may record — the signature is the boundary.** The harness that ran the reviewers holds the signing key, outside the repository, and signs the record (in process via `dc.ReviewRecord.Sign` then `store.Client.ReviewAppend`, or a person runs `devcouncil review record --sign-key`). verify trusts only a record signed by a key in `.devcouncil/review_signers.json`, which the agent cannot write. An agent cannot forge a review it cannot sign, however it reaches the writer — so the boundary does not depend on filtering shell commands. The hard policy rule `command.harness_only` still refuses `devcouncil review record` / `dcstore review-append` / `dcstore serve` in an agent's shell as a tripwire, matching the binary in command position past wrappers and reading quoted command lines handed to a shell or interpreter; but because a broad `allowed_commands` lets an agent reach those binaries many ways (a renamed copy, `go run`, a command on stdin), that rule is defence in depth, not the control. A criterion id defined differently by two linked requirements blocks as ambiguous rather than being dispatched on either definition.
 - Reviews are stored append-only in dc-store's `reviews` table (dc-store schema 12).
 
+### Signed stub waivers
+
+```bash
+devcouncil review waive-stub --path P --reason R [--task ID] --sign-key KEY.json [--json] [--project-root DIR]
+```
+
+An `allow-stub: <reason>` comment declares a stub, and the agent under verification can write that comment. The stub therefore keeps blocking until a person signs a waiver for it.
+
+- **The command** signs one waiver with the same key file as `review record --sign-key` (make one with `review keygen`) and adds it to `.devcouncil/stub_waivers.json`. The key's public half must already be in `.devcouncil/review_signers.json`; a waiver by any other key is refused and not recorded, because verify would not honour it. Repeating a waiver the file already holds changes nothing.
+- `--path` is the stub's file, relative to the repository root. `--reason` is the reason its `allow-stub` comment gives; use the full text, because a waiver matches every stub in the file whose finding contains it. The command says when the file has no such comment (`marker_found` in `--json`).
+- `--task` limits the waiver to one task. Without it the waiver covers every task. `devcouncil pr-gate` judges a change as task `PR`, so a waiver for another task does not apply there.
+- **The file** is `{"waivers": [{"task_id", "path", "reason", "key_id", "signature"}]}`, with `task_id` left out when the waiver covers every task. The signature is ed25519 over the entry's other fields, so an edited entry no longer matches. A file that does not parse waives nothing. To withdraw a waiver, delete its entry.
+- **Who may run it:** a person. The policy rule `command.harness_only` refuses it in an agent's shell, as it does `review record`, and the write gate refuses an agent's writes to `.devcouncil/`. As with reviews, the control is the signature: the private key stays outside the repository.
+
 ### Threat model
 
 The actor is the AI agent whose work is under verification. It can write repository files (the change being reviewed) and run shell commands under its task's `allowed_commands`; its writes to `.devcouncil/` are refused by a hard gate rule. The protected asset is the `reviews` table that verify reads to discharge an `llm_review` criterion. The control is an ed25519 signature: the private key lives outside the repository where the agent's gate refuses to read it, the trusted public keys live in agent-unwritable `.devcouncil/`, and the signature covers the whole record (subject, criterion digest, rubric hash, reviewers, findings). A shared secret (HMAC) was rejected because the verifier runs where the agent can reach, so the secret would be readable; a shell allowlist was rejected because it is a denylist over spellings and cannot be complete.

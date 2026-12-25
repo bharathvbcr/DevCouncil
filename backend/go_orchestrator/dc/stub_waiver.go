@@ -7,7 +7,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 // StubWaiversRel is where out-of-band signed stub waivers live, relative to
@@ -68,6 +73,33 @@ func (w *StubWaiver) Sign(keyID string, priv ed25519.PrivateKey) error {
 	}
 	w.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, msg))
 	return nil
+}
+
+// NewStubWaiver is an unsigned waiver for the stubs in path declared with
+// reason, for one task or, with an empty taskID, for every task. It refuses
+// what could never match a finding, or would not survive the round trip
+// through JSON that a signature is checked after.
+func NewStubWaiver(taskID, path, reason string) (StubWaiver, error) {
+	if err := safefile.ValidRepoPath(path); err != nil {
+		return StubWaiver{}, fmt.Errorf("stub waiver path %w", err)
+	}
+	clean := filepath.ToSlash(filepath.Clean(path))
+	if clean == "." {
+		return StubWaiver{}, fmt.Errorf("stub waiver path %q names the repository, not a file in it", path)
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return StubWaiver{}, fmt.Errorf("stub waiver reason must not be empty")
+	}
+	for name, value := range map[string]string{"reason": reason, "task_id": taskID} {
+		if !utf8.ValidString(value) {
+			return StubWaiver{}, fmt.Errorf("stub waiver %s is not valid UTF-8", name)
+		}
+		if strings.ContainsFunc(value, unicode.IsControl) {
+			return StubWaiver{}, fmt.Errorf("stub waiver %s must be one line with no control characters", name)
+		}
+	}
+	return StubWaiver{TaskID: taskID, Path: clean, Reason: reason}, nil
 }
 
 // VerifySignature reports whether the waiver is signed by a trusted key in
@@ -150,4 +182,44 @@ func LoadStubWaivers(root string) (StubWaiverSet, error) {
 		return StubWaiverSet{}, fmt.Errorf("%s: %w", StubWaiversRel, err)
 	}
 	return parsed, nil
+}
+
+// AppendStubWaiver adds a signed waiver to StubWaiversRel under root, creating
+// the file when it is missing, and reports whether it was not there already.
+// The file is one the verifier trusts, so an existing file that does not load
+// is refused rather than replaced, and neither it nor its directory may be a
+// symlink.
+func AppendStubWaiver(root string, w StubWaiver) (added bool, err error) {
+	path := filepath.Join(root, filepath.FromSlash(StubWaiversRel))
+	dir := filepath.Dir(path)
+	if info, err := safefile.Lstat(dir); err == nil && !info.IsDir() {
+		return false, fmt.Errorf("%s is not a directory", filepath.Base(dir))
+	} else if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	if info, err := safefile.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%s is not a regular file", StubWaiversRel)
+	} else if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	set, err := LoadStubWaivers(root)
+	if err != nil {
+		return false, err
+	}
+	if slices.Contains(set.Waivers, w) {
+		return false, nil
+	}
+	set.Waivers = append(set.Waivers, w)
+	data, err := json.MarshalIndent(set, "", "  ")
+	if err != nil {
+		return false, err
+	}
+	data = append(data, '\n')
+	if len(data) > maxSignersFile {
+		return false, fmt.Errorf("%s would be larger than %d bytes", StubWaiversRel, maxSignersFile)
+	}
+	if err := safefile.WriteAtomic(path, data, 0o644); err != nil {
+		return false, err
+	}
+	return true, nil
 }

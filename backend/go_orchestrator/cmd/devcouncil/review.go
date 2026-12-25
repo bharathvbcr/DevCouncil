@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -20,6 +22,9 @@ open, and signed by a key the repository trusts. The harness that ran the
 reviewers signs and records it; the private key lives outside the repository.
 An agent cannot forge a review it cannot sign.
 
+The same trusted keys sign stub waivers. A stub an allow-stub comment declares
+still blocks verification until a person signs a waiver for it.
+
 Usage:
   devcouncil review subject [--json] [--project-root DIR]
       Name the working tree's content, as a review must ("tree-sha256:<digest>").
@@ -33,6 +38,11 @@ Usage:
       signature. Run by the harness or a person, never by the agent reviewed.
   devcouncil review list --task ID [--criterion AC] [--json] [--project-root DIR]
       List a task's reviews, newest first.
+  devcouncil review waive-stub --path P --reason R [--task ID] --sign-key KEY.json [--json] [--project-root DIR]
+      Sign a waiver for the stubs in P declared with "allow-stub: R" and add it
+      to .devcouncil/stub_waivers.json. P is relative to the repository root and
+      R is the reason the comment gives. --task limits the waiver to one task.
+      Run by a person, never by the agent whose stub it waives.
 
 A record names its subject_hash; verify uses only a review whose subject is the
 content it is verifying and whose signature checks against a trusted key, so a
@@ -57,6 +67,8 @@ func runReview(args []string) int {
 		return runReviewRecord(args[1:])
 	case "list":
 		return runReviewList(args[1:])
+	case "waive-stub":
+		return runReviewWaiveStub(args[1:])
 	case "keygen":
 		return runReviewKeygen(args[1:])
 	default:
@@ -267,6 +279,100 @@ func runReviewKeygen(args []string) int {
 	return 0
 }
 
+// runReviewWaiveStub signs one stub waiver and records it. The waiver is
+// refused, not recorded, when verify would not honour it: a waiver that
+// silently authorizes nothing reads as a stub that was approved.
+func runReviewWaiveStub(args []string) int {
+	f, ok := parseTaskFlags(args, "--path", "--reason", "--task", "--sign-key")
+	if !ok {
+		return 2
+	}
+	keyPath := f.named["--sign-key"]
+	if f.named["--path"] == "" || f.named["--reason"] == "" || keyPath == "" || len(f.rest) != 0 {
+		console.Errorln("usage: devcouncil review waive-stub --path P --reason R [--task ID] --sign-key KEY.json")
+		return 2
+	}
+	root, err := resolveRoot(f.root)
+	if err != nil {
+		console.Errorf("review waive-stub: %v\n", err)
+		return 2
+	}
+	waiver, err := dc.NewStubWaiver(f.named["--task"], f.named["--path"], f.named["--reason"])
+	if err != nil {
+		console.Errorf("review waive-stub: %v\n", err)
+		return 2
+	}
+	keyID, priv, err := dc.LoadSigningKey(keyPath)
+	if err != nil {
+		console.Errorf("review waive-stub: %v\n", err)
+		return 1
+	}
+	if err := waiver.Sign(keyID, priv); err != nil {
+		console.Errorf("review waive-stub: %v\n", err)
+		return 1
+	}
+	signers, err := dc.LoadReviewSigners(root)
+	if err != nil {
+		console.Errorf("review waive-stub: %v\n", err)
+		return 1
+	}
+	if err := waiver.VerifySignature(signers); err != nil {
+		console.Errorf("review waive-stub: %v; nothing was recorded\n", err)
+		return 1
+	}
+	added, err := dc.AppendStubWaiver(root, waiver)
+	if err != nil {
+		console.Errorf("review waive-stub: %v\n", err)
+		return 1
+	}
+	// Reported rather than refused: the waiver may be signed before the
+	// comment is written, but one whose reason matches no comment waives
+	// nothing, and the person who signed it should hear so now.
+	marked := declaresStub(filepath.Join(root, filepath.FromSlash(waiver.Path)), waiver.Reason)
+	if f.json {
+		if err := console.JSON(map[string]any{"ok": true, "added": added, "waiver": waiver,
+			"waivers_file": dc.StubWaiversRel, "marker_found": marked}); err != nil {
+			return 1
+		}
+		return 0
+	}
+	scope := "every task"
+	if waiver.TaskID != "" {
+		scope = "task " + waiver.TaskID
+	}
+	if added {
+		console.Printf("waived the stubs in %s declared %q, for %s, in %s\n", waiver.Path, waiver.Reason, scope, dc.StubWaiversRel)
+	} else {
+		console.Printf("%s already holds this waiver\n", dc.StubWaiversRel)
+	}
+	if !marked {
+		console.Printf("  %s has no `allow-stub: %s` comment now: this waives nothing until it does\n", waiver.Path, waiver.Reason)
+	}
+	return 0
+}
+
+// maxStubSource bounds the source file declaresStub reads.
+const maxStubSource = 16 << 20
+
+// declaresStub reports whether a line of the file at path declares a stub with
+// this reason. It is a hint for the person signing: verify decides from the
+// comment itself. A file that cannot be read declares nothing.
+func declaresStub(path, reason string) bool {
+	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	data, err := readBounded(path, maxStubSource)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if _, declared, found := strings.Cut(line, "allow-stub"); found && strings.Contains(declared, reason) {
+			return true
+		}
+	}
+	return false
+}
+
 // readBounded reads at most limit bytes of path, refusing a larger file
 // rather than reading a prefix of it.
 func readBounded(path string, limit int64) ([]byte, error) {
@@ -280,7 +386,7 @@ func readBounded(path string, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%s is larger than the %d bytes a review record may be", path, limit)
+		return nil, fmt.Errorf("%s is larger than the %d bytes read here", path, limit)
 	}
 	return data, nil
 }

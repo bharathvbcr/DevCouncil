@@ -155,6 +155,9 @@ Usage:
   devcouncil review list --task ID [--criterion AC] [--json] [--project-root DIR]
                                    Independent reviews that prove llm_review criteria; record is the
                                    harness's (refused in agent shells)
+  devcouncil review waive-stub --path P --reason R [--task ID] --sign-key KEY.json [--json] [--project-root DIR]
+                                   Sign a waiver for one declared stub (allow-stub); a person's command,
+                                   refused in agent shells
   devcouncil doctor [--json] [--mcp] [--project-root DIR]
                                    Which store next_task reads, and how many ready items it holds;
                                    --mcp also starts each MCP server and times its handshake and tools/list
