@@ -387,3 +387,17 @@ fn an_index_past_the_first_element_is_not_that_element() {
     }
     binds("&self, at: [usize; 2]", "self.items[at[0]].hit();");
 }
+
+/// `Vec::get` takes a range too, and hands out a slice for it.
+#[test]
+fn a_range_handed_to_get_reads_no_element() {
+    for body in [
+        "self.items.get(0..2).unwrap().len();",
+        "self.items.get(1..).unwrap().len();",
+        "let s = self.items.get(..2).unwrap(); s.len();",
+        "if let Some(s) = self.items.get_mut(..) { s.len(); }",
+    ] {
+        binds_nothing("&mut self", body);
+    }
+    binds("&self", "self.items.get(1).unwrap().hit();");
+}

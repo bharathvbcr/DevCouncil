@@ -242,6 +242,9 @@ impl<'tree, 'src> Binders<'tree, 'src> {
             }
             (value.named_child(0)?, "[]".to_string())
         } else if let Some((receiver, method, _)) = method_call(value, source) {
+            if crate::treesitter::rust_first_argument_is_range(value) {
+                return None;
+            }
             (receiver, method)
         } else {
             (value, String::new())
