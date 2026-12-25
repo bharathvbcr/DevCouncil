@@ -367,6 +367,44 @@ func runLocalDedupWithDevMap(
 	return report
 }
 
+// previousPaths returns the valid old paths of the renamed files in files.
+func previousPaths(files []PullRequestFile) []string {
+	var out []string
+	for _, f := range files {
+		if f.Status == "renamed" && f.PreviousFilename != "" && gitrev.CheckRepoPath(f.PreviousFilename) == nil {
+			out = append(out, f.PreviousFilename)
+		}
+	}
+	return out
+}
+
+// renamedFromPaths fetches the old paths of a pull request's renamed files. An
+// edit to the old path of a file another pull request renames can conflict with
+// it, and GraphQL reports only the new path.
+func (s *Server) renamedFromPaths(ctx context.Context, token string, job prGateJob, pullNumber int) ([]string, error) {
+	files, err := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, pullNumber, MaxPRFilesPerPR)
+	if err != nil {
+		return nil, err
+	}
+	return previousPaths(files), nil
+}
+
+// sharedPaths returns the distinct paths that are in set, in their given order.
+func sharedPaths(paths []string, set map[string]struct{}) []string {
+	var shared []string
+	seen := make(map[string]struct{})
+	for _, path := range paths {
+		if _, ok := set[path]; !ok {
+			continue
+		}
+		if _, dup := seen[path]; !dup {
+			seen[path] = struct{}{}
+			shared = append(shared, path)
+		}
+	}
+	return shared
+}
+
 // sameStringSet reports whether a and b hold the same strings, ignoring order.
 func sameStringSet(a, b []string) bool {
 	if len(a) != len(b) {
@@ -673,7 +711,7 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 	case len(report.Overlaps) > 0:
 		title = fmt.Sprintf("DevCouncil PR Dedup: clean merge (%d sibling PR(s) edit overlapping paths)%s", len(report.Overlaps), planMeta)
 	default:
-		title = fmt.Sprintf("DevCouncil PR Dedup: clean (%d open sibling PR(s) checked)%s", report.InspectedSiblings, planMeta)
+		title = fmt.Sprintf("DevCouncil PR Dedup: clean (%d of %d open sibling PR(s) compared)%s", report.FetchedSiblings, report.InspectedSiblings, planMeta)
 	}
 
 	var b strings.Builder

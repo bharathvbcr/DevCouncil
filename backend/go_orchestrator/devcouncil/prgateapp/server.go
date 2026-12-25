@@ -1065,6 +1065,15 @@ func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGat
 				targetSet[path] = struct{}{}
 			}
 		}
+		if targetPR.HasRenames {
+			oldPaths, renameErr := s.renamedFromPaths(ctx, token, job, job.pullNumber)
+			if renameErr != nil {
+				degraded = append(degraded, "list_target_pr_files_failed")
+			}
+			for _, path := range oldPaths {
+				targetSet[path] = struct{}{}
+			}
+		}
 	} else {
 		targetFiles, fileErr := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, job.pullNumber, MaxPRFilesPerPR)
 		if fileErr != nil {
@@ -1076,6 +1085,9 @@ func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGat
 				targetSet[f.Filename] = struct{}{}
 			}
 		}
+		for _, path := range previousPaths(targetFiles) {
+			targetSet[path] = struct{}{}
+		}
 	}
 	if len(targetSet) == 0 {
 		return nil, len(candidates), dedupAndSortStrings(degraded)
@@ -1086,15 +1098,14 @@ func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGat
 		if pr.FilesHasNextPage {
 			degraded = append(degraded, fmt.Sprintf("sibling_files_truncated_pr_%d", pr.Number))
 		}
-		var shared []string
-		seenPath := make(map[string]struct{})
-		for _, path := range pr.Files {
-			if _, ok := targetSet[path]; ok {
-				if _, dup := seenPath[path]; !dup {
-					seenPath[path] = struct{}{}
-					shared = append(shared, path)
-				}
+		shared := sharedPaths(pr.Files, targetSet)
+		// Only a sibling that is not already selected needs the extra request.
+		if len(shared) == 0 && pr.HasRenames {
+			oldPaths, renameErr := s.renamedFromPaths(ctx, token, job, pr.Number)
+			if renameErr != nil {
+				degraded = append(degraded, fmt.Sprintf("list_sibling_pr_files_failed_pr_%d", pr.Number))
 			}
+			shared = sharedPaths(oldPaths, targetSet)
 		}
 		if len(shared) == 0 {
 			continue
