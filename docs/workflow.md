@@ -108,7 +108,8 @@ devcouncil verify TASK-001 --mode enforce --json
 The Go host runs scope/expected-command checks and invokes `dcverify` for rigor.
 Inspect skipped reasons, gate mode and coverage metadata. Supplying a coverage
 profile through CLI `--coverage PATH` enables changed-line coverage evaluation;
-the MCP verify tool does not take a profile.
+the MCP verify tool takes no such argument, and both read the one configured at
+`verification.diff_coverage.profile_path`.
 
 A lease coordinates cooperating clients; a release is not itself a successful
 verification. The host’s `--sandbox readonly` keeps commands from writing

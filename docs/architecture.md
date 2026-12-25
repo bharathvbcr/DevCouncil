@@ -203,8 +203,9 @@ Verification rigor encompasses:
 
 Go scope findings retain their existing owner; the rigor adapter does not
 report a second independent scope verdict. Result metadata names applied gates
-and skipped reasons. CLI `--coverage PATH` supplies a profile; the host MCP
-verify tool does not expose that field. Missing `dcverify` is reported as a
+and skipped reasons. CLI `--coverage PATH` or
+`verification.diff_coverage.profile_path` supplies a profile; the host MCP verify
+tool uses the configured one and takes no coverage argument. Missing `dcverify` is reported as a
 skip; a configured verifier that fails produces an unavailable-check gap.
 
 The gate mode governs the verdict. Default `off` reports verification skipped;
