@@ -134,36 +134,14 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 	}
 
 	var extraEval func(ctx context.Context, git *proc.GitSession, mergeBaseSHA, headSHA string, rangeGitErr error, in *prgate.EvalInput)
-	if (opts.MergeTree || opts.MergeQueue) && len(opts.Siblings) > 0 {
+	siblingChecks := opts.MergeTree || opts.MergeQueue
+	noSibling := siblingChecks && len(opts.Siblings) == 0
+	if siblingChecks && !noSibling {
 		extraEval = func(runCtx context.Context, git *proc.GitSession, mergeBaseSHA, headSHA string, rangeGitErr error, in *prgate.EvalInput) {
 			if rangeGitErr != nil {
 				return
 			}
-			mergeTreeSummary, externalConflicts, resolvedSibs := runStandaloneMergeTree(runCtx, opts.Root, git, headSHA, opts.Siblings, opts.MergeTree)
-			in.MergeTree = mergeTreeSummary
-			if opts.MergeTree {
-				in.MergeQueueExternalScope = "target_vs_siblings"
-			}
-			if opts.MergeQueue {
-				dmBin, dmErr := resolvePRGateDevmap(opts.Root, opts.DevmapFlag)
-				if dmErr != nil {
-					in.MergeQueueErr = dmErr
-				} else {
-					mqCtx, mqCancel := context.WithTimeout(runCtx, opts.Timeout)
-					defer mqCancel()
-					in.MergeQueuePlan, in.MergeQueueLabels, in.MergeQueueErr = runStandaloneMergeQueuePlan(
-						mqCtx,
-						opts.Root,
-						git,
-						dmBin,
-						mergeBaseSHA,
-						headSHA,
-						resolvedSibs,
-						externalConflicts,
-						opts.Timeout,
-					)
-				}
-			}
+			noSibling = !attachStandaloneSiblingChecks(runCtx, opts, git, mergeBaseSHA, headSHA, in)
 		}
 	}
 
@@ -189,6 +167,9 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		PrecomputedRange:         precomputedRange,
 		ExtraEval:                extraEval,
 	})
+	if noSibling {
+		addNoSiblingNotice(&res.Report)
+	}
 
 	if err := emitPRGateOutputs(ctx, res.Report, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
 		console.Errorf("pr-gate: %v\n", err)

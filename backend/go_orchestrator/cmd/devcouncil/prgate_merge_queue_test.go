@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -92,9 +94,12 @@ func TestStandaloneMergeTreeAndMergeQueuePlanEndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	mtSummary, extConflicts, resolved := runStandaloneMergeTree(ctx, repo, git, headSHA, []string{"sib-conflict"}, true)
+	mtSummary, extConflicts, resolved, unresolved := runStandaloneMergeTree(ctx, repo, git, headSHA, []string{"sib-conflict"}, true)
 	if mtSummary == nil || mtSummary.SiblingsChecked != 1 || mtSummary.ConflictCount != 1 {
 		t.Fatalf("unexpected merge-tree summary: %+v", mtSummary)
+	}
+	if unresolved != 0 {
+		t.Fatalf("unresolved = %d, want 0", unresolved)
 	}
 	if len(extConflicts) != 1 || !reflect.DeepEqual(extConflicts[0].Paths, []string{"NOTES.txt"}) {
 		t.Fatalf("unexpected external conflicts: %+v", extConflicts)
@@ -142,5 +147,177 @@ func TestStandaloneMergeTreeAndMergeQueuePlanEndToEnd(t *testing.T) {
 		if !strings.Contains(md, want) {
 			t.Fatalf("expected markdown to contain %q, got:\n%s", want, md)
 		}
+	}
+}
+
+// setupSiblingRepo makes a base and a head commit that edits app.go, plus
+// siblings: `clean` commits that change nothing, then one ref, "sib-conflict",
+// that edits the same line as head. It returns the clean siblings' SHAs.
+func setupSiblingRepo(t *testing.T, clean int) (repo, base, head string, cleanSHAs []string) {
+	t.Helper()
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base = git("rev-parse", "HEAD")
+	for i := range clean {
+		cleanSHAs = append(cleanSHAs, git("commit-tree", base+"^{tree}", "-p", base, "-m", fmt.Sprintf("sibling %d", i)))
+	}
+	git("checkout", "-b", "sib-conflict")
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 3 }\n")
+	git("commit", "-am", "conflicting sibling")
+	git("checkout", "-b", "pr-head", base)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 2 }\n")
+	git("commit", "-am", "head")
+	return repo, base, git("rev-parse", "HEAD"), cleanSHAs
+}
+
+func runSiblingGate(t *testing.T, repo, base, head string, extra ...string) (prgate.Report, int) {
+	t.Helper()
+	args := append([]string{
+		"pr-gate", "--repo", repo, "--base", base, "--head", head, "--mode", "enforce",
+		"--devmap", makeFakeDevmapForPRGate(t, base, head),
+		"--dcverify", makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify),
+		"--format", "json",
+	}, extra...)
+	stdout, restoreOut := swapStdout(t)
+	stderr, restoreErr := swapStderr(t)
+	code := dispatch(args)
+	restoreErr()
+	restoreOut()
+	var rep prgate.Report
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("report json: %v\nstderr=%s\nstdout=%s", err, stderr.String(), stdout.String())
+	}
+	return rep, code
+}
+
+func mergeQueueCheckStatus(rep prgate.Report) string {
+	for _, c := range rep.Checks {
+		if c.Name == "merge_queue_plan" {
+			return c.Status
+		}
+	}
+	return ""
+}
+
+func TestPRGateMergeQueueUnresolvedSiblingFailsClosed(t *testing.T) {
+	repo, base, head, _ := setupSiblingRepo(t, 0)
+	rep, code := runSiblingGate(t, repo, base, head, "--merge-queue", "--sibling", "no-such-branch")
+	if code != prgate.ExitError || rep.Outcome != prgate.OutcomeError {
+		t.Fatalf("exit=%d outcome=%q, want %d/%q", code, rep.Outcome, prgate.ExitError, prgate.OutcomeError)
+	}
+	if got := mergeQueueCheckStatus(rep); got != "not_run" {
+		t.Fatalf("merge_queue_plan check = %q, want not_run", got)
+	}
+}
+
+func TestPRGateSiblingChecksWithNothingToCompareSayTheyDidNotRun(t *testing.T) {
+	repo, base, head, _ := setupSiblingRepo(t, 0)
+	for name, extra := range map[string][]string{
+		"queue without siblings": {"--merge-queue"},
+		"tree without siblings":  {"--merge-tree"},
+		"only the head itself":   {"--merge-queue", "--merge-tree", "--sibling", "pr-head", "--sibling", head},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rep, code := runSiblingGate(t, repo, base, head, extra...)
+			if code != prgate.ExitPass {
+				t.Fatalf("exit=%d, want 0: an empty queue is not a failure (degraded=%+v)", code, rep.Degraded)
+			}
+			if len(rep.Notices) == 0 || rep.Notices[len(rep.Notices)-1].Code != "no_sibling_to_compare" || rep.Summary.Notices != len(rep.Notices) {
+				t.Fatalf("notices = %+v (summary %d), want no_sibling_to_compare", rep.Notices, rep.Summary.Notices)
+			}
+			if got := mergeQueueCheckStatus(rep); got != "" || rep.MergeTree != nil {
+				t.Fatalf("a check that compared nothing was reported: queue=%q tree=%+v", got, rep.MergeTree)
+			}
+		})
+	}
+}
+
+func TestPRGateMergeTreeChecksSiblingsPastThePlannerLimit(t *testing.T) {
+	repo, base, head, clean := setupSiblingRepo(t, maxStandaloneSiblings)
+	args := []string{"--merge-tree"}
+	for _, sha := range append(clean, "sib-conflict") {
+		args = append(args, "--sibling", sha)
+	}
+	rep, code := runSiblingGate(t, repo, base, head, args...)
+	if code != prgate.ExitFail {
+		t.Fatalf("exit=%d, want %d: the last sibling conflicts", code, prgate.ExitFail)
+	}
+	if rep.MergeTree == nil || rep.MergeTree.SiblingsChecked != maxStandaloneSiblings+1 || rep.MergeTree.ConflictCount != 1 {
+		t.Fatalf("merge_tree = %+v", rep.MergeTree)
+	}
+}
+
+func TestMergeTreeCountsOnlySiblingsItChecked(t *testing.T) {
+	repo, base, head, clean := setupSiblingRepo(t, 1)
+	rep, _ := runSiblingGate(t, repo, base, head, "--merge-tree", "--sibling", "no-such-branch", "--sibling", clean[0])
+	if rep.MergeTree == nil || rep.MergeTree.SiblingsChecked != 1 || len(rep.MergeTree.Results) != 2 {
+		t.Fatalf("merge_tree = %+v, want 1 checked of 2 results", rep.MergeTree)
+	}
+}
+
+func TestAttachStandaloneSiblingChecksReportsPartialPlans(t *testing.T) {
+	devmapBin := testsupport.Devmap(t)
+	repo, base, head, clean := setupSiblingRepo(t, maxStandaloneSiblings)
+	git, err := proc.NewGitSession(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		siblings []string
+		wantErr  string
+	}{
+		{"one unresolved", []string{"sib-conflict", "no-such-branch"}, "1 unresolved, 0 over the limit"},
+		{"one over the limit", append(append([]string{}, clean...), "sib-conflict"), "0 unresolved, 1 over the limit"},
+		{"all planned", []string{"sib-conflict", "sib-conflict", head}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			var in prgate.EvalInput
+			if !attachStandaloneSiblingChecks(ctx, prGateEvalOptions{
+				Root: repo, DevmapFlag: devmapBin, Timeout: 2 * time.Minute,
+				MergeTree: true, MergeQueue: true, Siblings: tc.siblings,
+			}, git, base, head, &in) {
+				t.Fatal("reported nothing to compare")
+			}
+			if in.MergeQueuePlan == nil {
+				t.Fatalf("no plan for the siblings that could be planned: %v", in.MergeQueueErr)
+			}
+			if tc.wantErr == "" {
+				if in.MergeQueueErr != nil || !in.MergeQueuePlan.Verified {
+					t.Fatalf("complete plan: verified=%t err=%v", in.MergeQueuePlan.Verified, in.MergeQueueErr)
+				}
+				return
+			}
+			if in.MergeQueueErr == nil || !strings.Contains(in.MergeQueueErr.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want %q", in.MergeQueueErr, tc.wantErr)
+			}
+			if strings.Contains(in.MergeQueueErr.Error(), "devmap merge-queue-plan") {
+				t.Fatalf("planner itself failed: %v", in.MergeQueueErr)
+			}
+			if in.MergeQueuePlan.Verified || in.MergeQueuePlan.DegradedReason == "" {
+				t.Fatalf("partial plan still reads as verified: %+v", in.MergeQueuePlan)
+			}
+		})
+	}
+}
+
+func TestAttachStandaloneSiblingChecksExpiredDeadlineFailsClosed(t *testing.T) {
+	repo, base, head, _ := setupSiblingRepo(t, 0)
+	git, err := proc.NewGitSession(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var in prgate.EvalInput
+	attachStandaloneSiblingChecks(ctx, prGateEvalOptions{
+		Root: repo, Timeout: time.Minute, MergeQueue: true, Siblings: []string{"sib-conflict"},
+	}, git, base, head, &in)
+	if in.MergeQueueErr == nil {
+		t.Fatal("a plan that never ran was not recorded")
 	}
 }

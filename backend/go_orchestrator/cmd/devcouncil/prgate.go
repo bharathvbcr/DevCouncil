@@ -116,7 +116,7 @@ Exit codes:
 	fs.BoolVar(&checkCollisions, "check-collisions", true, "check current PR devmap blast Seeds against refs/notes/waylode-claims on remote branches not yet merged into base or head")
 	fs.BoolVar(&mergeTree, "merge-tree", false, "run hardened 3-way git merge-tree conflict checks against each --sibling ref")
 	fs.BoolVar(&mergeQueue, "merge-queue", false, "run devmap merge-queue-plan across --head and --sibling refs, incorporating --merge-tree conflicts")
-	fs.Var(&siblingFlags, "sibling", "sibling commit SHA or git ref for --merge-tree and --merge-queue (repeatable)")
+	fs.Var(&siblingFlags, "sibling", "sibling commit SHA or git ref for --merge-tree and --merge-queue (repeatable); an unresolvable ref, or more than 31 siblings with --merge-queue, fails the gate closed")
 	fs.StringVar(&fullSuiteVerifiedFlag, "full-suite-verified", "", "trusted CI 40-hex commit SHA verified by full test suite fallback (must match head SHA; never read from PR tree)")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
 	fs.BoolVar(&enforceCoverage, "enforce-coverage", false, "require diff coverage measurement and block on uncovered added lines (never read from PR tree)")
