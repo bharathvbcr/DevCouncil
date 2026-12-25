@@ -139,6 +139,61 @@ func TestVerdictCacheMissesAfterToolUpgradeInPlace(t *testing.T) {
 	}
 }
 
+func TestVerdictCacheRetriesDedupAfterAdvisoryReport(t *testing.T) {
+	gh := &fakeGitHub{
+		openPRs: []OpenPullRequest{
+			{Number: 42, Base: GitCommitRef{SHA: testBaseSHA, Ref: "main"}, Head: GitCommitRef{SHA: testHeadSHA}},
+			{Number: 9, Base: GitCommitRef{SHA: testBaseSHA, Ref: "main"}, Head: GitCommitRef{SHA: strings.Repeat("3", 40)}},
+		},
+		prFiles: map[int][]PullRequestFile{42: {{Filename: "src/app.py"}}, 9: {{Filename: "src/app.py"}}},
+	}
+	suite := sampleCleanSuite(testBaseSHA, testHeadSHA, "main", "aaaa111122223333444455556666777788889999", []string{"src/app.py"})
+	complete := suite.Dedup
+	suite.Dedup.Advisory = []string{"sibling_fingerprint_failed_pr_9"}
+	runner := &trackingSuiteRunner{suiteResult: suite, dedupResult: suite.Dedup}
+	srv := NewServer(ServerConfig{WebhookSecret: testSecret, GitHub: gh, Runner: runner, ToolVersion: "v1"})
+	defer srv.Shutdown(context.Background())
+
+	event := PullRequestEvent{
+		Action: "opened",
+		Number: 42,
+		PullRequest: PullRequestBody{
+			Number: 42,
+			Base:   GitCommitRef{SHA: testBaseSHA, Ref: "main"},
+			Head:   GitCommitRef{SHA: testHeadSHA, Ref: "feat-1"},
+		},
+		Repository: RepositoryBody{
+			ID:         42,
+			Name:       "widget",
+			FullName:   "acme/widget",
+			Visibility: "public",
+			CloneURL:   "https://github.com/acme/widget.git",
+			Owner:      AccountOwner{ID: 1001, Login: "acme"},
+		},
+		Installation: InstallationRef{ID: 555},
+	}
+	// The retry fails again on the second delivery and completes on the third,
+	// so only the fourth has a full comparison to reuse.
+	for i, wantDedup := range []int{0, 1, 2, 2} {
+		if i == 2 {
+			runner.mu.Lock()
+			runner.dedupResult = complete
+			runner.mu.Unlock()
+		}
+		rec := sendSignedWebhook(t, srv.Handler(), "pull_request", fmt.Sprintf("delivery-advisory-%d", i), event)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("delivery %d: status %d", i, rec.Code)
+		}
+		waitIdle(t, srv)
+		if got := len(runner.suiteCalls[0].Siblings); got != 1 {
+			t.Fatalf("the suite was given %d siblings, want 1", got)
+		}
+		if sc, dc := runner.counts(); sc != 1 || dc != wantDedup {
+			t.Fatalf("after delivery %d: suiteCalls=%d dedupCalls=%d, want 1, %d", i, sc, dc, wantDedup)
+		}
+	}
+}
+
 func TestVerdictCacheExactHitOnReopenAndMergeGroup(t *testing.T) {
 	gh := &fakeGitHub{}
 	runner := &trackingSuiteRunner{
