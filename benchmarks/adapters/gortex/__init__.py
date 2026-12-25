@@ -91,7 +91,7 @@ class GortexPlugin(PeerAdapterPlugin):
         )
 
     def callers_command(self, ctx: PeerContext, symbol: str) -> CommandSpec:
-        return self.impact_command(ctx, symbol, depth=1)
+        return self._query(ctx, "callers", symbol, depth=1)
 
     def callers_requalified(self, ctx: PeerContext, symbol: str, payload: Any) -> str | None:
         rows = payload.get("candidates") if isinstance(payload, dict) and payload.get("ambiguous") else None
@@ -100,10 +100,11 @@ class GortexPlugin(PeerAdapterPlugin):
                and row["name"] == symbol and row["file_path"].partition("/")[2] == ctx.def_file]
         return ids[0] if len(ids) == 1 else None
 
-    def impact_candidates(self, payload: Any) -> list[tuple[str, str]]:
-        rows = payload["candidates"] if payload.get("ambiguous") else []
+    def impact_candidates(self, payload: Any, symbol: str) -> list[tuple[str, str]]:
         # `annotation::python::x` is a use of the decorator x, not a definition.
-        return [(row["file_path"].partition("/")[2], row["id"]) for row in rows if "/annotation::" not in row["id"]]
+        return [(row["file_path"].removeprefix(row.get("repo_prefix", "") + "/"), row["id"])
+                for row in payload.get("results") or []
+                if row["name"] == symbol and row["kind"] != "param" and "/annotation::" not in row["id"]]
 
     def impact_files(self, payload: Any, source_files: list[str], root: Path) -> set[str]:
         prefixes = {node["id"]: node.get("repo_prefix", "") for node in payload["nodes"]}
@@ -111,9 +112,13 @@ class GortexPlugin(PeerAdapterPlugin):
         return {src.split("::", 1)[0].removeprefix(prefixes.get(src, "") + "/") for src in sources}
 
     def impact_command(self, ctx: PeerContext, symbol: str, *, depth: int = 3) -> CommandSpec:
+        # Its blast radius takes an id only, and is empty for a bare name.
+        return self._query(ctx, "dependents" if "::" in symbol else "symbol", symbol, depth=depth)
+
+    def _query(self, ctx: PeerContext, operation: str, symbol: str, *, depth: int) -> CommandSpec:
         return CommandSpec(
             argv=[
-                ctx.binary, "query", "callers", symbol,
+                ctx.binary, "query", operation, symbol,
                 "--index", str(ctx.root),
                 "--format", "json",
                 "--depth", str(depth),

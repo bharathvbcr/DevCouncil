@@ -72,7 +72,7 @@ class GraphifyPlugin(PeerAdapterPlugin):
             return ids[f"L{ctx.def_line}"]
         return f"{ctx.def_file}::{symbol}" if ctx.def_file else None
 
-    def impact_candidates(self, payload: Any) -> list[tuple[str, str]]:
+    def impact_candidates(self, payload: Any, symbol: str) -> list[tuple[str, str]]:
         text = payload.get("native_text", "") if isinstance(payload, dict) else ""
         return re.findall(r"^  (\S.*)\n    id: (\S+)$", text, re.M)
 
@@ -88,7 +88,8 @@ class GraphifyPlugin(PeerAdapterPlugin):
         return {match[1] for match in found if match}
 
     def callers_command(self, ctx: PeerContext, symbol: str) -> CommandSpec:
-        return self.impact_command(ctx, symbol, depth=1)
+        argv = self.impact_command(ctx, symbol, depth=1).argv
+        return CommandSpec(argv=[*argv[:3], "--relation", "calls", *argv[3:]], cwd=ctx.root)
 
     def impact_command(
         self, ctx: PeerContext, symbol: str, *, depth: int = 3
@@ -96,7 +97,6 @@ class GraphifyPlugin(PeerAdapterPlugin):
         return CommandSpec(
             argv=[
                 ctx.binary, "affected", symbol,
-                "--relation", "calls",
                 "--depth", str(max(1, int(depth))),
                 "--graph", str(ctx.root / "graphify-out" / "graph.json"),
             ],

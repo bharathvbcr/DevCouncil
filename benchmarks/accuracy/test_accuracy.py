@@ -303,7 +303,7 @@ class AccuracyMetricsTest(unittest.TestCase):
             )
             out_dir = root / "out"
 
-            impact_walls = iter([0.10, 0.20, 0.40, 0.11, 0.21, 0.41])
+            impact_walls = iter([0.10, 0.20, 0.40, 0.12, 0.22, 0.42, 0.11, 0.21, 0.41])
             blast_at_walls = iter([0.05, 0.15, 0.25])
             blast_walls = iter([0.08, 0.18, 0.38])
             rg_walls = iter([0.01, 0.02, 0.04])
@@ -1512,12 +1512,13 @@ class AccuracyMetricsTest(unittest.TestCase):
         ids = {"A.f": "x.py", "B.f": "y.py", "other": "b.py"}
         cases = {
             "gortex": f"""
-ids = {ids!r}
-if a[2] in ids:
+ids = {{"r/a.py::" + k: v for k, v in {ids!r}.items()}}
+if a[1] == "dependents":
     print(json.dumps({{"nodes": [], "edges": [{{"from": ids[a[2]] + "::c"}}]}}))
 else:
-    print(json.dumps({{"ambiguous": True, "candidates": [
-        {{"file_path": "r/" + ("b.py" if i == "other" else "a.py"), "id": i}} for i in ids]}}))
+    print(json.dumps({{"results": [
+        {{"file_path": "r/" + ("b.py" if i.endswith("other") else "a.py"), "id": i, "repo_prefix": "r",
+          "name": "f", "kind": "method"}} for i in ids]}}))
 """,
             "gitnexus": f"""
 ids = {{"Method:a.py:" + k: v for k, v in {ids!r}.items()}}
@@ -1568,6 +1569,35 @@ print(json.dumps({"byDepth": {"1": [{"filePath": "x.c"}]}}))
         script = "import os\nos.set_blocking(1, False)\nos.write(1, b'x' * 300000)\nos._exit(0)\n"
         proc = ra.run_cmd([sys.executable, "-c", script])
         self.assertEqual(len(proc.stdout), 300000)
+
+    def test_impact_questions_are_not_limited_to_calls(self) -> None:
+        wt, st = Path("/tmp/wt"), Path("/tmp/st")
+
+        def argv(peer: str, symbol: str = "f") -> list[str]:
+            cmd = ra.PEER_ADAPTER_REGISTRY[peer].query_cmd(Path("/bin/peer"), wt, st, "proj", symbol, "a.py")
+            assert cmd is not None
+            return cmd
+
+        self.assertNotIn("--relation", argv("graphify"))
+        self.assertIn("USAGE", argv("codebase-memory-mcp")[argv("codebase-memory-mcp").index("--edge-types") + 1])
+        self.assertIn("dependents", argv("gortex", "r/a.py::A.f"))
+
+    def test_cbm_file_node_is_that_file(self) -> None:
+        script = """
+print(json.dumps({"callers": {"cols": ["name"], "groups": [{"qn_prefix": "proj.app.main.py", "rows": [["__file__"]]}]}}))
+"""
+        res = self._ask_fake_peer("codebase-memory-mcp", script, {"a.py": "", "app/main.py": ""}, "a.py")
+        self.assertEqual((res["ok"], res["files"]), (True, ["app/main.py"]))
+
+    def test_devmap_is_also_asked_without_its_default_answer_limit(self) -> None:
+        from unittest import mock
+
+        answer = mock.Mock(returncode=0, stdout='{"resolution": "Available", "items": []}')
+        with mock.patch.object(ra, "run_cmd", return_value=answer) as run:
+            ra.run_devmap_impact(Path("devmap"), Path("db"), Path("wt"), "f", "a.py", budget=ra.IMPACT_BUDGET_ALL)
+            ra.run_devmap_impact(Path("devmap"), Path("db"), Path("wt"), "f", "a.py")
+        self.assertIn("--budget", run.call_args_list[0].args[0])
+        self.assertNotIn("--budget", run.call_args_list[1].args[0])
 
     def test_cbm_module_is_not_confused_with_a_data_file_of_the_same_name(self) -> None:
         script = """

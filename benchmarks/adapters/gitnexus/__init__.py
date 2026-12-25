@@ -79,7 +79,7 @@ class GitNexusPlugin(PeerAdapterPlugin):
             cwd=ctx.root,
         )
 
-    def impact_candidates(self, payload: Any) -> list[tuple[str, str]]:
+    def impact_candidates(self, payload: Any, symbol: str) -> list[tuple[str, str]]:
         rows = payload["candidates"] if payload.get("status") == "ambiguous" else []
         return [(row["filePath"], row["uid"]) for row in rows]
 

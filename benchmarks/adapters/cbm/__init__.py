@@ -1,6 +1,7 @@
 """codebase-memory-mcp (CBM) peer adapter plugin with persistent CBM_CACHE_DIR."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
 from typing import Any
@@ -16,6 +17,8 @@ from ..base import (
     PreflightSpec,
 )
 
+
+IMPACT_EDGES = ["CALLS", "CALL_REFERENCE", "USAGE", "INHERITS", "IMPLEMENTS", "OVERRIDE", "DECORATES", "THROWS", "RAISES"]
 
 # Files that can share a source file's name but never hold a caller.
 _DATA_SUFFIXES = (".cfg", ".gitignore", ".ini", ".json", ".lock", ".md", ".rst", ".toml", ".txt", ".yaml", ".yml")
@@ -66,6 +69,15 @@ def _defining_c_file(prefix: str, name: str, files: list[str], root: Path | None
     body = re.compile(rf"\b{re.escape(name)}\s*\([^;{{}}]*\)\s*\{{")
     found = [p for p in pair if body.search((root / p).read_text(encoding="utf-8", errors="replace"))]
     return found[0] if len(found) == 1 else None
+
+
+def _file_node(prefix: str, files: list[str]) -> str:
+    """The file whose own node CBM calls `<project>.<dir>.<name>.<ext>.__file__`."""
+    dotted = prefix.partition(".")[2]
+    found = [p for p in files if p.replace("/", ".") == dotted]
+    if len(found) != 1:
+        raise ValueError(f"CBM file node {prefix!r} matches {len(found)} files")
+    return found[0]
 
 
 def locate_caller(prefix: str, name: str, files: list[str], root: Path | None) -> tuple[str, bool]:
@@ -165,6 +177,9 @@ class CbmPlugin(PeerAdapterPlugin):
                 "--function-name", symbol,
                 "--direction", "inbound",
                 "--depth", str(max(1, int(depth))),
+                # Calls alone by default. A change also reaches whatever refers to the
+                # symbol, which is what the other tools' impact commands walk.
+                "--edge-types", json.dumps(IMPACT_EDGES),
                 # Test callers are omitted by default; the truth includes them.
                 "--include-tests", "true",
                 "--limit", str(CALLERS_LIMIT),
@@ -174,7 +189,7 @@ class CbmPlugin(PeerAdapterPlugin):
             cwd=ctx.root,
         )
 
-    def impact_candidates(self, payload: Any) -> list[tuple[str, str]]:
+    def impact_candidates(self, payload: Any, symbol: str) -> list[tuple[str, str]]:
         rows = payload["suggestions"] if payload.get("status") == "ambiguous" else []
         return [(row["file_path"], row["qualified_name"]) for row in rows]
 
@@ -182,7 +197,9 @@ class CbmPlugin(PeerAdapterPlugin):
         callers = payload["callers"]
         name = callers["cols"].index("name")
         return {
-            group.get("file") or locate_caller(group["qn_prefix"], row[name], source_files, root)[0]
+            group.get("file") or (
+                _file_node(group["qn_prefix"], source_files) if row[name] == "__file__"
+                else locate_caller(group["qn_prefix"], row[name], source_files, root)[0])
             for group in callers["groups"] for row in group["rows"]
         }
 

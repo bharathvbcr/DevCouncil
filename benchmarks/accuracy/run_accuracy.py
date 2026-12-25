@@ -307,7 +307,7 @@ def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
             "macro_recall": compute_spread(rep_macro_r),
         },
     }
-    if arm in ("devmap_impact", "devmap_impact_legacy"):
+    if arm in ("devmap_impact", "devmap_impact_all", "devmap_impact_legacy"):
         wi = sum(1 for r in rows if r[arm].get("walk_incomplete"))
         unavail = sum(1 for r in rows if r[arm].get("unavailable"))
         trunc = sum(1 for r in rows if r[arm].get("truncated"))
@@ -858,7 +858,7 @@ def run_peer_blast_adapter(
                     "wall_s": 0.0,
                 }
             error = error or why
-            offered = adapter.plugin.impact_candidates(payload) if isinstance(payload, dict) else []
+            offered = adapter.plugin.impact_candidates(payload, symbol) if isinstance(payload, dict) else []
             ids = [i for f, i in offered if f == def_file or re.fullmatch(r"L\d+", f)] or [i for _, i in offered]
             answers = [ask(i, "") for i in ids]
             if answers and all(found is not None for found, _, _ in answers):
@@ -936,9 +936,14 @@ def _parse_impact_output(data: dict, def_file: str, query: str, wall: float) -> 
     }
 
 
-def _invoke_impact(devmap_bin: Path, db: Path, worktree: Path, query: str) -> tuple[int, dict]:
+# The largest it accepts.
+IMPACT_BUDGET_ALL = 100_000
+
+
+def _invoke_impact(devmap_bin: Path, db: Path, worktree: Path, query: str, budget: int | None = None) -> tuple[int, dict]:
     proc = run_cmd(
-        [str(devmap_bin), "--db", str(db), "--root", str(worktree), "--json", "--progress", "never", "impact", query],
+        [str(devmap_bin), "--db", str(db), "--root", str(worktree), "--json", "--progress", "never", "impact", query,
+         *(["--budget", str(budget)] if budget else [])],
     )
     data = {}
     if proc.returncode == 0 and proc.stdout.strip():
@@ -957,6 +962,7 @@ def run_devmap_impact(
     def_file: str,
     *,
     qualified_first: bool = True,
+    budget: int | None = None,
 ) -> dict:
     t0 = time.perf_counter()
     if qualified_first and def_file:
@@ -967,9 +973,9 @@ def run_devmap_impact(
         fallback = f"{def_file}::{symbol}" if def_file else None
 
     query = primary
-    rc, data = _invoke_impact(devmap_bin, db, worktree, primary)
+    rc, data = _invoke_impact(devmap_bin, db, worktree, primary, budget)
     if (rc != 0 or data.get("resolution") != "Available") and fallback:
-        rc2, data2 = _invoke_impact(devmap_bin, db, worktree, fallback)
+        rc2, data2 = _invoke_impact(devmap_bin, db, worktree, fallback, budget)
         if rc2 == 0 and data2.get("resolution") == "Available":
             data = data2
             query = fallback
@@ -1222,6 +1228,8 @@ def render_report(summary: dict) -> str:
         ("`rg` (literal)", "rg"),
         ("LSP (`references`)", "lsp"),
     ]
+    if "devmap_impact_all" in blast["overall"]:
+        arm_rows.insert(1, (f"`devmap impact` (`--budget {IMPACT_BUDGET_ALL}`, as peers are asked)", "devmap_impact_all"))
     if "devmap_impact_exp" in exp_verdicts:
         # Only the 20261222 run has this arm; its flag was dropped afterwards.
         flag = exp_verdicts["devmap_impact_exp"]["flag"]
@@ -1674,6 +1682,13 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                     args.repeats,
                 )
+                # The default answer stops at 2,000 tokens. Peers are asked for everything.
+                dm_imp_all = run_repeated(
+                    lambda: run_devmap_impact(
+                        devmap_bin, db_parent, wt, case["symbol"], case["def_file"], budget=IMPACT_BUDGET_ALL
+                    ),
+                    args.repeats,
+                )
                 dm_imp_legacy = run_repeated(
                     lambda: run_devmap_impact(
                         devmap_bin, db_parent, wt, case["symbol"], case["def_file"], qualified_first=False
@@ -1831,6 +1846,7 @@ def main(argv: list[str] | None = None) -> int:
                     "def_file": case["def_file"],
                     "ground_truth_count": len(gt),
                     "devmap_impact": _blast_arm_row(dm_imp),
+                    "devmap_impact_all": _blast_arm_row(dm_imp_all),
                     "devmap_impact_legacy": _blast_arm_row(dm_imp_legacy),
                     "devmap_impact_with_namesakes": {
                         **compute_prf(set(dm_imp["files_with_namesakes"]), gt),
@@ -2021,6 +2037,7 @@ def main(argv: list[str] | None = None) -> int:
 
     blast_arms = (
         "devmap_impact",
+        "devmap_impact_all",
         "devmap_impact_legacy",
         "devmap_impact_with_namesakes",
         "devmap_blast",
