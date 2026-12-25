@@ -1779,14 +1779,18 @@ async fn mcp_stacked_graph_tools_merge_delta_with_zero_writes_and_refuse_legacy_
         "an MCP read changed the shared base"
     );
     let after = state_snapshot(&state);
-    // `stack/sessions/` is the MCP query log (`session_log`), which every
+    assert!(
+        after.contains_key(Path::new("sessions/live.jsonl")),
+        "the queries of this worktree must be logged beside its own lease"
+    );
+    // `sessions/` is the MCP query log (`session_log`), which every
     // `tools/call` appends to beside the store. It is documented, best-effort
     // telemetry and holds neither the base, the lease nor the delta, so it is the
     // one thing a read may write.
     let changed: Vec<&PathBuf> = before
         .keys()
         .chain(after.keys())
-        .filter(|path| !path.starts_with("stack/sessions"))
+        .filter(|path| !path.starts_with("sessions"))
         .filter(|path| before.get(*path) != after.get(*path))
         .collect();
     assert!(
