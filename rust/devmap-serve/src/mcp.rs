@@ -2474,7 +2474,7 @@ withheld for confidence rather than absent.",
             json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "maxLength": 4096,
+                    "query": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "A plain-language question or description of behaviour."},
                     "budget": budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
                     "min_confidence": confidence_prop_defaulting(devmap_query::params::ASK_DEFAULT_MIN_CONFIDENCE),
@@ -2510,7 +2510,7 @@ that left out.",
             json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "maxLength": 4096,
+                    "query": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "A plain-language question or description of behaviour."},
                     "budget": budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
                     "min_confidence": confidence_prop_defaulting(devmap_query::params::ASK_DEFAULT_MIN_CONFIDENCE),
@@ -2535,7 +2535,7 @@ metadata.",
             json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "maxLength": 4096,
+                    "query": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "A plain-language question or bug description."},
                     "budget": budget_prop(devmap_query::CONTEXT_PACK_DEFAULT_BUDGET),
                     "max_hops": {
