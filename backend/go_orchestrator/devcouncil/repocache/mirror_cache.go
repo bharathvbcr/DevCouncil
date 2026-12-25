@@ -237,8 +237,9 @@ func (m *RepoCacheManager) RunJanitor(ctx context.Context) error {
 		m.mu.Unlock()
 
 		// Prune stale worktrees under the per-mirror mutex (never holding m.mu).
-		pruneCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		// The clock starts with the lock held, as in cleanupContext.
 		entry.mu.Lock()
+		pruneCtx, cancel := context.WithTimeout(ctx, worktreeCleanupTimeout)
 		_, _ = RunHardenedGit(pruneCtx, mirrorDir, noAuthEnv, "worktree", "prune")
 		sizeBytes := dirSizeBytes(repoDir)
 		entry.mu.Unlock()
@@ -496,8 +497,20 @@ func (l *RepoLease) AddDetachedWorktree(ctx context.Context, env []string, workt
 	return err
 }
 
+// worktreeCleanupTimeout bounds one remove or prune once the mirror is locked.
+const worktreeCleanupTimeout = 10 * time.Second
+
+// cleanupContext starts the clock of a cleanup command. It is called with the
+// mirror mutex held: the mutex ignores contexts, so a deadline set before
+// waiting for another worker's fetch would already have passed, and the
+// worktree entry would be left behind.
+func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), worktreeCleanupTimeout)
+}
+
 // RemoveWorktree forcefully detaches worktreeDir from the pinned bare mirror,
-// serialized under the per-mirror mutex with hardened git flags.
+// serialized under the per-mirror mutex with hardened git flags. It runs even
+// when ctx is done; see cleanupContext.
 func (l *RepoLease) RemoveWorktree(ctx context.Context, env []string, worktreeDir string) error {
 	if l == nil || l.entry == nil || strings.TrimSpace(l.entry.mirrorDir) == "" {
 		return errors.New("repo lease is not active")
@@ -511,12 +524,15 @@ func (l *RepoLease) RemoveWorktree(ctx context.Context, env []string, worktreeDi
 	entry := l.entry
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
+	ctx, cancel := cleanupContext(ctx)
+	defer cancel()
 	_, err := RunHardenedGit(ctx, entry.mirrorDir, env, "worktree", "remove", "--force", worktreeDir)
 	return err
 }
 
 // PruneWorktrees prunes stale worktree administrative metadata from the pinned
 // bare mirror, serialized under the per-mirror mutex with hardened git flags.
+// Like RemoveWorktree, it runs even when ctx is done.
 func (l *RepoLease) PruneWorktrees(ctx context.Context, env []string) error {
 	if l == nil || l.entry == nil || strings.TrimSpace(l.entry.mirrorDir) == "" {
 		return errors.New("repo lease is not active")
@@ -527,6 +543,8 @@ func (l *RepoLease) PruneWorktrees(ctx context.Context, env []string) error {
 	entry := l.entry
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
+	ctx, cancel := cleanupContext(ctx)
+	defer cancel()
 	_, err := RunHardenedGit(ctx, entry.mirrorDir, env, "worktree", "prune")
 	return err
 }
