@@ -3148,6 +3148,21 @@ impl Resolver {
         }
     }
 
+    /// [`Self::rust_glob_published`], worked out once per glob while one file is
+    /// resolved ([`super::glob_memo`]). The answer lists every name the glob
+    /// chain publishes, and a file asks it for one name at a time, once for each
+    /// of its use sites. The buckets it read are recorded for each asker.
+    pub(super) fn rust_glob_published_once(
+        &self,
+        importer: &str,
+        glob_site: super::rust_site_scope::Site,
+        file: &str,
+    ) -> std::sync::Arc<super::glob_memo::GlobNames> {
+        super::glob_memo::get_or_compute(importer, glob_site.pos, file, || {
+            self.rust_glob_published(importer, glob_site, file)
+        })
+    }
+
     /// The names a Rust file publishes through its `pub use m::*;` globs, each
     /// with the one file declaring it - or `None` when two declarations in the
     /// chain share the name, which no glob can pick between - and whether the

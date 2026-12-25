@@ -2678,7 +2678,8 @@ impl Resolver {
                 return;
             }
         }
-        let (published, complete) = self.rust_glob_published(file, Site::of(glob.at), &target_file);
+        let glob_names = self.rust_glob_published_once(file, Site::of(glob.at), &target_file);
+        let (published, complete) = (&glob_names.0, glob_names.1);
         match published.get(name) {
             Some(Some(decl_file)) => {
                 self.rust_origin_walk(
@@ -2944,8 +2945,9 @@ impl Resolver {
                     .map(ResolvedImportTarget::into_path)
                 {
                     if target_file != file {
-                        let (published, complete) =
-                            self.rust_glob_published(file, Site::of(g.at), &target_file);
+                        let glob_names =
+                            self.rust_glob_published_once(file, Site::of(g.at), &target_file);
+                        let (published, complete) = (&glob_names.0, glob_names.1);
                         match published.get(name) {
                             Some(Some(decl)) => {
                                 if self.rust_binds_externally(decl, 0, name, depth + 1) {

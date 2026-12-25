@@ -12,6 +12,7 @@ pub mod bincodec;
 mod delta;
 mod deps;
 use deps::{Fingerprint, TableId, TrackedMap, TrackedSet, TrackedValue, TrackedVec};
+mod glob_memo;
 mod gotypes;
 mod jsobjects;
 mod snapshot;

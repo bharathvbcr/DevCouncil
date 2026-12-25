@@ -1825,6 +1825,7 @@ impl Resolver {
         global_candidates: &Mutex<GlobalCandidateCache>,
     ) -> Result<FileResolution, ResolutionLimitError> {
         let dep_guard = deps::DepRecordGuard::push();
+        let _glob_memo = super::glob_memo::GlobMemoGuard::open();
         let mut local_candidates: BTreeMap<(&str, bool), Arc<GlobalCandidates>> = BTreeMap::new();
         let mut rust_cache = super::rust_site_scope::RustPathCache::default();
         let mut edges: Vec<ResolvedEdge> = Vec::new();
