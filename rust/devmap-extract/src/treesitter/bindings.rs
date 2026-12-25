@@ -11,21 +11,30 @@ use super::*;
 /// accumulation, and module-level conditionals (`if TYPE_CHECKING:`) are all
 /// recognized.
 pub(super) fn python_all_exports(root: Node, source: &str) -> std::collections::BTreeSet<String> {
-    python_all_list(root, source).0
+    python_all_list(root, source).names
 }
 
-/// [`python_all_exports`], and whether a module-scope statement also puts
-/// something other than a string literal into the list (`__all__ += NAMES`,
-/// `[*NAMES]`, `sorted(NAMES)`) or changes it in place, so that the names are
-/// not what it holds.
-pub(super) fn python_all_list(
-    root: Node,
-    source: &str,
-) -> (std::collections::BTreeSet<String>, bool) {
+/// What the module-scope statements of a Python file say of `__all__`.
+#[derive(Default)]
+pub(super) struct PythonAllList {
+    pub(super) names: std::collections::BTreeSet<String>,
+    /// A statement also puts something other than a string literal into the
+    /// list (`__all__ += NAMES`, `[*NAMES]`, `sorted(NAMES)`) or changes it in
+    /// place, so that the names are not what it holds.
+    pub(super) computed: bool,
+    /// `__all__ = []`, and the file never writes `__all__` again: `import *`
+    /// takes nothing. An empty list that is named once more is most likely
+    /// filled there.
+    pub(super) empty: bool,
+}
+
+/// [`python_all_exports`], with what else the module does to the list.
+pub(super) fn python_all_list(root: Node, source: &str) -> PythonAllList {
     let mut exported = std::collections::BTreeSet::new();
     let mut computed = false;
+    let mut assigned = false;
     if root.kind() != "module" {
-        return (exported, computed);
+        return PythonAllList::default();
     }
 
     // `__all__[1:] = NAMES`, `a, __all__ = ..`, `del __all__[0]`.
@@ -51,6 +60,7 @@ pub(super) fn python_all_list(
                             rhs = current.child_by_field_name("right");
                         } else {
                             computed |= !collect_python_all_strings(current, source, &mut exported);
+                            assigned = true;
                             break;
                         }
                     }
@@ -80,7 +90,14 @@ pub(super) fn python_all_list(
         stack.extend(children.into_iter().rev());
     }
 
-    (exported, computed)
+    PythonAllList {
+        empty: assigned
+            && !computed
+            && exported.is_empty()
+            && source.matches("__all__").count() == 1,
+        names: exported,
+        computed,
+    }
 }
 
 /// Unwrap any enclosing `parenthesized_expression` nodes, ignoring inline comments.

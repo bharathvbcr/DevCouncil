@@ -54,6 +54,8 @@ fn a_literal_all_decides_what_a_star_import_binds() {
             &["m.py::_three", "m.py::one"],
         ),
         ("__all__ = ['imported_elsewhere']\n", &[]),
+        ("__all__ = []\n", &[]),
+        ("__all__: tuple[str, ...] = ()\n", &[]),
         (
             "\"\"\"`__all__ = ['two']` is what the docs say.\"\"\"\n__all__ = [\n    'one',  # the only one\n]\n",
             &["m.py::one"],
@@ -70,6 +72,8 @@ fn a_computed_all_or_none_binds_every_public_name() {
     for all in [
         "",
         "__all__ = [n for n in dir()]\n",
+        "import reg\n__all__ = []\nreg.fill(__all__)\n",
+        "__all__ = []\n__all__.append('two')\n",
         "import os\n__all__ = ['one'] + os.__all__\n",
         "__all__ = ['one']\n__all__.append('t' + 'wo')\n",
         "__all__ = ['one']\nglobals()['__all__'].append('two')\n",

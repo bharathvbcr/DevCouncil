@@ -2376,10 +2376,13 @@ pub(super) fn collect_scope_locals(
         // What `from this_module import *` takes, when `__all__` says: filed
         // under a scope no symbol can have (`{file}::__all__`), so a reader that
         // asks about a real scope never sees it. `*` there says the names
-        // are not what the list holds.
-        let (mut all, computed) = python_all_list(root, source);
-        if computed || facts.rebound.contains("__all__") {
+        // are not what the list holds, and the empty name that it holds none.
+        let list = python_all_list(root, source);
+        let mut all = list.names;
+        if list.computed || facts.rebound.contains("__all__") {
             all.insert("*".to_string());
+        } else if list.empty {
+            all.insert(String::new());
         }
         if !all.is_empty() {
             by_scope
