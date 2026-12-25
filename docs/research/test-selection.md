@@ -306,6 +306,9 @@ adoption conditions: adopt, for Rust, as specified below. Ledger status: `active
 pending a graduation PR**, because this ledger's `adopt` requires the flag to be
 gone from the code.
 
+**Owner decision, 2026-12-25: adopt, for Rust.** The handover spec below is
+released to the owning loops.
+
 - **Adopt** the rule "a Rust change selects the integration tests of every binary
   built from it, and its own inline tests".
 - **Do not graduate the prototype's code as it stands.** Review found defects,
