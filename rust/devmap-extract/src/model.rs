@@ -1769,6 +1769,19 @@ pub struct ExtractedReference {
 }
 
 impl ExtractedReference {
+    /// Whether liveness reads this use site: heritage in any language, and in
+    /// a Go file the types it names and the bare names it reads.
+    fn is_read_by_liveness(&self, is_go: bool) -> bool {
+        matches!(
+            self.kind,
+            ReferenceKind::Heritage | ReferenceKind::HeritageInterface
+        ) || (is_go
+            && (matches!(
+                self.kind,
+                ReferenceKind::Type | ReferenceKind::TypeQualifier
+            ) || (self.kind == ReferenceKind::Name && self.receiver_expr.is_none())))
+    }
+
     /// The simple shape of the expression this reference starts, when it is an
     /// initializer: `T{..}` for a constructor, `T::new` for a Rust associated
     /// constructor, `recv.f` for a call through a receiver, and the bare callee
@@ -4391,14 +4404,7 @@ impl Extraction {
             Vec::new()
         };
         let mut references = self.references;
-        references.retain(|r| {
-            matches!(
-                r.kind,
-                ReferenceKind::Heritage | ReferenceKind::HeritageInterface
-            ) || (is_go
-                && (matches!(r.kind, ReferenceKind::Type | ReferenceKind::TypeQualifier)
-                    || (r.kind == ReferenceKind::Name && r.receiver_expr.is_none())))
-        });
+        references.retain(|r| r.is_read_by_liveness(is_go));
         references.shrink_to_fit();
 
         Self {
@@ -4477,7 +4483,18 @@ impl Extraction {
     ///
     /// The string `"__all__"` is kept: in a Python file it says that code may
     /// read or set the export list by name, which the index has to know.
+    ///
+    /// In the languages whose index passes read a use site only as the
+    /// initializer of a binding, the other use sites go too: they are most of
+    /// what a file holds, and a cold build keeps every file's projection until
+    /// the resolver has indexed the last one.
     pub fn into_index_projection(mut self) -> Self {
+        if matches!(
+            self.language.as_str(),
+            "rust" | "go" | "javascript" | "typescript" | "tsx"
+        ) {
+            self.shed_unindexed_use_sites();
+        }
         self.source_code = None;
         if self.language == "python" {
             self.literals.retain(|literal| literal.value == "__all__");
@@ -4497,6 +4514,42 @@ impl Extraction {
             sym.declaration_hash = None;
         }
         self
+    }
+
+    /// Keep the use sites `Resolver::index_extractions` and
+    /// [`Self::into_liveness_projection`] read: heritage, anything bound to a
+    /// name, anything outside every symbol (a module-scope value's members),
+    /// what a Go file's liveness reads, and the calls
+    /// [`ExtractedReference::initializer_shape`] searches for a bound call's
+    /// receiver.
+    ///
+    /// `index_projection_parity.rs` in `devmap-resolve` compares the index
+    /// built from what this keeps with the one built from everything. An index
+    /// pass that reads another use site has to add it here.
+    fn shed_unindexed_use_sites(&mut self) {
+        let is_go = self.language == "go";
+        self.references.retain(|r| {
+            r.is_read_by_liveness(is_go) || r.assigned_to.is_some() || r.enclosing_symbol.is_none()
+        });
+        let bound_calls: std::collections::HashSet<&str> = self
+            .references
+            .iter()
+            .filter(|r| {
+                r.kind == ReferenceKind::Call
+                    && r.assigned_to.is_some()
+                    && r.receiver_expr.is_none()
+            })
+            .map(|r| r.name.as_str())
+            .collect();
+        self.calls
+            .retain(|call| bound_calls.contains(call.callee_name.as_str()));
+        self.references.shrink_to_fit();
+        self.calls.shrink_to_fit();
+        self.rust_implicit_calls = Vec::new();
+        self.rust_try_conversions = Vec::new();
+        if self.language != "rust" {
+            self.local_bindings = Vec::new();
+        }
     }
 }
 

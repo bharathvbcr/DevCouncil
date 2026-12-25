@@ -126,6 +126,8 @@ mod import_paths_resolve_to_real_files;
 #[cfg(feature = "parse")]
 mod imports_stay_in_the_named_tree;
 #[cfg(feature = "parse")]
+mod index_projection_parity;
+#[cfg(feature = "parse")]
 mod interface_dispatch_and_receiver_chains;
 #[cfg(feature = "parse")]
 mod java_records_and_enum_members;
