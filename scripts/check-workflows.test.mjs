@@ -15,6 +15,10 @@ import {
   rustlabelGoldenMissing,
   tslabelGoldenMissing,
   cargoStepsMissingLocked,
+  cargoFeatures,
+  featureOffConfigs,
+  featureOffGaps,
+  runBodies,
   structuralFailures,
   testsupportPathsMissing,
   supplyChainFailures,
@@ -171,6 +175,125 @@ describe("check:workflows", () => {
       /if \[\[ -z "\$\{WAYLODE_RELEASE_MANIFEST_SIGNING_KEY:-\}" \]\]; then[\s\S]*?exit 1/,
       "release.yml must fail closed when WAYLODE_RELEASE_MANIFEST_SIGNING_KEY is unset on real publishes",
     );
+  });
+
+  describe("feature-off compile jobs", () => {
+    const root = fileURLToPath(new URL("..", import.meta.url));
+    const workflow = (name) => readFileSync(path.join(root, ".github", "workflows", name), "utf8");
+    const loop = (words, command = 'cargo check --locked -p "$c" --no-default-features --all-targets') =>
+      `jobs:\n  t:\n    env:\n      CRATE_CONFIGS: >-\n        ${words}\n    steps:\n      - run: |\n          for c in $CRATE_CONFIGS; do\n            ${command}\n          done\n`;
+    const plain = { name: "a", manifest: '[package]\nname = "a"\n' };
+    const featured = { name: "b", manifest: '[features]\ndefault = ["parse"]\nparse = [\n  "dep:x", # why\n]\n\n[dependencies]\nc = ["no"]\n' };
+
+    it("name every workspace member, so a new crate cannot be forgotten", () => {
+      const both = [plain, featured];
+      assert.deepEqual(featureOffGaps(both, { compile: loop("a b"), rust: loop("b") }), []);
+      const planted = featureOffGaps([...both, { name: "planted", manifest: "" }], { compile: loop("a b"), rust: loop("b") });
+      assert.equal(planted.length, 1);
+      assert.match(planted[0], /compile\.yml never compiles workspace member planted/);
+      assert.match(featureOffGaps(both, { compile: loop("a b"), rust: loop("a") }).join(), /rust\.yml never tests b/);
+      // A missing workflow, a commented list, or a loop that checks another shape covers nothing.
+      assert.equal(featureOffGaps(both, { compile: "", rust: loop("b") }).length, 2);
+      assert.equal(featureOffConfigs(loop("a b").replace("CRATE_CONFIGS: >-", "# CRATE_CONFIGS: >-")).size, 0);
+      assert.equal(featureOffConfigs(loop("a b", 'cargo check --workspace')).size, 0);
+    });
+
+    it("need an entry for a feature that default does not turn on", () => {
+      const schema = { name: "b", manifest: '[features]\ndefault = ["parse"]\nparse = []\nschema = ["dep:s"]\n' };
+      assert.match(featureOffGaps([schema], { compile: loop("b"), rust: loop("b") }).join(), /add b\+schema to CRATE_CONFIGS/);
+      assert.deepEqual(featureOffGaps([schema], { compile: loop("b b+schema"), rust: loop("b") }), []);
+      assert.deepEqual([...cargoFeatures(featured.manifest)], [["default", ["parse"]], ["parse", ["dep:x"]]]);
+    });
+
+    it("cover this repository, dc-breaking-check included", () => {
+      const members = workspaceMembers(path.join(root, "rust"));
+      assert.deepEqual(featureOffGaps(members, { compile: workflow("compile.yml"), rust: workflow("rust.yml") }), []);
+      assert.ok(featureOffConfigs(workflow("rust.yml")).has("dc-breaking-check"));
+    });
+
+    // Runs the workflows' own shell with a stub cargo and go, so what is held is
+    // what the steps do and not how they are spelled.
+    const runStep = (yaml, marker, env) => {
+      const body = runBodies(yaml).find((b) => b.includes(marker));
+      assert.ok(body, `no run step contains ${marker}`);
+      const tmp = mkdtempSync(path.join(os.tmpdir(), "compile-loop-"));
+      try {
+        const bin = path.join(tmp, "bin");
+        mkdirSync(bin);
+        const stub = `#!/usr/bin/env bash
+echo "$(basename "$0") GOOS=\${GOOS:-} CGO=\${CGO_ENABLED:-} $*" >> "$CALLS"
+if [[ "$1" == list && "$BREAK" == list ]]; then exit 1; fi
+if [[ "$1" == list ]]; then printf '%s\\n' m/cmd/devcouncil m/cmd/devcouncil-app m/gussetfn m/policy; exit 0; fi
+[[ "\${GOOS:-} $* " != *$BREAK* ]]
+`;
+        for (const tool of ["cargo", "go"]) writeFileSync(path.join(bin, tool), stub, { mode: 0o755 });
+        const calls = path.join(tmp, "calls");
+        const result = spawnSync("bash", ["-e", "-c", body], {
+          encoding: "utf8",
+          env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: tmp, CALLS: calls, ...env },
+        });
+        return { status: result.status, calls: existsSync(calls) ? readFileSync(calls, "utf8") : "" };
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    };
+    const crates = { CRATE_CONFIGS: "devmap-extract devmap-resolve devmap-analyze", BREAK: "-p\\ devmap-extract\\ " };
+
+    it("go on to the other crates after one fails, checks before tests", () => {
+      const rust = workflow("rust.yml");
+      for (const [yaml, marker] of [
+        [rust, "--no-default-features --all-targets"],
+        [rust, "cargo test --locked -p \"$crate\" --no-default-features"],
+        [workflow("compile.yml"), "--no-default-features --all-targets"],
+      ]) {
+        const { status, calls } = runStep(yaml, marker, crates);
+        assert.equal(status, 1, "one failed crate fails the step");
+        for (const crate of ["devmap-extract", "devmap-resolve", "devmap-analyze"]) assert.ok(calls.includes(`-p ${crate} `), `${marker}: ${crate} was never reached`);
+        assert.equal(/\bcheck\b/.test(calls) && /\btest\b/.test(calls), false, "a check and a test must not share a step");
+      }
+      const at = (marker) => rust.indexOf(marker);
+      assert.ok(at("- name: Check every crate feature-off") < at("- name: Test every crate feature-off"));
+      assert.match(rust, /- name: Test every crate feature-off\n {8}if: \$\{\{ !cancelled\(\) \}\}/);
+      assert.equal(runStep(workflow("compile.yml"), "--no-default-features --all-targets", { ...crates, BREAK: "nothing" }).status, 0);
+    });
+
+    it("vet Go for all three systems, and only darwin leaves the Gusset packages out", () => {
+      const yaml = workflow("compile.yml");
+      const list = /GOOS_LIST: (.*)$/m.exec(yaml)?.[1];
+      assert.equal(list, "linux windows darwin");
+      const { status, calls } = runStep(yaml, "go vet $packages", { GOOS_LIST: list, BREAK: "linux" });
+      assert.equal(status, 1);
+      assert.match(calls, /GOOS=linux CGO=1 vet \.\/\.\.\.\n/);
+      assert.match(calls, /GOOS=windows CGO=0 vet \.\/\.\.\.\n/);
+      assert.match(calls, /GOOS=darwin CGO=0 vet m\/cmd\/devcouncil-app m\/policy\n/);
+      // A package list that could not be read is a failure, not an empty one.
+      assert.equal(runStep(yaml, "go vet $packages", { GOOS_LIST: "darwin", BREAK: "nothing" }).status, 0);
+      assert.equal(runStep(yaml, "go vet $packages", { GOOS_LIST: "darwin", BREAK: "list" }).status, 1);
+    });
+
+    it("name each configuration that failed or was never reached", () => {
+      const tmp = mkdtempSync(path.join(os.tmpdir(), "report-configs-"));
+      try {
+        const results = path.join(tmp, "results");
+        const summary = path.join(tmp, "summary");
+        const report = (...args) =>
+          spawnSync("bash", [path.join(root, "scripts", "report-configs.sh"), ...args], { encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: summary } });
+        writeFileSync(results, "ok a\nfailed a-b\n");
+        const mixed = report("check", results, "a", "a-b", "c");
+        assert.equal(mixed.status, 1);
+        assert.match(mixed.stdout, /^ok {7}a$/m);
+        assert.match(mixed.stdout, /^FAILED {3}a-b$/m);
+        assert.match(mixed.stdout, /^NOT RUN {2}c$/m);
+        assert.match(readFileSync(summary, "utf8"), /NOT RUN {2}c/);
+        assert.equal(report("check", results, "a").status, 0);
+        const none = report("check", path.join(tmp, "absent"), "a", "c");
+        assert.equal(none.status, 1);
+        assert.equal(none.stdout.match(/^NOT RUN/gm)?.length, 2);
+        assert.equal(report("check", results).status, 2, "nothing named is not a pass");
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    });
   });
 
   it("passes the structural checks on this repository", () => {

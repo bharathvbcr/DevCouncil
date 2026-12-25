@@ -135,6 +135,13 @@ pass, and the final line lists every NOT RUN step. For Rust changes also run
 `cargo fmt --all -- --check` and the clippy command from
 `.github/workflows/rust.yml` in `rust/`.
 
+On every pull request the `compile` workflow also type-checks the Go host and
+its tests for Linux, Windows and macOS (less `cmd/devcouncil` and `gussetfn` on
+macOS, which need cgo), and every Rust crate with its default features off. It
+runs no tests. A crate added to the workspace, or a feature its `default` does
+not turn on, has to be named in `CRATE_CONFIGS` in
+`.github/workflows/compile.yml`; `npm run check:workflows` fails until it is.
+
 By default `ci:local` stops at the first failing step. To see every result,
 for example to compare a branch with a `main` that is already red, run
 `npm run ci:local -- --continue`. It runs every step whose prerequisites
