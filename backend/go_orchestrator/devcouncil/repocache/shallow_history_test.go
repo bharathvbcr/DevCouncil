@@ -3,6 +3,7 @@ package repocache
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -102,6 +103,57 @@ func TestSyncMirrorDepthLimitFailsClosed(t *testing.T) {
 	}
 	if err := m.ExportCheckoutArchive(context.Background(), &bytes.Buffer{}, 5, "acme", "widget", base, head, nil, nil); err == nil {
 		t.Fatal("exported a checkout whose merge base is unconfirmed")
+	}
+}
+
+// Merging the base is what the depth-limit error advises, so a head that did it
+// must pass however old its fork is: the base is then the merge base.
+func TestSyncMirrorAcceptsHeadThatMergedBase(t *testing.T) {
+	repo := t.TempDir()
+	commit := func(msg string) {
+		gitIn(t, repo, "commit", "--quiet", "--allow-empty", "-m", msg)
+	}
+	gitIn(t, repo, "init", "--quiet", "-b", "main")
+	for i := range 20 {
+		commit(fmt.Sprintf("before fork %d", i))
+	}
+	gitIn(t, repo, "branch", "feature")
+	for i := range 20 {
+		commit(fmt.Sprintf("after fork %d", i))
+	}
+	base := gitIn(t, repo, "rev-parse", "HEAD")
+	gitIn(t, repo, "checkout", "--quiet", "feature")
+	commit("head")
+
+	m := newTestManager(t, 0)
+	ctx := context.Background()
+	p := SyncMirrorParams{InstallationID: 5, Owner: "acme", Repo: "widget", BaseSHA: base, InitialFetchDepth: 4, MaxFetchDepth: 8}
+	sync := func() error {
+		srv, _, cloneURL := startLocalGitHTTPServer(t, repo, "")
+		defer srv.Close()
+		p.CloneURL, p.HeadSHA = cloneURL, gitIn(t, repo, "rev-parse", "HEAD")
+		return m.SyncMirror(ctx, p)
+	}
+	if err := sync(); !errors.Is(err, ErrDepthLimit) {
+		t.Fatalf("SyncMirror before the merge = %v, want the depth limit", err)
+	}
+	gitIn(t, repo, "merge", "--quiet", "--no-ff", "-m", "update branch", base)
+	if err := sync(); err != nil {
+		t.Fatalf("SyncMirror after the merge: %v", err)
+	}
+	lease, err := m.AcquireRepo(5, "acme", "widget")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	for _, pair := range [][2]string{{base, p.HeadSHA}, {p.HeadSHA, base}} {
+		mb, err := VerifiedMergeBase(ctx, lease.MirrorDir(), StartupNoAuthGitEnv(), pair[0], pair[1])
+		if err != nil || mb != base {
+			t.Errorf("merge base of %v = %q, %v, want %s", pair, mb, err, base)
+		}
+	}
+	if err := m.ExportCheckoutArchive(ctx, &bytes.Buffer{}, 5, "acme", "widget", base, p.HeadSHA, nil, nil); err != nil {
+		t.Errorf("ExportCheckoutArchive: %v", err)
 	}
 }
 

@@ -119,7 +119,7 @@ func (h *History) EnsureMergeBases(ctx context.Context, pairs ...RevPair) error 
 		}
 		if attempt >= h.MaxDeepenAttempts || fetchedDepth >= h.MaxDepth {
 			if errors.Is(lastErr, ErrMergeBaseUnverified) {
-				return fmt.Errorf("%w: history deeper than the shallow fetch depth limit (%d) could hold a newer merge base, so the changed files are unknown; merge the base branch into the head, or rebase the head onto it, and retry: %w", ErrDepthLimit, fetchedDepth, lastErr)
+				return fmt.Errorf("%w: history deeper than the shallow fetch depth limit (%d) could hold a newer merge base, so the changed files are unknown; merge the latest base commit into the head, or rebase the head onto it, and retry: %w", ErrDepthLimit, fetchedDepth, lastErr)
 			}
 			return fmt.Errorf("%w: git merge-base did not resolve within shallow fetch depth limit (%d): %w", ErrDepthLimit, fetchedDepth, lastErr)
 		}
@@ -150,6 +150,10 @@ func VerifiedMergeBase(ctx context.Context, gitDir string, env []string, a, b st
 	}
 	if !gitrev.IsSHA40(mb) {
 		return "", fmt.Errorf("git merge-base returned invalid commit SHA %q", mb)
+	}
+	// One commit is an ancestor of the other, so no hidden commit can be better.
+	if mb == a || mb == b {
+		return mb, nil
 	}
 	boundary, err := readShallow(filepath.Join(gitDir, "shallow"))
 	if err != nil {

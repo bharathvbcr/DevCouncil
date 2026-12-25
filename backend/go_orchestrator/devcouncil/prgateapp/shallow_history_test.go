@@ -184,7 +184,7 @@ func TestCLIRunnerUnconfirmedMergeBaseFailsClosed(t *testing.T) {
 			if err == nil {
 				t.Fatal("a merge base the fetched history cannot confirm was accepted")
 			}
-			for _, want := range []string{"shallow fetch depth limit (8)", "newer merge base", "merge the base branch into the head", fx.oldFork} {
+			for _, want := range []string{"shallow fetch depth limit (8)", "newer merge base", "merge the latest base commit into the head", fx.oldFork} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("error %q does not mention %q", err, want)
 				}
@@ -236,7 +236,7 @@ func TestDepthLimitIsExplainedInCheckRuns(t *testing.T) {
 	completed := gh.allCompletedCheckRuns()
 	for _, name := range []string{CheckRunName, VerifyCheckRunName, DedupCheckRunName} {
 		cr := completed[name]
-		if cr.Conclusion != "failure" || !strings.Contains(cr.Output.Summary, "merge the base branch into the pull request") {
+		if cr.Conclusion != "failure" || !strings.Contains(cr.Output.Summary, "merge the latest base commit into the pull request") {
 			t.Errorf("%s = %q, summary %q", name, cr.Conclusion, cr.Output.Summary)
 		}
 	}

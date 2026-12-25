@@ -629,7 +629,7 @@ func (r *CLIRunner) prepareEphemeralRepo(
 // err. Only a cause the pull request's author can act on is spelled out.
 func runFailureText(err error) string {
 	if errors.Is(err, repocache.ErrDepthLimit) {
-		return "could not confirm the merge base within the shallow fetch depth limit, so the changed files are unknown; merge the base branch into the pull request, or rebase onto it, and run again; failing closed"
+		return "could not confirm the merge base within the shallow fetch depth limit, so the changed files are unknown; merge the latest base commit into the pull request, or rebase onto it, and run again; failing closed"
 	}
 	return "failed to complete cleanly; failing closed"
 }
