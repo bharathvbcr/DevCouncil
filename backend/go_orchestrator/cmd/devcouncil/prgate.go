@@ -113,7 +113,7 @@ Exit codes:
 	fs.BoolVar(&buildIndex, "build-index", true, "run devmap build before blast")
 	fs.BoolVar(&accessProvenance, "access-provenance", true, "run advisory DevMap access-provenance adapter for blast seeds")
 	fs.BoolVar(&strictUnattributed, "strict-unattributed", false, "promote outside_every_symbol blast notices to degraded checks")
-	fs.BoolVar(&checkCollisions, "check-collisions", true, "check current PR devmap blast Seeds against refs/notes/waylode-claims on active remote branches")
+	fs.BoolVar(&checkCollisions, "check-collisions", true, "check current PR devmap blast Seeds against refs/notes/waylode-claims on remote branches not yet merged into base or head")
 	fs.BoolVar(&mergeTree, "merge-tree", false, "run hardened 3-way git merge-tree conflict checks against each --sibling ref")
 	fs.BoolVar(&mergeQueue, "merge-queue", false, "run devmap merge-queue-plan across --head and --sibling refs, incorporating --merge-tree conflicts")
 	fs.Var(&siblingFlags, "sibling", "sibling commit SHA or git ref for --merge-tree and --merge-queue (repeatable)")
