@@ -180,6 +180,10 @@ describe("drift detection (--check)", () => {
         "benchmarks/results/accuracy/20261221-multirepo/summary.json",
         "benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/REPORT.md",
         "benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/summary.json",
+        "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+        "benchmarks/results/accuracy/20261225-peer-impact/summary.json",
+        "benchmarks/results/accuracy/20261225-peer-impact/blast_cases.json",
+        "benchmarks/results/accuracy/20261225-peer-impact/measurements.jsonl",
       ]) {
         const dst = path.join(tmp, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -460,6 +464,10 @@ describe("validateComparisonClaims", () => {
         "benchmarks/results/accuracy/20261221-multirepo/summary.json",
         "benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/REPORT.md",
         "benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/summary.json",
+        "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+        "benchmarks/results/accuracy/20261225-peer-impact/summary.json",
+        "benchmarks/results/accuracy/20261225-peer-impact/blast_cases.json",
+        "benchmarks/results/accuracy/20261225-peer-impact/measurements.jsonl",
       ]) {
         const dst = path.join(tmp, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });

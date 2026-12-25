@@ -37,21 +37,21 @@ caveats, and limits before quoting any figure.
 ## 10-Peer Parity Coverage
 
 <!-- BEGIN GENERATED: devmap-parity-overview -->
-Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2026-12-25) · **Coverage:** 68/99 total cells verified · 59/90 competitor cells verified · **Stale (>90d):** 0 · **Unverified paths:** 10 `accuracy_harness`, 21 `competition_bench` ([Unverified Cells](../parity/devmap.md#unverified-cells)). Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
+Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2026-12-25) · **Coverage:** 74/99 total cells verified · 65/90 competitor cells verified · **Stale (>90d):** 0 · **Unverified paths:** 4 `accuracy_harness`, 21 `competition_bench` ([Unverified Cells](../parity/devmap.md#unverified-cells)). Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
 
 | Tool | Peer group | Verified cells | Stale cells | Pinned versions | Source types |
 | --- | --- | ---: | ---: | --- | --- |
 | **DevMap** | `internal` | 9/9 | 0 | `0.2.5`, `fd3b27d139840fd33878d870a54e24cf9e1f2368`, `v0.2.3` | `reproduced_run`, `public_doc` |
 | Sourcegraph/SCIP | `code_intelligence` | 4/9 | 0 | `8.1`, `v0.10.0` | `public_doc` |
 | GitHub CodeQL | `code_intelligence` | 5/9 | 0 | `v2.27.7`, `2.27.7`, `4810584fb4e8cbac9a162cda0bdcad0b35de0dea` | `public_doc`, `reproduced_run` |
-| Semgrep | `code_intelligence` | 4/9 | 0 | `v1.190.0` | `public_doc` |
+| Semgrep | `code_intelligence` | 5/9 | 0 | `v1.190.0`, `1.190.0` | `public_doc`, `reproduced_run` |
 | Aider repo-map | `code_intelligence` | 4/9 | 0 | `v0.86.2` | `public_doc` |
 | Serena | `code_intelligence` | 5/9 | 0 | `v2.1.0`, `2.1.0` | `public_doc`, `reproduced_run` |
-| CodeGraph | `local_graph` | 8/9 | 0 | `1.6.7`, `v1.6.0`, `v1.6.7` | `reproduced_run`, `public_doc` |
-| codebase-memory-mcp | `local_graph` | 8/9 | 0 | `0.13.0`, `v0.10.8` | `reproduced_run`, `public_doc` |
-| Graphify | `local_graph` | 8/9 | 0 | `0.9.132`, `0.9.133`, `0.9.59` | `reproduced_run`, `public_doc` |
-| GitNexus | `local_graph` | 8/9 | 0 | `1.6.12`, `1.6.9` | `reproduced_run`, `public_doc` |
-| Gortex | `local_graph` | 5/9 | 0 | `v0.64.14`, `v0.64.14+9c9e5c224`, `v0.64.3` | `public_doc`, `reproduced_run` |
+| CodeGraph | `local_graph` | 9/9 | 0 | `1.6.7`, `v1.6.0`, `v1.6.7` | `reproduced_run`, `public_doc` |
+| codebase-memory-mcp | `local_graph` | 9/9 | 0 | `0.13.0`, `v0.10.8` | `reproduced_run`, `public_doc` |
+| Graphify | `local_graph` | 9/9 | 0 | `0.9.132`, `0.9.133`, `0.9.59` | `reproduced_run`, `public_doc` |
+| GitNexus | `local_graph` | 9/9 | 0 | `1.6.12`, `1.6.9` | `reproduced_run`, `public_doc` |
+| Gortex | `local_graph` | 6/9 | 0 | `v0.64.14`, `v0.64.14+9c9e5c224`, `v0.64.3` | `public_doc`, `reproduced_run` |
 <!-- END GENERATED: devmap-parity-overview -->
 
 ## Latest session: DevMap 0.2.5 vs Orbit (2026-11-05)
@@ -329,6 +329,45 @@ By repository:
 *Peers not asked in this run:* `scip`, `semgrep`.
 <!-- END GENERATED: devmap-scip-accuracy -->
 
+## Impact and affected tests
+
+80 real commits that changed a function's signature, in 8 public repositories,
+one language each. The truth is every other source file whose edited lines in
+that commit mention the function's name. **That rule favours a text search**: it
+selects files by name, so it can include a different function of the same name,
+and it leaves out affected files that never mention it. Use the `rg` row as a
+baseline, not as evidence that text search beats a graph. The graph tools are
+all scored against the same truth. DevMap and every peer
+are asked about the changed name in its file, three hops deep, then about the
+bare name if that finds nothing. A tool that calls the name ambiguous is asked
+about each definition it offers in that file. Each peer gets its own impact
+command with its answer limit raised.
+
+A question a tool cannot answer counts as nothing found. The truth misses files
+that were affected but not edited, so precision is a lower bound for every tool.
+Three repeats gave the same scores each time. **No graph tool here finds more
+than 55% of these files, and DevMap, CodeGraph and codebase-memory-mcp are
+within four points of each other.**
+
+<!-- BEGIN GENERATED: devmap-peer-impact -->
+Run: `20261225-peer-impact` (2026-12-25). Raw data: [REPORT.md](../../benchmarks/results/accuracy/20261225-peer-impact/REPORT.md) · [summary.json](../../benchmarks/results/accuracy/20261225-peer-impact/summary.json) · [measurements.jsonl](../../benchmarks/results/accuracy/20261225-peer-impact/measurements.jsonl).
+
+| Tool | Affected files found | Precision | F1 | Affected test files found | Questions answered |
+|---|---:|---:|---:|---:|---:|
+| **DevMap** `impact`, default answer size | 51.3% | 17.1% | 25.6% | 34 of 55 | 79 of 80 |
+| **DevMap** `impact`, answer limit raised like the peers' | 52.7% | 11.3% | 18.7% | 35 of 55 | 79 of 80 |
+| `rg` for the name (text search) | 82.4% | 15.1% | 25.5% | 45 of 55 | 80 of 80 |
+| CodeGraph `impact` | 54.7% | 8.0% | 14.0% | 36 of 55 | 79 of 80 |
+| codebase-memory-mcp `trace_path` | 54.7% | 14.0% | 22.3% | 32 of 55 | 78 of 80 |
+| GitNexus `impact` | 39.2% | 7.5% | 12.5% | 25 of 55 | 79 of 80 |
+| Graphify `affected` | 33.8% | 8.0% | 12.9% | 26 of 55 | 76 of 80 |
+| Gortex `query dependents` | 29.7% | 25.1% | 27.2% | 20 of 55 | 79 of 80 |
+| Semgrep pattern on the name | 27.7% | 31.8% | 29.6% | 2 of 55 | 80 of 80 |
+<!-- END GENERATED: devmap-peer-impact -->
+
+CodeQL and Serena answer only for direct callers, so they are not in this table.
+Aider's repo map has no caller query, and SCIP is an index format.
+
 ## Noise-gated latency and host quiescence
 
 Micro-latency comparisons are decoupled from accuracy scoring in
@@ -467,13 +506,13 @@ The query row matters for anyone reading across reports: raw cross-report number
   population-level accuracy or noise-gated latency verdicts.
 - **The speed campaign is not an accuracy benchmark.** Population-level
   precision, recall and incomplete-walk rates are in the separate
-  [multi-repo accuracy benchmark](../../benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/REPORT.md)
+  [multi-repo accuracy benchmark](../../benchmarks/results/accuracy/20261225-peer-impact/REPORT.md)
   (80 real breaking PRs and 40 `git bisect` regressions across 8 external repos
   at 3 repeats: `ripgrep`, `zap`, `zod`, `click`, `swift-argument-parser`,
   `kotlinpoet`, `lz4`, and `gson`). On that external corpus,
-  blast-radius completeness is **refuted** (`devmap impact` 43.2% micro recall /
+  blast-radius completeness is **refuted** (`devmap impact` 51.3% micro recall /
   82.5% `walk_incomplete`; `devmap blast` 48.6% recall / 100.0% `complete: false`
-  vs `rg` 82.4% recall), and `devmap suspects` is also **refuted** against
+  vs `rg` 82.4% recall, on a truth selected by name, which favours `rg`), and `devmap suspects` is also **refuted** against
   `git blame` recency (52.5% vs 50.0% Hit@1; 72.5% vs 90.0% Hit@5; 0.606 vs
   0.660 MRR; 0.0% fatal refusal, 82.5% `complete: false`).
 - **Latency is not analysis.** Output scopes differ: DevMap `explore` returns a

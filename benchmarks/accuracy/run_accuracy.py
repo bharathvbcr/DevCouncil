@@ -936,6 +936,13 @@ def _parse_impact_output(data: dict, def_file: str, query: str, wall: float) -> 
     }
 
 
+# Reports of earlier runs are frozen without it.
+TRUTH_NOTE = (
+    "The truth is every other source file whose edited lines in the same commit mention the changed name. "
+    "It is selected by name, so it favours `rg`, can include another definition of that name, and misses "
+    "affected files the commit did not edit. Read precision as a lower bound."
+)
+
 # The largest it accepts.
 IMPACT_BUDGET_ALL = 100_000
 
@@ -1216,6 +1223,7 @@ def render_report(summary: dict) -> str:
         "",
         "## 2. Blast-Radius Accuracy (DevMap vs `rg` and LSP)",
         "",
+        *([TRUTH_NOTE, ""] if "devmap_impact_all" in blast["overall"] else []),
         "| Arm | Cases | Micro Precision | Micro Recall | Micro F1 | Macro Recall | `walk_incomplete` | `complete: false` | `seeds_capped` | `change_unattributed` | Median Wall (s) | Wall Spread (min / IQR / max) |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])

@@ -513,7 +513,7 @@ test("validation rejects unverified cells missing or with invalid verification_p
   c2.verification_path = "manual_guess";
 
   const c3 = data.cells.find(
-    (c) => c.tool_id === "semgrep" && c.dimension_id === "impact_affected_test_recall"
+    (c) => c.tool_id === "serena" && c.dimension_id === "impact_affected_test_recall"
   );
   c3.blocker_reason = "   ";
 
@@ -527,7 +527,7 @@ test("validation rejects unverified cells missing or with invalid verification_p
     `expected invalid verification_path error, got: ${errors.join("; ")}`
   );
   assert.ok(
-    errors.some((e) => e.includes("Semgrep") && e.includes("blocker_reason")),
+    errors.some((e) => e.includes("Serena") && e.includes("blocker_reason")),
     `expected empty blocker_reason error, got: ${errors.join("; ")}`
   );
   assert.deepEqual(VERIFICATION_PATHS, ["public_doc", "accuracy_harness", "competition_bench", "not_applicable"]);

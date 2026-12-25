@@ -1781,6 +1781,11 @@ print(json.dumps({"callers": {"cols": ["name"], "groups": [{"qn_prefix": "proj.l
         self.assertNotIn("%", lsp_line)
         self.assertNotIn("(0%)", report)
 
+        latest = run.with_name("20261225-peer-impact")
+        report = ra.render_report(json.loads((latest / "summary.json").read_text()))
+        self.assertEqual(report.strip(), (latest / "REPORT.md").read_text().strip())
+        self.assertIn("favours `rg`", report)
+
         # A run that did query a server and found nothing still shows its zeros.
         summary["blast_radius"]["overall"]["lsp"]["lsp_skipped_count"] = 0
         lsp_line = next(line for line in ra.render_report(summary).splitlines() if line.startswith("| LSP"))

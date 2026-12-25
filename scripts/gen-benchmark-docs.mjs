@@ -828,6 +828,50 @@ function formatStratumCell(stratum) {
   return "—";
 }
 
+const IMPACT_ARMS = [
+  ["devmap_impact", "**DevMap** `impact`, default answer size"],
+  ["devmap_impact_all", "**DevMap** `impact`, answer limit raised like the peers'"],
+  ["rg", "`rg` for the name (text search)"],
+  ["peer_codegraph", "CodeGraph `impact`"],
+  ["peer_codebase_memory_mcp", "codebase-memory-mcp `trace_path`"],
+  ["peer_gitnexus", "GitNexus `impact`"],
+  ["peer_graphify", "Graphify `affected`"],
+  ["peer_gortex", "Gortex `query dependents`"],
+  ["peer_semgrep", "Semgrep pattern on the name"],
+];
+const TEST_FILE_RE = /(^|\/)(tests?|__tests__|[^/]*Tests?)\/|_test\.|\.test\.|(^|\/)test_|Tests?\.(java|kt|swift)$/;
+
+/** Render the blast-radius table of the latest accuracy run that measured peers. */
+export function renderPeerImpactBlock(repoRoot = REPO_ROOT, relBase = "../../benchmarks/results/accuracy") {
+  const accuracyDir = path.join(repoRoot, "benchmarks", "results", "accuracy");
+  for (const { run_id: runId, run_date: runDate } of discoverAccuracyRuns(repoRoot)) {
+    const file = (name) => path.join(accuracyDir, runId, name);
+    if (!fs.existsSync(file("summary.json")) || !fs.existsSync(file("measurements.jsonl"))) continue;
+    const overall = JSON.parse(fs.readFileSync(file("summary.json"), "utf8")).blast_radius?.overall ?? {};
+    if (!Object.keys(overall).some((arm) => arm.startsWith("peer_"))) continue;
+    const jsonLines = fs.readFileSync(file("measurements.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const measured = new Map(jsonLines.map((row) => [row.case_id, row]));
+    const tests = JSON.parse(fs.readFileSync(file("blast_cases.json"), "utf8")).flatMap((c) =>
+      c.ground_truth_caller_files.filter((f) => TEST_FILE_RE.test(f)).map((f) => [c.case_id, f]),
+    );
+    const pct = (value) => `${(value * 100).toFixed(1)}%`;
+    const rows = IMPACT_ARMS.filter(([arm]) => overall[arm]).map(([arm, label]) => {
+      const cell = overall[arm];
+      const found = tests.filter(([id, f]) => measured.get(id)[arm].files.includes(f)).length;
+      const answered = cell.ok_count ?? cell.cases - (cell.unavailable_count ?? 0);
+      return `| ${label} | ${pct(cell.micro_recall)} | ${pct(cell.micro_precision)} | ${pct(cell.micro_f1)} | ${found} of ${tests.length} | ${answered} of ${cell.cases} |`;
+    });
+    return [
+      `Run: \`${runId}\` (${runDate}). Raw data: [REPORT.md](${joinLink(relBase, runId, "REPORT.md")}) · [summary.json](${joinLink(relBase, runId, "summary.json")}) · [measurements.jsonl](${joinLink(relBase, runId, "measurements.jsonl")}).`,
+      "",
+      "| Tool | Affected files found | Precision | F1 | Affected test files found | Questions answered |",
+      "|---|---:|---:|---:|---:|---:|",
+      ...rows,
+    ].join("\n");
+  }
+  return "No impact run with peers committed yet.";
+}
+
 /**
  * Render the SCIP-verified caller accuracy table block for docs/devmap/comparison.md.
  */
@@ -1934,6 +1978,10 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
         {
           id: "devmap-scip-accuracy",
           body: renderScipAccuracyBlock(latestAccuracy, "../../benchmarks/results/competition"),
+        },
+        {
+          id: "devmap-peer-impact",
+          body: renderPeerImpactBlock(repoRoot, "../../benchmarks/results/accuracy"),
         },
         {
           id: "devmap-noise-gated-latency",

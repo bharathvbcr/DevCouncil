@@ -133,12 +133,12 @@
       "tool_id": "devmap",
       "dimension_id": "impact_affected_test_recall",
       "status": "verified",
-      "summary": "devmap impact 43.2% micro recall (82.5% walk_incomplete); devmap blast 48.6% recall (100.0% complete:false); devmap suspects 72.5% Hit@5 (refuted vs 90.0% git blame) across 8 repos at 3 repeats",
+      "summary": "Found 51.3% of affected files (precision 17.1%) and 34 of 55 affected test files over 80 breaking changes in 8 repositories; the truth is selected by name; devmap suspects 72.5% Hit@5, refuted vs 90.0% for git blame recency",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/accuracy/20261221-multirepo/REPORT.md",
-      "manifest_ref": "benchmarks/results/accuracy/20261221-multirepo/summary.json"
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "devmap",
@@ -226,7 +226,7 @@
       "dimension_id": "impact_affected_test_recall",
       "status": "unverified",
       "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters sourcegraph-scip=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "blocker_reason": "An index format with no impact command"
     },
     {
       "tool_id": "sourcegraph-scip",
@@ -305,7 +305,7 @@
       "dimension_id": "impact_affected_test_recall",
       "status": "unverified",
       "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters github-codeql=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "blocker_reason": "The harness has a direct-caller query for CodeQL, and no transitive impact query"
     },
     {
       "tool_id": "github-codeql",
@@ -378,9 +378,13 @@
     {
       "tool_id": "semgrep",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified",
-      "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters semgrep=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "status": "verified",
+      "summary": "Found 27.7% of affected files (precision 31.8%) and 2 of 55 affected test files over 80 breaking changes in 8 repositories; the truth is selected by name. Semgrep was given a pattern on the name, it has no call graph",
+      "pinned_version": "1.190.0",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "semgrep",
@@ -455,7 +459,7 @@
       "dimension_id": "impact_affected_test_recall",
       "status": "unverified",
       "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters aider-repo-map=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "blocker_reason": "The repo map has no caller or impact query"
     },
     {
       "tool_id": "aider-repo-map",
@@ -534,7 +538,7 @@
       "dimension_id": "impact_affected_test_recall",
       "status": "unverified",
       "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters serena=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "blocker_reason": "Returns direct references only, and has no transitive impact query"
     },
     {
       "tool_id": "serena",
@@ -612,9 +616,13 @@
     {
       "tool_id": "codegraph",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified",
-      "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters codegraph=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "status": "verified",
+      "summary": "Found 54.7% of affected files (precision 8.0%) and 36 of 55 affected test files over 80 breaking changes in 8 repositories; the truth is selected by name",
+      "pinned_version": "1.6.7",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "codegraph",
@@ -704,9 +712,13 @@
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified",
-      "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters codebase-memory-mcp=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "status": "verified",
+      "summary": "Found 54.7% of affected files (precision 14.0%) and 32 of 55 affected test files over 80 breaking changes in 8 repositories; the truth is selected by name",
+      "pinned_version": "0.13.0",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
@@ -796,9 +808,13 @@
     {
       "tool_id": "graphify",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified",
-      "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters graphify=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "status": "verified",
+      "summary": "Found 33.8% of affected files (precision 8.0%) and 26 of 55 affected test files over 80 breaking changes in 8 repositories; the truth is selected by name",
+      "pinned_version": "0.9.133",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "graphify",
@@ -888,9 +904,13 @@
     {
       "tool_id": "gitnexus",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified",
-      "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters gitnexus=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "status": "verified",
+      "summary": "Found 39.2% of affected files (precision 7.5%) and 25 of 55 affected test files over 80 breaking changes in 8 repositories; the truth is selected by name",
+      "pinned_version": "1.6.12",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "gitnexus",
@@ -979,9 +999,13 @@
     {
       "tool_id": "gortex",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified",
-      "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters gortex=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "status": "verified",
+      "summary": "Found 29.7% of affected files (precision 25.1%) and 20 of 55 affected test files over 80 breaking changes in 8 repositories; the truth is selected by name",
+      "pinned_version": "v0.64.14+9c9e5c224",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "gortex",
