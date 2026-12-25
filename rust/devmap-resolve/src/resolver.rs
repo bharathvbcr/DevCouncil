@@ -13,6 +13,7 @@ mod delta;
 mod deps;
 use deps::{Fingerprint, TableId, TrackedMap, TrackedSet, TrackedValue, TrackedVec};
 mod gotypes;
+mod inference;
 mod jsobjects;
 mod snapshot;
 pub use snapshot::DeltaIndexOutcome;
@@ -1005,7 +1006,7 @@ pub struct Resolver {
     jvm_static_receiver_sites: std::collections::HashMap<Arc<str>, Vec<usize>>,
     /// `resolve_name` verdicts by `(file, scope, name, namespace, ...)`.
     #[serde(skip)]
-    name_memo: std::sync::Mutex<std::collections::HashMap<names::MemoKey, NameVerdict>>,
+    name_memo: std::sync::Mutex<std::collections::HashMap<names::MemoKey, names::MemoEntry>>,
     /// `(owning declaration, member name)` to the members of that name; see
     /// [`jvm_tables`].
     jvm_members: jvm_tables::FxMap<(usize, String), jvm_tables::RowList>,
@@ -1750,6 +1751,7 @@ mod dispatch;
 mod go_variants;
 
 mod imports;
+pub use imports::{go_import, GoImport};
 
 mod references;
 

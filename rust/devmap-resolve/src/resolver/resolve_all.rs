@@ -273,7 +273,12 @@ use super::*;
 /// 48: a Java static import with a comment in it binds in every file, and the
 /// language-server answers saved before extraction v156 name receivers as that
 /// version no longer writes them. Their folder was not keyed by it until now.
-pub const RESOLUTION_REUSE_EPOCH: &str = "48";
+/// 49: a Go import that no `replace`, module path or `vendor/` directory maps
+/// is outside the repository when a `go.mod` covers the importing file. It no
+/// longer binds to a directory its path ends with (`github.com/pkg/errors` to
+/// the module's own `pkg/errors`), so stored Go edges and unresolved classes
+/// are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "49";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
