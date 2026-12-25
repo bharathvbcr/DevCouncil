@@ -1302,6 +1302,10 @@ impl Store {
         if !path.is_file() {
             return Ok(None);
         }
+        Self::peek_a_still_file(path, || Self::peek_schema_version(path)).map(Some)
+    }
+
+    fn peek_schema_version(path: &Path) -> Result<i32> {
         let conn = Self::open_owner_peek(path)?;
         // The same wait every other connection gets. A store locked for a
         // moment — a vacuum, a competing opener — must make `status` and
@@ -1319,7 +1323,7 @@ impl Store {
             }
             Err(error) => return Err(error),
         };
-        Ok(Some(version))
+        Ok(version)
     }
 
     /// Whether the migration chain has a path from `version` to
