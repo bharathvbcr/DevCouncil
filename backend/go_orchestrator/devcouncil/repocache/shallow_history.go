@@ -221,6 +221,12 @@ func (h *History) fetch(ctx context.Context, depthFlag string, refs []string) er
 	}
 
 	env := append(append([]string(nil), h.FetchEnv...), "GIT_OBJECT_DIRECTORY="+filepath.Join(h.GitDir, "objects"))
+	// Git unpacks a small fetch object by object, so a dropped connection would
+	// leave commits in the mirror with no record of where they are cut. A pack is
+	// stored whole or not at all.
+	if _, err := RunHardenedGit(ctx, h.ScratchDir, h.NoAuthEnv, "config", "fetch.unpackLimit", "1"); err != nil {
+		return fmt.Errorf("%w: %w", ErrHistoryFetch, err)
+	}
 	// The scratch directory does not know the mirror's worktrees, so maintenance
 	// started from it would treat their commits as garbage.
 	args := append([]string{"fetch", "--no-auto-gc", "--no-tags", depthFlag, h.RemoteURL}, refs...)

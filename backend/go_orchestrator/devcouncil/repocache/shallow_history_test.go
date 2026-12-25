@@ -5,10 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -218,12 +221,57 @@ func TestEnsureMergeBasesRecoversUnpublishedFetch(t *testing.T) {
 	}
 }
 
+// A connection dropped near the end of a small fetch must not leave commits in
+// the mirror that a later job takes for the whole history.
+func TestEnsureMergeBasesRecoversFromACutDownload(t *testing.T) {
+	repo, realFork, base, head := initStaleMergeRepo(t, 12)
+	srv, _, cloneURL := startLocalGitHTTPServer(t, repo, "")
+	defer srv.Close()
+	backend := srv.Config.Handler
+	var cuts atomic.Int32
+	cutting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := httptest.NewRecorder()
+		backend.ServeHTTP(rec, r)
+		body := rec.Body.Bytes()
+		for k, v := range rec.Header() {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(rec.Code)
+		if bytes.Contains(body, []byte("PACK")) && cuts.CompareAndSwap(0, 1) {
+			// The last packet holds the pack checksum: by then git has every object.
+			_, _ = w.Write(body[:len(body)-8])
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		}
+		_, _ = w.Write(body)
+	}))
+	defer cutting.Close()
+
+	mirror, scratch := filepath.Join(t.TempDir(), "mirror.git"), filepath.Join(t.TempDir(), "fetch.git")
+	gitIn(t, ".", "init", "--quiet", "--bare", mirror)
+	env := StartupNoAuthGitEnv()
+	h := &History{GitDir: mirror, ScratchDir: scratch, RemoteURL: strings.Replace(cloneURL, srv.URL, cutting.URL, 1),
+		FetchEnv: env, NoAuthEnv: env, InitialDepth: 8, MaxDepth: 200, MaxDeepenAttempts: 8}
+	if err := h.EnsureMergeBases(context.Background(), RevPair{A: base, B: head}); !errors.Is(err, ErrHistoryFetch) {
+		t.Fatalf("cut fetch: err = %v, want ErrHistoryFetch", err)
+	}
+	if cuts.Load() != 1 {
+		t.Fatal("no download was cut")
+	}
+	if err := h.EnsureMergeBases(context.Background(), RevPair{A: base, B: head}); err != nil {
+		t.Fatalf("fetch after a cut one: %v", err)
+	}
+	if got := gitIn(t, mirror, "merge-base", base, head); got != realFork {
+		t.Fatalf("merge base = %s, want %s", got, realFork)
+	}
+}
+
 // git repacks a long-lived mirror on its own; the commits there are not
 // referenced, and must stay readable.
 func TestMirrorHistorySurvivesAutomaticRepack(t *testing.T) {
 	repo := t.TempDir()
 	gitIn(t, repo, "init", "--quiet", "--bare", "-b", "main")
-	// Fetches of over 100 objects are kept as packs, which is what gc counts.
+	// Each fetch is kept as a pack, which is what gc counts.
 	var stream strings.Builder
 	for i := range 400 {
 		fmt.Fprintf(&stream, "commit refs/heads/main\ncommitter T <t@example.com> %d +0000\ndata 1\nx\n", 1600000000+i)
