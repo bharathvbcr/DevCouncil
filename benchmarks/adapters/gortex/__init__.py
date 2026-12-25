@@ -93,6 +93,13 @@ class GortexPlugin(PeerAdapterPlugin):
     def callers_command(self, ctx: PeerContext, symbol: str) -> CommandSpec:
         return self.impact_command(ctx, symbol, depth=1)
 
+    def callers_requalified(self, ctx: PeerContext, symbol: str, payload: Any) -> str | None:
+        rows = payload.get("candidates") if isinstance(payload, dict) and payload.get("ambiguous") else None
+        # Candidate paths start with the repository's own name.
+        ids = [row["id"] for row in rows or [] if row["kind"] in ("function", "method")
+               and row["name"] == symbol and row["file_path"].partition("/")[2] == ctx.def_file]
+        return ids[0] if len(ids) == 1 else None
+
     def impact_files(self, payload: Any, source_files: list[str], root: Path) -> set[str]:
         prefixes = {node["id"]: node.get("repo_prefix", "") for node in payload["nodes"]}
         sources = {edge["from"] for edge in payload["edges"]}

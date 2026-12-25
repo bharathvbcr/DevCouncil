@@ -829,10 +829,17 @@ class Adapter:
             self._source_files = [row["path"] for row in manifest(self.root)]
         return self._source_files
 
-    def callers_call_after_search(self, symbol: str, found: object) -> tuple[str, dict] | None:
+    def callers_requalified(self, symbol: str, payload: object, def_file: str | None) -> str | None:
+        if self.plugin is None or def_file is None:
+            return None
+        return self.plugin.callers_requalified(self._ctx(def_file=def_file), symbol, unwrap(payload))
+
+    def callers_call_after_search(
+        self, symbol: str, found: object, def_file: str | None = None
+    ) -> tuple[str, dict] | None:
         if self.plugin is None:
             return None
-        spec = self.plugin.callers_mcp_after_search(self._ctx(), symbol, found)
+        spec = self.plugin.callers_mcp_after_search(self._ctx(def_file=def_file), symbol, found)
         return (spec.tool, spec.arguments) if spec is not None else None
 
     def search(self, query: str) -> list[str] | None:
@@ -944,6 +951,24 @@ def measure_search(recorder: Recorder, adapter: Adapter, label: str, env: dict,
     return sample, checked
 
 
+def ask_callers(adapter: Adapter, symbol: str, def_file: str | None, ask: Callable[[str], object]) -> dict:
+    """One tool's callers of `symbol`. A tool that answers "ambiguous, name one" is asked
+    once more for the definition the truth is about, as an agent would."""
+    payload = ask(symbol)
+    for last in (False, True):
+        try:
+            returned, incomplete, _ = callers_projection(
+                adapter.tool, symbol, payload, custom_spec=adapter.custom_spec,
+                files=adapter.source_files(), root=adapter.root)
+            return {"status": "measured", "returned": returned, "incomplete": incomplete}
+        except BenchError:
+            name = None if last else adapter.callers_requalified(symbol, payload, def_file)
+            if name is None:
+                raise
+            payload = ask(name)
+    raise AssertionError("unreachable")
+
+
 def _serena_name(name_path: str) -> str:
     # `Group/invoke[1]` is the second overload of invoke.
     return re.sub(r"\[\d+\]$", "", name_path.rsplit("/", 1)[-1])
@@ -990,10 +1015,14 @@ def callers_projection(
     if tool == "codegraph" and isinstance(value, dict) and isinstance(value.get("native_text"), str):
         lines = value["native_text"].strip().splitlines()
         header = re.match(r"^\*\*Callers of .+ \((\d+) found\)\*\*$", lines[0]) if lines else None
-        if header is None:
+        several = bool(lines) and re.match(r"^\*\*Callers of .+ — \d+ distinct definitions \(.*\)\*\*$", lines[0])
+        if header is None and not several:
             raise BenchError(f"unrecognized codegraph callers text: {lines[:1]!r}")
         rows, other, listed = set(), 0, 0
         for line in filter(None, lines[1:]):
+            # One section per definition; the CLI returns the same callers in one list.
+            if several and (line == "- (no callers)" or re.match(r"^\*\*.+\*\* \(\w+\) — \S+:\d+$", line)):
+                continue
             match = re.match(r"^- (\S+) \((\w+)\) - (\S+?):\d+(?:, \d+)*(?: — .*)?$", line)
             if match is None:
                 raise BenchError(f"malformed codegraph caller line: {line!r}")
@@ -1002,7 +1031,8 @@ def callers_projection(
                 rows.add((match[3], match[1]))
             else:
                 other += 1
-        return rows, listed < int(header[1]), {"non_function_rows": other}
+        incomplete = listed >= CALLERS_LIMIT if header is None else listed < int(header[1])
+        return rows, incomplete, {"non_function_rows": other}
     if tool == "cbm" and isinstance(value, dict):
         nested = value.get("callers")
         if isinstance(nested, dict) and isinstance(nested.get("groups"), list):
@@ -1131,7 +1161,7 @@ def callers_projection(
             src, dst, kind = edge.get("from"), edge.get("to"), edge.get("kind")
             if not isinstance(src, str) or not isinstance(dst, str) or not isinstance(kind, str):
                 raise BenchError("Gortex caller edge missing from/to/kind")
-            to_sym = dst.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+            to_sym = re.sub(r"_L\d+$", "", dst.rsplit("::", 1)[-1].rsplit(".", 1)[-1])
             if kind == "calls" and to_sym == symbol:
                 if "::" not in src:
                     if not Path(src).suffix:
@@ -1165,7 +1195,12 @@ def callers_projection(
                     if not isinstance(ref, dict) or not isinstance(ref.get("name_path"), str):
                         raise BenchError("malformed Serena reference row")
                     if kind in ("Function", "Method", "Constructor"):
-                        rows.add((path, _serena_name(ref["name_path"])))
+                        # `render/map() callback` is an arrow function passed to map().
+                        name_path = re.sub(r"(?:/[^/]*\(\) callback)+$", "", ref["name_path"])
+                        if name_path.endswith("() callback"):
+                            other += 1
+                            continue
+                        rows.add((path, _serena_name(name_path)))
                     elif kind in ("Variable", "Constant") and "/" in ref["name_path"]:
                         # `Command/_parse_args/tables` is the local that takes the result.
                         rows.add((path, _serena_name(ref["name_path"].rpartition("/")[0])))
@@ -1884,6 +1919,7 @@ def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: R
             for indexer in scip_manifest.get("indexers") or [scip_manifest["indexer"]]
         ]
         callee_symbols = sorted({edge["callee"]["symbol"] for edge in scip_manifest["edges"]})
+        def_files = {edge["callee"]["symbol"]: edge["callee"]["file"] for edge in scip_manifest["edges"]}
 
         repo_entry: dict = {
             "name": name,
@@ -1979,20 +2015,16 @@ def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: R
                             except (BenchError, ValueError, KeyError, TypeError, OSError) as exc:
                                 cli_obs[symbol] = {"status": "unverified", "error": str(exc)}
                             continue
-                        argv = adapter.callers(symbol)
-                        if argv is None:
+                        if adapter.callers(symbol) is None:
                             cli_obs[symbol] = {"status": "unverified", "error": f"no CLI callers command for {tool}"}
                             continue
-                        sample = recorder.command(f"{prefix}-cli-callers-{symbol}", argv, root, env)
+                        def ask_cli(name: str) -> object:
+                            sample = recorder.command(
+                                f"{prefix}-cli-callers-{symbol}", adapter.callers(name), root, env)
+                            return recorder.read_output(sample, tool)
+
                         try:
-                            returned, incomplete, _ = callers_projection(
-                                tool,
-                                symbol,
-                                recorder.read_output(sample, tool),
-                                custom_spec=adapter.custom_spec,
-                                files=adapter.source_files(), root=adapter.root,
-                            )
-                            cli_obs[symbol] = {"status": "measured", "returned": returned, "incomplete": incomplete}
+                            cli_obs[symbol] = ask_callers(adapter, symbol, def_files.get(symbol), ask_cli)
                         except (BenchError, ValueError, KeyError, TypeError) as exc:
                             cli_obs[symbol] = {"status": "unverified", "error": str(exc)}
                     cli_score = score_stratified_callers(scip_manifest, cli_obs)
@@ -2010,42 +2042,39 @@ def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: R
                         save(state / "mcp-schema.json", startup)
                         recorder.record({"label": prefix + "-mcp-startup", "ok": True,
                                          "wall_ms": (time.perf_counter() - started) * 1000})
-                        for symbol in callee_symbols:
+                        def ask_mcp(name: str) -> object:
                             before = time.perf_counter()
-                            try:
-                                call_spec = adapter.callers_call(symbol)
-                                if call_spec is None:
-                                    raise BenchError(f"no MCP callers call defined for {tool}")
-                                call_name, call_args = call_spec
-                                if tool == "devmap" and call_name == "devmap_impact":
-                                    schema_props = (
-                                        (session.tools.get(call_name) or {})
-                                        .get("inputSchema", {})
-                                        .get("properties", {})
-                                    )
-                                    if "target" in schema_props and "symbol" not in schema_props and "symbol" in call_args:
-                                        call_args = {**call_args, "target": call_args["symbol"]}
-                                        del call_args["symbol"]
-                                found_call = adapter.search_call(symbol)
-                                if found_call and adapter.plugin and type(adapter.plugin).callers_mcp_after_search \
-                                        is not PeerAdapterPlugin.callers_mcp_after_search:
-                                    located = adapter.callers_call_after_search(symbol, session.call(*found_call))
-                                    call_name, call_args = located or (call_name, call_args)
-                                native = session.call(call_name, call_args)
-                                elapsed = (time.perf_counter() - before) * 1000
-                                raw = f"{len(recorder.records):05}-{prefix}-mcp-callers.json"
-                                save(out / raw, native)
-                                recorder.record({"label": f"{prefix}-mcp-callers-{symbol}", "ok": True,
-                                                 "wall_ms": elapsed, "native": raw,
-                                                 "output_bytes": (out / raw).stat().st_size})
-                                returned, incomplete, _ = callers_projection(
-                                    tool,
-                                    symbol,
-                                    native,
-                                    custom_spec=adapter.custom_spec,
-                                    files=adapter.source_files(), root=adapter.root,
+                            call_spec = adapter.callers_call(name)
+                            if call_spec is None:
+                                raise BenchError(f"no MCP callers call defined for {tool}")
+                            call_name, call_args = call_spec
+                            if tool == "devmap" and call_name == "devmap_impact":
+                                schema_props = (
+                                    (session.tools.get(call_name) or {})
+                                    .get("inputSchema", {})
+                                    .get("properties", {})
                                 )
-                                mcp_obs[symbol] = {"status": "measured", "returned": returned, "incomplete": incomplete}
+                                if "target" in schema_props and "symbol" not in schema_props and "symbol" in call_args:
+                                    call_args = {**call_args, "target": call_args["symbol"]}
+                                    del call_args["symbol"]
+                            found_call = adapter.search_call(name)
+                            if found_call and adapter.plugin and type(adapter.plugin).callers_mcp_after_search \
+                                    is not PeerAdapterPlugin.callers_mcp_after_search:
+                                located = adapter.callers_call_after_search(
+                                    name, session.call(*found_call), def_files.get(symbol))
+                                call_name, call_args = located or (call_name, call_args)
+                            native = session.call(call_name, call_args)
+                            elapsed = (time.perf_counter() - before) * 1000
+                            raw = f"{len(recorder.records):05}-{prefix}-mcp-callers.json"
+                            save(out / raw, native)
+                            recorder.record({"label": f"{prefix}-mcp-callers-{symbol}", "ok": True,
+                                             "wall_ms": elapsed, "native": raw,
+                                             "output_bytes": (out / raw).stat().st_size})
+                            return native
+
+                        for symbol in callee_symbols:
+                            try:
+                                mcp_obs[symbol] = ask_callers(adapter, symbol, def_files.get(symbol), ask_mcp)
                             except (BenchError, ValueError, KeyError, TypeError, OSError) as exc:
                                 mcp_obs[symbol] = {"status": "unverified", "error": str(exc)}
                     except (BenchError, ValueError, OSError, KeyError) as exc:

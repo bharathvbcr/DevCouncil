@@ -218,6 +218,11 @@ class PeerAdapterPlugin(ABC):
         """Commands that shut down whatever start_commands brought up."""
         return []
 
+    def callers_requalified(self, ctx: PeerContext, symbol: str, payload: Any) -> str | None:
+        """What to ask for instead when the peer answered that `symbol` is ambiguous:
+        its own identifier for the definition in `ctx.def_file`. None means give up."""
+        return None
+
     def callers_mcp_after_search(self, ctx: PeerContext, symbol: str, found: Any) -> McpCallSpec | None:
         """For a peer whose callers tool needs the definition's location: build that
         call from the peer's own search answer. None means callers_mcp suffices."""

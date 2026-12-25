@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from ..base import (
     CommandSpec,
@@ -61,6 +62,9 @@ class GraphifyPlugin(PeerAdapterPlugin):
             argv=[ctx.binary, "explain", query, "--graph", str(ctx.root / "graphify-out" / "graph.json")],
             cwd=ctx.root,
         )
+
+    def callers_requalified(self, ctx: PeerContext, symbol: str, payload: Any) -> str | None:
+        return f"{ctx.def_file}::{symbol}" if ctx.def_file else None
 
     def callers_command(self, ctx: PeerContext, symbol: str) -> CommandSpec:
         return self.impact_command(ctx, symbol, depth=1)

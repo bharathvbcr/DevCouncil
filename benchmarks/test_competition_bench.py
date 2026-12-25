@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from adapters import PeerContext, get_plugin
 from competition_bench import (
+    ask_callers,
     ARMS, Adapter, BenchError, MCP, Recorder, TOOLS, accuracy_mode, bench_env,
     bootstrap_median_ci, callers_projection, check_host_load,
     classify_latency_difference, compute_noise_floor, counterbalanced_orders,
@@ -1601,6 +1602,50 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
             native["callers"]["groups"] = [{"qn_prefix": "p.core", "rows": [["Clone", 1]]}]
             with self.assertRaises(BenchError):
                 callers_projection("cbm", "leaf", native, files=files, root=root)
+
+    def test_ambiguous_answer_is_asked_again_with_the_definition(self):
+        def ctx(tool):
+            return PeerContext(binary=tool, root=Path("/r"), state=Path("/s"), project="p", def_file="src/a.rs")
+        candidates = {"ambiguous": True, "candidates": [
+            {"file_path": "p/Cargo.toml", "id": "p/Cargo.toml::bstr", "kind": "variable", "name": "bstr"},
+            {"file_path": "p/other/src/a.rs", "id": "p/other/src/a.rs::X.bstr", "kind": "method", "name": "bstr"},
+            {"file_path": "p/src/a.rs", "id": "p/src/a.rs::T.bstr", "kind": "method", "name": "bstr"}]}
+        gortex = get_plugin("gortex")
+        self.assertEqual(gortex.callers_requalified(ctx("gortex"), "bstr", candidates), "p/src/a.rs::T.bstr")
+        candidates["candidates"].append({**candidates["candidates"][-1], "id": "p/src/a.rs::U.bstr"})
+        self.assertIsNone(gortex.callers_requalified(ctx("gortex"), "bstr", candidates))
+        self.assertIsNone(gortex.callers_requalified(ctx("gortex"), "bstr", {"edges": [], "nodes": []}))
+        graphify = get_plugin("graphify")
+        self.assertEqual(graphify.callers_requalified(ctx("graphify"), "bstr", {"native_text": "Ambiguous: 'bstr' matches"}),
+                         "src/a.rs::bstr")
+        self.assertIsNone(get_plugin("devmap").callers_requalified(ctx("devmap"), "bstr", candidates))
+
+    def test_requalified_answer_replaces_the_unreadable_one(self):
+        class Fake:
+            tool, custom_spec, root = "graphify", None, Path("/r")
+            def source_files(self): return ["src/a.rs"]
+            def callers_requalified(self, symbol, payload, def_file): return f"{def_file}::{symbol}"
+        asked = []
+        def ask(name):
+            asked.append(name)
+            return {"native_text": "Ambiguous: 'b' matches 2 nodes" if name == "b"
+                    else "Affected nodes for .b()\nRelations: calls\nDepth: 1\n- .c() [calls] src/a.rs:L3"}
+        observed = ask_callers(Fake(), "b", "src/a.rs", ask)
+        self.assertEqual((asked, observed["returned"]), (["b", "src/a.rs::b"], {("src/a.rs", "c")}))
+
+    def test_codegraph_answer_with_several_definitions_is_read(self):
+        text = ("**Callers of b — 2 distinct definitions (narrow with `file`)**\n\n**b** (import) — a.rs:3\n- (no callers)\n\n"
+                "**T::b** (method) — a.rs:9\n- c (function) - a.rs:20\n")
+        self.assertEqual(callers_projection("codegraph", "b", {"native_text": text})[0], {("a.rs", "c")})
+
+    def test_serena_anonymous_callback_is_not_a_caller_name(self):
+        value = {"a.ts": {"Function": [{"name_path": "outer/indented() callback"}, {"name_path": "outer"}]}}
+        rows, _, aside = callers_projection("serena", "indented", value)
+        self.assertEqual((rows, aside["non_function_rows"]), ({("a.ts", "outer")}, 0))
+
+    def test_gortex_overloaded_callee_keeps_its_callers(self):
+        value = {"nodes": [], "edges": [{"from": "a.ts::f", "to": "a.ts::g_L12", "kind": "calls"}]}
+        self.assertEqual(callers_projection("gortex", "g", value)[0], {("a.ts", "f")})
 
     def test_gortex_mcp_server_has_a_parent_inside_the_repository(self):
         with tempfile.TemporaryDirectory() as directory:
