@@ -14,6 +14,7 @@ mod deps;
 use deps::{Fingerprint, TableId, TrackedMap, TrackedSet, TrackedValue, TrackedVec};
 mod gotypes;
 mod jsobjects;
+mod published;
 mod snapshot;
 pub use snapshot::DeltaIndexOutcome;
 mod structural;
@@ -376,12 +377,6 @@ impl Fingerprint for rust_site_scope::CrateMacros {
     }
 }
 
-impl Fingerprint for rust_site_scope::RustFileScope {
-    fn fingerprint(&self, h: &mut deps::DetHasher) {
-        deps::fingerprint_debug(self, h);
-    }
-}
-
 impl Fingerprint for rust_site_scope::RustImplRecord {
     fn fingerprint(&self, h: &mut deps::DetHasher) {
         deps::fingerprint_debug(self, h);
@@ -630,6 +625,12 @@ pub struct Resolver {
     /// reads names from, so `from m import *` may take any name they bind. See
     /// [`pytypes::python_all_is_dynamic`].
     python_dynamic_all: TrackedSet<String>,
+    /// Which names of which file an import or a re-export anywhere in the corpus
+    /// asks for, as `published::import_key`s. No rung reads it: it tells
+    /// [`Self::update_extractions_delta`] whether an edit moves a name another
+    /// file's index entries were built from. A file-scoped update adds to it and
+    /// takes nothing out, which can cost a full index and never an answer.
+    imported_names: BTreeSet<u64>,
     /// `(file, function or class qualified name)` -> what each import written
     /// in that scope binds its local name to; `None` when it resolved to no
     /// file or the scope imports the name from two places. The flat
@@ -1288,6 +1289,7 @@ impl Resolver {
             python_decorated: TrackedSet::new(TableId::PythonDecorated),
             python_class_enclosers: TrackedMap::new(TableId::PythonClassEnclosers),
             python_dynamic_all: TrackedSet::new(TableId::PythonDynamicAll),
+            imported_names: BTreeSet::new(),
             python_scoped_import_bindings: TrackedMap::new(TableId::PythonScopedImportBindings),
             python_ambiguous_scoped_imports: TrackedSet::new(TableId::PythonAmbiguousScopedImports),
             py_facts_extracted: TrackedSet::new(TableId::PyFactsExtracted),
@@ -1787,3 +1789,6 @@ mod parallel_sort_tests;
 
 #[cfg(test)]
 mod reference_resolution_tests;
+
+#[cfg(all(test, feature = "parse"))]
+mod published_tests;

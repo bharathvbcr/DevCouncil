@@ -3077,6 +3077,19 @@ generation {latest}; run `devmap status` to re-verify",
                 None,
             ));
         }
+        // A manifest read past an ignore rule is in no file hash, so an edit
+        // of its `main` or `exports` shows only here.
+        if current.unindexed_manifests != stored.unindexed_manifests {
+            return Ok((
+                Some(false),
+                Some(
+                    "a workspace manifest outside the index differs from the indexed generation; \
+                     rebuild required"
+                        .to_string(),
+                ),
+                None,
+            ));
+        }
         // A file over the limit that the generation never held — created
         // that size, or grown past it and since rebuilt around — leaves the
         // hashes equal, so only this comparison sees it. Reported as the
@@ -3731,6 +3744,7 @@ generation {latest}; run `devmap status` to re-verify",
         let inventory = crate::DiscoveryInventory {
             refusals: read(crate::GAP_DISCOVERY_REFUSED)?,
             over_limit: read(crate::GAP_OVER_LIMIT)?,
+            unindexed_manifests: read(crate::GAP_UNINDEXED_MANIFEST)?,
         };
         drop(stmt);
         drop(snapshot);

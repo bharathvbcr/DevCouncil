@@ -550,6 +550,109 @@ pub(super) struct RustFileScope {
     exports: BTreeSet<String>,
 }
 
+/// What another file can learn from a file's scopes.
+///
+/// No byte offset goes in, so an edit that only moves text leaves the file's
+/// readers alone. A position is looked up in the scopes of the file it was read
+/// from, and that file is resolved again whenever it is edited. Another file asks
+/// which scopes there are and what each holds, and it follows an import, a glob
+/// or a scope of this one from where that stands: what a lookup there answers is
+/// hashed in place of the position. The target of an import and the names a
+/// block glob provides it reads from `rust_import_targets` and
+/// `rust_glob_names` under the position of the `use`: when that moves the entry
+/// goes, and the reader with it.
+///
+/// Every field is named, so a new one has to be placed on one side or the other.
+impl Fingerprint for RustFileScope {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        let Self {
+            known,
+            scopes,
+            decls,
+            mod_decls,
+            item_vis,
+            named,
+            globs,
+            cfg_spans,
+            cfg_attr_spans,
+            absorbed_super_sites: _,
+            macro_scopes,
+            exports,
+        } = self;
+        deps::fingerprint_debug(
+            &(known, decls, mod_decls, item_vis, macro_scopes, exports),
+            h,
+        );
+        let standing = |at: usize| {
+            (
+                self.scope_at(at),
+                self.absorbed_super_at(at),
+                // Which `cfg`s a position is under, so that two positions
+                // compare as they do in the file.
+                cfg_spans
+                    .iter()
+                    .chain(cfg_attr_spans)
+                    .enumerate()
+                    .filter(|(_, (from, to))| *from <= at && at < *to)
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        scopes.len().fingerprint(h);
+        for Scope {
+            module,
+            name,
+            start,
+            end: _,
+            parent,
+            cfg_gated,
+            twin_cfg,
+        } in scopes
+        {
+            deps::fingerprint_debug(
+                &(module, name, parent, cfg_gated, twin_cfg, standing(*start)),
+                h,
+            );
+        }
+        named.len().fingerprint(h);
+        for (local, imports) in named {
+            local.fingerprint(h);
+            imports.len().fingerprint(h);
+            for NamedImport {
+                scope,
+                at,
+                imported,
+                in_file_target,
+                specifier,
+                cfg_gated,
+            } in imports
+            {
+                deps::fingerprint_debug(
+                    &(
+                        scope,
+                        imported,
+                        in_file_target,
+                        specifier,
+                        cfg_gated,
+                        standing(*at),
+                    ),
+                    h,
+                );
+            }
+        }
+        globs.len().fingerprint(h);
+        for GlobImport {
+            scope,
+            in_file_supers,
+            at,
+            specifier,
+        } in globs
+        {
+            deps::fingerprint_debug(&(scope, in_file_supers, specifier, standing(*at)), h);
+        }
+    }
+}
+
 fn leading_supers(raw_import: &str) -> usize {
     let text = raw_import.trim();
     let text = text
@@ -1150,6 +1253,13 @@ impl RustFileScope {
     /// is what a glob import of the file can publish.
     pub(super) fn root_decl(&self, name: &str) -> Option<&RustDecl> {
         self.decls.get(name)?.iter().find(|decl| decl.scope == 0)
+    }
+
+    /// Every item declared at the root of the file, with its visibility.
+    pub(super) fn root_decls(&self) -> impl Iterator<Item = (&str, &RustVis)> {
+        self.decls
+            .keys()
+            .filter_map(|name| Some((name.as_str(), &self.root_decl(name)?.vis)))
     }
 
     pub(super) fn root_decl_vis(&self, file: &str, name: &str) -> Option<&RustVis> {
@@ -3458,8 +3568,6 @@ impl RustModuleGraph {
 
         // `instances` entries reference `crate_roots[crate_id]`, so include the
         // resolved `CrateRootInfo` in each file's fingerprint.
-        let mut whole_inst = deps::DetHasher::new();
-        self.instances.as_untracked().len().hash(&mut whole_inst);
         for (file, insts) in self.instances.as_untracked() {
             let mut h = deps::DetHasher::new();
             insts.len().hash(&mut h);
@@ -3469,22 +3577,16 @@ impl RustModuleGraph {
                     deps::fingerprint_debug(root, &mut h);
                 }
             }
-            let bid = deps::bucket_id(TableId::RustModuleGraphInstances, file);
-            let fp = h.finish_non_zero();
-            deps::put_fingerprint(out, bid, fp);
-            bid.hash(&mut whole_inst);
-            fp.hash(&mut whole_inst);
+            deps::write_entry(
+                out,
+                TableId::RustModuleGraphInstances,
+                file,
+                h.finish_non_zero(),
+            );
         }
-        deps::put_fingerprint(
-            out,
-            deps::whole_bucket_id(TableId::RustModuleGraphInstances),
-            whole_inst.finish_non_zero(),
-        );
 
         // `crate_set_of` maps file -> index into `crate_sets`; hash the
         // resolved crate set so set-content changes always invalidate.
-        let mut whole_set = deps::DetHasher::new();
-        self.crate_set_of.as_untracked().len().hash(&mut whole_set);
         for (file, &set_id) in self.crate_set_of.as_untracked() {
             let mut h = deps::DetHasher::new();
             set_id.hash(&mut h);
@@ -3496,17 +3598,13 @@ impl RustModuleGraph {
                     }
                 }
             }
-            let bid = deps::bucket_id(TableId::RustModuleGraphCrateSetOf, file);
-            let fp = h.finish_non_zero();
-            deps::put_fingerprint(out, bid, fp);
-            bid.hash(&mut whole_set);
-            fp.hash(&mut whole_set);
+            deps::write_entry(
+                out,
+                TableId::RustModuleGraphCrateSetOf,
+                file,
+                h.finish_non_zero(),
+            );
         }
-        deps::put_fingerprint(
-            out,
-            deps::whole_bucket_id(TableId::RustModuleGraphCrateSetOf),
-            whole_set.finish_non_zero(),
-        );
     }
     fn dir_of(file: &str) -> String {
         file.rsplit_once('/')
