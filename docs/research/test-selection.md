@@ -217,16 +217,136 @@ On the tuning repositories, which it was designed on, it missed none of the 124
 mutants or 34 reverts while selecting 28.0% of test files (mutants). That is an
 in-sample figure and decides nothing.
 
+### All nine repositories: the shipped selector
+
+274 usable mutants and 94 usable reverts. No placebo of 27 failed; 77 of 24,286
+first-run failures (0.3%) did not repeat, against a limit of 2%. The study is not
+void. Every table is in `benchmarks/test-selection/results/2026-12-25.md`.
+
+| Mutants, pooled | Missed every failing test | Test files selected |
+|---|---:|---:|
+| `blast` | 14.2% [10.5%, 18.1%] | 28.4% |
+| `blast_deep` | 2.2% [0.7%, 4.1%] | 54.9% |
+| `affected` | 11.3% [7.3%, 15.5%] | 23.3% |
+| `affected_wide` | 1.1% [0.0%, 2.3%] | 56.8% |
+| `cheap` | 21.9% [17.2%, 26.9%] | 16.7% |
+| `names` | 1.5% [0.4%, 3.0%] | 88.0% |
+| `closure` | 0.0% | 71.8% |
+| `random`, same size as `blast` | 57.2% [52.4%, 62.0%] | 28.4% |
+
+- **H1 is refuted.** 14.2% is over the 5% limit, and `ripgrep` (54.2%) and `just`
+  (72.4%), the two Rust repositories, are over 10%. In the other seven
+  repositories `blast` missed 5 of 221 mutants.
+- **H2 is supported.** No baseline did as well on both figures. The safest one,
+  `closure`, missed nothing but selected 71.8% of test files.
+- **H3 is refuted on both halves.** `blast` said `complete: true` for 21 of 274
+  mutants (7.7%, needed 25%), and 2 of those 21 had selected no test at all.
+
 ### Held-out repositories (stage 2)
 
-Pending: not scored when this section was committed, which froze the prototype.
+150 usable mutants and 60 usable reverts from `werkzeug`, `chi`, `h3`, `just` and
+`gson`, scored once, after the prototype was committed (`5c946751`).
+
+| Held out | `blast` missed | Prototype missed | Difference | Selected, `blast` / prototype |
+|---|---:|---:|---|---:|
+| Mutants | 17.3% | 2.0% | -15.3 pp [-20.7, -10.4] | 32.1% / 46.6% |
+| Reverts | 21.7% | 5.0% | -16.7 pp [-24.0, -10.0] | 32.5% / 46.1% |
+
+| Pre-stated condition | Result |
+|---|---|
+| False-green at most 5% | 2.0%: met |
+| Difference from `blast` excludes 0 | met |
+| Selected at most 60% | 46.6%: met |
+| No baseline at or below on both figures | met |
+| Reverts order the two the same way | met |
+
+**What the result does not show.** These readings were not pre-stated as
+conditions, and they limit the claim:
+
+- *It is one repository.* 21 of the 23 mutants only the prototype caught are in
+  `just`. Without `just` the difference is -1.7 pp [-4.3, 0.0] on mutants and
+  exactly 0 on reverts.
+- *It is not a finer choice.* In `just` the prototype selects the same 116
+  integration-test files for every change (75.6% of the suite). The gain is
+  "run the program's integration tests", not "pick the right one".
+- *A runner that executes whole crates gets little of it.* Widened to Go packages
+  and Rust crates, the reading "Limits" calls the fair one, `blast` missed 3.3%
+  and the prototype 2.0% of mutants: -1.3 pp [-3.5, 0.0]. On reverts both missed
+  5.0%.
+- *Deeper walks are safer still, for more tests.* `blast_deep` missed 0.7% and
+  `affected_wide` 0.0% of held-out mutants, at 66.1% and 67.0% of test files.
+
+**Blinding.** Truth for four held-out repositories, `just` included, was executed
+before the prototype was committed. Progress logs showing how many files failed
+per fault were read while monitoring the runs. No held-out selector was scored,
+and each prototype rule comes from a `ripgrep` miss.
+
+A separate recomputation from the raw rows, without `analyze.py`, reproduced
+these figures to within 0.2 pp on the intervals.
+
+### What the real callers do
+
+Read from the code, not executed. This corrects "Why this, first", which says all
+three surfaces run only the tests DevMap selects.
+
+| Caller | What it runs | Can this miss turn it green? |
+|---|---|---|
+| `dctestselect` | the changed Rust crate and every workspace dependent, whatever the list says | No case found |
+| Manvi review, `--affected-tests` (off by default) | only the crates that own a listed test | The test check can read `passed` when the list names the wrong crate. An incomplete `blast` still raises the verdict to `needs_review` |
+| Manvi auto-fix verification | the listed tests, if any | Yes: an empty list skips the tests and the fix is still marked verified |
+| DevMap skills | told to run `devmap affected` tests, not `blast` | Yes, if the agent runs only those |
+
+Applying `dctestselect`'s rule (changed crate plus dependents) to the `ripgrep`
+faults would have missed none of them.
 
 ## Decision
 
-`active`. Pending the results above.
+**Study verdict: H1 and H3 refuted, H2 supported. The prototype met all five
+adoption conditions: adopt, for Rust, as specified below. Ledger status: `active`
+pending a graduation PR**, because this ledger's `adopt` requires the flag to be
+gone from the code.
+
+- **Adopt** the rule "a Rust change selects the integration tests of every binary
+  built from it, and its own inline tests".
+- **Do not graduate the prototype's code as it stands.** Review found defects,
+  listed below. None is triggered by the `ripgrep` or `just` manifests.
+- **No claim** for Python, Go, TypeScript or Java, nor about agent success, tokens
+  or time. The deeper-walk rule changed 4 faults outside Rust, too few to judge.
 
 ## Owning-loop handover spec
 
-Pending. If a prototype is adopted, this section will specify it for `dc-regress`
-(`StoreGraph::affected_tests`) and name the `dctestselect` and Manvi callers that
-have to change.
+**1. Manvi, first: it holds the exposed callers.** In the review path and in
+auto-fix verification, run the changed crate plus its transitive workspace
+dependents for a Rust change, as `dctestselect` does. In auto-fix, record `not_run`
+and do not mark the fix verified when no test was selected. This needs no DevMap
+change.
+
+**2. `dc-regress`: `complete: true` must not accompany a wrong empty list.** Two
+mutants reproduce it:
+
+- `chi` `middleware/request_id.go:53`, inside `func init()`, which no call edge
+  reaches; 30 test files failed.
+- `ripgrep` `crates/core/flags/defs.rs:6474`; the failing test is inline in that
+  file.
+
+**3. `dc-regress` (`StoreGraph::affected_tests`): the Rust rule, shared by `blast`
+and `affected`, and served the same by the CLI, the daemon and MCP.** Beyond what
+`test_widen.rs` does, it must:
+
+- identify packages by manifest path, not name (today a fixture with the same
+  package name removes the real package's tests);
+- follow dependencies renamed in `[workspace.dependencies]`;
+- honour `[[test]]` paths and `autotests = false`, and list test targets rather
+  than support modules;
+- read manifests and sources at the indexed commit, with bounded reads (today a
+  stalled `git`, or a manifest that is a link to a pipe, hangs the command);
+- on failure, keep the base report and name the gap in `unavailable`;
+- apply the deeper walk per changed file, so that one file's tests do not suppress
+  it for another. This study asked once per location with `--at`; the Go gates ask
+  once per change with `--since`;
+- mark added entries with why they were added. Manvi cuts its list at 64 paths.
+
+**Accept when** `benchmarks/test-selection` reproduces the prototype's selections
+on `ripgrep` and `just`, apart from differences these fixes explain, the other
+seven repositories' selections do not change, and each defect above has a test.
+Then remove the flag and set the ledger to `adopt`.
