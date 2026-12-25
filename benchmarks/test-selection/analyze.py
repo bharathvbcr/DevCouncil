@@ -69,7 +69,7 @@ def chance(n, k, tests, bad, unit):
 
 def load(name, repo, arms_file, subject="blast"):
     d = oracle.WORK / "data" / name
-    tests = selectors.test_universe(repo, d)
+    tests = selectors.files_with_tests(repo, d)
     faults = {f["id"]: f for f in json.loads((d / "faults.json").read_text())}
     truth = {}
     for p in sorted(d.glob("truth-*.jsonl")):

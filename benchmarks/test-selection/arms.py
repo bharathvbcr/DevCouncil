@@ -358,7 +358,7 @@ class DevMap:
         return {x["path"] for x in v["tests"]["items"]}, bool(complete), ms, [f"hidden:{v['tests'].get('hidden')}"]
 
 
-def test_universe(repo, data):
+def files_with_tests(repo, data):
     """Files that ran a test in the clean runs, less any the runner should not have picked up."""
     files = json.loads((data / "clean.json").read_text())["runs"][0]["files"]
     return {f for f in files if not f.startswith(tuple(repo.get("not_tests", ())))}
@@ -383,7 +383,7 @@ def main():
     subprocess.run([a.devmap, "--root", str(root), "--db", str(db), "--no-daemon", "--progress", "never", "build"], check=True,
                    capture_output=True)
     build_s = time.time() - t
-    tests = test_universe(repo, data)
+    tests = files_with_tests(repo, data)
     tree = Tree(root, repo)
     names, closure, dm = Names(tree), Closure(tree), DevMap(a.devmap, root, db)
     with (data / "selected.jsonl").open("w") as h:

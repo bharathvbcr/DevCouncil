@@ -262,13 +262,13 @@ def source_edits(clean, reverted, language):
     they are. Returns (new text, [(first, last) changed clean-tree lines])."""
     a, b = clean.splitlines(keepends=True), reverted.splitlines(keepends=True)
 
-    def test_lines(text):
+    def lines_of_tests(text):
         if language != "rust":
             return set()
         return {l for s, e in mutate.rust_test_spans(mutate.mask(text, "rust"))
                 for l in range(text.count("\n", 0, s), text.count("\n", 0, e) + 1)}
 
-    ta, tb = test_lines(clean), test_lines(reverted)
+    ta, tb = lines_of_tests(clean), lines_of_tests(reverted)
     out, spots = [], []
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
         old, new = range(i1, i2), range(j1, j2)
