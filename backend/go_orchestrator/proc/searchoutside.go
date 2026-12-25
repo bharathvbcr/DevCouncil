@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 )
 
 // OutsideProgram is a program SearchOutside found.
@@ -34,6 +35,10 @@ type OutsideProgram struct {
 // same repository: the main one or a linked worktree. Which those are is read
 // from files, and what they do not tell counts against the folder: a checkout
 // nobody can place is left out, and where that is a root's own, every checkout.
+// A checkout that has lost its .git looks like any other folder and only the
+// repository's records name it. So where those cannot all be read, a folder
+// counts only when nothing on the way to it is the user's to change: nobody's
+// checkout is there.
 // Entries that are not absolute are left out as well. A folder in a checkout of
 // another repository, a home directory kept in git for one, is outside.
 //
@@ -41,7 +46,8 @@ type OutsideProgram struct {
 // its own, and nothing is outside of the file system's. No root at all is an
 // error: a caller without a project has nothing to stay out of, and an ordinary
 // search does. The error is ErrRepositoryLocal when
-// name was only found, or could only have been, in what was left out, and
+// name was only found, or could only have been, in what was left out, a
+// WorktreesUnreadError where records that could not be read had a part in it, and
 // exec.ErrNotFound when there is none. ctx is asked before each folder.
 func SearchOutside(ctx context.Context, name, path string, roots ...string) (OutsideProgram, error) {
 	if name == "" || filepath.Base(name) != name {
@@ -126,12 +132,35 @@ func CommandOutside(ctx context.Context, name, dir string, env []string, args ..
 	return cmd, nil
 }
 
+// WorktreesUnreadError is the ErrRepositoryLocal for a program that may be in a
+// checkout of the repository, whose records do not all say where they are.
+type WorktreesUnreadError struct {
+	// Record is the first file or folder that could not be read.
+	Record string
+	Reason error
+}
+
+func (e *WorktreesUnreadError) Error() string {
+	return fmt.Sprintf("%v, or in a worktree of it that is not known, because %s could not be read (%v): "+
+		"`git worktree repair` mends it, and `git worktree prune` drops the record of a worktree that is gone",
+		ErrRepositoryLocal, e.Record, e.Reason)
+}
+
+// Unwrap leaves Reason out: a record that is missing is no program that is.
+func (e *WorktreesUnreadError) Unwrap() error { return ErrRepositoryLocal }
+
 // boundary is what SearchOutside stays outside of.
 type boundary struct {
-	tops    []os.FileInfo
-	common  []os.FileInfo
-	unknown bool // a root is in a checkout whose repository is not known
-	known   map[string]bool
+	tops   []os.FileInfo
+	common []os.FileInfo
+	unread *WorktreesUnreadError // not every checkout of a root's repository is known
+	known  map[string]bool
+}
+
+func (b *boundary) cannotRead(record string, reason error) {
+	if b.unread == nil {
+		b.unread = &WorktreesUnreadError{Record: record, Reason: reason}
+	}
 }
 
 func (b *boundary) add(ctx context.Context, root string) error {
@@ -161,7 +190,7 @@ func (b *boundary) add(ctx context.Context, root string) error {
 	if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
 		last = dir
 		if commonDir, common, ok := sharedGitDir(dir); !ok {
-			b.unknown = true
+			b.cannotRead(filepath.Join(dir, ".git"), errors.New("it names no git directory"))
 		} else if err := b.addRepository(ctx, commonDir, common); err != nil {
 			return err
 		}
@@ -195,31 +224,68 @@ func (b *boundary) addWorktrees(ctx context.Context, records string) error {
 		return nil
 	}
 	if err != nil {
-		b.unknown = true
+		b.cannotRead(records, err)
 		return nil
 	}
+	var again []string
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		record := filepath.Join(records, entry.Name())
-		named, err := readPointer(filepath.Join(record, "gitdir"))
-		if errors.Is(err, fs.ErrNotExist) {
-			continue // one that is being added or taken away
+		if entry.Type().IsRegular() {
+			continue // a record is a folder
 		}
-		if err != nil || named == "" {
-			b.unknown = true
+		if record := filepath.Join(records, entry.Name()); b.addWorktree(record) != nil {
+			again = append(again, record)
+		}
+	}
+	if len(again) == 0 {
+		return nil
+	}
+	// Git adds a record file by file and takes it away the same way.
+	if err := waitForRecords(ctx); err != nil {
+		return err
+	}
+	for _, record := range again {
+		err := b.addWorktree(record)
+		if err == nil {
 			continue
 		}
-		top, err := os.Stat(filepath.Dir(pointedAt(record, named)))
-		switch {
-		case err == nil:
-			b.tops = append(b.tops, top)
-		case !errors.Is(err, fs.ErrNotExist):
-			b.unknown = true
+		if _, gone := os.Lstat(record); !errors.Is(gone, fs.ErrNotExist) {
+			b.cannotRead(filepath.Join(record, "gitdir"), err)
 		}
 	}
 	return nil
+}
+
+// addWorktree adds the checkout record names, if there still is one.
+func (b *boundary) addWorktree(record string) error {
+	named, err := readPointer(filepath.Join(record, "gitdir"))
+	if err != nil {
+		return err
+	}
+	if named == "" {
+		return errors.New("it names no worktree")
+	}
+	top, err := os.Stat(filepath.Dir(pointedAt(record, named)))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	b.tops = append(b.tops, top)
+	return nil
+}
+
+// waitForRecords is the time git gets to finish a record. Tests replace it.
+var waitForRecords = func(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(100 * time.Millisecond):
+		return nil
+	}
 }
 
 // enclosingGitDir is the nearest git directory that dir is or lies in, up to and
@@ -275,10 +341,34 @@ func (b *boundary) inside(dir string) (bool, error) {
 	return in, nil
 }
 
+// refuses reports whether nothing may come from dir, a canonical path: it is
+// inside, or it could be and nobody can tell.
+func (b *boundary) refuses(dir string) (bool, error) {
+	if in, err := b.inside(dir); in || err != nil || b.unread == nil {
+		return in, err
+	}
+	return !outOfReach(dir), nil
+}
+
+// outOfReach reports whether the user can change neither path, a canonical one,
+// nor any folder it is in.
+func outOfReach(path string) bool {
+	for {
+		if !fixedForUser(path) {
+			return false
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return true
+		}
+		path = parent
+	}
+}
+
 // local is ErrRepositoryLocal, with the reason where nobody could tell.
 func (b *boundary) local() error {
-	if b.unknown {
-		return fmt.Errorf("%w, or in a checkout that may belong to it: its list of worktrees could not be read", ErrRepositoryLocal)
+	if b.unread != nil {
+		return b.unread
 	}
 	return ErrRepositoryLocal
 }
@@ -299,7 +389,7 @@ func (b *boundary) marks(dir string) (bool, error) {
 		return false, err
 	}
 	_, common, ok := sharedGitDir(dir)
-	if !ok || b.unknown {
+	if !ok || b.unread != nil {
 		return true, nil
 	}
 	for _, own := range b.common {
@@ -327,9 +417,9 @@ func (b *boundary) resolve(path string) (string, error) {
 			continue
 		case "..":
 			// Where that leads is decided by the folder it leaves.
-			if in, err := b.inside(current); err != nil {
+			if refused, err := b.refuses(current); err != nil {
 				return "", err
-			} else if in {
+			} else if refused {
 				return "", local(current)
 			}
 			current = filepath.Dir(current)
@@ -348,9 +438,9 @@ func (b *boundary) resolve(path string) (string, error) {
 		if hops++; hops > maxLinkHops {
 			return "", fmt.Errorf("%s resolves through more than %d links", path, maxLinkHops)
 		}
-		if in, err := b.inside(current); err != nil {
+		if refused, err := b.refuses(current); err != nil {
 			return "", err
-		} else if in {
+		} else if refused {
 			return "", local(next)
 		}
 		target, err := os.Readlink(next)
@@ -371,9 +461,9 @@ func (b *boundary) resolve(path string) (string, error) {
 	} else if !info.IsDir() {
 		holder = filepath.Dir(current)
 	}
-	if in, err := b.inside(holder); err != nil {
+	if refused, err := b.refuses(holder); err != nil {
 		return "", err
-	} else if in {
+	} else if refused || b.unread != nil && !fixedForUser(current) {
 		return "", local(current)
 	}
 	return current, nil
