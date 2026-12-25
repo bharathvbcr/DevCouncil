@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use devmap_extract::languages::{is_test_path, report_language};
-use devmap_extract::model::{EdgeKind, Extraction, ExtractionEngine};
+use devmap_extract::model::{EdgeKind, Extraction, ExtractionEngine, ReferenceKind, WiringKind};
 use devmap_extract::wiring::is_vendored_path;
 use devmap_extract::PackageManifestSet;
 use devmap_resolve::interned::{EdgeRef, ResolutionView};
@@ -888,6 +888,29 @@ fn affected_file_component<R: ResolutionView>(
     Some(visited)
 }
 
+/// What `ext` says about files it has no edge to, with everything else about it
+/// taken out: a package manifest decides whether an exported symbol below it can
+/// be reached from outside, a configuration file names entry points, and whether
+/// a Cargo package has a `src/lib.rs` decides what its manifest proves. Liveness
+/// read over part of the corpus needs these files too. `None` for the rest.
+fn configuration_for_others(ext: &Extraction) -> Option<Extraction> {
+    let speaks = devmap_extract::wiring::module_manifest_family(&ext.file_path).is_some()
+        || ext.file_path == "src/lib.rs"
+        || ext.file_path.ends_with("/src/lib.rs")
+        || ext
+            .wiring
+            .iter()
+            .any(|w| w.kind == WiringKind::ConfigEntryPoint);
+    speaks.then(|| Extraction {
+        symbols: Vec::new(),
+        calls: Vec::new(),
+        references: Vec::new(),
+        imports: Vec::new(),
+        exports: Vec::new(),
+        ..ext.clone()
+    })
+}
+
 /// Attempt to incrementally update [`AnalysisSummary`] using ONLY affected-file
 /// extractions and affected-file resolution slices (`prev_resolution` and
 /// `new_resolution` contain non-`WiredTo` edges for `affected_files` plus all
@@ -1310,8 +1333,13 @@ pub fn analyze_incremental_view<R: ResolutionView>(
     let component_extractions: Vec<Extraction> = input
         .new_extractions
         .iter()
-        .filter(|e| component_files.contains(&e.file_path))
-        .cloned()
+        .filter_map(|e| {
+            if component_files.contains(&e.file_path) {
+                Some(e.clone())
+            } else {
+                configuration_for_others(e)
+            }
+        })
         .collect();
     let component_sym_names: HashSet<&str> = component_extractions
         .iter()
@@ -1335,6 +1363,7 @@ pub fn analyze_incremental_view<R: ResolutionView>(
         .filter(|e| e.language == "go")
         .map(|e| e.file_path.rsplit_once('/').map_or("", |(d, _)| d))
         .collect();
+    let component_has_swift = component_extractions.iter().any(|e| e.language == "swift");
     let external_exemption_hits_component = input.new_extractions.iter().any(|e| {
         if component_files.contains(&e.file_path) {
             return false;
@@ -1343,6 +1372,23 @@ pub fn analyze_incremental_view<R: ResolutionView>(
             && e.exports
                 .iter()
                 .any(|ex| component_sym_names.contains(ex.exported_name.as_str()))
+        {
+            return true;
+        }
+        // An exported Go interface is satisfied by a type of any package, and a
+        // Swift `extension` in any file gives a type a conformance.
+        if e.language == "go" && !component_go_dirs.is_empty() && !e.go_interface_methods.is_empty()
+        {
+            return true;
+        }
+        if e.language == "swift"
+            && component_has_swift
+            && e.references.iter().any(|r| {
+                matches!(
+                    r.kind,
+                    ReferenceKind::Heritage | ReferenceKind::HeritageInterface
+                )
+            })
         {
             return true;
         }
@@ -2127,6 +2173,80 @@ mod tests {
             let (_, outcome, _) = edit(&[(path, was), lib, HOLE], now);
             assert!(!outcome.incremental, "{name} was carried");
         }
+    }
+
+    /// Files with no edge to the edited one decide what its declarations are:
+    /// the manifest above it, the file that says the package has a library, the
+    /// one that names it as an entry point, an interface or a conformance
+    /// declared elsewhere. `edit` asserts parity.
+    #[test]
+    fn a_declaration_judged_through_a_file_it_has_no_edge_to_matches_a_full_pass() {
+        let cargo = (
+            "Cargo.toml",
+            "[package]\nname = \"d\"\nversion = \"0.1.0\"\n",
+        );
+        let bin = "fn main() { run(); }\nfn run() { help(); }\nfn help() {}\npub fn dead() {}\n";
+        let bin_now =
+            "fn main() { run(); help(); }\nfn run() { help(); }\nfn help() {}\npub fn dead() {}\n";
+        let lib = ("src/lib.rs", "pub fn z() {}\n");
+        let (_, outcome, full) = edit(&[("src/main.rs", bin), cargo], bin_now);
+        assert!(outcome.incremental, "{:?}", outcome.fallback_reason);
+        let proof = |summary: &AnalysisSummary| {
+            summary
+                .dead_symbols
+                .iter()
+                .any(|row| row.symbol_name == "dead" && !row.is_exempt)
+        };
+        assert!(proof(&full), "fixture precondition: the manifest judges it");
+        let (_, _, full) = edit(&[("src/main.rs", bin), cargo, lib], bin_now);
+        assert!(
+            !proof(&full),
+            "fixture precondition: a library publishes it"
+        );
+
+        let ts = "export function dead() { return 1; }\nfunction help() { return 1; }\nfunction run() { return help(); }\nrun();\n";
+        edit(
+            &[
+                ("m.ts", ts),
+                ("package.json", "{\"name\":\"x\",\"private\":true}\n"),
+            ],
+            &format!("{ts}help();\n"),
+        );
+        let py = "def dead():\n    return 1\ndef help():\n    return 1\nif __name__ == \"__main__\":\n    help()\n";
+        edit(
+            &[
+                ("m.py", py),
+                (
+                    "pyproject.toml",
+                    "[project]\nname = \"x\"\n[project.scripts]\ny = \"m:dead\"\n",
+                ),
+            ],
+            &format!("{py}    help()\n"),
+        );
+        let go = "package main\n\ntype K struct{}\n\nfunc (k *K) Go() {}\nfunc help() {}\nfunc main() { var k K; _ = k; help() }\n";
+        edit(
+            &[
+                ("cmd/main.go", go),
+                ("p/p.go", "package p\n\ntype Doer interface { Go() }\n"),
+            ],
+            &go.replace("help() }", "help(); help() }"),
+        );
+        let swift =
+            "struct K { private var x: Int = 1 }\nfunc help() {}\nfunc run() { help() }\nrun()\n";
+        edit(
+            &[("a.swift", swift), ("b.swift", "extension K: Codable {}\n")],
+            &format!("{swift}help()\n"),
+        );
+        let module = "fn help() {}\nfn run() { help(); }\npub fn dead() { run(); }\n";
+        edit(
+            &[
+                ("src/m/t.rs", module),
+                ("src/m.rs", "#[cfg(test)]\nmod t;\n"),
+                ("src/lib.rs", "mod m;\n"),
+                cargo,
+            ],
+            &module.replace("run(); }", "run(); help(); }"),
+        );
     }
 
     #[test]
