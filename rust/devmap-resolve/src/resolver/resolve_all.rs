@@ -270,7 +270,15 @@ use super::*;
 /// 47: a Rust type name belongs to the crate that wrote it, so bindings that
 /// crossed crates to a namesake are gone, and a Go file's surface digest no
 /// longer covers byte positions, so digests and models saved before it differ.
-pub const RESOLUTION_REUSE_EPOCH: &str = "47";
+/// 48: a Rust macro that cannot declare a name no longer hides the names beside
+/// it, a glob is read through a file whose only item macro is `thread_local!`,
+/// two inline modules may declare one name, and a value read out of a standard
+/// container has its type (all against extraction v156). `from m import *` takes
+/// what a literal `__all__` lists. The surface digest covers the crate prelude
+/// attributes, root `thread_local!` statics and `__all__`. A file mounted by a
+/// test-only file is a test file. Stored Rust, Python and JS/TS edges,
+/// unresolved rows, dead verdicts and digests are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "48";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
