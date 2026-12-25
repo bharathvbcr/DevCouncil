@@ -8,7 +8,7 @@ use devmap_resolve::resolver::{
     DeltaIndexOutcome, ResolutionChunkSink, DEFAULT_RESOLUTION_CHUNK_SIZE,
 };
 use devmap_resolve::{ResolutionLimits, Resolver};
-use devmap_store::payload_stage::PayloadStagingDb;
+use devmap_store::payload_stage::{PayloadStagingDb, PreparedStagedBatch, StagedBatchSender};
 use devmap_store::reuse_cache::{
     apply_reused_lsp_blobs, changed_file_state, changed_file_state_from_hashes,
     check_delta_state_eligible, load_analysis_extractions_from_store,
@@ -1443,7 +1443,8 @@ fn run_build(
             Vec::with_capacity(total_files);
         let mut parse_failed_rows: Vec<serde_json::Value> = Vec::new();
 
-        progress.timed("extract:files", || -> anyhow::Result<()> {
+        let extract_batches = |rows: StagedBatchSender| -> anyhow::Result<()> {
+            let mut staged = 0usize;
             for batch in scanned_hashes.hashes.chunks(STAGE_EXTRACT_BATCH_FILES) {
                 let batch_paths: Vec<String> = batch.iter().map(|(p, _)| p.clone()).collect();
                 let batch_sources = devmap_extract::read_sources_for_paths(path, &batch_paths)?;
@@ -1478,14 +1479,20 @@ fn run_build(
                 {
                     parse_failed_rows.extend(rows);
                 }
-                staging_db.stage_batch(&batch_extractions)?;
-                for ext in batch_extractions {
-                    seam_state.insert_file(&ext);
-                    index_extractions.push(ext.into_index_projection());
+                let rows_of_batch = PreparedStagedBatch::prepare(staged, &batch_extractions)?;
+                staged += batch_extractions.len();
+                if !rows.send(rows_of_batch) {
+                    // The writer stopped on an error, which staging reports.
+                    break;
                 }
+                for ext in &batch_extractions {
+                    seam_state.insert_file(ext);
+                }
+                index_extractions.extend(devmap_extract::into_index_projections(batch_extractions));
             }
             Ok(())
-        })?;
+        };
+        progress.timed("extract:files", || staging_db.append_while(extract_batches))?;
         drop(scanned_hashes);
         if !interrupt.settle() {
             return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
