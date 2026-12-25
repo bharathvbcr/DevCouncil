@@ -237,8 +237,9 @@ func (m *RepoCacheManager) RunJanitor(ctx context.Context) error {
 		m.mu.Unlock()
 
 		// Prune stale worktrees under the per-mirror mutex (never holding m.mu).
-		pruneCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		// The clock starts with the lock held, as in cleanupContext.
 		entry.mu.Lock()
+		pruneCtx, cancel := context.WithTimeout(ctx, worktreeCleanupTimeout)
 		_, _ = RunHardenedGit(pruneCtx, mirrorDir, noAuthEnv, "worktree", "prune")
 		sizeBytes := dirSizeBytes(repoDir)
 		entry.mu.Unlock()
@@ -496,8 +497,20 @@ func (l *RepoLease) AddDetachedWorktree(ctx context.Context, env []string, workt
 	return err
 }
 
+// worktreeCleanupTimeout bounds one remove or prune once the mirror is locked.
+const worktreeCleanupTimeout = 10 * time.Second
+
+// cleanupContext starts the clock of a cleanup command. It is called with the
+// mirror mutex held: the mutex ignores contexts, so a deadline set before
+// waiting for another worker's fetch would already have passed, and the
+// worktree entry would be left behind.
+func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), worktreeCleanupTimeout)
+}
+
 // RemoveWorktree forcefully detaches worktreeDir from the pinned bare mirror,
-// serialized under the per-mirror mutex with hardened git flags.
+// serialized under the per-mirror mutex with hardened git flags. It runs even
+// when ctx is done; see cleanupContext.
 func (l *RepoLease) RemoveWorktree(ctx context.Context, env []string, worktreeDir string) error {
 	if l == nil || l.entry == nil || strings.TrimSpace(l.entry.mirrorDir) == "" {
 		return errors.New("repo lease is not active")
@@ -511,12 +524,15 @@ func (l *RepoLease) RemoveWorktree(ctx context.Context, env []string, worktreeDi
 	entry := l.entry
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
+	ctx, cancel := cleanupContext(ctx)
+	defer cancel()
 	_, err := RunHardenedGit(ctx, entry.mirrorDir, env, "worktree", "remove", "--force", worktreeDir)
 	return err
 }
 
 // PruneWorktrees prunes stale worktree administrative metadata from the pinned
 // bare mirror, serialized under the per-mirror mutex with hardened git flags.
+// Like RemoveWorktree, it runs even when ctx is done.
 func (l *RepoLease) PruneWorktrees(ctx context.Context, env []string) error {
 	if l == nil || l.entry == nil || strings.TrimSpace(l.entry.mirrorDir) == "" {
 		return errors.New("repo lease is not active")
@@ -527,6 +543,8 @@ func (l *RepoLease) PruneWorktrees(ctx context.Context, env []string) error {
 	entry := l.entry
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
+	ctx, cancel := cleanupContext(ctx)
+	defer cancel()
 	_, err := RunHardenedGit(ctx, entry.mirrorDir, env, "worktree", "prune")
 	return err
 }
@@ -819,6 +837,12 @@ func (m *RepoCacheManager) ExportCheckoutArchive(
 		lease.Unlock()
 		return err
 	}
+	// Persisted, not only passed with -c: a symlink is checked out as a plain
+	// file, and a worker's ordinary git would report each one as a type change.
+	if _, err := RunHardenedGit(ctx, repoDir, noAuthEnv, "config", "core.symlinks", "false"); err != nil {
+		lease.Unlock()
+		return err
+	}
 	// Fetch only the requested commits from the local bare mirror using
 	// protocol.file.allow=always (internal trusted mirror path only), with hooks
 	// and submodules strictly disabled.
@@ -837,15 +861,47 @@ func (m *RepoCacheManager) ExportCheckoutArchive(
 
 	// Optionally embed a restored BaseSHA DevMap snapshot if available.
 	if snapCache != nil && snapKey != nil && snapKey.Valid() {
-		dstStore := filepath.Join(repoDir, ".devcouncil")
-		if _, restoreErr := snapCache.Restore(*snapKey, dstStore); restoreErr != nil {
-			// Corrupt snapshot is evicted by Restore; omit cleanly so worker
-			// can fall back to cold build or precomputed DevMap slices.
-			_ = os.RemoveAll(dstStore)
-		}
+		embedSnapshot(snapCache, *snapKey, filepath.Join(stageDir, "snapshot"), filepath.Join(repoDir, snapshotStoreDir), DefaultMaxSnapshotBytes)
 	}
 
 	return writeTarGzDir(w, repoDir)
+}
+
+// embedSnapshot moves the snapshot for key into dstStore, or leaves it out: a
+// worker can build cold, but it cannot redeem an archive its extractor refuses,
+// so a snapshot over limit is omitted. It is restored beside the checkout first,
+// so that leaving it out never removes a file the repository tracks there.
+func embedSnapshot(cache *SnapshotCache, key SnapshotKey, restoreDir, dstStore string, limit int64) {
+	if _, err := cache.Restore(key, restoreDir); err != nil {
+		// A corrupt snapshot is evicted by Restore.
+		return
+	}
+	entries, err := os.ReadDir(restoreDir)
+	if err != nil {
+		return
+	}
+	// The extractor counts what the repository tracks there against the same
+	// limit.
+	total := dirSizeBytes(dstStore)
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			return
+		}
+		total += info.Size()
+		// A tracked file of the same name is part of the checkout.
+		if _, err := os.Lstat(filepath.Join(dstStore, entry.Name())); !errors.Is(err, fs.ErrNotExist) {
+			return
+		}
+	}
+	if total > limit || len(entries) == 0 || os.MkdirAll(dstStore, 0o700) != nil {
+		return
+	}
+	for _, entry := range entries {
+		if os.Rename(filepath.Join(restoreDir, entry.Name()), filepath.Join(dstStore, entry.Name())) != nil {
+			return
+		}
+	}
 }
 
 func commitExists(ctx context.Context, repoDir string, env []string, sha string) bool {
