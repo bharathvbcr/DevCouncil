@@ -117,6 +117,57 @@ held-out mutants, its false-green rate is at most 5%, the paired difference from
 below it on both figures, and the reverts order it and `blast` the same way.
 Otherwise the decision is `iterate` or `drop`.
 
+## Deviations
+
+**2026-12-25, before any selector was scored against the executed truth.** An
+adversarial review of the harness found defects. They were fixed with the
+hypotheses, thresholds, seed and drawn mutants unchanged. The clean runs and
+faults of `ripgrep`, `chi` and `gson` were discarded and redone; no fault of
+`just`, `click`, `zap`, `h3` or `werkzeug` had run; `hono` rows were kept,
+because no fix changes them.
+
+*Ground truth*
+
+- `gson`: suites that run library-supplied test cases were credited to 67 files
+  that do not exist. They are now credited to the suite's own file (121 files),
+  and preparation fails if any test file is missing.
+- `ripgrep`: two test targets with the same relative name were merged. Targets
+  are now resolved from Cargo's own build messages.
+- Rust reverts also undid inline tests, removing the test that would have
+  caught them. Edits inside `#[cfg(test)]` and `#[test]` items are now left out.
+  This changed the `ripgrep` reverts. One `ripgrep` mutant
+  (`42107954e7c6`) sat in test-only code and is excluded, not replaced.
+- A panic ends a Go test binary, so the tests after it never reported. Each is
+  now run by itself. A file whose tests still do not report makes the fault
+  `partial`, which is excluded and counted.
+- A second run that itself does not finish no longer counts as "did not
+  repeat"; it is retried once and then recorded as `unconfirmable`, excluded and
+  counted.
+- `hono`: seven always-failing files under `build/` are not in the test project
+  and are out of the test-file universe.
+- `just` fails two tests in every clean run in this container. They are ignored
+  under the protocol's "never failed in three clean runs" rule.
+
+*Selectors*
+
+- Revert locations used the old commit's line numbers. They are now computed
+  against the pinned tree.
+- In TypeScript, calls such as `it(...)` and local variables were taken as
+  definitions, which affected `mention`, `cheap` and `names`.
+
+*Analysis*
+
+- H2 now also compares against `random` and running everything, as "Baselines"
+  lists. The runner-widened figures for `random` are exact expectations.
+- Reverts that share a file are resampled together.
+- A placebo that does not finish counts as noise.
+- One descriptive row was added: `blast_or_unit`, the `blast` selection plus the
+  changed file's own Go package or Rust crate. An empty `blast` list is not
+  passed as green by either real gate (Manvi reports "not run", `dctestselect`
+  widens), so **H1 is a statement about the test list, not about those gates**.
+  Empty selections are counted separately.
+- `closure` does not follow the implicit JSX runtime import in `hono`.
+
 ## Limits known in advance
 
 - This measures the selector, not an agent. It supports no claim about task

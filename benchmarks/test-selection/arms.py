@@ -26,30 +26,12 @@ IDENT = re.compile(r"[A-Za-z_]\w*")
 
 # ---- changed locations -------------------------------------------------------
 
-def locations(fault, texts):
+def locations(fault):
     """[(path, start_line, end_line)] in the clean tree."""
     if fault["kind"] == "mutant":
         return [(fault["path"], fault["line"], fault["line"])]
-    out, path = [], None
-    for line in fault["patch"].splitlines():
-        if line.startswith("--- a/"):
-            path = line[6:]
-        m = re.match(r"@@ -(\d+)(?:,(\d+))? \+", line)
-        if m:
-            old = int(m.group(1))
-            continue
-        if path is None or line.startswith(("+++", "---", "diff ", "index ")):
-            continue
-        if line.startswith("-"):
-            out.append((path, old, old))
-            old += 1
-        elif line.startswith("+"):
-            at = max(1, old - 1)
-            out.append((path, at, at))
-        elif line.startswith(" "):
-            old += 1
     merged = []
-    for p, s, e in sorted(set(out)):
+    for p, s, e in sorted(map(tuple, fault["locations"])):
         if merged and merged[-1][0] == p and s <= merged[-1][2] + 1:
             merged[-1] = (p, merged[-1][1], max(e, merged[-1][2]))
         else:
@@ -66,7 +48,22 @@ DEFS = {
     "typescript": r"^(?P<i>[ \t]*)(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?|class|const|let|var|interface|type|enum)\s+(?P<n>\w+)|^(?P<i2>[ \t]+)(?:(?:public|private|protected|static|readonly|override|async|get|set)\s+)*(?P<n2>#?\w+)\s*(?:=\s*(?:async\s*)?\([^)\n]*\)|(?:<[^\n(]*>)?\([^\n]*\))[^;\n]*(?:\{|=>)\s*$",
     "java": r"^(?P<i>[ \t]*)(?:(?:public|private|protected|static|final|abstract|sealed)\s+)*(?:class|interface|enum|record|@interface)\s+(?P<n>\w+)|^(?P<i2>[ \t]+)(?:(?:public|private|protected|static|final|abstract|synchronized|default)\s+)*(?:<[^\n(]*>\s*)?[\w.<>\[\], ?]+\s+(?P<n2>\w+)\s*\([^;\n]*$",
 }
-KEYWORDS = set("if for while switch catch return else new function constructor".split())
+KEYWORDS = set("if for while switch catch return else new function constructor async await with".split())
+
+
+def is_ts_method(masked, at):
+    """`name(params): type {` is a definition; `name(args, () => {` is a call."""
+    line_end = masked.find("\n", at)
+    line_end = len(masked) if line_end < 0 else line_end
+    rest = masked[at:line_end]
+    if re.match(r"\w+\s*=", rest):
+        return True
+    i, depth = rest.index("("), 0
+    for j in range(i, len(rest)):
+        depth += {"(": 1, ")": -1}.get(rest[j], 0)
+        if depth == 0:
+            return bool(re.match(r"\s*(:.*)?\{\s*$", rest[j + 1:]))
+    return False
 
 
 def definitions(text, masked, language):
@@ -78,8 +75,14 @@ def definitions(text, masked, language):
         name = (m.group("n") or m.group("n2") or "").lstrip("#")
         if not name or name in KEYWORDS:
             continue
-        start = masked.count("\n", 0, m.start("n") if m.group("n") else m.start("n2")) + 1
+        at = m.start("n") if m.group("n") else m.start("n2")
+        start = masked.count("\n", 0, at) + 1
         indent = len(lines[start - 1]) - len(lines[start - 1].lstrip())
+        if language == "typescript":
+            if m.group("n") and indent and re.search(r"\b(?:const|let|var)\s+$", masked[m.start():at]):
+                continue      # a local belongs to the function around it
+            if m.group("n2") and not is_ts_method(masked, at):
+                continue
         end = start
         for j in range(start, len(lines)):
             s = lines[j].strip()
@@ -89,7 +92,7 @@ def definitions(text, masked, language):
             if ind < indent or (ind == indent and s[0] not in "})]{>" and not s.startswith("where")):
                 break
             end = j + 1
-            if ind == indent and s[0] == "}":
+            if ind == indent and s[0] == "}" and not s.endswith("{"):
                 break
         out.append((name, start, end))
     return out
@@ -355,6 +358,12 @@ class DevMap:
         return {x["path"] for x in v["tests"]["items"]}, bool(complete), ms, [f"hidden:{v['tests'].get('hidden')}"]
 
 
+def test_universe(repo, data):
+    """Files that ran a test in the clean runs, less any the runner should not have picked up."""
+    files = json.loads((data / "clean.json").read_text())["runs"][0]["files"]
+    return {f for f in files if not f.startswith(tuple(repo.get("not_tests", ())))}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", required=True)
@@ -374,14 +383,14 @@ def main():
     subprocess.run([a.devmap, "--root", str(root), "--db", str(db), "--no-daemon", "--progress", "never", "build"], check=True,
                    capture_output=True)
     build_s = time.time() - t
-    tests = set(json.loads((data / "clean.json").read_text())["runs"][0]["files"])
+    tests = test_universe(repo, data)
     tree = Tree(root, repo)
     names, closure, dm = Names(tree), Closure(tree), DevMap(a.devmap, root, db)
     with (data / "selected.jsonl").open("w") as h:
         for f in json.loads((data / "faults.json").read_text()):
             if f["kind"] == "placebo":
                 continue
-            locs = locations(f, tree.text)
+            locs = locations(f)
             row = {"id": f["id"], "arms": {}}
             for arm, (files, complete, ms, why) in {
                 "blast": dm.blast(locs),

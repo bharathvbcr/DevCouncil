@@ -53,15 +53,44 @@ def operators(language):
     return ops
 
 
-def rust_test_region(masked):
-    """Offset at which a file's trailing `#[cfg(test)] mod` begins, or len."""
-    m = re.search(r"#\[cfg\((?:all\()?test\b[^\]]*\]\s*(?:pub\s+)?mod\s", masked)
-    return m.start() if m else len(masked)
+def rust_test_spans(masked):
+    """Offsets of every item compiled only for tests: `#[cfg(test)]` and `#[test]`."""
+    spans = []
+    for m in re.finditer(r"#\[(?:cfg\((?:all\()?test\b[^\]]*|(?:\w+::)?test)\]", masked):
+        if spans and m.start() < spans[-1][1]:
+            continue
+        end = re.search(r"[{;]", re.sub(r"#!?\[[^\]]*\]", lambda a: " " * len(a.group()), masked[m.end():]))
+        if not end:
+            continue
+        i = m.end() + end.start()
+        if masked[i] == "{":
+            depth = 0
+            while i < len(masked):
+                depth += {"{": 1, "}": -1}.get(masked[i], 0)
+                if depth == 0:
+                    break
+                i += 1
+        spans.append((m.start(), i + 1))
+    return spans
+
+
+def rust_test_files(texts):
+    """Files pulled in by `#[cfg(test)] mod name;`."""
+    out = set()
+    for f, text in texts.items():
+        masked = mask(text, "rust")
+        d, stem = f.rsplit("/", 1) if "/" in f else ("", f)
+        base = d if stem in ("lib.rs", "main.rs", "mod.rs") else f[:-3]
+        for s, e in rust_test_spans(masked):
+            m = re.search(r"\bmod\s+(\w+)\s*;$", masked[s:e])
+            if m:
+                out |= {f"{base}/{m.group(1)}.rs", f"{base}/{m.group(1)}/mod.rs"}
+    return out
 
 
 def sites(path, text, language):
     masked = mask(text, language)
-    limit = rust_test_region(masked) if language == "rust" else len(masked)
+    spans = rust_test_spans(masked) if language == "rust" else []
     lines = masked.split("\n")
     starts, pos = [], 0
     for line in lines:
@@ -70,7 +99,7 @@ def sites(path, text, language):
     out = []
     for op, pattern, repl in operators(language):
         for m in re.finditer(pattern, masked):
-            if m.start() >= limit:
+            if any(a <= m.start() < b for a, b in spans):
                 continue
             line = masked.count("\n", 0, m.start()) + 1
             src = lines[line - 1]
