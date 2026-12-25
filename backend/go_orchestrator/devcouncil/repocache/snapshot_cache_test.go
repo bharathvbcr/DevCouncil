@@ -327,3 +327,48 @@ func TestExportCheckoutArchiveIncludesResolverSnapshotSidecar(t *testing.T) {
 		t.Fatalf("exported sidecar mismatch: got %q, want %q", gotSidecar, sidecarPayload)
 	}
 }
+
+func TestEmbedSnapshotOmitsWhatAWorkerCouldNotRedeem(t *testing.T) {
+	cache, err := NewSnapshotCache(t.TempDir(), 16<<20)
+	if err != nil {
+		t.Fatalf("NewSnapshotCache: %v", err)
+	}
+	key := SnapshotKey{
+		InstallationID: 102,
+		Owner:          "acme",
+		Repo:           "embed",
+		BaseSHA:        strings.Repeat("b", 40),
+		DevMapVersion:  "0.2.5",
+		SchemaVersion:  45,
+	}
+	if err := cache.Put(key, makeValidStoreDir(t, nil)); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	// A checkout that tracks its own file beside the snapshot.
+	checkout := func() (string, string) {
+		store := filepath.Join(t.TempDir(), snapshotStoreDir)
+		if err := os.MkdirAll(store, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		tracked := filepath.Join(store, "boundaries.toml")
+		if err := os.WriteFile(tracked, []byte("tracked\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return store, tracked
+	}
+
+	for _, tc := range []struct {
+		limit    int64
+		embedded bool
+	}{{limit: 1 << 20, embedded: true}, {limit: 4, embedded: false}} {
+		store, tracked := checkout()
+		embedSnapshot(cache, key, filepath.Join(t.TempDir(), "restore"), store, tc.limit)
+		_, err := os.Stat(filepath.Join(store, SnapshotStoreFileName))
+		if (err == nil) != tc.embedded {
+			t.Fatalf("limit %d: embedded = %v, want %v", tc.limit, err == nil, tc.embedded)
+		}
+		if _, err := os.Stat(tracked); err != nil {
+			t.Fatalf("limit %d: tracked file removed: %v", tc.limit, err)
+		}
+	}
+}

@@ -837,6 +837,12 @@ func (m *RepoCacheManager) ExportCheckoutArchive(
 		lease.Unlock()
 		return err
 	}
+	// Persisted, not only passed with -c: a symlink is checked out as a plain
+	// file, and a worker's ordinary git would report each one as a type change.
+	if _, err := RunHardenedGit(ctx, repoDir, noAuthEnv, "config", "core.symlinks", "false"); err != nil {
+		lease.Unlock()
+		return err
+	}
 	// Fetch only the requested commits from the local bare mirror using
 	// protocol.file.allow=always (internal trusted mirror path only), with hooks
 	// and submodules strictly disabled.
@@ -855,15 +861,45 @@ func (m *RepoCacheManager) ExportCheckoutArchive(
 
 	// Optionally embed a restored BaseSHA DevMap snapshot if available.
 	if snapCache != nil && snapKey != nil && snapKey.Valid() {
-		dstStore := filepath.Join(repoDir, ".devcouncil")
-		if _, restoreErr := snapCache.Restore(*snapKey, dstStore); restoreErr != nil {
-			// Corrupt snapshot is evicted by Restore; omit cleanly so worker
-			// can fall back to cold build or precomputed DevMap slices.
-			_ = os.RemoveAll(dstStore)
-		}
+		embedSnapshot(snapCache, *snapKey, filepath.Join(stageDir, "snapshot"), filepath.Join(repoDir, snapshotStoreDir), DefaultMaxSnapshotBytes)
 	}
 
 	return writeTarGzDir(w, repoDir)
+}
+
+// embedSnapshot moves the snapshot for key into dstStore, or leaves it out: a
+// worker can build cold, but it cannot redeem an archive its extractor refuses,
+// so a snapshot over limit is omitted. It is restored beside the checkout first,
+// so that leaving it out never removes a file the repository tracks there.
+func embedSnapshot(cache *SnapshotCache, key SnapshotKey, restoreDir, dstStore string, limit int64) {
+	if _, err := cache.Restore(key, restoreDir); err != nil {
+		// A corrupt snapshot is evicted by Restore.
+		return
+	}
+	entries, err := os.ReadDir(restoreDir)
+	if err != nil {
+		return
+	}
+	var total int64
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			return
+		}
+		total += info.Size()
+		// A tracked file of the same name is part of the checkout.
+		if _, err := os.Lstat(filepath.Join(dstStore, entry.Name())); !errors.Is(err, fs.ErrNotExist) {
+			return
+		}
+	}
+	if total > limit || len(entries) == 0 || os.MkdirAll(dstStore, 0o700) != nil {
+		return
+	}
+	for _, entry := range entries {
+		if os.Rename(filepath.Join(restoreDir, entry.Name()), filepath.Join(dstStore, entry.Name())) != nil {
+			return
+		}
+	}
 }
 
 func commitExists(ctx context.Context, repoDir string, env []string, sha string) bool {

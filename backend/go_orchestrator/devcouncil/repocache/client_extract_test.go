@@ -441,4 +441,51 @@ func TestExportCheckoutArchiveMaterializesSymlinksAsPlainFiles(t *testing.T) {
 	if strings.Contains(string(body), "canary-secret-outside-repo") {
 		t.Fatalf("reading extracted leak followed symlink outside repo")
 	}
+
+	// A worker's plain git, with no -c overrides, sees a clean checkout.
+	status := exec.Command("git", "status", "--porcelain")
+	status.Dir = dest
+	status.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+	out, err := status.CombinedOutput()
+	if err != nil || len(out) != 0 {
+		t.Fatalf("git status on the redeemed checkout = %v, %q; want clean", err, out)
+	}
+}
+
+func TestExtractCheckoutArchiveBoundsTheSnapshotSeparately(t *testing.T) {
+	archive := func(name string, size int) *bytes.Reader {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		for _, entry := range []struct {
+			name string
+			size int
+		}{{"README.md", 10}, {name, size}} {
+			if err := tw.WriteHeader(&tar.Header{Name: entry.name, Mode: 0o600, Size: int64(entry.size), Typeflag: tar.TypeReg}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write(make([]byte, entry.size)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return bytes.NewReader(buf.Bytes())
+	}
+	limits := ExtractLimits{MaxTotalBytes: 64, MaxFileBytes: 32, MaxSnapshotBytes: 100}
+
+	res, err := ExtractCheckoutArchive(archive(".devcouncil/devmap.sqlite", 100), t.TempDir(), limits)
+	if err != nil || res.TotalBytes != 110 {
+		t.Fatalf("snapshot within its own limit = %+v, %v", res, err)
+	}
+	if _, err := ExtractCheckoutArchive(archive(".devcouncil/devmap.sqlite", 101), t.TempDir(), limits); err == nil {
+		t.Fatal("snapshot over its limit was extracted")
+	}
+	if _, err := ExtractCheckoutArchive(archive("src/big.bin", 33), t.TempDir(), limits); err == nil {
+		t.Fatal("a checkout file got the snapshot allowance")
+	}
 }
