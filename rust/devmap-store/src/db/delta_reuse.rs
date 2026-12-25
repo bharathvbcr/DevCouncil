@@ -293,6 +293,8 @@ pub(crate) const STAGE2_UNRESOLVED_TEMP_PREFIX: &str = ".devmap-stage2-unresolve
 pub(crate) const STAGE2_DELTA_STATE_TEMP_PREFIX: &str = ".devmap-stage2-delta-state.";
 #[cfg(feature = "parse")]
 const RESOLVER_SNAPSHOT_TEMP_PREFIX: &str = ".devmap-resolver-snapshot.";
+#[cfg(feature = "parse")]
+pub(crate) const STAGING_DB_PREFIX: &str = ".devmap-stage-";
 
 /// Allocate a unique temporary file path in `dir`.
 #[cfg(feature = "parse")]
@@ -329,6 +331,7 @@ pub(crate) fn sweep_orphaned_build_temps(dir: &Path) {
             STAGE2_UNRESOLVED_TEMP_PREFIX,
             STAGE2_DELTA_STATE_TEMP_PREFIX,
             RESOLVER_SNAPSHOT_TEMP_PREFIX,
+            STAGING_DB_PREFIX,
         ],
     );
 }
@@ -653,7 +656,8 @@ fn sweep_orphaned_resolver_sidecar_temps(dir: &Path) {
     sweep_orphaned_temps(dir, &[RESOLVER_SIDECAR_TEMP_PREFIX]);
 }
 
-/// Remove files in `dir` named `<prefix><pid>.…` whose process is gone.
+/// Remove files in `dir` named `<prefix><pid>`, then anything but a digit,
+/// whose process is gone.
 #[cfg(feature = "parse")]
 fn sweep_orphaned_temps(dir: &Path, prefixes: &[&str]) {
     let Ok(entries) = std::fs::read_dir(dir) else {

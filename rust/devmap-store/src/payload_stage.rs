@@ -392,7 +392,13 @@ impl PayloadStagingDb {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path = dir.join(format!(".devmap-stage-{pid}-{nonce}-{nanos}.sqlite"));
+        // A build that was killed left its own behind, hundreds of megabytes of
+        // it on a large tree.
+        crate::db::sweep_orphaned_build_temps(dir);
+        let path = dir.join(format!(
+            "{}{pid}-{nonce}-{nanos}.sqlite",
+            crate::db::STAGING_DB_PREFIX
+        ));
         let conn = Connection::open(&path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = OFF;
@@ -855,6 +861,21 @@ mod tests {
 
     fn sample_extraction(path: &str) -> Extraction {
         devmap_extract::extract_file(path, "pub fn hello() -> i32 { 1 }\n")
+    }
+
+    #[test]
+    fn a_new_staging_db_removes_what_a_killed_build_left_and_no_live_one() {
+        let dir = tempfile_dir("orphan");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        // Above the largest pid Linux hands out, so no process has it.
+        let orphan = dir.join(".devmap-stage-4194305-0-1.sqlite");
+        std::fs::write(&orphan, b"left behind").expect("write orphan");
+        let first = PayloadStagingDb::create_in_dir(&dir).expect("create staging db");
+        assert!(!orphan.exists());
+        let second = PayloadStagingDb::create_in_dir(&dir).expect("create staging db");
+        assert!(first.path.exists() && second.path.exists());
+        drop((first, second));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
