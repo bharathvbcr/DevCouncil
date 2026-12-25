@@ -1378,9 +1378,16 @@ impl Store {
             "DELETE FROM digest_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
         )?;
+        // Not by the cutoff: a pinned baseline holds that still for as long as it
+        // is pinned, and every build in between closes a few runs that neither the
+        // baseline nor the latest generations can see. `generations` holds only
+        // the retained ones by now.
         tx.execute(
-            "DELETE FROM attribution_chunks WHERE valid_to IS NOT NULL AND valid_to <= ?1",
-            params![cutoff],
+            "DELETE FROM attribution_chunks
+              WHERE valid_to IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM generations g
+                                 WHERE g.id >= valid_from AND g.id < valid_to)",
+            [],
         )?;
         // A dead list outlives the generation that wrote it for as long as a
         // retained one still points at it, and a label for as long as a list

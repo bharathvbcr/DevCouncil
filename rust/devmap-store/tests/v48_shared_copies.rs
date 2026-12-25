@@ -307,6 +307,41 @@ fn a_build_that_changes_no_verdict_writes_no_list_and_no_run() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A pinned baseline keeps its own runs and not those of the builds since, which
+/// would otherwise add up for as long as it is pinned.
+#[test]
+fn a_pinned_baseline_does_not_hold_the_runs_of_pruned_generations() {
+    let dir = scratch("pinned");
+    let db = dir.join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    let base = commit(&store, &tree(6, 3, 4));
+    conn.execute(
+        "UPDATE generations SET head_sha = 'base' WHERE id = ?1",
+        params![base],
+    )
+    .unwrap();
+    let pinned = buckets(&store, base);
+    for methods in 7..17 {
+        let latest = commit(&store, &tree(methods, 3, 4));
+        store.prune_generations_keeping(1, &["base"]).unwrap();
+        assert_eq!(buckets(&store, base), pinned);
+        assert!(!buckets(&store, latest).is_empty());
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM attribution_chunks c WHERE NOT EXISTS (
+                     SELECT 1 FROM generations g WHERE g.id >= c.valid_from
+                        AND (c.valid_to IS NULL OR g.id < c.valid_to))"
+            ),
+            0,
+            "runs no retained generation can see, after generation {latest}"
+        );
+    }
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM generations"), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Every generation of a chain of edits answers as a cold store of its tree.
 #[test]
 fn each_edit_in_a_chain_reads_back_as_a_cold_build_of_its_tree() {
