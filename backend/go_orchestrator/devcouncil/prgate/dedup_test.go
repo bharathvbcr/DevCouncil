@@ -22,7 +22,7 @@ func TestEvaluateCountsOneBrokenSymbolOnce(t *testing.T) {
 		}},
 	}
 	in.DiffCheck = &devmap.DiffCheck{
-		Complete: true,
+		HeadSHA: in.HeadSHA, Complete: true,
 		Findings: []devmap.DiffCheckFinding{{
 			Kind: "breaking_symbol_removed", Path: "pkg/api.go", Line: &line,
 			QualifiedName: "pkg/api.go::SecretInternalFn",
@@ -80,6 +80,13 @@ func TestDeduplicateBreakingKeepsDistinctSymbolsApart(t *testing.T) {
 		}, 1},
 		{"two routes without files", []FindingItem{
 			item("api_shape_mismatch", "", "GET /a.json", 0), item("api_shape_mismatch", "", "GET /b.json", 0),
+		}, 2},
+		{"one route declared in two files", []FindingItem{
+			item("api_shape_mismatch", "", "GET /health", 0), item("api_shape_mismatch", "", "GET /health", 0),
+		}, 2},
+		{"one route declared in two files, one of them named", []FindingItem{
+			item("breaking_route_mismatch", "a.py", "GET /health", 0),
+			item("api_shape_mismatch", "", "GET /health", 0), item("api_shape_mismatch", "", "GET /health", 0),
 		}, 2},
 	} {
 		if got := deduplicateBreaking(tc.in); len(got) != tc.want {

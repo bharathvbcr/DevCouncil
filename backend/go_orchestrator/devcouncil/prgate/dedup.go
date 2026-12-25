@@ -54,7 +54,9 @@ type breakingKey struct{ family, path, leaf string }
 // both qualify the name and the names differ. breaking-check names a symbol
 // without its owner while the others qualify it, so a bare name matches a
 // qualified one, but only while one qualified name in the file has that leaf. A
-// finding with no path (shape-check) joins the first finding about its route.
+// shape-check finding has no path, so it joins the first finding about its route
+// that no other shape-check finding joined: two files may each declare the same
+// verb and path, and shape-check reports each route once.
 func deduplicateBreaking(in []FindingItem) []FindingItem {
 	keyOf := func(f FindingItem) (breakingKey, bool) {
 		family := breakingFamily(f.GapType)
@@ -78,11 +80,24 @@ func deduplicateBreaking(in []FindingItem) []FindingItem {
 
 	out := make([]FindingItem, 0, len(in))
 	seen := map[breakingKey][]int{}
-	routes := map[string]int{}
+	routes := map[string][]int{}
+	joined := map[int]bool{}
 next:
 	for _, f := range in {
 		key, ok := keyOf(f)
 		if !ok {
+			out = append(out, f)
+			continue
+		}
+		if f.GapType == "api_shape_mismatch" && f.dedupPath == "" {
+			for _, i := range routes[f.dedupSymbol] {
+				if !joined[i] {
+					joined[i] = true
+					mergeFinding(&out[i], f)
+					continue next
+				}
+			}
+			joined[len(out)] = true
 			out = append(out, f)
 			continue
 		}
@@ -94,13 +109,7 @@ next:
 			}
 		}
 		if key.family == "breaking_route_mismatch" {
-			if i, ok := routes[f.dedupSymbol]; ok && f.dedupPath == "" {
-				mergeFinding(&out[i], f)
-				continue
-			}
-			if _, ok := routes[f.dedupSymbol]; !ok {
-				routes[f.dedupSymbol] = len(out)
-			}
+			routes[f.dedupSymbol] = append(routes[f.dedupSymbol], len(out))
 		}
 		seen[key] = append(seen[key], len(out))
 		out = append(out, f)
