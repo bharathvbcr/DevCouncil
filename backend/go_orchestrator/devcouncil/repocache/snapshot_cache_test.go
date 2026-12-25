@@ -360,7 +360,12 @@ func TestEmbedSnapshotOmitsWhatAWorkerCouldNotRedeem(t *testing.T) {
 	for _, tc := range []struct {
 		limit    int64
 		embedded bool
-	}{{limit: 1 << 20, embedded: true}, {limit: 4, embedded: false}} {
+	}{
+		{limit: 1 << 20, embedded: true},
+		{limit: 4, embedded: false},
+		// The snapshot fits, but not beside the 8 bytes the repository tracks.
+		{limit: 36, embedded: false},
+	} {
 		store, tracked := checkout()
 		embedSnapshot(cache, key, filepath.Join(t.TempDir(), "restore"), store, tc.limit)
 		_, err := os.Stat(filepath.Join(store, SnapshotStoreFileName))

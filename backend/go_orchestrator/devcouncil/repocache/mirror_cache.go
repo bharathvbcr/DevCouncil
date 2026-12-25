@@ -880,7 +880,9 @@ func embedSnapshot(cache *SnapshotCache, key SnapshotKey, restoreDir, dstStore s
 	if err != nil {
 		return
 	}
-	var total int64
+	// The extractor counts what the repository tracks there against the same
+	// limit.
+	total := dirSizeBytes(dstStore)
 	for _, entry := range entries {
 		info, err := entry.Info()
 		if err != nil {
