@@ -343,7 +343,9 @@ jobs:
         run: |
           set -uo pipefail
           bad=0
+          # shellcheck disable=SC2086 # one argument per configuration
           bash ../scripts/report-configs.sh "feature-off check" "$RUNNER_TEMP/feature-off-check" $CRATE_CONFIGS || bad=1
+          # shellcheck disable=SC2086 # one argument per configuration
           bash ../scripts/report-configs.sh "feature-off test" "$RUNNER_TEMP/feature-off-test" $CRATE_CONFIGS || bad=1
           exit "$bad"
 

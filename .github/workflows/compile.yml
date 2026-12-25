@@ -84,8 +84,9 @@ jobs:
           exit "$bad"
       - name: Every GOOS, by name
         if: ${{ always() }}
-        # shellcheck disable=SC2086
-        run: bash scripts/report-configs.sh "go vet" "$RUNNER_TEMP/go-vet" $GOOS_LIST
+        run: |
+          # shellcheck disable=SC2086 # one argument per configuration
+          bash scripts/report-configs.sh "go vet" "$RUNNER_TEMP/go-vet" $GOOS_LIST
 
   rust:
     name: cargo check (--no-default-features, each crate)
@@ -135,4 +136,6 @@ jobs:
           exit "$bad"
       - name: Every crate, by name
         if: ${{ always() }}
-        run: bash scripts/report-configs.sh "cargo check --no-default-features" "$RUNNER_TEMP/cargo-check" $CRATE_CONFIGS
+        run: |
+          # shellcheck disable=SC2086 # one argument per configuration
+          bash scripts/report-configs.sh "cargo check --no-default-features" "$RUNNER_TEMP/cargo-check" $CRATE_CONFIGS
