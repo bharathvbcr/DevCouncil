@@ -90,7 +90,7 @@ func runReviewSubject(args []string) int {
 	root, err := resolveRoot(f.root)
 	if err != nil {
 		console.Errorf("review subject: %v\n", err)
-		return 1
+		return 2
 	}
 	subject, err := verify.WorkingTreeSubject(console.Context(), root)
 	if err != nil {
@@ -117,6 +117,11 @@ func runReviewRecord(args []string) int {
 		console.Errorln("usage: devcouncil review record --file RECORD.json [--sign-key KEY.json]")
 		return 2
 	}
+	root, err := resolveRoot(f.root)
+	if err != nil {
+		console.Errorf("review record: %v\n", err)
+		return 2
+	}
 	data, err := readBounded(path, maxReviewFile)
 	if err != nil {
 		console.Errorf("review record: %v\n", err)
@@ -141,7 +146,7 @@ func runReviewRecord(args []string) int {
 		console.Errorf("review record: %v\n", err)
 		return 1
 	}
-	client, root, err := taskClient(f.root, false)
+	client, _, err := taskClient(root, false)
 	if err != nil {
 		console.Errorf("review record: %v\n", err)
 		return 1
@@ -195,7 +200,7 @@ func runReviewList(args []string) int {
 	client, _, err := taskClient(f.root, false)
 	if err != nil {
 		console.Errorf("review list: %v\n", err)
-		return 1
+		return taskClientExit(err)
 	}
 	defer client.Close()
 	reviews, err := client.Reviews(console.Context(), task, f.named["--criterion"])
