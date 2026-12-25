@@ -782,6 +782,28 @@ fn open_names<'a, R: ResolutionView>(
     (names, reached)
 }
 
+/// The enclosing symbol of every unresolved row of `files` that counts as a site
+/// of each name it may be a call of.
+fn open_sites<'a, R: ResolutionView>(
+    resolution: &'a R,
+    files: &BTreeSet<String>,
+) -> BTreeMap<&'a str, Vec<[&'a str; 2]>> {
+    let mut sites: BTreeMap<&str, Vec<[&str; 2]>> = BTreeMap::new();
+    for row in resolution
+        .unresolved_iter()
+        .filter(|row| files.contains(row.source_file) && is_namesake_veto_row(row))
+    {
+        sites
+            .entry(row.callee_name)
+            .or_default()
+            .push([row.source_file, row.source_symbol]);
+    }
+    for named in sites.values_mut() {
+        named.sort_unstable();
+    }
+    sites
+}
+
 /// Check whether a set of changed cross-file edges touches a cross-subsystem
 /// cycle in the new resolution graph.
 fn touches_cross_subsystem_cycle<R: ResolutionView>(
@@ -1405,6 +1427,32 @@ pub fn analyze_incremental_view<R: ResolutionView>(
             &input,
             precomputed_clone_coverage,
             IncrementalFallbackReason::GlobalExemptionChanged,
+        );
+    }
+
+    // A row of a file outside the component keeps its evidence, and a call the
+    // affected files leave unbound is counted there by name alone: the row says
+    // how many sites name it, and where in which file the first one is.
+    let was = open_sites(input.prev_resolution, input.affected_files);
+    let is = open_sites(input.new_resolution, input.affected_files);
+    let outside_evidence_moved = input.prev_analysis.dead_symbols.iter().any(|row| {
+        let Some(evidence) = &row.evidence else {
+            return false;
+        };
+        let name = row.symbol_name.rsplit("::").next().unwrap_or_default();
+        let name = name.rsplit('.').next().unwrap_or(name);
+        !component_files.contains(&row.file_path)
+            && (was.get(name) != is.get(name)
+                || evidence
+                    .first_path
+                    .as_ref()
+                    .is_some_and(|path| input.affected_files.contains(path)))
+    });
+    if outside_evidence_moved {
+        return fallback_full(
+            &input,
+            precomputed_clone_coverage,
+            IncrementalFallbackReason::EvidenceLost,
         );
     }
 
@@ -2172,6 +2220,32 @@ mod tests {
             edit(&[(path, was), lib], now);
             let (_, outcome, _) = edit(&[(path, was), lib, HOLE], now);
             assert!(!outcome.incremental, "{name} was carried");
+        }
+    }
+
+    /// A row of a file with no edge to the edited one counts the sites the edited
+    /// file leaves unbound under its name. `edit` asserts parity.
+    #[test]
+    fn a_row_elsewhere_that_counts_an_unbound_call_here_matches_a_full_pass() {
+        let one = "def d(x):\n    x.orphan()\nd(1)\n";
+        let lib = (
+            "src/lib.py",
+            "class K:\n    def orphan(self):\n        return 1\n",
+        );
+        for now in [
+            "def d(x):\n    x.orphan()\n    x.orphan()\nd(1)\n",
+            "def d(x):\n    y = 1\n    y = d\n    x.orphan()\nd(1)\n",
+        ] {
+            let (before, _, full) = edit(&[("src/a.py", one), lib], now);
+            let evidence = |summary: &AnalysisSummary| {
+                summary
+                    .dead_symbols
+                    .iter()
+                    .find(|row| row.file_path == lib.0 && row.symbol_name.ends_with("orphan"))
+                    .and_then(|row| row.evidence.clone())
+            };
+            assert!(evidence(&before).is_some(), "fixture precondition");
+            assert_ne!(evidence(&before), evidence(&full), "fixture precondition");
         }
     }
 
