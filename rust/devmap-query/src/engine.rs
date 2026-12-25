@@ -655,7 +655,10 @@ impl<'a> StoreQueryEngine<'a> {
                     );
                     let recovery = if state.is_ready() {
                         None
-                    } else if health.search_index_damage.is_some() || health.extraction_obsolete {
+                    } else if default_rec.is_none()
+                        || health.search_index_damage.is_some()
+                        || health.extraction_obsolete
+                    {
                         default_rec
                     } else {
                         Some(self.index_recovery_action())
