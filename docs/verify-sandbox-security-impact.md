@@ -56,7 +56,7 @@ Read from the code on 2026-10-08:
 | Each command is bounded by `verify.CommandTimeout` (30 minutes) and by the caller's context. A stopped command's whole process group is killed, and the result is a blocking `test_failed` gap. Before 2026-10-08 there was no bound at all (task dc-verify-local-runner-unbounded). | `verify/commands.go` `CommandTimeout`, `runCommand`, `RunVerificationCommands` |
 | Output is kept up to 4 MiB per command, and a truncation is noted in the summary without changing the exit-code verdict. | `verify/commands.go` `commandOutputLimit`, `proc.CappedBuffer` |
 | Three entry points reach this runner: `devcouncil verify`, `verify.RunCLI` and MCP `devcouncil_verify_task`. The MCP tool means a connected agent can start host execution of the task's stored commands. | `ParseSandbox` callers: `cmd/devcouncil/main.go::runVerify`, `verify/cli.go::RunCLI`, `verify/orchestrate.go::VerifyTask` |
-| `local` is the only sandbox. Any other value is refused before the store opens (exit 2, or an MCP error), and a run records `verify.SandboxLocal`. | `verify/orchestrate.go:63-73`, docs/TODO.md TASK-P7-2 |
+| `local` is the default sandbox and the only one MCP verification uses. The CLI also takes `readonly` (`bwrap-ro` on Linux, `seatbelt-ro` on macOS), which keeps commands from writing to the repository and is refused where `bwrap` or `sandbox-exec` is missing or blocked. Any other value is refused before the store opens (exit 2, or an MCP error), and a run records the sandbox it used. | `verify/orchestrate.go` `ParseSandbox`, docs/TODO.md TASK-P7-2 |
 
 The `dcverify` rigor gates and the other spawns `verify.Run` makes are out of
 scope for this statement. They read the diff rather than execute task-supplied

@@ -4,12 +4,9 @@ import (
 	"context"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -30,70 +27,23 @@ var (
 	gitVersionTimeout     = 5 * time.Second
 )
 
-var (
-	gitRelativePathsMu    sync.Mutex
-	gitRelativePathsKnown bool
-	gitRelativePathsOK    bool
-)
-
-func parseGitVersion(line string) (major, minor, patch int, ok bool) {
-	trimmed := strings.TrimSpace(line)
-	rest, found := strings.CutPrefix(trimmed, "git version ")
-	if !found {
-		return 0, 0, 0, false
-	}
-	fields := strings.FieldsFunc(rest, func(r rune) bool {
-		return r < '0' || r > '9'
-	})
-	if len(fields) == 0 {
-		return 0, 0, 0, false
-	}
-	maj, err := strconv.Atoi(fields[0])
-	if err != nil {
-		return 0, 0, 0, false
-	}
-	min := 0
-	if len(fields) >= 2 {
-		min, err = strconv.Atoi(fields[1])
-		if err != nil {
-			return 0, 0, 0, false
-		}
-	}
-	pat := 0
-	if len(fields) >= 3 {
-		pat, err = strconv.Atoi(fields[2])
-		if err != nil {
-			return 0, 0, 0, false
-		}
-	}
-	return maj, min, pat, true
-}
-
 func versionSupportsRelativeWorktreePaths(major, minor int) bool {
 	return major > minRelativePathsGitMajor || (major == minRelativePathsGitMajor && minor >= minRelativePathsGitMinor)
 }
 
-// gitSupportsRelativeWorktreePaths asks git for its version once. No answer
-// means no, for this call only: the next one asks again.
-func gitSupportsRelativeWorktreePaths() bool {
-	gitRelativePathsMu.Lock()
-	defer gitRelativePathsMu.Unlock()
-	if gitRelativePathsKnown {
-		return gitRelativePathsOK
-	}
+// gitSupportsRelativeWorktreePaths asks this git for its version. No answer means
+// no, for this call only: the next one asks again.
+func gitSupportsRelativeWorktreePaths(git proc.OutsideProgram) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), gitVersionTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "--version")
-	proc.ConfigureGroup(cmd)
+	cmd := gitCommand(ctx, git, os.Environ(), "version")
 	out := &proc.CappedBuffer{Limit: maxGitMetadataBytes}
 	cmd.Stdout = out
 	if err, timedOut := proc.RunBounded(ctx, cmd.Run); err != nil || timedOut || out.Overflowed() {
 		return false
 	}
-	maj, min, _, ok := parseGitVersion(out.String())
-	gitRelativePathsKnown = ok
-	gitRelativePathsOK = ok && versionSupportsRelativeWorktreePaths(maj, min)
-	return gitRelativePathsOK
+	version, err := proc.ParseGitVersion(out.String())
+	return err == nil && versionSupportsRelativeWorktreePaths(version.Major, version.Minor)
 }
 
 type gitWorktreeIdentity struct {
@@ -107,7 +57,8 @@ type gitWorktreeIdentity struct {
 // baseRoot, returning the canonical worktree root.
 //
 // It fails closed on empty roots, shell expansions, malformed paths,
-// subdirectories inside a worktree, symlinked .git entries, and unverified
+// subdirectories inside a worktree, a ".." that leads elsewhere than the text
+// says, symlinked .git entries, and unverified
 // external checkouts whose metadata merely claims baseRoot's common directory.
 func SameRegisteredWorktree(baseRoot, candidate string) (string, bool) {
 	if baseRoot == "" || candidate == "" || hasExpansion(candidate) {
@@ -120,10 +71,10 @@ func SameRegisteredWorktree(baseRoot, candidate string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	slashed := filepath.FromSlash(normalizeSlashes(candidate))
-	candPath := slashed
-	if !filepath.IsAbs(candPath) {
-		candPath = filepath.Join(baseID.checkout, candPath)
+	candPath := filepath.FromSlash(normalizeSlashes(candidate))
+	candPath, ok = changeInto(baseID.checkout, candPath)
+	if !ok {
+		return "", false
 	}
 	candID, ok := resolveWorktreeIdentity(candPath)
 	if !ok {
@@ -458,26 +409,37 @@ func tryRepairRelocatedWorktree(candPath, knownCommonDir string) bool {
 	if filepath.Base(matchedCommon) == ".git" {
 		primaryDir = filepath.Dir(matchedCommon)
 	}
+	// Git starts elsewhere, and a root can be relative.
+	if primaryDir, err = inFull(primaryDir); err != nil {
+		return false
+	}
+	if checkout, err = inFull(checkout); err != nil {
+		return false
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), worktreeRepairTimeout)
+	defer cancel()
+	// The checkout itself is left out without being named: nobody can place it.
+	git, err := findGit(ctx, primaryDir)
+	if err != nil {
+		return false
+	}
 
 	args := []string{"-C", primaryDir, "-c", "core.hooksPath=/dev/null", "worktree", "repair"}
-	if gitSupportsRelativeWorktreePaths() {
+	if gitSupportsRelativeWorktreePaths(git) {
 		args = append(args, "--relative-paths")
 	}
 	args = append(args, checkout)
 
-	ctx, cancel := context.WithTimeout(context.Background(), worktreeRepairTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", args...)
-	proc.ConfigureGroup(cmd)
 	emptyCfg := "/dev/null"
 	if runtime.GOOS == "windows" {
 		emptyCfg = "NUL"
 	}
-	cmd.Env = append(os.Environ(),
+	cmd := gitCommand(ctx, git, append(os.Environ(),
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL="+emptyCfg,
 		"GIT_TERMINAL_PROMPT=0",
-	)
+	), args...)
 	err, timedOut := proc.RunBounded(ctx, cmd.Run)
 	return err == nil && !timedOut
 }

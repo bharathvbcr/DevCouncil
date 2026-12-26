@@ -100,7 +100,7 @@ func RedirectWrites(command string) (RedirectSet, error) {
 func RedirectWritesInRoot(command, root string) (RedirectSet, error) {
 	var found redirectFindings
 	memo := scanMemo{}
-	readings, asPrograms, truncated := lineReadings(command)
+	readings, asPrograms, truncated := lineReadings(command, nil)
 	finish := func(set RedirectSet) RedirectSet {
 		// A word whose expansion can steer the path (see escapingPathWord) is
 		// reported beside the targets, bounded like them, and makes the set

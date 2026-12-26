@@ -122,8 +122,7 @@ func FuzzGroupsOnlyAddToARefusal(f *testing.F) {
 		if len(line) > 400 {
 			return
 		}
-		limit := wildcardTimeout
-		gate := CommandGate{HardRules: true, gitTime: &limit}
+		gate := CommandGate{HardRules: true}
 		before, after := gate.evaluateClauses(line, nil, 0), gate.evaluate(line, nil, 0)
 		if before.Blocked() && !after.Blocked() || before.Severity == Hard && after.Severity != Hard {
 			t.Errorf("%q: %+v, was %+v", line, after, before)

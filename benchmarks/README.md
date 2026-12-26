@@ -309,8 +309,10 @@ comparable.
 
 ## DevMap v0.2.2 competitor comparison: 2026-09-14 UTC
 
-The [v0.2.2 report](results/competition/20260914-v0.2.2/REPORT.md) is the
-current competitor comparison and the first to carry both halves in one run:
+The [v0.2.2 report](results/competition/20260914-v0.2.2/REPORT.md) is a
+historical competitor comparison; see the
+[competition index](results/competition/README.md) for the 2026-12-21 and
+2026-12-24 runs of 0.2.5. The v0.2.2 report was the first to carry both halves in one run:
 the four-repository indexing/memory/store matrix **and** the correctness-and-query
 campaign (definitions, callers, edit visibility, index staleness, query latency,
 coverage inventories). It measures DevPrism, DevCouncil, Waylode (measured as GitPulse in the 2026-09-14 run) and scholarlm
@@ -342,7 +344,7 @@ measurements.
 ## DevMap build 48cd3c7 competitor comparison: 2026-09-13 UTC
 
 The [build-48cd3c7 competitor report](results/competition/20260913-48cd3c7/REPORT.md)
-is the latest record of the DevMap, Graphify, Gortex, GitNexus, CodeGraph,
+was the record as of 2026-09-13 of the DevMap, Graphify, Gortex, GitNexus, CodeGraph,
 codebase-memory-mcp, and ripgrep comparison. It includes per-tool positives and
 negatives, cold/warm/edit and query timings, memory/storage tradeoffs, inspected
 caller pairs, stale-index recovery, capped-query follow-ups, coverage warnings,
@@ -414,7 +416,7 @@ python3 benchmarks/scip_oracle.py --config oracle.json --out /tmp/scip-truth.jso
 
 # 2. Score DevMap, CodeGraph, and CBM over CLI and persistent MCP against the SCIP manifest
 python3 benchmarks/competition_bench.py --mode accuracy --config comparison.json \
-    --manifest /tmp/scip-truth.json --out results/scip-accuracy
+    --out results/scip-accuracy  # each repository's scip_manifest: /tmp/scip-truth.<name>.json
 
 # 3. Run decoupled noise-gated latency with A/A calibration, host-load gate, and 95% CIs
 python3 benchmarks/competition_bench.py --mode latency --config comparison.json \

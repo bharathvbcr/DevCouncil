@@ -19,6 +19,8 @@ fn run_devmap(root: &Path, db: &Path, args: &[&str]) -> Output {
         .args(["--progress", "never", "--db"])
         .arg(db)
         .args(args)
+        // A verdict is due, and on a busy machine the default of 30 ms can pass.
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "120000")
         .output()
         .unwrap_or_else(|err| panic!("devmap {args:?} failed to launch: {err}"))
 }

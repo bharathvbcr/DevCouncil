@@ -4497,6 +4497,9 @@ mod plugin_asset_tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// The earlier form is the quoting this platform no longer writes: `"…"`
+    /// on Unix. On Windows `"…"` is the current `cmd.exe` form, and releases
+    /// before the shell dialects wrote `'…'` there.
     #[test]
     fn a_hooks_file_in_the_earlier_double_quoted_form_is_still_updated() {
         let dir = scratch("old-quoting");
@@ -4505,7 +4508,12 @@ mod plugin_asset_tests {
         fs::create_dir_all(hooks.parent().unwrap()).unwrap();
         write_assets(&plugin, false, false).unwrap();
         let current = fs::read_to_string(&hooks).unwrap();
-        let old = current.replace(&format!("'{EXE}'"), &format!("\\\"{EXE}\\\""));
+        let (single, double) = (format!("'{EXE}'"), format!("\\\"{EXE}\\\""));
+        let old = if cfg!(windows) {
+            current.replace(&double, &single)
+        } else {
+            current.replace(&single, &double)
+        };
         assert_ne!(old, current, "the fixture must change the quoting");
         fs::write(&hooks, &old).unwrap();
         let assets = plan_assets(&plugin, false, false).unwrap();
@@ -5192,8 +5200,20 @@ mod tests {
         let project_dir = root.join("target-repo");
         fs::create_dir_all(&project_dir).unwrap();
 
+        // The installed binary is a native executable; the stub is a script.
+        // Windows starts only the former, so there the driver does what the
+        // `#!` line does elsewhere: run the stub, and nothing else, with node.
         let driver = format!(
             "import {{ pathToFileURL }} from 'node:url';\n\
+             import childProcess from 'node:child_process';\n\
+             import {{ syncBuiltinESMExports }} from 'node:module';\n\
+             if (process.platform === 'win32') {{\n\
+               const spawnSync = childProcess.spawnSync;\n\
+               childProcess.spawnSync = (file, args, options) => file === {stub}\n\
+                 ? spawnSync(process.execPath, [file, ...args], options)\n\
+                 : spawnSync(file, args, options);\n\
+               syncBuiltinESMExports();\n\
+             }}\n\
              const mod = await import(pathToFileURL({plugin}).href);\n\
              const hooks = await mod.DevMapOpenCodeHook({{ directory: {proj} }});\n\
              const after = hooks['tool.execute.after'];\n\
@@ -5204,6 +5224,7 @@ mod tests {
              await after({{ tool: 'edit', args: {{ filePath: '/repo/src/lib.rs' }} }}, {{}});\n\
              await after({{ tool: 'write', args: {{ file_path: '/repo/src/new.rs' }} }}, {{}});\n\
              await after({{ tool: 'bash', args: {{ command: 'cargo fmt' }} }}, {{}});\n",
+            stub = serde_json::to_string(&stub_path.to_string_lossy()).unwrap(),
             plugin = serde_json::to_string(&plugin_file.to_string_lossy()).unwrap(),
             proj = serde_json::to_string(&project_dir.to_string_lossy()).unwrap(),
         );

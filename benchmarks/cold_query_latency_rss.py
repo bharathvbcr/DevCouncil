@@ -115,12 +115,16 @@ def inspect_store(db: Path) -> dict:
         ).fetchone()[0]
         attr_rows = 0
         has_attr = conn.execute(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='generation_scoped_attribution_buckets'"
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='attribution_chunks'"
         ).fetchone()[0]
         if has_attr:
             attr_rows = conn.execute(
-                "SELECT COUNT(*) FROM generation_scoped_attribution_buckets WHERE generation_id = ?",
-                (gen_id,),
+                """
+                SELECT COALESCE(SUM(bucket_count), 0)
+                  FROM attribution_chunks
+                 WHERE valid_from <= ? AND (valid_to IS NULL OR ? < valid_to)
+                """,
+                (gen_id, gen_id),
             ).fetchone()[0]
 
         # Pick a deterministic indexed file near the middle of path order.

@@ -3,6 +3,7 @@ include!("../../testsupport/scratch.rs");
 
 pub mod architecture;
 pub mod ask_fts;
+pub(crate) mod attribution_chunks;
 pub mod coverage;
 pub mod csr;
 pub mod db;
@@ -15,15 +16,18 @@ pub mod index_state;
 // never touches them.
 #[cfg(feature = "parse")]
 pub mod extract_cache;
+pub mod full_text;
 pub(crate) mod payload_codec;
 #[cfg(feature = "parse")]
 pub mod payload_stage;
 #[cfg(feature = "parse")]
 pub mod reuse_cache;
+pub(crate) mod route_site_rows;
 pub mod schema;
 pub mod scoped_attribution;
 pub mod seed;
 pub mod source_identities;
+pub mod strip;
 pub mod summary_snapshot;
 #[cfg(test)]
 #[path = "../tests/support/v45_shape.rs"]
@@ -43,16 +47,18 @@ pub use delta::{
 
 pub use coverage::{
     add_manifest_refusals, discovery_refusals, excluded_by_policy_inventory, over_limit_inventory,
-    refusal_inventory, CoverageGapCategorySummary, CoverageGapPathEntry, CoverageGapRow,
-    CoverageGapSample, CoverageGapSummary, CoverageGaps, DiscoveryInventory, DiscoveryRefusal,
-    OverLimitGapEntry, PartialParseGap, COVERAGE_GAP_SAMPLE, GAP_DISCOVERY_REFUSED,
-    GAP_EXCLUDED_BY_POLICY, GAP_OVER_LIMIT, GAP_RESOLUTION_BUDGET,
+    refusal_inventory, unindexed_manifest_inventory, CoverageGapCategorySummary,
+    CoverageGapPathEntry, CoverageGapRow, CoverageGapSample, CoverageGapSummary, CoverageGaps,
+    DiscoveryInventory, DiscoveryRefusal, OverLimitGapEntry, PartialParseGap, COVERAGE_GAP_SAMPLE,
+    GAP_DISCOVERY_REFUSED, GAP_EXCLUDED_BY_POLICY, GAP_OVER_LIMIT, GAP_RESOLUTION_BUDGET,
+    GAP_UNINDEXED_MANIFEST,
 };
 pub use csr::{
     AtomicGraphHandle, CsrFileChanged, CsrGraphReader, CsrGraphWriter, CsrHashEntry,
     CsrHashMatches, CsrHeader, CsrNodeRecord, CsrUnsupportedVersion, FastBitSet,
     IncrementalDigestEngine, CSR_FLAG_HASH_INDICES, DC_GRAPH_MAGIC, DC_GRAPH_VERSION,
 };
+pub use db::EXPORTS_ON_REQUEST;
 pub use db::{
     checked_min_confidence, current_git_head, resolve_base_branch_head_shas,
     resolver_snapshot_sidecar_path, AskFtsCandidate, AskFtsOptions, AskFtsPage, BuildHistoryRow,
@@ -72,11 +78,12 @@ pub use db::{
     RESOLVER_SNAPSHOT_SIDECAR_NAME, UNAVAILABLE_HEAD,
 };
 #[cfg(any(test, feature = "test-hooks"))]
-pub use db::{count_query_reads, QueryReadCounts};
+pub use db::{count_query_reads, interruption, QueryReadCounts};
 #[cfg(feature = "parse")]
 pub use db::{
     encode_resolver_snapshot_zst, encode_resolver_snapshot_zst_to_temp_file, encode_seam_state_zst,
-    serialize_delta_limits_json, serialize_delta_usage_json, store_names_its_resolver_snapshot,
+    release_freed_heap_pages, serialize_delta_limits_json, serialize_delta_usage_json,
+    store_names_its_resolver_snapshot,
 };
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{

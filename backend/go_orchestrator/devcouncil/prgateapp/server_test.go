@@ -1312,6 +1312,48 @@ func TestWebhookIgnoresActionsThatRequestNoRun(t *testing.T) {
 	}
 }
 
+// A retarget keeps the head commit, so without a run the checks posted for the
+// old base branch would stand for the new one.
+func TestWebhookRunsWhenBaseBranchChanges(t *testing.T) {
+	const newBaseSHA = "4444444444444444444444444444444444444444"
+	for _, tc := range []struct {
+		name     string
+		changes  string
+		wantCode int
+		wantRuns int
+	}{
+		{"base", `{"base":{"ref":{"from":"dev"},"sha":{"from":"` + testBaseSHA + `"}}}`, http.StatusAccepted, 1},
+		{"title", `{"title":{"from":"old title"}}`, http.StatusOK, 0},
+		{"none", `{}`, http.StatusOK, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var payload map[string]any
+			if err := json.Unmarshal(makePRPayload(t, false, "public"), &payload); err != nil {
+				t.Fatal(err)
+			}
+			payload["action"] = "edited"
+			payload["changes"] = json.RawMessage(tc.changes)
+			payload["pull_request"].(map[string]any)["base"] = map[string]any{"ref": "main", "sha": newBaseSHA}
+			body, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runner := &fakeRunner{report: passingReport()}
+			srv := NewServer(ServerConfig{WebhookSecret: testSecret, GitHub: &fakeGitHub{}, Runner: runner})
+			defer srv.Shutdown(context.Background())
+
+			rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "delivery-edited", "pull_request")
+			waitIdle(t, srv)
+			if rec.Code != tc.wantCode || len(runner.calls) != tc.wantRuns {
+				t.Fatalf("got %d with %d run(s), want %d with %d", rec.Code, len(runner.calls), tc.wantCode, tc.wantRuns)
+			}
+			if tc.wantRuns == 1 && (runner.calls[0].BaseSHA != newBaseSHA || runner.calls[0].BaseRef != "main") {
+				t.Fatalf("ran against %s %s, want the new base", runner.calls[0].BaseRef, runner.calls[0].BaseSHA)
+			}
+		})
+	}
+}
+
 func TestMergeGroupEntitlement(t *testing.T) {
 	for _, tc := range []struct {
 		name            string

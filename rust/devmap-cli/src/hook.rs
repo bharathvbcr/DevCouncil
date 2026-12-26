@@ -2647,15 +2647,13 @@ fn stacked_file_has_unindexed_edits(
     devmap_extract::cache::CacheKey::for_source(lang, source).content_hash != base_file.content_hash
 }
 
-fn repo_relative_path(root: &Path, absolute: &Path) -> Option<String> {
+/// `path`, absolute or relative to `root`, as the index spells it. A file that
+/// is not there, deleted or not yet written, is resolved through the nearest
+/// folder that is: left as the payload spelled it, it would not lie under the
+/// canonical root on Windows (`\\?\`, short names) or below a symlink.
+fn repo_relative_path(root: &Path, path: &Path) -> Option<String> {
     let root = root.canonicalize().ok()?;
-    let abs = if absolute.is_absolute() {
-        absolute
-            .canonicalize()
-            .unwrap_or_else(|_| absolute.to_path_buf())
-    } else {
-        root.join(absolute).canonicalize().ok()?
-    };
+    let abs = crate::claude::canonical_with_missing_tail(&root.join(path)).ok()?;
     abs.strip_prefix(&root)
         .ok()
         .map(|rel| rel.to_string_lossy().replace('\\', "/"))
@@ -3919,7 +3917,7 @@ fn lock_dir_is_stale(lock_dir: &Path) -> bool {
 /// redirected. Clearing the flag changes only what children receive; this
 /// process's own reads and writes are unaffected.
 #[cfg(windows)]
-fn stop_standard_handles_from_being_inherited() {
+pub(crate) fn stop_standard_handles_from_being_inherited() {
     const STD_INPUT_HANDLE: u32 = -10i32 as u32;
     const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
     const STD_ERROR_HANDLE: u32 = -12i32 as u32;
@@ -4937,6 +4935,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_cmd_and_powershell_execute_quoted_hook_commands_without_injection() {
+        use std::os::windows::process::CommandExt;
         let base = std::env::temp_dir().join(format!(
             "devmap-win-quote-{}-{}",
             std::process::id(),
@@ -4964,8 +4963,13 @@ mod tests {
             HookShellDialect::WindowsCmd,
         )
         .unwrap();
+        // As a host runs it (Node's `shell: true`, Codex): the line reaches
+        // cmd.exe verbatim inside one outer pair of quotes, which `/s` removes.
+        // `arg` would instead write each inner `"` as `\"`, and cmd.exe does not
+        // read a backslash as an escape.
         let status = Command::new("cmd.exe")
-            .args(["/d", "/c", &cmd_line])
+            .args(["/d", "/s", "/c"])
+            .raw_arg(format!("\"{cmd_line}\""))
             .status()
             .expect("cmd.exe runs");
         assert!(status.success(), "cmd.exe failed for {cmd_line}: {status}");
@@ -5006,7 +5010,6 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    #[cfg(unix)]
     fn scratch_dir(tag: &str) -> PathBuf {
         crate::testdir::create(&format!("probe-{tag}"))
     }
@@ -5541,6 +5544,33 @@ mod tests {
             !ran,
             "the outside target of an in-repo directory symlink ran"
         );
+    }
+
+    /// A deleted file, and one not written yet, keep their place in the
+    /// repository however the payload spelled its folder. The canonical root
+    /// differs from that spelling on Windows always, elsewhere below a symlink.
+    #[test]
+    fn a_missing_file_is_placed_under_a_root_spelled_another_way() {
+        let base = scratch_dir("missing-file");
+        let root = base.join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        #[cfg(unix)]
+        let root = {
+            let link = base.join("link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            link
+        };
+        let missing = root.join("src").join("gone.rs");
+        for path in [missing.as_path(), Path::new("src/gone.rs")] {
+            assert_eq!(
+                repo_relative_path(&root, path).as_deref(),
+                Some("src/gone.rs"),
+                "{}",
+                path.display()
+            );
+        }
+        assert_eq!(repo_relative_path(&root, &base.join("gone.rs")), None);
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// The command layer reports the probe refusal as a hook error, not as an

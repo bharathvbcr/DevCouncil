@@ -172,7 +172,9 @@ fn the_lock_decides_and_not_the_pid() {
     assert!(!reused.exists());
     assert!(held.join("case-0/file").is_file());
 
-    drop(owner);
+    // Closing the file is not enough here: a process another test is starting
+    // holds a copy of the open file for a moment, and the lock with it.
+    owner.unlock().unwrap();
     assert_eq!(testdir::sweep(temp.path()), 1);
     assert_eq!(names(temp.path()), [""; 0]);
 }

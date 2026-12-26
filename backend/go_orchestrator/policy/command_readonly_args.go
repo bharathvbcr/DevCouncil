@@ -170,7 +170,7 @@ func safeGitEnvironment(name, value, root string) bool {
 	case "GIT_PAGER":
 		return safePagers[value]
 	case "GIT_INDEX_FILE":
-		return value != "" && classifyReadOperand(root, value) == ReadAllowed
+		return value != "" && classifyReadOperand(root, value, nil) == ReadAllowed
 	case "GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT", "GIT_CONFIG_NOSYSTEM", "GIT_FLUSH",
 		"GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS",
 		"GIT_ICASE_PATHSPECS", "GIT_NO_REPLACE_OBJECTS",
@@ -216,7 +216,7 @@ const gitShortOptionsWithValue = "SGUMCBlLIOXn"
 //
 // root may be empty. With a root, paths are judged by ClassifyRead, which also
 // follows symlinks; without one, by their text alone.
-func readOnlyArgumentViolation(clause, root string) string {
+func readOnlyArgumentViolation(clause, root string, limit *LineTime) string {
 	words := shellWords(clause)
 	at := argumentCommandWord(words)
 	if at < 0 || !isGitWord(words[at].text) {
@@ -351,7 +351,7 @@ func readOnlyArgumentViolation(clause, root string) string {
 					"resolve to a value (a parameter operator, a special parameter, a brace expansion, or an expansion beside a parent-directory component), "+
 					"so the path or revision it names was not judged. Spell the operand out.", sub, text)
 			}
-			if reason := readOnlyOperandViolation(text, effectiveRoot); reason != "" {
+			if reason := readOnlyOperandViolation(text, effectiveRoot, limit); reason != "" {
 				return fmt.Sprintf("`git %s %s` is refused: %s", sub, text, reason)
 			}
 		}
@@ -390,7 +390,7 @@ func carriesSubstitution(word string) bool {
 // it around ":" with any pathspec magic (`(top)`, `!`, `^`) removed. A revision
 // that is also a plausible path (`origin/main`) is judged and passes, because a
 // path inside the root that is not secret is readable.
-func readOnlyOperandViolation(word, root string) string {
+func readOnlyOperandViolation(word, root string, limit *LineTime) string {
 	if carriesSubstitution(word) {
 		return "it carries a command substitution, so the path it names cannot be judged."
 	}
@@ -413,7 +413,10 @@ func readOnlyOperandViolation(word, root string) string {
 		if piece == "" {
 			continue
 		}
-		if class := classifyReadOperand(root, piece); class == ReadOutsideRoot {
+		if limit.Up(slowWords) {
+			return ""
+		}
+		if class := classifyReadOperand(root, piece, limit); class == ReadOutsideRoot {
 			return "it names a path outside the repository (git compares such a path as files on disk)."
 		} else if class == ReadSecretPath {
 			return "it names a path that holds credentials, whose contents would enter the model's context."
@@ -425,9 +428,9 @@ func readOnlyOperandViolation(word, root string) string {
 // classifyReadOperand is ClassifyRead with a fallback for a gate that has no
 // root: text alone decides, so an absolute path or a `..` component is outside
 // and a credential name is secret.
-func classifyReadOperand(root, operand string) ReadClass {
+func classifyReadOperand(root, operand string, limit *LineTime) ReadClass {
 	if root != "" {
-		return ClassifyRead(root, operand)
+		return classifyRead(root, operand, limit)
 	}
 	slashed := normalizeSlashes(operand)
 	if strings.HasPrefix(slashed, "/") || strings.HasPrefix(slashed, "\\") || strings.Contains(operand, `:\`) {

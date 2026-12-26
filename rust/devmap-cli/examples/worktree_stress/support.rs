@@ -45,10 +45,27 @@ fn is_windows_sharing_violation(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
+/// How long the probes may go without one answer before the run fails.
+pub const PROBE_STALL_SECONDS: f64 = 30.0;
+
+/// The most the median IPC exchange of one round may take.
+///
+/// In the slowest rounds seen on a hosted runner (Windows, 128 daemons on 4
+/// cores) a whole probe averaged 1.9 to 2.4 s, its process start included, so
+/// the median exchange was under 4.8 s even if the daemon took all of it.
+pub const MEDIAN_EXCHANGE_LIMIT_MS: f64 = 5000.0;
+
 /// Bound measurement processes independently of editor/daemon concurrency.
+///
+/// 256 editors ask at once for a few slots, so how long one waits is the length
+/// of that queue. A fixed limit on the wait therefore failed runs in which
+/// every daemon was answering. A waiter gives up when no probe at all has been
+/// answered for `stall`: that is what daemons that stopped answering look like,
+/// however long the queue. How long an answer took is judged from the exchange
+/// itself, by [`too_slow`].
 pub struct ProbeAdmission {
     max: usize,
-    timeout: Duration,
+    stall: Duration,
     state: Mutex<AdmissionState>,
     cond: Condvar,
 }
@@ -56,20 +73,25 @@ pub struct ProbeAdmission {
 struct AdmissionState {
     active: usize,
     peak: usize,
+    last_answer: Option<Instant>,
 }
 
 impl ProbeAdmission {
-    pub fn new(workers: usize, timeout_seconds: f64) -> Result<Self, &'static str> {
+    pub fn new(workers: usize, stall_seconds: f64) -> Result<Self, &'static str> {
         if !(1..=32).contains(&workers) {
             return Err("probe workers must be 1..32");
         }
-        if !(0.0..=30.0).contains(&timeout_seconds) || !timeout_seconds.is_finite() {
-            return Err("probe admission timeout must be 0..30 seconds");
+        if !(0.0..=30.0).contains(&stall_seconds) || !stall_seconds.is_finite() {
+            return Err("probe stall limit must be 0..30 seconds");
         }
         Ok(Self {
             max: workers,
-            timeout: Duration::from_secs_f64(timeout_seconds),
-            state: Mutex::new(AdmissionState { active: 0, peak: 0 }),
+            stall: Duration::from_secs_f64(stall_seconds),
+            state: Mutex::new(AdmissionState {
+                active: 0,
+                peak: 0,
+                last_answer: None,
+            }),
             cond: Condvar::new(),
         })
     }
@@ -78,52 +100,87 @@ impl ProbeAdmission {
         self.state.lock().expect("admission lock").peak
     }
 
-    pub fn run<T, E: From<AdmissionTimeout>, F: FnOnce() -> Result<T, E>>(
+    /// Run `operation` in a slot, passing it how long it waited for one. `Ok`
+    /// counts as an answer; an error does not, or a fleet that hangs would keep
+    /// its queue alive with timeouts.
+    pub fn run<T, E: From<ProbesStalled>, F: FnOnce(Duration) -> Result<T, E>>(
         &self,
         operation: F,
     ) -> Result<T, E> {
         let mut guard = self.state.lock().expect("admission lock");
-        let deadline = Instant::now() + self.timeout;
+        let asked = Instant::now();
         while guard.active >= self.max {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let quiet_since = guard.last_answer.map_or(asked, |at| at.max(asked));
+            let remaining = self.stall.saturating_sub(quiet_since.elapsed());
             if remaining.is_zero() {
-                return Err(AdmissionTimeout.into());
+                return Err(ProbesStalled.into());
             }
-            let (next, timed_out) = self
+            guard = self
                 .cond
                 .wait_timeout(guard, remaining)
-                .expect("admission wait");
-            guard = next;
-            if timed_out.timed_out() && guard.active >= self.max {
-                return Err(AdmissionTimeout.into());
-            }
+                .expect("admission wait")
+                .0;
         }
         guard.active += 1;
         guard.peak = guard.peak.max(guard.active);
         drop(guard);
-        let result = operation();
+        let result = operation(asked.elapsed());
         let mut guard = self.state.lock().expect("admission lock");
         guard.active -= 1;
+        if result.is_ok() {
+            guard.last_answer = Some(Instant::now());
+        }
         self.cond.notify_one();
         result
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AdmissionTimeout;
+/// Why one round's IPC exchanges are too slow, or `None` when they are not.
+pub fn too_slow(exchange_ms: &[f64]) -> Option<String> {
+    let mut sorted = exchange_ms.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let median = *sorted.get(sorted.len() / 2)?;
+    (median > MEDIAN_EXCHANGE_LIMIT_MS).then(|| {
+        format!(
+            "daemons answer slowly: the median of {} IPC exchanges took {median:.0} ms, over the \
+             limit of {MEDIAN_EXCHANGE_LIMIT_MS:.0} ms",
+            sorted.len()
+        )
+    })
+}
 
-impl std::fmt::Display for AdmissionTimeout {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbesStalled;
+
+impl std::fmt::Display for ProbesStalled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("IPC probe admission exceeded its deadline")
+        f.write_str(
+            "no IPC probe was answered while this one waited for a slot; the daemons stalled",
+        )
     }
 }
 
-impl std::error::Error for AdmissionTimeout {}
+impl std::error::Error for ProbesStalled {}
 
-impl From<AdmissionTimeout> for io::Error {
-    fn from(value: AdmissionTimeout) -> Self {
+impl From<ProbesStalled> for io::Error {
+    fn from(value: ProbesStalled) -> Self {
         io::Error::new(io::ErrorKind::TimedOut, value)
     }
+}
+
+/// The sample count, median, 95th percentile and maximum of `ms`, rounded to
+/// microseconds, or `None` for no samples.
+pub fn latency_summary(mut ms: Vec<f64>) -> Option<serde_json::Value> {
+    ms.sort_by(f64::total_cmp);
+    let rounded = |value: f64| (value * 1000.0).round() / 1000.0;
+    let max = *ms.last()?;
+    let p95 = ((ms.len() as f64) * 0.95) as usize;
+    Some(serde_json::json!({
+        "samples": ms.len(),
+        "p50": rounded(ms[ms.len() / 2]),
+        "p95": rounded(ms[p95.min(ms.len() - 1)]),
+        "max": rounded(max),
+    }))
 }
 
 /// Windows has no AF_UNIX fallback; the native `ipc_probe` is mandatory there.

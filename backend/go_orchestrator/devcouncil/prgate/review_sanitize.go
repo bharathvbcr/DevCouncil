@@ -100,9 +100,9 @@ func normalizeReviewText(s string) string {
 // A list bullet before the fence is matched so that it can be dropped: a fence
 // inside a list item ends with the item, which is one of the readings to avoid.
 var (
-	fenceOpenRE = regexp.MustCompile("^[ \\t]*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \\t]+)?(`{3,}|~{3,})(.*)$")
-	backticksRE = regexp.MustCompile("`{3,}")
-	fenceInfoRE = regexp.MustCompile(`^[A-Za-z0-9_+#.\-]{1,32}`)
+	fenceOpenRE = lazyRegexp("^[ \\t]*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \\t]+)?(`{3,}|~{3,})(.*)$")
+	backticksRE = lazyRegexp("`{3,}")
+	fenceInfoRE = lazyRegexp(`^[A-Za-z0-9_+#.\-]{1,32}`)
 )
 
 type markdownFence struct {
@@ -113,7 +113,7 @@ type markdownFence struct {
 }
 
 func parseFenceOpen(line string) (markdownFence, bool) {
-	m := fenceOpenRE.FindStringSubmatchIndex(line)
+	m := fenceOpenRE().FindStringSubmatchIndex(line)
 	if m == nil {
 		return markdownFence{}, false
 	}
@@ -122,7 +122,7 @@ func parseFenceOpen(line string) (markdownFence, bool) {
 	if f.char == '`' && strings.Contains(info, "`") {
 		return markdownFence{}, false // a code span, not a fence
 	}
-	f.info = fenceInfoRE.FindString(strings.TrimSpace(info))
+	f.info = fenceInfoRE().FindString(strings.TrimSpace(info))
 	// GitHub gives a suggestion block a button that commits its content.
 	if strings.HasPrefix(strings.ToLower(f.info), "suggestion") {
 		f.info = ""
@@ -150,7 +150,7 @@ func (f markdownFence) content(rest []string) ([]string, int) {
 
 func renderFence(info, code string, hasLines bool) string {
 	length := 3
-	for _, run := range backticksRE.FindAllString(code, -1) {
+	for _, run := range backticksRE().FindAllString(code, -1) {
 		length = max(length, len(run)+1)
 	}
 	fence := strings.Repeat("`", length)
@@ -187,13 +187,13 @@ func sanitizeReviewText(text string) string {
 	return strings.Join(lines, "\n")
 }
 
-var tableDelimiterRE = regexp.MustCompile(`^[ \t>]*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)*[|:\- \t]*-[|:\- \t]*$`)
+var tableDelimiterRE = lazyRegexp(`^[ \t>]*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)*[|:\- \t]*-[|:\- \t]*$`)
 
 // isTableDelimiterRow is deliberately loose. A thematic break matches too, which
 // only costs a code span holding a pipe its formatting.
 func isTableDelimiterRow(line string) bool {
-	return tableDelimiterRE.MatchString(line) ||
-		strings.Contains(line, "&") && tableDelimiterRE.MatchString(html.UnescapeString(line))
+	return tableDelimiterRE().MatchString(line) ||
+		strings.Contains(line, "&") && tableDelimiterRE().MatchString(html.UnescapeString(line))
 }
 
 // spanScanner finds code spans that open and close on one line. Offsets passed
@@ -337,14 +337,14 @@ func removeHTMLComments(text string, isText bool) string {
 }
 
 var (
-	entityRE = regexp.MustCompile(`^&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{0,31});`)
+	entityRE = lazyRegexp(`^&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{0,31});`)
 	// entityJoinRE is an ampersand that is plain text now but could start an
 	// entity once the one right after it is decoded.
-	entityJoinRE = regexp.MustCompile(`^&#?[0-9A-Za-z]{0,40}&`)
+	entityJoinRE = lazyRegexp(`^&#?[0-9A-Za-z]{0,40}&`)
 )
 
 func entityAt(s string, i int) string {
-	return entityRE.FindString(s[i:min(len(s), i+40)])
+	return entityRE().FindString(s[i:min(len(s), i+40)])
 }
 
 // hiddenEntity returns the character decodeHiddenEntities writes for entity, or
@@ -382,7 +382,7 @@ func decodeHiddenEntities(text string, mayHoldTable bool) string {
 			continue
 		}
 		b.WriteByte('&')
-		if join := entityJoinRE.FindString(text[i:min(len(text), i+44)]); join != "" &&
+		if join := entityJoinRE().FindString(text[i:min(len(text), i+44)]); join != "" &&
 			hiddenEntity(entityAt(text, i+len(join)-1)) != "" {
 			b.WriteString("amp;")
 		}
@@ -391,7 +391,7 @@ func decodeHiddenEntities(text string, mayHoldTable bool) string {
 	return b.String()
 }
 
-var autolinkRE = regexp.MustCompile(`^<((?:(?i:https?|ftp)://|(?i:mailto):)[A-Za-z0-9._~:/?#@!$&'()*+,;=%\[\]\-]+|[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+)>`)
+var autolinkRE = lazyRegexp(`^<((?:(?i:https?|ftp)://|(?i:mailto):)[A-Za-z0-9._~:/?#@!$&'()*+,;=%\[\]\-]+|[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+)>`)
 
 // unwrapAutolinks turns <https://example.com> into a bare link, which GitHub
 // also links, so that every remaining "<" can be escaped.
@@ -408,7 +408,7 @@ func unwrapAutolinks(text string, mayHoldTable bool) string {
 			continue
 		}
 		if text[i] == '<' {
-			if m := autolinkRE.FindStringSubmatch(text[i:]); m != nil {
+			if m := autolinkRE().FindStringSubmatch(text[i:]); m != nil {
 				if i > 0 && isASCIIAlnum(text[i-1]) {
 					b.WriteByte(' ')
 				}
@@ -428,13 +428,13 @@ func unwrapAutolinks(text string, mayHoldTable bool) string {
 }
 
 var (
-	bareURLRE = regexp.MustCompile(`^(?:(?i:https?|ftp)://|(?i:www)\.)[A-Za-z0-9]`)
+	bareURLRE = lazyRegexp(`^(?:(?i:https?|ftp)://|(?i:www)\.)[A-Za-z0-9]`)
 	// linkedURLRE is a URL GitHub is sure to link, and so not search for
 	// references.
-	linkedURLRE   = regexp.MustCompile(`^(?:(?i:https?|ftp)://|(?i:www)\.)[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*(?::[0-9]+)?[/?#]`)
-	mentionRE     = regexp.MustCompile(`^@[A-Za-z0-9][A-Za-z0-9\-]*(?:/[A-Za-z0-9_\-]+)?`)
-	issueNumberRE = regexp.MustCompile(`^#[0-9]+`)
-	ghIssueRE     = regexp.MustCompile(`^(?i:gh)-[0-9]+`)
+	linkedURLRE   = lazyRegexp(`^(?:(?i:https?|ftp)://|(?i:www)\.)[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*(?::[0-9]+)?[/?#]`)
+	mentionRE     = lazyRegexp(`^@[A-Za-z0-9][A-Za-z0-9\-]*(?:/[A-Za-z0-9_\-]+)?`)
+	issueNumberRE = lazyRegexp(`^#[0-9]+`)
+	ghIssueRE     = lazyRegexp(`^(?i:gh)-[0-9]+`)
 )
 
 // lineNeutralizer rewrites one line outside fences. It decides on what has
@@ -473,7 +473,7 @@ func (n *lineNeutralizer) step(i int, spans *spanScanner) int {
 		// search, which reads the rendered text. Drop the backslash and look at
 		// the character itself.
 		next := rest[1]
-		if next == '@' || next == '<' || next == '#' && issueNumberRE.MatchString(rest[1:]) {
+		if next == '@' || next == '<' || next == '#' && issueNumberRE().MatchString(rest[1:]) {
 			return i + 1
 		}
 		n.write(rest[:2])
@@ -519,24 +519,24 @@ func (n *lineNeutralizer) step(i int, spans *spanScanner) int {
 		return i + len(entity)
 
 	case c == '@':
-		if name := mentionRE.FindString(rest); name != "" && !n.endsLikeEmailUser() {
+		if name := mentionRE().FindString(rest); name != "" && !n.endsLikeEmailUser() {
 			n.writeCode(name)
 			return i + len(name)
 		}
 
 	case c == '#':
-		if startsReference(issueNumberRE, rest) {
-			ref := issueNumberRE.FindString(rest)
+		if startsReference(issueNumberRE(), rest) {
+			ref := issueNumberRE().FindString(rest)
 			n.writeCode(n.takeRepositoryName() + ref)
 			return i + len(ref)
 		}
 
 	case !isASCIILetter(n.last()):
-		if bareURLRE.MatchString(rest) {
+		if bareURLRE().MatchString(rest) {
 			return i + n.writeURL(rest)
 		}
-		if startsReference(ghIssueRE, rest) && !isASCIIAlnum(n.last()) {
-			ref := ghIssueRE.FindString(rest)
+		if startsReference(ghIssueRE(), rest) && !isASCIIAlnum(n.last()) {
+			ref := ghIssueRE().FindString(rest)
 			n.writeCode(ref)
 			return i + len(ref)
 		}
@@ -598,7 +598,7 @@ func (n *lineNeutralizer) takeRepositoryName() string {
 // letter after the number continues the word, unless it is the first of a link.
 func startsReference(ref *regexp.Regexp, s string) bool {
 	end := len(ref.FindString(s))
-	return end > 0 && (end == len(s) || !isASCIIAlnum(s[end]) || bareURLRE.MatchString(s[end:]))
+	return end > 0 && (end == len(s) || !isASCIIAlnum(s[end]) || bareURLRE().MatchString(s[end:]))
 }
 
 // writeURL copies the bare URL at the start of rest and returns its length. It
@@ -606,7 +606,7 @@ func startsReference(ref *regexp.Regexp, s string) bool {
 // percent-encoding, which means the same in a URL. Where the URL stops short of
 // a space, one is added so every parser stops there too.
 func (n *lineNeutralizer) writeURL(rest string) int {
-	linked := linkedURLRE.MatchString(rest) && n.brackets == 0
+	linked := linkedURLRE().MatchString(rest) && n.brackets == 0
 	if rest[0] == 'w' || rest[0] == 'W' {
 		// A link with no scheme needs one of these before it.
 		linked = linked && strings.IndexByte("\n \t(*_~", n.last()) >= 0
@@ -620,8 +620,8 @@ func (n *lineNeutralizer) writeURL(rest string) int {
 		case c == '<' || c == '`' || strings.HasPrefix(rest[i:], "\\`") || strings.HasPrefix(rest[i:], "!["):
 			n.write(" ")
 			return i
-		case c == '#' && !(linked && (afterWord || n.last() == '/')) && startsReference(issueNumberRE, rest[i:]),
-			!linked && !afterWord && startsReference(ghIssueRE, rest[i:]):
+		case c == '#' && !(linked && (afterWord || n.last() == '/')) && startsReference(issueNumberRE(), rest[i:]),
+			!linked && !afterWord && startsReference(ghIssueRE(), rest[i:]):
 			n.write(" ")
 			return i
 		case strings.HasPrefix(rest[i:], `\\`), strings.HasPrefix(rest[i:], `\&`):

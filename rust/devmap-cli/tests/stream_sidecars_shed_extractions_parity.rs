@@ -2,7 +2,7 @@
 //! active `PayloadStagingDb` + `InterningResolutionChunkSink` staged pipeline.
 //!
 //! Verifies:
-//! 1. `CURRENT_SCHEMA_VERSION == 47` and `MIN_READER_SCHEMA_VERSION == 30` are preserved.
+//! 1. `CURRENT_SCHEMA_VERSION == 48` and `MIN_READER_SCHEMA_VERSION == 30` are preserved.
 //! 2. `PayloadStagingDb`, `Extraction::into_index_projection`,
 //!    `Extraction::into_liveness_projection`,
 //!    `InterningResolutionChunkSink::with_sidecar(Stage2SidecarWriter::new(true))`,
@@ -132,6 +132,9 @@ fn run_cli_json(db: &Path, args: &[&str]) -> serde_json::Value {
     let out = Command::new(devmap_bin())
         .args(["--db", db.to_str().unwrap(), "--json"])
         .args(args)
+        // The answers are compared whole, `fresh` included, and the default
+        // 30 ms walk is cancelled on a busy host in one of the two runs.
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "60000")
         .output()
         .expect("run devmap cli");
     assert!(
@@ -181,7 +184,7 @@ fn query_table_counts(db: &Path) -> BTreeMap<&'static str, i64> {
         "payload_nodes",
         "edge_rows",
         "unresolved_rows",
-        "generation_scoped_attribution_buckets",
+        "attribution_chunks",
         "generation_summary_snapshots",
     ] {
         let count: i64 = conn
@@ -206,22 +209,22 @@ fn query_deps_blobs(db: &Path) -> Vec<(String, Vec<u8>)> {
     rows.collect::<Result<_, _>>().expect("read deps")
 }
 
-fn query_scoped_attribution_rows(db: &Path) -> Vec<(String, String, String, String, i64)> {
+fn query_scoped_attribution_rows(db: &Path) -> Vec<(i64, String, String, i64, Vec<u8>)> {
     let conn = Connection::open(db).expect("open sqlite db for attribution check");
     let mut stmt = conn
         .prepare(
-            "SELECT scope_kind, scope_id, callee_name, sites_json, overflow_count
-             FROM generation_scoped_attribution_buckets
-             ORDER BY scope_kind, scope_id, callee_name",
+            "SELECT scope_kind, scope_id, first_callee, bucket_count, buckets
+             FROM attribution_chunks
+             ORDER BY scope_kind, scope_id, first_callee",
         )
         .expect("prepare attribution query");
     stmt.query_map([], |r| {
         Ok((
-            r.get::<_, String>(0)?,
+            r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, Vec<u8>>(4)?,
         ))
     })
     .expect("query attribution rows")
@@ -246,7 +249,7 @@ fn query_summary_snapshot_blobs(db: &Path) -> Vec<(i64, Vec<u8>)> {
 
 #[test]
 fn streaming_sidecars_and_staged_pipeline_match_in_memory_and_leave_no_orphans() {
-    assert_eq!(devmap_store::CURRENT_SCHEMA_VERSION, 47);
+    assert_eq!(devmap_store::CURRENT_SCHEMA_VERSION, 48);
     assert_eq!(devmap_store::MIN_READER_SCHEMA_VERSION, 30);
 
     let dir = TestTempDir::new("stream_sidecars_parity");
@@ -540,7 +543,7 @@ fn streaming_sidecars_and_staged_pipeline_match_in_memory_and_leave_no_orphans()
     assert_eq!(
         query_scoped_attribution_rows(&mem_db),
         query_scoped_attribution_rows(&stream_db),
-        "generation_scoped_attribution_buckets must match byte-for-byte"
+        "attribution_chunks must match byte-for-byte"
     );
     assert_eq!(
         query_summary_snapshot_blobs(&mem_db),
@@ -632,7 +635,7 @@ fn streaming_sidecars_and_staged_pipeline_match_in_memory_and_leave_no_orphans()
     assert_eq!(
         query_scoped_attribution_rows(&mem_db),
         query_scoped_attribution_rows(&cli_db),
-        "CLI build generation_scoped_attribution_buckets must match in-memory baseline"
+        "CLI build attribution_chunks must match in-memory baseline"
     );
 
     // Verify delta_resolution_meta and delta_file_state, with its dependencies, were populated.

@@ -27,10 +27,7 @@ func gitIn(t *testing.T, dir string, args ...string) {
 
 func newVerifyRepo(t *testing.T) verifyRepo {
 	t.Helper()
-	base, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	base := longTempDir(t)
 	r := verifyRepo{main: filepath.Join(base, "repo"), linked: filepath.Join(base, "linked")}
 	r.pool = filepath.Join(r.main, ".git", "gitpulse", "verify-scratch")
 	r.checkout = filepath.Join(r.pool, "worktree")
@@ -125,9 +122,12 @@ func TestAVerifyCheckoutMayBeMadeWhereItBelongs(t *testing.T) {
 		for _, path := range []string{
 			strings.Replace(r.checkout, "verify-scratch", "VERIFY-SCRATCH", 1),
 			strings.Replace(r.checkout, "gitpulse", "GitPulse", 1),
-			strings.Replace(r.checkout, ".git/", ".GIT/", 1),
+			filepath.Join(r.main, ".GIT", "gitpulse", "verify-scratch", "worktree"),
 			filepath.Join(r.pool, "WORKTREE"),
 		} {
+			if path == r.checkout {
+				t.Fatalf("%s is the checkout as it is spelled", path)
+			}
 			if d, _ := judgeHost(root, r.add(path), hostTask()); d.Rule != RuleRestrictedPath {
 				t.Errorf("%s: %+v", path, d)
 			}

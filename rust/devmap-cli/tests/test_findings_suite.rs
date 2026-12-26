@@ -317,6 +317,7 @@ fn b3_measure_one_file_edit(n: usize) -> B3WriteSet {
                     repo_root: None,
                     discovery_refusals: None,
                     over_limit: None,
+                    unindexed_manifests: None,
                     package_manifests: None,
                     architecture: Some(devmap_store::derive_generation_architecture(
                         0,
@@ -374,9 +375,10 @@ fn b3_measure_one_file_edit(n: usize) -> B3WriteSet {
 /// - the payload-keyed relations (`file_payloads` since v17, and since v28
 ///   `payload_nodes`, `payload_literals` and the `nodes_fts` entries) gain one
 ///   payload's rows;
-/// - `generation_dead_symbols` and `generation_coverage_gaps` are still
-///   written per generation, in full. They are whole-graph results rather than
-///   derivations of one file; the fixture has one dead symbol and no gaps, so
+/// - `generation_coverage_gaps` is still written per generation, in full, and
+///   so is the dead list whenever a verdict in it changed (v48 shares it
+///   otherwise). They are whole-graph results rather than derivations of one
+///   file; the fixture has one dead symbol and no gaps, so
 ///   they cost a row here, and the number is pinned so that changing it is a
 ///   decision.
 ///

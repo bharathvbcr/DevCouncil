@@ -536,7 +536,9 @@ exec %q "$@"
 }
 
 func TestSeedCheckoutFromBaseSnapshotExecutesIncrementalDeltaBuild(t *testing.T) {
-	realDevMap := testsupport.Devmap(t)
+	// Beside the checkouts, as an installed one can be: on Windows the build
+	// output may be on another drive than the temp directory.
+	realDevMap := testsupport.StableCopy(t, testsupport.Devmap(t))
 	ctx := context.Background()
 
 	// Build a base checkout with `devmap build` (which writes SQLite delta

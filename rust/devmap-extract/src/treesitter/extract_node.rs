@@ -1238,14 +1238,22 @@ pub(super) fn extract_node(
                     // edge and showed up as unwired / dead.
                     if callee == "require" || callee == "import" {
                         if let Some(args) = node.child_by_field_name("arguments") {
-                            if let Some(arg) = args.named_child(0) {
+                            let mut cursor = args.walk();
+                            // `import(/* why */ "./a")`: a comment is a child too.
+                            let arg = args
+                                .named_children(&mut cursor)
+                                .find(|child| child.kind() != "comment");
+                            if let Some(arg) = arg {
                                 let raw = get_node_text(arg, source);
                                 if !raw.contains("${") {
-                                    let mod_spec = raw
-                                        .trim_matches('"')
-                                        .trim_matches('\'')
-                                        .trim_matches('`')
-                                        .to_string();
+                                    // `"a" + b + "c"` starts and ends with a quote
+                                    // and is no string.
+                                    let string = matches!(arg.kind(), "string" | "template_string");
+                                    let mod_spec = if string {
+                                        raw.trim_matches(['"', '\'', '`']).to_string()
+                                    } else {
+                                        raw
+                                    };
                                     if !mod_spec.is_empty() {
                                         let (alias, imported_names, local_names) =
                                             if callee == "require" {

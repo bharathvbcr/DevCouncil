@@ -48,13 +48,14 @@ func MergeTreeCheck(
 		"--merge-base=" + baseSHA,
 		headA, headB,
 	}
-	cmd := exec.CommandContext(ctx, "git", hardened...)
-	proc.ConfigureGroup(cmd)
-	cmd.WaitDelay = mergeTreeWaitDelay
-	cmd.Dir = repoDir
-	if len(env) > 0 {
-		cmd.Env = env
+	if len(env) == 0 {
+		env = nil
 	}
+	cmd, err := proc.CommandOutside(ctx, "git", repoDir, env, hardened...)
+	if err != nil {
+		return false, nil, fmt.Errorf("git merge-tree failed: %w", err)
+	}
+	cmd.WaitDelay = mergeTreeWaitDelay
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

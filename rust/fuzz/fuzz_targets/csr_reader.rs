@@ -63,7 +63,10 @@ fn exercise_reader(reader: &CsrGraphReader) {
     for idx in 0..scan_limit {
         let record = *reader.node(idx as u32).expect("in range");
         for (hash, found) in [
-            (record.name_hash, reader.nodes_by_name_hash(record.name_hash)),
+            (
+                record.name_hash,
+                reader.nodes_by_name_hash(record.name_hash),
+            ),
             (
                 record.file_path_hash,
                 reader.nodes_by_file_path_hash(record.file_path_hash),

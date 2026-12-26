@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -128,12 +127,12 @@ type ProgressMarker struct {
 }
 
 var (
-	progressMarkerRE = regexp.MustCompile(`^<!-- devcouncil:pr-gate-progress v1 state=(working|incomplete|superseded) head=([0-9a-f]{40}) run=(0|[1-9][0-9]{0,19}) -->$`)
-	resultMarkerRE   = regexp.MustCompile(`^<!-- devcouncil:pr-gate-result v1 head=([0-9a-f]{40}) run=(0|[1-9][0-9]{0,19}) -->$`)
-	ownMarkerLineRE  = regexp.MustCompile(`^<!-- devcouncil:[a-z][a-z-]* -->$`)
-	progressRunIDRE  = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
+	progressMarkerRE = lazyRegexp(`^<!-- devcouncil:pr-gate-progress v1 state=(working|incomplete|superseded) head=([0-9a-f]{40}) run=(0|[1-9][0-9]{0,19}) -->$`)
+	resultMarkerRE   = lazyRegexp(`^<!-- devcouncil:pr-gate-result v1 head=([0-9a-f]{40}) run=(0|[1-9][0-9]{0,19}) -->$`)
+	ownMarkerLineRE  = lazyRegexp(`^<!-- devcouncil:[a-z][a-z-]* -->$`)
+	progressRunIDRE  = lazyRegexp(`^[1-9][0-9]{0,19}$`)
 	// The run URL lands in a Markdown link, so its alphabet is closed.
-	progressRunURLRE = regexp.MustCompile(`^https?://[A-Za-z0-9.\-]+(?::[0-9]{1,5})?/[A-Za-z0-9._\-]+/[A-Za-z0-9._\-]+/actions/runs/[1-9][0-9]{0,19}$`)
+	progressRunURLRE = lazyRegexp(`^https?://[A-Za-z0-9.\-]+(?::[0-9]{1,5})?/[A-Za-z0-9._\-]+/[A-Za-z0-9._\-]+/actions/runs/[1-9][0-9]{0,19}$`)
 )
 
 func progressStageLabel(s ProgressStage) string {
@@ -207,11 +206,11 @@ func (s ProgressState) validate() error {
 	if err := s.Agent.Validate(); err != nil {
 		return err
 	}
-	if s.RunID != "" && s.RunID != progressNoRunID && !progressRunIDRE.MatchString(s.RunID) {
+	if s.RunID != "" && s.RunID != progressNoRunID && !progressRunIDRE().MatchString(s.RunID) {
 		return errors.New("progress: invalid run ID")
 	}
 	if s.RunURL != "" {
-		if !progressRunURLRE.MatchString(s.RunURL) {
+		if !progressRunURLRE().MatchString(s.RunURL) {
 			return errors.New("progress: invalid run URL")
 		}
 		if _, err := validateHTTPSOrLoopbackURL(s.RunURL, "run URL"); err != nil {
@@ -369,11 +368,11 @@ func progressFootnote(s ProgressState, noun string) string {
 // The caller must already know our bot wrote the comment.
 func ParseProgressMarker(body string) (ProgressMarker, bool) {
 	first, rest, ok := strings.Cut(body, "\n")
-	if !ok || !ownMarkerLineRE.MatchString(strings.TrimSuffix(first, "\r")) {
+	if !ok || !ownMarkerLineRE().MatchString(strings.TrimSuffix(first, "\r")) {
 		return ProgressMarker{}, false
 	}
 	second, _, _ := strings.Cut(rest, "\n")
-	m := progressMarkerRE.FindStringSubmatch(strings.TrimSuffix(second, "\r"))
+	m := progressMarkerRE().FindStringSubmatch(strings.TrimSuffix(second, "\r"))
 	if m == nil {
 		return ProgressMarker{}, false
 	}
@@ -394,7 +393,7 @@ func AppendResultMarker(report, headSHA, runID string) string {
 		runID = progressNoRunID
 	}
 	line := fmt.Sprintf("<!-- devcouncil:pr-gate-result v1 head=%s run=%s -->", headSHA, runID)
-	if !resultMarkerRE.MatchString(line) {
+	if !resultMarkerRE().MatchString(line) {
 		return report
 	}
 	return strings.TrimRight(report, "\n") + "\n\n" + line + "\n"
@@ -405,7 +404,7 @@ func AppendResultMarker(report, headSHA, runID string) string {
 // the comment.
 func ParseResultMarker(body string) (ResultMarker, bool) {
 	body = strings.TrimSpace(body)
-	m := resultMarkerRE.FindStringSubmatch(body[strings.LastIndexByte(body, '\n')+1:])
+	m := resultMarkerRE().FindStringSubmatch(body[strings.LastIndexByte(body, '\n')+1:])
 	if m == nil {
 		return ResultMarker{}, false
 	}
@@ -428,7 +427,7 @@ func BuildRunURL(serverURL, repository, runID string) string {
 		return ""
 	}
 	runURL := base + "/" + owner + "/" + repo + "/actions/runs/" + runID
-	if !progressRunURLRE.MatchString(runURL) {
+	if !progressRunURLRE().MatchString(runURL) {
 		return ""
 	}
 	return runURL

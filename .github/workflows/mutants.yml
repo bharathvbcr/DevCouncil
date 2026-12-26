@@ -5,35 +5,55 @@ name: mutation testing
 #
 #   pull request: only mutants in the lines the PR changed (--in-diff), bounded
 #                 by the job timeout. A timeout is a failure, never a pass.
-#   weekly:       the full run, one shard per crate, each compared with its own
-#                 committed baseline rust/mutants-baseline/<crate>.txt, the list
-#                 of mutants that crate's suite is known to miss. A missed
-#                 mutant that is not in the baseline fails the shard (a
-#                 regression); a baseline entry that is now caught is reported
-#                 so the baseline can shrink. The baselines are not empty yet,
-#                 so a shard blocks only on regressions above its baseline.
+#   weekly:       slices of each crate, in rotation. The whole of devmap-resolve
+#                 (about 11,000 mutants) or devmap-analyze (4,100) would take
+#                 days, so rust/mutants-baseline/slices.json cuts each crate into
+#                 slices and says how many run a week: devmap-resolve comes round
+#                 in 52 weeks, devmap-analyze in 48, dc-glob is complete every
+#                 week. A regression is therefore found when its slice's turn
+#                 comes, not the week it lands.
+#
+# A slice is judged against rust/mutants-baseline/<crate>.txt, the mutants that
+# crate's suite is known to miss: a missed mutant that is not in it fails the
+# shard, and an entry that is now caught is reported so the list can shrink. A
+# slice that slices.json does not list as `recorded` has no baseline yet. It
+# must still run to the end, but its misses are only listed, under a warning
+# that says NOT JUDGED: green there does not mean "no regression". To record it,
+# download its mutants-out artifact, check out the commit of that run, and commit
+# what this writes:
+#   cargo mutants -d rust -p <crate> --list --no-shuffle > all.txt
+#   node scripts/mutation-slices.mjs record --crate <crate> --slice <n> --list all.txt --results <artifact>
 #
 # Sharding rules:
-#   * A shard is a whole crate, never a slice of one. cargo-mutants' --shard and
-#     per-file selection split a crate's tests from the sources they read with
-#     include_str!, so a slice can pass for the wrong reason.
+#   * scripts/mutation-slices.mjs assigns the mutants to slices, by name and not
+#     by position, and says why. Changing `slices` moves them all: empty
+#     `recorded` and the baseline in the same change.
+#   * A slice only selects mutants. The checkout and the test suite are complete,
+#     so tests that include_str! other files still see them.
 #   * Runs are --in-place on the runner's checkout. cargo-mutants otherwise
 #     copies only rust/, and tests that read the rest of the repository (for
 #     example devmap-analyze's real_corpus_accuracy reading tools/accuracy/...)
 #     fail in the unmutated baseline, which ends the run with exit 4 before a
 #     single mutant is tested. Exit 4 is not tolerated below.
+#   * Every process of a shard may map at most 8 GiB (ulimit -v). A mutant that
+#     turns a parser loop into an endless push fills the runner's 16 GB within
+#     seconds, long before --timeout, and the runner dies with it (run
+#     50612841767); 13 dc-glob mutants grow like that. Under the limit the
+#     allocation fails, the test process aborts, and the mutant is caught. The
+#     unmutated suites and their builds peak below 4 GiB.
+#   * --timeout also bounds the unmutated suite, so it is set per crate from that
+#     suite's time on ubuntu-latest, about three times the slowest run seen: a
+#     hung mutant still ends, a slow runner is not one. Measured in rust.yml runs
+#     51904101517 and 51937365924: devmap-resolve 83 to 145 s, devmap-analyze 41
+#     to 54 s; dc-glob takes under 1 s.
 #   * At most 4 shards run at once (max-parallel), each on its own runner.
 #   * A shard that does not finish (the step bound below, the job bound, a
 #     cancelled runner) is "not run" and FAILS: the `weekly` job below fails
 #     unless every shard concluded `success`. Neither a timeout nor a skipped
 #     shard can read as a pass.
-#   * A shard whose baseline is not committed fails with the instruction to
-#     commit it, and uploads mutants.out so the missed list can be taken from
-#     the artifact. To generate one locally instead:
-#       cargo mutants -d rust -p <crate> --timeout 60 --no-shuffle
-#       cat rust/mutants.out/missed.txt rust/mutants.out/timeout.txt | sort -u > rust/mutants-baseline/<crate>.txt
 #
-# Adding a crate is one matrix entry plus its baseline file.
+# Adding a crate is one entry in slices.json. Size a slice to finish well within
+# the step bound: a missed mutant costs a build and the whole suite.
 
 on:
   pull_request:
@@ -42,7 +62,17 @@ on:
       - "rust/devmap-analyze/**"
   schedule:
     - cron: "41 4 * * 0"
+  # By hand: one slice, or this week's slices if left empty.
   workflow_dispatch:
+    inputs:
+      crate:
+        description: "Crate, as in rust/mutants-baseline/slices.json"
+        required: false
+        type: string
+      slice:
+        description: "Slice number, from 0 (needs crate)"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -79,9 +109,28 @@ jobs:
           fi
           cargo mutants -p devmap-resolve -p devmap-analyze --in-diff "$RUNNER_TEMP/pr.diff" --timeout 60 --in-place
 
-  shard:
-    name: full run, ${{ matrix.crate }}
+  plan:
+    name: choose the slices
     if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - id: plan
+        env:
+          CRATE: ${{ inputs.crate }}
+          SLICE: ${{ inputs.slice }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "$CRATE$SLICE" ]]; then args=(--crate "$CRATE" --slice "$SLICE"); fi
+          node scripts/mutation-slices.mjs plan "${args[@]}"
+
+  shard:
+    name: ${{ matrix.crate }}, slice ${{ matrix.slice }} of ${{ matrix.slices }}
+    needs: plan
     # The missed-mutant artifact is the only thing this job writes, and it needs
     # no token scope: upload-artifact authenticates with the
     # runner's own token, not GITHUB_TOKEN scopes: pr-gate-post's analysis job
@@ -93,11 +142,7 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 4
-      matrix:
-        crate:
-          - devmap-resolve
-          - devmap-analyze
-          - dc-glob
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-rust
@@ -108,7 +153,7 @@ jobs:
           shared-key: mutants-${{ matrix.crate }}
       - name: Install cargo-mutants
         run: cargo install cargo-mutants --version 27.1.0 --locked
-      - name: Run every mutant in the crate
+      - name: Run every mutant in the slice
         id: mutate
         # Bound the step below the job bound so the steps after it still run and
         # say "not run", instead of the runner being cancelled in silence. Exit
@@ -119,39 +164,28 @@ jobs:
         working-directory: rust
         env:
           CRATE: ${{ matrix.crate }}
-        run: cargo mutants -p "$CRATE" --timeout 60 --no-shuffle --in-place || { c=$?; test $c -eq 2 -o $c -eq 3; }
+          SLICE: ${{ matrix.slice }}
+          TEST_TIMEOUT: ${{ matrix.timeout }}
+        run: |
+          set -euo pipefail
+          cargo mutants -p "$CRATE" --list --no-shuffle > "$RUNNER_TEMP/all.txt"
+          node ../scripts/mutation-slices.mjs select --crate "$CRATE" --slice "$SLICE" --list "$RUNNER_TEMP/all.txt" --out "$RUNNER_TEMP/args.txt"
+          mapfile -t only < "$RUNNER_TEMP/args.txt"
+          # After node, which reserves more address space than this allows.
+          ulimit -v 8388608
+          cargo mutants -p "$CRATE" "${only[@]}" --timeout "$TEST_TIMEOUT" --no-shuffle --in-place || { c=$?; test $c -eq 2 -o $c -eq 3; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ always() }}
         with:
-          name: mutants-out-${{ matrix.crate }}
+          name: mutants-out-${{ matrix.crate }}-${{ matrix.slice }}
           path: rust/mutants.out
           if-no-files-found: ignore
       - name: Compare the missed mutants with the baseline
         id: compare
-        working-directory: rust
         env:
           CRATE: ${{ matrix.crate }}
-        run: |
-          set -euo pipefail
-          baseline="mutants-baseline/${CRATE}.txt"
-          test -f mutants.out/missed.txt || { echo "::error::cargo-mutants wrote no missed.txt; the run did not complete"; exit 1; }
-          if [ ! -f "$baseline" ]; then
-            echo "::error::rust/$baseline is not committed. Download the mutants-out-${CRATE} artifact and commit missed.txt plus timeout.txt (sorted, unique) as rust/$baseline."
-            exit 1
-          fi
-          cat mutants.out/missed.txt mutants.out/timeout.txt | sort -u > "$RUNNER_TEMP/now.txt"
-          sort -u "$baseline" > "$RUNNER_TEMP/base.txt"
-          regress="$(comm -13 "$RUNNER_TEMP/base.txt" "$RUNNER_TEMP/now.txt")"
-          caught="$(comm -23 "$RUNNER_TEMP/base.txt" "$RUNNER_TEMP/now.txt")"
-          if [ -n "$caught" ]; then
-            echo "::notice::mutants in the baseline that are now caught (remove them from the baseline):"
-            echo "$caught"
-          fi
-          if [ -n "$regress" ]; then
-            echo "::error::missed mutants not in the baseline:"
-            echo "$regress"
-            exit 1
-          fi
+          SLICE: ${{ matrix.slice }}
+        run: node scripts/mutation-slices.mjs compare --crate "$CRATE" --slice "$SLICE" --list "$RUNNER_TEMP/all.txt" --results rust/mutants.out
       - name: Say so when the shard did not finish
         if: ${{ always() && steps.compare.outcome != 'success' && steps.mutate.outcome != 'success' }}
         env:
@@ -160,7 +194,7 @@ jobs:
         run: echo "::error::NOT RUN. The ${CRATE} shard did not complete its mutants (step outcome ${MUTATE_OUTCOME}); that is a failure, not a pass."
 
   weekly:
-    name: full run against the baselines
+    name: every slice of the week ran
     if: ${{ always() && github.event_name != 'pull_request' }}
     needs: shard
     runs-on: ubuntu-latest

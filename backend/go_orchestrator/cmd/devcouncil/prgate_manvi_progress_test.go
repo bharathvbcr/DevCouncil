@@ -179,6 +179,17 @@ func TestPullRequestTextFromEvent(t *testing.T) {
 	}
 }
 
+// resolvedPath is path without symbolic links, as the action passes it on. The
+// temporary directory is behind one on macOS.
+func resolvedPath(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
 // TestPRGateActionTellsManviAboutThePullRequest checks the arguments Manvi really
 // gets, one per line, with text that a shell would act on.
 func TestPRGateActionTellsManviAboutThePullRequest(t *testing.T) {
@@ -200,7 +211,7 @@ func TestPRGateActionTellsManviAboutThePullRequest(t *testing.T) {
 		t.Fatalf("exit = %d", code)
 	}
 	want := strings.Join([]string{
-		"review", "--checkout", run.repo, "--base", run.base, "--head", run.head, "--json", "--refresh-devmap-index",
+		"review", "--checkout", resolvedPath(t, run.repo), "--base", run.base, "--head", run.head, "--json", "--refresh-devmap-index",
 		"--timeout", "19m30s", "--repo", "o/r", "--pr", "7", "--title", title, "--description", "--json=false", "progress=unset", "",
 	}, "\n")
 	if got := mustReadFile(t, args); got != want {
@@ -313,7 +324,7 @@ func TestPRGateActionWorksWithAnOlderManvi(t *testing.T) {
 				t.Fatalf("exit = %d, want %d", code, prgate.ExitPass)
 			}
 			want := strings.Join([]string{
-				"review", "--checkout", run.repo, "--base", run.base, "--head", run.head, "--json", "--refresh-devmap-index", "progress=unset", "",
+				"review", "--checkout", resolvedPath(t, run.repo), "--base", run.base, "--head", run.head, "--json", "--refresh-devmap-index", "progress=unset", "",
 			}, "\n")
 			if got := mustReadFile(t, args); got != want {
 				t.Fatalf("manvi got:\n%s\nwant:\n%s", got, want)

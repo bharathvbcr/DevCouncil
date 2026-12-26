@@ -1,6 +1,8 @@
 package gate
 
 import (
+	"cmp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +16,14 @@ import (
 // the limit of 6 separates linear from n^1.5. A single decision of the small
 // command is ~15 ms, where timer and GC granularity is tens of percent, so each
 // sample is a batch of decisions that spans at least minSampleCPU, reported per
-// call, and each size takes the best of three batches.
+// call.
+//
+// CPU time still costs more on a contended core (shared caches, a sibling
+// hyperthread): the same decision took 1.8x as long beside busy neighbours. All
+// samples of one size followed by all of the other let a neighbour that arrived
+// in between pass for super-linear cost (a runner reported 6.1 for linear
+// code). So the sizes are measured in pairs, back to back, each pair gives its
+// own ratio, and the middle one of three is judged.
 const minSampleCPU = 250 * time.Millisecond
 
 func TestNestedArithmeticAndSubstitutionDecideInLinearTime(t *testing.T) {
@@ -44,23 +53,32 @@ func TestNestedArithmeticAndSubstitutionDecideInLinearTime(t *testing.T) {
 		}
 		return (processCPU() - start) / time.Duration(reps)
 	}
-	decide := func(command string) time.Duration {
-		// Size the batch from one decision so a sample spans >= minSampleCPU.
+	// repsFor sizes a batch from one decision so a sample spans >= minSampleCPU.
+	repsFor := func(command string) int {
 		reps := int(minSampleCPU/max(batch(command, 1), time.Microsecond)) + 1
-		reps = min(reps, 500)
-		best := time.Duration(1<<63 - 1)
-		for i := 0; i < 3; i++ {
-			best = min(best, batch(command, reps))
+		return min(reps, 500)
+	}
+	type pair struct {
+		small, large time.Duration
+		ratio        float64
+	}
+	measure := func(small, large string) pair {
+		smallReps, largeReps := repsFor(small), repsFor(large)
+		pairs := make([]pair, 3)
+		for i := range pairs {
+			a, b := batch(small, smallReps), batch(large, largeReps)
+			pairs[i] = pair{a, b, float64(b) / float64(a)}
 		}
-		return best
+		slices.SortFunc(pairs, func(x, y pair) int { return cmp.Compare(x.ratio, y.ratio) })
+		return pairs[1]
 	}
 	for name, shape := range shapes {
 		// Size by bytes: one level of the shape costs len(shape(2))-len(shape(1)).
 		perLevel := len(shape(2)) - len(shape(1))
 		small := shape((32 << 10) / perLevel)
 		large := shape((120 << 10) / perLevel)
-		a, b := decide(small), decide(large)
-		ratio := float64(b) / float64(a)
+		middle := measure(small, large)
+		a, b, ratio := middle.small, middle.large, middle.ratio
 		t.Logf("%s: %d bytes %v, %d bytes %v, ratio %.1f", name, len(small), a, len(large), b, ratio)
 		if ratio > 6 {
 			t.Errorf("%s: deciding %d bytes took %v and %d bytes took %v (ratio %.1f for 3.75x the input); "+
@@ -69,8 +87,10 @@ func TestNestedArithmeticAndSubstitutionDecideInLinearTime(t *testing.T) {
 		// The ratio is what proves linearity; this ceiling (CPU time per
 		// decision) only catches a uniformly slow decision. It sits under the
 		// audited 21 s regression and well over what a shared CI runner takes
-		// (alternating measured 3.8 s there, 1 s per 32 KB).
-		if b > 15*time.Second {
+		// (alternating measured 3.8 s there, 1 s per 32 KB). The race detector
+		// makes the same decision about 4 times as slow (2.1 s against 8.6 s on
+		// one machine; 16.5 s on a shared runner), and the regression with it.
+		if b > raceSlowdown*15*time.Second {
 			t.Errorf("%s: %d bytes took %v of CPU to decide", name, len(large), b)
 		}
 	}

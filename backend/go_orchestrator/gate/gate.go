@@ -11,12 +11,16 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/grants"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
+
+// lineAllowance is the time judging one command line may take, its writes included.
+var lineAllowance = policy.LineAllowance
 
 // Gate decides whether a file operation may proceed.
 type Gate struct {
@@ -55,6 +59,10 @@ type Gate struct {
 	// ledger writes it down here; OnIssue alone left a spent single-use grant
 	// and every revoke to evaporate on restart.
 	OnChange func(grants.Change)
+
+	// now is the clock a command line's allowance is read off. Nil is the real
+	// one.
+	now func() time.Time
 
 	mu sync.Mutex
 	// decided is a ring of the most recent maxRecordedDecisions decisions,
@@ -227,7 +235,7 @@ func (g *Gate) orgPolicySnapshot() (policy.OrgPolicy, uint64) {
 	return own, gen
 }
 
-func (g *Gate) fileGate(root string, allowNeighbors, allowSameDir, hardRules bool, orgPolicy policy.OrgPolicy) policy.FileGate {
+func (g *Gate) fileGate(root string, allowNeighbors, allowSameDir, hardRules bool, orgPolicy policy.OrgPolicy, limit *policy.LineTime) policy.FileGate {
 	return policy.FileGate{
 		Root:                root,
 		Subsystems:          g.Subsystems,
@@ -236,6 +244,7 @@ func (g *Gate) fileGate(root string, allowNeighbors, allowSameDir, hardRules boo
 		HardRules:           hardRules,
 		OrgForbiddenChanges: orgPolicy.Clone().ForbiddenChanges,
 		Matcher:             g.Matcher,
+		Time:                limit,
 	}
 }
 
@@ -292,10 +301,10 @@ func (g *Gate) ReloadPolicy() error {
 // was allowed because enforcement is off still carries the rule that would
 // have fired — which is what makes an advisory run useful rather than blank.
 func (g *Gate) EvaluateWrite(path string, task *dc.Task, op dc.Operation) (policy.Decision, error) {
-	return g.evaluateWriteWithOrgPolicy(path, task, op, g.ActiveOrgPolicy())
+	return g.evaluateWriteWithOrgPolicy(path, task, op, g.ActiveOrgPolicy(), nil)
 }
 
-func (g *Gate) evaluateWriteWithOrgPolicy(path string, task *dc.Task, op dc.Operation, orgPolicy policy.OrgPolicy) (policy.Decision, error) {
+func (g *Gate) evaluateWriteWithOrgPolicy(path string, task *dc.Task, op dc.Operation, orgPolicy policy.OrgPolicy, limit *policy.LineTime) (policy.Decision, error) {
 	mode, modeOrigin, err := flags.EffectiveGateMode(g.Flags, flags.PolicyFileMode)
 	if err != nil {
 		return policy.Decision{}, err
@@ -313,7 +322,7 @@ func (g *Gate) evaluateWriteWithOrgPolicy(path string, task *dc.Task, op dc.Oper
 		return policy.Decision{}, err
 	}
 
-	fg := g.fileGate(g.Root, neighbors, sameDir, hardRules, orgPolicy)
+	fg := g.fileGate(g.Root, neighbors, sameDir, hardRules, orgPolicy, limit)
 	decision := fg.EvaluateFileChange(path, task, op, false)
 	return g.settle(decision, mode, modeOrigin, flags.PolicyFileMode), nil
 }
@@ -333,7 +342,7 @@ func (g *Gate) EvaluateRead(path string, task *dc.Task) (policy.Decision, error)
 	if err != nil {
 		return policy.Decision{}, err
 	}
-	fg := g.fileGate(g.Root, false, false, hardRules, g.ActiveOrgPolicy())
+	fg := g.fileGate(g.Root, false, false, hardRules, g.ActiveOrgPolicy(), nil)
 	return g.settle(fg.EvaluateRead(path, task), mode, modeOrigin, flags.PolicyFileMode), nil
 }
 
@@ -360,10 +369,13 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 		return policy.Decision{}, err
 	}
 
+	// One allowance for the command and for the files it writes, judged below.
+	limit := policy.NewLineTime(g.now, lineAllowance)
 	decision := policy.CommandGate{
 		GlobalAllowedCommands: g.GlobalAllowedCommands,
 		HardRules:             hardRules,
 		Matcher:               g.Matcher,
+		Time:                  limit,
 		// Without the root, argv[0] normalisation cannot tell this tree's
 		// .venv/bin/dev from a foreign one at the same layout, and fails
 		// closed by normalising neither. Passing it restores the repo's own
@@ -422,6 +434,7 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 		RedirectOptions{
 			ScopeBound:     task != nil,
 			OrgPolicyBound: orgPolicy.HasForbiddenChanges(),
+			Time:           limit,
 		},
 		func(target string, op dc.Operation) (policy.Decision, error) {
 			// Through EvaluateWrite, not the bare ladder: a redirect target must be
@@ -429,7 +442,7 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 			// and file-mode posture included, or the two surfaces contradict each
 			// other. It also records the target decision, which is why the
 			// FromTarget branch below does not record it again.
-			return g.evaluateWriteWithOrgPolicy(target, task, op, orgPolicy)
+			return g.evaluateWriteWithOrgPolicy(target, task, op, orgPolicy, limit)
 		},
 		func(siblingRoot, target string, op dc.Operation) (policy.Decision, error) {
 			// Registered sibling `git -C <sibling>` writes face hard rules against
@@ -438,7 +451,7 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 			if err != nil {
 				return policy.Decision{}, err
 			}
-			d := g.evaluateSiblingHardRules(siblingRoot, target, op, hardRules, orgPolicy)
+			d := g.evaluateSiblingHardRules(siblingRoot, target, op, hardRules, orgPolicy, limit)
 			if d.Blocked() && d.Severity == policy.Hard {
 				return g.settle(d, fileMode, fileOrigin, flags.PolicyFileMode), nil
 			}
@@ -575,8 +588,9 @@ func (g *Gate) evaluateSiblingHardRules(
 	op dc.Operation,
 	hardRules bool,
 	orgPolicy policy.OrgPolicy,
+	limit *policy.LineTime,
 ) policy.Decision {
-	d := g.fileGate(siblingRoot, false, false, hardRules, orgPolicy).EvaluateFileChange(target, nil, op, false)
+	d := g.fileGate(siblingRoot, false, false, hardRules, orgPolicy, limit).EvaluateFileChange(target, nil, op, false)
 	if d.Blocked() && d.Severity == policy.Hard {
 		return d
 	}
@@ -685,6 +699,9 @@ type RedirectOptions struct {
 	// OrgPolicyBound reports whether an active enterprise policy defines
 	// forbidden_changes rules that apply even when no task scope is declared.
 	OrgPolicyBound bool
+	// Time is the allowance the command line was judged under. Nil gives its
+	// writes one of their own.
+	Time *policy.LineTime
 }
 
 func EvaluateRedirectsOpsInRoot(command, root, taskID string, scopeBound bool, evalWrite OperationEvaluator, evalSibling SiblingOperationEvaluator) (RedirectRefusal, error) {
@@ -694,6 +711,9 @@ func EvaluateRedirectsOpsInRoot(command, root, taskID string, scopeBound bool, e
 // EvaluateRedirectsOpsInRootWithOptions is EvaluateRedirectsOpsInRoot with
 // explicit task-scope and org-policy binding options.
 func EvaluateRedirectsOpsInRootWithOptions(command, root, taskID string, opts RedirectOptions, evalWrite OperationEvaluator, evalSibling SiblingOperationEvaluator) (RedirectRefusal, error) {
+	if opts.Time == nil {
+		opts.Time = policy.NewLineTime(nil, lineAllowance)
+	}
 	set, err := policy.RedirectWritesInRoot(command, root)
 	targets, opaque := set.Targets, set.Opaque
 	if err != nil {
@@ -758,6 +778,9 @@ func EvaluateRedirectsOpsInRootWithOptions(command, root, taskID string, opts Re
 			if builtFromUnjudgeable(target, set.Unjudgeable) {
 				continue
 			}
+			if opts.Time.Up("the files the command writes") {
+				return false, nil
+			}
 			op := dc.OpWrite
 			if deleted[target] {
 				op = dc.OpDelete
@@ -817,7 +840,12 @@ func EvaluateRedirectsOpsInRootWithOptions(command, root, taskID string, opts Re
 			}
 		}
 	}
-	if chosen, refused := policy.MostImportant(blocked); refused {
+	chosen, refused := policy.MostImportant(blocked)
+	if late, isLate := opts.Time.TimeRefusal(chosen); isLate && !unjudgeableRefusal.Refused {
+		late.Target, late.TaskID = command, taskID
+		return RedirectRefusal{Decision: late, Refused: true}, nil
+	}
+	if refused {
 		hardChosen := chosen.Severity == policy.Hard && !policy.IsUnreadableRule(chosen.Rule)
 		if unjudgeableRefusal.Refused && !hardChosen {
 			return unjudgeableRefusal, nil

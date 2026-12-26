@@ -1152,7 +1152,11 @@ fn declare_snippet(
         declared = format!("{written}#{ordinal}");
         qualified = format!("{}::{declared}", extraction.file_path);
     }
-    let signature: String = text_slice(start, source).chars().take(200).collect();
+    let written_start = text_slice(start, source);
+    let mut signature: String = written_start.chars().take(200).collect();
+    if signature.len() < written_start.len() {
+        signature.push('\u{2026}');
+    }
     extraction.symbols.push(crate::model::ExtractedSymbol {
         name: declared.clone(),
         qualified_name: qualified.clone(),
@@ -1472,6 +1476,7 @@ fn apply_template_scope(inner: &mut Extraction, scopes: &Scopes, at: usize) {
                     element_of,
                     lambda_param_of: None,
                     dom_type: None,
+                    holds: None,
                 }),
         );
 }

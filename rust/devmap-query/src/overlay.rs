@@ -13,6 +13,11 @@ use std::path::{Path, PathBuf};
 
 pub const CAS_TOMBSTONE: &str = "CAS_TOMBSTONE";
 
+/// Start of the marker of a tombstone for a path the lane was refused (a link
+/// the repository does not contain). The rows are masked as for a deletion;
+/// the rest of the marker is the refusal's reason.
+pub const CAS_REFUSED_PREFIX: &str = "CAS_REFUSED: ";
+
 /// Default maximum symbol diagnostics returned per category in [`SemanticConflictsReport`].
 pub const DEFAULT_SEMANTIC_CONFLICTS_LIMIT: usize = 16;
 /// Hard ceiling on symbol diagnostics returned per category in [`SemanticConflictsReport`].
@@ -1493,6 +1498,18 @@ impl WorktreeOverlay {
                 .unwrap_or(false)
     }
 
+    /// The tombstoned paths that were refused, not deleted, with the reason.
+    pub fn refusals(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.modified_files.iter().filter_map(|(path, marker)| {
+            Some((path.to_str()?, marker.strip_prefix(CAS_REFUSED_PREFIX)?))
+        })
+    }
+
+    /// How many tombstoned paths are deletions, leaving out the refused ones.
+    pub fn deleted_count(&self) -> usize {
+        self.tombstoned_files.len() - self.refusals().count()
+    }
+
     /// Query whether a symbol is deleted in this worktree overlay.
     pub fn is_symbol_tombstoned(&self, symbol_id: &str) -> bool {
         self.tombstoned_symbols.contains(symbol_id)
@@ -1505,16 +1522,13 @@ impl WorktreeOverlay {
 
     /// Resolve a file's effective CAS hash, overlaying worktree changes over base storage.
     pub fn resolve_file<'a>(&'a self, path: &Path, base_hash: Option<&'a str>) -> Option<&'a str> {
-        if let Some(overlay_hash) = self.modified_files.get(path) {
-            if overlay_hash == CAS_TOMBSTONE {
-                None
-            } else {
-                Some(overlay_hash.as_str())
-            }
-        } else if self.tombstoned_files.contains(path) {
+        if self.is_file_tombstoned(path) {
             None
         } else {
-            base_hash
+            self.modified_files
+                .get(path)
+                .map(String::as_str)
+                .or(base_hash)
         }
     }
 }

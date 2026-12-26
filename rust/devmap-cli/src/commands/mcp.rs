@@ -57,6 +57,21 @@ pub(crate) struct Args {
     /// tools without this flag.
     #[arg(long)]
     pub(crate) workspace_tools: bool,
+
+    /// How much of an answer to send: `compact` (the default) or `full`.
+    ///
+    /// `compact` is for a model: caller rows carry the line to open, lists stop
+    /// where `budget` really runs out, and a caveat is said once. `full` sends
+    /// what the CLI prints, for a program that decides from the lists.
+    #[arg(long, value_enum, env = "DEVMAP_MCP_ANSWERS", default_value_t = Answers::Compact)]
+    pub(crate) answers: Answers,
+}
+
+/// `--answers`: see [`devmap_serve::StoreSlot::with_full_answers`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Answers {
+    Compact,
+    Full,
 }
 
 /// `--tools`: see [`devmap_serve::mcp::ToolSet`].
@@ -81,6 +96,7 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         print_config,
         tools,
         workspace_tools,
+        answers,
     } = args;
     // Nothing but JSON-RPC frames may reach stdout on this transport.
     // `main` installs the tracing subscriber before this match, and
@@ -151,7 +167,8 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let slot = std::sync::Arc::new(
         devmap_serve::StoreSlot::resolving(cli.db.clone(), cwd, cli.root.clone())
             .with_tool_set((*tools).into())
-            .with_workspace_tools(*workspace_tools),
+            .with_workspace_tools(*workspace_tools)
+            .with_full_answers(*answers == Answers::Full),
     );
     match http {
         Some(address) => {

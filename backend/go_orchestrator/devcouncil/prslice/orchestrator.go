@@ -397,12 +397,12 @@ func countSeedChangedLines(seed devmap.BlastSeed, fileHunks []DiffHunk, fallback
 		newLine := h.NewStart
 		for _, raw := range strings.Split(h.Body, "\n") {
 			switch {
-			case strings.HasPrefix(raw, "+") && !strings.HasPrefix(raw, "+++"):
+			case strings.HasPrefix(raw, "+"):
 				if newLine >= seed.StartLine && newLine <= seed.EndLine {
 					total++
 				}
 				newLine++
-			case strings.HasPrefix(raw, "-") && !strings.HasPrefix(raw, "---"):
+			case strings.HasPrefix(raw, "-"):
 				if newLine >= seed.StartLine && newLine <= seed.EndLine {
 					total++
 				}

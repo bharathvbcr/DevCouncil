@@ -254,14 +254,14 @@ func replayGetDiffCases(golden, repo string, out, errw io.Writer) int {
 // It writes (init, config, commit), so it cannot go through proc.GitCommand,
 // which builds guarded reads against the repository under analysis. The
 // repository to keep out here is the checkout this tool runs from, not the
-// fresh temporary one, so git is resolved once with proc.LookPathOutside
+// fresh temporary one, so git is resolved once with proc.SearchOutside
 // against the working directory: a git the checkout carries on PATH is
-// refused rather than run.
+// never run, nor is anything git starts by name from there.
 // gitOutputLimit bounds what a seeding git command may say.
 const gitOutputLimit = 64 << 10
 
 func seedRepo() (string, error) {
-	git, err := proc.LookPathOutside("git", "")
+	git, err := proc.SearchOutside(context.Background(), "git", os.Getenv("PATH"), "")
 	if err != nil {
 		return "", fmt.Errorf("resolving git: %w", err)
 	}
@@ -272,10 +272,11 @@ func seedRepo() (string, error) {
 	run := func(args ...string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), gitBudget)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, git, args...)
+		cmd := exec.CommandContext(ctx, git.Path, args...)
 		// The deadline must reach whatever git starts, not only git.
 		proc.ConfigureGroup(cmd)
 		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "PATH="+git.SearchPath)
 		// Capped output and a bound that covers Start, like every other child:
 		// git's chatter is only ever read for the failure message.
 		out := &proc.CappedBuffer{Limit: gitOutputLimit}

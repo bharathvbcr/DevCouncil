@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -144,9 +143,9 @@ type CommandGate struct {
 	// RuleCommandEngineUnavailable: an allowlist that cannot be consulted
 	// allows nothing.
 	Matcher Matcher
-	// gitTime is what is left of the time one line may spend asking git which
-	// files its patterns reach. EvaluateCommand sets it for each line.
-	gitTime *time.Duration
+	// Time is the allowance the line shares with whoever judges the rest of it
+	// (see gate.EvaluateCommand). Nil gives each line one of its own.
+	Time *LineTime
 }
 
 // maxSubstitutionDepth bounds the recursion into command-substitution
@@ -179,8 +178,15 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 			d.Target = command
 		}
 	}()
-	gitTime := wildcardTimeout
-	g.gitTime = &gitTime
+	if g.Time == nil {
+		g.Time = NewLineTime(nil, lineAllowance)
+	}
+	defer func() {
+		if refused, late := g.Time.TimeRefusal(d); late {
+			refused.Target, refused.TaskID = command, taskID
+			d = g.noteHardRules(refused)
+		}
+	}()
 	// Length is checked once, here, before any rung reads the line. Every rung
 	// below is a scan and several recurse, so an unbounded line is an unbounded
 	// amount of work handed to the gate by whoever composed the string — and
@@ -207,9 +213,12 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 	// Each reading of the line (lineReadings) is judged in full, and the most
 	// important refusal among them is the answer, ranked exactly as evaluate
 	// ranks clauses.
-	readings, asPrograms, truncated := lineReadings(command)
+	readings, asPrograms, truncated := lineReadings(command, g.Time)
 	judge := func(decisions []Decision) []Decision {
-		for _, reading := range readings {
+		for i, reading := range readings {
+			if i > 0 && g.Time.Up(slowValues) {
+				return decisions
+			}
 			d := g.evaluate(reading, task, 0)
 			decisions = append(decisions, d)
 			if refusesForWhatItDoes(d) {
@@ -217,6 +226,9 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 			}
 		}
 		for _, reading := range asPrograms {
+			if g.Time.Up(slowValues) {
+				return decisions
+			}
 			if d, hard := g.evaluateUnpeeled(reading, task); hard {
 				decisions = append(decisions, d)
 			}
@@ -270,7 +282,10 @@ func (g CommandGate) evaluateClauses(command string, task *dc.Task, depth int) D
 		// does, then one for what the gate could not read (IsUnreadableRule),
 		// then a soft one, then a warning.
 		decisions := make([]Decision, 0, len(parts))
-		for _, part := range parts {
+		for i, part := range parts {
+			if i > 0 && g.Time.Up(slowCommands) {
+				break
+			}
 			d := g.evaluateSingleCommand(part, task, depth)
 			decisions = append(decisions, d)
 			if refusesForWhatItDoes(d) {
@@ -326,12 +341,12 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 		// that admits it never read. Hard and ahead of the allowlists for the
 		// same reason git safety is: no lease, grant or posture negotiates it.
 		// See RuleCommandGitReadArgument.
-		if reason := readOnlyArgumentViolation(command, g.Root); reason != "" {
+		if reason := readOnlyArgumentViolation(command, g.Root, g.Time); reason != "" {
 			return g.noteHardRules(deny(RuleCommandGitReadArgument, reason, normalized, taskID))
 		}
 		// What any command is told to read: an operand naming a credential
 		// file. See RuleCommandSecretRead.
-		if reason, unverifiable := secretOperandViolation(command, g.Root); reason != "" {
+		if reason, unverifiable := secretOperandViolation(command, g.Root, g.Time); reason != "" {
 			if !unverifiable {
 				return g.noteHardRules(deny(RuleCommandSecretRead, reason, normalized, taskID))
 			}
@@ -554,7 +569,7 @@ func (g CommandGate) noteUnverifiableOperands(f *clauseFindings, command, normal
 	if !g.HardRules {
 		return
 	}
-	if reason := unverifiableOperand(command, g.Root, matcherOf(g.Matcher)); reason != "" {
+	if reason := unverifiableOperand(command, g.Root, matcherOf(g.Matcher), g.Time); reason != "" {
 		f.noteUnreadable(g.noteHardRules(deny(RuleCommandOperandUnverifiable, reason, normalized, taskID)))
 	}
 }

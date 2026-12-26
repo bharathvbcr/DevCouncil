@@ -47,7 +47,7 @@ fn a_live_worktrees_store_from_before_pending_state_is_not_set_aside_by_another_
             owner.contains("pre-owner-a"),
             "premise: the pre-v20 owner record names A: {owner}"
         );
-        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_TO_V45).unwrap();
         conn.execute_batch(
             "DROP TABLE pending_state; \
              ALTER TABLE pending_paths DROP COLUMN revision; \
@@ -165,7 +165,7 @@ fn a_worktrees_schema_27_store(label: &str) -> Schema27Store {
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
             .unwrap();
-        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_TO_V45).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V39_TO_V38).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V34_TO_V33).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V33_TO_V32).unwrap();

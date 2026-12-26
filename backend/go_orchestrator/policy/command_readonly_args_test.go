@@ -314,7 +314,7 @@ func TestGitReadFormsOfWriteModelledSubcommands(t *testing.T) {
 		"git remote -v",
 		"git remote show origin",
 	} {
-		if reason := readOnlyArgumentViolation(command, root); reason != "" {
+		if reason := readOnlyArgumentViolation(command, root, nil); reason != "" {
 			t.Errorf("%q refused by the read-argument rung: %s", command, reason)
 		}
 		if d := gate.EvaluateCommand(command, task); d.Action != Allow {

@@ -267,6 +267,46 @@
     {
       "language": "typescript",
       "construct": "bare",
+      "caller": "apps/web/src/legacy/jsservice.js::JsCalc.scale",
+      "name": "jsDouble",
+      "truth": "apps/web/src/legacy/jsutil.js::jsDouble",
+      "site": "apps/web/src/legacy/jsservice.js:87-98"
+    },
+    {
+      "language": "typescript",
+      "construct": "constructor",
+      "caller": "apps/web/src/legacy/jsservice.js::JsRunner.constructor",
+      "name": "JsCalc",
+      "truth": "apps/web/src/legacy/jsservice.js::JsCalc",
+      "site": "apps/web/src/legacy/jsservice.js:165-177"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/legacy/jsservice.js::JsRunner.run",
+      "name": "scale",
+      "truth": "apps/web/src/legacy/jsservice.js::JsCalc.scale",
+      "site": "apps/web/src/legacy/jsservice.js:206-224"
+    },
+    {
+      "language": "typescript",
+      "construct": "typed_receiver",
+      "caller": "apps/web/src/legacy/jsservice.js::runJsPipeline",
+      "name": "run",
+      "truth": "apps/web/src/legacy/jsservice.js::JsRunner.run",
+      "site": "apps/web/src/legacy/jsservice.js:310-323"
+    },
+    {
+      "language": "typescript",
+      "construct": "constructor",
+      "caller": "apps/web/src/legacy/jsservice.js::runJsPipeline",
+      "name": "JsRunner",
+      "truth": "apps/web/src/legacy/jsservice.js::JsRunner|apps/web/src/legacy/jsservice.js::JsRunner.constructor",
+      "site": "apps/web/src/legacy/jsservice.js:285-299"
+    },
+    {
+      "language": "typescript",
+      "construct": "bare",
       "caller": "apps/web/src/lib/format.test.ts",
       "name": "formatTitle",
       "truth": "apps/web/src/lib/format.ts::formatTitle",
@@ -884,6 +924,11 @@
         "apps/web/src/hooks/usePapers.ts::computeRank",
         "apps/web/src/hooks/usePapers.ts::usePapers",
         "apps/web/src/hooks/usePapers.ts::usePapers.reload",
+        "apps/web/src/legacy/jsservice.js",
+        "apps/web/src/legacy/jsservice.js::JsCalc.scale",
+        "apps/web/src/legacy/jsservice.js::JsRunner.constructor",
+        "apps/web/src/legacy/jsservice.js::JsRunner.run",
+        "apps/web/src/legacy/jsservice.js::runJsPipeline",
         "apps/web/src/legacy/jsutil.js",
         "apps/web/src/legacy/jsutil.js::jsDouble",
         "apps/web/src/lib/a.ts",
@@ -1097,6 +1142,33 @@
         {
           "caller": "apps/web/src/hooks/usePapers.ts::usePapers.reload",
           "callee": "apps/web/src/services/api.ts::getPapers",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/legacy/jsservice.js::JsCalc.scale",
+          "callee": "apps/web/src/legacy/jsutil.js::jsDouble",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/legacy/jsservice.js::JsRunner.constructor",
+          "callee": "apps/web/src/legacy/jsservice.js::JsCalc",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/legacy/jsservice.js::JsRunner.run",
+          "callee": "apps/web/src/legacy/jsservice.js::JsCalc.scale",
+          "impls": []
+        },
+        {
+          "caller": "apps/web/src/legacy/jsservice.js::runJsPipeline",
+          "callee": "apps/web/src/legacy/jsservice.js::JsRunner",
+          "impls": [
+            "apps/web/src/legacy/jsservice.js::JsRunner.constructor"
+          ]
+        },
+        {
+          "caller": "apps/web/src/legacy/jsservice.js::runJsPipeline",
+          "callee": "apps/web/src/legacy/jsservice.js::JsRunner.run",
           "impls": []
         },
         {

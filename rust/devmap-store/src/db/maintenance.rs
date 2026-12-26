@@ -8,6 +8,16 @@ use rusqlite::{params, Connection, Result, TransactionBehavior};
 use std::ops::{Deref, DerefMut};
 use std::sync::MutexGuard;
 
+/// Most index pages one prune merges in each full-text index.
+const FULL_TEXT_MERGE_PAGES: i64 = 500;
+
+/// Delete the labels that no dead row names.
+pub(crate) const RETIRE_DEAD_LABELS: &str = "DELETE FROM dead_labels WHERE id NOT IN (
+         SELECT exemption_reason_id FROM dead_reports WHERE exemption_reason_id IS NOT NULL
+          UNION SELECT evidence_path_id FROM dead_reports WHERE evidence_path_id IS NOT NULL
+          UNION SELECT test_reachability_id FROM dead_reports
+          WHERE test_reachability_id IS NOT NULL)";
+
 struct FtsSourceRow {
     payload_id: i64,
     ord: usize,
@@ -277,8 +287,12 @@ impl Store {
     /// checkpoint.
     ///
     /// Used on narrow delta builds that skipped pruning to avoid paying a
-    /// full WAL checkpoint when no pages were freed.
+    /// full WAL checkpoint when no pages were freed. A store that still has
+    /// older text to take out needs one whatever its freelist.
     pub fn freelist_needs_vacuum_without_checkpoint(&self) -> Result<bool> {
+        if self.may_hold_older_text()? {
+            return Ok(true);
+        }
         let conn = lock_conn(&self.conn)?;
         let freelist_count: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
         let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
@@ -416,6 +430,16 @@ impl Store {
     /// across those 15 builds, and the WAL stayed truncated. Reclaim time went
     /// from 937 ms to 2 ms over the same window.
     pub fn vacuum_if_needed(&self) -> Result<VacuumOutcome> {
+        self.vacuum_if_needed_after(&mut || Ok(()))
+    }
+
+    /// [`Self::vacuum_if_needed`] for a store that files were exported from.
+    /// `renew_exports` runs before older text is taken out, see
+    /// [`Self::take_out_older_text_after`].
+    pub fn vacuum_if_needed_after(
+        &self,
+        renew_exports: &mut dyn FnMut() -> std::result::Result<(), String>,
+    ) -> Result<VacuumOutcome> {
         // Checkpoint before reading the page accounting.
         //
         // In WAL mode `PRAGMA freelist_count` reports the *main database file*.
@@ -436,6 +460,39 @@ impl Store {
         // refusing to reclaim because bookkeeping was unavailable would be
         // worse than reclaiming on a conservative estimate.
         let checkpoint_before = self.checkpoint_wal().ok();
+
+        if self.may_hold_older_text()? {
+            let (freelist_before, page_count_before) = {
+                let conn = lock_conn(&self.conn)?;
+                (
+                    conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?,
+                    conn.query_row("PRAGMA page_count", [], |row| row.get(0))?,
+                )
+            };
+            // The generation is written by now; a clean-up that fails is one
+            // that waits, not a build that failed.
+            let waits = self
+                .take_out_older_text_after(renew_exports)
+                .unwrap_or_else(|error| Some(error.to_string()));
+            match waits {
+                None => {
+                    let conn = lock_conn(&self.conn)?;
+                    let page_count: i64 =
+                        conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+                    return Ok(VacuumOutcome {
+                        freelist_before,
+                        page_count_before,
+                        action: VacuumAction::CleanedOlderText,
+                        checkpoint: checkpoint_before,
+                        pages_freed: (page_count_before - page_count).max(0),
+                    });
+                }
+                Some(why) => eprintln!(
+                    "devmap-store: this index may still hold text that earlier versions \
+                     stored and this one withholds. Taking it out waits for a later build: {why}"
+                ),
+            }
+        }
 
         let conn = lock_conn(&self.conn)?;
         let freelist_count: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
@@ -1190,6 +1247,19 @@ impl Store {
         keep_generations: usize,
         pinned_head_shas: &[&str],
     ) -> Result<usize> {
+        self.prune_generations(keep_generations, pinned_head_shas, false)
+    }
+
+    /// [`Self::prune_generations_keeping`]; `thorough` also takes out the
+    /// dictionary texts that a prune leaves for later because nothing reads
+    /// them, when there is no generation to delete, too. The full-text indexes
+    /// are left to its caller, who makes them anew.
+    pub(super) fn prune_generations(
+        &self,
+        keep_generations: usize,
+        pinned_head_shas: &[&str],
+        thorough: bool,
+    ) -> Result<usize> {
         // Foreign keys are off for this transaction and on again after it.
         //
         // `unresolved_rows` declares `source_file_id`, `reason_id` and
@@ -1214,6 +1284,7 @@ impl Store {
         // between the SELECT and the DELETEs, so the stale list could prune a
         // generation that is now within the retention window.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::withdraw_a_stamp_that_is_wrong(&tx)?;
 
         let gen_rows: Vec<(u32, String)> = {
             let mut stmt = tx.prepare("SELECT id, head_sha FROM generations ORDER BY id DESC")?;
@@ -1223,7 +1294,7 @@ impl Store {
             rows
         };
 
-        if gen_rows.len() <= keep_generations {
+        if gen_rows.is_empty() || (gen_rows.len() <= keep_generations && !thorough) {
             drop(tx);
             conn.restore()?;
             return Ok(0);
@@ -1256,7 +1327,7 @@ impl Store {
             .filter(|id| !retained.contains(id))
             .collect();
 
-        if to_prune.is_empty() {
+        if to_prune.is_empty() && !thorough {
             drop(tx);
             conn.restore()?;
             return Ok(0);
@@ -1270,7 +1341,7 @@ impl Store {
                 params![old_gen],
             )?;
             tx.execute(
-                "DELETE FROM generation_dead_symbols WHERE generation_id = ?1",
+                "DELETE FROM dead_lists WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute(
@@ -1279,10 +1350,6 @@ impl Store {
             )?;
             tx.execute(
                 "DELETE FROM generation_summary_snapshots WHERE generation_id = ?1",
-                params![old_gen],
-            )?;
-            tx.execute(
-                "DELETE FROM generation_scoped_attribution_buckets WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute(
@@ -1379,6 +1446,27 @@ impl Store {
             "DELETE FROM digest_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
         )?;
+        // Not by the cutoff: a pinned baseline holds that still for as long as it
+        // is pinned, and every build in between closes a few runs that neither the
+        // baseline nor the latest generations can see. `generations` holds only
+        // the retained ones by now.
+        tx.execute(
+            "DELETE FROM attribution_chunks
+              WHERE valid_to IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM generations g
+                                 WHERE g.id >= valid_from AND g.id < valid_to)",
+            [],
+        )?;
+        // A dead list outlives the generation that wrote it for as long as a
+        // retained one still points at it, and a label for as long as a list
+        // names it.
+        let dead_rows_deleted = tx.execute(
+            "DELETE FROM dead_reports WHERE list_id NOT IN (SELECT list_id FROM dead_lists)",
+            [],
+        )?;
+        if dead_rows_deleted > 0 || thorough {
+            tx.execute(RETIRE_DEAD_LABELS, [])?;
+        }
 
         // A payload outlives its generations only for as long as some range
         // still names it. Closing and deleting the ranges above frees nothing on
@@ -1423,7 +1511,7 @@ impl Store {
         // next prune that does delete ledger rows, which bounds it; the early
         // return above already gives a prune that drops no generation the same
         // contract.
-        let texts_retired = if ledger_rows_deleted > 0 {
+        let texts_retired = if ledger_rows_deleted > 0 || thorough {
             tx.execute(
                 "DELETE FROM ledger_texts WHERE id NOT IN (SELECT reason_id FROM ledger_rows)
                     AND id NOT IN (SELECT classification_id FROM ledger_rows)",
@@ -1459,7 +1547,8 @@ impl Store {
                 AND id NOT IN (SELECT source_file_id FROM edge_facts)
                 AND id NOT IN (SELECT target_file_id FROM edge_facts)
                 AND id NOT IN (SELECT source_file_id FROM ledger_rows)
-                AND id NOT IN (SELECT file_id FROM ledger_texts)",
+                AND id NOT IN (SELECT file_id FROM ledger_texts)
+                AND id NOT IN (SELECT file_id FROM dead_reports)",
             [],
         )?;
 
@@ -1481,25 +1570,70 @@ impl Store {
             refuse_dangling_references(&tx, "ledger_text_shapes")?;
         }
 
-        Self::retire_symbol_texts(&tx)?;
+        Self::retire_symbol_texts(&tx, thorough)?;
 
         // FTS5 deletes only tombstone their postings; without a merge the freed
         // space stays inside the index and the prune reclaims nothing there.
         //
-        // Only when this prune removed full-text rows. Until v28 every prune
-        // removed a whole generation's worth, so the merge was unconditional --
-        // and it is a rewrite of every segment, which is not a cost to pay for a
-        // prune that deleted nothing from the index. A one-file edit retires one
-        // payload's rows, and the rows it adds are a small new segment the
-        // index merges on its own schedule.
-        if fts_rows_removed > 0 {
-            tx.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('optimize')", [])?;
-            tx.execute("INSERT INTO ask_fts(ask_fts) VALUES('optimize')", [])?;
+        // Only when this prune removed full-text rows: a prune that deleted
+        // nothing from the indexes owes them nothing.
+        //
+        // After a thorough prune the indexes are made anew: a merge can keep the
+        // words, see `full_text.rs`.
+        if fts_rows_removed > 0 && !thorough {
+            Self::compact_full_text(&tx, fts_rows_removed)?;
         }
 
         tx.commit()?;
         conn.restore()?;
         Ok(pruned_count)
+    }
+
+    /// Give back the space `removed` deleted full-text rows still hold.
+    ///
+    /// `optimize` rewrites every segment of an index, which a one-file edit
+    /// must not pay for: it retires one payload's rows. So the indexes get a
+    /// `merge` of at most [`FULL_TEXT_MERGE_PAGES`] pages, which keeps their
+    /// segments few, and are rewritten only once the rows deleted since the
+    /// last rewrite come to a quarter of the rows they hold. `merge` alone is
+    /// not enough: it never reaches a large old segment, and an index churned
+    /// a few percent at a time grew to three times its content.
+    ///
+    /// `nodes_fts` is counted for all three, which are keyed alike.
+    fn compact_full_text(tx: &Connection, removed: usize) -> Result<()> {
+        const INDEXES: [&str; 3] = ["nodes_fts", "ask_fts", "ask_body_fts"];
+        let held: i64 = tx.query_row("SELECT COUNT(*) FROM nodes_fts_docsize", [], |row| {
+            row.get(0)
+        })?;
+        let deleted: i64 = tx
+            .query_row(
+                "SELECT rows_deleted FROM full_text_compaction WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0_i64)
+            .saturating_add(removed as i64);
+        let rewrite = deleted.saturating_mul(4) >= held;
+        for index in INDEXES {
+            if rewrite {
+                tx.execute(
+                    &format!("INSERT INTO {index}({index}) VALUES('optimize')"),
+                    [],
+                )?;
+            } else {
+                tx.execute(
+                    &format!("INSERT INTO {index}({index}, rank) VALUES('merge', ?1)"),
+                    params![FULL_TEXT_MERGE_PAGES],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO full_text_compaction (singleton, rows_deleted) VALUES (1, ?1)
+             ON CONFLICT (singleton) DO UPDATE SET rows_deleted = excluded.rows_deleted",
+            params![if rewrite { 0 } else { deleted }],
+        )?;
+        Ok(())
     }
 
     /// Drop cached extractions no retained generation can still use (SC7).
@@ -1546,6 +1680,7 @@ impl Store {
     pub fn prune_extraction_cache(&self) -> Result<usize> {
         let mut conn = lock_conn(&self.conn)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::withdraw_a_stamp_that_is_wrong(&tx)?;
         let removed = tx.execute(
             "DELETE FROM extraction_cache
              WHERE (content_hash, language) NOT IN

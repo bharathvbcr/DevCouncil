@@ -432,11 +432,17 @@ golden test (`cargo test -p devmap-rustlabel --test it golden -- --ignored`,
 reports it as ignored, never as passed, and an explicit run without them
 fails. The `rustlabel-golden` job in `.github/workflows/ignored-tests.yml`
 installs both and runs it weekly and on demand. The job also fails unless
-exactly one test ran and passed. `the_rust_oracle_labels_name_the_fixture_build_and_score_it` (in
+exactly one test ran and passed. The test patches the fixture's crates.io
+dependencies with empty stand-ins (`rust/testsupport/registry_stubs.rs`) and
+fails unless rust-analyzer's health is `ok`: when `cargo metadata` cannot
+resolve a package offline, rust-analyzer only warns, drops every dependency
+between the workspace's crates, and answers cross-crate calls wrongly or not at
+all. A new crates.io dependency in the fixture needs a stand-in there.
+`the_rust_oracle_labels_name_the_fixture_build_and_score_it` (in
 `real_corpus_accuracy.rs`, runs everywhere) scores DevMap against the file:
-every id is one the build has, both recall classes are measured, every labelled
-site has its edge, and the one confident edge the oracle judges wrong is named
-in the test.
+every id is one the build has, both recall classes are measured, and the
+confident edges the oracle judges wrong and the labelled sites with no edge are
+each named in the test with the reason.
 
 What a label is worth:
 

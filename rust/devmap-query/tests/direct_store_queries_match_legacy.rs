@@ -553,7 +553,7 @@ fn indexed_route_sites_serve_template_urls_without_disk_scan_and_fallback_on_v39
     // `payload_route_sites` rows and have `route_sites_bytes = NULL`).
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_TO_V45).unwrap();
         conn.execute_batch(
             "DROP TABLE payload_route_sites;
              DROP INDEX idx_payload_nodes_name;
@@ -608,6 +608,16 @@ fn route_site_urls_carry_no_credentials_in_the_store_or_in_routes() {
         (
             "api/server.js",
             "function listItems(req, res) {\n    res.json({ name: 'a' });\n}\nfunction health(req, res) {\n    res.json({ ok: true });\n}\napp.get('/api/items', listItems);\napp.get('/health', health);\n"
+                .to_string(),
+        ),
+        (
+            "api/shown.js",
+            "function shown(req) {\n    return { shown_key: 'shown_word: 1' };\n}\napp.get('/shown', shown);\n"
+                .to_string(),
+        ),
+        (
+            "secrets/server.js",
+            "function hidden(req) {\n    return { hidden_key: 'hidden_word: 1' };\n}\napp.get('/hidden', hidden);\n"
                 .to_string(),
         ),
         ("secrets/client.ts", secret_src),
@@ -696,6 +706,26 @@ fn route_site_urls_carry_no_credentials_in_the_store_or_in_routes() {
                 .map(|consumer| consumer["path"].as_str().unwrap().to_string())
                 .collect()
         };
+        // What a handler returns is read from its source, but not from a
+        // secret file's.
+        let returned = |path: &str| {
+            let all = routes["routes"].as_array().unwrap();
+            let route = all.iter().find(|route| route["path"] == path);
+            let route = route.unwrap_or_else(|| panic!("{what}: no {path} in {text}"));
+            assert_eq!(route["handlers"].as_array().unwrap().len(), 1, "{what}");
+            (
+                route["handler_keys_available"].clone(),
+                route["handler_keys"].clone(),
+            )
+        };
+        let keys = serde_json::json!(["shown_key", "shown_word"]);
+        assert_eq!(returned("/shown"), (true.into(), keys), "{what}");
+        assert_eq!(
+            returned("/hidden"),
+            (false.into(), serde_json::Value::Null),
+            "{what}"
+        );
+        assert!(!text.contains("hidden_"), "{what}: {text}");
         // The ordinary file's call still reaches its route by path. The
         // secret file's is not a path: it consumes neither the route it was
         // written for nor the one-segment route its marker would match as a
@@ -741,11 +771,33 @@ fn route_site_urls_carry_no_credentials_in_the_store_or_in_routes() {
                 .unwrap();
             assert_eq!(changed, 1, "{path}");
         }
+        // The secret file's row said more than its URL.
+        conn.execute(
+            "UPDATE payload_route_sites
+                SET verb = ?1, response_var = ?1, keys_json = json_array(?1)
+              WHERE payload_id IN (
+                    SELECT fp.payload_id FROM file_payloads fp
+                      JOIN paths p ON p.id = fp.file_id WHERE p.path = 'secrets/client.ts')",
+            [&secret_pw],
+        )
+        .unwrap();
     }
     // Read before any rebuild: both answer as a fresh store does.
     let stale = Store::open(&db_path).unwrap();
     let before_rebuild = route_map_from_store(&root, &stale, &budget, None).unwrap();
     check_routes(&before_rebuild, "rows written before the rule");
+    let read = stale.latest_route_sites_until(&mut || false).unwrap();
+    let read = read.expect("indexed sites").rows;
+    let secret = read.iter().find(|row| row.path == "secrets/client.ts");
+    let secret = secret.expect("the secret file's call is still counted");
+    assert_eq!(
+        (
+            secret.verb.as_str(),
+            secret.response_var.as_str(),
+            secret.keys_json.as_str()
+        ),
+        ("ANY", "", "[]")
+    );
 
     // The next build rewrites the secret file's row in place.
     save(&stale, "deadbee2");

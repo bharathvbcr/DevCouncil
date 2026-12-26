@@ -1,7 +1,7 @@
-//! The schema-45 names of the relations v47 turned into views, for tests that
-//! plant rows under them or reduce a store to v45.
+//! The schema-45 names of the relations v47 and v48 turned into views, for tests
+//! that plant rows under them or reduce a store to v45.
 
-/// Lets the connection it runs on `INSERT` into the v47 compat views.
+/// Lets the connection it runs on `INSERT` into the v47 and v48 compat views.
 ///
 /// `TEMP` triggers belong to the connection and never reach the store file,
 /// which would refuse them (`Store::reject_triggers`).
@@ -55,12 +55,58 @@ BEGIN
             (SELECT id FROM symbol_texts WHERE text = NEW.qualified_name),
             (SELECT id FROM symbol_texts WHERE text = NEW.symbol_name), NEW.line);
 END;
+CREATE TEMP TRIGGER plant_dead_symbols INSTEAD OF INSERT ON main.generation_dead_symbols
+BEGIN
+    INSERT OR IGNORE INTO paths (path) VALUES (NEW.file_path);
+    INSERT OR IGNORE INTO dead_labels (text)
+        SELECT NEW.exemption_reason WHERE NEW.exemption_reason IS NOT NULL
+         UNION SELECT NEW.evidence_path WHERE NEW.evidence_path IS NOT NULL
+         UNION SELECT NEW.test_reachability WHERE NEW.test_reachability IS NOT NULL;
+    INSERT OR IGNORE INTO dead_lists VALUES (NEW.generation_id, NEW.generation_id);
+    INSERT INTO dead_reports
+    VALUES ((SELECT list_id FROM dead_lists WHERE generation_id = NEW.generation_id), NEW.ordinal,
+            (SELECT id FROM paths WHERE path = NEW.file_path),
+            NEW.symbol_name, NEW.confidence, NEW.is_exempt,
+            (SELECT id FROM dead_labels WHERE text = NEW.exemption_reason), NEW.evidence_sites,
+            (SELECT id FROM dead_labels WHERE text = NEW.evidence_path), NEW.evidence_byte,
+            (SELECT id FROM dead_labels WHERE text = NEW.test_reachability),
+            NEW.test_caller_count);
+END;
 ";
 
-/// Undo `Store::migrate_to_v47`: the v45 tables back under their own names,
-/// with the rows and ids the views report.
-#[allow(dead_code)]
-pub const REDUCE_V47_TO_V45: &str = "
+macro_rules! v48_to_v47 {
+    () => {
+        "
+        CREATE TABLE dead_symbols_v47 (
+            generation_id     INTEGER NOT NULL,
+            ordinal           INTEGER NOT NULL,
+            file_path         TEXT NOT NULL,
+            symbol_name       TEXT NOT NULL,
+            confidence        REAL NOT NULL,
+            is_exempt         INTEGER NOT NULL,
+            exemption_reason  TEXT,
+            evidence_sites    INTEGER,
+            evidence_path     TEXT,
+            evidence_byte     INTEGER,
+            test_reachability TEXT,
+            test_caller_count INTEGER,
+            PRIMARY KEY (generation_id, ordinal)
+        ) WITHOUT ROWID;
+        INSERT INTO dead_symbols_v47 SELECT * FROM generation_dead_symbols ORDER BY 1, 2;
+        DROP VIEW generation_dead_symbols;
+        ALTER TABLE dead_symbols_v47 RENAME TO generation_dead_symbols;
+        DROP TABLE dead_reports;
+        DROP TABLE dead_lists;
+        DROP TABLE dead_labels;
+        DROP TABLE attribution_chunks;
+        PRAGMA user_version = 47;
+"
+    };
+}
+
+macro_rules! v47_to_v45 {
+    () => {
+        "
 CREATE TABLE unresolved_texts_v45 (
     id   INTEGER PRIMARY KEY AUTOINCREMENT,
     text TEXT NOT NULL UNIQUE
@@ -223,4 +269,21 @@ CREATE TABLE delta_bucket_deps (
     PRIMARY KEY (bucket_id, file_id)
 ) WITHOUT ROWID;
 PRAGMA user_version = 45;
-";
+"
+    };
+}
+
+/// Undo `Store::migrate_to_v48`, except for the attribution buckets: SQL cannot
+/// open a compressed run, so the v47 table stays empty, as it is in a store that
+/// has none.
+#[allow(dead_code)]
+pub const REDUCE_V48_TO_V47: &str = v48_to_v47!();
+
+/// Undo `Store::migrate_to_v47`: the v45 tables back under their own names,
+/// with the rows and ids the views report.
+#[allow(dead_code)]
+pub const REDUCE_V47_TO_V45: &str = v47_to_v45!();
+
+/// Both of the above, for a store at the current schema.
+#[allow(dead_code)]
+pub const REDUCE_TO_V45: &str = concat!(v48_to_v47!(), v47_to_v45!());

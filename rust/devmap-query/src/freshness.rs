@@ -301,11 +301,11 @@ fn keep_indexable(
             // `devmap build` reported `files_indexed: 1,
             // discovery_refused_files: 1`.
             //
-            // Through `devmap_extract::escapes_root` rather than a second
+            // Through `devmap_extract::is_unindexed_link` rather than a second
             // containment test here, for the reason the cache check above is
             // shared: two implementations of one rule is how the two walks come
             // to disagree again.
-            if devmap_extract::escapes_root(root, &root.join(path)).is_some() {
+            if devmap_extract::is_unindexed_link(root, &root.join(path)) {
                 return false;
             }
             // Index entries whose working-tree file was deleted but not staged

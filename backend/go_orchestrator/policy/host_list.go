@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"os/exec"
 	pathpkg "path"
 	"path/filepath"
 	"slices"
@@ -82,14 +81,21 @@ func (g FileGate) evaluateHostTree(path HostPath, task *dc.Task, taskID string) 
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), path.request.deadline)
 	defer cancel()
-	// Submodules are named, not looked into.
-	cmd := exec.CommandContext(ctx, "git", "-C", g.Root, "-c", "core.fsmonitor=false",
-		"diff-index", "-z", "--name-only", "--no-renames", "--ignore-submodules=dirty", path.Path, "--")
-	proc.ConfigureGroup(cmd)
-	cmd.WaitDelay = time.Second
-	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(pair string) bool {
+	git, err := findGit(ctx, g.Root)
+	root, noRoot := inFull(g.Root)
+	switch {
+	case ctx.Err() != nil:
+		return unchecked("it took longer than " + hostRequestTimeout.String())
+	case err != nil || noRoot != nil:
+		return unchecked(gitListedNothing)
+	}
+	env := append(slices.DeleteFunc(os.Environ(), func(pair string) bool {
 		return strings.HasPrefix(pair, "GIT_")
 	}), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	// Submodules are named, not looked into.
+	cmd := gitCommand(ctx, git, env, "-C", root, "-c", "core.fsmonitor=false",
+		"diff-index", "-z", "--name-only", "--no-renames", "--ignore-submodules=dirty", path.Path, "--")
+	cmd.WaitDelay = time.Second
 	out := &proc.CappedBuffer{Limit: hostTreeOutputCap}
 	cmd.Stdout = out
 	err, timedOut := proc.RunBounded(ctx, cmd.Run)
@@ -97,7 +103,7 @@ func (g FileGate) evaluateHostTree(path HostPath, task *dc.Task, taskID string) 
 	case timedOut || ctx.Err() != nil:
 		return unchecked("it took longer than " + hostRequestTimeout.String())
 	case err != nil:
-		return unchecked("git could not list them")
+		return unchecked(gitListedNothing)
 	case out.Overflowed():
 		return unchecked("there are too many of them")
 	}

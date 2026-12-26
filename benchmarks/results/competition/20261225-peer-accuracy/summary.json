@@ -1,0 +1,3515 @@
+{
+  "cells": {
+    "click/aider/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 0,
+      "f1": null,
+      "precision": null,
+      "reason": "aider does not expose a CLI callers interface",
+      "recall": null,
+      "returned": 0,
+      "status": "not_supported",
+      "symbols": 0,
+      "true_positives": 0,
+      "unverified_cells": 0
+    },
+    "click/aider/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 0,
+      "f1": null,
+      "precision": null,
+      "reason": "aider does not expose a persistent MCP server",
+      "recall": null,
+      "returned": 0,
+      "status": "not_supported",
+      "symbols": 0,
+      "true_positives": 0,
+      "unverified_cells": 0
+    },
+    "click/cbm/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 49,
+          "f1": 0.8604651162790697,
+          "precision": 1.0,
+          "recall": 0.7551020408163265,
+          "returned": 37,
+          "symbols": 30,
+          "true_positives": 37,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 49,
+      "f1": 0.8604651162790697,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.7551020408163265,
+      "returned": 37,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 37,
+      "unverified_cells": 0
+    },
+    "click/cbm/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 49,
+          "f1": 0.8604651162790697,
+          "precision": 1.0,
+          "recall": 0.7551020408163265,
+          "returned": 37,
+          "symbols": 30,
+          "true_positives": 37,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 49,
+      "f1": 0.8604651162790697,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.7551020408163265,
+      "returned": 37,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 37,
+      "unverified_cells": 0
+    },
+    "click/codegraph/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 49,
+          "f1": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "returned": 49,
+          "symbols": 30,
+          "true_positives": 49,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 49,
+      "f1": 1.0,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "returned": 49,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 49,
+      "unverified_cells": 0
+    },
+    "click/codegraph/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 49,
+          "f1": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "returned": 49,
+          "symbols": 30,
+          "true_positives": 49,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 49,
+      "f1": 1.0,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "returned": 49,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 49,
+      "unverified_cells": 0
+    },
+    "click/codeql/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 49,
+          "f1": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "returned": 49,
+          "symbols": 30,
+          "true_positives": 49,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 49,
+      "f1": 1.0,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "returned": 49,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 49,
+      "unverified_cells": 0
+    },
+    "click/codeql/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 0,
+      "f1": null,
+      "precision": null,
+      "reason": "codeql does not expose a persistent MCP server",
+      "recall": null,
+      "returned": 0,
+      "status": "not_supported",
+      "symbols": 0,
+      "true_positives": 0,
+      "unverified_cells": 0
+    },
+    "click/devmap/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 49,
+          "f1": 0.9791666666666666,
+          "precision": 1.0,
+          "recall": 0.9591836734693877,
+          "returned": 47,
+          "symbols": 30,
+          "true_positives": 47,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 49,
+      "f1": 0.9791666666666666,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.9591836734693877,
+      "returned": 47,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 47,
+      "unverified_cells": 0
+    },
+    "click/devmap/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 49,
+          "f1": 0.9791666666666666,
+          "precision": 1.0,
+          "recall": 0.9591836734693877,
+          "returned": 47,
+          "symbols": 30,
+          "true_positives": 47,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 49,
+      "f1": 0.9791666666666666,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.9591836734693877,
+      "returned": 47,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 47,
+      "unverified_cells": 0
+    },
+    "click/gitnexus/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 49,
+          "f1": 0.8604651162790697,
+          "precision": 1.0,
+          "recall": 0.7551020408163265,
+          "returned": 37,
+          "symbols": 30,
+          "true_positives": 37,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 49,
+      "f1": 0.8604651162790697,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.7551020408163265,
+      "returned": 37,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 37,
+      "unverified_cells": 0
+    },
+    "click/gitnexus/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 49,
+          "f1": 0.8604651162790697,
+          "precision": 1.0,
+          "recall": 0.7551020408163265,
+          "returned": 37,
+          "symbols": 30,
+          "true_positives": 37,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 49,
+      "f1": 0.8604651162790697,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.7551020408163265,
+      "returned": 37,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 37,
+      "unverified_cells": 0
+    },
+    "click/gortex/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 49,
+          "f1": 0.8604651162790697,
+          "precision": 1.0,
+          "recall": 0.7551020408163265,
+          "returned": 37,
+          "symbols": 30,
+          "true_positives": 37,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 49,
+      "f1": 0.8604651162790697,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.7551020408163265,
+      "returned": 37,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 37,
+      "unverified_cells": 0
+    },
+    "click/gortex/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 49,
+          "f1": 0.8604651162790697,
+          "precision": 1.0,
+          "recall": 0.7551020408163265,
+          "returned": 37,
+          "symbols": 30,
+          "true_positives": 37,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 49,
+      "f1": 0.8604651162790697,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.7551020408163265,
+      "returned": 37,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 37,
+      "unverified_cells": 0
+    },
+    "click/graphify/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 48,
+          "f1": 0.8571428571428571,
+          "precision": 1.0,
+          "recall": 0.75,
+          "returned": 36,
+          "symbols": 30,
+          "true_positives": 36,
+          "unverified_cells": 1
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 48,
+      "f1": 0.8571428571428571,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.75,
+      "returned": 36,
+      "status": "partially_unverified",
+      "symbols": 30,
+      "true_positives": 36,
+      "unverified_cells": 1
+    },
+    "click/graphify/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 49,
+          "f1": 0.8604651162790697,
+          "precision": 1.0,
+          "recall": 0.7551020408163265,
+          "returned": 37,
+          "symbols": 30,
+          "true_positives": 37,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 49,
+      "f1": 0.8604651162790697,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.7551020408163265,
+      "returned": 37,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 37,
+      "unverified_cells": 0
+    },
+    "click/serena/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 0,
+      "f1": null,
+      "precision": null,
+      "reason": "serena does not expose a CLI callers interface",
+      "recall": null,
+      "returned": 0,
+      "status": "not_supported",
+      "symbols": 0,
+      "true_positives": 0,
+      "unverified_cells": 0
+    },
+    "click/serena/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 48,
+          "f1": 0.8571428571428571,
+          "precision": 1.0,
+          "recall": 0.75,
+          "returned": 36,
+          "symbols": 30,
+          "true_positives": 36,
+          "unverified_cells": 1
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 48,
+      "f1": 0.8571428571428571,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.75,
+      "returned": 36,
+      "status": "partially_unverified",
+      "symbols": 30,
+      "true_positives": 36,
+      "unverified_cells": 1
+    },
+    "ripgrep/aider/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 0,
+      "f1": null,
+      "precision": null,
+      "reason": "aider does not expose a CLI callers interface",
+      "recall": null,
+      "returned": 0,
+      "status": "not_supported",
+      "symbols": 0,
+      "true_positives": 0,
+      "unverified_cells": 0
+    },
+    "ripgrep/aider/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 0,
+      "f1": null,
+      "precision": null,
+      "reason": "aider does not expose a persistent MCP server",
+      "recall": null,
+      "returned": 0,
+      "status": "not_supported",
+      "symbols": 0,
+      "true_positives": 0,
+      "unverified_cells": 0
+    },
+    "ripgrep/cbm/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 71,
+          "f1": 0.9090909090909091,
+          "precision": 0.9027777777777778,
+          "recall": 0.9154929577464789,
+          "returned": 72,
+          "symbols": 30,
+          "true_positives": 65,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 71,
+      "f1": 0.9090909090909091,
+      "outside_truth": 0,
+      "precision": 0.9027777777777778,
+      "recall": 0.9154929577464789,
+      "returned": 72,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 65,
+      "unverified_cells": 0
+    },
+    "ripgrep/cbm/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 71,
+          "f1": 0.9090909090909091,
+          "precision": 0.9027777777777778,
+          "recall": 0.9154929577464789,
+          "returned": 72,
+          "symbols": 30,
+          "true_positives": 65,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 71,
+      "f1": 0.9090909090909091,
+      "outside_truth": 0,
+      "precision": 0.9027777777777778,
+      "recall": 0.9154929577464789,
+      "returned": 72,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 65,
+      "unverified_cells": 0
+    },
+    "ripgrep/codegraph/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 71,
+          "f1": 0.9558823529411764,
+          "precision": 1.0,
+          "recall": 0.9154929577464789,
+          "returned": 65,
+          "symbols": 30,
+          "true_positives": 65,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 71,
+      "f1": 0.9558823529411764,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.9154929577464789,
+      "returned": 65,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 65,
+      "unverified_cells": 0
+    },
+    "ripgrep/codegraph/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 71,
+          "f1": 0.9558823529411764,
+          "precision": 1.0,
+          "recall": 0.9154929577464789,
+          "returned": 65,
+          "symbols": 30,
+          "true_positives": 65,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 71,
+      "f1": 0.9558823529411764,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.9154929577464789,
+      "returned": 65,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 65,
+      "unverified_cells": 0
+    },
+    "ripgrep/codeql/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 71,
+          "f1": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "returned": 71,
+          "symbols": 30,
+          "true_positives": 71,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 71,
+      "f1": 1.0,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "returned": 71,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 71,
+      "unverified_cells": 0
+    },
+    "ripgrep/codeql/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 0,
+      "f1": null,
+      "precision": null,
+      "reason": "codeql does not expose a persistent MCP server",
+      "recall": null,
+      "returned": 0,
+      "status": "not_supported",
+      "symbols": 0,
+      "true_positives": 0,
+      "unverified_cells": 0
+    },
+    "ripgrep/devmap/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 71,
+          "f1": 0.7758620689655172,
+          "precision": 1.0,
+          "recall": 0.6338028169014085,
+          "returned": 45,
+          "symbols": 30,
+          "true_positives": 45,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 71,
+      "f1": 0.7758620689655172,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.6338028169014085,
+      "returned": 45,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 45,
+      "unverified_cells": 0
+    },
+    "ripgrep/devmap/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 71,
+          "f1": 0.7758620689655172,
+          "precision": 1.0,
+          "recall": 0.6338028169014085,
+          "returned": 45,
+          "symbols": 30,
+          "true_positives": 45,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 71,
+      "f1": 0.7758620689655172,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.6338028169014085,
+      "returned": 45,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 45,
+      "unverified_cells": 0
+    },
+    "ripgrep/gitnexus/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 71,
+          "f1": 0.7368421052631579,
+          "precision": 0.9767441860465116,
+          "recall": 0.5915492957746479,
+          "returned": 43,
+          "symbols": 30,
+          "true_positives": 42,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 71,
+      "f1": 0.7368421052631579,
+      "outside_truth": 0,
+      "precision": 0.9767441860465116,
+      "recall": 0.5915492957746479,
+      "returned": 43,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 42,
+      "unverified_cells": 0
+    },
+    "ripgrep/gitnexus/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 71,
+          "f1": 0.7368421052631579,
+          "precision": 0.9767441860465116,
+          "recall": 0.5915492957746479,
+          "returned": 43,
+          "symbols": 30,
+          "true_positives": 42,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 71,
+      "f1": 0.7368421052631579,
+      "outside_truth": 0,
+      "precision": 0.9767441860465116,
+      "recall": 0.5915492957746479,
+      "returned": 43,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 42,
+      "unverified_cells": 0
+    },
+    "ripgrep/gortex/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 71,
+          "f1": 0.9352517985611511,
+          "precision": 0.9558823529411765,
+          "recall": 0.9154929577464789,
+          "returned": 68,
+          "symbols": 30,
+          "true_positives": 65,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 71,
+      "f1": 0.9352517985611511,
+      "outside_truth": 0,
+      "precision": 0.9558823529411765,
+      "recall": 0.9154929577464789,
+      "returned": 68,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 65,
+      "unverified_cells": 0
+    },
+    "ripgrep/gortex/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 71,
+          "f1": 0.9352517985611511,
+          "precision": 0.9558823529411765,
+          "recall": 0.9154929577464789,
+          "returned": 68,
+          "symbols": 30,
+          "true_positives": 65,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 71,
+      "f1": 0.9352517985611511,
+      "outside_truth": 0,
+      "precision": 0.9558823529411765,
+      "recall": 0.9154929577464789,
+      "returned": 68,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 65,
+      "unverified_cells": 0
+    },
+    "ripgrep/graphify/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 71,
+          "f1": 0.7027027027027027,
+          "precision": 0.975,
+          "recall": 0.5492957746478874,
+          "returned": 40,
+          "symbols": 30,
+          "true_positives": 39,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 71,
+      "f1": 0.7027027027027027,
+      "outside_truth": 0,
+      "precision": 0.975,
+      "recall": 0.5492957746478874,
+      "returned": 40,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 39,
+      "unverified_cells": 0
+    },
+    "ripgrep/graphify/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 71,
+          "f1": 0.7027027027027027,
+          "precision": 0.975,
+          "recall": 0.5492957746478874,
+          "returned": 40,
+          "symbols": 30,
+          "true_positives": 39,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 71,
+      "f1": 0.7027027027027027,
+      "outside_truth": 0,
+      "precision": 0.975,
+      "recall": 0.5492957746478874,
+      "returned": 40,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 39,
+      "unverified_cells": 0
+    },
+    "ripgrep/serena/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 0,
+      "f1": null,
+      "precision": null,
+      "reason": "serena does not expose a CLI callers interface",
+      "recall": null,
+      "returned": 0,
+      "status": "not_supported",
+      "symbols": 0,
+      "true_positives": 0,
+      "unverified_cells": 0
+    },
+    "ripgrep/serena/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 71,
+          "f1": 0.9558823529411764,
+          "precision": 1.0,
+          "recall": 0.9154929577464789,
+          "returned": 65,
+          "symbols": 30,
+          "true_positives": 65,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 71,
+      "f1": 0.9558823529411764,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.9154929577464789,
+      "returned": 65,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 65,
+      "unverified_cells": 0
+    },
+    "zap/aider/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 0,
+      "f1": null,
+      "precision": null,
+      "reason": "aider does not expose a CLI callers interface",
+      "recall": null,
+      "returned": 0,
+      "status": "not_supported",
+      "symbols": 0,
+      "true_positives": 0,
+      "unverified_cells": 0
+    },
+    "zap/aider/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 0,
+      "f1": null,
+      "precision": null,
+      "reason": "aider does not expose a persistent MCP server",
+      "recall": null,
+      "returned": 0,
+      "status": "not_supported",
+      "symbols": 0,
+      "true_positives": 0,
+      "unverified_cells": 0
+    },
+    "zap/cbm/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 98,
+          "f1": 0.9846153846153847,
+          "precision": 0.9896907216494846,
+          "recall": 0.9795918367346939,
+          "returned": 97,
+          "symbols": 30,
+          "true_positives": 96,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 98,
+      "f1": 0.9846153846153847,
+      "outside_truth": 0,
+      "precision": 0.9896907216494846,
+      "recall": 0.9795918367346939,
+      "returned": 97,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 96,
+      "unverified_cells": 0
+    },
+    "zap/cbm/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 98,
+          "f1": 0.9846153846153847,
+          "precision": 0.9896907216494846,
+          "recall": 0.9795918367346939,
+          "returned": 97,
+          "symbols": 30,
+          "true_positives": 96,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 98,
+      "f1": 0.9846153846153847,
+      "outside_truth": 0,
+      "precision": 0.9896907216494846,
+      "recall": 0.9795918367346939,
+      "returned": 97,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 96,
+      "unverified_cells": 0
+    },
+    "zap/codegraph/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 98,
+          "f1": 0.9948717948717948,
+          "precision": 1.0,
+          "recall": 0.9897959183673469,
+          "returned": 97,
+          "symbols": 30,
+          "true_positives": 97,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 98,
+      "f1": 0.9948717948717948,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.9897959183673469,
+      "returned": 97,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 97,
+      "unverified_cells": 0
+    },
+    "zap/codegraph/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 98,
+          "f1": 0.9948717948717948,
+          "precision": 1.0,
+          "recall": 0.9897959183673469,
+          "returned": 97,
+          "symbols": 30,
+          "true_positives": 97,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 98,
+      "f1": 0.9948717948717948,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.9897959183673469,
+      "returned": 97,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 97,
+      "unverified_cells": 0
+    },
+    "zap/codeql/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 98,
+          "f1": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "returned": 98,
+          "symbols": 30,
+          "true_positives": 98,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 98,
+      "f1": 1.0,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "returned": 98,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 98,
+      "unverified_cells": 0
+    },
+    "zap/codeql/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 0,
+      "f1": null,
+      "precision": null,
+      "reason": "codeql does not expose a persistent MCP server",
+      "recall": null,
+      "returned": 0,
+      "status": "not_supported",
+      "symbols": 0,
+      "true_positives": 0,
+      "unverified_cells": 0
+    },
+    "zap/devmap/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 98,
+          "f1": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "returned": 98,
+          "symbols": 30,
+          "true_positives": 98,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 98,
+      "f1": 1.0,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "returned": 98,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 98,
+      "unverified_cells": 0
+    },
+    "zap/devmap/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 98,
+          "f1": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "returned": 98,
+          "symbols": 30,
+          "true_positives": 98,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 98,
+      "f1": 1.0,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "returned": 98,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 98,
+      "unverified_cells": 0
+    },
+    "zap/gitnexus/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 98,
+          "f1": 0.9574468085106383,
+          "precision": 1.0,
+          "recall": 0.9183673469387755,
+          "returned": 90,
+          "symbols": 30,
+          "true_positives": 90,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 98,
+      "f1": 0.9574468085106383,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.9183673469387755,
+      "returned": 90,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 90,
+      "unverified_cells": 0
+    },
+    "zap/gitnexus/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 98,
+          "f1": 0.9574468085106383,
+          "precision": 1.0,
+          "recall": 0.9183673469387755,
+          "returned": 90,
+          "symbols": 30,
+          "true_positives": 90,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 98,
+      "f1": 0.9574468085106383,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.9183673469387755,
+      "returned": 90,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 90,
+      "unverified_cells": 0
+    },
+    "zap/gortex/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 98,
+          "f1": 0.98989898989899,
+          "precision": 0.98,
+          "recall": 1.0,
+          "returned": 100,
+          "symbols": 30,
+          "true_positives": 98,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 98,
+      "f1": 0.98989898989899,
+      "outside_truth": 0,
+      "precision": 0.98,
+      "recall": 1.0,
+      "returned": 100,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 98,
+      "unverified_cells": 0
+    },
+    "zap/gortex/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 98,
+          "f1": 0.98989898989899,
+          "precision": 0.98,
+          "recall": 1.0,
+          "returned": 100,
+          "symbols": 30,
+          "true_positives": 98,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 98,
+      "f1": 0.98989898989899,
+      "outside_truth": 0,
+      "precision": 0.98,
+      "recall": 1.0,
+      "returned": 100,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 98,
+      "unverified_cells": 0
+    },
+    "zap/graphify/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 98,
+          "f1": 0.962962962962963,
+          "precision": 1.0,
+          "recall": 0.9285714285714286,
+          "returned": 91,
+          "symbols": 30,
+          "true_positives": 91,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 98,
+      "f1": 0.962962962962963,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.9285714285714286,
+      "returned": 91,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 91,
+      "unverified_cells": 0
+    },
+    "zap/graphify/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 98,
+          "f1": 0.962962962962963,
+          "precision": 1.0,
+          "recall": 0.9285714285714286,
+          "returned": 91,
+          "symbols": 30,
+          "true_positives": 91,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 98,
+      "f1": 0.962962962962963,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.9285714285714286,
+      "returned": 91,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 91,
+      "unverified_cells": 0
+    },
+    "zap/serena/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 0,
+      "f1": null,
+      "precision": null,
+      "reason": "serena does not expose a CLI callers interface",
+      "recall": null,
+      "returned": 0,
+      "status": "not_supported",
+      "symbols": 0,
+      "true_positives": 0,
+      "unverified_cells": 0
+    },
+    "zap/serena/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 98,
+          "f1": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "returned": 98,
+          "symbols": 30,
+          "true_positives": 98,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 98,
+      "f1": 1.0,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "returned": 98,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 98,
+      "unverified_cells": 0
+    },
+    "zod/aider/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 0,
+      "f1": null,
+      "precision": null,
+      "reason": "aider does not expose a CLI callers interface",
+      "recall": null,
+      "returned": 0,
+      "status": "not_supported",
+      "symbols": 0,
+      "true_positives": 0,
+      "unverified_cells": 0
+    },
+    "zod/aider/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 0,
+      "f1": null,
+      "precision": null,
+      "reason": "aider does not expose a persistent MCP server",
+      "recall": null,
+      "returned": 0,
+      "status": "not_supported",
+      "symbols": 0,
+      "true_positives": 0,
+      "unverified_cells": 0
+    },
+    "zod/cbm/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 70,
+          "f1": 0.7272727272727273,
+          "precision": 1.0,
+          "recall": 0.5714285714285714,
+          "returned": 40,
+          "symbols": 30,
+          "true_positives": 40,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 70,
+      "f1": 0.7272727272727273,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.5714285714285714,
+      "returned": 40,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 40,
+      "unverified_cells": 0
+    },
+    "zod/cbm/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 70,
+          "f1": 0.7272727272727273,
+          "precision": 1.0,
+          "recall": 0.5714285714285714,
+          "returned": 40,
+          "symbols": 30,
+          "true_positives": 40,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 70,
+      "f1": 0.7272727272727273,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.5714285714285714,
+      "returned": 40,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 40,
+      "unverified_cells": 0
+    },
+    "zod/codegraph/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 70,
+          "f1": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "returned": 70,
+          "symbols": 30,
+          "true_positives": 70,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 70,
+      "f1": 1.0,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "returned": 70,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 70,
+      "unverified_cells": 0
+    },
+    "zod/codegraph/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 70,
+          "f1": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "returned": 70,
+          "symbols": 30,
+          "true_positives": 70,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 70,
+      "f1": 1.0,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "returned": 70,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 70,
+      "unverified_cells": 0
+    },
+    "zod/codeql/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 70,
+          "f1": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "returned": 70,
+          "symbols": 30,
+          "true_positives": 70,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 70,
+      "f1": 1.0,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "returned": 70,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 70,
+      "unverified_cells": 0
+    },
+    "zod/codeql/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 0,
+      "f1": null,
+      "precision": null,
+      "reason": "codeql does not expose a persistent MCP server",
+      "recall": null,
+      "returned": 0,
+      "status": "not_supported",
+      "symbols": 0,
+      "true_positives": 0,
+      "unverified_cells": 0
+    },
+    "zod/devmap/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 70,
+          "f1": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "returned": 70,
+          "symbols": 30,
+          "true_positives": 70,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 70,
+      "f1": 1.0,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "returned": 70,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 70,
+      "unverified_cells": 0
+    },
+    "zod/devmap/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 70,
+          "f1": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "returned": 70,
+          "symbols": 30,
+          "true_positives": 70,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 70,
+      "f1": 1.0,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "returned": 70,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 70,
+      "unverified_cells": 0
+    },
+    "zod/gitnexus/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 70,
+          "f1": 0.7272727272727273,
+          "precision": 1.0,
+          "recall": 0.5714285714285714,
+          "returned": 40,
+          "symbols": 30,
+          "true_positives": 40,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 70,
+      "f1": 0.7272727272727273,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.5714285714285714,
+      "returned": 40,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 40,
+      "unverified_cells": 0
+    },
+    "zod/gitnexus/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 70,
+          "f1": 0.7272727272727273,
+          "precision": 1.0,
+          "recall": 0.5714285714285714,
+          "returned": 40,
+          "symbols": 30,
+          "true_positives": 40,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 70,
+      "f1": 0.7272727272727273,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.5714285714285714,
+      "returned": 40,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 40,
+      "unverified_cells": 0
+    },
+    "zod/gortex/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 70,
+          "f1": 0.7272727272727273,
+          "precision": 1.0,
+          "recall": 0.5714285714285714,
+          "returned": 40,
+          "symbols": 30,
+          "true_positives": 40,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 70,
+      "f1": 0.7272727272727273,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.5714285714285714,
+      "returned": 40,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 40,
+      "unverified_cells": 0
+    },
+    "zod/gortex/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 70,
+          "f1": 0.7272727272727273,
+          "precision": 1.0,
+          "recall": 0.5714285714285714,
+          "returned": 40,
+          "symbols": 30,
+          "true_positives": 40,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 70,
+      "f1": 0.7272727272727273,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 0.5714285714285714,
+      "returned": 40,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 40,
+      "unverified_cells": 0
+    },
+    "zod/graphify/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 70,
+          "f1": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "returned": 70,
+          "symbols": 30,
+          "true_positives": 70,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 70,
+      "f1": 1.0,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "returned": 70,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 70,
+      "unverified_cells": 0
+    },
+    "zod/graphify/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 70,
+          "f1": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "returned": 70,
+          "symbols": 30,
+          "true_positives": 70,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 70,
+      "f1": 1.0,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "returned": 70,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 70,
+      "unverified_cells": 0
+    },
+    "zod/serena/cli": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 0,
+      "f1": null,
+      "precision": null,
+      "reason": "serena does not expose a CLI callers interface",
+      "recall": null,
+      "returned": 0,
+      "status": "not_supported",
+      "symbols": 0,
+      "true_positives": 0,
+      "unverified_cells": 0
+    },
+    "zod/serena/mcp": {
+      "by_stratum": {
+        "direct": {
+          "capped_answers": 0,
+          "expected": 70,
+          "f1": 1.0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "returned": 70,
+          "symbols": 30,
+          "true_positives": 70,
+          "unverified_cells": 0
+        },
+        "interface": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        },
+        "namesake": {
+          "capped_answers": 0,
+          "expected": 0,
+          "f1": null,
+          "precision": null,
+          "recall": null,
+          "returned": 0,
+          "symbols": 0,
+          "true_positives": 0,
+          "unverified_cells": 0
+        }
+      },
+      "capped_answers": 0,
+      "expected": 70,
+      "f1": 1.0,
+      "outside_truth": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "returned": 70,
+      "status": "measured",
+      "symbols": 30,
+      "true_positives": 70,
+      "unverified_cells": 0
+    }
+  },
+  "mode": "accuracy",
+  "oracles": {
+    "click": [
+      {
+        "name": "scip-python",
+        "sha256": "ce60dd39157c8f52d8f9de8f060743e1135b697c52253de65521a19b84e19d2a",
+        "version": "0.6.8"
+      }
+    ],
+    "ripgrep": [
+      {
+        "name": "rust-analyzer",
+        "sha256": "cde2276ac7fcf0b09c6b5fdcb1983a3f49873e8e5c6281e6f3b19a2c78db8a64",
+        "version": "1.97.0"
+      }
+    ],
+    "zap": [
+      {
+        "name": "scip-go",
+        "sha256": "db4127ce6f621e90c85d768b975eeb6d89ebccdf1b2145a7801bf7a5e76048f3",
+        "version": "0.2.10"
+      }
+    ],
+    "zod": [
+      {
+        "name": "scip-typescript",
+        "sha256": "93af70e01acafc98d85aa31bf522b6f2fa1a39a482e8356826223245b7c9dc07",
+        "version": "0.6.2"
+      }
+    ]
+  },
+  "repositories": [
+    "click",
+    "zap",
+    "ripgrep",
+    "zod"
+  ],
+  "run_date": "2026-12-25",
+  "run_id": "20261225-peer-accuracy",
+  "session_id": "20261225-peer-accuracy",
+  "skipped_tools": [
+    "scip",
+    "semgrep"
+  ],
+  "tools": [
+    "devmap",
+    "codegraph",
+    "cbm",
+    "gitnexus",
+    "graphify",
+    "gortex",
+    "serena",
+    "aider",
+    "codeql"
+  ]
+}

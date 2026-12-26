@@ -359,9 +359,11 @@ func isVerifyReportCacheable(r VerifyReport) bool {
 }
 
 // isDedupReportCacheable reports whether a DedupReport completed cleanly
-// without degraded signals or a degraded merge-queue plan.
+// without degraded signals or a degraded merge-queue plan. An advisory code
+// does not fail the check, but it means a comparison did not run, so the next
+// delivery must retry it instead of replaying the gap.
 func isDedupReportCacheable(r DedupReport) bool {
-	if len(r.Degraded) > 0 {
+	if len(r.Degraded) > 0 || len(r.Advisory) > 0 {
 		return false
 	}
 	if mergeQueuePlanIsDegraded(r.MergeQueuePlan) {

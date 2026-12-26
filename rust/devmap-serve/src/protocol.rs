@@ -1490,6 +1490,18 @@ fn scope_from(
     devmap_query::SymbolScope::new(paths, languages).map_err(|err| err.to_string())
 }
 
+/// A ranked question (`ask`, `ask_evidence`, `context_pack`) must say something.
+fn refuse_blank_question(query: &str) -> Result<(), String> {
+    if query.trim().is_empty() {
+        return Err(
+            "a question requires a non-empty `query`; pass a plain-language question or a description \
+of the behaviour to find"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// A row limit for a workspace answer: refused, not clamped, outside the
 /// range the schema declares.
 fn check_workspace_rows(limit: u32) -> Result<(), String> {
@@ -1879,7 +1891,13 @@ filter for non-semantic search); pass a symbol name or prefix in `query`, or nar
             budget,
             min_confidence,
             ..
-        } => (query.as_str(), *budget, 1, *min_confidence),
+        } => {
+            // A blank question ranks nothing, and an empty ranking reads as
+            // "nothing here matches": the caller has to hear that it asked
+            // nothing instead.
+            refuse_blank_question(query)?;
+            (query.as_str(), *budget, 1, *min_confidence)
+        }
         IpcCommand::ContextPack {
             query,
             budget,
@@ -1889,6 +1907,7 @@ filter for non-semantic search); pass a symbol name or prefix in `query`, or nar
             min_confidence,
             ..
         } => {
+            refuse_blank_question(query)?;
             if *max_hops > devmap_query::CONTEXT_PACK_MAX_HOPS {
                 return Err(format!(
                     "max_hops exceeds ceiling of {}",
@@ -4572,7 +4591,7 @@ fn load_graph_health_from_store(
                 Some(format!(
                     "code_graph.json reflects the base generation; stacked worktree has {} dirty and {} deleted file(s) — run `devmap build --manifest` to refresh graph_health",
                     overlay.modified_files.len(),
-                    overlay.tombstoned_files.len()
+                    overlay.deleted_count()
                 )),
             )
         }
@@ -8997,6 +9016,12 @@ mod workspace_socket_tests {
     #[test]
     fn validate_request_rejects_blank_unfiltered_search_explore_and_trace() {
         for bad in [
+            json!({"version": 1, "cmd": "ask", "query": ""}),
+            json!({"version": 1, "cmd": "ask", "query": " \t "}),
+            json!({"version": 1, "cmd": "ask", "query": "", "paths": ["src/"]}),
+            json!({"version": 1, "cmd": "ask_evidence", "query": ""}),
+            json!({"version": 1, "cmd": "ask_evidence", "query": "  "}),
+            json!({"version": 1, "cmd": "context_pack", "query": " \n"}),
             json!({"version": 1, "cmd": "search", "query": ""}),
             json!({"version": 1, "cmd": "search", "query": "   \t"}),
             json!({"version": 1, "cmd": "search", "query": "  ", "semantic": true, "paths": ["src/"]}),

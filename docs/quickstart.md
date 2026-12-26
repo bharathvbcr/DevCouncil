@@ -8,7 +8,7 @@ The Go host, task store, verifier, redactor and text search are optional additio
 
 | Goal | What gets installed | Prerequisites |
 |---|---|---|
-| **Code map only (fastest)** | `devmap` in `~/.local/bin` | None (prebuilt installer) or Rust/Cargo |
+| **Code map only** | `devmap` in `~/.local/bin` | None (prebuilt release archive) or Rust/Cargo |
 | **Analysis suite (for Manvi & Waylode)** | `devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact` | Git, Rust/Cargo, C compiler (`cc`), Go (for `scripts/install.sh`) |
 | **Full DevCouncil suite** | Go host (`devcouncil`/`dev`) + analysis suite | Above + sibling `../gusset` checkout |
 
@@ -257,8 +257,9 @@ devcouncil task status TASK-001 --to done
 Verification is opt-in; the default mode is `off`. Check `status`,
 `verification_skipped`, `rigor_applied`, `rigor_skipped_reason`,
 `coverage_measured` and `coverage_skipped_reason`. The `--sandbox` flag accepts
-only `local` (verification commands run on the host); any other value exits 2
-(`verify.ParseSandbox`). There is no Docker/Nix isolation.
+`local` (the default: verification commands run on the host) and `readonly` (the same,
+with the repository read-only, through `bwrap` or macOS `sandbox-exec`). A value this
+host cannot provide exits 2 (`verify.ParseSandbox`). There is no Docker/Nix isolation.
 
 The task store is `.devcouncil/state.sqlite`, or the path named by the
 `workbench.db` key in `.devcouncil/config.yaml`. That path must be a file inside

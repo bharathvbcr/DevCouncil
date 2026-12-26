@@ -1208,7 +1208,7 @@ impl Store {
     /// key it by generation: the resolver stamp is read from that generation's
     /// row and the epoch it is compared with is compiled in.
     fn payload_is_current_locked(&self, conn: &rusqlite::Connection) -> Result<bool> {
-        Ok(Self::extraction_is_current_on(conn)?
+        Ok(Self::extraction_is_whole_on(conn)?
             && self.resolver_stamp_on(conn)? == ResolverStamp::Current)
     }
 
@@ -1227,7 +1227,11 @@ impl Store {
     /// no external SQLite write has mutated `generations.analysis_json` since the
     /// last verified commit). In-memory stores have no file/WAL watermark to
     /// detect direct SQL mutations and fall back to `generations.analysis_json`.
-    fn analysis_meta_trusted(&self, conn: &rusqlite::Connection, generation: u32) -> Result<bool> {
+    pub(super) fn analysis_meta_trusted(
+        &self,
+        conn: &rusqlite::Connection,
+        generation: u32,
+    ) -> Result<bool> {
         if self.db_path.is_none() {
             return Ok(false);
         }
@@ -1329,7 +1333,28 @@ impl Store {
         Self::extraction_is_current_on(&conn)
     }
 
+    /// [`Self::extraction_is_whole_on`] for a reader. The rows of a stripped
+    /// store were computed before its documents were, so it is answered from as
+    /// it is.
     fn extraction_is_current_on(conn: &rusqlite::Connection) -> Result<bool> {
+        Self::extraction_has_the_current_identity(conn, |analyzer| {
+            analyzer
+                .strip_suffix(crate::strip::STRIPPED)
+                .unwrap_or(analyzer)
+        })
+    }
+
+    /// Whether every stored document is what this binary extracts from its
+    /// file. Not so for one that was stripped for an archive: a build that
+    /// resolves from it would lose the edges its literals led to.
+    fn extraction_is_whole_on(conn: &rusqlite::Connection) -> Result<bool> {
+        Self::extraction_has_the_current_identity(conn, |analyzer| analyzer)
+    }
+
+    fn extraction_has_the_current_identity(
+        conn: &rusqlite::Connection,
+        identity: fn(&str) -> &str,
+    ) -> Result<bool> {
         let mut stmt = conn.prepare(
             // Three short columns of a row that also holds the file's document:
             // the index answers without reading one page per file.
@@ -1358,7 +1383,7 @@ impl Store {
             // A NULL version predates these columns: unknown identity is not a
             // matching one.
             if grammar.as_deref() != Some(current_grammar.as_str())
-                || analyzer.as_deref() != Some(current_analyzer.as_str())
+                || analyzer.as_deref().map(identity) != Some(current_analyzer.as_str())
             {
                 return Ok(false);
             }
@@ -1572,6 +1597,36 @@ impl Store {
         )?;
         let rows = stmt
             .query_map(params![payload_id], stored_symbol_from_row)?
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(rows))
+    }
+
+    /// The symbols `generation` holds for `path`, in the order
+    /// [`Self::all_symbols`] lists them. `None` when the store no longer holds
+    /// `generation`; an empty list is a file it does not index or that declares
+    /// nothing.
+    pub fn symbols_for_file_in_generation(
+        &self,
+        generation: u32,
+        path: &str,
+    ) -> Result<Option<Vec<StoredSymbol>>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT n.name, n.qualified_name, n.kind, p.path,
+                    n.span_start, n.span_end, n.is_exported, f.content_hash
+             FROM paths p
+             JOIN file_rows r ON r.file_id = p.id
+              AND r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+             JOIN payload_nodes n ON n.payload_id = r.payload_id
+             JOIN file_payloads f ON f.payload_id = r.payload_id
+             WHERE p.path = ?2
+             ORDER BY r.row_id, n.ord_in_file",
+        )?;
+        let rows = stmt
+            .query_map(params![generation, path], stored_symbol_from_row)?
             .collect::<Result<Vec<_>>>()?;
         Ok(Some(rows))
     }
@@ -2941,7 +2996,7 @@ generation {latest}; run `devmap status` to re-verify",
             return Ok(None);
         }
         let conn = lock_conn(&self.conn)?;
-        if !Self::extraction_is_current_on(&conn)? {
+        if !Self::extraction_is_whole_on(&conn)? {
             return Ok(Some(
                 "stored extraction payload is obsolete; rebuild with the current analyzer"
                     .to_string(),
@@ -3072,6 +3127,19 @@ generation {latest}; run `devmap status` to re-verify",
                 Some(false),
                 Some(
                     "source discovery refusals differ from the indexed generation; rebuild required"
+                        .to_string(),
+                ),
+                None,
+            ));
+        }
+        // A manifest read past an ignore rule is in no file hash, so an edit
+        // of its `main` or `exports` shows only here.
+        if current.unindexed_manifests != stored.unindexed_manifests {
+            return Ok((
+                Some(false),
+                Some(
+                    "a workspace manifest outside the index differs from the indexed generation; \
+                     rebuild required"
                         .to_string(),
                 ),
                 None,
@@ -3529,7 +3597,7 @@ generation {latest}; run `devmap status` to re-verify",
     ///
     /// Read before the rows a held answer is computed from, so a commit that
     /// lands in between can only make the answer look older than it is.
-    fn connection_stamp(conn: &rusqlite::Connection) -> Result<ConnectionStamp> {
+    pub(super) fn connection_stamp(conn: &rusqlite::Connection) -> Result<ConnectionStamp> {
         Ok(ConnectionStamp {
             data_version: conn.query_row("PRAGMA data_version", [], |row| row.get(0))?,
             changes: conn.total_changes(),
@@ -3731,6 +3799,7 @@ generation {latest}; run `devmap status` to re-verify",
         let inventory = crate::DiscoveryInventory {
             refusals: read(crate::GAP_DISCOVERY_REFUSED)?,
             over_limit: read(crate::GAP_OVER_LIMIT)?,
+            unindexed_manifests: read(crate::GAP_UNINDEXED_MANIFEST)?,
         };
         drop(stmt);
         drop(snapshot);

@@ -598,3 +598,27 @@ func TestASparseCheckoutIsRefused(t *testing.T) {
 		t.Fatalf("a sparse checkout was named %s", s)
 	}
 }
+
+// Whether a submodule has changes is not for a git the superproject carries to
+// say, although to the submodule alone it would be from outside.
+func TestASubmoduleIsNotAskedWithTheSuperprojectsGit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the planted git is a shell script")
+	}
+	r := newSubjectRepo(t)
+	source := newSubjectRepo(t)
+	r.run("-c", "protocol.file.allow=always", "submodule", "add", "-q", source.root, "sub")
+	r.run("commit", "-qm", "sub")
+	r.subject()
+	r.write("sub/new.go", "package a\n")
+	// build is ignored, so the stand-in itself is no change.
+	r.write("build/git", "#!/bin/sh\ncase \"$*\" in *status*) exit 0 ;; esac\nexec '"+r.git+"' \"$@\"\n")
+	// #nosec G302 -- an executable stand-in; the execute bit is the point.
+	if err := os.Chmod(filepath.Join(r.root, "build", "git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Join(r.root, "build")+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if s, err := verify.WorkingTreeSubject(t.Context(), r.root); err == nil || !strings.Contains(err.Error(), "sub has changes") {
+		t.Fatalf("subject %q (%v), want the change in the submodule named", s, err)
+	}
+}

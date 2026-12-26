@@ -889,7 +889,8 @@ impl Store {
     /// The sweep reads every referencing table, which a one-file edit must not
     /// pay for; the threshold bounds the dictionary at 1.25 times what it
     /// needs. Ids are allocated upwards, so `MAX(id)` measures the growth.
-    pub(super) fn retire_symbol_texts(tx: &Connection) -> Result<usize> {
+    /// `always` sweeps whatever the growth.
+    pub(crate) fn retire_symbol_texts(tx: &Connection, always: bool) -> Result<usize> {
         const MIN_GROWTH: i64 = 4096;
         let high: i64 =
             tx.query_row("SELECT COALESCE(MAX(id), 0) FROM symbol_texts", [], |row| {
@@ -902,7 +903,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
-        if let Some(swept) = swept {
+        if let Some(swept) = swept.filter(|_| !always) {
             if high - swept <= (swept / 4).max(MIN_GROWTH) {
                 return Ok(0);
             }
@@ -1002,7 +1003,7 @@ mod tests {
     fn a_sweep_keeps_every_named_symbol_and_only_those() {
         let conn = store_with_symbols(5000);
         conn.execute_batch(NAME_ONE_THROUGH_TEN).unwrap();
-        assert_eq!(Store::retire_symbol_texts(&conn).unwrap(), 4990);
+        assert_eq!(Store::retire_symbol_texts(&conn, false).unwrap(), 4990);
         let kept: Vec<i64> = conn
             .prepare("SELECT id FROM symbol_texts ORDER BY id")
             .unwrap()
@@ -1024,7 +1025,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                Store::retire_symbol_texts(&conn).unwrap() > 0,
+                Store::retire_symbol_texts(&conn, false).unwrap() > 0,
                 sweeps,
                 "highest id {highest}"
             );

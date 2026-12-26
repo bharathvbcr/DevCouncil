@@ -76,6 +76,11 @@ required-features = ["parse"]
 name = "v47_interned_rows"
 required-features = ["parse"]
 
+# Builds its generations from extracted source.
+[[test]]
+name = "v48_shared_copies"
+required-features = ["parse"]
+
 # Builds its generation from extracted source.
 [[test]]
 name = "full_text_damage_open"

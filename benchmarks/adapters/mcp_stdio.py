@@ -179,10 +179,24 @@ class McpStdioClient:
         return result
 
 
+def _text_payload(text: str) -> Any:
+    """JSON if the text is JSON, allowing GitNexus's "---" hint after it; else the raw text."""
+    try:
+        value, end = json.JSONDecoder().raw_decode(text)
+    except json.JSONDecodeError:
+        return {"native_text": text}
+    rest = text[end:].strip()
+    return value if not rest or rest.startswith("---") else {"native_text": text}
+
+
 def unwrap_mcp_result(value: Any) -> Any:
     """Unwrap structuredContent or single text JSON payload from an MCP tools/call result."""
     if isinstance(value, dict) and "structuredContent" in value:
-        return value["structuredContent"]
+        inner = value["structuredContent"]
+        if isinstance(inner, dict) and set(inner) == {"result"} and isinstance(inner["result"], str):
+            # FastMCP wraps a tool that returns text as {"result": "<json>"}.
+            return _text_payload(inner["result"])
+        return inner
     if isinstance(value, dict) and isinstance(value.get("content"), list):
         texts = [
             item["text"]
@@ -190,8 +204,5 @@ def unwrap_mcp_result(value: Any) -> Any:
             if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
         ]
         if len(texts) == 1:
-            try:
-                return json.loads(texts[0])
-            except json.JSONDecodeError:
-                return {"native_text": texts[0]}
+            return _text_payload(texts[0])
     return value

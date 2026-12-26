@@ -392,6 +392,9 @@ reason = "pkg_a must not depend on pkg_b"
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_devmap"))
             .current_dir(&root)
+            // A verdict is due, and on a busy machine the default of 30 ms can
+            // pass before the walk ends.
+            .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "120000")
             .args(["--db"])
             .arg(&db)
             .args(&args)

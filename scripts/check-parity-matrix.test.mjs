@@ -513,7 +513,7 @@ test("validation rejects unverified cells missing or with invalid verification_p
   c2.verification_path = "manual_guess";
 
   const c3 = data.cells.find(
-    (c) => c.tool_id === "semgrep" && c.dimension_id === "impact_affected_test_recall"
+    (c) => c.tool_id === "serena" && c.dimension_id === "impact_affected_test_recall"
   );
   c3.blocker_reason = "   ";
 
@@ -527,7 +527,7 @@ test("validation rejects unverified cells missing or with invalid verification_p
     `expected invalid verification_path error, got: ${errors.join("; ")}`
   );
   assert.ok(
-    errors.some((e) => e.includes("Semgrep") && e.includes("blocker_reason")),
+    errors.some((e) => e.includes("Serena") && e.includes("blocker_reason")),
     `expected empty blocker_reason error, got: ${errors.join("; ")}`
   );
   assert.deepEqual(VERIFICATION_PATHS, ["public_doc", "accuracy_harness", "competition_bench", "not_applicable"]);
@@ -677,11 +677,79 @@ test("validation requires manifest_ref on every reproduced_run cell", () => {
   );
 });
 
-test("validation supports accuracy-harness and SCIP-accuracy manifests read-only", () => {
+test("a verified cell needs a measured result from a verified oracle in the run it cites", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "parity-measured-test-"));
+  try {
+    const rel = "benchmarks/results/competition/20261225-sample";
+    const runDir = path.join(tmpDir, rel);
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, "REPORT.md"), "# Sample\n");
+    fs.writeFileSync(path.join(runDir, "binaries.json"), JSON.stringify({ cbm: { version: "0.13.0", sha256: "b".repeat(64) } }));
+    const writeRun = (cell, sha256) =>
+      fs.writeFileSync(
+        path.join(runDir, "summary.json"),
+        JSON.stringify({
+          mode: "accuracy",
+          run_date: "2026-12-25",
+          tools: ["cbm"],
+          repositories: ["click"],
+          cells: { "click/cbm/cli": cell },
+          oracles: { click: [{ name: "scip-python", version: "0.6.8", sha256 }] },
+        })
+      );
+    const data = cloneCheckedIn();
+    for (const c of data.cells) {
+      if (c.status === "verified" && !c.source_ref.startsWith("https://")) {
+        c.source_ref = `${rel}/REPORT.md`;
+        c.source_type = "public_doc";
+        delete c.manifest_ref;
+      }
+    }
+    const cell = data.cells.find((c) => c.tool_id === "codebase-memory-mcp" && c.dimension_id === "symbol_reference_accuracy");
+    delete cell.verification_path;
+    delete cell.blocker_reason;
+    Object.assign(cell, {
+      status: "verified",
+      summary: "Sample accuracy",
+      pinned_version: "0.13.0",
+      verified_date: "2026-12-25",
+      source_type: "reproduced_run",
+      source_ref: `${rel}/REPORT.md`,
+      manifest_ref: `${rel}/summary.json`,
+    });
+    const errorsNow = () => validateParityMatrix(data, { repoRoot: tmpDir }).join("; ");
+
+    writeRun({ status: "measured", f1: 0.8 }, "a".repeat(64));
+    assert.equal(errorsNow(), "");
+
+    writeRun({ status: "partially_unverified", f1: null, unverified_cells: 27 }, "a".repeat(64));
+    assert.match(errorsNow(), /codebase-memory-mcp.*no measured/);
+
+    writeRun({ status: "measured", f1: 0.8 }, null);
+    assert.match(errorsNow(), /indexer digest/);
+
+    // An accuracy run holds no timings and no store sizes.
+    writeRun({ status: "measured", f1: 0.8 }, "a".repeat(64));
+    for (const dimension of ["store_size", "query_latency", "index_build_incremental_time"]) {
+      const other = data.cells.find((c) => c.tool_id === "codebase-memory-mcp" && c.dimension_id === dimension);
+      const before = { ...other };
+      Object.assign(other, cell, { dimension_id: dimension });
+      assert.match(errorsNow(), /no measured result/, dimension);
+      for (const key of Object.keys(other)) delete other[key];
+      Object.assign(other, before);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("validation reads accuracy-harness manifests and refuses the SCIP run without an indexer digest", () => {
   const data = cloneCheckedIn();
   const scipCell = data.cells.find(
     (c) => c.tool_id === "devmap" && c.dimension_id === "symbol_reference_accuracy"
   );
+  delete scipCell.verification_path;
+  delete scipCell.blocker_reason;
   Object.assign(scipCell, {
     status: "verified",
     summary: "SCIP-verified caller accuracy: 0.457/1.000/0.627 direct, 0.667/1.000/0.800 interface (9 unverified cells)",
@@ -711,5 +779,6 @@ test("validation supports accuracy-harness and SCIP-accuracy manifests read-only
       e.includes("symbol_reference_accuracy") ||
       e.includes("impact_affected_test_recall")
   );
-  assert.deepEqual(relevant, []);
+  assert.equal(relevant.length, 1);
+  assert.match(relevant[0], /20261218-scip-accuracy.*indexer digest/);
 });
