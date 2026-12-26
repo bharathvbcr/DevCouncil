@@ -4937,6 +4937,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_cmd_and_powershell_execute_quoted_hook_commands_without_injection() {
+        use std::os::windows::process::CommandExt;
         let base = std::env::temp_dir().join(format!(
             "devmap-win-quote-{}-{}",
             std::process::id(),
@@ -4964,8 +4965,13 @@ mod tests {
             HookShellDialect::WindowsCmd,
         )
         .unwrap();
+        // As a host runs it (Node's `shell: true`, Codex): the line reaches
+        // cmd.exe verbatim inside one outer pair of quotes, which `/s` removes.
+        // `arg` would instead write each inner `"` as `\"`, and cmd.exe does not
+        // read a backslash as an escape.
         let status = Command::new("cmd.exe")
-            .args(["/d", "/c", &cmd_line])
+            .args(["/d", "/s", "/c"])
+            .raw_arg(format!("\"{cmd_line}\""))
             .status()
             .expect("cmd.exe runs");
         assert!(status.success(), "cmd.exe failed for {cmd_line}: {status}");

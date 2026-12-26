@@ -1735,7 +1735,7 @@ pub fn reachable_command(
         }
     }
     let chosen = explicit.unwrap_or(executable);
-    match root {
+    let canonical = match root {
         Some(root) => {
             crate::hook::canonical_hook_executable(chosen, root, "register the devmap command")
         }
@@ -1747,7 +1747,10 @@ pub fn reachable_command(
                 chosen.display()
             )
         }),
-    }
+    }?;
+    // The spelling a host's command line takes. It names the file just judged:
+    // a path Windows would read differently without the prefix keeps it.
+    Ok(devmap_extract::subprocess::plain_path(&canonical))
 }
 
 /// One shell-form hook command quoted for `dialect`.
