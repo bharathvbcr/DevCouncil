@@ -87,8 +87,10 @@ func TestNestedArithmeticAndSubstitutionDecideInLinearTime(t *testing.T) {
 		// The ratio is what proves linearity; this ceiling (CPU time per
 		// decision) only catches a uniformly slow decision. It sits under the
 		// audited 21 s regression and well over what a shared CI runner takes
-		// (alternating measured 3.8 s there, 1 s per 32 KB).
-		if b > 15*time.Second {
+		// (alternating measured 3.8 s there, 1 s per 32 KB). The race detector
+		// makes the same decision about 4 times as slow (2.1 s against 8.6 s on
+		// one machine; 16.5 s on a shared runner), and the regression with it.
+		if b > raceSlowdown*15*time.Second {
 			t.Errorf("%s: %d bytes took %v of CPU to decide", name, len(large), b)
 		}
 	}
