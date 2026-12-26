@@ -35,9 +35,9 @@ const fn delta(what: &'static str, path: &'static str, text: &'static str) -> Ed
     }
 }
 
-fn indexed(corpus: &[Extraction]) -> Resolver {
+fn indexed(corpus: &[Extraction], manifests: &ProjectManifests) -> Resolver {
     let mut resolver = Resolver::new();
-    resolver.index_project_manifests(&ProjectManifests::default());
+    resolver.index_project_manifests(manifests);
     resolver.index_extractions(corpus);
     resolver
 }
@@ -54,12 +54,16 @@ fn resolved(resolver: &Resolver, corpus: &[Extraction]) -> (String, String) {
 
 /// Apply `edits` in turn to `files`, by delta wherever one is accepted.
 fn edits_equal_a_cold_index(files: &Files, edits: &[Edit]) {
+    edits_equal_a_cold_index_of(&ProjectManifests::default(), files, edits);
+}
+
+fn edits_equal_a_cold_index_of(manifests: &ProjectManifests, files: &Files, edits: &[Edit]) {
     let mut corpus: Vec<Extraction> = files
         .iter()
         .map(|(path, text)| extract_file(path, text))
         .collect();
     corpus.sort_by(|a, b| a.file_path.cmp(&b.file_path));
-    let mut warm = indexed(&corpus);
+    let mut warm = indexed(&corpus, manifests);
     for edit in edits {
         let what = edit.what;
         let next = extract_file(edit.path, edit.text);
@@ -74,7 +78,7 @@ fn edits_equal_a_cold_index(files: &Files, edits: &[Edit]) {
             edit.by_delta,
             "{what}: {outcome:?}"
         );
-        let cold = indexed(&corpus);
+        let cold = indexed(&corpus, manifests);
         if !edit.by_delta {
             warm = cold;
             continue;
@@ -494,4 +498,255 @@ fn a_rust_block_glob_moves_with_its_file() {
             ),
         ],
     );
+}
+
+/// An edit is often seen before it parses. A Rust file no other file globs,
+/// in a crate no other crate globs, takes and loses a syntax error alone.
+#[test]
+fn a_rust_file_that_stops_parsing_for_a_while() {
+    edits_equal_a_cold_index(
+        &[
+            ("src/lib.rs", "mod a;\nmod b;\nmod globbed;\nmod user;\n"),
+            ("src/a.rs", "pub fn one() -> i32 {\n    two()\n}\npub fn two() -> i32 {\n    2\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() {\n        one();\n    }\n}\n"),
+            ("src/b.rs", "pub fn b() -> i32 {\n    crate::a::one()\n}\n"),
+            ("src/globbed.rs", "pub fn shared() -> i32 {\n    1\n}\npub fn more() -> i32 {\n    2\n}\n"),
+            ("src/user.rs", "use crate::globbed::*;\npub fn u() -> i32 {\n    shared() + missing()\n}\n"),
+        ],
+        &[
+            delta("an error in a body", "src/a.rs", "pub fn one() -> i32 {\n    let x = (1 + ;\n    two()\n}\npub fn two() -> i32 {\n    2\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() {\n        one();\n    }\n}\n"),
+            delta("a second broken file", "src/b.rs", "pub fn b() -> i32 {\n    let y = (;\n    crate::a::one()\n}\n"),
+            delta("the first one mended", "src/a.rs", "pub fn one() -> i32 {\n    two()\n}\npub fn two() -> i32 {\n    2\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() {\n        one();\n    }\n}\n"),
+            delta("the second one mended", "src/b.rs", "pub fn b() -> i32 {\n    crate::a::one()\n}\n"),
+            full("a globbed file breaks", "src/globbed.rs", "pub fn shared() -> i32 {\n    let x = (1 + ;\n    1\n}\npub fn more() -> i32 {\n    2\n}\n"),
+            delta("a globbed file stays broken", "src/globbed.rs", "pub fn shared() -> i32 {\n    let x = (11 + ;\n    1\n}\npub fn more() -> i32 {\n    2\n}\n"),
+            full("a globbed file is mended", "src/globbed.rs", "pub fn shared() -> i32 {\n    1\n}\npub fn more() -> i32 {\n    2\n}\n"),
+        ],
+    );
+}
+
+/// The part of a script the parser could not read may hold a declaration, which
+/// only the file itself asks about, or `__all__`, which a star import does.
+#[test]
+fn a_script_that_stops_parsing_for_a_while() {
+    edits_equal_a_cold_index(
+        &[
+            ("lone.py", "def lone():\n    return gone()\n"),
+            ("m.py", "def shared():\n    return 1\n"),
+            (
+                "star.py",
+                "from m import *\n\n\ndef g():\n    shared()\n    other()\n",
+            ),
+            ("t.ts", "export function t() { return gone(); }\n"),
+            (
+                "u.ts",
+                "import { t } from './t';\nexport function u() { return t(); }\n",
+            ),
+        ],
+        &[
+            delta(
+                "a Python file breaks",
+                "lone.py",
+                "def lone():\n    return gone()\n\n\nx = = (\n",
+            ),
+            delta(
+                "a Python file is mended",
+                "lone.py",
+                "def lone():\n    return gone()\n",
+            ),
+            full(
+                "a starred file breaks",
+                "m.py",
+                "def shared():\n    return 1\n\n\nx = = (\n",
+            ),
+            full(
+                "a starred file is mended",
+                "m.py",
+                "def shared():\n    return 1\n",
+            ),
+            delta(
+                "a TypeScript file breaks",
+                "t.ts",
+                "export function t() { return gone(); }\nlet = = (;\n",
+            ),
+            delta(
+                "a TypeScript file is mended",
+                "t.ts",
+                "export function t() { return gone(); }\n",
+            ),
+        ],
+    );
+}
+
+/// A Go file's parse state decides for its package, whether or not the error
+/// can hide a name.
+#[test]
+fn a_go_file_that_stops_parsing_for_a_while() {
+    let whole = "package p\n\ntype T struct{}\n\nfunc (t T) Run() int { return 1 }\n\nfunc F() int {\n\tt := T{}\n\treturn t.Run()\n}\n";
+    edits_equal_a_cold_index(
+        &[
+            ("p/a.go", whole),
+            ("p/b.go", "package p\n\nfunc G() int {\n\tt := T{}\n\treturn t.Run() + F()\n}\n"),
+        ],
+        &[
+            full("an error with no name in it", "p/a.go", "package p\n\ntype T struct{}\n\nfunc (t T) Run() int { return 1 }\n\nfunc F() int {\n\tt := T{}\n\treturn t.Run() + )\n}\n"),
+            full("mended", "p/a.go", whole),
+        ],
+    );
+}
+
+/// The manifests of crates that sit side by side, each with those it needs.
+fn crates(dirs: &[(&str, &[&str])]) -> ProjectManifests {
+    let rust_crates = dirs
+        .iter()
+        .map(|(dir, needs)| {
+            let mut toml = format!("[package]\nname = \"{dir}\"\n[dependencies]\n");
+            for name in *needs {
+                toml.push_str(&format!("{name} = {{ path = \"../{name}\" }}\n"));
+            }
+            devmap_extract::gomod::parse_cargo_manifest(dir, &toml)
+                .unwrap()
+                .package
+                .unwrap()
+        })
+        .collect();
+    ProjectManifests {
+        rust_crates,
+        ..ProjectManifests::default()
+    }
+}
+
+/// A crate with a file the parser could not read may export any macro, so what
+/// `noop!` means in a crate that globs it hangs on a file neither names.
+#[test]
+fn a_file_of_a_globbed_crate_that_stops_parsing() {
+    let part = "pub fn part() -> i32 {\n    1\n}\n";
+    let broken = "pub fn part() -> i32 {\n    let x = (1 + ;\n    1\n}\n";
+    let user = "macro_rules! noop { () => {}; }\nuse dep::api::*;\npub fn f() {\n    noop!();\n    shared();\n}\n";
+    let files = [
+        ("app/src/lib.rs", user),
+        ("dep/src/lib.rs", "pub mod api;\nmod part;\nmod other;\n"),
+        ("dep/src/api.rs", "pub fn shared() {}\n"),
+        ("dep/src/part.rs", part),
+        ("dep/src/other.rs", "pub fn other() {}\n"),
+        ("lone/src/lib.rs", part),
+    ];
+    edits_equal_a_cold_index_of(
+        &crates(&[("app", &["dep"]), ("dep", &[]), ("lone", &[])]),
+        &files,
+        &[
+            delta("a crate nobody globs breaks", "lone/src/lib.rs", broken),
+            full("a globbed crate breaks", "dep/src/part.rs", broken),
+            delta(
+                "in a second file",
+                "dep/src/other.rs",
+                "pub fn other() { let y = (; }\n",
+            ),
+            delta("the first is mended", "dep/src/part.rs", part),
+            full("and the second", "dep/src/other.rs", "pub fn other() {}\n"),
+            delta("a crate nobody globs is mended", "lone/src/lib.rs", part),
+        ],
+    );
+}
+
+/// The same through `#[macro_use] extern crate`, with no glob at all.
+#[test]
+fn a_file_of_a_macro_use_crate_that_stops_parsing() {
+    let part = "pub fn part() -> i32 {\n    1\n}\n";
+    edits_equal_a_cold_index_of(
+        &crates(&[("app", &["dep"]), ("dep", &[])]),
+        &[
+            ("app/src/lib.rs", "#[macro_use]\nextern crate dep;\nmacro_rules! noop { () => {}; }\npub fn f() {\n    noop!();\n    g();\n}\npub fn g() {}\n"),
+            ("dep/src/lib.rs", "mod part;\npub fn shared() {}\n"),
+            ("dep/src/part.rs", part),
+        ],
+        &[
+            full("breaks", "dep/src/part.rs", "pub fn part() -> i32 {\n    let x = (1 + ;\n    1\n}\n"),
+            full("mended", "dep/src/part.rs", part),
+        ],
+    );
+}
+
+/// A stray character at every place of every file: whatever the update accepts,
+/// breaking the file and mending it, equals a cold index.
+#[test]
+fn a_stray_character_anywhere_equals_a_cold_index_or_is_refused() {
+    let files: &Files = &[
+        ("app/src/lib.rs", "mod a;\nmod g;\nuse crate::g::*;\nuse dep::api::*;\nmacro_rules! noop { () => {}; }\npub fn f() {\n    noop!();\n    shared();\n    made();\n    a::one();\n}\n"),
+        ("app/src/a.rs", "pub fn one() -> i32 {\n    two()\n}\nfn two() -> i32 {\n    2\n}\n"),
+        ("app/src/g.rs", "pub fn made() {}\n"),
+        ("dep/src/lib.rs", "pub mod api;\nmod part;\n"),("dep/src/api.rs", "pub fn shared() {}\n"),
+        ("dep/src/part.rs", "pub fn part() {}\n"),
+        ("p/a.go", "package p\n\ntype T struct{ n int }\n\nfunc (t T) Run() int { return t.n }\n"),
+        ("p/b.go", "package p\n\nfunc F() int {\n\tt := T{}\n\treturn t.Run()\n}\n"),
+        ("m.py", "import os\n\n\ndef shared():\n    return os.getcwd()\n"),
+        ("star.py", "from m import *\n\n\ndef g():\n    return shared()\n"),
+        ("t.ts", "export function t() { return gone(); }\n"),
+        ("u.ts", "import { t } from './t';\nexport function u() { return t(); }\n"),
+    ];
+    let manifests = crates(&[("app", &["dep"]), ("dep", &[])]);
+    let mut corpus: Vec<Extraction> = files.iter().map(|(p, t)| extract_file(p, t)).collect();
+    corpus.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+    let whole = indexed(&corpus, &manifests);
+    let same = |warm: &Resolver, cold: &Resolver, corpus: &[Extraction], what: &str| {
+        assert_eq!(
+            warm.bucket_fingerprints_sorted(),
+            cold.bucket_fingerprints_sorted(),
+            "{what}: index tables"
+        );
+        assert_eq!(
+            resolved(warm, corpus),
+            resolved(cold, corpus),
+            "{what}: graph"
+        );
+    };
+    let mut broken_and_accepted = BTreeMap::<&str, usize>::new();
+    for (path, text) in files {
+        let at = corpus
+            .iter()
+            .position(|ext| ext.file_path == *path)
+            .unwrap();
+        for offset in 0..=text.len() {
+            for stray in ["(", ")", "}", ";", "\""] {
+                let what = format!("{path} with {stray} at {offset}");
+                let (before, after) = text.split_at(offset);
+                let next = extract_file(path, &format!("{before}{stray}{after}"));
+                let clean = matches!(
+                    next.parse_outcome,
+                    devmap_extract::model::ParseOutcome::Clean
+                );
+                let prior = std::mem::replace(&mut corpus[at], next.clone());
+                let cold = indexed(&corpus, &manifests);
+                let mut warm = indexed_like(&whole, &manifests);
+                let edit = [next];
+                if let DeltaIndexOutcome::Applied { .. } =
+                    warm.update_extractions_delta(&edit, std::slice::from_ref(&prior), &[])
+                {
+                    same(&warm, &cold, &corpus, &what);
+                    if !clean {
+                        *broken_and_accepted.entry(path).or_default() += 1;
+                    }
+                }
+                let mut warm = cold;
+                let [next] = edit;
+                corpus[at] = prior.clone();
+                if let DeltaIndexOutcome::Applied { .. } =
+                    warm.update_extractions_delta(&[prior], &[next], &[])
+                {
+                    same(&warm, &whole, &corpus, &format!("{what}, mended"));
+                }
+            }
+        }
+    }
+    for path in ["app/src/a.rs", "app/src/lib.rs", "star.py", "t.ts"] {
+        assert!(
+            broken_and_accepted.contains_key(path),
+            "no syntax error of {path} was taken: {broken_and_accepted:?}"
+        );
+    }
+}
+
+/// A copy of `resolver`, by way of its snapshot.
+fn indexed_like(resolver: &Resolver, manifests: &ProjectManifests) -> Resolver {
+    let bytes = resolver.to_snapshot_bytes().unwrap();
+    Resolver::from_snapshot_bytes(&bytes, manifests).unwrap_or_else(|why| panic!("{why}"))
 }

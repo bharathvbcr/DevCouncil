@@ -191,9 +191,10 @@ pub(super) struct CrateMacros {
     pub(super) exported_names: BTreeSet<String>,
     /// Every `pub use path::*` of the crate, as `(file, path)`.
     pub(super) glob_reexports: Vec<(String, String)>,
-    /// A file of the crate did not parse cleanly, so it may export names (a
-    /// declarative `macro`, which the grammar does not read) the index never saw.
-    pub(super) parse_gaps: bool,
+    /// The files of the crate that did not parse cleanly. While there is one,
+    /// the crate may export names (a declarative `macro`, which the grammar does
+    /// not read) the index never saw.
+    pub(super) parse_gaps: BTreeSet<String>,
 }
 
 impl CrateMacros {
@@ -1496,6 +1497,11 @@ impl RustFileScope {
 
     pub(super) fn exports(&self) -> &BTreeSet<String> {
         &self.exports
+    }
+
+    /// Every glob import of the file as written, whatever scope it is in.
+    pub(super) fn glob_specifiers(&self) -> impl Iterator<Item = &str> {
+        self.globs.iter().map(|glob| glob.specifier.as_str())
     }
 
     pub(super) fn imported_names(&self) -> impl Iterator<Item = &String> {
@@ -4692,7 +4698,7 @@ impl Resolver {
     }
 
     /// The crate whose manifest names `package` as its package or library name.
-    fn rust_crate_key_of_package(&self, package: &str) -> Option<String> {
+    pub(super) fn rust_crate_key_of_package(&self, package: &str) -> Option<String> {
         let mut claimants = self
             .rust_manifest_crates
             .iter()
@@ -5142,7 +5148,7 @@ impl Resolver {
             return true;
         };
         if !env.complete
-            || env.parse_gaps
+            || !env.parse_gaps.is_empty()
             || env.defined.contains(name)
             || env.exported_names.contains(name)
         {

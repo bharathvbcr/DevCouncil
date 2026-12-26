@@ -72,9 +72,10 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
     family.hash(&mut h);
     ext.language.fingerprint(&mut h);
 
-    // 1. Parse-loss / unvouched / constrained state.
-    ext.parse_outcome.may_have_lost_declarations().hash(&mut h);
+    // 1. Parse-loss / unvouched / constrained state of a Go file, which decides
+    //    for its package. [`Resolver::parse_state_moved`] has the others.
     if ext.file_path.ends_with(".go") {
+        ext.parse_outcome.may_have_lost_declarations().hash(&mut h);
         matches!(
             ext.parse_outcome,
             ParseOutcome::Clean | ParseOutcome::Partial { .. }
@@ -122,8 +123,6 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
 
     // 4. Rust cross-file global tables.
     if family == LangFamily::Rust {
-        // `rust_opaque_publishers`: any syntax error may hide an item.
-        matches!(ext.parse_outcome, ParseOutcome::Clean).hash(&mut h);
         ext.rust_inline_modules.fingerprint(&mut h);
         ext.rust_deref_targets.fingerprint(&mut h);
         ext.rust_blanket_impl_params.fingerprint(&mut h);
@@ -245,9 +244,8 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
         }
     }
 
-    // 5. Python global tables (`python_dynamic_all`, star imports).
+    // 5. Python star imports.
     if family == LangFamily::Python {
-        super::pytypes::python_all_is_dynamic(ext).hash(&mut h);
         // What `from m import *` binds in every file that writes it.
         let all_scope = format!("{}::__all__", ext.file_path);
         for (_, name) in ext.scope_locals.iter().filter(|(s, _)| *s == all_scope) {
@@ -735,7 +733,7 @@ impl Resolver {
     /// Check whether `file_path` is a target of any Rust glob re-export in the
     /// corpus. A JS/TS `export * from` asks for every name of its target, which
     /// [`Self::published_names_moved`] compares.
-    fn is_glob_reexport_target(&self, file_path: &str) -> bool {
+    pub(super) fn is_glob_reexport_target(&self, file_path: &str) -> bool {
         if self
             .rust_module_globs
             .as_untracked()
@@ -894,6 +892,10 @@ impl Resolver {
             return DeltaIndexOutcome::FallbackRequired(format!(
                 "the type name `{name}` became unique, or stopped being it"
             ));
+        }
+
+        if let Some(why) = self.parse_state_moved(changed) {
+            return DeltaIndexOutcome::FallbackRequired(why);
         }
 
         // Compute prior shared-table keys on demand BEFORE mutating any table
@@ -1328,6 +1330,8 @@ impl Resolver {
             ));
         }
 
+        let t_rust_crates = self.update_parse_state(changed, &mut before);
+
         // Phase 2: Re-index each changed file using the shared Pass 1 + Pass 2
         // helpers.
         let mut scratch_slice_types = BTreeSet::new();
@@ -1601,6 +1605,36 @@ impl Resolver {
         let inert_values_changed = refresh_set_keys(
             &self.inert_values,
             &t_inert_values,
+            &before,
+            fps,
+            &mut mutated,
+        );
+
+        // Parse state.
+        refresh_set_keys(
+            &self.declaration_loss_scopes,
+            &t_file_symbols,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_set_keys(
+            &self.python_dynamic_all,
+            &t_file_symbols,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_set_keys(
+            &self.rust_opaque_publishers,
+            &t_file_symbols,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &self.rust_crate_macros,
+            &t_rust_crates,
             &before,
             fps,
             &mut mutated,
@@ -2381,17 +2415,17 @@ mod tests {
         assert!(!ts_graph.contains_key("leaf1.ts"));
         assert!(!ts_graph.contains_key("leaf2.ts"));
 
-        // Verify old DMRSLV03 header is cleanly rejected on load.
+        // Verify old DMRSLV04 header is cleanly rejected on load.
         let mut snap = resolver.to_snapshot_bytes().expect("snapshot bytes");
-        assert_eq!(&snap[..8], b"DMRSLV04");
-        snap[..8].copy_from_slice(b"DMRSLV03");
+        assert_eq!(&snap[..8], b"DMRSLV05");
+        snap[..8].copy_from_slice(b"DMRSLV04");
         let err = match Resolver::from_snapshot_bytes(&snap, &manifests) {
-            Ok(_) => panic!("DMRSLV03 snapshot must be rejected cleanly"),
+            Ok(_) => panic!("DMRSLV04 snapshot must be rejected cleanly"),
             Err(err) => err,
         };
         assert!(
             !err.is_empty(),
-            "rejected DMRSLV03 snapshot should return a diagnostic error"
+            "rejected DMRSLV04 snapshot should return a diagnostic error"
         );
     }
 }

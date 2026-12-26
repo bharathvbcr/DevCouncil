@@ -159,6 +159,11 @@ impl Resolver {
         self.imported_names.contains(&import_key(file, name))
     }
 
+    /// Whether another file asks `file` for every name it has.
+    pub(super) fn is_star_imported(&self, file: &str) -> bool {
+        self.is_imported(file, STAR_IMPORT)
+    }
+
     /// Whether any file of the corpus declares an object shape.
     fn has_object_shapes(&self) -> bool {
         self.is_imported(ANY_SHAPE, STAR_IMPORT)
