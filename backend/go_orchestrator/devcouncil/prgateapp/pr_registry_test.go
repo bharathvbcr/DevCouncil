@@ -50,6 +50,8 @@ func TestRegistrySupersedesOnlyWhatIsCertainlyOlder(t *testing.T) {
 		{"same commit, for example reopened", on(shaA, early), on(shaA, late), false, false},
 		{"another base, same commit", with(on(shaA, early), func(e *event) { e.base = "dev" }), on(shaA, late), true, false},
 		{"earlier base delivered late", on(shaA, late), with(on(shaA, early), func(e *event) { e.base = "dev" }), false, true},
+		{"moved to another base branch", on(shaA, early), with(on(shaA, late), func(e *event) { e.base = "release" }), true, false},
+		{"base branch move delivered late", with(on(shaA, late), func(e *event) { e.base = "release" }), on(shaA, early), false, true},
 		{"another pull request", on(shaA, early), with(on(shaB, late), func(e *event) { e.pr = 43 }), false, false},
 		{"another installation", on(shaA, early), with(on(shaB, late), func(e *event) { e.install = 1 }), false, false},
 		{"another repository", on(shaA, early), with(on(shaB, late), func(e *event) { e.repo = "gadget" }), false, false},

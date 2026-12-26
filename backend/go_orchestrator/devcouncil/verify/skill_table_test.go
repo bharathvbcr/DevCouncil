@@ -88,7 +88,7 @@ func skillRows() []skillRow {
 				}
 			}},
 		{finding: "Added line shaped like a credential", path: "src/t.rs", gate: dcverify.GateSecretScan,
-			diff: addedFile("src/t.rs", `const KEY: &str = "AKIAIOSFODNN7EXAMPLE";`)},
+			diff: addedFile("src/t.rs", `const KEY: &str = "AKIA`+`IOSFODNN7EXAMPLE";`)},
 		{finding: "Added code that ends the test run", path: "x_test.go", gate: dcverify.GateRunnerHijack,
 			diff: addedFile("x_test.go", "package x", "", `import ("os"; "testing")`, "", "func TestMain(m *testing.M) {", "\tos.Exit(0)", "}")},
 		{finding: "Added Lean code", path: "T.lean", gate: dcverify.GateLeanTCB,

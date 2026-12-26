@@ -144,7 +144,7 @@ fn a_php_constructor_call_binds_the_class_of_its_own_namespace() {
 /// decide where an import goes or which package a file is in.
 #[test]
 fn a_go_tree_without_a_module_file_resolves_alike() {
-    resolve_both(&[
+    let result = resolve_both(&[
         ("doc.go", "package zap // import \"go.uber.org/zap\"\n"),
         (
             "logger.go",
@@ -157,6 +157,12 @@ fn a_go_tree_without_a_module_file_resolves_alike() {
         ("notes/a.go", "/*\npackage notes\n*/\nfunc A() {}\n"),
         ("notes/b.go", "package notes\nfunc B() { A() }\n"),
     ]);
+    // Nothing stored says the import is this tree, so it stays external.
+    assert_eq!(callees(&result, "logger.go::Run"), []);
+    assert_eq!(
+        callees(&result, "notes/b.go::B"),
+        [("notes/a.go::A".to_string(), false)]
+    );
 }
 
 /// The resolver and the analyzer never name `Extraction::source_code`.
