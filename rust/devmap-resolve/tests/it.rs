@@ -150,6 +150,8 @@ mod markup_selectors_resolve;
 #[cfg(feature = "parse")]
 mod module_singleton_receivers;
 #[cfg(feature = "parse")]
+mod module_value_index_scales;
+#[cfg(feature = "parse")]
 mod namespace_over_a_barrel;
 #[cfg(feature = "parse")]
 mod non_swift_edge_compare;
