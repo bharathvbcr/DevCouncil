@@ -339,9 +339,19 @@ func CheckRemoteClaimCollisions(ctx context.Context, git *proc.GitSession, blast
 
 	if blast != nil {
 		matches := MatchBlastSeedsAgainstClaims(blast.Seeds, peerClaims, headSHA)
+		landed := make(map[string]bool)
 		for _, m := range matches {
-			if _, isTip := seenSHA[m.PeerHeadSHA]; isTip && sameBlob(ctx, runner, baseSHA, m.PeerHeadSHA, m.Path) {
-				continue
+			if _, isTip := seenSHA[m.PeerHeadSHA]; isTip {
+				if sameBlob(ctx, runner, baseSHA, m.PeerHeadSHA, m.Path) {
+					continue
+				}
+				// One merge answers for every path the peer claims.
+				if _, asked := landed[m.PeerHeadSHA]; !asked {
+					landed[m.PeerHeadSHA] = mergeAddsNothing(ctx, runner, baseSHA, m.PeerHeadSHA)
+				}
+				if landed[m.PeerHeadSHA] {
+					continue
+				}
 			}
 			res.Collisions = append(res.Collisions, m)
 		}
@@ -392,6 +402,26 @@ func sameBlob(ctx context.Context, runner gitrev.SessionRunner, baseSHA, peerSHA
 	}
 	base := blob(baseSHA)
 	return base != "" && base == blob(peerSHA)
+}
+
+// mergeAddsNothing reports whether merging peer into base would give base's own
+// tree. That finds a squash- or rebase-merged branch whose claimed file also
+// changed elsewhere on base, which sameBlob cannot. A conflict, an unrelated
+// history or a git without `merge-tree --write-tree` answers false.
+func mergeAddsNothing(ctx context.Context, runner gitrev.SessionRunner, baseSHA, peerSHA string) bool {
+	if !gitrev.IsRefToken(baseSHA) || !gitrev.IsRefToken(peerSHA) {
+		return false
+	}
+	baseTree, err := runner.Output(ctx, runner.Session.Root(), "git", "rev-parse", "--verify", "--quiet", baseSHA+"^{tree}")
+	if err != nil {
+		return false
+	}
+	merged, err := runner.Output(ctx, runner.Session.Root(), "git", "merge-tree", "--write-tree", "--no-messages", baseSHA, peerSHA)
+	if err != nil {
+		return false
+	}
+	tree := strings.TrimSpace(string(baseTree))
+	return tree != "" && tree == strings.TrimSpace(string(merged))
 }
 
 func isNoNoteError(err error) bool {
