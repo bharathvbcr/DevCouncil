@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -439,11 +438,12 @@ func pairRevs(pairs []RevPair) []string {
 
 // runGitIO runs one read-only git command with streamed stdin and stdout.
 func runGitIO(ctx context.Context, dir string, env []string, stdin io.Reader, stdout io.Writer, args ...string) error {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}, args...)...)
-	proc.ConfigureGroup(cmd)
+	hardened := append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}, args...)
+	cmd, err := proc.CommandOutside(ctx, "git", dir, env, hardened...)
+	if err != nil {
+		return fmt.Errorf("git %s failed: %w", args[0], err)
+	}
 	cmd.WaitDelay = subprocessWaitDelay
-	cmd.Dir = dir
-	cmd.Env = env
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	err, timedOut := proc.RunBounded(ctx, cmd.Run)
