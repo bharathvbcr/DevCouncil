@@ -1,7 +1,6 @@
 //! Bounded native transport probe for the worktree_stress example.
 //! Kept outside the production CLI; reuses its request schema and Tokio runtime.
-use std::io::Write;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -16,6 +15,7 @@ async fn main() -> anyhow::Result<()> {
         bail!("expected endpoint and a request no larger than 1 MiB");
     }
     let _: devmap_serve::IpcRequest = serde_json::from_str(frame)?;
+    let started = Instant::now();
     let reply = tokio::time::timeout(Duration::from_secs(30), async {
         #[cfg(unix)]
         let connection = tokio::net::UnixStream::connect(&endpoint).await;
@@ -53,11 +53,16 @@ async fn main() -> anyhow::Result<()> {
         if reply.len() > 2_000_000 {
             bail!("IPC response exceeded 2 MB");
         }
-        let _: serde_json::Value = serde_json::from_slice(&reply)?;
-        Ok::<_, anyhow::Error>(reply)
+        Ok::<_, anyhow::Error>(serde_json::from_slice::<serde_json::Value>(&reply)?)
     })
     .await
     .context("IPC exchange exceeded 30 seconds")??;
-    std::io::stdout().lock().write_all(&reply)?;
+    // Timed here, connect to last byte: what the harness can time from outside
+    // also holds this process's own start and exit.
+    let answer = serde_json::json!({
+        "exchange_ms": started.elapsed().as_secs_f64() * 1000.0,
+        "reply": reply,
+    });
+    serde_json::to_writer(std::io::stdout().lock(), &answer)?;
     Ok(())
 }
