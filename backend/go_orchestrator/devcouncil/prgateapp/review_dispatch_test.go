@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -107,13 +109,24 @@ func (g *recordingGitHubClient) CreatePullRequestReview(_ context.Context, _, _,
 	return &PullRequestReviewResponse{ID: 1}, nil
 }
 
+// testReviewDigests derives the digests Manvi signs for a pull request review.
+// TestReviewRecordMatchesCommitsGolden pins the derivation to fixed values.
+func testReviewDigests(baseSHA, headSHA string) (subject, criterion string) {
+	subj := sha256.Sum256([]byte(headSHA))
+	crit := sha256.Sum256([]byte("pr-review:" + baseSHA + ".." + headSHA))
+	return "commit-sha256:" + hex.EncodeToString(subj[:]), hex.EncodeToString(crit[:])
+}
+
+// makeSignedReviewRecord signs a review of the commits the callback tests use,
+// aaaa... to bbbb...
 func makeSignedReviewRecord(t *testing.T, keyID string, priv ed25519.PrivateKey, verdict dc.ReviewVerdict, findings []dc.ReviewFinding) dc.ReviewRecord {
 	t.Helper()
+	subject, criterion := testReviewDigests(strings.Repeat("a", 40), strings.Repeat("b", 40))
 	rec := dc.NewReviewRecord(
 		"pr-42",
 		"ac-1",
-		"tree-sha256:"+strings.Repeat("c", 64),
-		strings.Repeat("d", 64),
+		subject,
+		criterion,
 		"manvi/work.review.pr",
 		dc.ReviewRubric{
 			Path:   ".devcouncil/pr_review_rubric.md",
@@ -981,6 +994,7 @@ func TestDispatchManviReviewAttachesCheckoutLeaseAndFailsClosed(t *testing.T) {
 
 	// Fail closed when repo-cache returns an error: zero dispatch.
 	leaser.err = io.ErrUnexpectedEOF
+	job.headSHA = strings.Repeat("c", 40) // a new change: the first is already dispatched
 	srv.maybeDispatchManviReview(context.Background(), "ghs_install_tok", job, ent)
 	mu.Lock()
 	afterErrCount := len(dispatched)
