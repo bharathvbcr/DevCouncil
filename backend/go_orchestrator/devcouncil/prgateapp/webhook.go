@@ -77,6 +77,9 @@ type PullRequestBody struct {
 	Body   string       `json:"body,omitempty"`
 	Base   GitCommitRef `json:"base"`
 	Head   GitCommitRef `json:"head"`
+	// UpdatedAt orders the events of one pull request. Kept as text so that an
+	// odd value costs the ordering and not the event.
+	UpdatedAt string `json:"updated_at,omitempty"`
 }
 
 // GitCommitRef identifies a commit SHA, optional branch ref, and its repository.
@@ -228,6 +231,15 @@ func (c *DeliveryCache) SeenOrRecord(deliveryID string) bool {
 	c.entries[deliveryID] = now.Add(c.ttl)
 	c.order = append(c.order, deliveryID)
 	return false
+}
+
+// Seen reports whether deliveryID was recorded within the TTL window, without
+// recording it.
+func (c *DeliveryCache) Seen(deliveryID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	exp, ok := c.entries[deliveryID]
+	return ok && c.now().Before(exp)
 }
 
 // Remove deletes deliveryID from the cache so a transient failure (queue full,

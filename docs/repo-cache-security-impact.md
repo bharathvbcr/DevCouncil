@@ -38,4 +38,4 @@ carried in `X-DevCouncil-Timestamp` and `X-DevCouncil-Signature: sha256=<hex>` w
 ## 4. Ed25519 Signing Key Enforcement
 
 - `manvi-review-worker` requires `--signing-key-file` (or `MANVI_PR_REVIEW_SIGNING_KEY_FILE`) fail-closed at startup. It refuses to start when the flag is missing, unreadable, or invalid, eliminating ephemeral Ed25519 key fallback.
-- `devcouncil-app`'s `/callbacks/manvi-review` (`handleReviewCallback`) continues to verify every `dc.ReviewRecord` signature fail-closed against `ReviewSigners` (HTTP 401 on untrusted keys) and requires `dcredact` redaction (HTTP 422 otherwise).
+- `devcouncil-app`'s `/callbacks/manvi-review` (`handleReviewCallback`) continues to verify every `dc.ReviewRecord` signature fail-closed against `ReviewSigners` (HTTP 401 on untrusted keys) and requires `dcredact` redaction (HTTP 422 otherwise). The record's `subject_hash` and `criterion_sha256`, which the signature covers, must also be the ones Manvi derives from the callback's `head_sha` and `base_sha` (HTTP 422 `review_record_commit_mismatch`), so a record signed for one change cannot be replayed for another.

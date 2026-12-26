@@ -3,6 +3,7 @@ package prgateapp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 )
 
 const (
@@ -28,6 +30,10 @@ const (
 
 	// DefaultReviewCallbackMaxSkew bounds acceptable HMAC timestamp clock skew.
 	DefaultReviewCallbackMaxSkew = 5 * time.Minute
+
+	// reviewCallbackTimeout bounds the GitHub calls one callback makes, retries
+	// included.
+	reviewCallbackTimeout = 75 * time.Second
 )
 
 // ReviewCallbackPayload is the HMAC-authenticated completion payload delivered
@@ -104,11 +110,14 @@ func (s *Server) handleReviewCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var checkReq CheckRunRequest
+	var (
+		checkReq  CheckRunRequest
+		completed bool // the payload carries a verified review
+	)
 	if strings.TrimSpace(payload.Error) != "" && payload.ReviewRecord.Signature == "" {
 		// Worker failed before producing a signed record: fail closed as `failure`
 		// without trusting any unsigned verdict.
-		checkReq = buildFailedManviReviewCheckRun(payload.HeadSHA, payload.Error)
+		// The check is built below, once the wait for the lock is over.
 	} else {
 		// Verify Ed25519 signature and schema invariants of dc.ReviewRecord fail-closed.
 		if err := payload.ReviewRecord.Validate(); err != nil {
@@ -123,10 +132,39 @@ func (s *Server) handleReviewCallback(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "dcredact_redaction_required"})
 			return
 		}
-		checkReq = buildCompletedManviReviewCheckRun(payload)
+		if !reviewRecordMatchesCommits(payload.ReviewRecord, payload.BaseSHA, payload.HeadSHA) {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "review_record_commit_mismatch"})
+			return
+		}
+		completed = true
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	// If this server dispatched the review, the check has to be the one opened
+	// for it: the payload's check_run_id is not covered by the record.
+	pending := s.reviews.get(payload.CheckRunID)
+	if pending != nil && (pending.headSHA != payload.HeadSHA || pending.installationID != payload.InstallationID ||
+		!strings.EqualFold(pending.owner+"/"+pending.repo, payload.Owner+"/"+payload.Repo)) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "review_target_mismatch"})
+		return
+	}
+
+	// Retries can outlast the server's usual write timeout. The error is for
+	// writers that have no deadline, as in tests. Twice the bound, because the
+	// watchdog may be writing to the same check first.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(2 * reviewCallbackTimeout))
+	if pending != nil {
+		pending.mu.Lock()
+		defer pending.mu.Unlock()
+	}
+	// A second worker can fail on a job that another one has finished. That must
+	// not take the verified result off the check, or let it be paid for again.
+	if !completed && payload.CheckRunID > 0 && s.reviewed.Seen(reviewCheckKey(payload)) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "already_completed", "check_run_id": payload.CheckRunID})
+		return
+	}
+	// Not the request's context: a relay that stops waiting must not leave a
+	// finished review half published.
+	ctx, cancel := context.WithTimeout(s.baseCtx, reviewCallbackTimeout)
 	defer cancel()
 
 	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, payload.InstallationID, payload.Repo)
@@ -135,15 +173,53 @@ func (s *Server) handleReviewCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if completed {
+		placed, unplaced := placeableFindings(payload.ReviewRecord)
+		inline, inlined := s.postInlineReview(ctx, installToken, payload, placed)
+		checkReq = buildCompletedManviReviewCheckRun(s.newReviewCleaner(ctx), payload, placed, unplaced, inline, inlined)
+	} else {
+		checkReq = buildFailedManviReviewCheckRun(s.newReviewCleaner(ctx), payload.HeadSHA, payload.Error)
+	}
+
 	var resp *CheckRunResponse
 	if payload.CheckRunID > 0 {
+		// GitHub adds annotations to those a check already has, so a result that
+		// is delivered again must not bring them again.
+		key := reviewResultKey(payload)
+		annotates := len(checkReq.Output.Annotations) > 0
+		if annotates && s.annotated.SeenOrRecord(key) {
+			checkReq.Output.Annotations, annotates = nil, false
+		}
 		resp, err = s.cfg.GitHub.UpdateCheckRun(ctx, installToken, payload.Owner, payload.Repo, payload.CheckRunID, checkReq)
+		if errors.Is(err, errAnnotationsNotConfirmed) {
+			s.logger().Warn("review check completed, but its annotations may be missing", "owner", payload.Owner, "repo", payload.Repo, "check_run_id", payload.CheckRunID, "error", err)
+			err = nil
+		} else if err != nil && annotates {
+			s.annotated.Remove(key)
+		}
 	} else {
 		resp, err = s.cfg.GitHub.CreateCheckRun(ctx, installToken, payload.Owner, payload.Repo, checkReq)
 	}
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "github_check_run_update_failed"})
 		return
+	}
+
+	dispatchKey := reviewDispatchKey(payload.InstallationID, payload.Owner, payload.Repo, payload.PullNumber, payload.BaseSHA, payload.HeadSHA)
+	if completed {
+		if payload.CheckRunID > 0 {
+			s.reviewed.SeenOrRecord(reviewCheckKey(payload))
+		}
+		// Also after a restart or a timeout, both of which forgot it.
+		s.dispatched.SeenOrRecord(dispatchKey)
+	} else {
+		s.dispatched.Remove(dispatchKey)
+	}
+	// Last: a callback that finds no pending review waits for nothing, so it has
+	// to see what is recorded above.
+	if pending != nil {
+		pending.done = true
+		s.reviews.remove(pending)
 	}
 
 	outID := payload.CheckRunID
@@ -182,14 +258,31 @@ func buildInProgressManviReviewCheckRun(headSHA string) CheckRunRequest {
 		HeadSHA: headSHA,
 		Status:  "in_progress",
 		Output: CheckRunOutput{
-			Title:   "DevCouncil Manvi Review: queued for agentic review",
-			Summary: "Metered Manvi PR review (`work.review.pr`) has been dispatched via `gitpulse-relay` and is in progress.",
+			Title: "DevCouncil Manvi Review: queued for agentic review",
+			Summary: progressSummary(workingProgress(headSHA, prgate.StageAgent, prgate.StagePublish),
+				"Metered Manvi PR review (`work.review.pr`) has been dispatched via `gitpulse-relay` and is in progress."),
 		},
 	}
 }
 
-func buildFailedManviReviewCheckRun(headSHA, errMsg string) CheckRunRequest {
-	detail := sanitizeAnnotationText(errMsg)
+// buildSkippedManviReviewCheckRun says why a review the installation pays for
+// was not started. reason must be fixed text.
+func buildSkippedManviReviewCheckRun(headSHA, reason string) CheckRunRequest {
+	return CheckRunRequest{
+		Name:       ManviReviewCheckRunName,
+		HeadSHA:    headSHA,
+		Status:     "completed",
+		Conclusion: "failure",
+		Output: CheckRunOutput{
+			Title: "DevCouncil Manvi Review: not started (failing closed)",
+			Summary: "### DevCouncil Manvi PR Review\n\n- **Outcome:** `failure`\n- **Detail:** " + reason +
+				" No reviewer ran and no review budget was spent. Push again, or close and reopen the pull request, to try again.",
+		},
+	}
+}
+
+func buildFailedManviReviewCheckRun(clean *reviewCleaner, headSHA, errMsg string) CheckRunRequest {
+	detail := clean.line(errMsg, 240)
 	if detail == "" {
 		detail = "Metered Manvi PR review could not be completed; failing closed."
 	}
@@ -205,7 +298,10 @@ func buildFailedManviReviewCheckRun(headSHA, errMsg string) CheckRunRequest {
 	}
 }
 
-func buildCompletedManviReviewCheckRun(payload ReviewCallbackPayload) CheckRunRequest {
+// buildCompletedManviReviewCheckRun renders a verified review. placed and
+// unplaced come from placeableFindings. The placed findings become annotations
+// unless inlined says they are on the pull request as review comments.
+func buildCompletedManviReviewCheckRun(clean *reviewCleaner, payload ReviewCallbackPayload, placed []PRReviewComment, unplaced int, inline inlineReviewResult, inlined bool) CheckRunRequest {
 	rec := payload.ReviewRecord
 	openBlockers := 0
 	openMajors := 0
@@ -244,31 +340,46 @@ func buildCompletedManviReviewCheckRun(payload ReviewCallbackPayload) CheckRunRe
 	fmt.Fprintf(&b, "- **Attestation key:** `%s` (verified)\n", sanitizeCode(rec.KeyID))
 	fmt.Fprintf(&b, "- **Redaction:** `%s`\n", sanitizeCode(payload.Redaction))
 
-	if summary := strings.TrimSpace(payload.Summary); summary != "" {
-		b.WriteString("\n#### Summary\n\n")
-		b.WriteString(summary)
+	if inlined {
+		fmt.Fprintf(&b, "- **Inline comments:** %d posted, %d already open on this pull request", inline.posted, inline.alreadyOpen)
+		if inline.omitted > 0 {
+			fmt.Fprintf(&b, ", %d left out (limit of %d, or a path that cannot be shown)", inline.omitted, MaxPullRequestReviewComments)
+		}
 		b.WriteString("\n")
+	}
+	if unplaced > 0 {
+		fmt.Fprintf(&b, "- **Without a line:** %d open finding(s) name no line, so they are only listed here\n", unplaced)
 	}
 
 	if len(rec.Findings) > 0 {
 		b.WriteString("\n#### Findings\n\n")
-		limit := min(len(rec.Findings), 25)
-		for i := 0; i < limit; i++ {
-			f := rec.Findings[i]
+		for i, f := range sortedFindings(rec.Findings) {
+			if i == maxReviewFindingsListed {
+				fmt.Fprintf(&b, "\n_%d more finding(s) are not listed here._\n", len(rec.Findings)-i)
+				break
+			}
 			loc := ""
 			if strings.TrimSpace(f.Location) != "" {
-				loc = " (`" + sanitizeAnnotationText(f.Location) + "`)"
+				loc = " (`" + strings.ReplaceAll(sanitizeAnnotationText(f.Location), "`", "'") + "`)"
 			}
 			fmt.Fprintf(&b, "- **[%s/%s]**%s %s\n",
 				sanitizeCode(string(f.Severity)),
 				sanitizeCode(string(f.Resolution)),
 				loc,
-				sanitizeAnnotationText(f.Summary),
+				clean.finding(f.Summary, 240),
 			)
 		}
 	}
 
-	return CheckRunRequest{
+	// Last, because an oversized summary loses its end and this part is the only
+	// one the signature does not cover.
+	if summary := clean.markdown(payload.Summary, maxReviewSummaryBytes); summary != "" {
+		b.WriteString("\n#### Summary\n\n")
+		b.WriteString(summary)
+		b.WriteString("\n")
+	}
+
+	req := CheckRunRequest{
 		Name:       ManviReviewCheckRunName,
 		HeadSHA:    payload.HeadSHA,
 		Status:     "completed",
@@ -278,4 +389,13 @@ func buildCompletedManviReviewCheckRun(payload ReviewCallbackPayload) CheckRunRe
 			Summary: enforceMaxSummaryBytes(b.String()),
 		},
 	}
+	if !inlined {
+		annotated := make([]PRReviewComment, len(placed))
+		for i, f := range placed {
+			f.Body = clean.finding(f.Body, maxReviewAnnotationBytes)
+			annotated[i] = f
+		}
+		appendReviewCommentAnnotations(&req, annotated)
+	}
+	return req
 }

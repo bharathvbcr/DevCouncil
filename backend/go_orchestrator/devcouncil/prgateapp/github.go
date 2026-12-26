@@ -1,7 +1,6 @@
 package prgateapp
 
 import (
-	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -13,15 +12,16 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 )
 
 const (
@@ -38,7 +38,7 @@ const (
 	// MaxCheckRunAnnotations matches GitHub's per-request Checks API ceiling.
 	MaxCheckRunAnnotations = 50
 	// MaxPullRequestReviewComments caps inline review comments per PR review request.
-	MaxPullRequestReviewComments = 50
+	MaxPullRequestReviewComments = prgate.MaxPullRequestReviewComments
 	// MaxCheckRunSummaryBytes stays safely below GitHub's 65,535-byte summary cap.
 	MaxCheckRunSummaryBytes = 60_000
 	// MaxGitHubListResponseBytes bounds REST list responses from GitHub.
@@ -71,7 +71,7 @@ type CheckRunRequest struct {
 	Name       string         `json:"name"`
 	HeadSHA    string         `json:"head_sha,omitempty"`
 	Status     string         `json:"status"`               // queued | in_progress | completed
-	Conclusion string         `json:"conclusion,omitempty"` // success | failure | action_required (NEVER neutral on degraded)
+	Conclusion string         `json:"conclusion,omitempty"` // success | failure | action_required | cancelled (NEVER neutral on degraded)
 	Output     CheckRunOutput `json:"output"`
 }
 
@@ -81,28 +81,13 @@ type CheckRunResponse struct {
 	HTMLURL string `json:"html_url,omitempty"`
 }
 
-// PullRequestReviewComment is one inline diff comment submitted via
-// `POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews`.
-type PullRequestReviewComment struct {
-	Path string `json:"path"`
-	Line int    `json:"line"`
-	Side string `json:"side,omitempty"` // LEFT or RIGHT (defaults to RIGHT)
-	Body string `json:"body"`
-}
-
-// PullRequestReviewRequest is the payload sent to
-// `POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews`.
-type PullRequestReviewRequest struct {
-	CommitID string                     `json:"commit_id"`
-	Body     string                     `json:"body,omitempty"`
-	Event    string                     `json:"event,omitempty"` // COMMENT (default)
-	Comments []PullRequestReviewComment `json:"comments,omitempty"`
-}
-
-// PullRequestReviewResponse holds the GitHub Pull Request Review response fields.
-type PullRequestReviewResponse struct {
-	ID int64 `json:"id"`
-}
+// The review types are the CLI's, so both posters render, bound and scrub a
+// review the same way.
+type (
+	PullRequestReviewComment  = prgate.PullRequestReviewComment
+	PullRequestReviewRequest  = prgate.PullRequestReviewRequest
+	PullRequestReviewResponse = prgate.PullRequestReviewResponse
+)
 
 // OpenPullRequest is the subset of GitHub's `GET /repos/{owner}/{repo}/pulls`
 // item needed for pre-CI sibling deduplication and collision checks.
@@ -220,6 +205,11 @@ type HTTPGitHubClient struct {
 	HTTPClient                 *http.Client
 	Now                        func() time.Time
 	EnableInlineReviewComments bool
+	// Sleep replaces the wait between attempts, for tests.
+	Sleep func(ctx context.Context, d time.Duration) error
+
+	botLoginMu sync.Mutex
+	botLogin   string // cached by appBotLogin
 }
 
 func (c *HTTPGitHubClient) baseURL() string {
@@ -268,33 +258,17 @@ func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installa
 	if strings.TrimSpace(repoName) != "" {
 		reqBody["repositories"] = []string{strings.TrimSpace(repoName)}
 	}
-	payload, err := json.Marshal(reqBody)
+	// A repeat only mints another short-lived token.
+	body, err := c.send(ctx, githubRequest{
+		op:         "installation token",
+		method:     http.MethodPost,
+		endpoint:   fmt.Sprintf("%s/app/installations/%d/access_tokens", c.baseURL(), installationID),
+		token:      jwtToken,
+		body:       reqBody,
+		repeatable: true,
+	})
 	if err != nil {
 		return "", err
-	}
-	endpoint := fmt.Sprintf("%s/app/installations/%d/access_tokens", c.baseURL(), installationID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+jwtToken)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
-
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return "", fmt.Errorf("request installation token: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return "", fmt.Errorf("read installation token response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("github installation token failed (HTTP %d)", resp.StatusCode)
 	}
 	var parsed struct {
 		Token string `json:"token"`
@@ -314,13 +288,30 @@ func (c *HTTPGitHubClient) CreateCheckRun(ctx context.Context, token, owner, rep
 	return c.doCheckRunRequest(ctx, http.MethodPost, endpoint, token, owner, repo, check)
 }
 
+// errAnnotationsNotConfirmed means that a check shows its result, but GitHub did
+// not say that it took the annotations. It may have.
+var errAnnotationsNotConfirmed = errors.New("check run annotations not confirmed")
+
 // UpdateCheckRun completes or updates an existing Checks API check run on `owner/repo`.
+//
+// GitHub adds the annotations of an update to those the check already has. So a
+// result is sent without them, which can be repeated, and then once with them.
+// If only the second fails, the error is errAnnotationsNotConfirmed.
 func (c *HTTPGitHubClient) UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, check CheckRunRequest) (*CheckRunResponse, error) {
 	if checkRunID <= 0 {
 		return nil, fmt.Errorf("invalid check_run_id: %d", checkRunID)
 	}
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/check-runs/%d", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), checkRunID)
-	return c.doCheckRunRequest(ctx, http.MethodPatch, endpoint, token, owner, repo, check)
+	plain := check
+	plain.Output.Annotations = nil
+	resp, err := c.doCheckRunRequest(ctx, http.MethodPatch, endpoint, token, owner, repo, plain)
+	if err != nil || len(check.Output.Annotations) == 0 {
+		return resp, err
+	}
+	if _, err := c.doCheckRunRequest(ctx, http.MethodPatch, endpoint, token, owner, repo, check); err != nil {
+		return resp, fmt.Errorf("%w: %w", errAnnotationsNotConfirmed, err)
+	}
+	return resp, nil
 }
 
 // CreatePullRequestReview posts a GitHub Pull Request review with optional
@@ -349,33 +340,16 @@ func (c *HTTPGitHubClient) CreatePullRequestReview(ctx context.Context, token, o
 		review.Comments = review.Comments[:MaxPullRequestReviewComments]
 	}
 
-	payload, err := json.Marshal(review)
+	// Not repeatable: after a lost reply the review may already be posted.
+	body, err := c.send(ctx, githubRequest{
+		op:       "pull request review",
+		method:   http.MethodPost,
+		endpoint: fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), pullNumber),
+		token:    token,
+		body:     review,
+	})
 	if err != nil {
 		return nil, err
-	}
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), pullNumber)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
-
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("POST pull request review: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read pull request review response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("github pull request review failed (HTTP %d)", resp.StatusCode)
 	}
 	var parsed PullRequestReviewResponse
 	if len(body) > 0 {
@@ -393,32 +367,21 @@ func (c *HTTPGitHubClient) doCheckRunRequest(ctx context.Context, method, endpoi
 	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
 		return nil, errors.New("owner and repo are required")
 	}
-	payload, err := json.Marshal(check)
+	body, err := c.send(ctx, githubRequest{
+		op:       method + " check run",
+		method:   method,
+		endpoint: endpoint,
+		token:    token,
+		body:     check,
+		// Creating a check twice leaves two of them; see UpdateCheckRun for
+		// annotations.
+		repeatable: method == http.MethodPatch && len(check.Output.Annotations) == 0,
+		// An update to a check that is still running is only progress. A missed
+		// one is better than one that lands late.
+		once: method == http.MethodPatch && check.Status != "completed",
+	})
 	if err != nil {
 		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
-
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("%s check run: %w", method, err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read check run response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("github %s check run failed (HTTP %d)", method, resp.StatusCode)
 	}
 	var out CheckRunResponse
 	if err := json.Unmarshal(body, &out); err != nil {
@@ -491,27 +454,11 @@ func (c *HTTPGitHubClient) ListPullRequestFiles(ctx context.Context, token, owne
 }
 
 func (c *HTTPGitHubClient) doGetJSON(ctx context.Context, endpoint, token string, dst any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	body, err := c.send(ctx, githubRequest{
+		op: "API", method: http.MethodGet, endpoint: endpoint, token: token, repeatable: true,
+	})
 	if err != nil {
 		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
-
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxGitHubListResponseBytes))
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("github API failed (HTTP %d)", resp.StatusCode)
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
 		return fmt.Errorf("decode github API response: %w", err)
@@ -641,35 +588,17 @@ func (c *HTTPGitHubClient) DoGraphQL(ctx context.Context, token, query string, v
 	if strings.TrimSpace(token) == "" {
 		return errors.New("installation token is empty")
 	}
-	payload, err := json.Marshal(map[string]any{
-		"query":     query,
-		"variables": variables,
+	// Every query here only reads, so it can be repeated although it is a POST.
+	body, err := c.send(ctx, githubRequest{
+		op:         "graphql",
+		method:     http.MethodPost,
+		endpoint:   c.graphqlURL(),
+		token:      token,
+		body:       map[string]any{"query": query, "variables": variables},
+		repeatable: true,
 	})
 	if err != nil {
 		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.graphqlURL(), bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
-
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return fmt.Errorf("github graphql request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxGitHubListResponseBytes))
-	if err != nil {
-		return fmt.Errorf("read github graphql response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("github graphql failed (HTTP %d)", resp.StatusCode)
 	}
 
 	var envelope struct {
@@ -876,14 +805,19 @@ func (c *ScrubbingGitHubClient) CreateCheckRun(ctx context.Context, token, owner
 }
 
 // UpdateCheckRun scrubs all Check Run egress text fields fail-closed before
-// publishing via Inner. If scrubbing fails, a fixed redacted failure Check Run
-// with Conclusion="failure" and Annotations=nil is published instead.
+// publishing via Inner. If scrubbing a result fails, a fixed redacted failure
+// Check Run with Conclusion="failure" and Annotations=nil is published instead.
+// A progress update that cannot be scrubbed is dropped with an error: replacing
+// it with a failure would end a check whose run is still going.
 func (c *ScrubbingGitHubClient) UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, req CheckRunRequest) (*CheckRunResponse, error) {
 	if c == nil || c.Inner == nil {
 		return nil, errors.New("github client is nil")
 	}
 	scrubbed, err := c.scrubCheckRunRequest(ctx, req)
 	if err != nil {
+		if req.Status != "completed" {
+			return nil, err
+		}
 		scrubbed = failClosedCheckRun(req)
 	}
 	return c.Inner.UpdateCheckRun(ctx, token, owner, repo, checkRunID, scrubbed)
@@ -896,76 +830,11 @@ func (c *ScrubbingGitHubClient) CreatePullRequestReview(ctx context.Context, tok
 	if c == nil || c.Inner == nil {
 		return nil, errors.New("github client is nil")
 	}
-	scrubbed, err := c.scrubPullRequestReviewRequest(ctx, req)
+	scrubbed, err := prgate.ScrubPullRequestReviewRequest(ctx, req, c.Scrubber)
 	if err != nil {
 		return nil, err
 	}
 	return c.Inner.CreatePullRequestReview(ctx, token, owner, repo, pullNumber, scrubbed)
-}
-
-func (c *ScrubbingGitHubClient) scrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewRequest) (PullRequestReviewRequest, error) {
-	if !gitrev.IsSHA40(req.CommitID) {
-		return PullRequestReviewRequest{}, fmt.Errorf("refusing to post pull request review without a valid 40-hex commit_id (got %q)", req.CommitID)
-	}
-	event := strings.TrimSpace(req.Event)
-	if event == "" {
-		event = "COMMENT"
-	}
-	switch event {
-	case "COMMENT", "APPROVE", "REQUEST_CHANGES":
-	default:
-		return PullRequestReviewRequest{}, fmt.Errorf("refusing invalid pull request review event %q", event)
-	}
-
-	body := req.Body
-	if body != "" {
-		var err error
-		body, err = c.Scrubber.Scrub(ctx, body)
-		if err != nil {
-			return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review body: %w", err)
-		}
-		// After scrubbing, which can lengthen the text.
-		body = enforceMaxSummaryBytes(body)
-	}
-
-	var scrubbedComments []PullRequestReviewComment
-	for _, cm := range req.Comments {
-		if cm.Line <= 0 {
-			continue
-		}
-		scrubbedPath, err := c.Scrubber.Scrub(ctx, cm.Path)
-		if err != nil {
-			return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review comment path: %w", err)
-		}
-		if scrubbedPath == "" || scrubbedPath != cm.Path || containsRedactionMarker(scrubbedPath) || gitrev.CheckRepoPath(scrubbedPath) != nil {
-			continue
-		}
-		scrubbedBody, err := c.Scrubber.Scrub(ctx, cm.Body)
-		if err != nil {
-			return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review comment body: %w", err)
-		}
-		scrubbedBody = strings.TrimSpace(scrubbedBody)
-		if scrubbedBody == "" {
-			continue
-		}
-		side := strings.ToUpper(strings.TrimSpace(cm.Side))
-		if side == "" || (side != "LEFT" && side != "RIGHT") {
-			side = "RIGHT"
-		}
-		scrubbedComments = append(scrubbedComments, PullRequestReviewComment{
-			Path: scrubbedPath,
-			Line: cm.Line,
-			Side: side,
-			Body: scrubbedBody,
-		})
-	}
-
-	return PullRequestReviewRequest{
-		CommitID: req.CommitID,
-		Body:     body,
-		Event:    event,
-		Comments: scrubbedComments,
-	}, nil
 }
 
 func (c *ScrubbingGitHubClient) scrubCheckRunRequest(ctx context.Context, req CheckRunRequest) (CheckRunRequest, error) {

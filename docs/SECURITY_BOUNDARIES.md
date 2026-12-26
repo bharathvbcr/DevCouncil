@@ -266,6 +266,129 @@ at 10 seconds inside the job's own `--timeout` deadline, and its errors are
 dropped, so the relay cannot change a verdict. It does run before the optional
 Manvi review dispatch, which an unresponsive relay can delay by that bound.
 
+### Hosted PR Gate checks (`devcouncil-app`)
+
+**Live progress.** The `devcouncil/pr-gate` and `devcouncil/manvi-review` checks show
+the same progress text as the action (described below) while they are
+`in_progress`, always in the `animated` style. It needs no permission beyond
+`checks: write`. Each progress update is tried once and cannot change the result,
+and the result is written only after the last one has ended. If a progress update cannot
+be scrubbed it is dropped; a *result* that cannot be scrubbed still becomes a failed
+check.
+
+**Newer pushes.** A push to a pull request stops the queued or running gate of the
+commit it replaced. If that gate had started, its `devcouncil/pr-gate` check
+ends as `cancelled`, which does not satisfy a required check, and none of its findings
+are cached, published or sent to the relay. Which push is newer is decided by the
+pull request's `updated_at`, not by the order of delivery; if that does not say,
+both run. Merge-group runs are never stopped this way.
+
+**Paid reviews.** Just before a Manvi review is dispatched the pull request's live head
+is read, and a commit that is no longer the head is not sent. If GitHub cannot be asked, the
+review is sent. The same pull request, base and head are dispatched once per 24 hours
+and process unless the attempt failed. An entitled review that could not be started
+gets a failed `devcouncil/manvi-review` check with a fixed reason; a repository
+without the entitlement gets no such check. A review with no result after
+`--review-deadline` (`DEVCOUNCIL_REVIEW_DEADLINE`, default `60m`) is completed as
+a failure; a valid result that arrives later replaces it. The deadline is tracked in
+memory, so a review that is pending across a restart is not timed out.
+
+**Review results.** A signed record is accepted only if its signature is trusted *and*
+its `subject_hash` and `criterion_sha256` match the head and base commits in the
+callback (HTTP 422 otherwise), so a review of one change cannot be presented for
+another. A callback that names a check opened for a different repository or commit
+is refused as well. Open findings that name a line become annotations, blockers first,
+at most 50, and the check says how many were left out. With
+`--enable-inline-review-comments` (which requests `pull_requests: write`) they are
+posted as review comments instead, without those already open, if the reviewed commit
+is still the head; when GitHub refuses them they are annotations again. A finding
+counts as already open only if the earlier comment is at least as severe. All text by
+the reviewers is redacted and stripped of active Markdown (mentions, images, HTML,
+hidden comments), in turns until neither step changes it, before it is published.
+Text that does not settle is withheld. A finding that would come out empty on one
+line, as one that starts with a code block can, shows its first readable line, picked
+after redaction. The free-form summary
+is not covered by the signature, so it comes last in the check.
+
+Once a check shows a verified review, an unsigned error callback for it is answered
+with `already_completed` and changes nothing, also when both arrive together. GitHub
+adds annotations to those a check already has, so they are sent in one separate
+request that is not repeated: if it fails, the check still has its result and lists the
+findings, but the annotations may be missing. Both are remembered in memory, for 24
+hours and until a restart.
+
+### PR Gate GitHub egress and live progress (`devcouncil pr-gate action`)
+
+Every report and review the PR Gate posts to GitHub passes `dcredact` first and is
+not posted if the scrub fails, with **one deliberate exception**: live progress text. That
+text is built only from constants in the binary, closed enums (stage, agent
+phase), small bounded integers (reviewers, findings), the validated 40-hex head
+SHA, and a run URL assembled from validated parts. The state it is rendered from
+has no field for a title, branch, path or model output, and any value outside its
+set makes rendering fail, so there is nothing to scrub. When the finished static
+report is shown under the progress block, that report has already been scrubbed.
+
+What the comment says about the agent review is built the same way, from one enum and
+counts. It says how many reviewers finished, counts a reviewer as finished only if the
+review says `completed`, and marks the review as degraded when one did not or
+when findings were left out over Manvi's limit. A review by the triage model alone is
+shown as having no reviewers. Manvi's findings are only in the pull request review.
+One that could not be placed on a changed line is listed at the start of the review's
+body with its severity, file and first line of text, worst first and at most 50, through the
+same redaction and Markdown stripping as the comments. A review body over 60,000
+bytes loses its end.
+
+The action input `progress` (`animated`, `text` or `off`; environment variable
+`DEVCOUNCIL_PR_GATE_PROGRESS`) selects it. The action defaults to `animated` and
+the binary to off. It has an effect only with `post-comment: true`, and only when
+the head repository is the base repository: a fork's run still sends GitHub no
+request at all. The rules it follows:
+
+- **It cannot change the result.** Every progress request is tried once, from its
+  own goroutine; errors are logged and dropped. A GitHub that hangs delays the
+  result by less than 10 seconds.
+- **It never outlives the result.** The last progress write has ended, or been
+  cancelled after its time limit, before the result is written to the same
+  comment. The commit status is still posted last.
+- **It never overwrites a newer commit's comment.** Each write first reads the pull
+  request's live head. If that has moved, neither progress nor the result is
+  written to the comment; the status still goes on the commit that was checked.
+- **It leaves another run's comment alone.** Two runs can check the same commit.
+  Progress is not written over the progress or result of a later run, nor over a
+  result that another run posted in the meantime. Each result ends with a hidden
+  line that names its commit and run. A run's own result is always written.
+- **It never reads as a pass.** If the run ends early, by an error or by SIGINT or
+  SIGTERM, the comment says that the review did not finish. A run that is killed
+  outright cannot say so, which is why every progress comment carries a footnote.
+
+The `animated` style embeds images from `docs/assets/pr-review/v1/` in this public
+repository through `raw.githubusercontent.com`. Their URLs are constants and say
+nothing about the pull request.
+
+In `review-mode: manvi-review` the action also passes Manvi, if that version has
+the options, the repository, the pull request number and, from the event file at
+`GITHUB_EVENT_PATH`, the title (at most 512 bytes) and description (at most 8
+KiB). Both are untrusted text by the pull request's author. They are passed as
+process arguments, never through a shell, with control characters removed, and
+DevCouncil never posts them. Manvi redacts them before sending them to a model,
+under the same egress consent as the diff. The review has its own timeout, `review-timeout`
+(`DEVCOUNCIL_PR_GATE_REVIEW_TIMEOUT`, default `15m`).
+
+Manvi reports how far it has got by appending to a file
+(`MANVI_REVIEW_PROGRESS_FILE`) that DevCouncil creates in a new private directory
+outside the repository. Its content is not trusted. DevCouncil reads at most 64
+KiB through the handle it created the file with, ignores any line that is over 512
+bytes, of another schema, with an unknown phase or with a count out of range, and
+uses the rest only for the progress text above.
+
+Released Manvi versions exit 1 on a flag or a `MANVI_*` variable that they do not
+know, so DevCouncil first runs `manvi review --help`, once. It uses
+`MANVI_REVIEW_PROGRESS_FILE`, `--timeout`, `--repo`, `--pr`, `--title` and
+`--description` only if the help lists them. The help runs in a new empty directory
+outside the repository, with the same environment as the review (no GitHub token),
+for at most 5 seconds and 64 KiB of output. If it fails, the review runs without
+any of them, and the comment shows no reviewer counts.
+
 ### Remote DevMap Cache Encryption (`DMC1`)
 
 Remote cache artifacts (`devmap cache pack|unpack|push|pull` in `rust/devmap-cli/src/cache_archive.rs` and `commands/cache.rs`) encrypt `.tar.gz` bundles in authenticated `DMC1` containers:
