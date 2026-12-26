@@ -141,11 +141,18 @@ type WorktreesUnreadError struct {
 }
 
 func (e *WorktreesUnreadError) Error() string {
-	return fmt.Sprintf("%v, or in a worktree of it that is not known, because %s could not be read (%v): "+
-		"restore access to it if that is missing, else mend it with `git worktree repair <path of that worktree>`, run by you in a terminal; "+
+	advice := "restore access to it if that is missing, else mend it with `git worktree repair <path of that worktree>`, run by you in a terminal in the main checkout"
+	if errors.Is(e.Reason, errNoCommonDir) {
+		advice = "`git worktree repair` does not bring it back; in a record git made it is a file with the one line `../..`, which you can write yourself"
+	}
+	return fmt.Sprintf("%v, or in a worktree of it that is not known, because %s could not be read (%v): %s; "+
 		"`git worktree prune` deletes the record, with what is staged there, so use it only if that worktree is really gone",
-		ErrRepositoryLocal, e.Record, e.Reason)
+		ErrRepositoryLocal, e.Record, e.Reason, advice)
 }
+
+// errNoCommonDir is the reason when a worktree's record does not say which
+// repository it belongs to.
+var errNoCommonDir = errors.New("the file is missing")
 
 // Unwrap leaves Reason out: a record that is missing is no program that is.
 func (e *WorktreesUnreadError) Unwrap() error { return ErrRepositoryLocal }
@@ -191,7 +198,7 @@ func (b *boundary) add(ctx context.Context, root string) error {
 	if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
 		last = dir
 		if commonDir, common, ok := sharedGitDir(dir); !ok {
-			b.cannotRead(filepath.Join(dir, ".git"), errors.New("it does not lead to the repository of this checkout"))
+			b.cannotRead(whyNoRepository(dir))
 		} else if err := b.addRepository(ctx, commonDir, common); err != nil {
 			return err
 		}
@@ -310,6 +317,19 @@ func enclosingGitDir(dir, last string) (string, error) {
 		}
 		current = parent
 	}
+}
+
+// whyNoRepository is the file that keeps sharedGitDir from an answer for the
+// checkout at top, and what is wrong with it.
+func whyNoRepository(top string) (string, error) {
+	record, _, ok := checkoutGitDirs(top)
+	if ok || record == "" {
+		return filepath.Join(top, ".git"), errors.New("it does not lead to the repository of this checkout")
+	}
+	if resolved, err := filepath.EvalSymlinks(record); err == nil {
+		record = resolved
+	}
+	return filepath.Join(record, "commondir"), errNoCommonDir
 }
 
 // sharedGitDir is the git directory the checkout at top shares with the other

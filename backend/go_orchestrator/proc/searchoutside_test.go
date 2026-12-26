@@ -271,8 +271,13 @@ func wantUnread(t *testing.T, got string, err error, record string) {
 	if want = filepath.Join(want, filepath.Base(record)); unread.Record != want {
 		t.Errorf("the error is about %s, want one about %s", unread.Record, want)
 	}
-	// A plain repair skips a record that names no worktree, and prune deletes it.
-	for _, advice := range []string{"`git worktree repair <path of that worktree>`, run by you in a terminal", "only if that worktree is really gone"} {
+	// A plain repair skips a record that names no worktree, no repair brings back
+	// a commondir, and prune deletes the record.
+	mend := "`git worktree repair <path of that worktree>`, run by you in a terminal in the main checkout"
+	if filepath.Base(record) == "commondir" {
+		mend = "a file with the one line `../..`"
+	}
+	for _, advice := range []string{mend, "only if that worktree is really gone"} {
 		if !strings.Contains(unread.Error(), advice) {
 			t.Errorf("the error is %q, want one that says %q", unread, advice)
 		}
@@ -291,6 +296,11 @@ func TestSearchOutsideFromAWorktreeThatLostItsRepository(t *testing.T) {
 			change(t, os.Remove(filepath.Join(lane, ".git")))
 			change(t, os.Symlink(record, filepath.Join(lane, ".git")))
 		},
+		"commondir and gitdir, and .git is a link": func(t *testing.T, lane, record string) {
+			change(t, os.Remove(filepath.Join(record, "gitdir")))
+			change(t, os.Remove(filepath.Join(lane, ".git")))
+			change(t, os.Symlink(record, filepath.Join(lane, ".git")))
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			repo, lane, record := laneWithProgram(t, toolFile)
@@ -305,10 +315,64 @@ func TestSearchOutsideFromAWorktreeThatLostItsRepository(t *testing.T) {
 			for _, checkout := range []string{repo, sibling} {
 				searchPath(t, filepath.Join(checkout, "bin"))
 				got, err := search(t, lane)
-				wantUnread(t, got.Path, err, filepath.Join(lane, ".git"))
+				wantUnread(t, got.Path, err, filepath.Join(record, "commondir"))
 			}
 		})
 	}
+}
+
+// What the error advises is tried with git: it has to mend the record, and what
+// it says does not help must not.
+func TestTheAdviceForADamagedRecordMendsIt(t *testing.T) {
+	base := t.TempDir()
+	repo, lane, outside := filepath.Join(base, "repo"), filepath.Join(base, "lane"), filepath.Join(base, "outside")
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	change(t, os.Mkdir(repo, 0o755))
+	git("init", "-q")
+	git("commit", "-q", "--allow-empty", "-m", "first")
+	git("worktree", "add", "-q", "--detach", lane)
+	record := filepath.Join(repo, ".git", "worktrees", "lane")
+	writeExecutable(t, filepath.Join(outside, toolFile))
+
+	gitdir, commondir := filepath.Join(record, "gitdir"), filepath.Join(record, "commondir")
+	asks := func(root, unread string) {
+		t.Helper()
+		t.Setenv("PATH", outside)
+		got, err := search(t, root)
+		if unread != "" {
+			wantUnread(t, got.Path, err, unread)
+			return
+		}
+		wantFound(t, got, err, outside, outside)
+	}
+	path := os.Getenv("PATH")
+	repair := func(args ...string) {
+		t.Helper()
+		t.Setenv("PATH", path)
+		git(append([]string{"worktree", "repair"}, args...)...)
+	}
+	asks(repo, "")
+	change(t, os.WriteFile(gitdir, nil, 0o644))
+	asks(repo, gitdir)
+	repair()
+	asks(repo, gitdir)
+	repair(lane)
+	asks(repo, "")
+
+	asks(lane, "")
+	change(t, os.Remove(commondir))
+	asks(lane, commondir)
+	repair(lane)
+	asks(lane, commondir)
+	change(t, os.WriteFile(commondir, []byte("../..\n"), 0o644))
+	asks(lane, "")
 }
 
 // laneWithProgram is a repository with a worktree that has a program in bin.

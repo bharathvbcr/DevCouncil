@@ -373,10 +373,15 @@ func stampRepositoryConfig(root string) (configStamp, bool) {
 // checkoutGitDirs reads, from files alone, which git directory the checkout
 // whose top is root uses (its .git directory, or the one a .git file names) and
 // which one that shares with the repository's other checkouts. ok is false when
-// root is no such top or a file does not say.
+// root is no such top or a file does not say; gitDir is still given when all that
+// is missing is its commondir.
 func checkoutGitDirs(root string) (gitDir, commonDir string, ok bool) {
 	gitDir = filepath.Join(root, ".git")
 	info, err := os.Stat(gitDir)
+	if err != nil {
+		return "", "", false
+	}
+	entry, err := os.Lstat(gitDir)
 	if err != nil {
 		return "", "", false
 	}
@@ -394,7 +399,10 @@ func checkoutGitDirs(root string) (gitDir, commonDir string, ok bool) {
 	target, err := readPointer(filepath.Join(gitDir, "commondir"))
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return gitDir, gitDir, sharesNothing(gitDir, !info.IsDir())
+		if !sharesNothing(gitDir, !entry.IsDir()) {
+			return gitDir, "", false
+		}
+		return gitDir, gitDir, true
 	case err != nil || target == "":
 		return "", "", false
 	}
@@ -404,7 +412,7 @@ func checkoutGitDirs(root string) (gitDir, commonDir string, ok bool) {
 // sharesNothing reports whether gitDir, which has no commondir, needs none. A
 // submodule's does not, nor one kept apart from its checkout: they are whole
 // repositories. A worktree's record without one is damaged: it has a gitdir, or,
-// where a .git file names it, no objects of its own.
+// where a .git file or link leads to it, no objects of its own.
 func sharesNothing(gitDir string, named bool) bool {
 	if _, err := os.Lstat(filepath.Join(gitDir, "gitdir")); !errors.Is(err, os.ErrNotExist) {
 		return false
