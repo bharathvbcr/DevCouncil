@@ -514,8 +514,18 @@ fn a_storm_kill_restart_cycle_converges_on_the_cold_build() {
             rss_samples[rss_samples.len() - 1],
             quiesced
         );
+        // Before `terminate`: a daemon that crashed also leaves its queue full,
+        // and SIGBUS was once read here as a drain that never finished.
+        let exited = successor
+            .child
+            .try_wait()
+            .expect("the daemon can be waited on");
         successor.terminate();
 
+        assert!(
+            exited.is_none(),
+            "cycle {cycle}: the daemon ended by itself after {shape}: {exited:?}"
+        );
         assert!(
             quiesced.is_some(),
             "cycle {cycle}: the queue never emptied after {shape}; a daemon that \
