@@ -107,6 +107,307 @@
     },
     {
       "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/dynd.rs::flush_f2",
+      "name": "attended_f2",
+      "truth": "callers/src/dynd.rs::Host.attended_f2|callers/src/dynd.rs::RealHost.attended_f2|callers/src/dynd.rs::StubHost.attended_f2"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/dynd.rs::flush_ref_f2",
+      "name": "attended_f2",
+      "truth": "callers/src/dynd.rs::Host.attended_f2|callers/src/dynd.rs::RealHost.attended_f2|callers/src/dynd.rs::StubHost.attended_f2"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/dyngate.rs::pass_f2n",
+      "name": "open_f2n",
+      "truth": "callers/src/dyngate.rs::Gate.open_f2n|callers/src/dyngate.rs::Door.open_f2n"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/dyntwin_a.rs::call_a_f2t",
+      "name": "go_f2t",
+      "truth": "callers/src/dyntwin_a.rs::Twin.go_f2t|callers/src/dyntwin_a.rs::SideA.go_f2t"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "callers/src/fieldname.rs::Recorder.check_f8",
+      "name": "attended",
+      "truth": "callers/src/fieldname.rs::Recorder.attended"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/fieldname.rs::use_f8",
+      "name": "attended",
+      "truth": "callers/src/fieldname.rs::Observer.attended"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/fieldname.rs::use_f8",
+      "name": "check_f8",
+      "truth": "callers/src/fieldname.rs::Recorder.check_f8"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/fieldname.rs::use_f8",
+      "name": "flip_f8",
+      "truth": "callers/src/fieldname.rs::Recorder.flip_f8"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/g1.rs::inner_g1",
+      "name": "new_g1",
+      "truth": "callers/src/g1.rs::Dup.new_g1"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "callers/src/g1.rs::top_g1",
+      "name": "inner_g1",
+      "truth": "callers/src/g1.rs::inner_g1"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/g1.rs::top_g1",
+      "name": "new_g1",
+      "truth": "callers/src/g1da.rs::Dup.new_g1"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/g1da.rs::use_g1da",
+      "name": "new_g1",
+      "truth": "callers/src/g1da.rs::Dup.new_g1"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/g2.rs::outer_g2",
+      "name": "new_g2",
+      "truth": "callers/src/g2.rs::Dup.new_g2"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/g2.rs::t_g2",
+      "name": "new_g2",
+      "truth": "callers/src/g2db.rs::Dup.new_g2"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/g2db.rs::use_g2db",
+      "name": "new_g2",
+      "truth": "callers/src/g2db.rs::Dup.new_g2"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/g3.rs::imported_g3",
+      "name": "new_g3",
+      "truth": "callers/src/g3db.rs::Dup.new_g3"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/g3.rs::local_g3",
+      "name": "new_g3",
+      "truth": "callers/src/g3.rs::local_g3.Dup.new_g3"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/g3db.rs::use_g3db",
+      "name": "new_g3",
+      "truth": "callers/src/g3db.rs::Dup.new_g3"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "callers/src/g4.rs::top_g4",
+      "name": "helper_g4",
+      "truth": "callers/src/util_g4.rs::helper_g4"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "callers/src/g5.rs::read_g5",
+      "name": "open_g5",
+      "truth": "callers/src/g5mod.rs::open_g5"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "callers/src/g5mod.rs::open_g5",
+      "name": "stdin",
+      "truth": "callers/src/g5mod.rs::stdin"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/g6err.rs::conv_one_g6",
+      "name": "from",
+      "truth": "callers/src/g6err.rs::CmdOne.from"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/g6two.rs::conv_two_g6",
+      "name": "from",
+      "truth": "callers/src/g6two.rs::Twice.from@232"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/g6use.rs::conv_g6",
+      "name": "from",
+      "truth": "callers/src/g6src.rs::CmdErr.from"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "callers/src/inlinemod.rs::outer_f4r",
+      "name": "cmd_alpha_f3",
+      "truth": "callers/src/handlers/alpha.rs::cmd_alpha_f3"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/otherq.rs::make_other_f4",
+      "name": "new_f4",
+      "truth": "callers/src/otherq.rs::Quarantine.new_f4"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/pathmod.rs::make_f4",
+      "name": "new_f4",
+      "truth": "callers/src/pathmod.rs::Quarantine.new_f4"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/pathmod_tests.rs::path_test_f4",
+      "name": "new_f4",
+      "truth": "callers/src/pathmod.rs::Quarantine.new_f4"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/plainmod.rs::make_f4c",
+      "name": "new_f4c",
+      "truth": "callers/src/plainmod.rs::Vault.new_f4c"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/plainmod/tests.rs::plain_test_f4c",
+      "name": "new_f4c",
+      "truth": "callers/src/plainmod.rs::Vault.new_f4c"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "callers/src/runner.rs::anchor_f3",
+      "name": "cmd_alpha_f3",
+      "truth": "callers/src/handlers/alpha.rs::cmd_alpha_f3"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "callers/src/runner.rs::anchor_f3",
+      "name": "shared_f4r",
+      "truth": "callers/src/handlers/alpha.rs::shared_f4r"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "callers/src/runner.rs::anchor_f3",
+      "name": "cmd_beta_f3",
+      "truth": "callers/src/handlers/beta.rs::cmd_beta_f3"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "callers/src/runner.rs::anchor_f3",
+      "name": "cmd_twice_f3",
+      "truth": "callers/src/handlers/delta.rs::cmd_twice_f3"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "callers/src/runner.rs::anchor_f3",
+      "name": "cmd_twice_f3",
+      "truth": "callers/src/handlers/gamma.rs::cmd_twice_f3"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "callers/src/sameglob.rs::parent_f4b",
+      "name": "helper_f4b",
+      "truth": "callers/src/sameglob.rs::helper_f4b"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/scopemod.rs::make_f4s",
+      "name": "new_f4s",
+      "truth": "callers/src/scopemod.rs::Scoped.new_f4s"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/scopemod/leaf_f4s.rs::leaf_f4s",
+      "name": "new_f4s",
+      "truth": "callers/src/scopemod.rs::Scoped.new_f4s"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/scopemod/leaf_f4s.rs::leaf_named_f4s",
+      "name": "new_f4",
+      "truth": "callers/src/otherq.rs::Quarantine.new_f4"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/scopemod/mid.rs::mid_f4s",
+      "name": "new_f4",
+      "truth": "callers/src/otherq.rs::Quarantine.new_f4"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "callers/src/scopemod/mid.rs::mid_f4s",
+      "name": "new_f4s",
+      "truth": "callers/src/scopemod.rs::Scoped.new_f4s"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "cfgglob/src/lib.rs::only_unix",
+      "name": "unix_only",
+      "truth": "cfgglob/src/unixy.rs::Inner.unix_only"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "cfgmu/src/user.rs::via_cfg_attr",
+      "name": "mk16",
+      "truth": "cfgmu/src/mdb.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
       "construct": "free_self",
       "caller": "corelib/build.rs::main",
       "name": "gen_c22",
@@ -146,6 +447,27 @@
       "caller": "corelib/src/asyncs.rs::c38_caller",
       "name": "work_c38",
       "truth": "corelib/src/asyncs.rs::work_c38"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "corelib/src/dead_tier_probes.rs::inline_test_helper",
+      "name": "cfg_not_test_helper",
+      "truth": "corelib/src/dead_tier_probes.rs::cfg_not_test_helper"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "corelib/src/dead_tier_probes.rs::probe_ref_params",
+      "name": "read_via_let_else",
+      "truth": "corelib/src/dead_tier_probes.rs::PrivateView.read_via_let_else"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "corelib/src/dead_tier_probes.rs::probe_ref_params",
+      "name": "read_via_ref",
+      "truth": "corelib/src/dead_tier_probes.rs::PrivateView.read_via_ref"
     },
     {
       "language": "rust",
@@ -383,7 +705,7 @@
       "construct": "free_self",
       "caller": "corelib/src/lib.rs::c20_caller",
       "name": "algo_c20",
-      "truth": "corelib/src/lib.rs::algo_c20"
+      "truth": "corelib/src/lib.rs::algo_c20@4675"
     },
     {
       "language": "rust",
@@ -584,6 +906,69 @@
     {
       "language": "rust",
       "construct": "free_self",
+      "caller": "corelib/src/probes2.rs::c58_caller",
+      "name": "transform_c58",
+      "truth": "corelib/src/probes2.rs::transform_c58"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "corelib/src/probes2.rs::c58_caller",
+      "name": "transform_c58",
+      "truth": "corelib/src/probes2.rs::transform_c58"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "corelib/src/probes2.rs::c58_caller",
+      "name": "transform_c58",
+      "truth": "corelib/src/probes2.rs::transform_c58"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "corelib/src/probes3.rs::HolderP3.p3_borrow",
+      "name": "peek_p3",
+      "truth": "corelib/src/probes3.rs::StoreP3.peek_p3"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "corelib/src/probes3.rs::HolderP3.p3_element",
+      "name": "peek_p3",
+      "truth": "corelib/src/probes3.rs::StoreP3.peek_p3"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "corelib/src/probes3.rs::HolderP3.p3_guard_chain",
+      "name": "push_p3",
+      "truth": "corelib/src/probes3.rs::StoreP3.push_p3"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "corelib/src/probes3.rs::HolderP3.p3_guard_local",
+      "name": "push_p3",
+      "truth": "corelib/src/probes3.rs::StoreP3.push_p3"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "corelib/src/probes3.rs::HolderP3.p3_map_value",
+      "name": "peek_p3",
+      "truth": "corelib/src/probes3.rs::StoreP3.peek_p3"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "corelib/src/probes3.rs::HolderP3.p3_option_pattern",
+      "name": "peek_p3",
+      "truth": "corelib/src/probes3.rs::StoreP3.peek_p3"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
       "caller": "corelib/src/shapes/mod.rs::shapes_entry_c19",
       "name": "area_c19",
       "truth": "corelib/src/shapes/circle.rs::area_c19"
@@ -706,12 +1091,503 @@
       "caller": "libnamed/src/main.rs::main",
       "name": "run_c44",
       "truth": "libnamed/src/lib.rs::run_c44"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "macrouse/src/user.rs::via_macro_use",
+      "name": "mk16",
+      "truth": "macrouse/src/mdb.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "muext/src/user.rs::ext_silent",
+      "name": "h52b",
+      "truth": "muext/src/user.rs::h52b"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "mumod/src/user.rs::mod_silent",
+      "name": "h52a",
+      "truth": "mumod/src/user.rs::h52a"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "nopre/src/lib.rs::builtin_assert_silent",
+      "name": "h56",
+      "truth": "nopre/src/lib.rs::h56"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "nopre/src/lib.rs::nopre_println",
+      "name": "mk16",
+      "truth": "nopre/src/pb.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "nostd/src/c1.rs::core_assert_silent",
+      "name": "h55",
+      "truth": "nostd/src/c1.rs::h55"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "nostd/src/c1.rs::nostd_println",
+      "name": "mk16",
+      "truth": "nostd/src/nb.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "renames/src/c1.rs::aliased_bail",
+      "name": "mk16",
+      "truth": "renames/src/rdb.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "renames/src/c2.rs::renamed_log",
+      "name": "mk16",
+      "truth": "renames/src/rdb.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c10.rs::call_c10",
+      "name": "h10",
+      "truth": "scopes/src/p_ext.rs::h10"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c11.rs::call_c11",
+      "name": "h11",
+      "truth": "scopes/src/p_ext.rs::h11"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c12.rs::call_c12",
+      "name": "h12",
+      "truth": "scopes/src/p_ext.rs::h12"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c13.rs::call_c13",
+      "name": "h13",
+      "truth": "scopes/src/p_ext.rs::h13"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c14.rs::call_c14",
+      "name": "h14",
+      "truth": "scopes/src/p_ext.rs::h14"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c15.rs::call_c15",
+      "name": "h15",
+      "truth": "scopes/src/p_ext.rs::h15"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c15.rs::other_c15",
+      "name": "h15",
+      "truth": "scopes/src/c15.rs::h15"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c16.rs::fl_c16",
+      "name": "mk16",
+      "truth": "scopes/src/p_db.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c16.rs::other_c16",
+      "name": "mk16",
+      "truth": "scopes/src/p_da.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c17.rs::evidence_store17",
+      "name": "head17",
+      "truth": "scopes/src/p_gt.rs::head17"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c17.rs::evidence_store17",
+      "name": "record17",
+      "truth": "scopes/src/p_gt.rs::record17"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c17.rs::evidence_store17",
+      "name": "store17",
+      "truth": "scopes/src/p_gt.rs::store17"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c17.rs::plain17",
+      "name": "record17",
+      "truth": "scopes/src/c17.rs::record17"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c18.rs::call_c18",
+      "name": "h18",
+      "truth": "scopes/src/p_ext.rs::h18"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c19.rs::call_c19",
+      "name": "h19",
+      "truth": "scopes/src/c19.rs::h19"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c20.rs::call_c20",
+      "name": "h20",
+      "truth": "scopes/src/p_ext2.rs::h20"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c21.rs::call_c21",
+      "name": "h21",
+      "truth": "scopes/src/c21.rs::h21"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c22.rs::call_c22",
+      "name": "h22",
+      "truth": "scopes/src/c22.rs::h22"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c24.rs::call_c24",
+      "name": "h24",
+      "truth": "scopes/src/p_ext.rs::h24"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c25.rs::call_c25",
+      "name": "h25",
+      "truth": "scopes/src/c25.rs::h25"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c27.rs::call_c27a",
+      "name": "pay27",
+      "truth": "scopes/src/c27.rs::pay27"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c27.rs::call_c27a",
+      "name": "refund27",
+      "truth": "scopes/src/c27.rs::refund27"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c27.rs::call_c27b",
+      "name": "pay27",
+      "truth": "scopes/src/c27.rs::pay27"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c27.rs::call_c27b",
+      "name": "refund27",
+      "truth": "scopes/src/c27.rs::refund27"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c27.rs::call_c27c",
+      "name": "pay27",
+      "truth": "scopes/src/c27.rs::pay27"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c28.rs::call_c28",
+      "name": "of",
+      "truth": "scopes/src/c28.rs::StatKey.of"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c29.rs::call_c29",
+      "name": "from",
+      "truth": "scopes/src/p_e29b.rs::E29.from"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c31.rs::call_c31",
+      "name": "h31",
+      "truth": "scopes/src/p_ext.rs::h31"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c32.rs::child_calls32",
+      "name": "anc32",
+      "truth": "scopes/src/p_ext.rs::anc32"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c33.rs::mac_block",
+      "name": "mk16",
+      "truth": "scopes/src/p_db.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c33.rs::mac_block2_value",
+      "name": "mk16",
+      "truth": "scopes/src/p_db.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c35.rs::plain_via_glob",
+      "name": "plain2",
+      "truth": "scopes/src/mm2.rs::plain2"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c37.rs::std_macro_then_outer",
+      "name": "h37a",
+      "truth": "scopes/src/c37.rs::h37a"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c40.rs::imported_info",
+      "name": "mk16",
+      "truth": "scopes/src/p_db.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c42.rs::aliased_log",
+      "name": "mk16",
+      "truth": "scopes/src/p_db.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c43.rs::attr_use",
+      "name": "mk16",
+      "truth": "scopes/src/p_db.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c44.rs::after_bail",
+      "name": "h44b",
+      "truth": "scopes/src/c44.rs::h44b"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c44.rs::after_bail_tail",
+      "name": "h44c",
+      "truth": "scopes/src/c44.rs::h44c"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c44.rs::after_thread_local",
+      "name": "h44",
+      "truth": "scopes/src/c44.rs::h44"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c45.rs::glob_bail",
+      "name": "mk16",
+      "truth": "scopes/src/p_db.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c45b.rs::prelude_bail",
+      "name": "mk16",
+      "truth": "scopes/src/p_db.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c46.rs::attr_module",
+      "name": "mk16",
+      "truth": "scopes/src/p_db.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c47.rs::cfg_attr_use",
+      "name": "mk16",
+      "truth": "scopes/src/p_db.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c47b.rs::pathed_derive",
+      "name": "mk16",
+      "truth": "scopes/src/p_db.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c48.rs::pm_bail",
+      "name": "mk16",
+      "truth": "scopes/src/p_db.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c49.rs::std_glob_silent",
+      "name": "h49",
+      "truth": "scopes/src/c49.rs::h49"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c49b.rs::indexed_glob_silent",
+      "name": "h49b",
+      "truth": "scopes/src/c49b.rs::h49b"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/c53.rs::explicit_beats_glob",
+      "name": "h53",
+      "truth": "scopes/src/c53.rs::h53"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c54.rs::cfg_import",
+      "name": "mk16",
+      "truth": "scopes/src/p_db.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c55.rs::alternative_imports",
+      "name": "mk16",
+      "truth": "scopes/src/p_da.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "non_self",
+      "caller": "scopes/src/c56.rs::alternative_globs",
+      "name": "mk16",
+      "truth": "scopes/src/p_da.rs::Dup.mk16"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/p30_kid.rs::call_c30",
+      "name": "helper30",
+      "truth": "scopes/src/p30_decl.rs::helper30"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/vis/inner.rs::touch_v",
+      "name": "priv_v1",
+      "truth": "scopes/src/vis/inner.rs::priv_v1"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/vis/inner/kid.rs::call_kid",
+      "name": "priv_k",
+      "truth": "scopes/src/vis/inner.rs::priv_k"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/vis/within.rs::call_within",
+      "name": "inp_w3",
+      "truth": "scopes/src/vis/inner.rs::inp_w3"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/vis/within.rs::call_within",
+      "name": "sup_w2",
+      "truth": "scopes/src/vis/inner.rs::sup_w2"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/vis_user.rs::run_v",
+      "name": "cr_v4",
+      "truth": "scopes/src/vis/inner.rs::cr_v4"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/vis_user.rs::run_v",
+      "name": "pub_v5",
+      "truth": "scopes/src/vis/inner.rs::pub_v5"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/vis_user.rs::run_v",
+      "name": "inp_v3",
+      "truth": "scopes/src/vis/pubs.rs::inp_v3"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/vis_user.rs::run_v",
+      "name": "priv_v1",
+      "truth": "scopes/src/vis/pubs.rs::priv_v1"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
+      "caller": "scopes/src/vis_user.rs::run_v",
+      "name": "sup_v2",
+      "truth": "scopes/src/vis/pubs.rs::sup_v2"
     }
   ],
   "oracle": [
     {
       "language": "rust",
       "covered_callers": [
+        "anyhow_stub/src/lib.rs",
         "app/src/main.rs",
         "app/src/main.rs::c01_cross",
         "app/src/main.rs::c02_cross",
@@ -724,6 +1600,136 @@
         "binonly/src/util.rs",
         "binonly/src/util.rs::unused_c53",
         "binonly/src/util.rs::used_c53",
+        "callers/src/dynd.rs",
+        "callers/src/dynd.rs::Host.attended_f2",
+        "callers/src/dynd.rs::RealHost.attended_f2",
+        "callers/src/dynd.rs::StubHost.attended_f2",
+        "callers/src/dynd.rs::Unrelated.attended_f2",
+        "callers/src/dynd.rs::flush_f2",
+        "callers/src/dynd.rs::flush_ref_f2",
+        "callers/src/dyngate.rs",
+        "callers/src/dyngate.rs::Door.open_f2n",
+        "callers/src/dyngate.rs::Gate.open_f2n",
+        "callers/src/dyngate.rs::pass_f2n",
+        "callers/src/dyntwin_a.rs",
+        "callers/src/dyntwin_a.rs::SideA.go_f2t",
+        "callers/src/dyntwin_a.rs::Twin.go_f2t",
+        "callers/src/dyntwin_a.rs::call_a_f2t",
+        "callers/src/dyntwin_b.rs",
+        "callers/src/dyntwin_b.rs::SideB.go_f2t",
+        "callers/src/dyntwin_b.rs::Twin.go_f2t",
+        "callers/src/fieldname.rs",
+        "callers/src/fieldname.rs::Observer.attended",
+        "callers/src/fieldname.rs::Recorder.attended",
+        "callers/src/fieldname.rs::Recorder.check_f8",
+        "callers/src/fieldname.rs::Recorder.flip_f8",
+        "callers/src/fieldname.rs::peek_f8",
+        "callers/src/fieldname.rs::use_f8",
+        "callers/src/g1.rs",
+        "callers/src/g1.rs::Dup.new_g1",
+        "callers/src/g1.rs::inner_g1",
+        "callers/src/g1.rs::top_g1",
+        "callers/src/g1da.rs",
+        "callers/src/g1da.rs::Dup.new_g1",
+        "callers/src/g1da.rs::use_g1da",
+        "callers/src/g2.rs",
+        "callers/src/g2.rs::Dup.new_g2",
+        "callers/src/g2.rs::outer_g2",
+        "callers/src/g2.rs::t_g2",
+        "callers/src/g2db.rs",
+        "callers/src/g2db.rs::Dup.new_g2",
+        "callers/src/g2db.rs::use_g2db",
+        "callers/src/g3.rs",
+        "callers/src/g3.rs::imported_g3",
+        "callers/src/g3.rs::local_g3",
+        "callers/src/g3.rs::local_g3.Dup.new_g3",
+        "callers/src/g3db.rs",
+        "callers/src/g3db.rs::Dup.new_g3",
+        "callers/src/g3db.rs::use_g3db",
+        "callers/src/g4.rs",
+        "callers/src/g4.rs::helper_g4",
+        "callers/src/g4.rs::top_g4",
+        "callers/src/g5.rs",
+        "callers/src/g5.rs::read_g5",
+        "callers/src/g5c.rs",
+        "callers/src/g5c.rs::call_made_g5",
+        "callers/src/g5chain.rs",
+        "callers/src/g5mchain.rs",
+        "callers/src/g5mod.rs",
+        "callers/src/g5mod.rs::open_g5",
+        "callers/src/g5mod.rs::stdin",
+        "callers/src/g5v.rs",
+        "callers/src/g5v.rs::made_g5",
+        "callers/src/g6err.rs",
+        "callers/src/g6err.rs::CmdErr.from",
+        "callers/src/g6err.rs::CmdOne.from",
+        "callers/src/g6err.rs::conv_one_g6",
+        "callers/src/g6src.rs",
+        "callers/src/g6src.rs::CmdErr.from",
+        "callers/src/g6two.rs",
+        "callers/src/g6two.rs::Twice.from",
+        "callers/src/g6two.rs::Twice.from@232",
+        "callers/src/g6two.rs::conv_two_g6",
+        "callers/src/g6use.rs",
+        "callers/src/g6use.rs::conv_g6",
+        "callers/src/gateother.rs",
+        "callers/src/gateother.rs::Gate.open_f2n",
+        "callers/src/gateother.rs::make_gate_f2n",
+        "callers/src/handlers/alpha.rs",
+        "callers/src/handlers/alpha.rs::cmd_alpha_f3",
+        "callers/src/handlers/alpha.rs::shared_f4r",
+        "callers/src/handlers/beta.rs",
+        "callers/src/handlers/beta.rs::cmd_beta_f3",
+        "callers/src/handlers/delta.rs",
+        "callers/src/handlers/delta.rs::cmd_twice_f3",
+        "callers/src/handlers/gamma.rs",
+        "callers/src/handlers/gamma.rs::cmd_twice_f3",
+        "callers/src/handlers/mod.rs",
+        "callers/src/inlinemod.rs",
+        "callers/src/inlinemod.rs::outer_f4r",
+        "callers/src/inlinemod.rs::shared_f4r",
+        "callers/src/lib.rs",
+        "callers/src/otherq.rs",
+        "callers/src/otherq.rs::Quarantine.new_f4",
+        "callers/src/otherq.rs::make_other_f4",
+        "callers/src/pathmod.rs",
+        "callers/src/pathmod.rs::Quarantine.new_f4",
+        "callers/src/pathmod.rs::make_f4",
+        "callers/src/pathmod_tests.rs",
+        "callers/src/pathmod_tests.rs::path_test_f4",
+        "callers/src/plainmod.rs",
+        "callers/src/plainmod.rs::Vault.new_f4c",
+        "callers/src/plainmod.rs::make_f4c",
+        "callers/src/plainmod/tests.rs",
+        "callers/src/plainmod/tests.rs::plain_test_f4c",
+        "callers/src/runner.rs",
+        "callers/src/runner.rs::anchor_f3",
+        "callers/src/sameglob.rs",
+        "callers/src/sameglob.rs::helper_f4b",
+        "callers/src/sameglob.rs::parent_f4b",
+        "callers/src/sameglob/tests.rs",
+        "callers/src/sameglob/tests.rs::helper_f4b",
+        "callers/src/scopemod.rs",
+        "callers/src/scopemod.rs::Scoped.new_f4s",
+        "callers/src/scopemod.rs::make_f4s",
+        "callers/src/scopemod/leaf_f4s.rs",
+        "callers/src/scopemod/leaf_f4s.rs::leaf_f4s",
+        "callers/src/scopemod/leaf_f4s.rs::leaf_named_f4s",
+        "callers/src/scopemod/mid.rs",
+        "callers/src/scopemod/mid.rs::mid_f4s",
+        "callers/src/util_g4.rs",
+        "callers/src/util_g4.rs::helper_g4",
+        "cfgglob/src/android.rs::Inner.android_only",
+        "cfgglob/src/lib.rs",
+        "cfgglob/src/lib.rs::only_unix",
+        "cfgglob/src/unixy.rs::Inner.unix_only",
+        "cfgmu/src/lib.rs",
+        "cfgmu/src/mda.rs",
+        "cfgmu/src/mda.rs::Dup.mk16",
+        "cfgmu/src/mdb.rs",
+        "cfgmu/src/mdb.rs::Dup.mk16",
+        "cfgmu/src/user.rs",
+        "cfgmu/src/user.rs::via_cfg_attr",
         "corelib/build.rs",
         "corelib/build.rs::gen_c22",
         "corelib/build.rs::main",
@@ -736,6 +1742,18 @@
         "corelib/src/asyncs.rs::handle_c14",
         "corelib/src/asyncs.rs::tick_c14",
         "corelib/src/asyncs.rs::work_c38",
+        "corelib/src/dead_tier_probes.rs",
+        "corelib/src/dead_tier_probes.rs::PrivateView.read_via_let_else",
+        "corelib/src/dead_tier_probes.rs::PrivateView.read_via_ref",
+        "corelib/src/dead_tier_probes.rs::ProbeImpl.trait_hook",
+        "corelib/src/dead_tier_probes.rs::ProbeTrait.trait_hook",
+        "corelib/src/dead_tier_probes.rs::cfg_not_test_helper",
+        "corelib/src/dead_tier_probes.rs::inline_test_helper",
+        "corelib/src/dead_tier_probes.rs::probe_entry",
+        "corelib/src/dead_tier_probes.rs::probe_ref_params",
+        "corelib/src/dead_tier_probes.rs::reexported_crate_fn",
+        "corelib/src/dead_tier_probes_tests.rs",
+        "corelib/src/dead_tier_probes_tests.rs::external_test_helper",
         "corelib/src/deadprobe.rs::Act.act_c41",
         "corelib/src/deadprobe.rs::Hidden.via_closure_c41",
         "corelib/src/deadprobe.rs::Hidden.via_deref_c41",
@@ -745,6 +1763,7 @@
         "corelib/src/deadprobe.rs::make_hidden_c41",
         "corelib/src/deadprobe.rs::truly_dead_c99",
         "corelib/src/deadprobe.rs::twin_c42",
+        "corelib/src/deadprobe.rs::twin_c42@1215",
         "corelib/src/deadprobe.rs::via_macro_body_c41",
         "corelib/src/ffi.rs",
         "corelib/src/ffi.rs::abs",
@@ -782,6 +1801,7 @@
         "corelib/src/lib.rs::Wrapper.get_c05",
         "corelib/src/lib.rs::Wrapper.new_c05",
         "corelib/src/lib.rs::algo_c20",
+        "corelib/src/lib.rs::algo_c20@4675",
         "corelib/src/lib.rs::apply_c09",
         "corelib/src/lib.rs::c04_caller",
         "corelib/src/lib.rs::c05_caller",
@@ -837,6 +1857,16 @@
         "corelib/src/probes2.rs::spawn",
         "corelib/src/probes2.rs::transform_c58",
         "corelib/src/probes2.rs::try_outcome_c46",
+        "corelib/src/probes3.rs",
+        "corelib/src/probes3.rs::DecoyP3.peek_p3",
+        "corelib/src/probes3.rs::DecoyP3.push_p3",
+        "corelib/src/probes3.rs::HolderP3.p3_borrow",
+        "corelib/src/probes3.rs::HolderP3.p3_guard_chain",
+        "corelib/src/probes3.rs::HolderP3.p3_guard_local",
+        "corelib/src/probes3.rs::HolderP3.p3_map_value",
+        "corelib/src/probes3.rs::HolderP3.p3_option_pattern",
+        "corelib/src/probes3.rs::StoreP3.peek_p3",
+        "corelib/src/probes3.rs::StoreP3.push_p3",
         "corelib/src/shapes/circle.rs",
         "corelib/src/shapes/circle.rs::Circle.new_c17",
         "corelib/src/shapes/circle.rs::Circle.radius_c17",
@@ -877,6 +1907,9 @@
         "corelib/src/visibility.rs::crate_private_used_c52",
         "corelib/src/visibility.rs::super_private_unused_c52",
         "corelib/src/visibility.rs::uses_crate_private_c52",
+        "dep/src/lib.rs",
+        "dep_alt/src/lib.rs",
+        "kio/src/lib.rs",
         "libnamed/src/engine.rs",
         "libnamed/src/engine.rs::Thing.make_c44",
         "libnamed/src/engine.rs::Thing.value_c44",
@@ -886,6 +1919,230 @@
         "libnamed/src/main.rs",
         "libnamed/src/main.rs::main",
         "libnamed/tests/it.rs",
+        "log_stub/src/lib.rs",
+        "macrouse/src/lib.rs",
+        "macrouse/src/mda.rs",
+        "macrouse/src/mda.rs::Dup.mk16",
+        "macrouse/src/mdb.rs",
+        "macrouse/src/mdb.rs::Dup.mk16",
+        "macrouse/src/user.rs",
+        "macrouse/src/user.rs::via_macro_use",
+        "muext/src/lib.rs",
+        "muext/src/user.rs",
+        "muext/src/user.rs::ext_silent",
+        "muext/src/user.rs::h52b",
+        "mumod/src/lib.rs",
+        "mumod/src/macros.rs",
+        "mumod/src/user.rs",
+        "mumod/src/user.rs::h52a",
+        "nopre/src/lib.rs",
+        "nopre/src/lib.rs::builtin_assert_silent",
+        "nopre/src/lib.rs::h56",
+        "nopre/src/lib.rs::nopre_println",
+        "nopre/src/pa.rs",
+        "nopre/src/pa.rs::Dup.mk16",
+        "nopre/src/pb.rs",
+        "nopre/src/pb.rs::Dup.mk16",
+        "nostd/src/c1.rs",
+        "nostd/src/c1.rs::core_assert_silent",
+        "nostd/src/c1.rs::h55",
+        "nostd/src/c1.rs::nostd_println",
+        "nostd/src/lib.rs",
+        "nostd/src/na.rs",
+        "nostd/src/na.rs::Dup.mk16",
+        "nostd/src/nb.rs",
+        "nostd/src/nb.rs::Dup.mk16",
+        "pm/src/lib.rs",
+        "pm/src/lib.rs::bail",
+        "pm/src/lib.rs::body_use",
+        "pm/src/lib.rs::not_clone",
+        "pm/src/lib.rs::with_use",
+        "renames/src/c1.rs",
+        "renames/src/c2.rs",
+        "renames/src/lib.rs",
+        "renames/src/rda.rs",
+        "renames/src/rda.rs::Dup.mk16",
+        "renames/src/rdb.rs",
+        "renames/src/rdb.rs::Dup.mk16",
+        "scopes/src/c10.rs",
+        "scopes/src/c10.rs::call_c10",
+        "scopes/src/c10.rs::h10",
+        "scopes/src/c11.rs",
+        "scopes/src/c11.rs::call_c11",
+        "scopes/src/c11.rs::h11",
+        "scopes/src/c11.rs::h11@114",
+        "scopes/src/c12.rs",
+        "scopes/src/c12.rs::call_c12",
+        "scopes/src/c12.rs::h12",
+        "scopes/src/c13.rs",
+        "scopes/src/c13.rs::call_c13",
+        "scopes/src/c13.rs::h13",
+        "scopes/src/c14.rs",
+        "scopes/src/c14.rs::call_c14",
+        "scopes/src/c15.rs",
+        "scopes/src/c15.rs::call_c15",
+        "scopes/src/c15.rs::h15",
+        "scopes/src/c15.rs::other_c15",
+        "scopes/src/c16.rs",
+        "scopes/src/c16.rs::fl_c16",
+        "scopes/src/c16.rs::other_c16",
+        "scopes/src/c17.rs",
+        "scopes/src/c17.rs::evidence_store17",
+        "scopes/src/c17.rs::plain17",
+        "scopes/src/c17.rs::record17",
+        "scopes/src/c18.rs",
+        "scopes/src/c18.rs::call_c18",
+        "scopes/src/c18.rs::h18",
+        "scopes/src/c19.rs",
+        "scopes/src/c19.rs::call_c19",
+        "scopes/src/c19.rs::h19",
+        "scopes/src/c20.rs",
+        "scopes/src/c20.rs::call_c20",
+        "scopes/src/c21.rs",
+        "scopes/src/c21.rs::call_c21",
+        "scopes/src/c21.rs::h21",
+        "scopes/src/c22.rs",
+        "scopes/src/c22.rs::call_c22",
+        "scopes/src/c22.rs::h22",
+        "scopes/src/c24.rs",
+        "scopes/src/c24.rs::call_c24",
+        "scopes/src/c24.rs::h24",
+        "scopes/src/c25.rs",
+        "scopes/src/c25.rs::call_c25",
+        "scopes/src/c25.rs::h25",
+        "scopes/src/c27.rs",
+        "scopes/src/c27.rs::call_c27a",
+        "scopes/src/c27.rs::call_c27b",
+        "scopes/src/c27.rs::call_c27c",
+        "scopes/src/c27.rs::pay27",
+        "scopes/src/c27.rs::refund27",
+        "scopes/src/c28.rs",
+        "scopes/src/c28.rs::StatKey.of",
+        "scopes/src/c28.rs::call_c28",
+        "scopes/src/c29.rs",
+        "scopes/src/c29.rs::call_c29",
+        "scopes/src/c30.rs",
+        "scopes/src/c31.rs",
+        "scopes/src/c31.rs::call_c31",
+        "scopes/src/c31.rs::h31",
+        "scopes/src/c31.rs::h31@174",
+        "scopes/src/c32.rs",
+        "scopes/src/c32.rs::anc32",
+        "scopes/src/c32.rs::child_calls32",
+        "scopes/src/c33.rs",
+        "scopes/src/c34.rs",
+        "scopes/src/c34.rs::gm",
+        "scopes/src/c34.rs::macro_glob",
+        "scopes/src/c34.rs::std_glob",
+        "scopes/src/c34.rs::std_glob2",
+        "scopes/src/c34.rs::swap",
+        "scopes/src/c35.rs",
+        "scopes/src/c35.rs::ext_glob",
+        "scopes/src/c35.rs::macro_item_glob",
+        "scopes/src/c35.rs::made2",
+        "scopes/src/c35.rs::max",
+        "scopes/src/c35.rs::plain_via_glob",
+        "scopes/src/c36.rs",
+        "scopes/src/c36.rs::Mk",
+        "scopes/src/c36.rs::enum_glob",
+        "scopes/src/c37.rs::h37a",
+        "scopes/src/c37.rs::h37b",
+        "scopes/src/c37.rs::std_macro_then_outer",
+        "scopes/src/c38.rs::h38",
+        "scopes/src/c40.rs",
+        "scopes/src/c40.rs::imported_info",
+        "scopes/src/c42.rs",
+        "scopes/src/c43.rs",
+        "scopes/src/c43.rs::attr_use",
+        "scopes/src/c43.rs::attr_use._x",
+        "scopes/src/c44.rs",
+        "scopes/src/c44.rs::after_thread_local",
+        "scopes/src/c44.rs::h44",
+        "scopes/src/c44.rs::h44b",
+        "scopes/src/c44.rs::h44c",
+        "scopes/src/c45.rs",
+        "scopes/src/c45b.rs",
+        "scopes/src/c46.rs",
+        "scopes/src/c46.rs::attr_module",
+        "scopes/src/c46b.rs",
+        "scopes/src/c47.rs",
+        "scopes/src/c47.rs::cfg_attr_use",
+        "scopes/src/c47.rs::cfg_attr_use._x",
+        "scopes/src/c47b.rs",
+        "scopes/src/c47b.rs::pathed_derive",
+        "scopes/src/c48.rs",
+        "scopes/src/c49.rs",
+        "scopes/src/c49.rs::h49",
+        "scopes/src/c49.rs::std_glob_silent",
+        "scopes/src/c49b.rs",
+        "scopes/src/c49b.rs::h49b",
+        "scopes/src/c49b.rs::indexed_glob_silent",
+        "scopes/src/c53.rs",
+        "scopes/src/c53.rs::h53",
+        "scopes/src/c54.rs",
+        "scopes/src/c55.rs",
+        "scopes/src/c55.rs::alternative_imports",
+        "scopes/src/c56.rs",
+        "scopes/src/c56.rs::alternative_globs",
+        "scopes/src/lib.rs",
+        "scopes/src/mm2.rs::plain2",
+        "scopes/src/p30.rs",
+        "scopes/src/p30_decl.rs",
+        "scopes/src/p30_decl.rs::helper30",
+        "scopes/src/p30_kid.rs",
+        "scopes/src/p30_kid.rs::call_c30",
+        "scopes/src/p30_re.rs",
+        "scopes/src/p_da.rs",
+        "scopes/src/p_da.rs::Dup.mk16",
+        "scopes/src/p_db.rs",
+        "scopes/src/p_db.rs::Dup.mk16",
+        "scopes/src/p_dec.rs",
+        "scopes/src/p_dec.rs::h14",
+        "scopes/src/p_e29.rs",
+        "scopes/src/p_e29b.rs",
+        "scopes/src/p_e29b.rs::E29.from",
+        "scopes/src/p_ext.rs",
+        "scopes/src/p_ext.rs::anc32",
+        "scopes/src/p_ext.rs::h10",
+        "scopes/src/p_ext.rs::h11",
+        "scopes/src/p_ext.rs::h12",
+        "scopes/src/p_ext.rs::h13",
+        "scopes/src/p_ext.rs::h14",
+        "scopes/src/p_ext.rs::h15",
+        "scopes/src/p_ext.rs::h18",
+        "scopes/src/p_ext.rs::h19",
+        "scopes/src/p_ext.rs::h20",
+        "scopes/src/p_ext.rs::h24",
+        "scopes/src/p_ext.rs::h31",
+        "scopes/src/p_ext2.rs",
+        "scopes/src/p_ext2.rs::h20",
+        "scopes/src/p_gt.rs",
+        "scopes/src/p_gt.rs::head17",
+        "scopes/src/p_gt.rs::record17",
+        "scopes/src/p_gt.rs::store17",
+        "scopes/src/p_prelude.rs",
+        "scopes/src/rt.rs",
+        "scopes/src/vis.rs",
+        "scopes/src/vis/inner.rs",
+        "scopes/src/vis/inner.rs::cr_v4",
+        "scopes/src/vis/inner.rs::inp_v3",
+        "scopes/src/vis/inner.rs::inp_w3",
+        "scopes/src/vis/inner.rs::priv_k",
+        "scopes/src/vis/inner.rs::priv_v1",
+        "scopes/src/vis/inner.rs::pub_v5",
+        "scopes/src/vis/inner.rs::sup_v2",
+        "scopes/src/vis/inner.rs::sup_w2",
+        "scopes/src/vis/inner.rs::touch_v",
+        "scopes/src/vis/inner/kid.rs",
+        "scopes/src/vis/inner/kid.rs::call_kid",
+        "scopes/src/vis/pubs.rs",
+        "scopes/src/vis/pubs.rs::inp_v3",
+        "scopes/src/vis/pubs.rs::priv_v1",
+        "scopes/src/vis/pubs.rs::sup_v2",
+        "scopes/src/vis/within.rs",
+        "scopes/src/vis/within.rs::call_within",
+        "scopes/src/vis_user.rs",
+        "scopes/src/vis_user.rs::run_v",
         "scripts/stub_c54.rs",
         "scripts/stub_c54.rs::main",
         "tauri_like/src/commands.rs",
@@ -971,6 +2228,231 @@
           "impls": []
         },
         {
+          "caller": "callers/src/dynd.rs::flush_f2",
+          "callee": "callers/src/dynd.rs::Host.attended_f2",
+          "impls": [
+            "callers/src/dynd.rs::RealHost.attended_f2",
+            "callers/src/dynd.rs::StubHost.attended_f2"
+          ]
+        },
+        {
+          "caller": "callers/src/dynd.rs::flush_ref_f2",
+          "callee": "callers/src/dynd.rs::Host.attended_f2",
+          "impls": [
+            "callers/src/dynd.rs::RealHost.attended_f2",
+            "callers/src/dynd.rs::StubHost.attended_f2"
+          ]
+        },
+        {
+          "caller": "callers/src/dyngate.rs::pass_f2n",
+          "callee": "callers/src/dyngate.rs::Gate.open_f2n",
+          "impls": [
+            "callers/src/dyngate.rs::Door.open_f2n"
+          ]
+        },
+        {
+          "caller": "callers/src/dyntwin_a.rs::call_a_f2t",
+          "callee": "callers/src/dyntwin_a.rs::Twin.go_f2t",
+          "impls": [
+            "callers/src/dyntwin_a.rs::SideA.go_f2t"
+          ]
+        },
+        {
+          "caller": "callers/src/fieldname.rs::Recorder.check_f8",
+          "callee": "callers/src/fieldname.rs::Recorder.attended",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/fieldname.rs::use_f8",
+          "callee": "callers/src/fieldname.rs::Observer.attended",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/fieldname.rs::use_f8",
+          "callee": "callers/src/fieldname.rs::Recorder.check_f8",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/fieldname.rs::use_f8",
+          "callee": "callers/src/fieldname.rs::Recorder.flip_f8",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/g1.rs::inner_g1",
+          "callee": "callers/src/g1.rs::Dup.new_g1",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/g1.rs::top_g1",
+          "callee": "callers/src/g1.rs::inner_g1",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/g1.rs::top_g1",
+          "callee": "callers/src/g1da.rs::Dup.new_g1",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/g1da.rs::use_g1da",
+          "callee": "callers/src/g1da.rs::Dup.new_g1",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/g2.rs::outer_g2",
+          "callee": "callers/src/g2.rs::Dup.new_g2",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/g2.rs::t_g2",
+          "callee": "callers/src/g2db.rs::Dup.new_g2",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/g2db.rs::use_g2db",
+          "callee": "callers/src/g2db.rs::Dup.new_g2",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/g3.rs::imported_g3",
+          "callee": "callers/src/g3db.rs::Dup.new_g3",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/g3.rs::local_g3",
+          "callee": "callers/src/g3.rs::local_g3.Dup.new_g3",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/g3db.rs::use_g3db",
+          "callee": "callers/src/g3db.rs::Dup.new_g3",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/g4.rs::top_g4",
+          "callee": "callers/src/util_g4.rs::helper_g4",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/g5.rs::read_g5",
+          "callee": "callers/src/g5mod.rs::open_g5",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/g5mod.rs::open_g5",
+          "callee": "callers/src/g5mod.rs::stdin",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/g6err.rs::conv_one_g6",
+          "callee": "callers/src/g6err.rs::CmdOne.from",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/g6two.rs::conv_two_g6",
+          "callee": "callers/src/g6two.rs::Twice.from@232",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/g6use.rs::conv_g6",
+          "callee": "callers/src/g6src.rs::CmdErr.from",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/inlinemod.rs::outer_f4r",
+          "callee": "callers/src/handlers/alpha.rs::cmd_alpha_f3",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/otherq.rs::make_other_f4",
+          "callee": "callers/src/otherq.rs::Quarantine.new_f4",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/pathmod.rs::make_f4",
+          "callee": "callers/src/pathmod.rs::Quarantine.new_f4",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/pathmod_tests.rs::path_test_f4",
+          "callee": "callers/src/pathmod.rs::Quarantine.new_f4",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/plainmod.rs::make_f4c",
+          "callee": "callers/src/plainmod.rs::Vault.new_f4c",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/plainmod/tests.rs::plain_test_f4c",
+          "callee": "callers/src/plainmod.rs::Vault.new_f4c",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/runner.rs::anchor_f3",
+          "callee": "callers/src/handlers/alpha.rs::cmd_alpha_f3",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/runner.rs::anchor_f3",
+          "callee": "callers/src/handlers/alpha.rs::shared_f4r",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/runner.rs::anchor_f3",
+          "callee": "callers/src/handlers/beta.rs::cmd_beta_f3",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/runner.rs::anchor_f3",
+          "callee": "callers/src/handlers/delta.rs::cmd_twice_f3",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/runner.rs::anchor_f3",
+          "callee": "callers/src/handlers/gamma.rs::cmd_twice_f3",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/sameglob.rs::parent_f4b",
+          "callee": "callers/src/sameglob.rs::helper_f4b",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/scopemod.rs::make_f4s",
+          "callee": "callers/src/scopemod.rs::Scoped.new_f4s",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/scopemod/leaf_f4s.rs::leaf_f4s",
+          "callee": "callers/src/scopemod.rs::Scoped.new_f4s",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/scopemod/leaf_f4s.rs::leaf_named_f4s",
+          "callee": "callers/src/otherq.rs::Quarantine.new_f4",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/scopemod/mid.rs::mid_f4s",
+          "callee": "callers/src/otherq.rs::Quarantine.new_f4",
+          "impls": []
+        },
+        {
+          "caller": "callers/src/scopemod/mid.rs::mid_f4s",
+          "callee": "callers/src/scopemod.rs::Scoped.new_f4s",
+          "impls": []
+        },
+        {
+          "caller": "cfgglob/src/lib.rs::only_unix",
+          "callee": "cfgglob/src/unixy.rs::Inner.unix_only",
+          "impls": []
+        },
+        {
+          "caller": "cfgmu/src/user.rs::via_cfg_attr",
+          "callee": "cfgmu/src/mdb.rs::Dup.mk16",
+          "impls": []
+        },
+        {
           "caller": "corelib/build.rs::main",
           "callee": "corelib/build.rs::gen_c22",
           "impls": []
@@ -993,6 +2475,21 @@
         {
           "caller": "corelib/src/asyncs.rs::c38_caller",
           "callee": "corelib/src/asyncs.rs::work_c38",
+          "impls": []
+        },
+        {
+          "caller": "corelib/src/dead_tier_probes.rs::inline_test_helper",
+          "callee": "corelib/src/dead_tier_probes.rs::cfg_not_test_helper",
+          "impls": []
+        },
+        {
+          "caller": "corelib/src/dead_tier_probes.rs::probe_ref_params",
+          "callee": "corelib/src/dead_tier_probes.rs::PrivateView.read_via_let_else",
+          "impls": []
+        },
+        {
+          "caller": "corelib/src/dead_tier_probes.rs::probe_ref_params",
+          "callee": "corelib/src/dead_tier_probes.rs::PrivateView.read_via_ref",
           "impls": []
         },
         {
@@ -1203,6 +2700,31 @@
           "impls": []
         },
         {
+          "caller": "corelib/src/probes3.rs::HolderP3.p3_borrow",
+          "callee": "corelib/src/probes3.rs::StoreP3.peek_p3",
+          "impls": []
+        },
+        {
+          "caller": "corelib/src/probes3.rs::HolderP3.p3_guard_chain",
+          "callee": "corelib/src/probes3.rs::StoreP3.push_p3",
+          "impls": []
+        },
+        {
+          "caller": "corelib/src/probes3.rs::HolderP3.p3_guard_local",
+          "callee": "corelib/src/probes3.rs::StoreP3.push_p3",
+          "impls": []
+        },
+        {
+          "caller": "corelib/src/probes3.rs::HolderP3.p3_map_value",
+          "callee": "corelib/src/probes3.rs::StoreP3.peek_p3",
+          "impls": []
+        },
+        {
+          "caller": "corelib/src/probes3.rs::HolderP3.p3_option_pattern",
+          "callee": "corelib/src/probes3.rs::StoreP3.peek_p3",
+          "impls": []
+        },
+        {
           "caller": "corelib/src/shapes/mod.rs::shapes_entry_c19",
           "callee": "corelib/src/shapes/circle.rs::area_c19",
           "impls": []
@@ -1309,6 +2831,291 @@
         {
           "caller": "libnamed/src/main.rs::main",
           "callee": "libnamed/src/lib.rs::run_c44",
+          "impls": []
+        },
+        {
+          "caller": "macrouse/src/user.rs::via_macro_use",
+          "callee": "macrouse/src/mdb.rs::Dup.mk16",
+          "impls": []
+        },
+        {
+          "caller": "muext/src/user.rs::ext_silent",
+          "callee": "muext/src/user.rs::h52b",
+          "impls": []
+        },
+        {
+          "caller": "nopre/src/lib.rs::builtin_assert_silent",
+          "callee": "nopre/src/lib.rs::h56",
+          "impls": []
+        },
+        {
+          "caller": "nopre/src/lib.rs::nopre_println",
+          "callee": "nopre/src/pb.rs::Dup.mk16",
+          "impls": []
+        },
+        {
+          "caller": "nostd/src/c1.rs::core_assert_silent",
+          "callee": "nostd/src/c1.rs::h55",
+          "impls": []
+        },
+        {
+          "caller": "nostd/src/c1.rs::nostd_println",
+          "callee": "nostd/src/nb.rs::Dup.mk16",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c10.rs::call_c10",
+          "callee": "scopes/src/p_ext.rs::h10",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c11.rs::call_c11",
+          "callee": "scopes/src/p_ext.rs::h11",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c12.rs::call_c12",
+          "callee": "scopes/src/p_ext.rs::h12",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c13.rs::call_c13",
+          "callee": "scopes/src/p_ext.rs::h13",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c14.rs::call_c14",
+          "callee": "scopes/src/p_ext.rs::h14",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c15.rs::call_c15",
+          "callee": "scopes/src/p_ext.rs::h15",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c15.rs::other_c15",
+          "callee": "scopes/src/c15.rs::h15",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c16.rs::fl_c16",
+          "callee": "scopes/src/p_db.rs::Dup.mk16",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c16.rs::other_c16",
+          "callee": "scopes/src/p_da.rs::Dup.mk16",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c17.rs::evidence_store17",
+          "callee": "scopes/src/p_gt.rs::head17",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c17.rs::evidence_store17",
+          "callee": "scopes/src/p_gt.rs::record17",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c17.rs::evidence_store17",
+          "callee": "scopes/src/p_gt.rs::store17",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c17.rs::plain17",
+          "callee": "scopes/src/c17.rs::record17",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c18.rs::call_c18",
+          "callee": "scopes/src/p_ext.rs::h18",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c19.rs::call_c19",
+          "callee": "scopes/src/c19.rs::h19",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c20.rs::call_c20",
+          "callee": "scopes/src/p_ext2.rs::h20",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c21.rs::call_c21",
+          "callee": "scopes/src/c21.rs::h21",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c22.rs::call_c22",
+          "callee": "scopes/src/c22.rs::h22",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c24.rs::call_c24",
+          "callee": "scopes/src/p_ext.rs::h24",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c25.rs::call_c25",
+          "callee": "scopes/src/c25.rs::h25",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c27.rs::call_c27a",
+          "callee": "scopes/src/c27.rs::pay27",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c27.rs::call_c27a",
+          "callee": "scopes/src/c27.rs::refund27",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c27.rs::call_c27b",
+          "callee": "scopes/src/c27.rs::pay27",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c27.rs::call_c27b",
+          "callee": "scopes/src/c27.rs::refund27",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c27.rs::call_c27c",
+          "callee": "scopes/src/c27.rs::pay27",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c28.rs::call_c28",
+          "callee": "scopes/src/c28.rs::StatKey.of",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c29.rs::call_c29",
+          "callee": "scopes/src/p_e29b.rs::E29.from",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c31.rs::call_c31",
+          "callee": "scopes/src/p_ext.rs::h31",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c32.rs::child_calls32",
+          "callee": "scopes/src/p_ext.rs::anc32",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c35.rs::plain_via_glob",
+          "callee": "scopes/src/mm2.rs::plain2",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c37.rs::std_macro_then_outer",
+          "callee": "scopes/src/c37.rs::h37a",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c40.rs::imported_info",
+          "callee": "scopes/src/p_db.rs::Dup.mk16",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c43.rs::attr_use",
+          "callee": "scopes/src/p_db.rs::Dup.mk16",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c44.rs::after_thread_local",
+          "callee": "scopes/src/c44.rs::h44",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c46.rs::attr_module",
+          "callee": "scopes/src/p_db.rs::Dup.mk16",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c47.rs::cfg_attr_use",
+          "callee": "scopes/src/p_db.rs::Dup.mk16",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c47b.rs::pathed_derive",
+          "callee": "scopes/src/p_db.rs::Dup.mk16",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c49.rs::std_glob_silent",
+          "callee": "scopes/src/c49.rs::h49",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c49b.rs::indexed_glob_silent",
+          "callee": "scopes/src/c49b.rs::h49b",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c55.rs::alternative_imports",
+          "callee": "scopes/src/p_da.rs::Dup.mk16",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/c56.rs::alternative_globs",
+          "callee": "scopes/src/p_da.rs::Dup.mk16",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/p30_kid.rs::call_c30",
+          "callee": "scopes/src/p30_decl.rs::helper30",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/vis/inner.rs::touch_v",
+          "callee": "scopes/src/vis/inner.rs::priv_v1",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/vis/inner/kid.rs::call_kid",
+          "callee": "scopes/src/vis/inner.rs::priv_k",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/vis/within.rs::call_within",
+          "callee": "scopes/src/vis/inner.rs::inp_w3",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/vis/within.rs::call_within",
+          "callee": "scopes/src/vis/inner.rs::sup_w2",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/vis_user.rs::run_v",
+          "callee": "scopes/src/vis/inner.rs::cr_v4",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/vis_user.rs::run_v",
+          "callee": "scopes/src/vis/inner.rs::pub_v5",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/vis_user.rs::run_v",
+          "callee": "scopes/src/vis/pubs.rs::inp_v3",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/vis_user.rs::run_v",
+          "callee": "scopes/src/vis/pubs.rs::priv_v1",
+          "impls": []
+        },
+        {
+          "caller": "scopes/src/vis_user.rs::run_v",
+          "callee": "scopes/src/vis/pubs.rs::sup_v2",
           "impls": []
         }
       ]

@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 use rustlabel::server::{label_checkout, Prerequisites, ServerConfig};
 
+include!("../../../testsupport/registry_stubs.rs");
+
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/accuracy/rust")
 }
@@ -52,20 +54,31 @@ fn the_fixture_labels_match_the_committed_file() {
         dir.join("rust-toolchain.toml"),
     )
     .unwrap();
+    let stubs = registry_stubs::install(&dir);
     if let Err(missing) = Prerequisites::check_in(&dir) {
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&stubs);
         panic!(
             "NOT RUN: {missing}. The golden test was asked to run and could not, which is not a pass."
         );
     }
-    let outcome =
-        label_checkout(&dir, &ServerConfig::for_tests()).unwrap_or_else(|e| panic!("{e}"));
+    let outcome = label_checkout(&dir, &ServerConfig::for_tests());
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&stubs);
+    let outcome = outcome.unwrap_or_else(|e| panic!("{e}"));
     eprintln!("rustlabel golden report: {:#?}", outcome.report);
     assert!(
         outcome.report.session_failure.is_none(),
         "{:?}",
         outcome.report
+    );
+    // A warning is a workspace rust-analyzer loaded in part (it could not read
+    // the dependencies, or a build script failed). Its answers are then missing
+    // or wrong, so they are neither compared nor, above all, written.
+    assert_eq!(
+        outcome.report.server_health.as_deref(),
+        Some("ok"),
+        "rust-analyzer did not load the whole fixture workspace. A new crates.io dependency in the fixture needs a stand-in in rust/testsupport/registry_stubs.rs"
     );
     let got = outcome.labels.encode().unwrap();
     if std::env::var_os("RUSTLABEL_UPDATE").is_some() {
