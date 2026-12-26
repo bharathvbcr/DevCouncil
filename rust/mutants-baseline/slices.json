@@ -1,0 +1,5 @@
+{
+  "devmap-resolve": {"slices":208,"per_week":4,"timeout":420,"recorded":[]},
+  "devmap-analyze": {"slices":48,"per_week":1,"timeout":180,"recorded":[]},
+  "dc-glob": {"slices":1,"per_week":1,"timeout":60,"recorded":[0]}
+}
