@@ -2542,11 +2542,21 @@ type NamesakeSites<'a> = (u32, Option<(&'a str, &'a str, &'a str)>);
 /// Counts one call site against a slot and keeps the smallest site, so the
 /// reported example does not depend on edge order.
 fn record_namesake_site<'a>(entry: &mut NamesakeSites<'a>, site: (&'a str, &'a str, &'a str)) {
-    entry.0 = entry.0.saturating_add(1);
-    if entry
-        .1
-        .is_none_or(|best| (site.0, site.1) < (best.0, best.1))
-    {
+    record_namesake_sites(entry, 1, site);
+}
+
+/// [`record_namesake_site`] for `count` sites of which `site` is the smallest.
+///
+/// The callee takes part in the comparison: one enclosing symbol can name a
+/// slot in two spellings, the last part of an edge's target and the name a call
+/// is written with. Which one is shown must not depend on what came first.
+fn record_namesake_sites<'a>(
+    entry: &mut NamesakeSites<'a>,
+    count: u32,
+    site: (&'a str, &'a str, &'a str),
+) {
+    entry.0 = entry.0.saturating_add(count);
+    if entry.1.is_none_or(|best| site < best) {
         entry.1 = Some(site);
     }
 }
@@ -2647,17 +2657,9 @@ fn attach_site_evidence<R: ResolutionView>(
                 continue;
             };
             let site = (source_file.as_str(), source_symbol.as_str(), callee_name);
+            let count = u32::try_from(*count).unwrap_or(u32::MAX);
             for &slot in slots {
-                found[slot].0 = found[slot]
-                    .0
-                    .saturating_add(u32::try_from(*count).unwrap_or(u32::MAX));
-                // Ties keep the edge site, as `record_namesake_site` does.
-                if found[slot]
-                    .1
-                    .is_none_or(|best| (site.0, site.1) < (best.0, best.1))
-                {
-                    found[slot].1 = Some(site);
-                }
+                record_namesake_sites(&mut found[slot], count, site);
             }
         }
     } else {
