@@ -1,0 +1,1189 @@
+{
+  "harness_commit": "87ffdbad8974ce68227bea23e4d37441f0b13f4f",
+  "harness_sha256": "27804ae3f39bd8e5b916f5d3df1cbaf14081294ca020c1fec96e37049884880d",
+  "settings": {
+    "reps": 3,
+    "timeout_s": 600.0,
+    "max_busy": 0.1
+  },
+  "binaries": {
+    "devmap": {
+      "*": {
+        "path": "/workspace/DevCouncil/rust/target/release/devmap",
+        "version": "devmap 0.2.5 (store schema 47, code graph schema 2, extract schema 155, stack lease format 3, resolution reuse epoch 47, build fd3b27d13984)",
+        "sha256": "03c91fb3eca5093a3df4b75d33867156a15a6cb645869f0bb15dfdedcd134e2e",
+        "size_bytes": 112335024,
+        "mtime": "2026-12-25T02:15:37.036575+00:00"
+      }
+    },
+    "codegraph": {
+      "*": {
+        "path": "/opt/peers/npm/codegraph/node_modules/@colbymchenry/codegraph/npm-shim.js",
+        "version": "1.6.7",
+        "sha256": "e888db479d999529005bfeea18b9a631f720b528624c6fa7ae735001f956392d",
+        "size_bytes": 13602,
+        "mtime": "2026-12-25T02:06:32.464555+00:00"
+      }
+    },
+    "cbm": {
+      "*": {
+        "path": "/opt/peers/cbm/codebase-memory-mcp",
+        "version": "codebase-memory-mcp 0.13.0",
+        "sha256": "5de0b8c9dcf511fe1960c5f42f1b06f3bb9426a3a1beb5e7b3c7bb12567b090e",
+        "size_bytes": 351650656,
+        "mtime": "2026-12-09T19:10:30+00:00"
+      }
+    },
+    "gitnexus": {
+      "*": {
+        "path": "/opt/peers/npm/gitnexus/node_modules/gitnexus/dist/cli/index.js",
+        "version": "1.6.12",
+        "sha256": "e2c96d62b26a1898e536457377f7b73c539b080c7e8c316869ffc6a790003eb4",
+        "size_bytes": 23948,
+        "mtime": "2026-12-25T02:07:01.668556+00:00"
+      }
+    },
+    "graphify": {
+      "*": {
+        "path": "/opt/peers/venv/graphify/bin/graphify",
+        "version": "graphify 0.9.133",
+        "sha256": "21cab7eba3cabd89d33e04495b6a9e67b8b168f24cddee95ada3d2c8e2340d52",
+        "size_bytes": 318,
+        "mtime": "2026-12-25T02:08:01.712327+00:00"
+      }
+    },
+    "gortex": {
+      "*": {
+        "path": "/opt/peers/gortex/gortex",
+        "version": "gortex v0.64.14+9c9e5c224",
+        "sha256": "61aeb0a7a50b86208b00512b93642ad7e9bc0f3ed7a0e1c17429606271a6e75a",
+        "size_bytes": 339284408,
+        "mtime": "2026-12-15T10:04:33+00:00"
+      }
+    },
+    "serena": {
+      "*": {
+        "path": "/opt/peers/venv/serena/bin/serena",
+        "version": "Serena 2.1.0",
+        "sha256": "222c1ccb72f47b88176ddd7d743290e1fd3c1f47b3157bb8b8750414cbe3574f",
+        "size_bytes": 319,
+        "mtime": "2026-12-25T02:08:12.634209+00:00"
+      }
+    },
+    "aider": {
+      "*": {
+        "path": "/opt/peers/venv/aider/bin/aider",
+        "version": "aider 0.86.2",
+        "sha256": "8e202322efdcc4ca06a6540bb387a3cba109dd358b0fd09d49b1964192a5ece3",
+        "size_bytes": 308,
+        "mtime": "2026-12-25T02:08:09.931954+00:00"
+      }
+    },
+    "codeql": {
+      "*": {
+        "path": "/opt/peers/codeql-bundle/codeql/codeql",
+        "version": "CodeQL command-line toolchain release 2.27.7.",
+        "sha256": "4cc0b30cb027a9e162bb7b2ae71a8de688ba5cb71b06fa46e5903d538e5e119c",
+        "size_bytes": 6680,
+        "mtime": "1980-01-01T00:00:00+00:00"
+      }
+    },
+    "semgrep": {
+      "*": {
+        "path": "/opt/peers/venv/semgrep/bin/semgrep",
+        "version": "1.190.0",
+        "sha256": "b661e97994bbc1f937931c5bc7814ae7fb89695977b8e86fea971c08d9afad98",
+        "size_bytes": 334,
+        "mtime": "2026-12-25T02:08:05.074458+00:00"
+      }
+    },
+    "scip": {
+      "python": {
+        "path": "/opt/peers/npm/scip-python/node_modules/@sourcegraph/scip-python/index.js",
+        "version": "0.6.8",
+        "sha256": "ce60dd39157c8f52d8f9de8f060743e1135b697c52253de65521a19b84e19d2a",
+        "size_bytes": 1464,
+        "mtime": "2026-12-25T02:07:16.184856+00:00"
+      },
+      "go": {
+        "path": "/opt/peers/bin/scip-go",
+        "version": "0.2.10",
+        "sha256": "db4127ce6f621e90c85d768b975eeb6d89ebccdf1b2145a7801bf7a5e76048f3",
+        "size_bytes": 19874761,
+        "mtime": "2026-12-25T02:12:42.496569+00:00"
+      },
+      "rust": {
+        "path": "/root/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rust-analyzer",
+        "version": "rust-analyzer 1.97.0 (2d8144b 2026-07-07)",
+        "sha256": "cde2276ac7fcf0b09c6b5fdcb1983a3f49873e8e5c6281e6f3b19a2c78db8a64",
+        "size_bytes": 45373032,
+        "mtime": "2026-12-25T02:10:39.960579+00:00"
+      },
+      "typescript": {
+        "path": "/opt/peers/npm/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js",
+        "version": "0.6.2",
+        "sha256": "93af70e01acafc98d85aa31bf522b6f2fa1a39a482e8356826223245b7c9dc07",
+        "size_bytes": 10171,
+        "mtime": "2026-12-25T02:07:25.620557+00:00"
+      }
+    }
+  },
+  "schedule": [
+    {
+      "repo": "click",
+      "rep": 0,
+      "position": 0,
+      "tool": "devmap",
+      "quiet": true,
+      "cpu_busy_before": 0.01
+    },
+    {
+      "repo": "click",
+      "rep": 0,
+      "position": 1,
+      "tool": "codegraph",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 0,
+      "position": 2,
+      "tool": "cbm",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 0,
+      "position": 3,
+      "tool": "gitnexus",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 0,
+      "position": 4,
+      "tool": "graphify",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 0,
+      "position": 5,
+      "tool": "gortex",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "click",
+      "rep": 0,
+      "position": 6,
+      "tool": "serena",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 0,
+      "position": 7,
+      "tool": "aider",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 0,
+      "position": 8,
+      "tool": "codeql",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 0,
+      "position": 9,
+      "tool": "semgrep",
+      "quiet": true,
+      "cpu_busy_before": 0.005
+    },
+    {
+      "repo": "click",
+      "rep": 0,
+      "position": 10,
+      "tool": "scip",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 1,
+      "position": 0,
+      "tool": "cbm",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 1,
+      "position": 1,
+      "tool": "codegraph",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "click",
+      "rep": 1,
+      "position": 2,
+      "tool": "devmap",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 1,
+      "position": 3,
+      "tool": "scip",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 1,
+      "position": 4,
+      "tool": "semgrep",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "click",
+      "rep": 1,
+      "position": 5,
+      "tool": "codeql",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 1,
+      "position": 6,
+      "tool": "aider",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "click",
+      "rep": 1,
+      "position": 7,
+      "tool": "serena",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 1,
+      "position": 8,
+      "tool": "gortex",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 1,
+      "position": 9,
+      "tool": "graphify",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 1,
+      "position": 10,
+      "tool": "gitnexus",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "click",
+      "rep": 2,
+      "position": 0,
+      "tool": "aider",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 2,
+      "position": 1,
+      "tool": "codeql",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 2,
+      "position": 2,
+      "tool": "semgrep",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 2,
+      "position": 3,
+      "tool": "scip",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "click",
+      "rep": 2,
+      "position": 4,
+      "tool": "devmap",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "click",
+      "rep": 2,
+      "position": 5,
+      "tool": "codegraph",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 2,
+      "position": 6,
+      "tool": "cbm",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 2,
+      "position": 7,
+      "tool": "gitnexus",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 2,
+      "position": 8,
+      "tool": "graphify",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 2,
+      "position": 9,
+      "tool": "gortex",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "click",
+      "rep": 2,
+      "position": 10,
+      "tool": "serena",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 0,
+      "position": 0,
+      "tool": "devmap",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zap",
+      "rep": 0,
+      "position": 1,
+      "tool": "codegraph",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zap",
+      "rep": 0,
+      "position": 2,
+      "tool": "cbm",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 0,
+      "position": 3,
+      "tool": "gitnexus",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 0,
+      "position": 4,
+      "tool": "graphify",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 0,
+      "position": 5,
+      "tool": "gortex",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 0,
+      "position": 6,
+      "tool": "serena",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 0,
+      "position": 7,
+      "tool": "aider",
+      "quiet": true,
+      "cpu_busy_before": 0.015
+    },
+    {
+      "repo": "zap",
+      "rep": 0,
+      "position": 8,
+      "tool": "codeql",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 0,
+      "position": 9,
+      "tool": "semgrep",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zap",
+      "rep": 0,
+      "position": 10,
+      "tool": "scip",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 1,
+      "position": 0,
+      "tool": "cbm",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 1,
+      "position": 1,
+      "tool": "codegraph",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 1,
+      "position": 2,
+      "tool": "devmap",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zap",
+      "rep": 1,
+      "position": 3,
+      "tool": "scip",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zap",
+      "rep": 1,
+      "position": 4,
+      "tool": "semgrep",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zap",
+      "rep": 1,
+      "position": 5,
+      "tool": "codeql",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 1,
+      "position": 6,
+      "tool": "aider",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zap",
+      "rep": 1,
+      "position": 7,
+      "tool": "serena",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 1,
+      "position": 8,
+      "tool": "gortex",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 1,
+      "position": 9,
+      "tool": "graphify",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 1,
+      "position": 10,
+      "tool": "gitnexus",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zap",
+      "rep": 2,
+      "position": 0,
+      "tool": "aider",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zap",
+      "rep": 2,
+      "position": 1,
+      "tool": "codeql",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 2,
+      "position": 2,
+      "tool": "semgrep",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 2,
+      "position": 3,
+      "tool": "scip",
+      "quiet": true,
+      "cpu_busy_before": 0.02
+    },
+    {
+      "repo": "zap",
+      "rep": 2,
+      "position": 4,
+      "tool": "devmap",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zap",
+      "rep": 2,
+      "position": 5,
+      "tool": "codegraph",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zap",
+      "rep": 2,
+      "position": 6,
+      "tool": "cbm",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 2,
+      "position": 7,
+      "tool": "gitnexus",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zap",
+      "rep": 2,
+      "position": 8,
+      "tool": "graphify",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zap",
+      "rep": 2,
+      "position": 9,
+      "tool": "gortex",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zap",
+      "rep": 2,
+      "position": 10,
+      "tool": "serena",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 0,
+      "position": 0,
+      "tool": "devmap",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 0,
+      "position": 1,
+      "tool": "codegraph",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 0,
+      "position": 2,
+      "tool": "cbm",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 0,
+      "position": 3,
+      "tool": "gitnexus",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 0,
+      "position": 4,
+      "tool": "graphify",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 0,
+      "position": 5,
+      "tool": "gortex",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 0,
+      "position": 6,
+      "tool": "serena",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 0,
+      "position": 7,
+      "tool": "aider",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 0,
+      "position": 8,
+      "tool": "codeql",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 0,
+      "position": 9,
+      "tool": "semgrep",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 0,
+      "position": 10,
+      "tool": "scip",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 1,
+      "position": 0,
+      "tool": "cbm",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 1,
+      "position": 1,
+      "tool": "codegraph",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 1,
+      "position": 2,
+      "tool": "devmap",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 1,
+      "position": 3,
+      "tool": "scip",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 1,
+      "position": 4,
+      "tool": "semgrep",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 1,
+      "position": 5,
+      "tool": "codeql",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 1,
+      "position": 6,
+      "tool": "aider",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 1,
+      "position": 7,
+      "tool": "serena",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 1,
+      "position": 8,
+      "tool": "gortex",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 1,
+      "position": 9,
+      "tool": "graphify",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 1,
+      "position": 10,
+      "tool": "gitnexus",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 2,
+      "position": 0,
+      "tool": "aider",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 2,
+      "position": 1,
+      "tool": "codeql",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 2,
+      "position": 2,
+      "tool": "semgrep",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 2,
+      "position": 3,
+      "tool": "scip",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 2,
+      "position": 4,
+      "tool": "devmap",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 2,
+      "position": 5,
+      "tool": "codegraph",
+      "quiet": true,
+      "cpu_busy_before": 0.005
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 2,
+      "position": 6,
+      "tool": "cbm",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 2,
+      "position": 7,
+      "tool": "gitnexus",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 2,
+      "position": 8,
+      "tool": "graphify",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 2,
+      "position": 9,
+      "tool": "gortex",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "ripgrep",
+      "rep": 2,
+      "position": 10,
+      "tool": "serena",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 0,
+      "position": 0,
+      "tool": "devmap",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 0,
+      "position": 1,
+      "tool": "codegraph",
+      "quiet": true,
+      "cpu_busy_before": 0.005
+    },
+    {
+      "repo": "zod",
+      "rep": 0,
+      "position": 2,
+      "tool": "cbm",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zod",
+      "rep": 0,
+      "position": 3,
+      "tool": "gitnexus",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zod",
+      "rep": 0,
+      "position": 4,
+      "tool": "graphify",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zod",
+      "rep": 0,
+      "position": 5,
+      "tool": "gortex",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zod",
+      "rep": 0,
+      "position": 6,
+      "tool": "serena",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zod",
+      "rep": 0,
+      "position": 7,
+      "tool": "aider",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 0,
+      "position": 8,
+      "tool": "codeql",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zod",
+      "rep": 0,
+      "position": 9,
+      "tool": "semgrep",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zod",
+      "rep": 0,
+      "position": 10,
+      "tool": "scip",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 1,
+      "position": 0,
+      "tool": "cbm",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 1,
+      "position": 1,
+      "tool": "codegraph",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 1,
+      "position": 2,
+      "tool": "devmap",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 1,
+      "position": 3,
+      "tool": "scip",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 1,
+      "position": 4,
+      "tool": "semgrep",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 1,
+      "position": 5,
+      "tool": "codeql",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 1,
+      "position": 6,
+      "tool": "aider",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 1,
+      "position": 7,
+      "tool": "serena",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 1,
+      "position": 8,
+      "tool": "gortex",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 1,
+      "position": 9,
+      "tool": "graphify",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 1,
+      "position": 10,
+      "tool": "gitnexus",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 2,
+      "position": 0,
+      "tool": "aider",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 2,
+      "position": 1,
+      "tool": "codeql",
+      "quiet": true,
+      "cpu_busy_before": 0.005
+    },
+    {
+      "repo": "zod",
+      "rep": 2,
+      "position": 2,
+      "tool": "semgrep",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zod",
+      "rep": 2,
+      "position": 3,
+      "tool": "scip",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 2,
+      "position": 4,
+      "tool": "devmap",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 2,
+      "position": 5,
+      "tool": "codegraph",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 2,
+      "position": 6,
+      "tool": "cbm",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 2,
+      "position": 7,
+      "tool": "gitnexus",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "zod",
+      "rep": 2,
+      "position": 8,
+      "tool": "graphify",
+      "quiet": true,
+      "cpu_busy_before": 0.005
+    },
+    {
+      "repo": "zod",
+      "rep": 2,
+      "position": 9,
+      "tool": "gortex",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "zod",
+      "rep": 2,
+      "position": 10,
+      "tool": "serena",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+ "aider": "/opt/peers/venv/aider/bin/aider",
+ "cbm": "/opt/peers/cbm/codebase-memory-mcp",
+ "codegraph": "/opt/peers/npm/codegraph/node_modules/.bin/codegraph",
+ "codeql": "/opt/peers/codeql-bundle/codeql/codeql",
+ "devmap": "rust/target/release/devmap",
+ "gitnexus": "/opt/peers/npm/gitnexus/node_modules/.bin/gitnexus",
+ "gortex": "/opt/peers/gortex/gortex",
+ "graphify": "/opt/peers/venv/graphify/bin/graphify",
+ "repositories": [
+  {
+   "language": "python",
+   "name": "click",
+   "path": "/opt/corpora/click",
+   "revision": "656c391b60c93f2cb052967f7e9c66a8d678900d",
+   "scip_manifest": "benchmarks/results/scip-oracle/20261225/click.json"
+  }
+ ],
+ "serena": "/opt/peers/venv/serena/bin/serena"
+}

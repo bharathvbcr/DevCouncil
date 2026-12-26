@@ -8,7 +8,7 @@ The Go host, task store, verifier, redactor and text search are optional additio
 
 | Goal | What gets installed | Prerequisites |
 |---|---|---|
-| **Code map only (fastest)** | `devmap` in `~/.local/bin` | None (prebuilt installer) or Rust/Cargo |
+| **Code map only** | `devmap` in `~/.local/bin` | None (prebuilt release archive) or Rust/Cargo |
 | **Analysis suite (for Manvi & Waylode)** | `devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact` | Git, Rust/Cargo, C compiler (`cc`), Go (for `scripts/install.sh`) |
 | **Full DevCouncil suite** | Go host (`devcouncil`/`dev`) + analysis suite | Above + sibling `../gusset` checkout |
 

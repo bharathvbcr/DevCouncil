@@ -1,0 +1,1846 @@
+{
+  "schema": "scip-caller-oracle/v1",
+  "language": "rust",
+  "repository": {
+    "name": "ripgrep",
+    "language": "rust",
+    "source": "/opt/corpora/ripgrep",
+    "commit": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f"
+  },
+  "indexer": {
+    "name": "rust-analyzer",
+    "version": "1.97.0",
+    "binary": "rust-analyzer",
+    "sha256": "cde2276ac7fcf0b09c6b5fdcb1983a3f49873e8e5c6281e6f3b19a2c78db8a64"
+  },
+  "counts": {
+    "definitions": 5581,
+    "edges": 71,
+    "by_stratum": {
+      "direct": 71,
+      "namesake": 0,
+      "interface": 0
+    }
+  },
+  "definitions": [
+    [
+      "crates/cli/src/process.rs",
+      "read_to_end",
+      295
+    ],
+    [
+      "crates/core/flags/doc/mod.rs",
+      "render_custom_markup",
+      18
+    ],
+    [
+      "crates/core/flags/hiargs.rs",
+      "add_paths_from_input",
+      1194
+    ],
+    [
+      "crates/core/flags/parse.rs",
+      "set_log_levels",
+      116
+    ],
+    [
+      "crates/globset/src/glob.rs",
+      "push_alternate",
+      890
+    ],
+    [
+      "crates/globset/src/glob.rs",
+      "try_parse_posix_class",
+      1130
+    ],
+    [
+      "crates/ignore/src/dir.rs",
+      "collect_ignore_files",
+      349
+    ],
+    [
+      "crates/ignore/src/dir.rs",
+      "has_any_ignore_rules",
+      512
+    ],
+    [
+      "crates/ignore/src/gitignore.rs",
+      "gitconfig_excludes_path",
+      639
+    ],
+    [
+      "crates/ignore/src/gitignore.rs",
+      "matched_stripped",
+      277
+    ],
+    [
+      "crates/ignore/src/incremental.rs",
+      "normalize_absolute",
+      587
+    ],
+    [
+      "crates/ignore/src/walk.rs",
+      "filter_entry",
+      1072
+    ],
+    [
+      "crates/ignore/src/walk.rs",
+      "read_dir",
+      1660
+    ],
+    [
+      "crates/ignore/src/walk.rs",
+      "walkdir_is_dir",
+      2221
+    ],
+    [
+      "crates/printer/src/hyperlink/mod.rs",
+      "validate",
+      442
+    ],
+    [
+      "crates/printer/src/json.rs",
+      "as_slice",
+      923
+    ],
+    [
+      "crates/printer/src/standard.rs",
+      "write_context_separator",
+      1430
+    ],
+    [
+      "crates/printer/src/standard.rs",
+      "write_exceeded_line",
+      1299
+    ],
+    [
+      "crates/printer/src/util.rs",
+      "fractional_seconds",
+      421
+    ],
+    [
+      "crates/regex/src/ast.rs",
+      "from_ast_literal",
+      134
+    ],
+    [
+      "crates/regex/src/literal.rs",
+      "extract_class_unicode",
+      320
+    ],
+    [
+      "crates/regex/src/literal.rs",
+      "one_regex",
+      106
+    ],
+    [
+      "crates/regex/src/strip.rs",
+      "strip_from_match_ascii",
+      55
+    ],
+    [
+      "crates/searcher/src/line_buffer.rs",
+      "bstr",
+      268
+    ],
+    [
+      "crates/searcher/src/line_buffer.rs",
+      "replace_str",
+      573
+    ],
+    [
+      "crates/searcher/src/lines.rs",
+      "next_match",
+      98
+    ],
+    [
+      "crates/searcher/src/lines.rs",
+      "preceding",
+      175
+    ],
+    [
+      "tests/util.rs",
+      "raw_output",
+      333
+    ],
+    [
+      "tests/util.rs",
+      "repeat",
+      444
+    ],
+    [
+      "tests/util.rs",
+      "strip_jemalloc_nonsense",
+      518
+    ]
+  ],
+  "edges": [
+    {
+      "caller": {
+        "file": "crates/cli/src/process.rs",
+        "symbol": "close",
+        "line": 218,
+        "scip_symbol": "rust-analyzer cargo grep-cli 0.1.13 process/impl#[CommandReader]close()."
+      },
+      "callee": {
+        "file": "crates/cli/src/process.rs",
+        "symbol": "read_to_end",
+        "line": 295,
+        "scip_symbol": "rust-analyzer cargo grep-cli 0.1.13 process/impl#[StderrReader]read_to_end()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/core/flags/doc/help.rs",
+        "symbol": "generate_long_flag",
+        "line": 131,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 flags/doc/help/generate_long_flag()."
+      },
+      "callee": {
+        "file": "crates/core/flags/doc/mod.rs",
+        "symbol": "render_custom_markup",
+        "line": 18,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 flags/doc/render_custom_markup()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/core/flags/doc/man.rs",
+        "symbol": "generate_flag",
+        "line": 43,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 flags/doc/man/generate_flag()."
+      },
+      "callee": {
+        "file": "crates/core/flags/doc/mod.rs",
+        "symbol": "render_custom_markup",
+        "line": 18,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 flags/doc/render_custom_markup()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/core/flags/hiargs.rs",
+        "symbol": "from_low_args",
+        "line": 1103,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 flags/hiargs/impl#[Paths]from_low_args()."
+      },
+      "callee": {
+        "file": "crates/core/flags/hiargs.rs",
+        "symbol": "add_paths_from_input",
+        "line": 1194,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 flags/hiargs/impl#[Paths]add_paths_from_input()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/core/flags/parse.rs",
+        "symbol": "parse_low",
+        "line": 64,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 flags/parse/parse_low()."
+      },
+      "callee": {
+        "file": "crates/core/flags/parse.rs",
+        "symbol": "set_log_levels",
+        "line": 116,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 flags/parse/set_log_levels()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/globset/src/glob.rs",
+        "symbol": "parse",
+        "line": 874,
+        "scip_symbol": "rust-analyzer cargo globset 0.4.22 glob/impl#[`Parser<'a>`]parse()."
+      },
+      "callee": {
+        "file": "crates/globset/src/glob.rs",
+        "symbol": "push_alternate",
+        "line": 890,
+        "scip_symbol": "rust-analyzer cargo globset 0.4.22 glob/impl#[`Parser<'a>`]push_alternate()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/globset/src/glob.rs",
+        "symbol": "parse_class",
+        "line": 1020,
+        "scip_symbol": "rust-analyzer cargo globset 0.4.22 glob/impl#[`Parser<'a>`]parse_class()."
+      },
+      "callee": {
+        "file": "crates/globset/src/glob.rs",
+        "symbol": "try_parse_posix_class",
+        "line": 1130,
+        "scip_symbol": "rust-analyzer cargo globset 0.4.22 glob/impl#[`Parser<'a>`]try_parse_posix_class()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/ignore/src/dir.rs",
+        "symbol": "add_child_with_entries",
+        "line": 325,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 dir/impl#[Ignore]add_child_with_entries()."
+      },
+      "callee": {
+        "file": "crates/ignore/src/dir.rs",
+        "symbol": "collect_ignore_files",
+        "line": 349,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 dir/impl#[Ignore]collect_ignore_files()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/ignore/src/dir.rs",
+        "symbol": "matched",
+        "line": 542,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 dir/impl#[Ignore]matched()."
+      },
+      "callee": {
+        "file": "crates/ignore/src/dir.rs",
+        "symbol": "has_any_ignore_rules",
+        "line": 512,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 dir/impl#[Ignore]has_any_ignore_rules()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/ignore/src/gitignore.rs",
+        "symbol": "build_global",
+        "line": 426,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 gitignore/impl#[GitignoreBuilder]build_global()."
+      },
+      "callee": {
+        "file": "crates/ignore/src/gitignore.rs",
+        "symbol": "gitconfig_excludes_path",
+        "line": 639,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 gitignore/gitconfig_excludes_path()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/ignore/src/gitignore.rs",
+        "symbol": "matched",
+        "line": 208,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 gitignore/impl#[Gitignore]matched()."
+      },
+      "callee": {
+        "file": "crates/ignore/src/gitignore.rs",
+        "symbol": "matched_stripped",
+        "line": 277,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 gitignore/impl#[Gitignore]matched_stripped()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/ignore/src/gitignore.rs",
+        "symbol": "matched_path_or_any_parents",
+        "line": 252,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 gitignore/impl#[Gitignore]matched_path_or_any_parents()."
+      },
+      "callee": {
+        "file": "crates/ignore/src/gitignore.rs",
+        "symbol": "matched_stripped",
+        "line": 277,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 gitignore/impl#[Gitignore]matched_stripped()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/ignore/src/incremental.rs",
+        "symbol": "normalize",
+        "line": 198,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 incremental/impl#[IncrementalIgnore]normalize()."
+      },
+      "callee": {
+        "file": "crates/ignore/src/incremental.rs",
+        "symbol": "normalize_absolute",
+        "line": 587,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 incremental/normalize_absolute()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/ignore/src/walk.rs",
+        "symbol": "filter",
+        "line": 2849,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 walk/tests/filter()."
+      },
+      "callee": {
+        "file": "crates/ignore/src/walk.rs",
+        "symbol": "filter_entry",
+        "line": 1072,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 walk/impl#[WalkBuilder]filter_entry()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/ignore/src/walk.rs",
+        "symbol": "max_filesize_respects_filter_entry",
+        "line": 2642,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 walk/tests/max_filesize_respects_filter_entry()."
+      },
+      "callee": {
+        "file": "crates/ignore/src/walk.rs",
+        "symbol": "filter_entry",
+        "line": 1072,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 walk/impl#[WalkBuilder]filter_entry()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/ignore/src/walk.rs",
+        "symbol": "run_one",
+        "line": 1813,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 walk/impl#[`Worker<'s>`]run_one()."
+      },
+      "callee": {
+        "file": "crates/ignore/src/walk.rs",
+        "symbol": "read_dir",
+        "line": 1660,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 walk/impl#[Work]read_dir()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/ignore/src/walk.rs",
+        "symbol": "next",
+        "line": 1337,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 walk/impl#[WalkEventIter][Iterator]next()."
+      },
+      "callee": {
+        "file": "crates/ignore/src/walk.rs",
+        "symbol": "walkdir_is_dir",
+        "line": 2221,
+        "scip_symbol": "rust-analyzer cargo ignore 0.4.35 walk/walkdir_is_dir()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/printer/src/hyperlink/mod.rs",
+        "symbol": "build",
+        "line": 433,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 hyperlink/impl#[FormatBuilder]build()."
+      },
+      "callee": {
+        "file": "crates/printer/src/hyperlink/mod.rs",
+        "symbol": "validate",
+        "line": 442,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 hyperlink/impl#[FormatBuilder]validate()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/printer/src/json.rs",
+        "symbol": "context",
+        "line": 787,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 json/impl#[`JSONSink<'p, 's, M, W>`][Sink]context()."
+      },
+      "callee": {
+        "file": "crates/printer/src/json.rs",
+        "symbol": "as_slice",
+        "line": 923,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 json/impl#[`SubMatches<'a>`]as_slice()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/printer/src/standard.rs",
+        "symbol": "context_break",
+        "line": 824,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 standard/impl#[`StandardSink<'p, 's, M, W>`][Sink]context_break()."
+      },
+      "callee": {
+        "file": "crates/printer/src/standard.rs",
+        "symbol": "write_context_separator",
+        "line": 1430,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 standard/impl#[`StandardImpl<'a, M, W>`]write_context_separator()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/printer/src/standard.rs",
+        "symbol": "sink_slow_multi_line",
+        "line": 1038,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 standard/impl#[`StandardImpl<'a, M, W>`]sink_slow_multi_line()."
+      },
+      "callee": {
+        "file": "crates/printer/src/standard.rs",
+        "symbol": "write_exceeded_line",
+        "line": 1299,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 standard/impl#[`StandardImpl<'a, M, W>`]write_exceeded_line()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/printer/src/standard.rs",
+        "symbol": "sink_slow_multi_line_only_matching",
+        "line": 1073,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 standard/impl#[`StandardImpl<'a, M, W>`]sink_slow_multi_line_only_matching()."
+      },
+      "callee": {
+        "file": "crates/printer/src/standard.rs",
+        "symbol": "write_exceeded_line",
+        "line": 1299,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 standard/impl#[`StandardImpl<'a, M, W>`]write_exceeded_line()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/printer/src/standard.rs",
+        "symbol": "sink_slow_multi_per_match",
+        "line": 1124,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 standard/impl#[`StandardImpl<'a, M, W>`]sink_slow_multi_per_match()."
+      },
+      "callee": {
+        "file": "crates/printer/src/standard.rs",
+        "symbol": "write_exceeded_line",
+        "line": 1299,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 standard/impl#[`StandardImpl<'a, M, W>`]write_exceeded_line()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/printer/src/standard.rs",
+        "symbol": "write_colored_line",
+        "line": 1228,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 standard/impl#[`StandardImpl<'a, M, W>`]write_colored_line()."
+      },
+      "callee": {
+        "file": "crates/printer/src/standard.rs",
+        "symbol": "write_exceeded_line",
+        "line": 1299,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 standard/impl#[`StandardImpl<'a, M, W>`]write_exceeded_line()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/printer/src/standard.rs",
+        "symbol": "write_line",
+        "line": 1201,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 standard/impl#[`StandardImpl<'a, M, W>`]write_line()."
+      },
+      "callee": {
+        "file": "crates/printer/src/standard.rs",
+        "symbol": "write_exceeded_line",
+        "line": 1299,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 standard/impl#[`StandardImpl<'a, M, W>`]write_exceeded_line()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/printer/src/util.rs",
+        "symbol": "fmt",
+        "line": 412,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 util/impl#[NiceDuration][Display]fmt()."
+      },
+      "callee": {
+        "file": "crates/printer/src/util.rs",
+        "symbol": "fractional_seconds",
+        "line": 421,
+        "scip_symbol": "rust-analyzer cargo grep-printer 0.3.2 util/impl#[NiceDuration]fractional_seconds()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/regex/src/ast.rs",
+        "symbol": "from_ast_class_set_item",
+        "line": 107,
+        "scip_symbol": "rust-analyzer cargo grep-regex 0.1.15 ast/impl#[AstAnalysis]from_ast_class_set_item()."
+      },
+      "callee": {
+        "file": "crates/regex/src/ast.rs",
+        "symbol": "from_ast_literal",
+        "line": 134,
+        "scip_symbol": "rust-analyzer cargo grep-regex 0.1.15 ast/impl#[AstAnalysis]from_ast_literal()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/regex/src/ast.rs",
+        "symbol": "from_ast_impl",
+        "line": 56,
+        "scip_symbol": "rust-analyzer cargo grep-regex 0.1.15 ast/impl#[AstAnalysis]from_ast_impl()."
+      },
+      "callee": {
+        "file": "crates/regex/src/ast.rs",
+        "symbol": "from_ast_literal",
+        "line": 134,
+        "scip_symbol": "rust-analyzer cargo grep-regex 0.1.15 ast/impl#[AstAnalysis]from_ast_literal()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/regex/src/literal.rs",
+        "symbol": "extract",
+        "line": 169,
+        "scip_symbol": "rust-analyzer cargo grep-regex 0.1.15 literal/impl#[Extractor]extract()."
+      },
+      "callee": {
+        "file": "crates/regex/src/literal.rs",
+        "symbol": "extract_class_unicode",
+        "line": 320,
+        "scip_symbol": "rust-analyzer cargo grep-regex 0.1.15 literal/impl#[Extractor]extract_class_unicode()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/regex/src/matcher.rs",
+        "symbol": "build_many",
+        "line": 53,
+        "scip_symbol": "rust-analyzer cargo grep-regex 0.1.15 matcher/impl#[RegexMatcherBuilder]build_many()."
+      },
+      "callee": {
+        "file": "crates/regex/src/literal.rs",
+        "symbol": "one_regex",
+        "line": 106,
+        "scip_symbol": "rust-analyzer cargo grep-regex 0.1.15 literal/impl#[InnerLiterals]one_regex()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/regex/src/strip.rs",
+        "symbol": "strip_from_match",
+        "line": 39,
+        "scip_symbol": "rust-analyzer cargo grep-regex 0.1.15 strip/strip_from_match()."
+      },
+      "callee": {
+        "file": "crates/regex/src/strip.rs",
+        "symbol": "strip_from_match_ascii",
+        "line": 55,
+        "scip_symbol": "rust-analyzer cargo grep-regex 0.1.15 strip/strip_from_match_ascii()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "buffer_basics1",
+        "line": 596,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/buffer_basics1()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "bstr",
+        "line": 268,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/impl#[`LineBufferReader<'b, R>`]bstr()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "buffer_basics2",
+        "line": 621,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/buffer_basics2()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "bstr",
+        "line": 268,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/impl#[`LineBufferReader<'b, R>`]bstr()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "buffer_basics3",
+        "line": 636,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/buffer_basics3()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "bstr",
+        "line": 268,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/impl#[`LineBufferReader<'b, R>`]bstr()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "buffer_basics4",
+        "line": 651,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/buffer_basics4()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "bstr",
+        "line": 268,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/impl#[`LineBufferReader<'b, R>`]bstr()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "buffer_binary_convert1",
+        "line": 891,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/buffer_binary_convert1()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "bstr",
+        "line": 268,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/impl#[`LineBufferReader<'b, R>`]bstr()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "buffer_binary_convert2",
+        "line": 910,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/buffer_binary_convert2()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "bstr",
+        "line": 268,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/impl#[`LineBufferReader<'b, R>`]bstr()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "buffer_binary_convert3",
+        "line": 929,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/buffer_binary_convert3()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "bstr",
+        "line": 268,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/impl#[`LineBufferReader<'b, R>`]bstr()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "buffer_binary_convert4",
+        "line": 948,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/buffer_binary_convert4()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "bstr",
+        "line": 268,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/impl#[`LineBufferReader<'b, R>`]bstr()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "buffer_binary_none",
+        "line": 778,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/buffer_binary_none()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "bstr",
+        "line": 268,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/impl#[`LineBufferReader<'b, R>`]bstr()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "buffer_binary_quit1",
+        "line": 795,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/buffer_binary_quit1()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "bstr",
+        "line": 268,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/impl#[`LineBufferReader<'b, R>`]bstr()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "buffer_binary_quit2",
+        "line": 814,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/buffer_binary_quit2()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "bstr",
+        "line": 268,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/impl#[`LineBufferReader<'b, R>`]bstr()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "buffer_binary_quit3",
+        "line": 828,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/buffer_binary_quit3()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "bstr",
+        "line": 268,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/impl#[`LineBufferReader<'b, R>`]bstr()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "buffer_binary_quit4",
+        "line": 847,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/buffer_binary_quit4()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "bstr",
+        "line": 268,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/impl#[`LineBufferReader<'b, R>`]bstr()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "buffer_binary_quit5",
+        "line": 866,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/buffer_binary_quit5()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "bstr",
+        "line": 268,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/impl#[`LineBufferReader<'b, R>`]bstr()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "buffer_limited_capacity1",
+        "line": 706,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/buffer_limited_capacity1()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "bstr",
+        "line": 268,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/impl#[`LineBufferReader<'b, R>`]bstr()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "buffer_limited_capacity2",
+        "line": 740,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/buffer_limited_capacity2()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "bstr",
+        "line": 268,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/impl#[`LineBufferReader<'b, R>`]bstr()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "buffer_limited_capacity3",
+        "line": 765,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/buffer_limited_capacity3()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "bstr",
+        "line": 268,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/impl#[`LineBufferReader<'b, R>`]bstr()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "replace",
+        "line": 584,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/replace()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/line_buffer.rs",
+        "symbol": "replace_str",
+        "line": 573,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 line_buffer/tests/replace_str()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/lines.rs",
+        "symbol": "line_ranges",
+        "line": 243,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 lines/tests/line_ranges()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/lines.rs",
+        "symbol": "next_match",
+        "line": 98,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 lines/impl#[LineStep]next_match()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/lines.rs",
+        "symbol": "lines",
+        "line": 234,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 lines/tests/lines()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/lines.rs",
+        "symbol": "next_match",
+        "line": 98,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 lines/impl#[LineStep]next_match()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/lines.rs",
+        "symbol": "next",
+        "line": 34,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 lines/impl#[`LineIter<'b>`][Iterator]next()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/lines.rs",
+        "symbol": "next_match",
+        "line": 98,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 lines/impl#[LineStep]next_match()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/searcher/core.rs",
+        "symbol": "after_context_by_line",
+        "line": 262,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 searcher/core/impl#[`Core<'s, M, S>`]after_context_by_line()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/lines.rs",
+        "symbol": "next_match",
+        "line": 98,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 lines/impl#[LineStep]next_match()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/searcher/core.rs",
+        "symbol": "before_context_by_line",
+        "line": 226,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 searcher/core/impl#[`Core<'s, M, S>`]before_context_by_line()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/lines.rs",
+        "symbol": "next_match",
+        "line": 98,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 lines/impl#[LineStep]next_match()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/searcher/core.rs",
+        "symbol": "match_by_line_fast_invert",
+        "line": 411,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 searcher/core/impl#[`Core<'s, M, S>`]match_by_line_fast_invert()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/lines.rs",
+        "symbol": "next_match",
+        "line": 98,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 lines/impl#[LineStep]next_match()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/searcher/core.rs",
+        "symbol": "match_by_line_slow",
+        "line": 316,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 searcher/core/impl#[`Core<'s, M, S>`]match_by_line_slow()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/lines.rs",
+        "symbol": "next_match",
+        "line": 98,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 lines/impl#[LineStep]next_match()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/searcher/core.rs",
+        "symbol": "other_context_by_line",
+        "line": 297,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 searcher/core/impl#[`Core<'s, M, S>`]other_context_by_line()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/lines.rs",
+        "symbol": "next_match",
+        "line": 98,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 lines/impl#[LineStep]next_match()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/searcher/glue.rs",
+        "symbol": "sink_matched_inverted",
+        "line": 260,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 searcher/glue/impl#[`MultiLine<'s, M, S>`]sink_matched_inverted()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/lines.rs",
+        "symbol": "next_match",
+        "line": 98,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 lines/impl#[LineStep]next_match()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/searcher/core.rs",
+        "symbol": "before_context_by_line",
+        "line": 226,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 searcher/core/impl#[`Core<'s, M, S>`]before_context_by_line()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/lines.rs",
+        "symbol": "preceding",
+        "line": 175,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 lines/preceding()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "crates/searcher/src/searcher/core.rs",
+        "symbol": "roll",
+        "line": 171,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 searcher/core/impl#[`Core<'s, M, S>`]roll()."
+      },
+      "callee": {
+        "file": "crates/searcher/src/lines.rs",
+        "symbol": "preceding",
+        "line": 175,
+        "scip_symbol": "rust-analyzer cargo grep-searcher 0.1.18 lines/preceding()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "tests/feature.rs",
+        "symbol": "f1404_nothing_searched_ignored",
+        "line": 1017,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 feature/f1404_nothing_searched_ignored()."
+      },
+      "callee": {
+        "file": "tests/util.rs",
+        "symbol": "raw_output",
+        "line": 333,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 util/impl#[TestCommand]raw_output()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "tests/feature.rs",
+        "symbol": "f1404_nothing_searched_warning",
+        "line": 995,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 feature/f1404_nothing_searched_warning()."
+      },
+      "callee": {
+        "file": "tests/util.rs",
+        "symbol": "raw_output",
+        "line": 333,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 util/impl#[TestCommand]raw_output()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "tests/misc.rs",
+        "symbol": "include_zero",
+        "line": 429,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 misc/include_zero()."
+      },
+      "callee": {
+        "file": "tests/util.rs",
+        "symbol": "raw_output",
+        "line": 333,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 util/impl#[TestCommand]raw_output()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "tests/misc.rs",
+        "symbol": "include_zero_override",
+        "line": 441,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 misc/include_zero_override()."
+      },
+      "callee": {
+        "file": "tests/util.rs",
+        "symbol": "raw_output",
+        "line": 333,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 util/impl#[TestCommand]raw_output()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "tests/regression.rs",
+        "symbol": "r3382_truncated_zstd",
+        "line": 1822,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 regression/r3382_truncated_zstd()."
+      },
+      "callee": {
+        "file": "tests/util.rs",
+        "symbol": "raw_output",
+        "line": 333,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 util/impl#[TestCommand]raw_output()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "tests/regression.rs",
+        "symbol": "r428_unrecognized_style",
+        "line": 396,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 regression/r428_unrecognized_style()."
+      },
+      "callee": {
+        "file": "tests/util.rs",
+        "symbol": "raw_output",
+        "line": 333,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 util/impl#[TestCommand]raw_output()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "tests/util.rs",
+        "symbol": "assert_err",
+        "line": 340,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 util/impl#[TestCommand]assert_err()."
+      },
+      "callee": {
+        "file": "tests/util.rs",
+        "symbol": "raw_output",
+        "line": 333,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 util/impl#[TestCommand]raw_output()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "tests/util.rs",
+        "symbol": "output",
+        "line": 326,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 util/impl#[TestCommand]output()."
+      },
+      "callee": {
+        "file": "tests/util.rs",
+        "symbol": "raw_output",
+        "line": 333,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 util/impl#[TestCommand]raw_output()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "tests/util.rs",
+        "symbol": "create_dir",
+        "line": 147,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 util/impl#[Dir]create_dir()."
+      },
+      "callee": {
+        "file": "tests/util.rs",
+        "symbol": "repeat",
+        "line": 444,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 util/repeat()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "tests/util.rs",
+        "symbol": "new",
+        "line": 73,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 util/impl#[Dir]new()."
+      },
+      "callee": {
+        "file": "tests/util.rs",
+        "symbol": "repeat",
+        "line": 444,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 util/repeat()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "tests/util.rs",
+        "symbol": "raw_output",
+        "line": 333,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 util/impl#[TestCommand]raw_output()."
+      },
+      "callee": {
+        "file": "tests/util.rs",
+        "symbol": "strip_jemalloc_nonsense",
+        "line": 518,
+        "scip_symbol": "rust-analyzer cargo ripgrep 16.0.0 util/strip_jemalloc_nonsense()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    }
+  ],
+  "callers": {
+    "add_paths_from_input": [
+      [
+        "crates/core/flags/hiargs.rs",
+        "from_low_args",
+        1103
+      ]
+    ],
+    "as_slice": [
+      [
+        "crates/printer/src/json.rs",
+        "context",
+        787
+      ]
+    ],
+    "bstr": [
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "buffer_basics1",
+        596
+      ],
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "buffer_basics2",
+        621
+      ],
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "buffer_basics3",
+        636
+      ],
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "buffer_basics4",
+        651
+      ],
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "buffer_binary_convert1",
+        891
+      ],
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "buffer_binary_convert2",
+        910
+      ],
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "buffer_binary_convert3",
+        929
+      ],
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "buffer_binary_convert4",
+        948
+      ],
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "buffer_binary_none",
+        778
+      ],
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "buffer_binary_quit1",
+        795
+      ],
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "buffer_binary_quit2",
+        814
+      ],
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "buffer_binary_quit3",
+        828
+      ],
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "buffer_binary_quit4",
+        847
+      ],
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "buffer_binary_quit5",
+        866
+      ],
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "buffer_limited_capacity1",
+        706
+      ],
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "buffer_limited_capacity2",
+        740
+      ],
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "buffer_limited_capacity3",
+        765
+      ]
+    ],
+    "collect_ignore_files": [
+      [
+        "crates/ignore/src/dir.rs",
+        "add_child_with_entries",
+        325
+      ]
+    ],
+    "extract_class_unicode": [
+      [
+        "crates/regex/src/literal.rs",
+        "extract",
+        169
+      ]
+    ],
+    "filter_entry": [
+      [
+        "crates/ignore/src/walk.rs",
+        "filter",
+        2849
+      ],
+      [
+        "crates/ignore/src/walk.rs",
+        "max_filesize_respects_filter_entry",
+        2642
+      ]
+    ],
+    "fractional_seconds": [
+      [
+        "crates/printer/src/util.rs",
+        "fmt",
+        412
+      ]
+    ],
+    "from_ast_literal": [
+      [
+        "crates/regex/src/ast.rs",
+        "from_ast_class_set_item",
+        107
+      ],
+      [
+        "crates/regex/src/ast.rs",
+        "from_ast_impl",
+        56
+      ]
+    ],
+    "gitconfig_excludes_path": [
+      [
+        "crates/ignore/src/gitignore.rs",
+        "build_global",
+        426
+      ]
+    ],
+    "has_any_ignore_rules": [
+      [
+        "crates/ignore/src/dir.rs",
+        "matched",
+        542
+      ]
+    ],
+    "matched_stripped": [
+      [
+        "crates/ignore/src/gitignore.rs",
+        "matched",
+        208
+      ],
+      [
+        "crates/ignore/src/gitignore.rs",
+        "matched_path_or_any_parents",
+        252
+      ]
+    ],
+    "next_match": [
+      [
+        "crates/searcher/src/lines.rs",
+        "line_ranges",
+        243
+      ],
+      [
+        "crates/searcher/src/lines.rs",
+        "lines",
+        234
+      ],
+      [
+        "crates/searcher/src/lines.rs",
+        "next",
+        34
+      ],
+      [
+        "crates/searcher/src/searcher/core.rs",
+        "after_context_by_line",
+        262
+      ],
+      [
+        "crates/searcher/src/searcher/core.rs",
+        "before_context_by_line",
+        226
+      ],
+      [
+        "crates/searcher/src/searcher/core.rs",
+        "match_by_line_fast_invert",
+        411
+      ],
+      [
+        "crates/searcher/src/searcher/core.rs",
+        "match_by_line_slow",
+        316
+      ],
+      [
+        "crates/searcher/src/searcher/core.rs",
+        "other_context_by_line",
+        297
+      ],
+      [
+        "crates/searcher/src/searcher/glue.rs",
+        "sink_matched_inverted",
+        260
+      ]
+    ],
+    "normalize_absolute": [
+      [
+        "crates/ignore/src/incremental.rs",
+        "normalize",
+        198
+      ]
+    ],
+    "one_regex": [
+      [
+        "crates/regex/src/matcher.rs",
+        "build_many",
+        53
+      ]
+    ],
+    "preceding": [
+      [
+        "crates/searcher/src/searcher/core.rs",
+        "before_context_by_line",
+        226
+      ],
+      [
+        "crates/searcher/src/searcher/core.rs",
+        "roll",
+        171
+      ]
+    ],
+    "push_alternate": [
+      [
+        "crates/globset/src/glob.rs",
+        "parse",
+        874
+      ]
+    ],
+    "raw_output": [
+      [
+        "tests/feature.rs",
+        "f1404_nothing_searched_ignored",
+        1017
+      ],
+      [
+        "tests/feature.rs",
+        "f1404_nothing_searched_warning",
+        995
+      ],
+      [
+        "tests/misc.rs",
+        "include_zero",
+        429
+      ],
+      [
+        "tests/misc.rs",
+        "include_zero_override",
+        441
+      ],
+      [
+        "tests/regression.rs",
+        "r3382_truncated_zstd",
+        1822
+      ],
+      [
+        "tests/regression.rs",
+        "r428_unrecognized_style",
+        396
+      ],
+      [
+        "tests/util.rs",
+        "assert_err",
+        340
+      ],
+      [
+        "tests/util.rs",
+        "output",
+        326
+      ]
+    ],
+    "read_dir": [
+      [
+        "crates/ignore/src/walk.rs",
+        "run_one",
+        1813
+      ]
+    ],
+    "read_to_end": [
+      [
+        "crates/cli/src/process.rs",
+        "close",
+        218
+      ]
+    ],
+    "render_custom_markup": [
+      [
+        "crates/core/flags/doc/help.rs",
+        "generate_long_flag",
+        131
+      ],
+      [
+        "crates/core/flags/doc/man.rs",
+        "generate_flag",
+        43
+      ]
+    ],
+    "repeat": [
+      [
+        "tests/util.rs",
+        "create_dir",
+        147
+      ],
+      [
+        "tests/util.rs",
+        "new",
+        73
+      ]
+    ],
+    "replace_str": [
+      [
+        "crates/searcher/src/line_buffer.rs",
+        "replace",
+        584
+      ]
+    ],
+    "set_log_levels": [
+      [
+        "crates/core/flags/parse.rs",
+        "parse_low",
+        64
+      ]
+    ],
+    "strip_from_match_ascii": [
+      [
+        "crates/regex/src/strip.rs",
+        "strip_from_match",
+        39
+      ]
+    ],
+    "strip_jemalloc_nonsense": [
+      [
+        "tests/util.rs",
+        "raw_output",
+        333
+      ]
+    ],
+    "try_parse_posix_class": [
+      [
+        "crates/globset/src/glob.rs",
+        "parse_class",
+        1020
+      ]
+    ],
+    "validate": [
+      [
+        "crates/printer/src/hyperlink/mod.rs",
+        "build",
+        433
+      ]
+    ],
+    "walkdir_is_dir": [
+      [
+        "crates/ignore/src/walk.rs",
+        "next",
+        1337
+      ]
+    ],
+    "write_context_separator": [
+      [
+        "crates/printer/src/standard.rs",
+        "context_break",
+        824
+      ]
+    ],
+    "write_exceeded_line": [
+      [
+        "crates/printer/src/standard.rs",
+        "sink_slow_multi_line",
+        1038
+      ],
+      [
+        "crates/printer/src/standard.rs",
+        "sink_slow_multi_line_only_matching",
+        1073
+      ],
+      [
+        "crates/printer/src/standard.rs",
+        "sink_slow_multi_per_match",
+        1124
+      ],
+      [
+        "crates/printer/src/standard.rs",
+        "write_colored_line",
+        1228
+      ],
+      [
+        "crates/printer/src/standard.rs",
+        "write_line",
+        1201
+      ]
+    ]
+  },
+  "unattributed_callees": [],
+  "value_referenced_callees": [],
+  "indexed_files": [
+    "build.rs",
+    "crates/cli/src/decompress.rs",
+    "crates/cli/src/escape.rs",
+    "crates/cli/src/hostname.rs",
+    "crates/cli/src/human.rs",
+    "crates/cli/src/lib.rs",
+    "crates/cli/src/pattern.rs",
+    "crates/cli/src/process.rs",
+    "crates/cli/src/wtr.rs",
+    "crates/core/flags/complete/bash.rs",
+    "crates/core/flags/complete/fish.rs",
+    "crates/core/flags/complete/mod.rs",
+    "crates/core/flags/complete/nushell.rs",
+    "crates/core/flags/complete/powershell.rs",
+    "crates/core/flags/complete/zsh.rs",
+    "crates/core/flags/config.rs",
+    "crates/core/flags/defs.rs",
+    "crates/core/flags/doc/help.rs",
+    "crates/core/flags/doc/man.rs",
+    "crates/core/flags/doc/mod.rs",
+    "crates/core/flags/doc/version.rs",
+    "crates/core/flags/hiargs.rs",
+    "crates/core/flags/lowargs.rs",
+    "crates/core/flags/mod.rs",
+    "crates/core/flags/parse.rs",
+    "crates/core/haystack.rs",
+    "crates/core/logger.rs",
+    "crates/core/main.rs",
+    "crates/core/messages.rs",
+    "crates/core/search.rs",
+    "crates/globset/benches/bench.rs",
+    "crates/globset/src/fnv.rs",
+    "crates/globset/src/glob.rs",
+    "crates/globset/src/lib.rs",
+    "crates/globset/src/pathutil.rs",
+    "crates/grep/examples/simplegrep.rs",
+    "crates/grep/src/lib.rs",
+    "crates/ignore/benches/workloads.rs",
+    "crates/ignore/examples/walk.rs",
+    "crates/ignore/src/default_types.rs",
+    "crates/ignore/src/dir.rs",
+    "crates/ignore/src/gitignore.rs",
+    "crates/ignore/src/incremental.rs",
+    "crates/ignore/src/lib.rs",
+    "crates/ignore/src/overrides.rs",
+    "crates/ignore/src/pathutil.rs",
+    "crates/ignore/src/types.rs",
+    "crates/ignore/src/walk.rs",
+    "crates/ignore/tests/gitignore_matched_path_or_any_parents_tests.rs",
+    "crates/ignore/tests/gitignore_skip_bom.rs",
+    "crates/matcher/src/interpolate.rs",
+    "crates/matcher/src/lib.rs",
+    "crates/matcher/tests/test_matcher.rs",
+    "crates/matcher/tests/tests.rs",
+    "crates/matcher/tests/util.rs",
+    "crates/pcre2/src/error.rs",
+    "crates/pcre2/src/lib.rs",
+    "crates/pcre2/src/matcher.rs",
+    "crates/printer/src/color.rs",
+    "crates/printer/src/counter.rs",
+    "crates/printer/src/hyperlink/aliases.rs",
+    "crates/printer/src/hyperlink/mod.rs",
+    "crates/printer/src/json.rs",
+    "crates/printer/src/jsont.rs",
+    "crates/printer/src/lib.rs",
+    "crates/printer/src/macros.rs",
+    "crates/printer/src/path.rs",
+    "crates/printer/src/standard.rs",
+    "crates/printer/src/stats.rs",
+    "crates/printer/src/summary.rs",
+    "crates/printer/src/util.rs",
+    "crates/regex/src/ast.rs",
+    "crates/regex/src/ban.rs",
+    "crates/regex/src/config.rs",
+    "crates/regex/src/error.rs",
+    "crates/regex/src/lib.rs",
+    "crates/regex/src/literal.rs",
+    "crates/regex/src/matcher.rs",
+    "crates/regex/src/non_matching.rs",
+    "crates/regex/src/strip.rs",
+    "crates/searcher/examples/search-stdin.rs",
+    "crates/searcher/src/lib.rs",
+    "crates/searcher/src/line_buffer.rs",
+    "crates/searcher/src/lines.rs",
+    "crates/searcher/src/macros.rs",
+    "crates/searcher/src/searcher/core.rs",
+    "crates/searcher/src/searcher/glue.rs",
+    "crates/searcher/src/searcher/mmap.rs",
+    "crates/searcher/src/searcher/mod.rs",
+    "crates/searcher/src/sink.rs",
+    "crates/searcher/src/testutil.rs",
+    "tests/binary.rs",
+    "tests/feature.rs",
+    "tests/hay.rs",
+    "tests/input.rs",
+    "tests/json.rs",
+    "tests/macros.rs",
+    "tests/max_bytes.rs",
+    "tests/misc.rs",
+    "tests/multiline.rs",
+    "tests/regression.rs",
+    "tests/tests.rs",
+    "tests/util.rs"
+  ],
+  "unresolved_names": [],
+  "sampling": {
+    "seed": "devmap-parity",
+    "requested": 30,
+    "eligible": 462,
+    "chosen": 30
+  }
+}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from ..base import (
     CALLERS_LIMIT,
@@ -67,6 +68,16 @@ class CodeGraphPlugin(PeerAdapterPlugin):
             argv=[ctx.binary, "callers", symbol, "--path", str(ctx.root), "--limit", str(CALLERS_LIMIT), "--json"],
             cwd=ctx.root,
         )
+
+    def impact_command(self, ctx: PeerContext, symbol: str, *, depth: int = 3) -> CommandSpec:
+        return CommandSpec(
+            argv=[ctx.binary, "impact", symbol, "--path", str(ctx.root), "--depth", str(depth), "--json",
+                  *(["--file", ctx.def_file] if ctx.def_file else [])],
+            cwd=ctx.root,
+        )
+
+    def impact_files(self, payload: Any, source_files: list[str], root: Path) -> set[str]:
+        return {row["filePath"] for row in payload["affected"]}
 
     def server_command(self, ctx: PeerContext) -> CommandSpec:
         return CommandSpec(

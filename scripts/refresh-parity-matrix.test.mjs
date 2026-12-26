@@ -262,6 +262,10 @@ test("a DevMap figure says when the peers beside it come from other runs", () =>
   const row = (peerRef) => [
     measuredCell("devmap", "store_size", EARLIER_REFRESH_REF, "old"),
     ...PEERS.map((peer) => measuredCell(peer, "store_size", peerRef, "old")),
+    // A refresh does not measure these, so a figure of theirs is always from another run.
+    ...checkedInData.tools
+      .filter((tool) => tool.category === "competitor" && !PEERS.includes(tool.id))
+      .map((tool) => ({ tool_id: tool.id, dimension_id: "store_size", status: "unverified" })),
   ];
   const note = /peer figures in this row are from other runs$/;
   assert.match(cellOf(refresh(matrixWith(row(GATED_REF))), "devmap", "store_size").summary, note);

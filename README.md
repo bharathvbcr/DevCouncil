@@ -11,11 +11,12 @@ other agents. It answers "who calls this?", "what does this change reach?",
 "which tests should I run?" and "what is dead?" locally from the command line
 or over MCP. No model key, no account, no cloud: the index lives
 in a `.devmap/` directory in your repository (add it to `.gitignore`).
-In our [multi-repo accuracy benchmark](benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/REPORT.md)
+In our [multi-repo accuracy benchmark](benchmarks/results/accuracy/20261225-peer-impact/REPORT.md)
 (80 breaking PRs and 40 `git bisect` regressions across 8 external repos at 3
-repeats), **blast-radius completeness is refuted** (`devmap impact` 43.2% micro
+repeats), **blast-radius completeness is refuted** (`devmap impact` 51.3% micro
 recall with 82.5% `walk_incomplete`; `devmap blast` 48.6% recall with 100.0%
-`complete: false` vs `rg` 82.4% recall), so treat impact/blast output as a
+`complete: false` vs `rg` 82.4% recall, on a truth selected by name, which
+favours `rg`), so treat impact/blast output as a
 partial lower bound rather than a complete breakage check. **Regression suspects
 is also refuted** against `git blame` recency (`52.5%` vs `50.0%` Hit@1; `72.5%`
 vs `90.0%` Hit@5; `0.606` vs `0.660` MRR; `0.0%` fatal refusal, `82.5%`
@@ -31,7 +32,7 @@ vs `90.0%` Hit@5; `0.606` vs `0.660` MRR; `0.0%` fatal refusal, `82.5%`
 
 ## Install
 
-### Prebuilt DevMap (fastest, no Rust or Go toolchain required)
+### Prebuilt DevMap (installer scripts pending v0.2.5; use Cargo or a release archive until then)
 
 <!-- BEGIN GENERATED: devcouncil-prebuilt-install -->
 > **Release status:** The latest published GitHub Release (`v0.2.3`) omits `devmap-cli-installer.sh` and `devmap-cli-installer.ps1`. Prebuilt installer URLs will be promoted here automatically once `v0.2.5` publishes verified installer assets. Until then, install from source or Cargo:
@@ -98,7 +99,7 @@ devmap integrate claude             # or cursor, codex, antigravity, opencode, w
 | What would this unsaved edit break? | `devmap preview --file F --content -` | `devmap_preview` |
 | Which tests should I run? | `devmap affected NAME` | `devmap_affected_tests` |
 | What did my last commits reach? | `devmap blast --since REV` | `devmap_blast` |
-| Which commit could have caused this bug? *(refuted vs `git blame` recency: 72.5% vs 90.0% Hit@5, 0.0% fatal refusal, 82.5% `complete: false`; [report](benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/REPORT.md))* | `devmap suspects SYMPTOM --since REV` | `devmap_suspects` |
+| Which commit could have caused this bug? *(refuted vs `git blame` recency: 72.5% vs 90.0% Hit@5, 0.0% fatal refusal, 82.5% `complete: false`; [report](benchmarks/results/accuracy/20261225-peer-impact/REPORT.md))* | `devmap suspects SYMPTOM --since REV` | `devmap_suspects` |
 | Where is the code for a behaviour I can't name? | `devmap ask "QUESTION"` | `devmap_ask_evidence` |
 | What can I safely delete? | `devmap dead` | `devmap_dead_symbols` |
 
@@ -125,8 +126,9 @@ tell". Treat dead-code rows as candidates to check, not a delete list.
   to run.
 <!-- BEGIN GENERATED: benchmark-summary -->
 - **Measured performance (including losses).** Benchmarks live in separate dated sessions and are never mixed across corpora or builds:
-  - **2026-12-21 — Noise-gated & SCIP-verified six-tool run (DevMap 0.2.5 vs CodeGraph, codebase-memory-mcp, GitNexus, Graphify, and Gortex, 6 counterbalanced rounds on `devcouncil_scripts`):** With A/A noise floor `mde_ms=87.2 ms` and host load gate passed (max 8, 0 rejected), DevMap 0.2.5 led one-file edit median at **406.0 ms** vs CodeGraph (880.0 ms) through GitNexus (14953.0 ms; Gortex unverified without daemon), while Graphify (3.3 MiB) and CodeGraph (10.2 MiB) kept smaller stores than DevMap (18.0 MiB). On the SCIP caller-truth oracle (`devcouncil`), DevMap CLI/MCP scored **0.469 P / 1.000 R / 0.639 F1** (9 unverified), Graphify scored **0.550 P / 0.917 R / 0.687 F1** (16 unverified), and CodeGraph CLI scored **0.049 P / 0.895 R / 0.092 F1** (0 unverified); `cbm`, `gitnexus`, and `gortex` were unverified. Raw data: [REPORT.md](benchmarks/results/competition/20261221-sixtool/REPORT.md) · [summary.json](benchmarks/results/competition/20261221-sixtool/summary.json) · [provenance.json](benchmarks/results/competition/20261221-sixtool/provenance.json) · [latency](benchmarks/results/competition/20261221-sixtool-latency/REPORT.md) · [accuracy](benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md).
-  - **2026-11-05 — DevMap 0.2.5 (schema 29) vs Orbit (`orbit 0.163.0-38-g3d379c2`), 5 repositories, min of 5 interleaved reps:** Orbit beat DevMap on **4/5 cold indexes** (1.7×–2.7× faster), **4/5 one-file edits** (1.3×–3.2× faster), **4/8 symbol queries** (median of 5), **5/5 store sizes** (3.4×–4.7× smaller), and **3/5 cold peak RSS** cells. DevMap led **4/5 unchanged refreshes** (Orbit led `scholarlm` at 0.17 s vs 0.34 s) and `scholarlm` cold index (7.39 s vs 10.70 s) and one-file edit (3.20 s vs 18.08 s). In the 2026-11-19 follow-up on 4 repos, DevMap `main` retired **2.3×–9.9×** Orbit's instructions on one-file edits. Raw data: [REPORT.md](benchmarks/results/competition/20261105-orbit/REPORT.md) · [summary.json](benchmarks/results/competition/20261105-orbit/summary.json) · [provenance.json](benchmarks/results/competition/20261105-orbit/provenance.json).
+  - **2026-12-25: 11 local tools on `click`, `zap`, `ripgrep`, `zod` (min of 3 interleaved repetitions).** Lowest time by number of repositories: cold index: DevMap on 4; unchanged refresh: DevMap on 4; one-file edit: DevMap on 3, Gortex on 1; CLI symbol search: DevMap on 4; CLI callers: DevMap on 4; warm MCP search: Graphify on 4. Smallest store: Aider on 4. Raw data: [REPORT.md](benchmarks/results/competition/20261225-peer-stages/REPORT.md) · [summary.json](benchmarks/results/competition/20261225-peer-stages/summary.json) · [provenance.json](benchmarks/results/competition/20261225-peer-stages/provenance.json).
+  - **2026-12-25: direct-caller F1 against compiler indexes of `click`, `zap`, `ripgrep`, `zod`, better of CLI and MCP:** CodeQL 1.000, CodeGraph 0.988, Serena 0.968 (1 of 120 symbols unverified), DevMap 0.949, Graphify 0.901, Gortex 0.901, codebase-memory-mcp 0.891, GitNexus 0.839. Raw data: [REPORT.md](benchmarks/results/competition/20261225-peer-accuracy/REPORT.md).
+  - **2026-11-05 — DevMap 0.2.5 (schema 29) vs Orbit (`orbit 0.163.0-38-g3d379c2`), 5 repositories, min of 5 interleaved reps:** Orbit beat DevMap on **4/5 cold indexes** (1.7×–2.7× faster), **4/5 one-file edits** (1.3×–3.2× faster), **4/8 symbol queries** (median of 5), **5/5 store sizes** (3.4×–4.7× smaller), and **3/5 cold peak RSS** cells. DevMap led **4/5 unchanged refreshes** (Orbit led `scholarlm` at 0.17 s vs 0.34 s) and `scholarlm` cold index (7.39 s vs 10.70 s) and one-file edit (3.20 s vs 18.08 s). In the 2026-11-19 follow-up on 4 repos, DevMap `290e355b` retired **2.3×–9.9×** Orbit's instructions on one-file edits. Raw data: [REPORT.md](benchmarks/results/competition/20261105-orbit/REPORT.md) · [summary.json](benchmarks/results/competition/20261105-orbit/summary.json) · [provenance.json](benchmarks/results/competition/20261105-orbit/provenance.json).
   - Full per-tool tables, min/median/max spreads, historical pre-gate archive (`20260914-v0.2.2`), and methodology: [DevMap benchmark comparison](docs/devmap/comparison.md) · [Competition run index](benchmarks/results/competition/README.md).
 <!-- END GENERATED: benchmark-summary -->
 - **It stays local.** One native binary and a SQLite store per repository. No
@@ -181,4 +183,4 @@ workflow certifications are retired; current native source and installed
 binary identities must be checked separately.
 
 - **[tree-sitter (`tree-sitter/tree-sitter`)](https://github.com/tree-sitter/tree-sitter)** (`Max Brunsfeld & contributors`, MIT) — Multi-language AST parsing in `devmap`.
-- **Code-Intelligence Benchmark Peers** — Comparative evaluation harnesses in `docs/benchmarks/` benchmark against [GitNexus](https://github.com/abhigyanpatwari/GitNexus) (`Abhigyan Patwari`), **CodeGraph**, **Graphify**, **Gortex**, and **codebase-memory-mcp**.
+- **Code-Intelligence Benchmark Peers** — Comparative evaluation harnesses in [`benchmarks/`](benchmarks/README.md) benchmark against [GitNexus](https://github.com/abhigyanpatwari/GitNexus) (`Abhigyan Patwari`), **CodeGraph**, **Graphify**, **Gortex**, and **codebase-memory-mcp**.
