@@ -142,7 +142,8 @@ type WorktreesUnreadError struct {
 
 func (e *WorktreesUnreadError) Error() string {
 	return fmt.Sprintf("%v, or in a worktree of it that is not known, because %s could not be read (%v): "+
-		"`git worktree repair`, run by you in a terminal, mends it, and `git worktree prune` drops the record of a worktree that is gone",
+		"restore access to it if that is missing, else mend it with `git worktree repair <path of that worktree>`, run by you in a terminal; "+
+		"`git worktree prune` deletes the record, with what is staged there, so use it only if that worktree is really gone",
 		ErrRepositoryLocal, e.Record, e.Reason)
 }
 
@@ -190,7 +191,7 @@ func (b *boundary) add(ctx context.Context, root string) error {
 	if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
 		last = dir
 		if commonDir, common, ok := sharedGitDir(dir); !ok {
-			b.cannotRead(filepath.Join(dir, ".git"), errors.New("it names no git directory"))
+			b.cannotRead(filepath.Join(dir, ".git"), errors.New("it does not lead to the repository of this checkout"))
 		} else if err := b.addRepository(ctx, commonDir, common); err != nil {
 			return err
 		}

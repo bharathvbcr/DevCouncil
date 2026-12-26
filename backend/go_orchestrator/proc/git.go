@@ -394,11 +394,26 @@ func checkoutGitDirs(root string) (gitDir, commonDir string, ok bool) {
 	target, err := readPointer(filepath.Join(gitDir, "commondir"))
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return gitDir, gitDir, true
+		return gitDir, gitDir, sharesNothing(gitDir, !info.IsDir())
 	case err != nil || target == "":
 		return "", "", false
 	}
 	return gitDir, pointedAt(gitDir, target), true
+}
+
+// sharesNothing reports whether gitDir, which has no commondir, needs none. A
+// submodule's does not, nor one kept apart from its checkout: they are whole
+// repositories. A worktree's record without one is damaged: it has a gitdir, or,
+// where a .git file names it, no objects of its own.
+func sharesNothing(gitDir string, named bool) bool {
+	if _, err := os.Lstat(filepath.Join(gitDir, "gitdir")); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if !named {
+		return true
+	}
+	info, err := os.Stat(filepath.Join(gitDir, "objects"))
+	return err == nil && info.IsDir()
 }
 
 // readPointer reads one of the small files in which git names a directory.

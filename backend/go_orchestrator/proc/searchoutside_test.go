@@ -268,8 +268,46 @@ func wantUnread(t *testing.T, got string, err error, record string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want = filepath.Join(want, filepath.Base(record)); unread.Record != want || !strings.Contains(unread.Error(), "`git worktree repair`, run by you in a terminal") {
-		t.Errorf("the error is %q about %s, want one about %s that says what to do", unread, unread.Record, want)
+	if want = filepath.Join(want, filepath.Base(record)); unread.Record != want {
+		t.Errorf("the error is about %s, want one about %s", unread.Record, want)
+	}
+	// A plain repair skips a record that names no worktree, and prune deletes it.
+	for _, advice := range []string{"`git worktree repair <path of that worktree>`, run by you in a terminal", "only if that worktree is really gone"} {
+		if !strings.Contains(unread.Error(), advice) {
+			t.Errorf("the error is %q, want one that says %q", unread, advice)
+		}
+	}
+}
+
+// A worktree whose record lost its commondir does not know its repository, so the
+// main checkout and the other worktrees are not known either.
+func TestSearchOutsideFromAWorktreeThatLostItsRepository(t *testing.T) {
+	for name, damage := range map[string]func(t *testing.T, lane, record string){
+		"commondir": func(*testing.T, string, string) {},
+		"commondir and gitdir": func(t *testing.T, _, record string) {
+			change(t, os.Remove(filepath.Join(record, "gitdir")))
+		},
+		"commondir, and .git is a link": func(t *testing.T, lane, record string) {
+			change(t, os.Remove(filepath.Join(lane, ".git")))
+			change(t, os.Symlink(record, filepath.Join(lane, ".git")))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo, lane, record := laneWithProgram(t, toolFile)
+			sibling := filepath.Join(filepath.Dir(repo), "sibling")
+			linkedCheckout(t, repo, sibling, filepath.Join(sibling, ".git"), "")
+			change(t, os.Remove(filepath.Join(sibling, ".git")))
+			for _, checkout := range []string{repo, sibling} {
+				writeExecutable(t, filepath.Join(checkout, "bin", toolFile))
+			}
+			change(t, os.Remove(filepath.Join(record, "commondir")))
+			damage(t, lane, record)
+			for _, checkout := range []string{repo, sibling} {
+				searchPath(t, filepath.Join(checkout, "bin"))
+				got, err := search(t, lane)
+				wantUnread(t, got.Path, err, filepath.Join(lane, ".git"))
+			}
+		})
 	}
 }
 
