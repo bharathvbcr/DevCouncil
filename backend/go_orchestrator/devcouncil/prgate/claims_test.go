@@ -378,11 +378,13 @@ func TestCheckRemoteClaimCollisionsUnreadableNotesRefIsIncomplete(t *testing.T) 
 	}
 
 	notesRef := filepath.Join(r.dir, ".git", filepath.FromSlash(ClaimsNotesRef))
-	if err := os.WriteFile(notesRef, []byte("not an object id\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if res := r.check(context.Background(), r.head, r.base); !res.Incomplete {
-		t.Fatalf("broken notes ref read as absent: %+v", res)
+	for _, content := range []string{"not an object id\n", "ref: refs/notes/nowhere\n"} {
+		if err := os.WriteFile(notesRef, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if res := r.check(context.Background(), r.head, r.base); !res.Incomplete {
+			t.Fatalf("notes ref holding %q read as absent: %+v", content, res)
+		}
 	}
 
 	if err := os.Remove(notesRef); err != nil {

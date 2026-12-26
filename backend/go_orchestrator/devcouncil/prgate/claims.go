@@ -236,9 +236,9 @@ func CheckRemoteClaimCollisions(ctx context.Context, git *proc.GitSession, blast
 	// Check whether refs/notes/waylode-claims exists in this repository.
 	if ref, err := git.RunEnv(ctx, maxClaimNoteBytes, []string{"LC_ALL=C"}, "rev-parse", "--verify", "--quiet", ClaimsNotesRef); err != nil {
 		// Absent notes ref (exit 1) is normal when a repository has not published
-		// branch claims yet. Git also exits 1 for a ref it cannot parse, with only
-		// a warning to tell them apart; that and any other failure is unknown.
-		if ref.ExitCode != 1 || strings.Contains(string(ref.Stderr), "broken ref") {
+		// branch claims yet. Git also exits 1 for a ref it cannot follow, with only
+		// a warning naming the ref; that and any other failure is unknown.
+		if ref.ExitCode != 1 || strings.Contains(string(ref.Stderr), ClaimsNotesRef) {
 			res.Incomplete = true
 			res.IncompleteReason = "notes_ref_unreadable"
 		}
