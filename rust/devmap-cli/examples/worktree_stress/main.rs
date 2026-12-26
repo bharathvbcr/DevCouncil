@@ -459,17 +459,25 @@ fn execute(
         }
         bail!("metadata-only change did not converge in worktree {i}: present={present:?}, head={head:?}")
     };
-    parallel(args.build_workers, (0..n).collect(), |i| {
-        wait_metadata(i, Some(false), None)
-    })?;
+    // How long each wait took. A slow third wait and a slow first one have
+    // different causes, and a failed one names itself by its index.
+    let mut waited: Vec<f64> = Vec::new();
+    let mut wait_everywhere = |heads: Option<&[String]>, present: Option<bool>| -> Result<()> {
+        let begun = Instant::now();
+        let outcome = parallel(args.build_workers, (0..n).collect(), |i| {
+            wait_metadata(i, present, heads.map(|heads| heads[i].as_str()))
+        });
+        waited.push((begun.elapsed().as_secs_f64() * 1000.0).round() / 1000.0);
+        report["metadata_wait_seconds"] = json!(waited);
+        outcome
+            .map(|_| ())
+            .with_context(|| format!("metadata wait {} of 4", waited.len()))
+    };
+    wait_everywhere(None, Some(false))?;
     fs::write(&exclude, "")?;
-    parallel(args.build_workers, (0..n).collect(), |i| {
-        wait_metadata(i, Some(true), None)
-    })?;
+    wait_everywhere(None, Some(true))?;
     fs::write(&exclude, "excluded.py\n")?;
-    parallel(args.build_workers, (0..n).collect(), |i| {
-        wait_metadata(i, Some(false), None)
-    })?;
+    wait_everywhere(None, Some(false))?;
 
     let heads = parallel(args.build_workers, roots.clone(), |root| {
         git_commit(
@@ -495,10 +503,7 @@ fn execute(
         heads.iter().collect::<std::collections::HashSet<_>>().len() == n,
         "private HEAD edits must be distinct in every worktree"
     );
-    let heads_for_wait = heads.clone();
-    parallel(args.build_workers, (0..n).collect(), |i| {
-        wait_metadata(i, None, Some(heads_for_wait[i].as_str()))
-    })?;
+    wait_everywhere(Some(&heads), None)?;
     report["metadata_checks"] = json!(4 * n);
     report["distinct_private_heads"] =
         json!(heads.iter().collect::<std::collections::HashSet<_>>().len());
