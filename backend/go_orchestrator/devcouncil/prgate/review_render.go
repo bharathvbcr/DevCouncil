@@ -1,0 +1,484 @@
+package prgate
+
+import (
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
+)
+
+const (
+	// MaxPullRequestReviewComments caps the inline comments in one review.
+	MaxPullRequestReviewComments = 50
+
+	// maxInlineFindingBytes caps one finding's text before sanitizing, which can
+	// lengthen it about fourfold, so the comment stays under GitHub's 65,536.
+	maxInlineFindingBytes = 12_000
+
+	// maxFindingHeadlineBytes caps the line that names a finding in a list.
+	maxFindingHeadlineBytes = 160
+	maxFindingPathBytes     = 240
+
+	// reviewCommentListTimeout bounds the lookup of earlier comments. It only
+	// saves repeats, so it must not hold up the result for long.
+	reviewCommentListTimeout = 30 * time.Second
+)
+
+// InlineFinding is one review finding to post on a changed line.
+type InlineFinding struct {
+	Path       string
+	Line       int
+	Side       string
+	Severity   string
+	Persona    string
+	Category   string
+	Confidence string
+	Quote      string // the code the finding is about; identifies it, not shown
+	Body       string
+}
+
+var (
+	// manviLabelRE is the "**[persona · severity]** " Manvi puts before a
+	// finding's text.
+	manviLabelRE = regexp.MustCompile(`^\*\*\[[^\[\]\n]*·[ \t]*([A-Za-z]+)[ \t]*\]\*\*[ \t]*`)
+	reviewWordRE = regexp.MustCompile(`[^A-Za-z0-9 _,\-]+`)
+)
+
+func severityBadge(severity string) string {
+	switch severityRank(severity) {
+	case 0:
+		return "🔴"
+	case 1:
+		return "🟠"
+	case 2:
+		return "🟡"
+	default:
+		return "⚪"
+	}
+}
+
+// severityRank orders severities, worst first. An unknown word ranks above the
+// ones known to be minor.
+func severityRank(severity string) int {
+	switch strings.ToLower(strings.TrimSpace(severity)) {
+	case "blocker", "critical":
+		return 0
+	case "major", "high", "error":
+		return 1
+	case "minor", "medium", "warning":
+		return 2
+	case "nit", "low", "info":
+		return 4
+	default:
+		return 3
+	}
+}
+
+// reviewLabel reduces a short model-written label to plain words.
+func reviewLabel(s string) string {
+	s = strings.Join(strings.Fields(reviewWordRE.ReplaceAllString(s, " ")), " ")
+	if len(s) > 80 { // ASCII only by now
+		s = s[:80]
+	}
+	return SanitizeReviewMarkdown(strings.Trim(s, " _,-"))
+}
+
+// RenderInlineFinding renders the comment for one finding: severity, text, and a
+// small footer. It uses no raw HTML, so sanitizing it again changes nothing. A
+// finding with no text renders as "".
+func RenderInlineFinding(f InlineFinding) string {
+	body := strings.TrimSpace(f.Body)
+	severity := reviewLabel(f.Severity)
+	if m := manviLabelRE.FindStringSubmatch(body); m != nil && strings.EqualFold(m[1], severity) {
+		body = body[len(m[0]):]
+	}
+	if len(body) > maxInlineFindingBytes {
+		body = boundUTF8(body, maxInlineFindingBytes)
+		body = SanitizeReviewMarkdown(body) + "\n\n_(truncated)_"
+	} else {
+		body = SanitizeReviewMarkdown(body)
+	}
+	if body == "" {
+		return ""
+	}
+	if severity != "" {
+		body = fmt.Sprintf("%s **%s**\n\n%s", severityBadge(severity), strings.ToUpper(severity[:1])+severity[1:], body)
+	}
+	var footer []string
+	if persona := reviewLabel(f.Persona); persona != "" {
+		footer = append(footer, "Reviewer: "+persona)
+	}
+	if category := reviewLabel(f.Category); category != "" {
+		footer = append(footer, "Category: "+category)
+	}
+	switch confidence := strings.ToLower(strings.TrimSpace(f.Confidence)); confidence {
+	case "high", "medium", "low":
+		footer = append(footer, "Confidence: "+confidence)
+	}
+	if len(footer) > 0 {
+		body += "\n\n_" + strings.Join(footer, " · ") + "_"
+	}
+	return body
+}
+
+// FindingFingerprint identifies a finding across runs by file, category and the
+// code it quotes, not by its wording, which changes, or its line, which moves.
+// It returns "" when there is no quote, and when the quote was redacted: two
+// different secrets on similar lines would then look like the same finding.
+func FindingFingerprint(path, category, quote string) string {
+	quote = strings.Join(strings.Fields(quote), " ")
+	if quote == "" || containsReviewRedactionMarker(quote) || redact.ContainsFallbackSecret(quote) {
+		return ""
+	}
+	category = strings.ToLower(strings.TrimSpace(category))
+	sum := sha256.Sum256([]byte("devcouncil:finding v1\x00" + path + "\x00" + category + "\x00" + quote))
+	return hex.EncodeToString(sum[:8])
+}
+
+var (
+	fingerprintRE   = regexp.MustCompile(`^[0-9a-f]{16}$`)
+	findingMarkerRE = regexp.MustCompile(`^<!-- devcouncil:finding v1 ([0-9a-f]{16}) -->$`)
+)
+
+// FindingMarker is the hidden line that carries a fingerprint in a posted
+// comment, or "" if fp is not a fingerprint.
+func FindingMarker(fp string) string {
+	if !fingerprintRE.MatchString(fp) {
+		return ""
+	}
+	return "<!-- devcouncil:finding v1 " + fp + " -->"
+}
+
+// ParseFindingMarkers returns the fingerprints on a comment's last lines, where
+// we put them. One elsewhere in the body is quoted text.
+func ParseFindingMarkers(body string) []string {
+	lines := strings.Split(strings.TrimSpace(body), "\n")
+	var fps []string
+	for _, line := range slices.Backward(lines) {
+		m := findingMarkerRE.FindStringSubmatch(strings.TrimSpace(line))
+		if m == nil {
+			break
+		}
+		fps = append(fps, m[1])
+	}
+	slices.Reverse(fps)
+	return fps
+}
+
+// ExistingReviewComment is an inline comment our bot has already posted.
+type ExistingReviewComment struct {
+	ID   int64
+	Path string
+	Line int // 0 when the line is no longer part of the diff
+	Body string
+}
+
+// ReviewCommentLister lists the inline comments our own bot has posted on a pull
+// request, and no one else's.
+type ReviewCommentLister interface {
+	ListPullRequestReviewComments(ctx context.Context, owner, repo string, prNumber int) ([]ExistingReviewComment, error)
+}
+
+// postedSeverityRE is the first line RenderInlineFinding gives a comment.
+var postedSeverityRE = regexp.MustCompile(`^\S+ \*\*([A-Za-z0-9 _,\-]+)\*\*$`)
+
+// postedSeverity reads the severity off a comment RenderInlineFinding made, or
+// returns "" if it shows none.
+func postedSeverity(body string) string {
+	first, _, _ := strings.Cut(strings.TrimSpace(body), "\n")
+	if m := postedSeverityRE.FindStringSubmatch(strings.TrimSpace(first)); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// SelectNewFindings drops the comments that are already on the pull request and
+// returns the rest with the number dropped. existing must hold only our bot's
+// comments. A comment is dropped only against an earlier one with the same
+// fingerprint whose line is still current and whose severity is at least as bad:
+// a fingerprint does not cover what is said, so a nit must not hide a blocker
+// about the same code. Each earlier comment accounts for one finding: the same
+// mistake made twice needs two comments.
+func SelectNewFindings(existing []ExistingReviewComment, comments []PullRequestReviewComment) ([]PullRequestReviewComment, int) {
+	fresh, repeated := splitRepeatedFindings(existing, comments)
+	return fresh, len(repeated)
+}
+
+func splitRepeatedFindings(existing []ExistingReviewComment, comments []PullRequestReviewComment) (fresh, repeated []PullRequestReviewComment) {
+	type openComment struct{ line, rank int }
+	posted := map[string][]openComment{} // by fingerprint
+	for _, e := range existing {
+		if e.Line <= 0 {
+			continue
+		}
+		for _, fp := range ParseFindingMarkers(e.Body) {
+			posted[fp] = append(posted[fp], openComment{e.Line, severityRank(postedSeverity(e.Body))})
+		}
+	}
+	isRepeat := make([]bool, len(comments))
+	// Same line first, so that of two copies the one left over is the new one.
+	for _, sameLine := range []bool{true, false} {
+		for i, c := range comments {
+			if isRepeat[i] || c.Fingerprint == "" {
+				continue
+			}
+			at := slices.IndexFunc(posted[c.Fingerprint], func(o openComment) bool {
+				return o.rank <= severityRank(c.Severity) && (!sameLine || o.line == c.Line)
+			})
+			if at < 0 {
+				continue
+			}
+			posted[c.Fingerprint] = slices.Delete(posted[c.Fingerprint], at, at+1)
+			isRepeat[i] = true
+		}
+	}
+	for i, c := range comments {
+		if isRepeat[i] {
+			repeated = append(repeated, c)
+		} else {
+			fresh = append(fresh, c)
+		}
+	}
+	return fresh, repeated
+}
+
+// listFindings renders heading and under it the findings that get no comment of
+// their own, worst first and at most MaxPullRequestReviewComments. The result is
+// not sanitized yet.
+func listFindings(ctx context.Context, heading string, findings []PullRequestReviewComment, scrubber *redact.Scrubber) (string, error) {
+	findings = slices.Clone(findings)
+	slices.SortStableFunc(findings, func(a, b PullRequestReviewComment) int {
+		return cmp.Compare(severityRank(a.Severity), severityRank(b.Severity))
+	})
+	var b strings.Builder
+	fmt.Fprintf(&b, "_%d finding(s) %s._\n\n", len(findings), heading)
+	for i, c := range findings {
+		if i == MaxPullRequestReviewComments {
+			fmt.Fprintf(&b, "- and %d more\n", len(findings)-i)
+			break
+		}
+		// Before the headline is cut, which could leave half a token.
+		text, err := CleanReviewMarkdown(c.Body, func(text string) (string, error) { return scrubber.Scrub(ctx, text) })
+		if err != nil {
+			return "", fmt.Errorf("scrub listed finding: %w", err)
+		}
+		at := ""
+		if c.Path != "" {
+			at = boundUTF8(strings.ReplaceAll(c.Path, "`", "'"), maxFindingPathBytes)
+			if c.Line > 0 {
+				at += fmt.Sprintf(":%d", c.Line)
+			}
+			at = " `" + at + "`"
+		}
+		fmt.Fprintf(&b, "- %s%s: %s\n", cmp.Or(reviewLabel(c.Severity), "finding"), at, findingHeadline(text))
+	}
+	return b.String() + "\n", nil
+}
+
+// findingHeadline is the start of the first line of text in a comment that
+// RenderInlineFinding made.
+func findingHeadline(body string) string {
+	if postedSeverity(body) != "" {
+		_, body, _ = strings.Cut(strings.TrimSpace(body), "\n")
+	}
+	for line := range strings.Lines(body) {
+		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "```") {
+			return boundUTF8(line, maxFindingHeadlineBytes)
+		}
+	}
+	return "(no text)"
+}
+
+// BoundPullRequestReview drops comments that cannot be posted, puts the worst
+// severities first and keeps MaxPullRequestReviewComments, noting in the body how
+// many were left out. It returns false if nothing is left to post.
+func BoundPullRequestReview(req PullRequestReviewRequest) (PullRequestReviewRequest, bool) {
+	if !gitrev.IsSHA40(req.CommitID) {
+		return PullRequestReviewRequest{}, false
+	}
+	comments := make([]PullRequestReviewComment, 0, len(req.Comments))
+	for _, c := range req.Comments {
+		c.Body = strings.TrimSpace(c.Body)
+		if gitrev.CheckRepoPath(c.Path) != nil || c.Line <= 0 || c.Body == "" {
+			continue
+		}
+		if c.Side = strings.TrimSpace(c.Side); c.Side == "" {
+			c.Side = "RIGHT"
+		}
+		comments = append(comments, c)
+	}
+	slices.SortStableFunc(comments, func(a, b PullRequestReviewComment) int {
+		return cmp.Compare(severityRank(a.Severity), severityRank(b.Severity))
+	})
+	if len(comments) > MaxPullRequestReviewComments {
+		comments = comments[:MaxPullRequestReviewComments]
+	}
+	omitted := len(req.Comments) - len(comments)
+
+	summary := strings.TrimSpace(req.Body)
+	if len(comments) == 0 && summary == "" && len(req.Unplaced) == 0 {
+		return PullRequestReviewRequest{}, false
+	}
+	if summary == "" {
+		summary = "Manvi automated pull request review."
+	}
+	if omitted > 0 {
+		// First, because an oversized body loses its end.
+		summary = fmt.Sprintf("_Note: %d additional review comment(s) were omitted due to limits or invalid paths._\n\n", omitted) + summary
+	}
+	return PullRequestReviewRequest{
+		CommitID: req.CommitID,
+		Event:    "COMMENT",
+		Body:     summary,
+		Comments: comments,
+		Unplaced: req.Unplaced,
+	}, true
+}
+
+// PreparePullRequestReview turns a parsed review into the one to post: without
+// findings already on the pull request, bounded, and scrubbed. Repeats go before
+// the cap, so they cannot use up the room of findings not posted yet. Repeats and
+// req.Unplaced are listed at the start of the body, because an oversized one
+// loses its end. What makes two findings the same is a guess, so a reader has to
+// be able to see one that was wrongly taken for a repeat.
+//
+// Earlier comments are listed only if some comment has a fingerprint. If the
+// listing fails everything is posted: a repeat beats a lost finding. A nil
+// lister does no lookup. The only error is a failed scrub, after which nothing
+// may be posted; false means there is nothing to post.
+func PreparePullRequestReview(ctx context.Context, lister ReviewCommentLister, owner, repo string, prNumber int, req PullRequestReviewRequest, scrubber *redact.Scrubber) (PullRequestReviewRequest, bool, error) {
+	var repeated []PullRequestReviewComment
+	hasFingerprint := slices.ContainsFunc(req.Comments, func(c PullRequestReviewComment) bool { return c.Fingerprint != "" })
+	if lister != nil && hasFingerprint {
+		listCtx, cancel := context.WithTimeout(ctx, reviewCommentListTimeout)
+		existing, err := lister.ListPullRequestReviewComments(listCtx, owner, repo, prNumber)
+		cancel()
+		if err == nil {
+			req.Comments, repeated = splitRepeatedFindings(existing, req.Comments)
+		}
+	}
+	bounded, ok := BoundPullRequestReview(req)
+	if !ok {
+		return PullRequestReviewRequest{}, false, nil
+	}
+	if len(repeated) > 0 {
+		list, err := listFindings(ctx, "already open on this pull request were not posted again", repeated, scrubber)
+		if err != nil {
+			return PullRequestReviewRequest{}, false, err
+		}
+		bounded.Body = list + bounded.Body
+	}
+	if len(bounded.Unplaced) > 0 {
+		// First of all: this text is posted nowhere else.
+		list, err := listFindings(ctx, "could not be placed on a changed line and are listed here instead", bounded.Unplaced, scrubber)
+		if err != nil {
+			return PullRequestReviewRequest{}, false, err
+		}
+		bounded.Body = list + bounded.Body
+	}
+	scrubbed, err := ScrubPullRequestReviewRequest(ctx, bounded, scrubber)
+	if err != nil {
+		return PullRequestReviewRequest{}, false, err
+	}
+	return scrubbed, len(scrubbed.Comments) > 0 || scrubbed.Body != "", nil
+}
+
+// AgentReviewSummary is what the gate report says about the agent review. Like
+// ProgressState it has no free text, only one enum and counts.
+type AgentReviewSummary struct {
+	Recommendation string // no_concerns_found, needs_review or changes_required
+	// ReviewersTotal is 0 if the review does not say who took part.
+	ReviewersFinished int
+	ReviewersTotal    int
+	NoReviewers       bool // the review says that no reviewer took part
+	Blockers          int
+	Majors            int
+	Minors            int
+	Nits              int
+	FindingsOverCap   int // findings left out because a reviewer had too many
+	ReviewersAtCap    int // reviewers that may have held findings back
+	FilesReviewed     int
+	FilesOmitted      int
+	Unanchored        int // findings that could not be placed on a changed line
+	Degraded          bool
+}
+
+const agentReviewHeading = "#### Agent review"
+
+// AgentReviewSection renders the "Agent review" part of the gate report. An
+// unknown recommendation is reported as missing, never as favourable.
+func AgentReviewSection(s AgentReviewSummary) string {
+	recommendation := "Not reported. Treat this as needing review."
+	switch s.Recommendation {
+	case "no_concerns_found":
+		recommendation = "No concerns found"
+	case "needs_review":
+		recommendation = "Needs review by a person"
+	case "changes_required":
+		recommendation = "Changes required"
+	}
+	count := func(n int) int { return max(n, 0) }
+
+	var b strings.Builder
+	b.WriteString(agentReviewHeading + "\n\n")
+	fmt.Fprintf(&b, "- **Recommendation:** %s\n", recommendation)
+	switch finished := min(count(s.ReviewersFinished), s.ReviewersTotal); {
+	case s.NoReviewers:
+		b.WriteString("- **Reviewers:** none read this change; it had only automatic checks or a first pass\n")
+	case s.ReviewersTotal > 0 && finished < s.ReviewersTotal:
+		fmt.Fprintf(&b, "- **Reviewers:** %d of %d finished, so this review is incomplete\n", finished, s.ReviewersTotal)
+	case s.ReviewersTotal > 0:
+		fmt.Fprintf(&b, "- **Reviewers:** %d of %d finished\n", finished, s.ReviewersTotal)
+	}
+	fmt.Fprintf(&b, "- **Findings:** %d blocker, %d major, %d minor, %d nit\n",
+		count(s.Blockers), count(s.Majors), count(s.Minors), count(s.Nits))
+	if s.FindingsOverCap > 0 || s.ReviewersAtCap > 0 {
+		fmt.Fprintf(&b, "- **Over the limit:** %d finding(s) were left out and %d reviewer(s) reached the limit, so findings may be missing\n",
+			count(s.FindingsOverCap), count(s.ReviewersAtCap))
+	}
+	fmt.Fprintf(&b, "- **Files:** %d reviewed, %d not reviewed or only in part\n", count(s.FilesReviewed), count(s.FilesOmitted))
+	if s.Unanchored > 0 {
+		fmt.Fprintf(&b, "- **Without a line:** %d finding(s) could not be placed on a changed line and have no inline comment\n", s.Unanchored)
+	}
+	if s.Degraded {
+		b.WriteString("- **Degraded:** the review ran with less than it asked for, so it may have missed something\n")
+	}
+	return b.String()
+}
+
+// InsertAgentReviewSection puts section right after the report's heading. Line 1
+// must be StickyMarker and stays so. Over MaxCommentBytes the end of the report
+// is cut, never the section.
+func InsertAgentReviewSection(reportMarkdown, section string) (string, error) {
+	rest, ok := strings.CutPrefix(reportMarkdown, StickyMarker+"\n")
+	if !ok {
+		return "", errors.New("report does not start with the sticky marker")
+	}
+	section = strings.TrimSpace(section)
+	if section == "" {
+		return reportMarkdown, nil
+	}
+	if strings.Contains(section, StickyMarker) || !utf8.ValidString(section) {
+		return "", errors.New("invalid agent review section")
+	}
+	head := StickyMarker + "\n"
+	if strings.HasPrefix(rest, "#") {
+		heading, after, _ := strings.Cut(rest, "\n")
+		head += heading + "\n"
+		rest = after
+	}
+	if len(head)+len(section) > MaxCommentBytes/2 {
+		return "", errors.New("agent review section is too long")
+	}
+	return enforceCommentCap(head + "\n" + section + "\n\n" + strings.TrimLeft(rest, "\n")), nil
+}

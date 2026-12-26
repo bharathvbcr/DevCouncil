@@ -3,8 +3,10 @@ package prgateapp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
@@ -66,6 +68,11 @@ type ServerConfig struct {
 	RateLimitPerMinute         int
 	Now                        func() time.Time
 	EnableInlineReviewComments bool
+	// ReviewDeadline is how long a dispatched Manvi review may take before its
+	// check is completed as a failure. Zero means DefaultReviewDeadline.
+	ReviewDeadline time.Duration
+	// Logger receives operational warnings. Defaults to slog.Default().
+	Logger *slog.Logger
 }
 
 type prGateJob struct {
@@ -89,6 +96,8 @@ type prGateJob struct {
 	// job looks up or stores: a tool replaced while the job runs must not file
 	// the old tool's result under the new version.
 	toolVersion string
+	// run lets a newer push stop this job. Nil for a merge group.
+	run *prRun
 }
 
 // Server serves GitHub App webhooks and runs PR Gate analyses asynchronously on
@@ -107,6 +116,17 @@ type Server struct {
 	inFlight sync.WaitGroup
 	baseCtx  context.Context
 	cancel   context.CancelFunc
+
+	runs          *prRegistry
+	dispatched    *DeliveryCache // reviews paid for, by reviewDispatchKey
+	reviewed      *DeliveryCache // checks that show a verified review, by reviewCheckKey
+	annotated     *DeliveryCache // results whose annotations were sent, by reviewResultKey
+	inlineReviews *inlineReviewMemory
+	reviews       *reviewWatch
+	stopWatchdog  chan struct{} // closed when Shutdown begins
+
+	reviewDeadline   time.Duration
+	progressInterval time.Duration // zero for the reporter's default; tests shorten it
 }
 
 // NewServer constructs a Server and starts its bounded worker pool.
@@ -176,12 +196,42 @@ func NewServer(cfg ServerConfig) *Server {
 		jobs:       make(chan prGateJob, queueCap),
 		baseCtx:    baseCtx,
 		cancel:     cancel,
+
+		runs:           newPRRegistry(),
+		dispatched:     NewDeliveryCache(DefaultDeliveryTTL, DefaultDeliveryMaxEntries),
+		reviewed:       NewDeliveryCache(DefaultDeliveryTTL, DefaultDeliveryMaxEntries),
+		annotated:      NewDeliveryCache(DefaultDeliveryTTL, DefaultDeliveryMaxEntries),
+		inlineReviews:  newInlineReviewMemory(),
+		reviews:        newReviewWatch(),
+		stopWatchdog:   make(chan struct{}),
+		reviewDeadline: cfg.ReviewDeadline,
+	}
+	if s.reviewDeadline <= 0 {
+		s.reviewDeadline = DefaultReviewDeadline
+	}
+	if cfg.ReviewDispatcher != nil {
+		s.wg.Add(1)
+		go s.reviewWatchdogLoop()
 	}
 	for i := 0; i < workers; i++ {
 		s.wg.Add(1)
 		go s.workerLoop()
 	}
 	return s
+}
+
+func (s *Server) logger() *slog.Logger {
+	if s.cfg.Logger != nil {
+		return s.cfg.Logger
+	}
+	return slog.Default()
+}
+
+func (s *Server) now() time.Time {
+	if s.cfg.Now != nil {
+		return s.cfg.Now()
+	}
+	return time.Now()
 }
 
 // WaitIdle blocks until all currently queued and running PR Gate jobs finish,
@@ -207,6 +257,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if !s.closed {
 		s.closed = true
 		close(s.jobs)
+		close(s.stopWatchdog)
 	}
 	s.mu.Unlock()
 
@@ -294,6 +345,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		crossRepository bool
 		prTitle         string
 		prBody          string
+		updatedAt       string
 		repository      RepositoryBody
 		installation    InstallationRef
 	)
@@ -320,6 +372,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		crossRepository = ev.IsCrossRepository()
 		prTitle = ev.PullRequest.Title
 		prBody = ev.PullRequest.Body
+		updatedAt = ev.PullRequest.UpdatedAt
 		repository = ev.Repository
 		installation = ev.Installation
 
@@ -389,7 +442,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Enqueue onto bounded worker pool and return 202 Accepted immediately (C1).
-	if !s.enqueue(prGateJob{
+	job := prGateJob{
 		deliveryID:      deliveryID,
 		eventType:       eventType,
 		baseRef:         baseRef,
@@ -404,7 +457,9 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		crossRepository: crossRepository,
 		prTitle:         prTitle,
 		prBody:          prBody,
-	}) {
+	}
+	job.run = newPRRun(s.baseCtx, job, updatedAt)
+	if !s.runs.admit(job.run, func() bool { return s.enqueue(job) }) {
 		s.deliveries.Remove(deliveryID)
 		w.Header().Set("Retry-After", "30")
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "worker_queue_full"})
@@ -437,6 +492,7 @@ func (s *Server) workerLoop() {
 	defer s.wg.Done()
 	for job := range s.jobs {
 		s.processJob(job)
+		s.runs.release(job.run)
 		s.inFlight.Done()
 	}
 }
@@ -467,34 +523,49 @@ func (s *Server) publishContext() (context.Context, context.CancelFunc) {
 // processJob runs one job. Only its final Check Runs outlive the job timeout;
 // inline reviews, the relay notification and review dispatch keep the job
 // context, so they are skipped once it has expired.
+//
+// A newer push to the pull request ends the job early. Its check is then
+// completed as cancelled, and nothing it found is cached, sent or published.
 func (s *Server) processJob(job prGateJob) {
 	job.toolVersion = s.currentToolVersion()
-	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
+	ctx, cancel := context.WithTimeout(job.run.context(s.baseCtx), s.jobTimeout)
 	defer cancel()
 
 	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, job.installation.ID, job.repoName)
+	if _, superseded := job.run.supersededBy(); superseded {
+		return // before it started, so there is no check to end
+	}
 	if err != nil {
+		s.logger().Warn("pull request job dropped: no installation token", "owner", job.owner, "repo", job.repoName, "delivery_id", job.deliveryID, "error", err)
 		// Transient GitHub auth failure: clear delivery ID so redelivery retries (C4).
 		s.deliveries.Remove(job.deliveryID)
 		return
 	}
 
 	// Post initial `in_progress` Check Run so GitHub displays live progress while
-	// analysis runs asynchronously (C1).
+	// analysis runs asynchronously (C1). Not under the job's context: stopping
+	// the job during this call could leave a check nobody knows to complete.
 	var checkRunID int64
-	if initialResp, initErr := s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, CheckRunRequest{
-		Name:    CheckRunName,
-		HeadSHA: job.headSHA,
-		Status:  "in_progress",
-		Output: CheckRunOutput{
-			Title:   "DevCouncil PR Gate: running verification",
-			Summary: "Static verification (secret scan, anti-stub rigor, DevMap blast qualification) is in progress.",
-		},
-	}); initErr == nil && initialResp != nil {
+	progressState := workingProgress(job.headSHA, gateProgressPlan...)
+	createCtx, createCancel := s.publishContext()
+	if initialResp, initErr := s.cfg.GitHub.CreateCheckRun(createCtx, installToken, job.owner, job.repoName,
+		buildInProgressPRGateCheckRun(progressState)); initErr == nil && initialResp != nil {
 		checkRunID = initialResp.ID
 	}
+	createCancel()
+	progress := s.startGateProgress(installToken, job, checkRunID, progressState)
+	defer progress.Close(context.Background())
 
+	superseded := false
 	publishPRGateFinal := func(req CheckRunRequest) {
+		progress.Close(context.Background()) // no progress write after the result
+		if newer, ok := job.run.supersededBy(); ok {
+			superseded = true
+			if checkRunID <= 0 {
+				return
+			}
+			req = buildSupersededCheckRun(CheckRunName, "DevCouncil PR Gate", job.headSHA, newer)
+		}
 		pubCtx, pubCancel := s.publishContext()
 		defer pubCancel()
 		var postErr error
@@ -503,7 +574,9 @@ func (s *Server) processJob(job prGateJob) {
 		} else {
 			_, postErr = s.cfg.GitHub.CreateCheckRun(pubCtx, installToken, job.owner, job.repoName, req)
 		}
-		if postErr != nil {
+		if errors.Is(postErr, errAnnotationsNotConfirmed) {
+			s.logger().Warn("pr-gate check completed, but its annotations may be missing", "owner", job.owner, "repo", job.repoName, "check_run_id", checkRunID, "error", postErr)
+		} else if postErr != nil {
 			// Clear delivery ID on upstream GitHub failure so redelivery can retry (C4).
 			s.deliveries.Remove(job.deliveryID)
 		}
@@ -583,7 +656,7 @@ func (s *Server) processJob(job prGateJob) {
 				Degraded:          dedupDegraded,
 			}
 			dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, dedupReport)
-			s.verdicts.UpdateDedup(commitKey, dedupReport, isDedupReportCacheable(dedupReport), siblingFP)
+			s.updateCachedDedup(job, commitKey, dedupReport, isDedupReportCacheable(dedupReport), siblingFP)
 		} else if dedupRunner, ok := s.cfg.Runner.(DedupOnlyRunner); ok {
 			cloneURL := strings.TrimSpace(job.repository.CloneURL)
 			if cloneURL == "" {
@@ -606,6 +679,7 @@ func (s *Server) processJob(job prGateJob) {
 				DedupDegraded:     dedupDegraded,
 				VerdictCache:      s.verdicts,
 				ToolVersion:       job.toolVersion,
+				OnStage:           progress.Stage,
 			}
 			freshDedup, dedupErr := dedupRunner.RunDedupOnly(ctx, runReq)
 			renderCtx, renderCancel := s.publishContext()
@@ -621,13 +695,13 @@ func (s *Server) processJob(job prGateJob) {
 			} else {
 				dedupReport = freshDedup
 				dedupReq = s.buildDedupCheckRun(renderCtx, job.headSHA, dedupReport)
-				s.verdicts.UpdateDedup(commitKey, dedupReport, isDedupReportCacheable(dedupReport), siblingFP)
+				s.updateCachedDedup(job, commitKey, dedupReport, isDedupReportCacheable(dedupReport), siblingFP)
 			}
 		} else {
 			dedupReport = buildFallbackDedupReport(job, siblings, inspectedCount, dedupDegraded)
 			dedupReport.TargetPatchID = cached.Dedup.TargetPatchID
 			dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, dedupReport)
-			s.verdicts.UpdateDedup(commitKey, dedupReport, isDedupReportCacheable(dedupReport), siblingFP)
+			s.updateCachedDedup(job, commitKey, dedupReport, isDedupReportCacheable(dedupReport), siblingFP)
 		}
 	} else if s.cfg.Runner == nil {
 		prGateReq = buildDegradedCheckRun(job.headSHA, "DevCouncil PR Gate runner is not configured")
@@ -655,6 +729,7 @@ func (s *Server) processJob(job prGateJob) {
 			DedupDegraded:     dedupDegraded,
 			VerdictCache:      s.verdicts,
 			ToolVersion:       job.toolVersion,
+			OnStage:           progress.Stage,
 		}
 
 		if suiteRunner, ok := s.cfg.Runner.(SuiteRunner); ok {
@@ -699,7 +774,7 @@ func (s *Server) processJob(job prGateJob) {
 						impactedFiles = suite.ImpactedFiles
 						touchedSymbols = suite.TouchedSymbols
 					}
-					s.verdicts.Put(commitKey, patchKey, CachedVerdict{
+					s.cacheVerdict(job, commitKey, patchKey, CachedVerdict{
 						PRGate:             suite.PRGate,
 						Verify:             suite.Verify,
 						Dedup:              suite.Dedup,
@@ -737,7 +812,7 @@ func (s *Server) processJob(job prGateJob) {
 			dedupReq = s.buildDedupCheckRun(renderCtx, job.headSHA, fallbackDedup)
 
 			if runErr == nil && !isPRGateReportDegraded(report) && isVerifyReportCacheable(derivedVerify) {
-				s.verdicts.Put(commitKey, VerdictPatchKey{}, CachedVerdict{
+				s.cacheVerdict(job, commitKey, VerdictPatchKey{}, CachedVerdict{
 					PRGate:             report,
 					Verify:             derivedVerify,
 					Dedup:              fallbackDedup,
@@ -772,6 +847,9 @@ func (s *Server) processJob(job prGateJob) {
 	attachReviewAndIntent(&prGateReq, annotated, intent)
 
 	publishPRGateFinal(prGateReq)
+	if superseded {
+		return
+	}
 	publishAuxiliaryCheckRun(verifyReq)
 	publishAuxiliaryCheckRun(dedupReq)
 
@@ -800,10 +878,55 @@ func (s *Server) processJob(job prGateJob) {
 	}
 }
 
+// cacheVerdict stores a verdict unless a newer push stopped the job, whose
+// runner may then have finished early.
+func (s *Server) cacheVerdict(job prGateJob, commitKey VerdictCommitKey, patchKey VerdictPatchKey, verdict CachedVerdict) {
+	if _, superseded := job.run.supersededBy(); !superseded {
+		s.verdicts.Put(commitKey, patchKey, verdict)
+	}
+}
+
+// updateCachedDedup is cacheVerdict for the dedup part of a cached verdict.
+func (s *Server) updateCachedDedup(job prGateJob, commitKey VerdictCommitKey, dedup DedupReport, valid bool, siblingFP string) {
+	if _, superseded := job.run.supersededBy(); !superseded {
+		s.verdicts.UpdateDedup(commitKey, dedup, valid, siblingFP)
+	}
+}
+
+// reviewDispatchKey identifies one paid review: this change, on this pull request.
+func reviewDispatchKey(installationID int64, owner, repo string, pullNumber int, baseSHA, headSHA string) string {
+	return fmt.Sprintf("%d:%s/%s#%d:%s..%s", installationID, strings.ToLower(owner), strings.ToLower(repo), pullNumber, baseSHA, headSHA)
+}
+
 func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken string, job prGateJob, privateEnt *EntitlementResult) {
 	reviewEnt := s.resolveReviewEntitlement(ctx, job, privateEnt)
 	if !reviewEnt.IsAuthorized() {
 		return
+	}
+
+	// One change is paid for once: reopening a pull request, or a redelivery,
+	// finds the review already running or done. Anything that keeps the review
+	// from producing a result clears the record, so it can be tried again.
+	dispatchKey := reviewDispatchKey(job.installation.ID, job.owner, job.repoName, job.pullNumber, job.baseSHA, job.headSHA)
+	if s.dispatched.SeenOrRecord(dispatchKey) {
+		return
+	}
+	dispatched := false
+	defer func() {
+		if !dispatched {
+			s.dispatched.Remove(dispatchKey)
+		}
+	}()
+	// skip tells an installation that pays for reviews why there is none. The
+	// job may have run out of time, so it posts under a context of its own.
+	skip := func(reason string, cause error) {
+		if _, superseded := job.run.supersededBy(); superseded {
+			return
+		}
+		s.logger().Warn("manvi review not started", "owner", job.owner, "repo", job.repoName, "pull_number", job.pullNumber, "reason", reason, "error", cause)
+		pubCtx, pubCancel := s.publishContext()
+		defer pubCancel()
+		_, _ = s.cfg.GitHub.CreateCheckRun(pubCtx, installToken, job.owner, job.repoName, buildSkippedManviReviewCheckRun(job.headSHA, reason))
 	}
 
 	cloneURL := strings.TrimSpace(job.repository.CloneURL)
@@ -839,6 +962,7 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 		})
 		if err != nil {
 			// Fail closed on slice build error: skip dispatch so zero LLM spend occurs.
+			skip("The change could not be mapped for the reviewers.", err)
 			return
 		}
 		devMapSlices = BuildReviewDispatchSlices(sliceArtifact)
@@ -862,22 +986,32 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 		if leaseErr != nil || strings.TrimSpace(leaseResp.LeaseToken) == "" {
 			// Fail closed: do not dispatch metered review without a valid
 			// checkout lease token when a repo-cache service is configured.
+			skip("A checkout for the reviewers could not be prepared.", leaseErr)
 			return
 		}
 		checkoutLeaseToken = strings.TrimSpace(leaseResp.LeaseToken)
 		checkoutLeaseExpiresAt = strings.TrimSpace(leaseResp.ExpiresAt)
 	}
 
-	reviewCheckResp, err := s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, buildInProgressManviReviewCheckRun(job.headSHA))
+	// Last look before spending money. A push whose event is late or lost has
+	// not stopped this job. If GitHub does not say, review anyway: the cost is
+	// one review of an old commit, not a current one left unreviewed.
+	if head, err := s.pullRequestHeadSHA(ctx, installToken, job.owner, job.repoName, job.pullNumber); err == nil && head != job.headSHA {
+		return
+	}
+	if _, superseded := job.run.supersededBy(); superseded {
+		return
+	}
+
+	// Its own context, as for the pr-gate check.
+	createCtx, createCancel := s.publishContext()
+	reviewCheckResp, err := s.cfg.GitHub.CreateCheckRun(createCtx, installToken, job.owner, job.repoName, buildInProgressManviReviewCheckRun(job.headSHA))
+	createCancel()
 	if err != nil || reviewCheckResp == nil {
 		// Fail closed: do not dispatch metered review if Check Run creation fails.
 		return
 	}
 
-	nowFn := s.cfg.Now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
 	dispatchReq := ReviewDispatchRequest{
 		Schema:                 ReviewDispatchSchema,
 		JobID:                  job.deliveryID,
@@ -898,19 +1032,46 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 		BudgetEnvelope:         reviewEnt.BudgetEnvelope,
 		EgressConsent:          reviewEnt.EgressConsent,
 		CallbackURL:            strings.TrimSpace(s.cfg.ReviewCallbackURL),
-		DispatchedAt:           nowFn().UTC().Format(time.RFC3339),
+		DispatchedAt:           s.now().UTC().Format(time.RFC3339),
 	}
+
+	// Before sending, because the result can arrive before DispatchReview returns.
+	pending := &pendingReview{
+		installationID: job.installation.ID,
+		owner:          job.owner,
+		repo:           job.repoName,
+		headSHA:        job.headSHA,
+		checkRunID:     reviewCheckResp.ID,
+		dispatchKey:    dispatchKey,
+		due:            s.now().Add(s.reviewDeadline),
+	}
+	s.reviews.add(pending)
 
 	dispatchCtx, dispatchCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer dispatchCancel()
 	if err := s.cfg.ReviewDispatcher.DispatchReview(dispatchCtx, dispatchReq); err != nil {
 		// Fail closed: update Check Run so it does not remain stuck in_progress.
 		// The dispatch may have failed because the job timed out during it.
+		pending.mu.Lock()
+		defer pending.mu.Unlock()
+		if pending.done {
+			dispatched = true // the relay had it after all, and it is finished
+			return
+		}
 		pubCtx, pubCancel := s.publishContext()
 		defer pubCancel()
-		_, _ = s.cfg.GitHub.UpdateCheckRun(pubCtx, installToken, job.owner, job.repoName, reviewCheckResp.ID,
-			buildFailedManviReviewCheckRun(job.headSHA, "failed to dispatch metered review to gitpulse-relay"))
+		checkReq := buildFailedManviReviewCheckRun(s.newReviewCleaner(pubCtx), job.headSHA, "failed to dispatch metered review to gitpulse-relay")
+		if newer, ok := job.run.supersededBy(); ok {
+			checkReq = buildSupersededCheckRun(ManviReviewCheckRunName, "DevCouncil Manvi Review", job.headSHA, newer)
+		}
+		if _, err := s.cfg.GitHub.UpdateCheckRun(pubCtx, installToken, job.owner, job.repoName, reviewCheckResp.ID, checkReq); err != nil {
+			return // still watched, so the watchdog completes it
+		}
+		pending.done = true
+		s.reviews.remove(pending)
+		return
 	}
+	dispatched = true
 }
 
 func (s *Server) resolveReviewEntitlement(ctx context.Context, job prGateJob, privateEnt *EntitlementResult) *ReviewEntitlement {
@@ -1461,16 +1622,16 @@ func appendReviewCommentAnnotations(req *CheckRunRequest, comments []PRReviewCom
 		}
 		level := "warning"
 		switch strings.ToLower(strings.TrimSpace(c.Severity)) {
-		case "error", "failure", "high", "critical":
+		case "error", "failure", "high", "critical", "blocker":
 			level = "failure"
-		case "notice", "info", "low":
+		case "notice", "info", "low", "nit":
 			level = "notice"
 		}
 		title := "manvi/review"
 		if sev := sanitizeCode(c.Severity); sev != "" && sev != "unknown" {
 			title = "manvi/" + sev
 		}
-		msg := sanitizeAnnotationText(c.Body)
+		msg := boundedLine(c.Body, 5*maxReviewAnnotationBytes)
 		if msg == "" {
 			msg = "Manvi PR review comment"
 		}
@@ -1538,10 +1699,13 @@ func buildPullRequestReviewRequest(headSHA, summary string, comments []PRReviewC
 	}, true
 }
 
-func sanitizeAnnotationText(raw string) string {
+func sanitizeAnnotationText(raw string) string { return boundedLine(raw, 240) }
+
+// boundedLine replaces control characters and cuts raw after about limit bytes.
+func boundedLine(raw string, limit int) string {
 	var b strings.Builder
 	for _, r := range raw {
-		if b.Len() >= 240 {
+		if b.Len() >= limit {
 			break
 		}
 		if r < 0x20 || r == 0x7f {

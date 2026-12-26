@@ -88,6 +88,20 @@ type Options struct {
 	// callers can attach optional standalone inputs (such as --merge-tree and
 	// --merge-queue results).
 	ExtraEval func(ctx context.Context, git *proc.GitSession, mergeBaseSHA, headSHA string, rangeGitErr error, in *prgate.EvalInput)
+
+	// OnStage, when non-nil, is told which stage is about to run: rigor (not
+	// with PrecomputedRange), map, then evaluate. It is for progress display
+	// only: it runs on the pipeline's goroutine, so it must return at once, and
+	// a panic in it is discarded.
+	OnStage func(prgate.ProgressStage)
+}
+
+func (o Options) enterStage(stage prgate.ProgressStage) {
+	if o.OnStage == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	o.OnStage(stage)
 }
 
 // Result holds the single-pass verification range result and final evaluated
@@ -217,6 +231,7 @@ func Run(ctx context.Context, opts Options) Result {
 			rangeGitErr = errors.New(detail)
 		}
 	} else {
+		opts.enterStage(prgate.StageRigor)
 		if mbErr != nil {
 			rangeGitErr = fmt.Errorf("merge-base(%s, %s): %w", opts.BaseSHA, headSHA, mbErr)
 		} else {
@@ -254,6 +269,8 @@ func Run(ctx context.Context, opts Options) Result {
 			rangeRes.RigorErrorDetail = dcverifyErr.Error()
 		}
 	}
+
+	opts.enterStage(prgate.StageMap)
 
 	// Run DevMap build (if requested) + blast + breaking-check + diff-check +
 	// diagnostics + preview + shape-check on mergeBase..headSHA.
@@ -395,6 +412,8 @@ func Run(ctx context.Context, opts Options) Result {
 			}
 		}
 	}
+
+	opts.enterStage(prgate.StageEvaluate)
 
 	var collisions *prgate.CollisionCheckResult
 	if opts.CheckCollisions {

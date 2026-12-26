@@ -53,6 +53,7 @@ type appConfig struct {
 	reviewCallbackURL          string
 	reviewSignersFile          string
 	reviewSliceBudget          int
+	reviewDeadline             time.Duration
 	devcouncilBin              string
 	devmapBin                  string
 	dcverifyBin                string
@@ -251,6 +252,7 @@ func buildServerAndCacheFromEnv(cfg appConfig) (*prgateapp.Server, *prgateapp.Re
 		ReviewCallbackURL:          strings.TrimSpace(cfg.reviewCallbackURL),
 		ReviewSigners:              reviewSigners,
 		ReviewSliceBudget:          cfg.reviewSliceBudget,
+		ReviewDeadline:             cfg.reviewDeadline,
 		Scrubber:                   scrubber,
 		Verdicts:                   verdictCache,
 		WorkerCount:                cfg.workers,
@@ -275,6 +277,7 @@ func run(args []string) int {
 	fs.StringVar(&cfg.reviewCallbackURL, "review-callback-url", os.Getenv("DEVCOUNCIL_REVIEW_CALLBACK_URL"), "Optional callback URL for gitpulse-relay review completions")
 	fs.StringVar(&cfg.reviewSignersFile, "review-signers-file", os.Getenv("DEVCOUNCIL_REVIEW_SIGNERS_FILE"), "Path to JSON file of trusted Ed25519 public keys for verifying dc.ReviewRecord attestations")
 	fs.IntVar(&cfg.reviewSliceBudget, "review-slice-budget", envIntOr("DEVCOUNCIL_REVIEW_SLICE_BUDGET", prgateapp.DefaultReviewSliceBudget), "Token budget for InternalReviewSlice built via devmap slice-pr")
+	fs.DurationVar(&cfg.reviewDeadline, "review-deadline", envDurationOr("DEVCOUNCIL_REVIEW_DEADLINE", prgateapp.DefaultReviewDeadline), "How long a dispatched Manvi review may take before its check is completed as a failure; must exceed the worker's own timeout plus time in the relay's queue")
 	fs.StringVar(&cfg.devcouncilBin, "devcouncil-bin", os.Getenv("DEVCOUNCIL_BIN"), "Deprecated (ignored): PR gate now executes in-process")
 	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("DEVMAP_BIN"), "Absolute path to pinned devmap binary, or a bare name on PATH")
 	fs.StringVar(&cfg.dcverifyBin, "dcverify-bin", os.Getenv("DCVERIFY_BIN"), "Absolute path to pinned dcverify binary, or a bare name on PATH")

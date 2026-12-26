@@ -63,6 +63,15 @@ type RunRequest struct {
 	DedupDegraded     []string
 	VerdictCache      *VerdictCache
 	ToolVersion       string
+	// OnStage, if set, is told which stage the run is starting. It must not
+	// block, and it cannot change the result.
+	OnStage func(prgate.ProgressStage)
+}
+
+func (r RunRequest) enterStage(stage prgate.ProgressStage) {
+	if r.OnStage != nil {
+		r.OnStage(stage)
+	}
 }
 
 // PRReviewComment mirrors Manvi's structured serve.PRInlineComment for
@@ -727,6 +736,7 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 	}
 
 	// Stage 1: Local pre-CI PR deduplication & 3-way merge-tree collision check.
+	req.enterStage(prgate.StageDuplicates)
 	inspectedCount := req.InspectedSiblings
 	if inspectedCount < len(req.Siblings) {
 		inspectedCount = len(req.Siblings)
@@ -828,6 +838,7 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		Env:              childEnv,
 		AccessProvenance: true,
 		CheckCollisions:  true,
+		OnStage:          req.OnStage,
 	})
 	if seeded {
 		r.warnIfSeededColdBuild(req, pipeRes.BuildReport)
@@ -1047,6 +1058,7 @@ func (r *CLIRunner) RunDedupOnly(ctx context.Context, req RunRequest) (DedupRepo
 		return DedupReport{}, err
 	}
 
+	req.enterStage(prgate.StageDuplicates)
 	inspectedCount := req.InspectedSiblings
 	if inspectedCount < len(req.Siblings) {
 		inspectedCount = len(req.Siblings)
@@ -1869,8 +1881,23 @@ func (r *CLIRunner) RunReviewSlice(ctx context.Context, req RunRequest, opts dev
 		}
 	}
 	if needBuild {
-		if _, err := client.Build(runCtx, timeout); err != nil {
+		// Start from the base commit's index, as RunSuite does. Only ahead of a
+		// build: the restored index alone would answer for the base, not the head.
+		seeded := r.SnapshotCache != nil && r.seedCheckoutFromBaseSnapshot(runCtx, checkout, req, checkout.repoDir)
+		report, err := client.Build(runCtx, timeout)
+		if err != nil && seeded && runCtx.Err() == nil {
+			// DevMap can refuse a restored index, for example while the checkout
+			// it was made in still exists. That must not cost the review.
+			seeded = false
+			if err = os.RemoveAll(filepath.Dir(devmap.StorePath(checkout.repoDir))); err == nil {
+				report, err = client.Build(runCtx, timeout)
+			}
+		}
+		if err != nil {
 			return InternalReviewSlice{}, fmt.Errorf("build devmap index for review slice: %w", err)
+		}
+		if seeded {
+			r.warnIfSeededColdBuild(req, report)
 		}
 	}
 
