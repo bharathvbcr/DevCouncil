@@ -655,7 +655,10 @@ impl<'a> StoreQueryEngine<'a> {
                     );
                     let recovery = if state.is_ready() {
                         None
-                    } else if health.search_index_damage.is_some() || health.extraction_obsolete {
+                    } else if default_rec.is_none()
+                        || health.search_index_damage.is_some()
+                        || health.extraction_obsolete
+                    {
                         default_rec
                     } else {
                         Some(self.index_recovery_action())
@@ -4110,6 +4113,17 @@ path, or `file::symbol` for both `from` and `to`"
                     targets.join(", ")
                 ),
             };
+        }
+        // Nothing matched: the same next step `impact` gives for a miss, so a
+        // typo comes back with the names it was closest to.
+        if walk.unresolved_seeds && !walk.every_start_is_blind {
+            let label = walk.unmatched.first().or(targets.first());
+            if let Some(label) = label {
+                let suggestions =
+                    crate::recovery::suggest_symbols_from_edges(&index, label, &self.cancel)?;
+                let (_, hint) = crate::recovery::symbol_miss_hint(label, suggestions, None);
+                response.recovery = Some(hint);
+            }
         }
         // A test list derived from a walk that stopped early is a lower bound,
         // and the counters above cannot say so — they describe the budget.

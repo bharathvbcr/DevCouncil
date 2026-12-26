@@ -178,7 +178,7 @@ func TestNewerPushCancelsTheRunningJob(t *testing.T) {
 		t.Errorf("unexpected check %+v", got)
 	}
 	key := func(head string) VerdictCommitKey {
-		return VerdictCommitKey{InstallationID: 777, Owner: "acme", Repo: "widget", BaseSHA: testBaseSHA, HeadSHA: head, ToolVersion: srv.toolVersion}
+		return VerdictCommitKey{InstallationID: 777, Owner: "acme", Repo: "widget", BaseSHA: testBaseSHA, HeadSHA: head, ToolVersion: srv.currentToolVersion()}
 	}
 	if _, hit := srv.verdicts.GetByCommit(key(shaA)); hit {
 		t.Error("the stopped job cached a verdict")

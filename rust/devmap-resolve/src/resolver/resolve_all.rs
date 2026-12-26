@@ -273,7 +273,12 @@ use super::*;
 /// 48: a Java static import with a comment in it binds in every file, and the
 /// language-server answers saved before extraction v156 name receivers as that
 /// version no longer writes them. Their folder was not keyed by it until now.
-pub const RESOLUTION_REUSE_EPOCH: &str = "48";
+///
+/// 49: a Go package that names several workspace binaries gets a low-confidence
+/// `WiredTo` edge to each, two names for one binary count once, and a C# or PHP
+/// `new T()` binds the type its namespace names in stored extractions too, so
+/// stored seam edges and C# and PHP edges are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "49";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

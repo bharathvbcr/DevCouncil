@@ -522,12 +522,17 @@ async fn defect_a_directory_at_the_db_path_is_reported_as_an_unbuilt_index() {
 /// `candidate_roots` / `ambiguous`) because one process is shared across
 /// workspace tabs. The Unix socket is a single-store daemon and has no
 /// equivalent envelope; those keys are stripped before the payloads are
-/// compared so a genuine answer drift cannot hide behind them.
+/// compared so a genuine answer drift cannot hide behind them. The server sends
+/// full answers, as it does to a program: the default shape is cut for a model
+/// after the dispatch both transports share (`mcp_answer_shape`).
 #[tokio::test]
 async fn the_two_transports_answer_the_same_question_identically() {
     let raw = corpus_store();
-    let slot =
-        Arc::new(StoreSlot::ready("in-memory", Arc::clone(&raw)).with_tool_set(ToolSet::All));
+    let slot = Arc::new(
+        StoreSlot::ready("in-memory", Arc::clone(&raw))
+            .with_tool_set(ToolSet::All)
+            .with_full_answers(true),
+    );
 
     let cases: Vec<(&str, Value, Value)> = vec![
         ("devmap_status", json!({}), json!({"cmd": "status"})),

@@ -416,7 +416,9 @@ func Run(ctx context.Context, opts Options) Result {
 	opts.enterStage(prgate.StageEvaluate)
 
 	var collisions *prgate.CollisionCheckResult
-	if opts.CheckCollisions && runCtx.Err() == nil {
+	if opts.CheckCollisions {
+		// Called even after the deadline: the check then answers incomplete,
+		// where a nil result would read as not configured.
 		res := prgate.CheckRemoteClaimCollisions(runCtx, git, blast, headSHA, opts.BaseSHA)
 		collisions = &res
 	}

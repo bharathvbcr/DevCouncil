@@ -1677,20 +1677,10 @@ impl Resolver {
     }
 }
 
-/// The package a Go file declares: the extracted `package` clause, or the
-/// clause read from the retained source when the extraction predates it.
+/// The package a Go file declares: its extracted `package` clause, and `None`
+/// when the extractor read none.
 pub fn go_package_name_of(ext: &Extraction) -> Option<String> {
-    if let Some(pkg) = ext.go_package.as_deref().filter(|pkg| !pkg.is_empty()) {
-        return Some(pkg.to_string());
-    }
-    ext.source_code.as_deref().and_then(|source| {
-        source.lines().find_map(|line| {
-            line.trim()
-                .strip_prefix("package ")
-                .map(|pkg| pkg.trim_matches(';').trim().to_string())
-                .filter(|pkg| !pkg.is_empty())
-        })
-    })
+    ext.go_package.clone().filter(|pkg| !pkg.is_empty())
 }
 
 /// Whether `bindings` imports the member a symbol names (`Type.member` or a

@@ -72,11 +72,11 @@ export function interpret(result) {
 }
 
 /**
- * Workspace members as `{ dir, name }`, read from rust/Cargo.toml's `members`
- * and each member's own manifest.
+ * Workspace members as `{ dir, name, manifest }`, read from rust/Cargo.toml's
+ * `members` and each member's own manifest text.
  *
  * @param {string} rustDir
- * @returns {{ dir: string, name: string }[]}
+ * @returns {{ dir: string, name: string, manifest: string }[]}
  */
 export function workspaceMembers(rustDir) {
   const root = readFileSync(path.join(rustDir, "Cargo.toml"), "utf8");
@@ -86,8 +86,104 @@ export function workspaceMembers(rustDir) {
     const manifest = readFileSync(path.join(rustDir, dir, "Cargo.toml"), "utf8");
     const name = /^name\s*=\s*"([^"]+)"/m.exec(manifest)?.[1];
     if (!name) throw new Error(`no package name in ${dir}/Cargo.toml`);
-    return { dir, name };
+    return { dir, name, manifest };
   });
+}
+
+/**
+ * The `[features]` table of a manifest: feature name to the entries it turns on.
+ *
+ * @param {string} manifest
+ * @returns {Map<string, string[]>}
+ */
+export function cargoFeatures(manifest) {
+  const features = new Map();
+  const lines = manifest.split(/\r?\n/).map((line) => line.replace(/^\s*#.*$|\s#.*$/, ""));
+  const start = lines.findIndex((line) => /^\s*\[features\]\s*$/.test(line));
+  if (start < 0) return features;
+  const next = lines.findIndex((line, i) => i > start && /^\s*\[/.test(line));
+  const table = lines.slice(start + 1, next < 0 ? undefined : next).join("\n");
+  for (const m of table.matchAll(/^\s*"?([A-Za-z0-9_-]+)"?\s*=\s*\[([^\]]*)\]/gm)) {
+    features.set(m[1], [...m[2].matchAll(/"([^"]+)"/g)].map((entry) => entry[1]));
+  }
+  return features;
+}
+
+/**
+ * Features that compile.yml does not build and need not, each with the reason.
+ * One that gains no entry here has to be named in compile.yml as `crate+feature`.
+ */
+const FEATURES_BUILT_ELSEWHERE = new Map([
+  // Both shapes are compiled on every pull request that touches Rust: a crate's
+  // own dev-dependencies turn the feature on for --all-targets, and every
+  // `cargo build -p devmap-cli --bin devmap` builds the library with it off.
+  ["dc-proc+test-hooks", "on through dev-dependencies, off in the devmap binary build"],
+  ["devmap-store+test-hooks", "on through dev-dependencies, off in the devmap binary build"],
+]);
+
+/**
+ * The words of every `CRATE_CONFIGS:` env block that a `cargo check
+ * --no-default-features --all-targets` loop in the same workflow reads. A list
+ * that no such loop reads counts for nothing.
+ *
+ * @param {string} yaml
+ * @returns {Set<string>}
+ */
+export function featureOffConfigs(yaml) {
+  const code = yaml.split(/\r?\n/).filter((line) => !/^\s*#/.test(line));
+  const text = code.join("\n");
+  const checked =
+    /^\s*for \w+ in \$CRATE_CONFIGS;\s*do\b/m.test(text) &&
+    code.some((line) => /\bcargo check\b/.test(line) && /\s--no-default-features\b/.test(line) && /\s--all-targets\b/.test(line));
+  const configs = new Set();
+  if (!checked) return configs;
+  for (let i = 0; i < code.length; i++) {
+    const key = /^(\s*)CRATE_CONFIGS\s*:\s*(.*)$/.exec(code[i]);
+    if (!key) continue;
+    const words = [key[2].replace(/^[>|][+-]?$/, "")];
+    while (i + 1 < code.length && code[i + 1].search(/\S/) > key[1].length) words.push(code[++i]);
+    for (const word of words.join(" ").split(/\s+/)) if (word) configs.add(word);
+  }
+  return configs;
+}
+
+/**
+ * Crates and features that the feature-off jobs leave out. compile.yml checks
+ * every workspace member with its default features off, plus every feature that
+ * default does not turn on; rust.yml also tests the members whose default
+ * features are not empty, the ones that have a second shape to test. A crate
+ * added to the workspace is a failure here until both lists name it.
+ *
+ * @param {{ name: string, manifest: string }[]} members
+ * @param {{ compile: string, rust: string }} workflows
+ * @returns {string[]}
+ */
+export function featureOffGaps(members, workflows) {
+  const compile = featureOffConfigs(workflows.compile);
+  const rust = featureOffConfigs(workflows.rust);
+  const gaps = [];
+  for (const { name, manifest } of members) {
+    const features = cargoFeatures(manifest);
+    const defaults = features.get("default") ?? [];
+    if (!compile.has(name)) gaps.push(`compile.yml never compiles workspace member ${name} with --no-default-features; add it to CRATE_CONFIGS`);
+    if (defaults.length > 0 && !rust.has(name)) {
+      gaps.push(`rust.yml never tests ${name}, which has default features, with them off; add it to feature-off's CRATE_CONFIGS`);
+    }
+    const on = new Set(["default"]);
+    for (const queue = [...defaults]; queue.length > 0; ) {
+      const feature = /** @type {string} */ (queue.pop());
+      if (on.has(feature)) continue;
+      on.add(feature);
+      queue.push(...(features.get(feature) ?? []));
+    }
+    for (const feature of features.keys()) {
+      const config = `${name}+${feature}`;
+      if (!on.has(feature) && !compile.has(config) && !FEATURES_BUILT_ELSEWHERE.has(config)) {
+        gaps.push(`no pull request job compiles ${name} with its ${feature} feature; add ${config} to CRATE_CONFIGS in compile.yml`);
+      }
+    }
+  }
+  return gaps;
 }
 
 /** @param {string} glob @returns {RegExp} */
@@ -998,7 +1094,7 @@ function realizedPermissions(block) {
 
 /**
  * @param {string} yaml
- * @returns {{ id: string, condition: string, permissions: { found: boolean, writeAll: boolean, readAll: boolean, contents: string | null, idToken: string | null } }[]}
+ * @returns {{ id: string, body: string, condition: string, permissions: { found: boolean, writeAll: boolean, readAll: boolean, contents: string | null, idToken: string | null } }[]}
  */
 function jobsOf(yaml) {
   const start = yaml.search(/^jobs\s*:/m);
@@ -1044,7 +1140,7 @@ function jobsOf(yaml) {
       }
       break;
     }
-    return { id: job.id, condition, permissions: permissionsAt(body, 4) };
+    return { id: job.id, body, condition, permissions: permissionsAt(body, 4) };
   });
 }
 
@@ -1209,6 +1305,121 @@ export function supplyChainFailures(files) {
   return failures;
 }
 
+/** Words that can stand before a command without being one. */
+const SHELL_PREFIXES = new Set(["if", "elif", "then", "else", "do", "while", "until", "!", "time", "command", "exec"]);
+
+/**
+ * Whether one shell command makes something public that a later step cannot take
+ * back. `dist host --steps=create` and `--dry-run` publish nothing.
+ *
+ * @param {string[]} words
+ */
+function publishes(words) {
+  let at = 0;
+  while (at < words.length && (SHELL_PREFIXES.has(words[at]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[at]))) at++;
+  const [tool, ...args] = words.slice(at);
+  if (!tool || args.includes("--dry-run")) return false;
+  const plain = args.filter((arg) => !/^[-+]/.test(arg));
+  switch (tool.split("/").pop()) {
+    case "npm":
+      return plain[0] !== "run" && plain.includes("publish");
+    case "cargo":
+      return plain[0] === "publish";
+    case "gh":
+      return plain[0] === "release" && plain[1] === "create";
+    case "dist":
+      return plain[0] === "host" && /(?:^|\s)--steps[=\s](?:\S*,)?release\b/.test(args.join(" "));
+    default:
+      return false;
+  }
+}
+
+/**
+ * What one line says about an empty secret held in the variables `names`:
+ * "empty" when it opens the branch taken for an empty one, "set" when it opens
+ * the branch taken for a present one, "exit" when the line itself exits on an
+ * empty one, null when it does not test one. `HAS_X: ${{ secrets.X != '' }}`
+ * holds true or false, so a comparison with either counts.
+ *
+ * @param {string} line
+ * @param {string[]} names
+ * @returns {"empty" | "set" | "exit" | null}
+ */
+function secretTest(line, names) {
+  for (const name of names) {
+    const value = `"?\\$(?:${name}\\b|\\{${name}(?::-)?\\})"?`;
+    if (new RegExp(`\\$\\{${name}:?\\?`).test(line)) return "exit";
+    const empty = new RegExp(`-z\\s+${value}|${value}\\s*==?\\s*(?:""|''|["']?false\\b)|${value}\\s*!=\\s*["']?true\\b`).test(line);
+    const set = new RegExp(`-n\\s+${value}|${value}\\s*!=\\s*(?:""|''|["']?false\\b)|${value}\\s*==?\\s*["']?true\\b`).test(line);
+    if (!empty && !set) continue;
+    const exits = (/** @type {string} */ op) => line.split(op).slice(1).some((rest) => /\bexit\s+[1-9]/.test(rest));
+    if (exits(empty ? "&&" : "||")) return "exit";
+    return empty ? "empty" : "set";
+  }
+  return null;
+}
+
+/**
+ * Jobs, as `file: job`, in which a run step fails on an empty secret after an
+ * earlier command in the same job has published. The failure then leaves a
+ * release that is public and incomplete, and a retry finds the version taken
+ * (#673: the signing key was checked after `dist host --steps=release`). The
+ * check belongs before the publish. A step that skips on an empty secret
+ * (exit 0) is fine, and so is any other failure after publishing: only a secret
+ * can be known to be missing beforehand. GITHUB_TOKEN is always set.
+ *
+ * It reads one job at a time and only the workflow's own shell, so it cannot see
+ * a guard inside a called script or a publish in another workflow.
+ *
+ * @param {Record<string, string>} workflows
+ * @returns {string[]}
+ */
+export function secretGuardsAfterPublish(workflows) {
+  const bad = [];
+  for (const [file, yaml] of Object.entries(workflows)) {
+    const names = [
+      ...new Set(
+        [...yaml.matchAll(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*["']?\$\{\{.*\bsecrets\.(\w+)/gm)]
+          .filter((m) => m[2] !== "GITHUB_TOKEN")
+          .map((m) => m[1]),
+      ),
+    ];
+    if (names.length === 0) continue;
+    for (const job of jobsOf(yaml)) {
+      let published = "";
+      let guarded = false;
+      for (const body of runBodies(job.body)) {
+        // One entry per open `if`: which secret state its current branch is for.
+        /** @type {("empty" | "set" | null)[]} */
+        const branches = [];
+        for (const line of body.replace(/\\\r?\n/g, " ").split(/\r?\n/)) {
+          if (/^\s*#/.test(line)) continue;
+          const test = secretTest(line, names);
+          let exits = test === "exit";
+          for (const words of shellCommands(line)) {
+            const publish = publishes(words);
+            if (publish) published ||= words.join(" ");
+            if (words[0] === "if") branches.push(test === "exit" ? null : test);
+            else if (words[0] === "elif" && branches.length > 0) branches[branches.length - 1] = test === "exit" ? null : test;
+            else if (words[0] === "else" && branches.length > 0) {
+              const was = branches[branches.length - 1];
+              branches[branches.length - 1] = was === "empty" ? "set" : was === "set" ? "empty" : null;
+            }
+            const command = words.filter((word) => !SHELL_PREFIXES.has(word));
+            if (command[0] === "exit" && /^[1-9]/.test(command[1] ?? "") && branches.includes("empty")) exits = true;
+            if (words[0] === "fi") branches.pop();
+          }
+          if (exits && published && !guarded) {
+            bad.push(`${file}: job ${job.id} fails on an empty secret after it has already run \`${published}\`; check the secret before publishing`);
+            guarded = true;
+          }
+        }
+      }
+    }
+  }
+  return bad;
+}
+
 /**
  * Structural checks that need no actionlint. Returns the failures.
  * @param {string} repoRoot
@@ -1245,17 +1456,19 @@ export function structuralFailures(repoRoot) {
   }
   // Every workflow but release.yml and npm-publish.yml is Rust CI; the scope
   // check reads all of them, because any workflow may be the one that tests a crate.
-  const out = membersOutOfScope(workspaceMembers(path.join(repoRoot, "rust")), workflows);
+  const members = workspaceMembers(path.join(repoRoot, "rust"));
+  const out = membersOutOfScope(members, workflows);
   for (const m of out) {
     failures.push(
       `workspace member ${m.name} is not both triggered and tested by any workflow ` +
         "(add its path to a workflow's paths filter and name it in a cargo test command)",
     );
   }
+  failures.push(...featureOffGaps(members, { compile: workflows["compile.yml"] ?? "", rust: workflows["rust.yml"] ?? "" }));
   // A cargo build, test, check, or clippy that omits --locked rewrites
   // Cargo.lock on the runner and can still exit 0. fmt, run, and mutants
   // are a different contract; ignored-tests.yml already passes the flag.
-  for (const name of ["rust.yml", "analysis-plane.yml"]) {
+  for (const name of ["rust.yml", "analysis-plane.yml", "compile.yml"]) {
     const yaml = workflows[name];
     if (typeof yaml !== "string") {
       failures.push(`missing workflow ${name}; cargo --locked was not checked`);
@@ -1277,6 +1490,7 @@ export function structuralFailures(repoRoot) {
   } else {
     failures.push(...cargoStepsMissingLocked(readFileSync(verifyPath, "utf8"), "rust/verify.sh"));
   }
+  failures.push(...secretGuardsAfterPublish(workflows));
   failures.push(...supplyChainFailures({ ...workflows, ...readCompositeActions(repoRoot) }));
   return failures;
 }

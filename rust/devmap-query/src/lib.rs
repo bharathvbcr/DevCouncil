@@ -23,6 +23,7 @@ pub mod code_graph;
 pub use crate::engine::{context_pack, BLAST_LAYER_NODE_SAMPLE};
 pub mod contract;
 pub mod cypher;
+pub mod definition_lines;
 pub mod delta;
 pub mod diff_check;
 pub mod diff_fingerprint;

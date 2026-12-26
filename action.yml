@@ -72,7 +72,7 @@ inputs:
     required: false
     default: "false"
   siblings:
-    description: "Optional newline- or comma-separated sibling commit SHAs or git refs for merge-tree and merge-queue checks"
+    description: "Optional newline- or comma-separated sibling commit SHAs or git refs for merge-tree and merge-queue checks. An unresolvable ref, or more than 31 siblings with merge-queue, fails the gate closed; with no siblings the checks do not run and the report says so."
     required: false
     default: ""
   timeout:

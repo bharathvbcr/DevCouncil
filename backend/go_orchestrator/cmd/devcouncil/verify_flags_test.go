@@ -1,9 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 )
 
@@ -43,7 +45,7 @@ func TestVerifyHelpNamesTheCoverageFlag(t *testing.T) {
 	}
 }
 
-// TASK-P7-2: only local execution exists, so any other sandbox is refused as a
+// TASK-P7-2: a sandbox that does not exist is refused as a
 // usage error before a store is opened or a command runs. It used to be
 // accepted and written onto the report as the sandbox the run used.
 func TestVerifyRefusesASandboxItCannotProvide(t *testing.T) {
@@ -71,8 +73,9 @@ func TestVerifyUsageTextsAgreeOnTheSandbox(t *testing.T) {
 	restoreOut()
 
 	help := stdout.String() + stderr.String()
-	if !strings.Contains(help, "[--sandbox local]") {
-		t.Errorf("verify --help does not say [--sandbox local]: %q", help)
+	const want = "[--sandbox local|readonly]"
+	if !strings.Contains(help, want) {
+		t.Errorf("verify --help does not say %s: %q", want, help)
 	}
 
 	topErr, restoreTop := swapStderr(t)
@@ -84,13 +87,22 @@ func TestVerifyUsageTextsAgreeOnTheSandbox(t *testing.T) {
 			top = line
 		}
 	}
-	if !strings.Contains(top, "[--sandbox local]") {
-		t.Errorf("top-level usage line for verify does not say [--sandbox local]: %q", top)
+	if !strings.Contains(top, want) {
+		t.Errorf("top-level usage line for verify does not say %s: %q", want, top)
 	}
 	for _, text := range []string{help, top} {
 		if strings.Contains(text, "docker") || strings.Contains(text, "nix]") {
 			t.Errorf("a usage text still advertises an isolation that does not exist")
 		}
+	}
+}
+
+// The mcp help said eight while the host served nine.
+func TestMCPHelpCountsTheServedTools(t *testing.T) {
+	code, out := cli(t, "mcp", "--help")
+	want := fmt.Sprintf("All %d devcouncil_* MCP tools", len(devcouncil.ServedToolNames()))
+	if code != 0 || !strings.Contains(out, want) {
+		t.Errorf("mcp --help: exit %d, want %q in %q", code, want, out)
 	}
 }
 

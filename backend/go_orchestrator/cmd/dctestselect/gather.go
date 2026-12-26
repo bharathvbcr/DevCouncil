@@ -356,9 +356,9 @@ func reach(start []string, edges map[string][]string) map[string]bool {
 
 // driverClosure is the set of workspace members compiled into a binary a Go
 // test runs: devmap-cli and every dc-* package with a bin target, and what they
-// depend on through normal or build edges. The graph has no edge from Rust
-// source to the Go tests that exec these binaries, so a change in any member of
-// the closure selects those Go packages (see crossProcess).
+// depend on through normal or build edges. The graph may or may not join that
+// Rust source to the Go tests that exec these binaries, so a change in any
+// member of the closure selects those Go packages (see crossProcess).
 func driverClosure(w *metadataWire, ws *RustWorkspace) (map[string]bool, error) {
 	if w.Resolve == nil || len(w.Resolve.Nodes) == 0 {
 		return nil, errors.New("cargo metadata carries no resolve graph, so the binaries' dependency closure is unknown")

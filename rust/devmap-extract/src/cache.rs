@@ -1319,7 +1319,10 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 157 withholds more in secret files, among it what a route or a client call
 /// names, and lists a link to such a file as not read. States before it were
 /// built under 156 as well, so no payload under that number says which it holds.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "157";
+///
+/// 158 keeps the Constructor references of C# and PHP in the stored payload. An
+/// earlier payload cannot say whether a call is `new T()` or `T()`.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "158";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
