@@ -319,8 +319,8 @@ func runLocalDedupWithDevMap(
 		}
 
 		// Stage 2: AST diff-fingerprint comparison on non-matching patch-ids or overlapping paths.
-		// Fingerprints ignore whitespace and position too, so they cannot overrule
-		// Stage 1 having found two different changes under one patch-id.
+		// An equal patch-id that Stage 1 could not confirm stays advisory: only the
+		// whole-file token comparison below may still call it a duplicate.
 		var sibFP *devmap.DiffFingerprint
 		if !ov.DuplicatePatch && !ov.PatchIDOnlyMatch && dmClient != nil && (len(ov.OverlappingPaths) > 0 || targetPatchID != sibPatchID) {
 			if !targetFPComputed {
