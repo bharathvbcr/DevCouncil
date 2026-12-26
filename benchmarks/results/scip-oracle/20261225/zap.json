@@ -1,0 +1,2433 @@
+{
+  "schema": "scip-caller-oracle/v1",
+  "language": "go",
+  "repository": {
+    "name": "zap",
+    "language": "go",
+    "source": "/opt/corpora/zap",
+    "commit": "4892335e05f14bce8a98a69a577fcf3844a42623"
+  },
+  "indexer": {
+    "name": "scip-go",
+    "version": "0.2.10",
+    "binary": "/opt/peers/bin/scip-go",
+    "sha256": "db4127ce6f621e90c85d768b975eeb6d89ebccdf1b2145a7801bf7a5e76048f3"
+  },
+  "counts": {
+    "definitions": 1652,
+    "edges": 98,
+    "by_stratum": {
+      "direct": 98,
+      "namesake": 0,
+      "interface": 0
+    }
+  },
+  "definitions": [
+    [
+      "array.go",
+      "ByteStrings",
+      44
+    ],
+    [
+      "buffer/buffer.go",
+      "Reset",
+      104
+    ],
+    [
+      "encoder_test.go",
+      "testEncodersRegistered",
+      79
+    ],
+    [
+      "field.go",
+      "Dict",
+      419
+    ],
+    [
+      "global.go",
+      "L",
+      48
+    ],
+    [
+      "global.go",
+      "NewStdLog",
+      78
+    ],
+    [
+      "global.go",
+      "NewStdLogAt",
+      86
+    ],
+    [
+      "internal/exit/exit.go",
+      "Stub",
+      43
+    ],
+    [
+      "internal/ztest/writer.go",
+      "Stripped",
+      94
+    ],
+    [
+      "logger.go",
+      "Must",
+      117
+    ],
+    [
+      "options.go",
+      "WithFatalHook",
+      174
+    ],
+    [
+      "options.go",
+      "WrapCore",
+      42
+    ],
+    [
+      "sugar.go",
+      "logln",
+      360
+    ],
+    [
+      "sugar.go",
+      "sweetenFields",
+      395
+    ],
+    [
+      "writer.go",
+      "open",
+      60
+    ],
+    [
+      "zapcore/console_encoder.go",
+      "writeContext",
+      132
+    ],
+    [
+      "zapcore/console_encoder_test.go",
+      "encoderTestEncoderConfig",
+      131
+    ],
+    [
+      "zapcore/error.go",
+      "encodeError",
+      47
+    ],
+    [
+      "zapcore/json_encoder.go",
+      "addElementSeparator",
+      455
+    ],
+    [
+      "zapcore/json_encoder.go",
+      "newJSONEncoder",
+      81
+    ],
+    [
+      "zapcore/json_encoder.go",
+      "safeAddByteString",
+      498
+    ],
+    [
+      "zapcore/json_encoder.go",
+      "truncate",
+      433
+    ],
+    [
+      "zapcore/json_encoder_impl_test.go",
+      "roundTripsCorrectly",
+      611
+    ],
+    [
+      "zapcore/sampler_test.go",
+      "assertSequence",
+      47
+    ],
+    [
+      "zapcore/sampler_test.go",
+      "fakeSampler",
+      40
+    ],
+    [
+      "zapgrpc/zapgrpc.go",
+      "V",
+      235
+    ],
+    [
+      "zapgrpc/zapgrpc_test.go",
+      "checkMessages",
+      234
+    ],
+    [
+      "zaptest/logger.go",
+      "WithMarkFailed",
+      133
+    ],
+    [
+      "zaptest/logger.go",
+      "WrapOptions",
+      55
+    ],
+    [
+      "zaptest/logger_test.go",
+      "AssertPassed",
+      183
+    ]
+  ],
+  "edges": [
+    {
+      "caller": {
+        "file": "array_test.go",
+        "symbol": "TestArrayWrappers",
+        "line": 55,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestArrayWrappers()."
+      },
+      "callee": {
+        "file": "array.go",
+        "symbol": "ByteStrings",
+        "line": 44,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/ByteStrings()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "buffer/buffer_test.go",
+        "symbol": "BenchmarkBuffers",
+        "line": 68,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/buffer`/BenchmarkBuffers()."
+      },
+      "callee": {
+        "file": "buffer/buffer.go",
+        "symbol": "Reset",
+        "line": 104,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/buffer`/Buffer#Reset()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "buffer/buffer_test.go",
+        "symbol": "TestBufferWrites",
+        "line": 32,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/buffer`/TestBufferWrites()."
+      },
+      "callee": {
+        "file": "buffer/buffer.go",
+        "symbol": "Reset",
+        "line": 104,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/buffer`/Buffer#Reset()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "buffer/pool.go",
+        "symbol": "Get",
+        "line": 44,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/buffer`/Pool#Get()."
+      },
+      "callee": {
+        "file": "buffer/buffer.go",
+        "symbol": "Reset",
+        "line": 104,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/buffer`/Buffer#Reset()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "resetReflectBuf",
+        "line": 154,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#resetReflectBuf()."
+      },
+      "callee": {
+        "file": "buffer/buffer.go",
+        "symbol": "Reset",
+        "line": 104,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/buffer`/Buffer#Reset()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "truncate",
+        "line": 433,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#truncate()."
+      },
+      "callee": {
+        "file": "buffer/buffer.go",
+        "symbol": "Reset",
+        "line": 104,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/buffer`/Buffer#Reset()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "encoder_test.go",
+        "symbol": "TestRegisterDefaultEncoders",
+        "line": 31,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestRegisterDefaultEncoders()."
+      },
+      "callee": {
+        "file": "encoder_test.go",
+        "symbol": "testEncodersRegistered",
+        "line": 79,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/testEncodersRegistered()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "encoder_test.go",
+        "symbol": "TestRegisterEncoder",
+        "line": 35,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestRegisterEncoder()."
+      },
+      "callee": {
+        "file": "encoder_test.go",
+        "symbol": "testEncodersRegistered",
+        "line": 79,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/testEncodersRegistered()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "example_test.go",
+        "symbol": "ExampleDict",
+        "line": 362,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap_test`/ExampleDict()."
+      },
+      "callee": {
+        "file": "field.go",
+        "symbol": "Dict",
+        "line": 419,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/Dict()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "field_test.go",
+        "symbol": "TestDict",
+        "line": 295,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestDict()."
+      },
+      "callee": {
+        "file": "field.go",
+        "symbol": "Dict",
+        "line": 419,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/Dict()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "field_test.go",
+        "symbol": "TestFieldConstructors",
+        "line": 63,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestFieldConstructors()."
+      },
+      "callee": {
+        "file": "field.go",
+        "symbol": "Dict",
+        "line": 419,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/Dict()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/field_test.go",
+        "symbol": "TestEquals",
+        "line": 207,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/TestEquals()."
+      },
+      "callee": {
+        "file": "field.go",
+        "symbol": "Dict",
+        "line": 419,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/Dict()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "example_test.go",
+        "symbol": "ExampleReplaceGlobals",
+        "line": 226,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap_test`/ExampleReplaceGlobals()."
+      },
+      "callee": {
+        "file": "global.go",
+        "symbol": "L",
+        "line": 48,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/L()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "global_test.go",
+        "symbol": "TestGlobalsConcurrentUse",
+        "line": 69,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestGlobalsConcurrentUse()."
+      },
+      "callee": {
+        "file": "global.go",
+        "symbol": "L",
+        "line": 48,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/L()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "global_test.go",
+        "symbol": "TestReplaceGlobals",
+        "line": 40,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestReplaceGlobals()."
+      },
+      "callee": {
+        "file": "global.go",
+        "symbol": "L",
+        "line": 48,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/L()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "example_test.go",
+        "symbol": "ExampleNewStdLog",
+        "line": 204,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap_test`/ExampleNewStdLog()."
+      },
+      "callee": {
+        "file": "global.go",
+        "symbol": "NewStdLog",
+        "line": 78,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/NewStdLog()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "global_test.go",
+        "symbol": "TestNewStdLog",
+        "line": 100,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestNewStdLog()."
+      },
+      "callee": {
+        "file": "global.go",
+        "symbol": "NewStdLog",
+        "line": 78,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/NewStdLog()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "global_test.go",
+        "symbol": "TestNewStdLogAt",
+        "line": 108,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestNewStdLogAt()."
+      },
+      "callee": {
+        "file": "global.go",
+        "symbol": "NewStdLogAt",
+        "line": 86,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/NewStdLogAt()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "global_test.go",
+        "symbol": "TestNewStdLogAtFatal",
+        "line": 134,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestNewStdLogAtFatal()."
+      },
+      "callee": {
+        "file": "global.go",
+        "symbol": "NewStdLogAt",
+        "line": 86,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/NewStdLogAt()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "global_test.go",
+        "symbol": "TestNewStdLogAtInvalid",
+        "line": 147,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestNewStdLogAtInvalid()."
+      },
+      "callee": {
+        "file": "global.go",
+        "symbol": "NewStdLogAt",
+        "line": 86,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/NewStdLogAt()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "global_test.go",
+        "symbol": "TestNewStdLogAtPanics",
+        "line": 121,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestNewStdLogAtPanics()."
+      },
+      "callee": {
+        "file": "global.go",
+        "symbol": "NewStdLogAt",
+        "line": 86,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/NewStdLogAt()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "internal/exit/exit.go",
+        "symbol": "WithStub",
+        "line": 51,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/internal/exit`/WithStub()."
+      },
+      "callee": {
+        "file": "internal/exit/exit.go",
+        "symbol": "Stub",
+        "line": 43,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/internal/exit`/Stub()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "logger_test.go",
+        "symbol": "TestLoggerFatalOnNoop",
+        "line": 828,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestLoggerFatalOnNoop()."
+      },
+      "callee": {
+        "file": "internal/exit/exit.go",
+        "symbol": "Stub",
+        "line": 43,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/internal/exit`/Stub()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "logger_test.go",
+        "symbol": "TestLoggerWriteFailure",
+        "line": 590,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestLoggerWriteFailure()."
+      },
+      "callee": {
+        "file": "internal/ztest/writer.go",
+        "symbol": "Stripped",
+        "line": 94,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/internal/ztest`/Buffer#Stripped()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zaptest/writer_test.go",
+        "symbol": "TestBuffer",
+        "line": 62,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zaptest`/TestBuffer()."
+      },
+      "callee": {
+        "file": "internal/ztest/writer.go",
+        "symbol": "Stripped",
+        "line": 94,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/internal/ztest`/Buffer#Stripped()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "example_test.go",
+        "symbol": "ExampleAtomicLevel_config",
+        "line": 260,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap_test`/ExampleAtomicLevel_config()."
+      },
+      "callee": {
+        "file": "logger.go",
+        "symbol": "Must",
+        "line": 117,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/Must()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "example_test.go",
+        "symbol": "Example_basicConfiguration",
+        "line": 68,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap_test`/Example_basicConfiguration()."
+      },
+      "callee": {
+        "file": "logger.go",
+        "symbol": "Must",
+        "line": 117,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/Must()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "logger_test.go",
+        "symbol": "TestMust",
+        "line": 1045,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestMust()."
+      },
+      "callee": {
+        "file": "logger.go",
+        "symbol": "Must",
+        "line": 117,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/Must()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "logger_test.go",
+        "symbol": "TestLoggerFatalOnNoop",
+        "line": 828,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestLoggerFatalOnNoop()."
+      },
+      "callee": {
+        "file": "options.go",
+        "symbol": "WithFatalHook",
+        "line": 174,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/WithFatalHook()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "logger_test.go",
+        "symbol": "TestLoggerWithFatalHook",
+        "line": 1015,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestLoggerWithFatalHook()."
+      },
+      "callee": {
+        "file": "options.go",
+        "symbol": "WithFatalHook",
+        "line": 174,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/WithFatalHook()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "options.go",
+        "symbol": "OnFatal",
+        "line": 157,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/OnFatal()."
+      },
+      "callee": {
+        "file": "options.go",
+        "symbol": "WithFatalHook",
+        "line": 174,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/WithFatalHook()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "config.go",
+        "symbol": "buildOptions",
+        "line": 264,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/Config#buildOptions()."
+      },
+      "callee": {
+        "file": "options.go",
+        "symbol": "WrapCore",
+        "line": 42,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/WrapCore()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "example_test.go",
+        "symbol": "ExampleWrapCore_replace",
+        "line": 326,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap_test`/ExampleWrapCore_replace()."
+      },
+      "callee": {
+        "file": "options.go",
+        "symbol": "WrapCore",
+        "line": 42,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/WrapCore()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "example_test.go",
+        "symbol": "ExampleWrapCore_wrap",
+        "line": 344,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap_test`/ExampleWrapCore_wrap()."
+      },
+      "callee": {
+        "file": "options.go",
+        "symbol": "WrapCore",
+        "line": 42,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/WrapCore()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "logger.go",
+        "symbol": "WithLazy",
+        "line": 202,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/Logger#WithLazy()."
+      },
+      "callee": {
+        "file": "options.go",
+        "symbol": "WrapCore",
+        "line": 42,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/WrapCore()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "logger_test.go",
+        "symbol": "TestLoggerReplaceCore",
+        "line": 762,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/TestLoggerReplaceCore()."
+      },
+      "callee": {
+        "file": "options.go",
+        "symbol": "WrapCore",
+        "line": 42,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/WrapCore()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zaptest/logger_test.go",
+        "symbol": "TestTestLoggerErrorOutput",
+        "line": 116,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zaptest`/TestTestLoggerErrorOutput()."
+      },
+      "callee": {
+        "file": "options.go",
+        "symbol": "WrapCore",
+        "line": 42,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/WrapCore()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "sugar.go",
+        "symbol": "DPanicln",
+        "line": 324,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#DPanicln()."
+      },
+      "callee": {
+        "file": "sugar.go",
+        "symbol": "logln",
+        "line": 360,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#logln()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "sugar.go",
+        "symbol": "Debugln",
+        "line": 299,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#Debugln()."
+      },
+      "callee": {
+        "file": "sugar.go",
+        "symbol": "logln",
+        "line": 360,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#logln()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "sugar.go",
+        "symbol": "Errorln",
+        "line": 317,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#Errorln()."
+      },
+      "callee": {
+        "file": "sugar.go",
+        "symbol": "logln",
+        "line": 360,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#logln()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "sugar.go",
+        "symbol": "Fatalln",
+        "line": 336,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#Fatalln()."
+      },
+      "callee": {
+        "file": "sugar.go",
+        "symbol": "logln",
+        "line": 360,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#logln()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "sugar.go",
+        "symbol": "Infoln",
+        "line": 305,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#Infoln()."
+      },
+      "callee": {
+        "file": "sugar.go",
+        "symbol": "logln",
+        "line": 360,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#logln()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "sugar.go",
+        "symbol": "Logln",
+        "line": 293,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#Logln()."
+      },
+      "callee": {
+        "file": "sugar.go",
+        "symbol": "logln",
+        "line": 360,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#logln()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "sugar.go",
+        "symbol": "Panicln",
+        "line": 330,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#Panicln()."
+      },
+      "callee": {
+        "file": "sugar.go",
+        "symbol": "logln",
+        "line": 360,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#logln()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "sugar.go",
+        "symbol": "Warnln",
+        "line": 311,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#Warnln()."
+      },
+      "callee": {
+        "file": "sugar.go",
+        "symbol": "logln",
+        "line": 360,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#logln()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "sugar.go",
+        "symbol": "With",
+        "line": 114,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#With()."
+      },
+      "callee": {
+        "file": "sugar.go",
+        "symbol": "sweetenFields",
+        "line": 395,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#sweetenFields()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "sugar.go",
+        "symbol": "WithLazy",
+        "line": 129,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#WithLazy()."
+      },
+      "callee": {
+        "file": "sugar.go",
+        "symbol": "sweetenFields",
+        "line": 395,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#sweetenFields()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "sugar.go",
+        "symbol": "log",
+        "line": 346,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#log()."
+      },
+      "callee": {
+        "file": "sugar.go",
+        "symbol": "sweetenFields",
+        "line": 395,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#sweetenFields()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "sugar.go",
+        "symbol": "logln",
+        "line": 360,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#logln()."
+      },
+      "callee": {
+        "file": "sugar.go",
+        "symbol": "sweetenFields",
+        "line": 395,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/SugaredLogger#sweetenFields()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "writer.go",
+        "symbol": "Open",
+        "line": 50,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/Open()."
+      },
+      "callee": {
+        "file": "writer.go",
+        "symbol": "open",
+        "line": 60,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap`/open()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/console_encoder.go",
+        "symbol": "EncodeEntry",
+        "line": 70,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/consoleEncoder#EncodeEntry()."
+      },
+      "callee": {
+        "file": "zapcore/console_encoder.go",
+        "symbol": "writeContext",
+        "line": 132,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/consoleEncoder#writeContext()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/console_encoder_test.go",
+        "symbol": "TestConsoleSeparator",
+        "line": 84,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/TestConsoleSeparator()."
+      },
+      "callee": {
+        "file": "zapcore/console_encoder_test.go",
+        "symbol": "encoderTestEncoderConfig",
+        "line": 131,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/encoderTestEncoderConfig()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/error.go",
+        "symbol": "MarshalLogObject",
+        "line": 129,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/errArrayElem#MarshalLogObject()."
+      },
+      "callee": {
+        "file": "zapcore/error.go",
+        "symbol": "encodeError",
+        "line": 47,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/encodeError()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/field.go",
+        "symbol": "AddTo",
+        "line": 114,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/Field#AddTo()."
+      },
+      "callee": {
+        "file": "zapcore/error.go",
+        "symbol": "encodeError",
+        "line": 47,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/encodeError()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "AppendArray",
+        "line": 210,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#AppendArray()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "addElementSeparator",
+        "line": 455,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#addElementSeparator()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "AppendBool",
+        "line": 232,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#AppendBool()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "addElementSeparator",
+        "line": 455,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#addElementSeparator()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "AppendByteString",
+        "line": 237,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#AppendByteString()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "addElementSeparator",
+        "line": 455,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#addElementSeparator()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "AppendInt64",
+        "line": 277,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#AppendInt64()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "addElementSeparator",
+        "line": 455,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#addElementSeparator()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "AppendObject",
+        "line": 218,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#AppendObject()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "addElementSeparator",
+        "line": 455,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#addElementSeparator()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "AppendReflected",
+        "line": 282,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#AppendReflected()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "addElementSeparator",
+        "line": 455,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#addElementSeparator()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "AppendString",
+        "line": 292,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#AppendString()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "addElementSeparator",
+        "line": 455,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#addElementSeparator()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "AppendTimeLayout",
+        "line": 299,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#AppendTimeLayout()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "addElementSeparator",
+        "line": 455,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#addElementSeparator()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "AppendUint64",
+        "line": 318,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#AppendUint64()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "addElementSeparator",
+        "line": 455,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#addElementSeparator()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "EncodeEntry",
+        "line": 361,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#EncodeEntry()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "addElementSeparator",
+        "line": 455,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#addElementSeparator()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "addKey",
+        "line": 444,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#addKey()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "addElementSeparator",
+        "line": 455,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#addElementSeparator()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "appendComplex",
+        "line": 247,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#appendComplex()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "addElementSeparator",
+        "line": 455,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#addElementSeparator()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "appendFloat",
+        "line": 471,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#appendFloat()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "addElementSeparator",
+        "line": 455,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#addElementSeparator()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/console_encoder.go",
+        "symbol": "NewConsoleEncoder",
+        "line": 58,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/NewConsoleEncoder()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "newJSONEncoder",
+        "line": 81,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/newJSONEncoder()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "NewJSONEncoder",
+        "line": 77,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/NewJSONEncoder()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "newJSONEncoder",
+        "line": 81,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/newJSONEncoder()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "AppendByteString",
+        "line": 237,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#AppendByteString()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "safeAddByteString",
+        "line": 498,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#safeAddByteString()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder_impl_test.go",
+        "symbol": "TestJSONEscaping",
+        "line": 60,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/TestJSONEscaping()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "safeAddByteString",
+        "line": 498,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#safeAddByteString()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder_impl_test.go",
+        "symbol": "roundTripsCorrectlyByteString",
+        "line": 628,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/roundTripsCorrectlyByteString()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "safeAddByteString",
+        "line": 498,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#safeAddByteString()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder_impl_test.go",
+        "symbol": "TestJSONEscaping",
+        "line": 60,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/TestJSONEscaping()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "truncate",
+        "line": 433,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#truncate()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder_impl_test.go",
+        "symbol": "assertOutput",
+        "line": 515,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/assertOutput()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder.go",
+        "symbol": "truncate",
+        "line": 433,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/jsonEncoder#truncate()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder_impl_test.go",
+        "symbol": "roundTripsCorrectlyByteString",
+        "line": 628,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/roundTripsCorrectlyByteString()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder_impl_test.go",
+        "symbol": "roundTripsCorrectly",
+        "line": 611,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/roundTripsCorrectly()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/json_encoder_impl_test.go",
+        "symbol": "roundTripsCorrectlyString",
+        "line": 624,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/roundTripsCorrectlyString()."
+      },
+      "callee": {
+        "file": "zapcore/json_encoder_impl_test.go",
+        "symbol": "roundTripsCorrectly",
+        "line": 611,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore`/roundTripsCorrectly()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "TestSampler",
+        "line": 70,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/TestSampler()."
+      },
+      "callee": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "assertSequence",
+        "line": 47,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/assertSequence()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "TestSamplerDisabledLevels",
+        "line": 105,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/TestSamplerDisabledLevels()."
+      },
+      "callee": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "assertSequence",
+        "line": 47,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/assertSequence()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "TestSamplerTicking",
+        "line": 114,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/TestSamplerTicking()."
+      },
+      "callee": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "assertSequence",
+        "line": 47,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/assertSequence()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "TestSamplerUnknownLevels",
+        "line": 272,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/TestSamplerUnknownLevels()."
+      },
+      "callee": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "assertSequence",
+        "line": 47,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/assertSequence()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "TestLevelOfSampler",
+        "line": 92,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/TestLevelOfSampler()."
+      },
+      "callee": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "fakeSampler",
+        "line": 40,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/fakeSampler()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "TestSampler",
+        "line": 70,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/TestSampler()."
+      },
+      "callee": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "fakeSampler",
+        "line": 40,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/fakeSampler()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "TestSamplerDisabledLevels",
+        "line": 105,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/TestSamplerDisabledLevels()."
+      },
+      "callee": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "fakeSampler",
+        "line": 40,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/fakeSampler()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "TestSamplerRaces",
+        "line": 251,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/TestSamplerRaces()."
+      },
+      "callee": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "fakeSampler",
+        "line": 40,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/fakeSampler()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "TestSamplerTicking",
+        "line": 114,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/TestSamplerTicking()."
+      },
+      "callee": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "fakeSampler",
+        "line": 40,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/fakeSampler()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "TestSamplerUnknownLevels",
+        "line": 272,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/TestSamplerUnknownLevels()."
+      },
+      "callee": {
+        "file": "zapcore/sampler_test.go",
+        "symbol": "fakeSampler",
+        "line": 40,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapcore_test`/fakeSampler()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapgrpc/zapgrpc_test.go",
+        "symbol": "TestLoggerV",
+        "line": 158,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapgrpc`/TestLoggerV()."
+      },
+      "callee": {
+        "file": "zapgrpc/zapgrpc.go",
+        "symbol": "V",
+        "line": 235,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapgrpc`/Logger#V()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapgrpc/zapgrpc_test.go",
+        "symbol": "TestLoggerDebugExpected",
+        "line": 68,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapgrpc`/TestLoggerDebugExpected()."
+      },
+      "callee": {
+        "file": "zapgrpc/zapgrpc_test.go",
+        "symbol": "checkMessages",
+        "line": 234,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapgrpc`/checkMessages()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapgrpc/zapgrpc_test.go",
+        "symbol": "TestLoggerDebugSuppressed",
+        "line": 88,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapgrpc`/TestLoggerDebugSuppressed()."
+      },
+      "callee": {
+        "file": "zapgrpc/zapgrpc_test.go",
+        "symbol": "checkMessages",
+        "line": 234,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapgrpc`/checkMessages()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapgrpc/zapgrpc_test.go",
+        "symbol": "TestLoggerErrorExpected",
+        "line": 118,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapgrpc`/TestLoggerErrorExpected()."
+      },
+      "callee": {
+        "file": "zapgrpc/zapgrpc_test.go",
+        "symbol": "checkMessages",
+        "line": 234,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapgrpc`/checkMessages()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapgrpc/zapgrpc_test.go",
+        "symbol": "TestLoggerFatalExpected",
+        "line": 138,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapgrpc`/TestLoggerFatalExpected()."
+      },
+      "callee": {
+        "file": "zapgrpc/zapgrpc_test.go",
+        "symbol": "checkMessages",
+        "line": 234,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapgrpc`/checkMessages()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapgrpc/zapgrpc_test.go",
+        "symbol": "TestLoggerInfoExpected",
+        "line": 34,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapgrpc`/TestLoggerInfoExpected()."
+      },
+      "callee": {
+        "file": "zapgrpc/zapgrpc_test.go",
+        "symbol": "checkMessages",
+        "line": 234,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapgrpc`/checkMessages()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zapgrpc/zapgrpc_test.go",
+        "symbol": "TestLoggerWarningExpected",
+        "line": 98,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapgrpc`/TestLoggerWarningExpected()."
+      },
+      "callee": {
+        "file": "zapgrpc/zapgrpc_test.go",
+        "symbol": "checkMessages",
+        "line": 234,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zapgrpc`/checkMessages()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zaptest/logger.go",
+        "symbol": "NewLogger",
+        "line": 77,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zaptest`/NewLogger()."
+      },
+      "callee": {
+        "file": "zaptest/logger.go",
+        "symbol": "WithMarkFailed",
+        "line": 133,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zaptest`/TestingWriter#WithMarkFailed()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zaptest/logger_test.go",
+        "symbol": "TestTestLoggerSupportsWrappedZapOptions",
+        "line": 83,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zaptest`/TestTestLoggerSupportsWrappedZapOptions()."
+      },
+      "callee": {
+        "file": "zaptest/logger.go",
+        "symbol": "WrapOptions",
+        "line": 55,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zaptest`/WrapOptions()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zaptest/logger_test.go",
+        "symbol": "TestTestLogger",
+        "line": 37,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zaptest`/TestTestLogger()."
+      },
+      "callee": {
+        "file": "zaptest/logger_test.go",
+        "symbol": "AssertPassed",
+        "line": 183,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zaptest`/testLogSpy#AssertPassed()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zaptest/logger_test.go",
+        "symbol": "TestTestLoggerSupportsLevels",
+        "line": 61,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zaptest`/TestTestLoggerSupportsLevels()."
+      },
+      "callee": {
+        "file": "zaptest/logger_test.go",
+        "symbol": "AssertPassed",
+        "line": 183,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zaptest`/testLogSpy#AssertPassed()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    },
+    {
+      "caller": {
+        "file": "zaptest/logger_test.go",
+        "symbol": "TestTestLoggerSupportsWrappedZapOptions",
+        "line": 83,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zaptest`/TestTestLoggerSupportsWrappedZapOptions()."
+      },
+      "callee": {
+        "file": "zaptest/logger_test.go",
+        "symbol": "AssertPassed",
+        "line": 183,
+        "scip_symbol": "scip-go gomod go.uber.org/zap 4892335e05f1 `go.uber.org/zap/zaptest`/testLogSpy#AssertPassed()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    }
+  ],
+  "callers": {
+    "AssertPassed": [
+      [
+        "zaptest/logger_test.go",
+        "TestTestLogger",
+        37
+      ],
+      [
+        "zaptest/logger_test.go",
+        "TestTestLoggerSupportsLevels",
+        61
+      ],
+      [
+        "zaptest/logger_test.go",
+        "TestTestLoggerSupportsWrappedZapOptions",
+        83
+      ]
+    ],
+    "ByteStrings": [
+      [
+        "array_test.go",
+        "TestArrayWrappers",
+        55
+      ]
+    ],
+    "Dict": [
+      [
+        "example_test.go",
+        "ExampleDict",
+        362
+      ],
+      [
+        "field_test.go",
+        "TestDict",
+        295
+      ],
+      [
+        "field_test.go",
+        "TestFieldConstructors",
+        63
+      ],
+      [
+        "zapcore/field_test.go",
+        "TestEquals",
+        207
+      ]
+    ],
+    "L": [
+      [
+        "example_test.go",
+        "ExampleReplaceGlobals",
+        226
+      ],
+      [
+        "global_test.go",
+        "TestGlobalsConcurrentUse",
+        69
+      ],
+      [
+        "global_test.go",
+        "TestReplaceGlobals",
+        40
+      ]
+    ],
+    "Must": [
+      [
+        "example_test.go",
+        "ExampleAtomicLevel_config",
+        260
+      ],
+      [
+        "example_test.go",
+        "Example_basicConfiguration",
+        68
+      ],
+      [
+        "logger_test.go",
+        "TestMust",
+        1045
+      ]
+    ],
+    "NewStdLog": [
+      [
+        "example_test.go",
+        "ExampleNewStdLog",
+        204
+      ],
+      [
+        "global_test.go",
+        "TestNewStdLog",
+        100
+      ]
+    ],
+    "NewStdLogAt": [
+      [
+        "global_test.go",
+        "TestNewStdLogAt",
+        108
+      ],
+      [
+        "global_test.go",
+        "TestNewStdLogAtFatal",
+        134
+      ],
+      [
+        "global_test.go",
+        "TestNewStdLogAtInvalid",
+        147
+      ],
+      [
+        "global_test.go",
+        "TestNewStdLogAtPanics",
+        121
+      ]
+    ],
+    "Reset": [
+      [
+        "buffer/buffer_test.go",
+        "BenchmarkBuffers",
+        68
+      ],
+      [
+        "buffer/buffer_test.go",
+        "TestBufferWrites",
+        32
+      ],
+      [
+        "buffer/pool.go",
+        "Get",
+        44
+      ],
+      [
+        "zapcore/json_encoder.go",
+        "resetReflectBuf",
+        154
+      ],
+      [
+        "zapcore/json_encoder.go",
+        "truncate",
+        433
+      ]
+    ],
+    "Stripped": [
+      [
+        "logger_test.go",
+        "TestLoggerWriteFailure",
+        590
+      ],
+      [
+        "zaptest/writer_test.go",
+        "TestBuffer",
+        62
+      ]
+    ],
+    "Stub": [
+      [
+        "internal/exit/exit.go",
+        "WithStub",
+        51
+      ],
+      [
+        "logger_test.go",
+        "TestLoggerFatalOnNoop",
+        828
+      ]
+    ],
+    "V": [
+      [
+        "zapgrpc/zapgrpc_test.go",
+        "TestLoggerV",
+        158
+      ]
+    ],
+    "WithFatalHook": [
+      [
+        "logger_test.go",
+        "TestLoggerFatalOnNoop",
+        828
+      ],
+      [
+        "logger_test.go",
+        "TestLoggerWithFatalHook",
+        1015
+      ],
+      [
+        "options.go",
+        "OnFatal",
+        157
+      ]
+    ],
+    "WithMarkFailed": [
+      [
+        "zaptest/logger.go",
+        "NewLogger",
+        77
+      ]
+    ],
+    "WrapCore": [
+      [
+        "config.go",
+        "buildOptions",
+        264
+      ],
+      [
+        "example_test.go",
+        "ExampleWrapCore_replace",
+        326
+      ],
+      [
+        "example_test.go",
+        "ExampleWrapCore_wrap",
+        344
+      ],
+      [
+        "logger.go",
+        "WithLazy",
+        202
+      ],
+      [
+        "logger_test.go",
+        "TestLoggerReplaceCore",
+        762
+      ],
+      [
+        "zaptest/logger_test.go",
+        "TestTestLoggerErrorOutput",
+        116
+      ]
+    ],
+    "WrapOptions": [
+      [
+        "zaptest/logger_test.go",
+        "TestTestLoggerSupportsWrappedZapOptions",
+        83
+      ]
+    ],
+    "addElementSeparator": [
+      [
+        "zapcore/json_encoder.go",
+        "AppendArray",
+        210
+      ],
+      [
+        "zapcore/json_encoder.go",
+        "AppendBool",
+        232
+      ],
+      [
+        "zapcore/json_encoder.go",
+        "AppendByteString",
+        237
+      ],
+      [
+        "zapcore/json_encoder.go",
+        "AppendInt64",
+        277
+      ],
+      [
+        "zapcore/json_encoder.go",
+        "AppendObject",
+        218
+      ],
+      [
+        "zapcore/json_encoder.go",
+        "AppendReflected",
+        282
+      ],
+      [
+        "zapcore/json_encoder.go",
+        "AppendString",
+        292
+      ],
+      [
+        "zapcore/json_encoder.go",
+        "AppendTimeLayout",
+        299
+      ],
+      [
+        "zapcore/json_encoder.go",
+        "AppendUint64",
+        318
+      ],
+      [
+        "zapcore/json_encoder.go",
+        "EncodeEntry",
+        361
+      ],
+      [
+        "zapcore/json_encoder.go",
+        "addKey",
+        444
+      ],
+      [
+        "zapcore/json_encoder.go",
+        "appendComplex",
+        247
+      ],
+      [
+        "zapcore/json_encoder.go",
+        "appendFloat",
+        471
+      ]
+    ],
+    "assertSequence": [
+      [
+        "zapcore/sampler_test.go",
+        "TestSampler",
+        70
+      ],
+      [
+        "zapcore/sampler_test.go",
+        "TestSamplerDisabledLevels",
+        105
+      ],
+      [
+        "zapcore/sampler_test.go",
+        "TestSamplerTicking",
+        114
+      ],
+      [
+        "zapcore/sampler_test.go",
+        "TestSamplerUnknownLevels",
+        272
+      ]
+    ],
+    "checkMessages": [
+      [
+        "zapgrpc/zapgrpc_test.go",
+        "TestLoggerDebugExpected",
+        68
+      ],
+      [
+        "zapgrpc/zapgrpc_test.go",
+        "TestLoggerDebugSuppressed",
+        88
+      ],
+      [
+        "zapgrpc/zapgrpc_test.go",
+        "TestLoggerErrorExpected",
+        118
+      ],
+      [
+        "zapgrpc/zapgrpc_test.go",
+        "TestLoggerFatalExpected",
+        138
+      ],
+      [
+        "zapgrpc/zapgrpc_test.go",
+        "TestLoggerInfoExpected",
+        34
+      ],
+      [
+        "zapgrpc/zapgrpc_test.go",
+        "TestLoggerWarningExpected",
+        98
+      ]
+    ],
+    "encodeError": [
+      [
+        "zapcore/error.go",
+        "MarshalLogObject",
+        129
+      ],
+      [
+        "zapcore/field.go",
+        "AddTo",
+        114
+      ]
+    ],
+    "encoderTestEncoderConfig": [
+      [
+        "zapcore/console_encoder_test.go",
+        "TestConsoleSeparator",
+        84
+      ]
+    ],
+    "fakeSampler": [
+      [
+        "zapcore/sampler_test.go",
+        "TestLevelOfSampler",
+        92
+      ],
+      [
+        "zapcore/sampler_test.go",
+        "TestSampler",
+        70
+      ],
+      [
+        "zapcore/sampler_test.go",
+        "TestSamplerDisabledLevels",
+        105
+      ],
+      [
+        "zapcore/sampler_test.go",
+        "TestSamplerRaces",
+        251
+      ],
+      [
+        "zapcore/sampler_test.go",
+        "TestSamplerTicking",
+        114
+      ],
+      [
+        "zapcore/sampler_test.go",
+        "TestSamplerUnknownLevels",
+        272
+      ]
+    ],
+    "logln": [
+      [
+        "sugar.go",
+        "DPanicln",
+        324
+      ],
+      [
+        "sugar.go",
+        "Debugln",
+        299
+      ],
+      [
+        "sugar.go",
+        "Errorln",
+        317
+      ],
+      [
+        "sugar.go",
+        "Fatalln",
+        336
+      ],
+      [
+        "sugar.go",
+        "Infoln",
+        305
+      ],
+      [
+        "sugar.go",
+        "Logln",
+        293
+      ],
+      [
+        "sugar.go",
+        "Panicln",
+        330
+      ],
+      [
+        "sugar.go",
+        "Warnln",
+        311
+      ]
+    ],
+    "newJSONEncoder": [
+      [
+        "zapcore/console_encoder.go",
+        "NewConsoleEncoder",
+        58
+      ],
+      [
+        "zapcore/json_encoder.go",
+        "NewJSONEncoder",
+        77
+      ]
+    ],
+    "open": [
+      [
+        "writer.go",
+        "Open",
+        50
+      ]
+    ],
+    "roundTripsCorrectly": [
+      [
+        "zapcore/json_encoder_impl_test.go",
+        "roundTripsCorrectlyByteString",
+        628
+      ],
+      [
+        "zapcore/json_encoder_impl_test.go",
+        "roundTripsCorrectlyString",
+        624
+      ]
+    ],
+    "safeAddByteString": [
+      [
+        "zapcore/json_encoder.go",
+        "AppendByteString",
+        237
+      ],
+      [
+        "zapcore/json_encoder_impl_test.go",
+        "TestJSONEscaping",
+        60
+      ],
+      [
+        "zapcore/json_encoder_impl_test.go",
+        "roundTripsCorrectlyByteString",
+        628
+      ]
+    ],
+    "sweetenFields": [
+      [
+        "sugar.go",
+        "With",
+        114
+      ],
+      [
+        "sugar.go",
+        "WithLazy",
+        129
+      ],
+      [
+        "sugar.go",
+        "log",
+        346
+      ],
+      [
+        "sugar.go",
+        "logln",
+        360
+      ]
+    ],
+    "testEncodersRegistered": [
+      [
+        "encoder_test.go",
+        "TestRegisterDefaultEncoders",
+        31
+      ],
+      [
+        "encoder_test.go",
+        "TestRegisterEncoder",
+        35
+      ]
+    ],
+    "truncate": [
+      [
+        "zapcore/json_encoder_impl_test.go",
+        "TestJSONEscaping",
+        60
+      ],
+      [
+        "zapcore/json_encoder_impl_test.go",
+        "assertOutput",
+        515
+      ]
+    ],
+    "writeContext": [
+      [
+        "zapcore/console_encoder.go",
+        "EncodeEntry",
+        70
+      ]
+    ]
+  },
+  "unattributed_callees": [],
+  "value_referenced_callees": [],
+  "indexed_files": [
+    "array.go",
+    "array_test.go",
+    "buffer/buffer.go",
+    "buffer/buffer_test.go",
+    "buffer/pool.go",
+    "buffer/pool_test.go",
+    "clock_test.go",
+    "common_test.go",
+    "config.go",
+    "config_test.go",
+    "doc.go",
+    "encoder.go",
+    "encoder_test.go",
+    "error.go",
+    "error_test.go",
+    "example_test.go",
+    "field.go",
+    "field_test.go",
+    "flag.go",
+    "flag_test.go",
+    "global.go",
+    "global_test.go",
+    "http_handler.go",
+    "http_handler_test.go",
+    "increase_level_test.go",
+    "internal/bufferpool/bufferpool.go",
+    "internal/color/color.go",
+    "internal/color/color_test.go",
+    "internal/exit/exit.go",
+    "internal/exit/exit_test.go",
+    "internal/level_enabler.go",
+    "internal/pool/pool.go",
+    "internal/pool/pool_test.go",
+    "internal/readme/readme.go",
+    "internal/stacktrace/stack.go",
+    "internal/stacktrace/stack_test.go",
+    "internal/ztest/clock.go",
+    "internal/ztest/clock_test.go",
+    "internal/ztest/doc.go",
+    "internal/ztest/timeout.go",
+    "internal/ztest/writer.go",
+    "leak_test.go",
+    "level.go",
+    "level_test.go",
+    "logger.go",
+    "logger_bench_test.go",
+    "logger_test.go",
+    "options.go",
+    "sink.go",
+    "sink_test.go",
+    "stacktrace_ext_test.go",
+    "sugar.go",
+    "sugar_test.go",
+    "time.go",
+    "time_test.go",
+    "writer.go",
+    "writer_test.go",
+    "zapcore/buffered_write_syncer.go",
+    "zapcore/buffered_write_syncer_bench_test.go",
+    "zapcore/buffered_write_syncer_test.go",
+    "zapcore/clock.go",
+    "zapcore/clock_test.go",
+    "zapcore/console_encoder.go",
+    "zapcore/console_encoder_bench_test.go",
+    "zapcore/console_encoder_test.go",
+    "zapcore/core.go",
+    "zapcore/core_test.go",
+    "zapcore/doc.go",
+    "zapcore/encoder.go",
+    "zapcore/encoder_test.go",
+    "zapcore/entry.go",
+    "zapcore/entry_ext_test.go",
+    "zapcore/entry_test.go",
+    "zapcore/error.go",
+    "zapcore/error_test.go",
+    "zapcore/field.go",
+    "zapcore/field_test.go",
+    "zapcore/hook.go",
+    "zapcore/hook_test.go",
+    "zapcore/increase_level.go",
+    "zapcore/increase_level_test.go",
+    "zapcore/json_encoder.go",
+    "zapcore/json_encoder_bench_test.go",
+    "zapcore/json_encoder_impl_test.go",
+    "zapcore/json_encoder_test.go",
+    "zapcore/lazy_with.go",
+    "zapcore/lazy_with_test.go",
+    "zapcore/leak_test.go",
+    "zapcore/level.go",
+    "zapcore/level_strings.go",
+    "zapcore/level_strings_test.go",
+    "zapcore/level_test.go",
+    "zapcore/marshaler.go",
+    "zapcore/memory_encoder.go",
+    "zapcore/memory_encoder_test.go",
+    "zapcore/reflected_encoder.go",
+    "zapcore/sampler.go",
+    "zapcore/sampler_bench_test.go",
+    "zapcore/sampler_test.go",
+    "zapcore/tee.go",
+    "zapcore/tee_logger_bench_test.go",
+    "zapcore/tee_test.go",
+    "zapcore/write_syncer.go",
+    "zapcore/write_syncer_bench_test.go",
+    "zapcore/write_syncer_test.go",
+    "zapgrpc/zapgrpc.go",
+    "zapgrpc/zapgrpc_test.go",
+    "zapio/example_test.go",
+    "zapio/writer.go",
+    "zapio/writer_test.go",
+    "zaptest/doc.go",
+    "zaptest/logger.go",
+    "zaptest/logger_test.go",
+    "zaptest/observer/logged_entry.go",
+    "zaptest/observer/logged_entry_test.go",
+    "zaptest/observer/observer.go",
+    "zaptest/observer/observer_test.go",
+    "zaptest/testingt.go",
+    "zaptest/testingt_test.go",
+    "zaptest/timeout.go",
+    "zaptest/timeout_test.go",
+    "zaptest/writer.go",
+    "zaptest/writer_test.go"
+  ],
+  "unresolved_names": [],
+  "sampling": {
+    "seed": "devmap-parity",
+    "requested": 30,
+    "eligible": 223,
+    "chosen": 30
+  }
+}

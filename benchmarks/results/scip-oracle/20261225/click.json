@@ -1,0 +1,1456 @@
+{
+  "schema": "scip-caller-oracle/v1",
+  "language": "python",
+  "repository": {
+    "name": "click",
+    "language": "python",
+    "source": "/opt/corpora/click",
+    "commit": "656c391b60c93f2cb052967f7e9c66a8d678900d"
+  },
+  "indexer": {
+    "name": "scip-python",
+    "version": "0.6.8",
+    "binary": "/opt/peers/npm/scip-python/node_modules/@sourcegraph/scip-python/index.js",
+    "sha256": "ce60dd39157c8f52d8f9de8f060743e1135b697c52253de65521a19b84e19d2a"
+  },
+  "counts": {
+    "definitions": 5735,
+    "edges": 53,
+    "by_stratum": {
+      "direct": 53,
+      "namesake": 0,
+      "interface": 0
+    }
+  },
+  "definitions": [
+    [
+      "src/click/_compat.py",
+      "_force_correct_text_writer",
+      303
+    ],
+    [
+      "src/click/_compat.py",
+      "_make_text_stream",
+      22
+    ],
+    [
+      "src/click/_compat.py",
+      "_stream_is_misconfigured",
+      212
+    ],
+    [
+      "src/click/_termui_impl.py",
+      "_nullpager",
+      669
+    ],
+    [
+      "src/click/_winconsole.py",
+      "_is_console",
+      259
+    ],
+    [
+      "src/click/core.py",
+      "_build_opt_tables",
+      1449
+    ],
+    [
+      "src/click/core.py",
+      "_check_name_is_normalized",
+      3826
+    ],
+    [
+      "src/click/core.py",
+      "_handle_parse_result",
+      3322
+    ],
+    [
+      "src/click/core.py",
+      "_hide_unset",
+      2858
+    ],
+    [
+      "src/click/core.py",
+      "_scan_tokens",
+      1550
+    ],
+    [
+      "src/click/core.py",
+      "abort",
+      830
+    ],
+    [
+      "src/click/core.py",
+      "find_root",
+      748
+    ],
+    [
+      "src/click/core.py",
+      "format_commands",
+      2401
+    ],
+    [
+      "src/click/core.py",
+      "format_epilog",
+      1336
+    ],
+    [
+      "src/click/core.py",
+      "get_help_extra",
+      3969
+    ],
+    [
+      "src/click/core.py",
+      "set_parameter_source",
+      943
+    ],
+    [
+      "src/click/decorators.py",
+      "_param_memo",
+      310
+    ],
+    [
+      "src/click/exceptions.py",
+      "_format_possibilities",
+      26
+    ],
+    [
+      "src/click/exceptions.py",
+      "_join_param_hints",
+      19
+    ],
+    [
+      "src/click/formatting.py",
+      "indent",
+      159
+    ],
+    [
+      "src/click/formatting.py",
+      "measure_table",
+      14
+    ],
+    [
+      "src/click/shell_completion.py",
+      "_resolve_context",
+      694
+    ],
+    [
+      "src/click/termui.py",
+      "_format_default",
+      128
+    ],
+    [
+      "src/click/termui.py",
+      "_readline_prompt",
+      85
+    ],
+    [
+      "src/click/types.py",
+      "_is_file_like",
+      1017
+    ],
+    [
+      "src/click/types.py",
+      "_try_to_convert_date",
+      542
+    ],
+    [
+      "src/click/types.py",
+      "get_invalid_choice_message",
+      460
+    ],
+    [
+      "tests/test_context.py",
+      "manager",
+      522
+    ],
+    [
+      "tests/test_termui.py",
+      "_force_tempfile_pager",
+      1167
+    ],
+    [
+      "tests/test_termui.py",
+      "_run_get_pager_file_with_real_pager",
+      687
+    ]
+  ],
+  "edges": [
+    {
+      "caller": {
+        "file": "src/click/_compat.py",
+        "symbol": "get_text_stderr",
+        "line": 354,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click._compat`/get_text_stderr()."
+      },
+      "callee": {
+        "file": "src/click/_compat.py",
+        "symbol": "_force_correct_text_writer",
+        "line": 303,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click._compat`/_force_correct_text_writer()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/_compat.py",
+        "symbol": "get_text_stdout",
+        "line": 347,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click._compat`/get_text_stdout()."
+      },
+      "callee": {
+        "file": "src/click/_compat.py",
+        "symbol": "_force_correct_text_writer",
+        "line": 303,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click._compat`/_force_correct_text_writer()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/_compat.py",
+        "symbol": "_force_correct_text_stream",
+        "line": 241,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click._compat`/_force_correct_text_stream()."
+      },
+      "callee": {
+        "file": "src/click/_compat.py",
+        "symbol": "_make_text_stream",
+        "line": 22,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click._compat`/_make_text_stream()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/_compat.py",
+        "symbol": "_force_correct_text_stream",
+        "line": 241,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click._compat`/_force_correct_text_stream()."
+      },
+      "callee": {
+        "file": "src/click/_compat.py",
+        "symbol": "_stream_is_misconfigured",
+        "line": 212,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click._compat`/_stream_is_misconfigured()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/_termui_impl.py",
+        "symbol": "_pager_contextmanager",
+        "line": 449,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click._termui_impl`/_pager_contextmanager()."
+      },
+      "callee": {
+        "file": "src/click/_termui_impl.py",
+        "symbol": "_nullpager",
+        "line": 669,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click._termui_impl`/_nullpager()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/_winconsole.py",
+        "symbol": "_get_windows_console_stream",
+        "line": 272,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click._winconsole`/_get_windows_console_stream()."
+      },
+      "callee": {
+        "file": "src/click/_winconsole.py",
+        "symbol": "_is_console",
+        "line": 259,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click._winconsole`/_is_console()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/core.py",
+        "symbol": "_parse_args",
+        "line": 1385,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Command#_parse_args()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "_build_opt_tables",
+        "line": 1449,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Command#_build_opt_tables()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/core.py",
+        "symbol": "_parse_decls",
+        "line": 3846,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Option#_parse_decls()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "_check_name_is_normalized",
+        "line": 3826,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Option#_check_name_is_normalized()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/core.py",
+        "symbol": "handle_parse_result",
+        "line": 3290,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Parameter#handle_parse_result()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "_handle_parse_result",
+        "line": 3322,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Parameter#_handle_parse_result()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/core.py",
+        "symbol": "prompt_for_value",
+        "line": 4052,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Option#prompt_for_value()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "_hide_unset",
+        "line": 2858,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Parameter#_hide_unset()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/core.py",
+        "symbol": "to_info_dict",
+        "line": 2865,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Parameter#to_info_dict()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "_hide_unset",
+        "line": 2858,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Parameter#_hide_unset()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/core.py",
+        "symbol": "to_info_dict",
+        "line": 3762,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Option#to_info_dict()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "_hide_unset",
+        "line": 2858,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Parameter#_hide_unset()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/core.py",
+        "symbol": "_parse_args",
+        "line": 1385,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Command#_parse_args()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "_scan_tokens",
+        "line": 1550,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Command#_scan_tokens()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/decorators.py",
+        "symbol": "callback",
+        "line": 385,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.decorators`/confirmation_option().callback()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "abort",
+        "line": 830,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Context#abort()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/decorators.py",
+        "symbol": "callback",
+        "line": 495,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.decorators`/version_option().callback()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "find_root",
+        "line": 748,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Context#find_root()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/core.py",
+        "symbol": "format_options",
+        "line": 2397,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Group#format_options()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "format_commands",
+        "line": 2401,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Group#format_commands()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/core.py",
+        "symbol": "format_help",
+        "line": 1274,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Command#format_help()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "format_epilog",
+        "line": 1336,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Command#format_epilog()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/core.py",
+        "symbol": "get_help_record",
+        "line": 3944,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Option#get_help_record()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "get_help_extra",
+        "line": 3969,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Option#get_help_extra()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_options.py",
+        "symbol": "test_count_default_type_help",
+        "line": 872,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_options`/test_count_default_type_help()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "get_help_extra",
+        "line": 3969,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Option#get_help_extra()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_options.py",
+        "symbol": "test_do_not_show_default_empty_multiple",
+        "line": 1823,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_options`/test_do_not_show_default_empty_multiple()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "get_help_extra",
+        "line": 3969,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Option#get_help_extra()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_options.py",
+        "symbol": "test_do_not_show_no_default",
+        "line": 1814,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_options`/test_do_not_show_no_default()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "get_help_extra",
+        "line": 3969,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Option#get_help_extra()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_options.py",
+        "symbol": "test_dynamic_default_help_special_method",
+        "line": 841,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_options`/test_dynamic_default_help_special_method()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "get_help_extra",
+        "line": 3969,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Option#get_help_extra()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_options.py",
+        "symbol": "test_file_type_help_default",
+        "line": 881,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_options`/test_file_type_help_default()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "get_help_extra",
+        "line": 3969,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Option#get_help_extra()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_options.py",
+        "symbol": "test_hide_false_default_boolean_flag_value",
+        "line": 1745,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_options`/test_hide_false_default_boolean_flag_value()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "get_help_extra",
+        "line": 3969,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Option#get_help_extra()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_options.py",
+        "symbol": "test_intrange_default_help_text",
+        "line": 864,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_options`/test_intrange_default_help_text()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "get_help_extra",
+        "line": 3969,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Option#get_help_extra()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_options.py",
+        "symbol": "test_show_default_boolean_flag_name",
+        "line": 1710,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_options`/test_show_default_boolean_flag_name()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "get_help_extra",
+        "line": 3969,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Option#get_help_extra()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_options.py",
+        "symbol": "test_show_default_precedence",
+        "line": 1849,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_options`/test_show_default_precedence()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "get_help_extra",
+        "line": 3969,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Option#get_help_extra()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_options.py",
+        "symbol": "test_show_default_string",
+        "line": 1762,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_options`/test_show_default_string()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "get_help_extra",
+        "line": 3969,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Option#get_help_extra()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_options.py",
+        "symbol": "test_show_true_default_boolean_flag_value",
+        "line": 1727,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_options`/test_show_true_default_boolean_flag_value()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "get_help_extra",
+        "line": 3969,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Option#get_help_extra()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/core.py",
+        "symbol": "_handle_parse_result",
+        "line": 3322,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Parameter#_handle_parse_result()."
+      },
+      "callee": {
+        "file": "src/click/core.py",
+        "symbol": "set_parameter_source",
+        "line": 943,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.core`/Context#set_parameter_source()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/decorators.py",
+        "symbol": "decorator",
+        "line": 341,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.decorators`/argument().decorator()."
+      },
+      "callee": {
+        "file": "src/click/decorators.py",
+        "symbol": "_param_memo",
+        "line": 310,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.decorators`/_param_memo()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/decorators.py",
+        "symbol": "decorator",
+        "line": 369,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.decorators`/option().decorator()."
+      },
+      "callee": {
+        "file": "src/click/decorators.py",
+        "symbol": "_param_memo",
+        "line": 310,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.decorators`/_param_memo()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/exceptions.py",
+        "symbol": "format_message",
+        "line": 262,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.exceptions`/NoSuchOption#format_message()."
+      },
+      "callee": {
+        "file": "src/click/exceptions.py",
+        "symbol": "_format_possibilities",
+        "line": 26,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.exceptions`/_format_possibilities()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/exceptions.py",
+        "symbol": "format_message",
+        "line": 298,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.exceptions`/NoSuchCommand#format_message()."
+      },
+      "callee": {
+        "file": "src/click/exceptions.py",
+        "symbol": "_format_possibilities",
+        "line": 26,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.exceptions`/_format_possibilities()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/exceptions.py",
+        "symbol": "format_message",
+        "line": 146,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.exceptions`/BadParameter#format_message()."
+      },
+      "callee": {
+        "file": "src/click/exceptions.py",
+        "symbol": "_join_param_hints",
+        "line": 19,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.exceptions`/_join_param_hints()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/exceptions.py",
+        "symbol": "format_message",
+        "line": 184,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.exceptions`/MissingParameter#format_message()."
+      },
+      "callee": {
+        "file": "src/click/exceptions.py",
+        "symbol": "_join_param_hints",
+        "line": 19,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.exceptions`/_join_param_hints()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/formatting.py",
+        "symbol": "indentation",
+        "line": 298,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.formatting`/HelpFormatter#indentation()."
+      },
+      "callee": {
+        "file": "src/click/formatting.py",
+        "symbol": "indent",
+        "line": 159,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.formatting`/HelpFormatter#indent()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/formatting.py",
+        "symbol": "section",
+        "line": 283,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.formatting`/HelpFormatter#section()."
+      },
+      "callee": {
+        "file": "src/click/formatting.py",
+        "symbol": "indent",
+        "line": 159,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.formatting`/HelpFormatter#indent()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/formatting.py",
+        "symbol": "write_dl",
+        "line": 238,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.formatting`/HelpFormatter#write_dl()."
+      },
+      "callee": {
+        "file": "src/click/formatting.py",
+        "symbol": "measure_table",
+        "line": 14,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.formatting`/measure_table()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/shell_completion.py",
+        "symbol": "get_completions",
+        "line": 353,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.shell_completion`/ShellComplete#get_completions()."
+      },
+      "callee": {
+        "file": "src/click/shell_completion.py",
+        "symbol": "_resolve_context",
+        "line": 694,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.shell_completion`/_resolve_context()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/termui.py",
+        "symbol": "_build_prompt",
+        "line": 108,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.termui`/_build_prompt()."
+      },
+      "callee": {
+        "file": "src/click/termui.py",
+        "symbol": "_format_default",
+        "line": 128,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.termui`/_format_default()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/termui.py",
+        "symbol": "confirm",
+        "line": 289,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.termui`/confirm()."
+      },
+      "callee": {
+        "file": "src/click/termui.py",
+        "symbol": "_readline_prompt",
+        "line": 85,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.termui`/_readline_prompt()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/termui.py",
+        "symbol": "prompt_func",
+        "line": 235,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.termui`/prompt().prompt_func()."
+      },
+      "callee": {
+        "file": "src/click/termui.py",
+        "symbol": "_readline_prompt",
+        "line": 85,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.termui`/_readline_prompt()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/types.py",
+        "symbol": "convert",
+        "line": 955,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.types`/File#convert()."
+      },
+      "callee": {
+        "file": "src/click/types.py",
+        "symbol": "_is_file_like",
+        "line": 1017,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.types`/_is_file_like()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/types.py",
+        "symbol": "convert",
+        "line": 548,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.types`/DateTime#convert()."
+      },
+      "callee": {
+        "file": "src/click/types.py",
+        "symbol": "_try_to_convert_date",
+        "line": 542,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.types`/DateTime#_try_to_convert_date()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "src/click/types.py",
+        "symbol": "convert",
+        "line": 436,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.types`/Choice#convert()."
+      },
+      "callee": {
+        "file": "src/click/types.py",
+        "symbol": "get_invalid_choice_message",
+        "line": 460,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.types`/Choice#get_invalid_choice_message()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_types/test_Choice.py",
+        "symbol": "test_choice_get_invalid_choice_message",
+        "line": 4,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_types.test_Choice`/test_choice_get_invalid_choice_message()."
+      },
+      "callee": {
+        "file": "src/click/types.py",
+        "symbol": "get_invalid_choice_message",
+        "line": 460,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `click.types`/Choice#get_invalid_choice_message()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_context.py",
+        "symbol": "test_with_resource",
+        "line": 520,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_context`/test_with_resource()."
+      },
+      "callee": {
+        "file": "tests/test_context.py",
+        "symbol": "manager",
+        "line": 522,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_context`/test_with_resource().manager()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_termui.py",
+        "symbol": "test_tempfile_pager_accepts_text",
+        "line": 1203,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_termui`/test_tempfile_pager_accepts_text()."
+      },
+      "callee": {
+        "file": "tests/test_termui.py",
+        "symbol": "_force_tempfile_pager",
+        "line": 1167,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_termui`/_force_tempfile_pager()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_termui.py",
+        "symbol": "test_tempfile_pager_closes_file_before_unlink",
+        "line": 1275,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_termui`/test_tempfile_pager_closes_file_before_unlink()."
+      },
+      "callee": {
+        "file": "tests/test_termui.py",
+        "symbol": "_force_tempfile_pager",
+        "line": 1167,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_termui`/_force_tempfile_pager()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_termui.py",
+        "symbol": "test_tempfile_pager_handles_ansi",
+        "line": 1236,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_termui`/test_tempfile_pager_handles_ansi()."
+      },
+      "callee": {
+        "file": "tests/test_termui.py",
+        "symbol": "_force_tempfile_pager",
+        "line": 1167,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_termui`/_force_tempfile_pager()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_termui.py",
+        "symbol": "test_tempfile_pager_passes_pager_params",
+        "line": 1259,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_termui`/test_tempfile_pager_passes_pager_params()."
+      },
+      "callee": {
+        "file": "tests/test_termui.py",
+        "symbol": "_force_tempfile_pager",
+        "line": 1167,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_termui`/_force_tempfile_pager()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "tests/test_termui.py",
+        "symbol": "test_get_pager_file_with_real_pager_binary_stream",
+        "line": 740,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_termui`/test_get_pager_file_with_real_pager_binary_stream()."
+      },
+      "callee": {
+        "file": "tests/test_termui.py",
+        "symbol": "_run_get_pager_file_with_real_pager",
+        "line": 687,
+        "scip_symbol": "scip-python python click 656c391b60c93f2cb052967f7e9c66a8d678900d `tests.test_termui`/_run_get_pager_file_with_real_pager()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    }
+  ],
+  "callers": {
+    "_build_opt_tables": [
+      [
+        "src/click/core.py",
+        "_parse_args",
+        1385
+      ]
+    ],
+    "_check_name_is_normalized": [
+      [
+        "src/click/core.py",
+        "_parse_decls",
+        3846
+      ]
+    ],
+    "_force_correct_text_writer": [
+      [
+        "src/click/_compat.py",
+        "get_text_stderr",
+        354
+      ],
+      [
+        "src/click/_compat.py",
+        "get_text_stdout",
+        347
+      ]
+    ],
+    "_force_tempfile_pager": [
+      [
+        "tests/test_termui.py",
+        "test_tempfile_pager_accepts_text",
+        1203
+      ],
+      [
+        "tests/test_termui.py",
+        "test_tempfile_pager_closes_file_before_unlink",
+        1275
+      ],
+      [
+        "tests/test_termui.py",
+        "test_tempfile_pager_handles_ansi",
+        1236
+      ],
+      [
+        "tests/test_termui.py",
+        "test_tempfile_pager_passes_pager_params",
+        1259
+      ]
+    ],
+    "_format_default": [
+      [
+        "src/click/termui.py",
+        "_build_prompt",
+        108
+      ]
+    ],
+    "_format_possibilities": [
+      [
+        "src/click/exceptions.py",
+        "format_message",
+        262
+      ],
+      [
+        "src/click/exceptions.py",
+        "format_message",
+        298
+      ]
+    ],
+    "_handle_parse_result": [
+      [
+        "src/click/core.py",
+        "handle_parse_result",
+        3290
+      ]
+    ],
+    "_hide_unset": [
+      [
+        "src/click/core.py",
+        "prompt_for_value",
+        4052
+      ],
+      [
+        "src/click/core.py",
+        "to_info_dict",
+        2865
+      ],
+      [
+        "src/click/core.py",
+        "to_info_dict",
+        3762
+      ]
+    ],
+    "_is_console": [
+      [
+        "src/click/_winconsole.py",
+        "_get_windows_console_stream",
+        272
+      ]
+    ],
+    "_is_file_like": [
+      [
+        "src/click/types.py",
+        "convert",
+        955
+      ]
+    ],
+    "_join_param_hints": [
+      [
+        "src/click/exceptions.py",
+        "format_message",
+        146
+      ],
+      [
+        "src/click/exceptions.py",
+        "format_message",
+        184
+      ]
+    ],
+    "_make_text_stream": [
+      [
+        "src/click/_compat.py",
+        "_force_correct_text_stream",
+        241
+      ]
+    ],
+    "_nullpager": [
+      [
+        "src/click/_termui_impl.py",
+        "_pager_contextmanager",
+        449
+      ]
+    ],
+    "_param_memo": [
+      [
+        "src/click/decorators.py",
+        "decorator",
+        341
+      ],
+      [
+        "src/click/decorators.py",
+        "decorator",
+        369
+      ]
+    ],
+    "_readline_prompt": [
+      [
+        "src/click/termui.py",
+        "confirm",
+        289
+      ],
+      [
+        "src/click/termui.py",
+        "prompt_func",
+        235
+      ]
+    ],
+    "_resolve_context": [
+      [
+        "src/click/shell_completion.py",
+        "get_completions",
+        353
+      ]
+    ],
+    "_run_get_pager_file_with_real_pager": [
+      [
+        "tests/test_termui.py",
+        "test_get_pager_file_with_real_pager_binary_stream",
+        740
+      ]
+    ],
+    "_scan_tokens": [
+      [
+        "src/click/core.py",
+        "_parse_args",
+        1385
+      ]
+    ],
+    "_stream_is_misconfigured": [
+      [
+        "src/click/_compat.py",
+        "_force_correct_text_stream",
+        241
+      ]
+    ],
+    "_try_to_convert_date": [
+      [
+        "src/click/types.py",
+        "convert",
+        548
+      ]
+    ],
+    "abort": [
+      [
+        "src/click/decorators.py",
+        "callback",
+        385
+      ]
+    ],
+    "find_root": [
+      [
+        "src/click/decorators.py",
+        "callback",
+        495
+      ]
+    ],
+    "format_commands": [
+      [
+        "src/click/core.py",
+        "format_options",
+        2397
+      ]
+    ],
+    "format_epilog": [
+      [
+        "src/click/core.py",
+        "format_help",
+        1274
+      ]
+    ],
+    "get_help_extra": [
+      [
+        "src/click/core.py",
+        "get_help_record",
+        3944
+      ],
+      [
+        "tests/test_options.py",
+        "test_count_default_type_help",
+        872
+      ],
+      [
+        "tests/test_options.py",
+        "test_do_not_show_default_empty_multiple",
+        1823
+      ],
+      [
+        "tests/test_options.py",
+        "test_do_not_show_no_default",
+        1814
+      ],
+      [
+        "tests/test_options.py",
+        "test_dynamic_default_help_special_method",
+        841
+      ],
+      [
+        "tests/test_options.py",
+        "test_file_type_help_default",
+        881
+      ],
+      [
+        "tests/test_options.py",
+        "test_hide_false_default_boolean_flag_value",
+        1745
+      ],
+      [
+        "tests/test_options.py",
+        "test_intrange_default_help_text",
+        864
+      ],
+      [
+        "tests/test_options.py",
+        "test_show_default_boolean_flag_name",
+        1710
+      ],
+      [
+        "tests/test_options.py",
+        "test_show_default_precedence",
+        1849
+      ],
+      [
+        "tests/test_options.py",
+        "test_show_default_string",
+        1762
+      ],
+      [
+        "tests/test_options.py",
+        "test_show_true_default_boolean_flag_value",
+        1727
+      ]
+    ],
+    "get_invalid_choice_message": [
+      [
+        "src/click/types.py",
+        "convert",
+        436
+      ],
+      [
+        "tests/test_types/test_Choice.py",
+        "test_choice_get_invalid_choice_message",
+        4
+      ]
+    ],
+    "indent": [
+      [
+        "src/click/formatting.py",
+        "indentation",
+        298
+      ],
+      [
+        "src/click/formatting.py",
+        "section",
+        283
+      ]
+    ],
+    "manager": [
+      [
+        "tests/test_context.py",
+        "test_with_resource",
+        520
+      ]
+    ],
+    "measure_table": [
+      [
+        "src/click/formatting.py",
+        "write_dl",
+        238
+      ]
+    ],
+    "set_parameter_source": [
+      [
+        "src/click/core.py",
+        "_handle_parse_result",
+        3322
+      ]
+    ]
+  },
+  "unattributed_callees": [],
+  "value_referenced_callees": [],
+  "indexed_files": [
+    "docs/conf.py",
+    "examples/aliases/aliases.py",
+    "examples/colors/colors.py",
+    "examples/completion/completion.py",
+    "examples/complex/complex/__init__.py",
+    "examples/complex/complex/cli.py",
+    "examples/complex/complex/commands/__init__.py",
+    "examples/complex/complex/commands/cmd_init.py",
+    "examples/complex/complex/commands/cmd_status.py",
+    "examples/imagepipe/imagepipe.py",
+    "examples/inout/inout.py",
+    "examples/naval/naval.py",
+    "examples/repo/repo.py",
+    "examples/termui/termui.py",
+    "examples/validation/validation.py",
+    "src/click/__init__.py",
+    "src/click/_base_utils.py",
+    "src/click/_compat.py",
+    "src/click/_termui_impl.py",
+    "src/click/_textwrap.py",
+    "src/click/_utils.py",
+    "src/click/_winconsole.py",
+    "src/click/core.py",
+    "src/click/decorators.py",
+    "src/click/exceptions.py",
+    "src/click/formatting.py",
+    "src/click/globals.py",
+    "src/click/shell_completion.py",
+    "src/click/termui.py",
+    "src/click/testing.py",
+    "src/click/types.py",
+    "src/click/utils.py",
+    "tests/conftest.py",
+    "tests/test_abort_interrupt.py",
+    "tests/test_arguments.py",
+    "tests/test_basic.py",
+    "tests/test_chain.py",
+    "tests/test_command_decorators.py",
+    "tests/test_commands.py",
+    "tests/test_compat.py",
+    "tests/test_context.py",
+    "tests/test_custom_classes.py",
+    "tests/test_defaults.py",
+    "tests/test_deprecations.py",
+    "tests/test_exceptions/__init__.py",
+    "tests/test_exceptions/test_FileError.py",
+    "tests/test_formatting.py",
+    "tests/test_imports.py",
+    "tests/test_info_dict.py",
+    "tests/test_normalization.py",
+    "tests/test_options.py",
+    "tests/test_parser.py",
+    "tests/test_shell_completion.py",
+    "tests/test_stream_lifecycle.py",
+    "tests/test_termui.py",
+    "tests/test_testing.py",
+    "tests/test_types/__init__.py",
+    "tests/test_types/test_Choice.py",
+    "tests/test_types/test_File.py",
+    "tests/test_types/test_FloatRange.py",
+    "tests/test_types/test_FuncParamType.py",
+    "tests/test_types/test_IntRange.py",
+    "tests/test_types/test_ParamType.py",
+    "tests/test_types/test_Path.py",
+    "tests/test_types/test_convert_type.py",
+    "tests/test_utils/__init__.py",
+    "tests/test_utils/test_KeepOpenFile.py",
+    "tests/test_utils/test_LazyFile.py",
+    "tests/test_utils/test__detect_program_name.py",
+    "tests/test_utils/test__expand_args.py",
+    "tests/test_utils/test_confirm.py",
+    "tests/test_utils/test_echo.py",
+    "tests/test_utils/test_echo_via_pager.py",
+    "tests/test_utils/test_format_filename.py",
+    "tests/test_utils/test_make_default_short_help.py",
+    "tests/test_utils/test_open_file.py",
+    "tests/test_utils/test_prompt.py",
+    "tests/test_utils/test_sentinel.py",
+    "tests/test_utils/test_style.py",
+    "tests/typing/typing_aliased_group.py",
+    "tests/typing/typing_confirmation_option.py",
+    "tests/typing/typing_edit.py",
+    "tests/typing/typing_group_kw_options.py",
+    "tests/typing/typing_help_option.py",
+    "tests/typing/typing_options.py",
+    "tests/typing/typing_password_option.py",
+    "tests/typing/typing_path.py",
+    "tests/typing/typing_progressbar.py",
+    "tests/typing/typing_prompt.py",
+    "tests/typing/typing_simple_example.py",
+    "tests/typing/typing_version_option.py"
+  ],
+  "unresolved_names": [],
+  "sampling": {
+    "seed": "devmap-parity",
+    "requested": 30,
+    "eligible": 122,
+    "chosen": 30
+  }
+}

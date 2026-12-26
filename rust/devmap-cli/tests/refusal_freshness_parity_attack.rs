@@ -143,11 +143,18 @@ fn the_cli_and_the_mcp_dispatch_disclose_the_same_freshness_for_a_refusal() {
     let db = devmap_extract::paths::store_path(&root);
     let lazy_store = Store::open_read_only(&db).unwrap();
     lazy_store.enable_lazy_source_verification();
-    let lazy_slot =
-        Arc::new(StoreSlot::ready(db.clone(), Arc::new(lazy_store)).with_tool_set(ToolSet::All));
+    // Full answers: the default shape does not repeat an inner verdict equal to
+    // the answer's own, and the CLI prints both.
+    let lazy_slot = Arc::new(
+        StoreSlot::ready(db.clone(), Arc::new(lazy_store))
+            .with_tool_set(ToolSet::All)
+            .with_full_answers(true),
+    );
     let unverified_store = Store::open_read_only(&db).unwrap();
     let unverified_slot = Arc::new(
-        StoreSlot::ready(db.clone(), Arc::new(unverified_store)).with_tool_set(ToolSet::All),
+        StoreSlot::ready(db.clone(), Arc::new(unverified_store))
+            .with_tool_set(ToolSet::All)
+            .with_full_answers(true),
     );
 
     // (label, CLI argv, MCP tool, MCP arguments)

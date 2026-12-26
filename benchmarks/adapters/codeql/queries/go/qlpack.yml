@@ -1,0 +1,4 @@
+name: devcouncil/parity-go
+version: 0.0.1
+dependencies:
+  codeql/go-all: "*"

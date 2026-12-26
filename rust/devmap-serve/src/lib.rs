@@ -9,6 +9,7 @@ pub mod cache_sync;
 pub mod daemon;
 pub mod diag;
 pub mod mcp;
+mod mcp_answer;
 pub mod mcp_http;
 pub mod protocol;
 pub mod repo_scope;

@@ -245,11 +245,17 @@ fn devmap_lean_tcb_kernel_and_lean4checker_tiers_fail_closed_on_missing_bad_axio
     assert!(!hung.status.success());
     if let Ok(pid_txt) = fs::read_to_string(&pid_file) {
         if let Ok(pid) = pid_txt.trim().parse::<i32>() {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            // A killed grandchild answers signal 0 until init reaps it, and a
+            // container's init may take a second over that. Its `sleep 30`
+            // outlives this wait, so a survivor is still caught.
             // SAFETY: kill(pid, 0) only probes process existence without sending a signal.
-            let alive = unsafe { libc::kill(pid, 0) == 0 };
+            let alive = || unsafe { libc::kill(pid, 0) == 0 };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while alive() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
             assert!(
-                !alive,
+                !alive(),
                 "grandchild pid {pid} survived lean kernel timeout process-group teardown"
             );
         }

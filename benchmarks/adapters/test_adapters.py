@@ -130,7 +130,9 @@ class FabricatedFlagRejectionTests(unittest.TestCase):
     def test_semgrep_always_passes_lang_flag_and_language_specific_pattern(self) -> None:
         plugin = get_plugin("semgrep")
         root = Path("/tmp/repo")
-        state = Path("/tmp/state")
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        state = Path(scratch.name)
 
         for lang, expected_prefix in (
             ("python", "def target("),
@@ -144,10 +146,14 @@ class FabricatedFlagRejectionTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--lang") + 1], lang)
             pat = cmd[cmd.index("--pattern") + 1]
             self.assertTrue(pat.startswith(expected_prefix), (lang, pat))
+            # `func target(...) ...` is a syntax error to Semgrep, and the Rust form matches nothing.
+            self.assertTrue(pat.endswith(": ..." if lang == "python" else "{ ... }"), (lang, pat))
 
             blast_cmd = plugin.blast_pattern_command(ctx, "target").argv
-            self.assertIn("--lang", blast_cmd, lang)
-            self.assertEqual(blast_cmd[blast_cmd.index("--lang") + 1], lang)
+            rule = json.loads(Path(blast_cmd[blast_cmd.index("--config") + 1]).read_text())["rules"][0]
+            self.assertEqual(rule["languages"], [lang])
+            # A method call is a call too: `x.target()` was missed by `target(...)` alone.
+            self.assertEqual([p["pattern"] for p in rule["pattern-either"]], ["target(...)", "$RECEIVER.target(...)"])
 
     def test_aider_uses_show_repo_map_and_marks_callers_unsupported(self) -> None:
         plugin = get_plugin("aider")
@@ -167,6 +173,22 @@ class FabricatedFlagRejectionTests(unittest.TestCase):
         sample_map = "src/service.py:\n⋮...\n│def direct_target():\n⋮...\n"
         self.assertEqual(parse_aider_repo_map(sample_map), {("src/service.py", "direct_target")})
 
+    def test_codeql_go_database_includes_test_files(self) -> None:
+        for language, included in (("go", True), ("python", False)):
+            ctx = PeerContext(binary="/bin/codeql", root=Path("/r"), state=Path("/s"), project="p", language=language)
+            argv = get_plugin("codeql").build_command(ctx).argv
+            self.assertEqual("--extractor-option=go.extract_tests=true" in argv, included)
+
+    def test_impact_names_the_defining_file_and_cbm_owns_its_daemon(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            ctx = PeerContext(binary="/bin/x", root=state, state=state, project="p", def_file="src/a.py")
+            for peer in ("gitnexus", "codegraph"):  # DevMap is given the file too.
+                argv = get_plugin(peer).impact_command(ctx, "group").argv
+                self.assertEqual(argv[argv.index("--file") + 1], "src/a.py")
+            one, two = (get_plugin("cbm").env_overrides(state / name)["CBM_RUNTIME_DIR"] for name in "ab")
+            self.assertNotEqual(one, two)
+
     def test_serena_uses_project_index_and_mcp_not_cli_find_referencing_symbols(self) -> None:
         plugin = get_plugin("serena")
         root = Path("/tmp/repo")
@@ -174,9 +196,13 @@ class FabricatedFlagRejectionTests(unittest.TestCase):
         ctx = PeerContext(binary="/bin/serena", root=root, state=state, project="p")
 
         build_cmd = plugin.build(ctx, cold=True)
-        self.assertEqual(build_cmd, ["/bin/serena", "project", "index", str(root)])
+        self.assertEqual(build_cmd, ["/bin/serena", "project", "index", str(root), "--language", "python"])
         self.assertIsNone(plugin.callers(ctx, "target"))
-        self.assertEqual(plugin.server(ctx), ["/bin/serena", "start-mcp-server", "--project", str(root)])
+        server = plugin.server(ctx)
+        self.assertEqual(server[:4], ["/bin/serena", "start-mcp-server", "--project", str(root)])
+        # uv would otherwise ask PyPI again from an environment with no network.
+        self.assertEqual(plugin.env_overrides(state)["UV_OFFLINE"], "1")
+        self.assertEqual(server[server.index("--agent-interface") + 1], "tools")
         self.assertEqual(plugin.search_mcp(ctx, "target").tool, "find_symbol")
         self.assertEqual(plugin.callers_mcp(ctx, "target").tool, "find_referencing_symbols")
 
@@ -192,7 +218,7 @@ class PreflightAndDirectTimingTests(unittest.TestCase):
                 "if args == ['--version']: print('serena 2.1.0')\n"
                 "elif args == ['--help']: print('Commands: project start-mcp-server')\n"
                 "elif args == ['project', '--help']: print('Subcommands: index')\n"
-                "elif args == ['start-mcp-server', '--help']: print('Options: --project PATH')\n"
+                "elif args == ['start-mcp-server', '--help']: print('Options: --project PATH --agent-interface tools')\n"
                 "elif args and args[0] == 'start-mcp-server':\n"
                 "    for line in sys.stdin:\n"
                 "        req = json.loads(line)\n"
@@ -229,7 +255,7 @@ class PreflightAndDirectTimingTests(unittest.TestCase):
                 "if args == ['--version']: print('serena 2.1.0')\n"
                 "elif args == ['--help']: print('Commands: project start-mcp-server')\n"
                 "elif args == ['project', '--help']: print('Subcommands: index')\n"
-                "elif args == ['start-mcp-server', '--help']: print('Options: --project PATH')\n"
+                "elif args == ['start-mcp-server', '--help']: print('Options: --project PATH --agent-interface tools')\n"
                 "elif args and args[0] == 'start-mcp-server':\n"
                 "    for line in sys.stdin:\n"
                 "        req = json.loads(line)\n"
@@ -290,7 +316,9 @@ class PreflightAndDirectTimingTests(unittest.TestCase):
             self.assertEqual(adapter.build(True)[0], bin_path, peer)
             self.assertEqual(adapter.search("sym")[0], bin_path, peer)
             self.assertEqual(adapter.callers("sym")[0], bin_path, peer)
-            self.assertEqual(adapter.server()[0], bin_path, peer)
+            server = "/opt/peers/graphify-mcp" if peer == "graphify" else bin_path
+            # Gortex needs a shell as its parent; only warm MCP calls are timed.
+            self.assertEqual(adapter.server()[3 if peer == "gortex" else 0], server, peer)
 
 
 if __name__ == "__main__":

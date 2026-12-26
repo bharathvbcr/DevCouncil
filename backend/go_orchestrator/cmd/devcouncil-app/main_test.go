@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -560,5 +561,35 @@ func TestBuildServerWiresRelayNotifierOnFailingPRGate(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReviewDeadlineFlag(t *testing.T) {
+	t.Setenv("DEVCOUNCIL_WEBHOOK_SECRET", "")
+	if code := run([]string{"--review-deadline", "soon"}); code != 64 {
+		t.Errorf("an unreadable deadline: exit %d, want 64", code)
+	}
+	if code := run([]string{"--review-deadline", "45m"}); code != 2 {
+		t.Errorf("a valid deadline: exit %d, want 2 for the missing secret", code)
+	}
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(t.TempDir(), "app.pem")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEVCOUNCIL_WEBHOOK_SECRET", "whsec_deadline")
+	for set, want := range map[time.Duration]time.Duration{45 * time.Minute: 45 * time.Minute, 0: prgateapp.DefaultReviewDeadline} {
+		srv, _, err := buildServerAndCacheFromEnv(appConfig{appID: "999", privateKeyFile: keyPath, reviewDeadline: set})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := time.Duration(reflect.ValueOf(srv).Elem().FieldByName("reviewDeadline").Int()); got != want {
+			t.Errorf("deadline %s became %s, want %s", set, got, want)
+		}
+		_ = srv.Shutdown(t.Context())
 	}
 }

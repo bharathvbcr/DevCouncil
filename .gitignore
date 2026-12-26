@@ -460,9 +460,6 @@ libgusset.a
 .history/
 cmake-build-*/
 
-# Literal directory created when a hook fails to expand ${CLAUDE_PROJECT_DIR}
-/${CLAUDE_PROJECT_DIR}/
-
 # Swift / Xcode (Apple-platform shells)
 .build/
 .swiftpm/

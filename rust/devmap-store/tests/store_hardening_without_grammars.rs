@@ -902,7 +902,7 @@ fn a_v16_store_migrates_to_the_payload_split_and_keeps_its_rows() {
             .unwrap();
         }
         // Put the flat v27 tables back, then collapse to the pre-split shape.
-        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_TO_V45).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V39_TO_V38).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V34_TO_V33).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V33_TO_V32).unwrap();

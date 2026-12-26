@@ -1,0 +1,358 @@
+package prgateapp
+
+import (
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+)
+
+const (
+	maxReviewFindingsListed = 25
+	// maxReviewSummaryBytes caps the reviewers' summary before sanitizing, which
+	// can lengthen it about fourfold.
+	maxReviewSummaryBytes = 10_000
+	// maxReviewAnnotationBytes caps one finding in an annotation.
+	maxReviewAnnotationBytes = 1000
+	// inlineReviewTimeout bounds everything done to post inline comments, so the
+	// check itself still gets completed when that is slow.
+	inlineReviewTimeout = 25 * time.Second
+)
+
+// reviewRecordMatchesCommits reports whether a signed record is about exactly
+// this change. A signature proves who reviewed; only these two digests, which
+// the signature covers, say what. Without the check a record earned on one
+// commit could be presented for another.
+//
+// Manvi derives them in serve/pr_review.go whenever the job names no criterion
+// of its own, and the worker's jobs never do:
+//
+//	subject_hash     = "commit-sha256:" + hex(sha256(head))
+//	criterion_sha256 = hex(sha256("pr-review:" + base + ".." + head))
+func reviewRecordMatchesCommits(rec dc.ReviewRecord, baseSHA, headSHA string) bool {
+	if !gitrev.IsSHA40(baseSHA) || !gitrev.IsSHA40(headSHA) {
+		return false
+	}
+	subject := sha256.Sum256([]byte(headSHA))
+	criterion := sha256.Sum256([]byte("pr-review:" + baseSHA + ".." + headSHA))
+	return rec.SubjectHash == "commit-sha256:"+hex.EncodeToString(subject[:]) &&
+		rec.CriterionSHA256 == hex.EncodeToString(criterion[:])
+}
+
+// parseFindingLocation splits a signed "path:line" location. It reports false
+// for one with no line, which says which file but not where to put a comment.
+func parseFindingLocation(location string) (path string, line int, ok bool) {
+	location = strings.TrimSpace(location)
+	at := strings.LastIndexByte(location, ':')
+	if at <= 0 {
+		return "", 0, false
+	}
+	line, err := strconv.Atoi(location[at+1:])
+	if err != nil || line <= 0 || gitrev.CheckRepoPath(location[:at]) != nil {
+		return "", 0, false
+	}
+	return location[:at], line, true
+}
+
+func findingSeverityRank(s dc.FindingSeverity) int {
+	switch s {
+	case dc.SeverityBlocker:
+		return 0
+	case dc.SeverityMajor:
+		return 1
+	default:
+		return 2
+	}
+}
+
+// sortedFindings returns the findings with the open ones first and, among
+// those, the worst first, so that a limit cuts what matters least.
+func sortedFindings(findings []dc.ReviewFinding) []dc.ReviewFinding {
+	out := slices.Clone(findings)
+	settled := func(f dc.ReviewFinding) int {
+		if f.Resolution == dc.ResolutionOpen {
+			return 0
+		}
+		return 1
+	}
+	slices.SortStableFunc(out, func(a, b dc.ReviewFinding) int {
+		return cmp.Or(cmp.Compare(settled(a), settled(b)), cmp.Compare(findingSeverityRank(a.Severity), findingSeverityRank(b.Severity)))
+	})
+	return out
+}
+
+// placeableFindings returns the open findings that name a line, worst first,
+// and how many open ones do not. The result carries the reviewers' own text.
+func placeableFindings(rec dc.ReviewRecord) (placed []PRReviewComment, unplaced int) {
+	for _, f := range sortedFindings(rec.Findings) {
+		if f.Resolution != dc.ResolutionOpen {
+			continue
+		}
+		path, line, ok := parseFindingLocation(f.Location)
+		if !ok {
+			unplaced++
+			continue
+		}
+		placed = append(placed, PRReviewComment{
+			Path: path, Line: line, Side: "RIGHT", Severity: string(f.Severity),
+			Persona: f.Persona, Quote: f.Quote, Category: f.Category, Confidence: f.Confidence,
+			Body: f.Summary,
+		})
+	}
+	return placed, unplaced
+}
+
+// reviewCleaner makes text the reviewers wrote safe to publish in a check, which
+// is only scrubbed as a whole after this: by then a redaction could bring a
+// mention or an image back to life.
+type reviewCleaner struct {
+	ctx      context.Context
+	scrubber *redact.Scrubber
+	failed   bool // after one failure the rest is withheld without waiting for more
+}
+
+func (s *Server) newReviewCleaner(ctx context.Context) *reviewCleaner {
+	return &reviewCleaner{ctx: ctx, scrubber: s.cfg.Scrubber}
+}
+
+func (c *reviewCleaner) scrub(text string) (string, error) {
+	if c.failed {
+		return "", errors.New("an earlier redaction failed")
+	}
+	clean, err := c.scrubber.Scrub(c.ctx, text)
+	c.failed = err != nil
+	return clean, err
+}
+
+// markdown cleans text and keeps about maxBytes of it. The cut comes after a
+// first scrub, which must see whole tokens, and before sanitizing.
+func (c *reviewCleaner) markdown(text string, maxBytes int) string {
+	if strings.TrimSpace(text) == "" {
+		return ""
+	}
+	text, err := prgate.UncoverReviewMarkdown(text, c.scrub)
+	if err == nil {
+		if len(text) > maxBytes {
+			text = strings.ToValidUTF8(text[:maxBytes], "") + "…"
+		}
+		text, err = prgate.CleanReviewMarkdown(text, c.scrub)
+	}
+	if err != nil {
+		return "(withheld: redaction failed)"
+	}
+	return text
+}
+
+// line is markdown for text that must stay on one line.
+func (c *reviewCleaner) line(text string, maxBytes int) string {
+	return c.markdown(strings.Join(strings.Fields(text), " "), maxBytes)
+}
+
+// finding is line for a finding's text, which must not come out empty. On one line,
+// text that starts with a code fence is all fence and shows nothing. Its first
+// readable line then stands in for it.
+func (c *reviewCleaner) finding(text string, maxBytes int) string {
+	if line := c.line(text, maxBytes); line != "" {
+		return line
+	}
+	// The scrub must see all of the text: a line of a key on its own is no key.
+	text, err := prgate.UncoverReviewMarkdown(text, c.scrub)
+	if err != nil {
+		return c.markdown(text, maxBytes)
+	}
+	for line := range strings.Lines(text) {
+		if prgate.SanitizeReviewMarkdown(line) != "" {
+			return c.line(line, maxBytes)
+		}
+	}
+	return "(no text)"
+}
+
+// inlineReviewResult says what became of the findings that name a line.
+type inlineReviewResult struct {
+	posted      int
+	alreadyOpen int
+	omitted     int
+}
+
+// inlineReviewMemory holds what became of the inline comments of each result, by
+// reviewResultKey. It keeps the last DefaultDeliveryMaxEntries.
+type inlineReviewMemory struct {
+	mu      sync.Mutex
+	results map[string]inlineReviewResult
+	order   []string
+}
+
+func newInlineReviewMemory() *inlineReviewMemory {
+	return &inlineReviewMemory{results: make(map[string]inlineReviewResult)}
+}
+
+// claim returns what is held for key, or holds meanwhile for it and returns
+// false. The caller must then call record or release.
+func (m *inlineReviewMemory) claim(key string, meanwhile inlineReviewResult) (inlineReviewResult, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if held, ok := m.results[key]; ok {
+		return held, true
+	}
+	if len(m.order) >= DefaultDeliveryMaxEntries {
+		delete(m.results, m.order[0])
+		m.order = m.order[1:]
+	}
+	m.results[key] = meanwhile
+	m.order = append(m.order, key)
+	return inlineReviewResult{}, false
+}
+
+func (m *inlineReviewMemory) record(key string, result inlineReviewResult) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.results[key]; ok {
+		m.results[key] = result
+	}
+}
+
+func (m *inlineReviewMemory) release(key string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.results, key)
+	m.order = slices.DeleteFunc(m.order, func(k string) bool { return k == key })
+}
+
+// reviewCheckKey identifies the check a callback completes.
+func reviewCheckKey(payload ReviewCallbackPayload) string {
+	return fmt.Sprintf("%d:%s/%s:%d", payload.InstallationID, strings.ToLower(payload.Owner), strings.ToLower(payload.Repo), payload.CheckRunID)
+}
+
+// reviewResultKey identifies one job's result for a check.
+func reviewResultKey(payload ReviewCallbackPayload) string {
+	return reviewCheckKey(payload) + ":" + payload.JobID
+}
+
+// recordingCommentLister remembers what it listed, to tell a finding that was
+// already posted from one that could not be.
+type recordingCommentLister struct {
+	list     OwnReviewCommentLister
+	token    string
+	existing []prgate.ExistingReviewComment
+}
+
+func (l *recordingCommentLister) ListPullRequestReviewComments(ctx context.Context, owner, repo string, prNumber int) ([]prgate.ExistingReviewComment, error) {
+	existing, err := l.list.ListOwnReviewComments(ctx, l.token, owner, repo, prNumber)
+	if err == nil {
+		l.existing = existing
+	}
+	return existing, err
+}
+
+// postInlineReview posts the findings as comments on their lines. It returns
+// false if that is turned off, the commit is not known to be the pull request's
+// head, or GitHub refuses, which it does for the whole review if one line is not
+// part of the diff. The caller then shows them as annotations instead.
+func (s *Server) postInlineReview(ctx context.Context, token string, payload ReviewCallbackPayload, placed []PRReviewComment) (inlineReviewResult, bool) {
+	if !s.cfg.EnableInlineReviewComments || payload.PullNumber <= 0 || len(placed) == 0 {
+		return inlineReviewResult{}, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, inlineReviewTimeout)
+	defer cancel()
+	log := s.logger().With("owner", payload.Owner, "repo", payload.Repo, "pull_number", payload.PullNumber)
+
+	head, err := s.pullRequestHeadSHA(ctx, token, payload.Owner, payload.Repo, payload.PullNumber)
+	if err != nil {
+		log.Warn("inline review not posted: could not confirm the head commit", "error", err)
+		return inlineReviewResult{}, false
+	}
+	if head != payload.HeadSHA {
+		return inlineReviewResult{}, false
+	}
+
+	// The relay delivers a result again if it missed the reply. Fingerprints
+	// find the comments already posted, but a finding that quotes no code has
+	// none, so the review itself is remembered too.
+	key := reviewResultKey(payload)
+	if earlier, repeat := s.inlineReviews.claim(key, inlineReviewResult{alreadyOpen: len(placed)}); repeat {
+		// What was left out the first time still is, and has to be said again.
+		return inlineReviewResult{alreadyOpen: earlier.posted + earlier.alreadyOpen, omitted: earlier.omitted}, true
+	}
+	posted := false
+	defer func() {
+		if !posted {
+			s.inlineReviews.release(key)
+		}
+	}()
+
+	comments := make([]PullRequestReviewComment, 0, len(placed))
+	for _, f := range placed {
+		text, err := prgate.UncoverReviewMarkdown(f.Body, s.newReviewCleaner(ctx).scrub)
+		if err != nil {
+			log.Warn("inline review not posted: redaction failed", "error", err)
+			return inlineReviewResult{}, false
+		}
+		comments = append(comments, PullRequestReviewComment{
+			Path: f.Path, Line: f.Line, Side: f.Side, Severity: f.Severity,
+			Body: prgate.RenderInlineFinding(prgate.InlineFinding{
+				Path: f.Path, Line: f.Line, Side: f.Side, Severity: f.Severity, Persona: f.Persona,
+				Category: f.Category, Confidence: f.Confidence, Quote: f.Quote, Body: text,
+			}),
+			Fingerprint: prgate.FindingFingerprint(f.Path, f.Category, f.Quote),
+		})
+	}
+	var (
+		lister   prgate.ReviewCommentLister
+		recorder *recordingCommentLister
+	)
+	if list, ok := s.cfg.GitHub.(OwnReviewCommentLister); ok {
+		recorder = &recordingCommentLister{list: list, token: token}
+		lister = recorder
+	}
+	review, ok, err := prgate.PreparePullRequestReview(ctx, lister, payload.Owner, payload.Repo, payload.PullNumber, PullRequestReviewRequest{
+		CommitID: payload.HeadSHA,
+		Body: fmt.Sprintf("### DevCouncil Manvi review of `%s`\n\nThe verdict and every finding are in the `%s` check.",
+			payload.HeadSHA[:12], ManviReviewCheckRunName),
+		Comments: comments,
+	}, s.cfg.Scrubber)
+	if err != nil {
+		log.Warn("inline review not posted: scrubbing failed", "error", err)
+		return inlineReviewResult{}, false
+	}
+	result := inlineReviewResult{posted: len(review.Comments)}
+	if recorder != nil {
+		_, result.alreadyOpen = prgate.SelectNewFindings(recorder.existing, comments)
+	}
+	result.omitted = len(comments) - result.posted - result.alreadyOpen
+	if !ok || result.posted == 0 {
+		// Nothing new to say. A review with no comments would only be noise.
+		if posted = result.alreadyOpen > 0; posted {
+			s.inlineReviews.record(key, result)
+		}
+		return result, posted
+	}
+	if _, err := s.cfg.GitHub.CreatePullRequestReview(ctx, token, payload.Owner, payload.Repo, payload.PullNumber, review); err != nil {
+		log.Warn("inline review not posted, using annotations", "error", err)
+		return inlineReviewResult{}, false
+	}
+	posted = true
+	s.inlineReviews.record(key, result)
+	return result, true
+}
+
+// pullRequestHeadSHA returns the pull request's head as GitHub has it now.
+func (s *Server) pullRequestHeadSHA(ctx context.Context, token, owner, repo string, number int) (string, error) {
+	reader, ok := s.cfg.GitHub.(PullRequestHeadReader)
+	if !ok {
+		return "", errGitHubCapabilityUnsupported
+	}
+	return reader.PullRequestHeadSHA(ctx, token, owner, repo, number)
+}

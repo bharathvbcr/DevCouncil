@@ -39,9 +39,12 @@ package-index URL/URI names; see verify-sandbox-security-impact.md) is refused t
 the run's evidence. Each command
 is bounded by a 30-minute timeout (`verify.CommandTimeout`) and by
 cancellation of the run, its process group is killed when it is stopped, and
-at most 4 MiB of its output is kept. `local` is the only sandbox: `verify.ParseSandbox` refuses any
-other `--sandbox` value (exit 2, or an MCP error) rather than recording a
-sandbox that did not run. Docker/Nix isolation is an approved design and is
+at most 4 MiB of its output is kept. The default sandbox is `local`, which
+isolates nothing. `--sandbox readonly` keeps the commands from writing to the
+repository, through `bwrap` on Linux or `sandbox-exec` on macOS. `verify.ParseSandbox`
+refuses it (exit 2) where that tool is missing or blocked, and refuses every other
+value, rather than recording a sandbox that did not run. MCP verification always runs
+with `local`. Docker/Nix isolation is an approved design and is
 not scheduled; see the [security-impact statement](verify-sandbox-security-impact.md).
 The environment scrub does not hide files: a command can still read
 `~/.aws` or `~/.ssh` through HOME. Review task command

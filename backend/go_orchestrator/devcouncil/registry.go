@@ -625,7 +625,7 @@ func (r *Registry) callPolicyCheckCommand(ctx context.Context, args map[string]a
 // argumentHints says, for an argument callers send expecting it to work, why
 // it is refused rather than merely that it is.
 var argumentHints = map[string]string{
-	"sandbox": "verification runs on the host and the only sandbox is " + verify.SandboxLocal,
+	"sandbox": "MCP verification always runs with sandbox " + verify.SandboxLocal,
 }
 
 // undeclaredArgument refuses an argument the named tool's input schema does

@@ -684,6 +684,7 @@ end
             element_of: None,
             lambda_param_of: None,
             dom_type: None,
+            holds: None,
             start_byte: greet_byte,
         });
         app_ext

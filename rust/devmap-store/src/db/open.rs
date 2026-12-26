@@ -427,6 +427,9 @@ impl Store {
     /// Whether the open per-file digests count exactly the live edge and
     /// unresolved rows. A write scoped to the files a build re-resolved carries
     /// every other row on that count, and refuses without it.
+    ///
+    /// Counts the tables, not the `edge_rows` and `unresolved_rows` views: those
+    /// look up two texts for every row, and this runs on each incremental build.
     pub fn digests_account_for_live_rows(&self) -> Result<bool> {
         let conn = super::lock_conn(&self.conn)?;
         conn.query_row(
@@ -858,14 +861,90 @@ impl Store {
                 return Ok(peek);
             }
         }
-        match Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
+        let locked_read = || {
+            Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+        };
+        match locked_read() {
+            Ok(conn) if Self::awaits_rollback(&conn) => {
+                drop(conn);
+                Self::roll_back_a_killed_first_write(path)?;
+                locked_read()
+            }
             Ok(conn) => Ok(conn),
             Err(error) if Self::directory_refused_the_wal(&error) => Self::open_immutable(path),
             Err(error) => Err(error),
         }
+    }
+
+    /// `SQLITE_READONLY_ROLLBACK`: a writer died inside a transaction, its
+    /// rollback journal is still beside the store, and this connection may not
+    /// write what the journal holds back into it. Spelled out for the reason
+    /// `SQLITE_READONLY_DIRECTORY` is.
+    const SQLITE_READONLY_ROLLBACK: i32 = 776;
+
+    fn awaits_rollback(conn: &Connection) -> bool {
+        matches!(
+            conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0)),
+            Err(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.extended_code == Self::SQLITE_READONLY_ROLLBACK
+        )
+    }
+
+    /// Return a store whose first build was killed while it wrote its rows to
+    /// the empty store it began with.
+    ///
+    /// Only that write uses a rollback journal
+    /// (`try_enter_cold_rollback_journal`), and until it is played back no
+    /// reader can say anything about the file. SQLite plays it back on the
+    /// first read of any connection that may write, under its own locks, and
+    /// leaves the journal of a writer that is still alive alone.
+    fn roll_back_a_killed_first_write(path: &Path) -> Result<()> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Self::BUSY_TIMEOUT)?;
+        conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))
+            .map(drop)
+    }
+
+    /// Run `peek`, a read of the store at `path` through
+    /// [`Self::open_owner_peek`], and repeat it when it fails over a file that
+    /// changed while it ran.
+    ///
+    /// An immutable peek takes no lock. An opener that migrates the store
+    /// meanwhile rewrites its pages under the peek, which then reports a whole
+    /// store as malformed. That says nothing about the file, so the answer is
+    /// asked for again: the writer's `-wal` is there by then, and with it the
+    /// peek is a locked read. A file that did not change is reported as it was
+    /// read.
+    pub(super) fn peek_a_still_file<T>(path: &Path, peek: impl Fn() -> Result<T>) -> Result<T> {
+        const ATTEMPTS: u32 = 5;
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push("-wal");
+        let state = || {
+            let main = std::fs::metadata(path)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok()));
+            (main, Path::new(&wal).is_file())
+        };
+        let mut before = state();
+        for _ in 1..ATTEMPTS {
+            let answer = peek();
+            if answer.is_ok() {
+                return answer;
+            }
+            let now = state();
+            if now == before {
+                return answer;
+            }
+            before = now;
+        }
+        peek()
     }
 
     /// Whether `conn`'s database, at `path`, is a WAL database, from the
@@ -938,6 +1017,10 @@ impl Store {
     /// that proof, and it is returned as SQLite's corruption error so the
     /// caller can say the store was left where it is.
     pub(super) fn refuse_writes_when_owner_unreadable(path: &Path) -> Result<()> {
+        Self::peek_a_still_file(path, || Self::owner_is_readable(path))
+    }
+
+    fn owner_is_readable(path: &Path) -> Result<()> {
         if !path.is_file() {
             return Ok(());
         }
@@ -980,10 +1063,12 @@ impl Store {
         let resolved = devmap_extract::safe_fs::resolve_file_alias(path)
             .map_err(|error| refusal(error.to_string()))?;
         let path = resolved.as_path();
-        let conn = Self::open_owner_peek(path)?;
-        conn.execute_batch("PRAGMA trusted_schema = OFF;")?;
-        let stamped: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        Self::admit_reader_schema(&conn, &path.display().to_string(), stamped)
+        Self::peek_a_still_file(path, || {
+            let conn = Self::open_owner_peek(path)?;
+            conn.execute_batch("PRAGMA trusted_schema = OFF;")?;
+            let stamped: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            Self::admit_reader_schema(&conn, &path.display().to_string(), stamped)
+        })
     }
 
     /// Whether this store can only be read. See the `read_only` field.

@@ -1,0 +1,65 @@
+{
+ "aider": {
+  "mtime": "2026-12-25T02:08:09.931954+00:00",
+  "path": "/opt/peers/venv/aider/bin/aider",
+  "sha256": "8e202322efdcc4ca06a6540bb387a3cba109dd358b0fd09d49b1964192a5ece3",
+  "size_bytes": 308,
+  "version": "aider 0.86.2"
+ },
+ "cbm": {
+  "mtime": "2026-12-09T19:10:30+00:00",
+  "path": "/opt/peers/cbm/codebase-memory-mcp",
+  "sha256": "5de0b8c9dcf511fe1960c5f42f1b06f3bb9426a3a1beb5e7b3c7bb12567b090e",
+  "size_bytes": 351650656,
+  "version": "codebase-memory-mcp 0.13.0"
+ },
+ "codegraph": {
+  "mtime": "2026-12-25T02:06:32.464555+00:00",
+  "path": "/opt/peers/npm/codegraph/node_modules/@colbymchenry/codegraph/npm-shim.js",
+  "sha256": "e888db479d999529005bfeea18b9a631f720b528624c6fa7ae735001f956392d",
+  "size_bytes": 13602,
+  "version": "1.6.7"
+ },
+ "codeql": {
+  "mtime": "1980-01-01T00:00:00+00:00",
+  "path": "/opt/peers/codeql-bundle/codeql/codeql",
+  "sha256": "4cc0b30cb027a9e162bb7b2ae71a8de688ba5cb71b06fa46e5903d538e5e119c",
+  "size_bytes": 6680,
+  "version": "CodeQL command-line toolchain release 2.27.7."
+ },
+ "devmap": {
+  "mtime": "2026-12-25T02:15:37.036575+00:00",
+  "path": "rust/target/release/devmap",
+  "sha256": "03c91fb3eca5093a3df4b75d33867156a15a6cb645869f0bb15dfdedcd134e2e",
+  "size_bytes": 112335024,
+  "version": "devmap 0.2.5 (store schema 47, code graph schema 2, extract schema 155, stack lease format 3, resolution reuse epoch 47, build fd3b27d13984)"
+ },
+ "gitnexus": {
+  "mtime": "2026-12-25T02:07:01.668556+00:00",
+  "path": "/opt/peers/npm/gitnexus/node_modules/gitnexus/dist/cli/index.js",
+  "sha256": "e2c96d62b26a1898e536457377f7b73c539b080c7e8c316869ffc6a790003eb4",
+  "size_bytes": 23948,
+  "version": "1.6.12"
+ },
+ "gortex": {
+  "mtime": "2026-12-15T10:04:33+00:00",
+  "path": "/opt/peers/gortex/gortex",
+  "sha256": "61aeb0a7a50b86208b00512b93642ad7e9bc0f3ed7a0e1c17429606271a6e75a",
+  "size_bytes": 339284408,
+  "version": "gortex v0.64.14+9c9e5c224"
+ },
+ "graphify": {
+  "mtime": "2026-12-25T02:08:01.712327+00:00",
+  "path": "/opt/peers/venv/graphify/bin/graphify",
+  "sha256": "21cab7eba3cabd89d33e04495b6a9e67b8b168f24cddee95ada3d2c8e2340d52",
+  "size_bytes": 318,
+  "version": "graphify 0.9.133"
+ },
+ "serena": {
+  "mtime": "2026-12-25T02:08:12.634209+00:00",
+  "path": "/opt/peers/venv/serena/bin/serena",
+  "sha256": "222c1ccb72f47b88176ddd7d743290e1fd3c1f47b3157bb8b8750414cbe3574f",
+  "size_bytes": 319,
+  "version": "Serena 2.1.0"
+ }
+}

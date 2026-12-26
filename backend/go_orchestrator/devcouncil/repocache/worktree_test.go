@@ -173,3 +173,40 @@ func TestMirrorGitIsNotTheRepositorys(t *testing.T) {
 		t.Fatalf("git said %q (%v), want true", got, err)
 	}
 }
+
+// A cleanup that waited for the mirror lock past its own deadline still
+// removes the worktree, so a long fetch by another worker leaks no entry.
+func TestRepoLeaseCleanupOutlivesTheWaitForTheMirrorLock(t *testing.T) {
+	mgr, err := NewRepoCacheManager(RepoCacheConfig{CacheRoot: t.TempDir(), MaxMirrors: 4})
+	if err != nil {
+		t.Fatalf("NewRepoCacheManager: %v", err)
+	}
+	lease, err := mgr.AcquireRepo(43, "acme", "demo")
+	if err != nil {
+		t.Fatalf("AcquireRepo: %v", err)
+	}
+	defer lease.Release()
+	headSHA := initBareMirrorWithCommit(t, lease.MirrorDir())
+	worktreeDir := filepath.Join(t.TempDir(), "leased")
+	if err := lease.AddDetachedWorktree(context.Background(), nil, worktreeDir, headSHA); err != nil {
+		t.Fatalf("AddDetachedWorktree: %v", err)
+	}
+
+	lease.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	removed := make(chan error, 1)
+	go func() { removed <- lease.RemoveWorktree(ctx, nil, worktreeDir) }()
+	<-ctx.Done()
+	lease.Unlock()
+
+	if err := <-removed; err != nil {
+		t.Fatalf("RemoveWorktree after the deadline passed: %v", err)
+	}
+	if _, err := os.Stat(worktreeDir); !os.IsNotExist(err) {
+		t.Fatalf("worktree survived cleanup: %v", err)
+	}
+	if err := lease.PruneWorktrees(ctx, nil); err != nil {
+		t.Fatalf("PruneWorktrees with a done context: %v", err)
+	}
+}

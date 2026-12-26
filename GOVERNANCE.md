@@ -99,6 +99,11 @@ Pushing a version tag starts the automated release:
 - [`.github/workflows/npm-publish.yml`](.github/workflows/npm-publish.yml)
   publishes the `devcouncil` npm launcher package with provenance.
 
+Both need the `WAYLODE_RELEASE_MANIFEST_SIGNING_KEY` secret, which signs the
+sidecar manifest, and stop in their first step when it is not set: `release.yml`
+before any build, on a manual dry run too, and `npm-publish.yml` before
+anything reaches the registry.
+
 ## Shared schemas and cross-repository coordination
 
 DevCouncil owns the schemas that other projects read: the devmap store,

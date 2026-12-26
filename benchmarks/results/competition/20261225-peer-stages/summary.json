@@ -1,0 +1,2155 @@
+{
+  "schema_version": 1,
+  "run_id": "20261225-peer-stages",
+  "run_date": "2026-12-25",
+  "session_id": "20261225-peer-stages",
+  "title": "Interleaved stage timings for eleven local code-map tools",
+  "report_path": "REPORT.md",
+  "raw_paths": [
+    "provenance.json",
+    "samples.json"
+  ],
+  "host": "Linux 6.18.44-fc-v5705 x86_64, 4 cores, 15.7 GiB RAM",
+  "repeat_count": 3,
+  "interleaved": true,
+  "primary_statistic": "min",
+  "tools": {
+    "devmap": {
+      "label": "DevMap",
+      "version": "devmap 0.2.5 (store schema 47, code graph schema 2, extract schema 155, stack lease format 3, resolution reuse epoch 47, build fd3b27d13984)",
+      "interface": "CLI + MCP",
+      "sha256": "03c91fb3eca5093a3df4b75d33867156a15a6cb645869f0bb15dfdedcd134e2e"
+    },
+    "codegraph": {
+      "label": "CodeGraph",
+      "version": "1.6.7",
+      "interface": "CLI + MCP",
+      "sha256": "e888db479d999529005bfeea18b9a631f720b528624c6fa7ae735001f956392d"
+    },
+    "cbm": {
+      "label": "codebase-memory-mcp",
+      "version": "codebase-memory-mcp 0.13.0",
+      "interface": "CLI + MCP, resident daemon",
+      "sha256": "5de0b8c9dcf511fe1960c5f42f1b06f3bb9426a3a1beb5e7b3c7bb12567b090e"
+    },
+    "gitnexus": {
+      "label": "GitNexus",
+      "version": "1.6.12",
+      "interface": "CLI + MCP",
+      "sha256": "e2c96d62b26a1898e536457377f7b73c539b080c7e8c316869ffc6a790003eb4"
+    },
+    "graphify": {
+      "label": "Graphify",
+      "version": "graphify 0.9.133",
+      "interface": "CLI + MCP (--code-only --no-cluster)",
+      "sha256": "21cab7eba3cabd89d33e04495b6a9e67b8b168f24cddee95ada3d2c8e2340d52"
+    },
+    "gortex": {
+      "label": "Gortex",
+      "version": "gortex v0.64.14+9c9e5c224",
+      "interface": "CLI + MCP, resident daemon",
+      "sha256": "61aeb0a7a50b86208b00512b93642ad7e9bc0f3ed7a0e1c17429606271a6e75a"
+    },
+    "serena": {
+      "label": "Serena",
+      "version": "Serena 2.1.0",
+      "interface": "MCP (language server)",
+      "sha256": "222c1ccb72f47b88176ddd7d743290e1fd3c1f47b3157bb8b8750414cbe3574f"
+    },
+    "aider": {
+      "label": "Aider repo-map",
+      "version": "aider 0.86.2",
+      "interface": "CLI (--show-repo-map)",
+      "sha256": "8e202322efdcc4ca06a6540bb387a3cba109dd358b0fd09d49b1964192a5ece3"
+    },
+    "codeql": {
+      "label": "GitHub CodeQL",
+      "version": "CodeQL command-line toolchain release 2.27.7.",
+      "interface": "CLI",
+      "sha256": "4cc0b30cb027a9e162bb7b2ae71a8de688ba5cb71b06fa46e5903d538e5e119c"
+    },
+    "semgrep": {
+      "label": "Semgrep",
+      "version": "1.190.0",
+      "interface": "CLI",
+      "sha256": "b661e97994bbc1f937931c5bc7814ae7fb89695977b8e86fea971c08d9afad98"
+    },
+    "scip": {
+      "label": "Sourcegraph/SCIP indexers",
+      "version": "scip-python 0.6.8, scip-go 0.2.10, scip-typescript 0.6.2, rust-analyzer 1.97.0",
+      "interface": "CLI index, read by this repository's decoder"
+    }
+  },
+  "corpora": [
+    {
+      "name": "click",
+      "commit": "656c391b60c93f2cb052967f7e9c66a8d678900d",
+      "files": 179
+    },
+    {
+      "name": "zap",
+      "commit": "4892335e05f14bce8a98a69a577fcf3844a42623",
+      "files": 174
+    },
+    {
+      "name": "ripgrep",
+      "commit": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+      "files": 231
+    },
+    {
+      "name": "zod",
+      "commit": "3202cedf255f9cb1df1b790ae481b8aa04009813",
+      "files": 748
+    }
+  ],
+  "metrics": [
+    {
+      "corpus": "click",
+      "stage": "callers",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 3,
+      "min": 681.5528,
+      "median": 681.6873,
+      "max": 681.6966
+    },
+    {
+      "corpus": "click",
+      "stage": "callers",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 3,
+      "min": 148.2722,
+      "median": 150.0625,
+      "max": 154.3447
+    },
+    {
+      "corpus": "click",
+      "stage": "callers",
+      "tool": "codeql",
+      "unit": "ms",
+      "n": 3,
+      "min": 10292.2446,
+      "median": 10379.521,
+      "max": 10684.4923
+    },
+    {
+      "corpus": "click",
+      "stage": "callers",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 3,
+      "min": 37.967,
+      "median": 38.5106,
+      "max": 42.1844
+    },
+    {
+      "corpus": "click",
+      "stage": "callers",
+      "tool": "gitnexus",
+      "unit": "ms",
+      "n": 3,
+      "min": 461.0772,
+      "median": 465.9523,
+      "max": 498.3005
+    },
+    {
+      "corpus": "click",
+      "stage": "callers",
+      "tool": "gortex",
+      "unit": "ms",
+      "n": 3,
+      "min": 112.9796,
+      "median": 114.4521,
+      "max": 123.2346
+    },
+    {
+      "corpus": "click",
+      "stage": "callers",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 3,
+      "min": 373.2775,
+      "median": 375.8199,
+      "max": 400.6621
+    },
+    {
+      "corpus": "click",
+      "stage": "cold",
+      "tool": "aider",
+      "unit": "s",
+      "n": 3,
+      "min": 4.3294,
+      "median": 4.4685,
+      "max": 4.5841,
+      "peak_rss_mib": 285.5,
+      "store_mib": 0.37
+    },
+    {
+      "corpus": "click",
+      "stage": "cold",
+      "tool": "cbm",
+      "unit": "s",
+      "n": 3,
+      "min": 2.4308,
+      "median": 2.4322,
+      "max": 2.6848,
+      "peak_rss_mib": 169.5,
+      "store_mib": 18.74
+    },
+    {
+      "corpus": "click",
+      "stage": "cold",
+      "tool": "codegraph",
+      "unit": "s",
+      "n": 3,
+      "min": 2.3381,
+      "median": 2.4327,
+      "max": 2.4673,
+      "peak_rss_mib": 342.6,
+      "store_mib": 7.96
+    },
+    {
+      "corpus": "click",
+      "stage": "cold",
+      "tool": "codeql",
+      "unit": "s",
+      "n": 3,
+      "min": 10.0562,
+      "median": 10.0905,
+      "max": 10.4032,
+      "peak_rss_mib": 411.0,
+      "store_mib": 6.49
+    },
+    {
+      "corpus": "click",
+      "stage": "cold",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 3,
+      "min": 0.7882,
+      "median": 0.7998,
+      "max": 0.8065,
+      "peak_rss_mib": 132.9,
+      "store_mib": 11.02
+    },
+    {
+      "corpus": "click",
+      "stage": "cold",
+      "tool": "gitnexus",
+      "unit": "s",
+      "n": 3,
+      "min": 12.3221,
+      "median": 12.5241,
+      "max": 12.7852,
+      "peak_rss_mib": 1104.0,
+      "store_mib": 37.22
+    },
+    {
+      "corpus": "click",
+      "stage": "cold",
+      "tool": "gortex",
+      "unit": "s",
+      "n": 3,
+      "min": 19.2863,
+      "median": 19.3571,
+      "max": 19.5373,
+      "peak_rss_mib": 1238.4,
+      "store_mib": 50.42
+    },
+    {
+      "corpus": "click",
+      "stage": "cold",
+      "tool": "graphify",
+      "unit": "s",
+      "n": 3,
+      "min": 2.6533,
+      "median": 2.6578,
+      "max": 3.2682,
+      "peak_rss_mib": 257.3,
+      "store_mib": 6.61
+    },
+    {
+      "corpus": "click",
+      "stage": "cold",
+      "tool": "scip",
+      "unit": "s",
+      "n": 3,
+      "min": 17.5175,
+      "median": 17.9219,
+      "max": 19.1315,
+      "peak_rss_mib": 648.0,
+      "store_mib": 4.51
+    },
+    {
+      "corpus": "click",
+      "stage": "cold",
+      "tool": "serena",
+      "unit": "s",
+      "n": 3,
+      "min": 3.906,
+      "median": 4.5627,
+      "max": 4.6413,
+      "peak_rss_mib": 354.8,
+      "store_mib": 4.29
+    },
+    {
+      "corpus": "click",
+      "stage": "edit",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 3,
+      "min": 2432.4176,
+      "median": 2692.3823,
+      "max": 2701.987
+    },
+    {
+      "corpus": "click",
+      "stage": "edit",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 3,
+      "min": 820.9301,
+      "median": 823.102,
+      "max": 841.0352
+    },
+    {
+      "corpus": "click",
+      "stage": "edit",
+      "tool": "codeql",
+      "unit": "ms",
+      "n": 3,
+      "min": 9160.3018,
+      "median": 9247.7539,
+      "max": 9702.2153
+    },
+    {
+      "corpus": "click",
+      "stage": "edit",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 3,
+      "min": 277.6177,
+      "median": 290.5879,
+      "max": 357.7807
+    },
+    {
+      "corpus": "click",
+      "stage": "edit",
+      "tool": "gitnexus",
+      "unit": "ms",
+      "n": 3,
+      "min": 7549.7604,
+      "median": 7902.2074,
+      "max": 8230.0678
+    },
+    {
+      "corpus": "click",
+      "stage": "edit",
+      "tool": "gortex",
+      "unit": "ms",
+      "n": 3,
+      "min": 392.4325,
+      "median": 397.5634,
+      "max": 436.6239
+    },
+    {
+      "corpus": "click",
+      "stage": "edit",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 3,
+      "min": 1682.4901,
+      "median": 1703.9617,
+      "max": 1760.3527
+    },
+    {
+      "corpus": "click",
+      "stage": "edit",
+      "tool": "scip",
+      "unit": "ms",
+      "n": 3,
+      "min": 18089.8026,
+      "median": 18182.3687,
+      "max": 18749.4121
+    },
+    {
+      "corpus": "click",
+      "stage": "edit",
+      "tool": "serena",
+      "unit": "ms",
+      "n": 3,
+      "min": 2956.9659,
+      "median": 3900.6712,
+      "max": 3928.5236
+    },
+    {
+      "corpus": "click",
+      "stage": "mcp_search",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 3,
+      "min": 12.8397,
+      "median": 13.0811,
+      "max": 13.086
+    },
+    {
+      "corpus": "click",
+      "stage": "mcp_search",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 3,
+      "min": 2.1057,
+      "median": 2.2972,
+      "max": 2.8943
+    },
+    {
+      "corpus": "click",
+      "stage": "mcp_search",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 3,
+      "min": 2.3042,
+      "median": 2.5196,
+      "max": 3.5519
+    },
+    {
+      "corpus": "click",
+      "stage": "mcp_search",
+      "tool": "gitnexus",
+      "unit": "ms",
+      "n": 3,
+      "min": 64.3438,
+      "median": 69.0503,
+      "max": 69.4648
+    },
+    {
+      "corpus": "click",
+      "stage": "mcp_search",
+      "tool": "gortex",
+      "unit": "ms",
+      "n": 3,
+      "min": 6.19,
+      "median": 6.631,
+      "max": 8.8622
+    },
+    {
+      "corpus": "click",
+      "stage": "mcp_search",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 3,
+      "min": 1.3782,
+      "median": 1.5186,
+      "max": 1.7161
+    },
+    {
+      "corpus": "click",
+      "stage": "mcp_search",
+      "tool": "serena",
+      "unit": "ms",
+      "n": 3,
+      "min": 136.8478,
+      "median": 137.7175,
+      "max": 138.8463
+    },
+    {
+      "corpus": "click",
+      "stage": "query_search",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 3,
+      "min": 682.4154,
+      "median": 683.1195,
+      "max": 688.2382
+    },
+    {
+      "corpus": "click",
+      "stage": "query_search",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 3,
+      "min": 143.1584,
+      "median": 144.1776,
+      "max": 148.6714
+    },
+    {
+      "corpus": "click",
+      "stage": "query_search",
+      "tool": "codeql",
+      "unit": "ms",
+      "n": 3,
+      "min": 7311.1512,
+      "median": 7606.4664,
+      "max": 7825.9824
+    },
+    {
+      "corpus": "click",
+      "stage": "query_search",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 3,
+      "min": 34.3574,
+      "median": 34.3832,
+      "max": 37.3401
+    },
+    {
+      "corpus": "click",
+      "stage": "query_search",
+      "tool": "gitnexus",
+      "unit": "ms",
+      "n": 3,
+      "min": 466.1734,
+      "median": 467.637,
+      "max": 558.6866
+    },
+    {
+      "corpus": "click",
+      "stage": "query_search",
+      "tool": "gortex",
+      "unit": "ms",
+      "n": 3,
+      "min": 180.7434,
+      "median": 197.0606,
+      "max": 239.7649
+    },
+    {
+      "corpus": "click",
+      "stage": "query_search",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 3,
+      "min": 370.6548,
+      "median": 374.4681,
+      "max": 401.508
+    },
+    {
+      "corpus": "click",
+      "stage": "query_search",
+      "tool": "semgrep",
+      "unit": "ms",
+      "n": 3,
+      "min": 1715.8859,
+      "median": 1791.6083,
+      "max": 1824.3984
+    },
+    {
+      "corpus": "click",
+      "stage": "refresh",
+      "tool": "aider",
+      "unit": "s",
+      "n": 3,
+      "min": 3.7307,
+      "median": 3.7751,
+      "max": 3.921
+    },
+    {
+      "corpus": "click",
+      "stage": "refresh",
+      "tool": "cbm",
+      "unit": "s",
+      "n": 3,
+      "min": 1.431,
+      "median": 1.4352,
+      "max": 1.4416
+    },
+    {
+      "corpus": "click",
+      "stage": "refresh",
+      "tool": "codegraph",
+      "unit": "s",
+      "n": 3,
+      "min": 0.425,
+      "median": 0.4258,
+      "max": 0.4525
+    },
+    {
+      "corpus": "click",
+      "stage": "refresh",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 3,
+      "min": 0.0409,
+      "median": 0.0426,
+      "max": 0.0432
+    },
+    {
+      "corpus": "click",
+      "stage": "refresh",
+      "tool": "gitnexus",
+      "unit": "s",
+      "n": 3,
+      "min": 3.4414,
+      "median": 3.4712,
+      "max": 3.6533
+    },
+    {
+      "corpus": "click",
+      "stage": "refresh",
+      "tool": "gortex",
+      "unit": "s",
+      "n": 3,
+      "min": 0.1173,
+      "median": 0.1203,
+      "max": 0.1218
+    },
+    {
+      "corpus": "click",
+      "stage": "refresh",
+      "tool": "graphify",
+      "unit": "s",
+      "n": 3,
+      "min": 0.5092,
+      "median": 0.5145,
+      "max": 0.5415
+    },
+    {
+      "corpus": "click",
+      "stage": "refresh",
+      "tool": "serena",
+      "unit": "s",
+      "n": 3,
+      "min": 3.0122,
+      "median": 3.0462,
+      "max": 3.9871
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "callers",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 3,
+      "min": 685.0142,
+      "median": 689.7767,
+      "max": 745.0682
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "callers",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 3,
+      "min": 162.8512,
+      "median": 174.7184,
+      "max": 212.6492
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "callers",
+      "tool": "codeql",
+      "unit": "ms",
+      "n": 3,
+      "min": 117470.4022,
+      "median": 128179.7207,
+      "max": 142452.5689
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "callers",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 3,
+      "min": 42.3629,
+      "median": 48.3068,
+      "max": 50.9982
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "callers",
+      "tool": "gitnexus",
+      "unit": "ms",
+      "n": 3,
+      "min": 475.9034,
+      "median": 587.4497,
+      "max": 628.7085
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "callers",
+      "tool": "gortex",
+      "unit": "ms",
+      "n": 3,
+      "min": 108.3837,
+      "median": 162.3972,
+      "max": 173.6215
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "callers",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 3,
+      "min": 425.0823,
+      "median": 468.6962,
+      "max": 527.3815
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "cold",
+      "tool": "aider",
+      "unit": "s",
+      "n": 3,
+      "min": 5.6167,
+      "median": 6.5573,
+      "max": 6.8802,
+      "peak_rss_mib": 305.5,
+      "store_mib": 0.76
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "cold",
+      "tool": "cbm",
+      "unit": "s",
+      "n": 3,
+      "min": 3.1858,
+      "median": 3.1865,
+      "max": 4.256,
+      "peak_rss_mib": 188.5,
+      "store_mib": 26.62
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "cold",
+      "tool": "codegraph",
+      "unit": "s",
+      "n": 3,
+      "min": 3.0844,
+      "median": 3.0995,
+      "max": 4.3436,
+      "peak_rss_mib": 560.4,
+      "store_mib": 16.68
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "cold",
+      "tool": "codeql",
+      "unit": "s",
+      "n": 3,
+      "min": 114.8947,
+      "median": 115.3153,
+      "max": 145.7403,
+      "peak_rss_mib": 2098.2,
+      "store_mib": 96.78
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "cold",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 3,
+      "min": 1.5209,
+      "median": 1.7616,
+      "max": 2.1106,
+      "peak_rss_mib": 197.1,
+      "store_mib": 16.62
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "cold",
+      "tool": "gitnexus",
+      "unit": "s",
+      "n": 3,
+      "min": 18.2895,
+      "median": 22.7901,
+      "max": 23.2285,
+      "peak_rss_mib": 1214.6,
+      "store_mib": 52.88
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "cold",
+      "tool": "gortex",
+      "unit": "s",
+      "n": 3,
+      "min": 7.4433,
+      "median": 8.5559,
+      "max": 9.1295,
+      "peak_rss_mib": 805.1,
+      "store_mib": 105.74
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "cold",
+      "tool": "graphify",
+      "unit": "s",
+      "n": 3,
+      "min": 1.9838,
+      "median": 2.3636,
+      "max": 2.7334,
+      "peak_rss_mib": 328.6,
+      "store_mib": 9.16
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "cold",
+      "tool": "scip",
+      "unit": "s",
+      "n": 3,
+      "min": 16.2867,
+      "median": 17.7986,
+      "max": 22.9215,
+      "peak_rss_mib": 1209.2,
+      "store_mib": 186.89
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "cold",
+      "tool": "serena",
+      "unit": "s",
+      "n": 3,
+      "min": 9.012,
+      "median": 11.5527,
+      "max": 12.0222,
+      "peak_rss_mib": 972.8,
+      "store_mib": 196.83
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "edit",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 3,
+      "min": 3185.8007,
+      "median": 3189.9095,
+      "max": 4458.003
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "edit",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 3,
+      "min": 1235.1029,
+      "median": 1282.8686,
+      "max": 1597.1555
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "edit",
+      "tool": "codeql",
+      "unit": "ms",
+      "n": 3,
+      "min": 126276.6304,
+      "median": 127424.3862,
+      "max": 133185.5943
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "edit",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 3,
+      "min": 1029.3183,
+      "median": 1167.0518,
+      "max": 1345.2432
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "edit",
+      "tool": "gitnexus",
+      "unit": "ms",
+      "n": 3,
+      "min": 11522.6915,
+      "median": 15047.0794,
+      "max": 15247.2254
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "edit",
+      "tool": "gortex",
+      "unit": "ms",
+      "n": 3,
+      "min": 2235.3363,
+      "median": 3276.5645,
+      "max": 3291.2124
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "edit",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 3,
+      "min": 1877.1018,
+      "median": 2082.4894,
+      "max": 2134.8998
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "edit",
+      "tool": "scip",
+      "unit": "ms",
+      "n": 3,
+      "min": 11761.2141,
+      "median": 12151.707,
+      "max": 15728.5755
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "edit",
+      "tool": "serena",
+      "unit": "ms",
+      "n": 3,
+      "min": 3780.7741,
+      "median": 4078.8491,
+      "max": 4458.681
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "mcp_search",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 3,
+      "min": 12.9088,
+      "median": 12.9141,
+      "max": 13.9366
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "mcp_search",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 3,
+      "min": 2.4217,
+      "median": 3.2047,
+      "max": 3.7709
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "mcp_search",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 3,
+      "min": 3.4927,
+      "median": 3.6719,
+      "max": 4.1675
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "mcp_search",
+      "tool": "gitnexus",
+      "unit": "ms",
+      "n": 3,
+      "min": 65.3011,
+      "median": 93.0194,
+      "max": 95.4958
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "mcp_search",
+      "tool": "gortex",
+      "unit": "ms",
+      "n": 3,
+      "min": 11.4363,
+      "median": 14.0015,
+      "max": 19.7708
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "mcp_search",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 3,
+      "min": 1.3027,
+      "median": 2.2996,
+      "max": 2.6175
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "mcp_search",
+      "tool": "serena",
+      "unit": "ms",
+      "n": 3,
+      "min": 161.0048,
+      "median": 183.7998,
+      "max": 192.673
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "query_search",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 3,
+      "min": 683.2462,
+      "median": 684.1405,
+      "max": 750.1945
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "query_search",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 3,
+      "min": 148.155,
+      "median": 156.4662,
+      "max": 182.5065
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "query_search",
+      "tool": "codeql",
+      "unit": "ms",
+      "n": 3,
+      "min": 26338.6576,
+      "median": 26359.8352,
+      "max": 32559.1966
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "query_search",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 3,
+      "min": 36.4924,
+      "median": 43.0304,
+      "max": 43.0727
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "query_search",
+      "tool": "gitnexus",
+      "unit": "ms",
+      "n": 3,
+      "min": 494.3453,
+      "median": 576.1975,
+      "max": 611.4091
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "query_search",
+      "tool": "gortex",
+      "unit": "ms",
+      "n": 3,
+      "min": 191.4077,
+      "median": 251.0567,
+      "max": 265.8581
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "query_search",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 3,
+      "min": 428.3257,
+      "median": 467.4574,
+      "max": 533.5777
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "query_search",
+      "tool": "semgrep",
+      "unit": "ms",
+      "n": 3,
+      "min": 2046.1321,
+      "median": 2078.3598,
+      "max": 2777.9868
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "refresh",
+      "tool": "aider",
+      "unit": "s",
+      "n": 3,
+      "min": 3.9667,
+      "median": 4.5732,
+      "max": 4.8603
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "refresh",
+      "tool": "cbm",
+      "unit": "s",
+      "n": 3,
+      "min": 1.4332,
+      "median": 1.437,
+      "max": 1.7378
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "refresh",
+      "tool": "codegraph",
+      "unit": "s",
+      "n": 3,
+      "min": 0.4549,
+      "median": 0.4563,
+      "max": 0.5919
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "refresh",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 3,
+      "min": 0.0416,
+      "median": 0.0507,
+      "max": 0.0568
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "refresh",
+      "tool": "gitnexus",
+      "unit": "s",
+      "n": 3,
+      "min": 3.4024,
+      "median": 4.2729,
+      "max": 4.5825
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "refresh",
+      "tool": "gortex",
+      "unit": "s",
+      "n": 3,
+      "min": 0.1241,
+      "median": 0.1724,
+      "max": 0.174
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "refresh",
+      "tool": "graphify",
+      "unit": "s",
+      "n": 3,
+      "min": 0.5667,
+      "median": 0.646,
+      "max": 0.7596
+    },
+    {
+      "corpus": "ripgrep",
+      "stage": "refresh",
+      "tool": "serena",
+      "unit": "s",
+      "n": 3,
+      "min": 3.9975,
+      "median": 4.0029,
+      "max": 4.0394
+    },
+    {
+      "corpus": "zap",
+      "stage": "callers",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 3,
+      "min": 706.48,
+      "median": 714.0348,
+      "max": 765.0546
+    },
+    {
+      "corpus": "zap",
+      "stage": "callers",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 3,
+      "min": 157.7267,
+      "median": 178.2295,
+      "max": 182.5431
+    },
+    {
+      "corpus": "zap",
+      "stage": "callers",
+      "tool": "codeql",
+      "unit": "ms",
+      "n": 3,
+      "min": 4797.3845,
+      "median": 5614.573,
+      "max": 6301.7735
+    },
+    {
+      "corpus": "zap",
+      "stage": "callers",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 3,
+      "min": 42.0722,
+      "median": 42.4125,
+      "max": 43.8504
+    },
+    {
+      "corpus": "zap",
+      "stage": "callers",
+      "tool": "gitnexus",
+      "unit": "ms",
+      "n": 3,
+      "min": 480.6085,
+      "median": 512.6069,
+      "max": 520.9004
+    },
+    {
+      "corpus": "zap",
+      "stage": "callers",
+      "tool": "gortex",
+      "unit": "ms",
+      "n": 3,
+      "min": 176.3997,
+      "median": 270.9114,
+      "max": 496.3692
+    },
+    {
+      "corpus": "zap",
+      "stage": "callers",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 3,
+      "min": 329.0234,
+      "median": 337.905,
+      "max": 364.7777
+    },
+    {
+      "corpus": "zap",
+      "stage": "cold",
+      "tool": "aider",
+      "unit": "s",
+      "n": 3,
+      "min": 4.934,
+      "median": 4.9998,
+      "max": 5.0626,
+      "peak_rss_mib": 282.5,
+      "store_mib": 0.53
+    },
+    {
+      "corpus": "zap",
+      "stage": "cold",
+      "tool": "cbm",
+      "unit": "s",
+      "n": 3,
+      "min": 2.2035,
+      "median": 2.2119,
+      "max": 2.7666,
+      "peak_rss_mib": 145.2,
+      "store_mib": 12.79
+    },
+    {
+      "corpus": "zap",
+      "stage": "cold",
+      "tool": "codegraph",
+      "unit": "s",
+      "n": 3,
+      "min": 1.9709,
+      "median": 2.0188,
+      "max": 2.2531,
+      "peak_rss_mib": 349.3,
+      "store_mib": 7.29
+    },
+    {
+      "corpus": "zap",
+      "stage": "cold",
+      "tool": "codeql",
+      "unit": "s",
+      "n": 3,
+      "min": 100.3598,
+      "median": 113.376,
+      "max": 114.7298,
+      "peak_rss_mib": 1089.5,
+      "store_mib": 400.37
+    },
+    {
+      "corpus": "zap",
+      "stage": "cold",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 3,
+      "min": 0.6109,
+      "median": 0.7858,
+      "max": 0.7876,
+      "peak_rss_mib": 112.6,
+      "store_mib": 8.23
+    },
+    {
+      "corpus": "zap",
+      "stage": "cold",
+      "tool": "gitnexus",
+      "unit": "s",
+      "n": 3,
+      "min": 12.3979,
+      "median": 12.5493,
+      "max": 13.1706,
+      "peak_rss_mib": 1129.1,
+      "store_mib": 36.19
+    },
+    {
+      "corpus": "zap",
+      "stage": "cold",
+      "tool": "gortex",
+      "unit": "s",
+      "n": 3,
+      "min": 16.4297,
+      "median": 18.8169,
+      "max": 19.8762,
+      "peak_rss_mib": 714.3,
+      "store_mib": 163.75
+    },
+    {
+      "corpus": "zap",
+      "stage": "cold",
+      "tool": "graphify",
+      "unit": "s",
+      "n": 3,
+      "min": 1.2613,
+      "median": 1.3741,
+      "max": 1.4653,
+      "peak_rss_mib": 163.7,
+      "store_mib": 5.94
+    },
+    {
+      "corpus": "zap",
+      "stage": "cold",
+      "tool": "scip",
+      "unit": "s",
+      "n": 3,
+      "min": 15.5286,
+      "median": 18.2845,
+      "max": 19.4546,
+      "peak_rss_mib": 402.8,
+      "store_mib": 137.54
+    },
+    {
+      "corpus": "zap",
+      "stage": "cold",
+      "tool": "serena",
+      "unit": "s",
+      "n": 3,
+      "min": 10.1873,
+      "median": 11.2608,
+      "max": 11.357,
+      "peak_rss_mib": 1376.1,
+      "store_mib": 18.2
+    },
+    {
+      "corpus": "zap",
+      "stage": "edit",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 3,
+      "min": 2207.5192,
+      "median": 2475.8014,
+      "max": 2748.9626
+    },
+    {
+      "corpus": "zap",
+      "stage": "edit",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 3,
+      "min": 916.54,
+      "median": 1012.2633,
+      "max": 1111.637
+    },
+    {
+      "corpus": "zap",
+      "stage": "edit",
+      "tool": "codeql",
+      "unit": "ms",
+      "n": 3,
+      "min": 23904.1218,
+      "median": 27653.4699,
+      "max": 30890.4508
+    },
+    {
+      "corpus": "zap",
+      "stage": "edit",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 3,
+      "min": 490.3841,
+      "median": 492.1532,
+      "max": 542.2332
+    },
+    {
+      "corpus": "zap",
+      "stage": "edit",
+      "tool": "gitnexus",
+      "unit": "ms",
+      "n": 3,
+      "min": 8798.8919,
+      "median": 8874.7618,
+      "max": 9518.8001
+    },
+    {
+      "corpus": "zap",
+      "stage": "edit",
+      "tool": "gortex",
+      "unit": "ms",
+      "n": 3,
+      "min": 1098.0435,
+      "median": 1152.8695,
+      "max": 1155.8906
+    },
+    {
+      "corpus": "zap",
+      "stage": "edit",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 3,
+      "min": 1336.0218,
+      "median": 1482.4799,
+      "max": 1541.0499
+    },
+    {
+      "corpus": "zap",
+      "stage": "edit",
+      "tool": "scip",
+      "unit": "ms",
+      "n": 3,
+      "min": 1637.4945,
+      "median": 2054.3856,
+      "max": 2055.2002
+    },
+    {
+      "corpus": "zap",
+      "stage": "edit",
+      "tool": "serena",
+      "unit": "ms",
+      "n": 3,
+      "min": 1949.4001,
+      "median": 2081.6613,
+      "max": 2241.0151
+    },
+    {
+      "corpus": "zap",
+      "stage": "mcp_search",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 3,
+      "min": 13.1118,
+      "median": 13.1972,
+      "max": 14.6614
+    },
+    {
+      "corpus": "zap",
+      "stage": "mcp_search",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 3,
+      "min": 2.4815,
+      "median": 4.1238,
+      "max": 4.5291
+    },
+    {
+      "corpus": "zap",
+      "stage": "mcp_search",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 3,
+      "min": 2.3712,
+      "median": 2.5837,
+      "max": 2.6459
+    },
+    {
+      "corpus": "zap",
+      "stage": "mcp_search",
+      "tool": "gitnexus",
+      "unit": "ms",
+      "n": 3,
+      "min": 65.4528,
+      "median": 67.1437,
+      "max": 68.0693
+    },
+    {
+      "corpus": "zap",
+      "stage": "mcp_search",
+      "tool": "gortex",
+      "unit": "ms",
+      "n": 3,
+      "min": 27.8508,
+      "median": 29.834,
+      "max": 32.5607
+    },
+    {
+      "corpus": "zap",
+      "stage": "mcp_search",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 3,
+      "min": 1.3166,
+      "median": 1.9139,
+      "max": 2.3676
+    },
+    {
+      "corpus": "zap",
+      "stage": "mcp_search",
+      "tool": "serena",
+      "unit": "ms",
+      "n": 3,
+      "min": 482.9624,
+      "median": 521.7398,
+      "max": 521.8671
+    },
+    {
+      "corpus": "zap",
+      "stage": "query_search",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 3,
+      "min": 703.1465,
+      "median": 703.5569,
+      "max": 753.6682
+    },
+    {
+      "corpus": "zap",
+      "stage": "query_search",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 3,
+      "min": 162.7175,
+      "median": 163.9933,
+      "max": 184.7297
+    },
+    {
+      "corpus": "zap",
+      "stage": "query_search",
+      "tool": "codeql",
+      "unit": "ms",
+      "n": 3,
+      "min": 4606.7477,
+      "median": 5356.8627,
+      "max": 5604.6697
+    },
+    {
+      "corpus": "zap",
+      "stage": "query_search",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 3,
+      "min": 39.0885,
+      "median": 39.8861,
+      "max": 40.3919
+    },
+    {
+      "corpus": "zap",
+      "stage": "query_search",
+      "tool": "gitnexus",
+      "unit": "ms",
+      "n": 3,
+      "min": 474.6147,
+      "median": 503.5284,
+      "max": 524.2377
+    },
+    {
+      "corpus": "zap",
+      "stage": "query_search",
+      "tool": "gortex",
+      "unit": "ms",
+      "n": 3,
+      "min": 198.2818,
+      "median": 242.4056,
+      "max": 262.101
+    },
+    {
+      "corpus": "zap",
+      "stage": "query_search",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 3,
+      "min": 318.537,
+      "median": 345.7751,
+      "max": 362.0305
+    },
+    {
+      "corpus": "zap",
+      "stage": "query_search",
+      "tool": "semgrep",
+      "unit": "ms",
+      "n": 3,
+      "min": 1809.4963,
+      "median": 2016.1387,
+      "max": 2127.0271
+    },
+    {
+      "corpus": "zap",
+      "stage": "refresh",
+      "tool": "aider",
+      "unit": "s",
+      "n": 3,
+      "min": 4.0629,
+      "median": 4.0936,
+      "max": 4.2512
+    },
+    {
+      "corpus": "zap",
+      "stage": "refresh",
+      "tool": "cbm",
+      "unit": "s",
+      "n": 3,
+      "min": 1.4469,
+      "median": 1.4483,
+      "max": 1.5004
+    },
+    {
+      "corpus": "zap",
+      "stage": "refresh",
+      "tool": "codegraph",
+      "unit": "s",
+      "n": 3,
+      "min": 0.4587,
+      "median": 0.4874,
+      "max": 0.5329
+    },
+    {
+      "corpus": "zap",
+      "stage": "refresh",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 3,
+      "min": 0.0456,
+      "median": 0.0459,
+      "max": 0.0474
+    },
+    {
+      "corpus": "zap",
+      "stage": "refresh",
+      "tool": "gitnexus",
+      "unit": "s",
+      "n": 3,
+      "min": 3.6045,
+      "median": 3.6582,
+      "max": 3.7113
+    },
+    {
+      "corpus": "zap",
+      "stage": "refresh",
+      "tool": "gortex",
+      "unit": "s",
+      "n": 3,
+      "min": 0.1239,
+      "median": 0.1404,
+      "max": 0.1598
+    },
+    {
+      "corpus": "zap",
+      "stage": "refresh",
+      "tool": "graphify",
+      "unit": "s",
+      "n": 3,
+      "min": 0.5126,
+      "median": 0.5277,
+      "max": 0.5518
+    },
+    {
+      "corpus": "zap",
+      "stage": "refresh",
+      "tool": "serena",
+      "unit": "s",
+      "n": 3,
+      "min": 2.0108,
+      "median": 2.0938,
+      "max": 2.1406
+    },
+    {
+      "corpus": "zod",
+      "stage": "callers",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 3,
+      "min": 699.1991,
+      "median": 703.8087,
+      "max": 741.6976
+    },
+    {
+      "corpus": "zod",
+      "stage": "callers",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 3,
+      "min": 159.1121,
+      "median": 161.1371,
+      "max": 178.3903
+    },
+    {
+      "corpus": "zod",
+      "stage": "callers",
+      "tool": "codeql",
+      "unit": "ms",
+      "n": 3,
+      "min": 40869.3656,
+      "median": 46494.3003,
+      "max": 49876.0246
+    },
+    {
+      "corpus": "zod",
+      "stage": "callers",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 3,
+      "min": 54.6175,
+      "median": 58.6292,
+      "max": 63.0228
+    },
+    {
+      "corpus": "zod",
+      "stage": "callers",
+      "tool": "gitnexus",
+      "unit": "ms",
+      "n": 3,
+      "min": 496.8101,
+      "median": 576.2127,
+      "max": 639.9998
+    },
+    {
+      "corpus": "zod",
+      "stage": "callers",
+      "tool": "gortex",
+      "unit": "ms",
+      "n": 3,
+      "min": 99.0146,
+      "median": 111.5119,
+      "max": 171.364
+    },
+    {
+      "corpus": "zod",
+      "stage": "callers",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 3,
+      "min": 526.0242,
+      "median": 529.572,
+      "max": 605.8675
+    },
+    {
+      "corpus": "zod",
+      "stage": "cold",
+      "tool": "aider",
+      "unit": "s",
+      "n": 3,
+      "min": 11.0808,
+      "median": 11.8342,
+      "max": 12.7267,
+      "peak_rss_mib": 307.3,
+      "store_mib": 1.37
+    },
+    {
+      "corpus": "zod",
+      "stage": "cold",
+      "tool": "cbm",
+      "unit": "s",
+      "n": 3,
+      "min": 3.9435,
+      "median": 4.9775,
+      "max": 5.0009,
+      "peak_rss_mib": 196.4,
+      "store_mib": 27.73
+    },
+    {
+      "corpus": "zod",
+      "stage": "cold",
+      "tool": "codegraph",
+      "unit": "s",
+      "n": 3,
+      "min": 7.1191,
+      "median": 7.2917,
+      "max": 8.2209,
+      "peak_rss_mib": 793.6,
+      "store_mib": 43.86
+    },
+    {
+      "corpus": "zod",
+      "stage": "cold",
+      "tool": "codeql",
+      "unit": "s",
+      "n": 3,
+      "min": 33.7297,
+      "median": 40.5418,
+      "max": 42.1993,
+      "peak_rss_mib": 1207.4,
+      "store_mib": 38.69
+    },
+    {
+      "corpus": "zod",
+      "stage": "cold",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 3,
+      "min": 3.3128,
+      "median": 3.4715,
+      "max": 3.7556,
+      "peak_rss_mib": 246.9,
+      "store_mib": 30.27
+    },
+    {
+      "corpus": "zod",
+      "stage": "cold",
+      "tool": "gitnexus",
+      "unit": "s",
+      "n": 3,
+      "min": 32.7068,
+      "median": 32.719,
+      "max": 41.3765,
+      "peak_rss_mib": 1427.1,
+      "store_mib": 120.73
+    },
+    {
+      "corpus": "zod",
+      "stage": "cold",
+      "tool": "gortex",
+      "unit": "s",
+      "n": 3,
+      "min": 14.7234,
+      "median": 14.7515,
+      "max": 18.1263,
+      "peak_rss_mib": 1163.8,
+      "store_mib": 195.19
+    },
+    {
+      "corpus": "zod",
+      "stage": "cold",
+      "tool": "graphify",
+      "unit": "s",
+      "n": 3,
+      "min": 6.0798,
+      "median": 6.1134,
+      "max": 7.334,
+      "peak_rss_mib": 445.9,
+      "store_mib": 5.26
+    },
+    {
+      "corpus": "zod",
+      "stage": "cold",
+      "tool": "scip",
+      "unit": "s",
+      "n": 3,
+      "min": 16.21,
+      "median": 18.7401,
+      "max": 19.49,
+      "peak_rss_mib": 967.3,
+      "store_mib": 16.73
+    },
+    {
+      "corpus": "zod",
+      "stage": "cold",
+      "tool": "serena",
+      "unit": "s",
+      "n": 3,
+      "min": 10.8235,
+      "median": 11.1638,
+      "max": 13.1554,
+      "peak_rss_mib": 1587.3,
+      "store_mib": 25.68
+    },
+    {
+      "corpus": "zod",
+      "stage": "edit",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 3,
+      "min": 4448.5028,
+      "median": 4467.0502,
+      "max": 5496.3315
+    },
+    {
+      "corpus": "zod",
+      "stage": "edit",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 3,
+      "min": 2285.595,
+      "median": 2495.9872,
+      "max": 2816.852
+    },
+    {
+      "corpus": "zod",
+      "stage": "edit",
+      "tool": "codeql",
+      "unit": "ms",
+      "n": 3,
+      "min": 35619.135,
+      "median": 35847.4561,
+      "max": 41836.3845
+    },
+    {
+      "corpus": "zod",
+      "stage": "edit",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 3,
+      "min": 2156.9358,
+      "median": 2451.0549,
+      "max": 2538.9733
+    },
+    {
+      "corpus": "zod",
+      "stage": "edit",
+      "tool": "gitnexus",
+      "unit": "ms",
+      "n": 3,
+      "min": 13452.0301,
+      "median": 14388.3118,
+      "max": 18528.6967
+    },
+    {
+      "corpus": "zod",
+      "stage": "edit",
+      "tool": "gortex",
+      "unit": "ms",
+      "n": 3,
+      "min": 1274.9514,
+      "median": 1340.3301,
+      "max": 1499.6119
+    },
+    {
+      "corpus": "zod",
+      "stage": "edit",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 3,
+      "min": 3831.6662,
+      "median": 3854.6755,
+      "max": 4333.4386
+    },
+    {
+      "corpus": "zod",
+      "stage": "edit",
+      "tool": "scip",
+      "unit": "ms",
+      "n": 3,
+      "min": 16483.6408,
+      "median": 18237.564,
+      "max": 20579.4498
+    },
+    {
+      "corpus": "zod",
+      "stage": "edit",
+      "tool": "serena",
+      "unit": "ms",
+      "n": 3,
+      "min": 4483.9972,
+      "median": 5429.8818,
+      "max": 5447.6432
+    },
+    {
+      "corpus": "zod",
+      "stage": "mcp_search",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 3,
+      "min": 13.2279,
+      "median": 13.3731,
+      "max": 13.4976
+    },
+    {
+      "corpus": "zod",
+      "stage": "mcp_search",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 3,
+      "min": 1.9261,
+      "median": 2.9121,
+      "max": 3.1715
+    },
+    {
+      "corpus": "zod",
+      "stage": "mcp_search",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 3,
+      "min": 4.9882,
+      "median": 5.6019,
+      "max": 5.9649
+    },
+    {
+      "corpus": "zod",
+      "stage": "mcp_search",
+      "tool": "gitnexus",
+      "unit": "ms",
+      "n": 3,
+      "min": 97.9283,
+      "median": 103.3948,
+      "max": 130.701
+    },
+    {
+      "corpus": "zod",
+      "stage": "mcp_search",
+      "tool": "gortex",
+      "unit": "ms",
+      "n": 3,
+      "min": 6.4444,
+      "median": 7.6983,
+      "max": 9.4896
+    },
+    {
+      "corpus": "zod",
+      "stage": "mcp_search",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 3,
+      "min": 1.4182,
+      "median": 1.677,
+      "max": 2.5155
+    },
+    {
+      "corpus": "zod",
+      "stage": "mcp_search",
+      "tool": "serena",
+      "unit": "ms",
+      "n": 3,
+      "min": 374.2151,
+      "median": 412.6174,
+      "max": 450.9628
+    },
+    {
+      "corpus": "zod",
+      "stage": "query_search",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 3,
+      "min": 685.7266,
+      "median": 719.2192,
+      "max": 756.2506
+    },
+    {
+      "corpus": "zod",
+      "stage": "query_search",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 3,
+      "min": 151.1759,
+      "median": 156.8701,
+      "max": 173.5778
+    },
+    {
+      "corpus": "zod",
+      "stage": "query_search",
+      "tool": "codeql",
+      "unit": "ms",
+      "n": 3,
+      "min": 6994.2598,
+      "median": 9392.0542,
+      "max": 9565.2301
+    },
+    {
+      "corpus": "zod",
+      "stage": "query_search",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 3,
+      "min": 41.9858,
+      "median": 45.9108,
+      "max": 48.6076
+    },
+    {
+      "corpus": "zod",
+      "stage": "query_search",
+      "tool": "gitnexus",
+      "unit": "ms",
+      "n": 3,
+      "min": 504.9415,
+      "median": 551.7196,
+      "max": 630.6089
+    },
+    {
+      "corpus": "zod",
+      "stage": "query_search",
+      "tool": "gortex",
+      "unit": "ms",
+      "n": 3,
+      "min": 173.8026,
+      "median": 192.942,
+      "max": 238.1895
+    },
+    {
+      "corpus": "zod",
+      "stage": "query_search",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 3,
+      "min": 525.1525,
+      "median": 531.1435,
+      "max": 598.2506
+    },
+    {
+      "corpus": "zod",
+      "stage": "query_search",
+      "tool": "semgrep",
+      "unit": "ms",
+      "n": 3,
+      "min": 2156.591,
+      "median": 2375.8818,
+      "max": 2554.8471
+    },
+    {
+      "corpus": "zod",
+      "stage": "refresh",
+      "tool": "aider",
+      "unit": "s",
+      "n": 3,
+      "min": 4.1688,
+      "median": 4.3271,
+      "max": 4.9676
+    },
+    {
+      "corpus": "zod",
+      "stage": "refresh",
+      "tool": "cbm",
+      "unit": "s",
+      "n": 3,
+      "min": 1.6835,
+      "median": 1.7115,
+      "max": 1.9866
+    },
+    {
+      "corpus": "zod",
+      "stage": "refresh",
+      "tool": "codegraph",
+      "unit": "s",
+      "n": 3,
+      "min": 0.5731,
+      "median": 0.6007,
+      "max": 0.6855
+    },
+    {
+      "corpus": "zod",
+      "stage": "refresh",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 3,
+      "min": 0.053,
+      "median": 0.0576,
+      "max": 0.058
+    },
+    {
+      "corpus": "zod",
+      "stage": "refresh",
+      "tool": "gitnexus",
+      "unit": "s",
+      "n": 3,
+      "min": 3.5538,
+      "median": 3.685,
+      "max": 4.3923
+    },
+    {
+      "corpus": "zod",
+      "stage": "refresh",
+      "tool": "gortex",
+      "unit": "s",
+      "n": 3,
+      "min": 0.2046,
+      "median": 0.2217,
+      "max": 0.2438
+    },
+    {
+      "corpus": "zod",
+      "stage": "refresh",
+      "tool": "graphify",
+      "unit": "s",
+      "n": 3,
+      "min": 2.7018,
+      "median": 2.7382,
+      "max": 3.0036
+    },
+    {
+      "corpus": "zod",
+      "stage": "refresh",
+      "tool": "serena",
+      "unit": "s",
+      "n": 3,
+      "min": 4.9516,
+      "median": 4.9895,
+      "max": 5.0034
+    }
+  ],
+  "notes": [
+    "codebase-memory-mcp and Gortex ran with their resident daemon already started, as both document. Its start-up is in no timing. Every other tool starts a new process for each command.",
+    "Edit time is the re-index after one function is added to one file; it counts only if the tool then finds that function. A caller query counts only if it returns a true caller.",
+    "The function asked about is, per repository, the first in alphabetical order that has at least two callers, is not defined in a test file, and had a true caller found by every tool in the 20261225-peer-accuracy run. Speed is compared on a question all of them can answer.",
+    "SCIP has no query command, so it has no search or caller time. CodeQL had compiled its queries before the run, and its index is rebuilt in full after an edit.",
+    "Still returned the removed symbol after the edit was reverted and the index refreshed: GitNexus on click, GitNexus on ripgrep, GitNexus on zap, GitNexus on zod.",
+    "The caller time of a resident daemon is its second caller query; the first asks about another function. First queries that took over five times as long: Gortex on zap 7.9 s."
+  ]
+}

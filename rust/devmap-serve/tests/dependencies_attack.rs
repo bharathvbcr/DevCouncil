@@ -72,7 +72,13 @@ fn engine_says(store: &Store, query: &str, budget: u32) -> Said {
 }
 
 async fn mcp_says(store: &Arc<Store>, query: &str, budget: u32) -> Said {
-    let slot = Arc::new(StoreSlot::ready("in-memory", store.clone()).with_tool_set(ToolSet::All));
+    // Full answers: the default shape is shorter on purpose, and the parity these
+    // probes check is of what the engine says.
+    let slot = Arc::new(
+        StoreSlot::ready("in-memory", store.clone())
+            .with_tool_set(ToolSet::All)
+            .with_full_answers(true),
+    );
     let frame = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "devmap_dependencies", "arguments": {"target": query, "budget": budget}}

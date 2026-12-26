@@ -104,17 +104,26 @@ fn emitted_hooks_are_shell_form_absolute_hook_commands() {
                     "{event}: placeholder must not appear; discovery is inside hook: {command}"
                 );
                 // Leading single-quoted absolute path. Double quotes would still
-                // expand `$(...)` and backticks when the host shell runs it.
-                assert!(
-                    command.starts_with('\''),
-                    "{event}: executable must be single-quoted: {command}"
-                );
-                let rest = command.trim_prefix('\'');
+                // expand `$(...)` and backticks when the host shell runs it. On
+                // Windows the shell is PowerShell, which needs its call operator.
+                let opening = if cfg!(windows) {
+                    assert_eq!(handler["shell"], "powershell", "{event}: {handler}");
+                    "& '"
+                } else {
+                    "'"
+                };
+                let rest = command.strip_prefix(opening).unwrap_or_else(|| {
+                    panic!("{event}: executable must be single-quoted: {command}")
+                });
                 let path_end = rest.find('\'').unwrap_or(0);
                 let path = &rest[..path_end];
                 assert!(
                     Path::new(path).is_absolute(),
                     "{event}: command must start with an absolute path: {command}"
+                );
+                assert!(
+                    !path.starts_with(r"\\?\"),
+                    "{event}: a host shell takes the ordinary spelling: {command}"
                 );
                 if event == "SessionEnd" {
                     let timeout = handler["timeout"].as_u64().expect("SessionEnd timeout");

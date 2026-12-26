@@ -490,3 +490,52 @@ func TestRunPropagatesBundlePreviewsError(t *testing.T) {
 		t.Fatalf("Report JSON leaked raw previews_error text:\n%s", js)
 	}
 }
+
+// The context ends while dcverify runs, after the git reads and before the
+// claims stage: a configured check that never ran must not read as unconfigured.
+func TestRunExpiredContextLeavesCollisionCheckNotRun(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	root, baseSHA, headSHA := setupTestGitRepo(t)
+	dir := t.TempDir()
+	started := filepath.Join(dir, "started")
+	dcverify := filepath.Join(dir, "dcverify")
+	script := fmt.Sprintf("#!/bin/sh\n: > %q\nexec sleep 30\n", started)
+	if err := os.WriteFile(dcverify, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	go func() {
+		for ctx.Err() == nil {
+			if _, err := os.Stat(started); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	res := Run(ctx, Options{
+		Root:            root,
+		BaseSHA:         baseSHA,
+		HeadSHA:         headSHA,
+		Mode:            "enforce",
+		DCVerifyBin:     dcverify,
+		DevMapBin:       writeFakeDevMapScript(t, "", false),
+		CheckCollisions: true,
+		Timeout:         time.Minute,
+	})
+	if res.RangeGitErr != nil {
+		t.Fatalf("context ended before the claims stage: %v", res.RangeGitErr)
+	}
+	for _, c := range res.Report.Checks {
+		if c.Name == "symbol_collisions" {
+			if c.Status != "not_run" {
+				t.Fatalf("symbol_collisions = %+v, want not_run", c)
+			}
+			return
+		}
+	}
+	t.Fatalf("no symbol_collisions check in %+v", res.Report.Checks)
+}

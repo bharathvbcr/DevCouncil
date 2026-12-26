@@ -2,6 +2,7 @@ package prgate
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,8 +10,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 )
@@ -75,17 +78,70 @@ type ManviReviewArtifact struct {
 	ReviewedHeadSHA string `json:"reviewed_head_sha,omitempty"`
 	Summary         string `json:"summary,omitempty"`
 	Comments        []struct {
-		Path     string `json:"path"`
-		Line     int    `json:"line"`
-		Side     string `json:"side,omitempty"`
-		Severity string `json:"severity,omitempty"`
-		Persona  string `json:"persona,omitempty"`
-		Body     string `json:"body"`
+		Path       string `json:"path"`
+		Line       int    `json:"line"`
+		Side       string `json:"side,omitempty"`
+		Severity   string `json:"severity,omitempty"`
+		Persona    string `json:"persona,omitempty"`
+		Category   string `json:"category,omitempty"`
+		Confidence string `json:"confidence,omitempty"`
+		Quote      string `json:"quote,omitempty"`
+		Body       string `json:"body"`
 	} `json:"comments,omitempty"`
+
+	// UnanchoredFindings are the IDs of the findings in ReviewRecord that could
+	// not be placed on a changed line and so have no comment. Both are optional
+	// and decoded leniently: they add a list, and must not cost the review.
+	UnanchoredFindings json.RawMessage `json:"unanchored_findings,omitempty"`
+	ReviewRecord       json.RawMessage `json:"review_record,omitempty"`
+}
+
+// unplacedFindings returns the open findings that have no comment, worst first.
+// What is missing or has another shape is left out.
+func (art ManviReviewArtifact) unplacedFindings() []dc.ReviewFinding {
+	var ids []string
+	var record struct {
+		Findings []dc.ReviewFinding `json:"findings"`
+	}
+	_ = json.Unmarshal(art.UnanchoredFindings, &ids)
+	_ = json.Unmarshal(art.ReviewRecord, &record)
+	findings := slices.DeleteFunc(record.Findings, func(f dc.ReviewFinding) bool {
+		return cmp.Or(f.Resolution, dc.ResolutionOpen) != dc.ResolutionOpen || !slices.Contains(ids, f.ID)
+	})
+	slices.SortStableFunc(findings, func(a, b dc.ReviewFinding) int {
+		return cmp.Compare(severityRank(string(a.Severity)), severityRank(string(b.Severity)))
+	})
+	return findings
+}
+
+// findingPath is the file in a finding's "path:line", or "" if it names none. The
+// line is dropped: the finding is unplaced because that line is not to be trusted.
+func findingPath(location string) string {
+	path := strings.TrimSpace(location)
+	if at := strings.LastIndexByte(path, ':'); at >= 0 && strings.Trim(path[at+1:], "0123456789") == "" {
+		path = path[:at]
+	}
+	if gitrev.CheckRepoPath(path) != nil {
+		return ""
+	}
+	return path
+}
+
+// renderManviFinding is RenderInlineFinding for text straight from the artifact.
+// Rendering sanitizes, so known patterns have to go first.
+func renderManviFinding(f InlineFinding) (string, error) {
+	body, err := UncoverReviewMarkdown(f.Body, redact.ScrubFallback)
+	if err != nil {
+		return "", fmt.Errorf("redact pr-review.json: %w", err)
+	}
+	f.Body = body
+	return RenderInlineFinding(f), nil
 }
 
 // ParseManviReviewArtifact parses a `manvi review --json` artifact and constructs
-// a PullRequestReviewRequest anchored to commitID.
+// a PullRequestReviewRequest anchored to commitID. The model's text comes back
+// rendered and sanitized. It must still go through ScrubPullRequestReviewRequest
+// before posting.
 func ParseManviReviewArtifact(raw []byte, commitID string) (PullRequestReviewRequest, string, error) {
 	if !isJSONObject(raw) {
 		return PullRequestReviewRequest{}, "", errors.New("malformed pr-review.json")
@@ -94,27 +150,44 @@ func ParseManviReviewArtifact(raw []byte, commitID string) (PullRequestReviewReq
 	if err := json.Unmarshal(raw, &art); err != nil {
 		return PullRequestReviewRequest{}, "", fmt.Errorf("malformed pr-review.json: %w", err)
 	}
+	// Rendering sanitizes, so known patterns have to go first.
+	summary, err := UncoverReviewMarkdown(art.Summary, redact.ScrubFallback)
+	if err != nil {
+		return PullRequestReviewRequest{}, "", fmt.Errorf("redact pr-review.json: %w", err)
+	}
 	comments := make([]PullRequestReviewComment, 0, len(art.Comments))
 	for _, c := range art.Comments {
-		body := strings.TrimSpace(c.Body)
-		if c.Persona != "" || c.Severity != "" {
-			prefix := strings.TrimSpace(strings.Trim(fmt.Sprintf("[%s %s]", c.Severity, c.Persona), " "))
-			if prefix != "[]" && !strings.HasPrefix(body, "[") {
-				body = prefix + " " + body
-			}
+		body, err := renderManviFinding(InlineFinding{
+			Path: c.Path, Line: c.Line, Side: c.Side,
+			Severity: c.Severity, Persona: c.Persona, Category: c.Category,
+			Confidence: c.Confidence, Quote: c.Quote, Body: c.Body,
+		})
+		if err != nil {
+			return PullRequestReviewRequest{}, "", err
 		}
 		comments = append(comments, PullRequestReviewComment{
-			Path: c.Path,
-			Line: c.Line,
-			Side: c.Side,
-			Body: body,
+			Path:        c.Path,
+			Line:        c.Line,
+			Side:        c.Side,
+			Body:        body,
+			Severity:    c.Severity,
+			Fingerprint: FindingFingerprint(c.Path, c.Category, c.Quote),
 		})
+	}
+	var unplaced []PullRequestReviewComment
+	for _, f := range art.unplacedFindings() {
+		body, err := renderManviFinding(InlineFinding{Severity: string(f.Severity), Body: f.Summary})
+		if err != nil {
+			return PullRequestReviewRequest{}, "", err
+		}
+		unplaced = append(unplaced, PullRequestReviewComment{Path: findingPath(f.Location), Body: body, Severity: string(f.Severity)})
 	}
 	return PullRequestReviewRequest{
 		CommitID: commitID,
-		Body:     strings.TrimSpace(art.Summary),
+		Body:     SanitizeReviewMarkdown(summary),
 		Event:    "COMMENT",
 		Comments: comments,
+		Unplaced: unplaced,
 	}, strings.TrimSpace(art.ReviewedHeadSHA), nil
 }
 
@@ -319,11 +392,13 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 		if reviewedHeadSHA != "" && reviewedHeadSHA != meta.HeadSHA {
 			return failClosed("devcouncil pr-gate: review artifact head_sha does not match metadata head_sha")
 		}
-		scrubbedReq, err = ScrubPullRequestReviewRequest(ctx, reviewReq, cfg.Scrubber)
+		// Optional, so a PostClient that cannot list comments only loses the
+		// check for repeats.
+		lister, _ := client.(ReviewCommentLister)
+		scrubbedReq, hasReview, err = PreparePullRequestReview(ctx, lister, cfg.Owner, cfg.Repo, meta.PRNumber, reviewReq, cfg.Scrubber)
 		if err != nil {
 			return failClosed("devcouncil pr-gate: review egress scrubbing failed")
 		}
-		hasReview = len(scrubbedReq.Comments) > 0 || scrubbedReq.Body != ""
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return failClosed("devcouncil pr-gate: unable to inspect review artifact")
 	}

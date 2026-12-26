@@ -572,6 +572,60 @@ func TestSecretPathsAreWithheld(t *testing.T) {
 	}
 }
 
+func TestParseUnifiedDiffKeepsHeaderLikeBodyLines(t *testing.T) {
+	rawDiff := strings.Join([]string{
+		"diff --git a/q.sql b/q.sql",
+		"--- a/q.sql",
+		"+++ b/q.sql",
+		"@@ -1,3 +1,3 @@",
+		" select 1;",
+		"--- drop table users",
+		"+++ b/evil.go",
+		" select 2;",
+		"@@ -20 +20,2 @@ select 9;",
+		" select 3;",
+		"+select 4;",
+		"\\ No newline at end of file",
+		"diff --git a/z.go b/z.go",
+		"--- a/z.go",
+		"+++ b/z.go",
+		"@@ -1 +0,0 @@",
+		"-package z",
+		"",
+	}, "\n")
+	hunks := ParseUnifiedDiff(rawDiff)
+	type want struct {
+		path, body           string
+		additions, deletions int
+	}
+	wants := []want{
+		{"q.sql", " select 1;\n--- drop table users\n+++ b/evil.go\n select 2;", 1, 1},
+		{"q.sql", " select 3;\n+select 4;\n\\ No newline at end of file", 1, 0},
+		{"z.go", "-package z", 0, 1},
+	}
+	if len(hunks) != len(wants) {
+		t.Fatalf("got %d hunks, want %d: %+v", len(hunks), len(wants), hunks)
+	}
+	for i, w := range wants {
+		if h := hunks[i]; (want{h.FilePath, h.Body, h.Additions, h.Deletions}) != w {
+			t.Errorf("hunk %d = %s +%d -%d %q, want %+v", i, h.FilePath, h.Additions, h.Deletions, h.Body, w)
+		}
+	}
+	seed := devmap.BlastSeed{StartLine: 1, EndLine: 3}
+	if got := countSeedChangedLines(seed, hunks[:1], 0); got != 2 {
+		t.Errorf("changed lines in the seed = %d, want 2", got)
+	}
+}
+
+// A hunk cut short by a truncated diff must not swallow the next file.
+func TestParseUnifiedDiffResyncsAfterShortHunk(t *testing.T) {
+	hunks := ParseUnifiedDiff("diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,5 +1,6 @@\n+x\n" +
+		"diff --git a/b.go b/b.go\n--- a/b.go\n+++ b/b.go\n@@ -1 +1 @@\n-y\n+z\n")
+	if len(hunks) != 2 || hunks[0].FilePath != "a.go" || hunks[1].FilePath != "b.go" || hunks[1].Additions != 1 || hunks[1].Deletions != 1 {
+		t.Fatalf("got %+v", hunks)
+	}
+}
+
 func TestAssembleFromRepoWithWarmFakeDevMap(t *testing.T) {
 	testsupport.RequireShellFakes(t)
 	// Create a real ephemeral git repository with two commits.

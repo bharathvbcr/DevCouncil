@@ -68,6 +68,7 @@ pub(crate) mod slice_pr;
 pub(crate) mod snapshots;
 pub(crate) mod status;
 pub(crate) mod suspects;
+pub(crate) mod test_widen;
 pub(crate) mod trace;
 pub(crate) mod version;
 pub(crate) mod workspace;

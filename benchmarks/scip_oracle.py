@@ -43,7 +43,14 @@ CALLABLE_KINDS = {
     25,  # Macro
     26,  # Method
     66,  # AbstractMethod
-    71,  # Accessor
+    72,  # Accessor
+    18,  # Getter
+    45,  # Setter
+    67,  # MethodSpecification (Go interface method)
+    68,  # ProtocolMethod
+    69,  # PureVirtualMethod
+    70,  # TraitMethod
+    76,  # SingletonMethod
     80,  # StaticMethod
 }
 INTERFACE_KINDS = {
@@ -51,6 +58,10 @@ INTERFACE_KINDS = {
     42,  # Protocol
     53,  # Trait
     66,  # AbstractMethod
+    67,  # MethodSpecification
+    68,  # ProtocolMethod
+    69,  # PureVirtualMethod
+    70,  # TraitMethod
 }
 INTERFACE_KIND_NAMES = {"Interface", "Protocol", "Trait", "AbstractMethod"}
 CALLABLE_KIND_NAMES = {
@@ -64,32 +75,32 @@ CALLABLE_KIND_NAMES = {
 PINNED_INDEXERS: dict[str, dict[str, Any]] = {
     "python": {
         "name": "scip-python",
-        "version": "0.6.48",
-        "lockfile": "npm:@sourcegraph/scip-python@0.6.48",
+        "version": "0.6.8",
+        "lockfile": "npm:@sourcegraph/scip-python@0.6.8",
         "sha256": None,
         "sha256_by_platform": {},
         "argv_template": ["{binary}", "index", ".", "--output", "{output}"],
     },
     "go": {
         "name": "scip-go",
-        "version": "0.1.26",
-        "lockfile": "go:github.com/sourcegraph/scip-go/cmd/scip-go@v0.1.26",
+        "version": "0.2.10",
+        "lockfile": "go:github.com/scip-code/scip-go/cmd/scip-go@v0.2.10",
         "sha256": None,
         "sha256_by_platform": {},
         "argv_template": ["{binary}", "--output", "{output}"],
     },
     "rust": {
         "name": "rust-analyzer",
-        "version": "2026-03-01",
-        "lockfile": "github:rust-lang/rust-analyzer@2026-03-01",
+        "version": "1.97.0",
+        "lockfile": "rustup:stable/rust-analyzer@1.97.0",
         "sha256": None,
         "sha256_by_platform": {},
         "argv_template": ["{binary}", "scip", ".", "--output", "{output}"],
     },
     "typescript": {
         "name": "scip-typescript",
-        "version": "0.3.20",
-        "lockfile": "npm:@sourcegraph/scip-typescript@0.3.20",
+        "version": "0.6.2",
+        "lockfile": "npm:@sourcegraph/scip-typescript@0.6.2",
         "sha256": None,
         "sha256_by_platform": {},
         "argv_template": ["{binary}", "index", "--output", "{output}"],
@@ -307,15 +318,27 @@ def _decode_symbol_info(buf: bytes) -> dict[str, Any]:
     for field_num, wire_type, val in _iter_fields(buf):
         if field_num == 1 and wire_type == 2:
             info["symbol"] = val.decode("utf-8", errors="replace")
-        elif field_num == 3 and wire_type == 2:
+        elif field_num == 4 and wire_type == 2:
             info["relationships"].append(_decode_relationship(val))
-        elif field_num == 4 and wire_type == 0:
+        elif field_num == 5 and wire_type == 0:
             info["kind"] = val
-        elif field_num == 5 and wire_type == 2:
+        elif field_num == 6 and wire_type == 2:
             info["display_name"] = val.decode("utf-8", errors="replace")
-        elif field_num == 7 and wire_type == 2:
+        elif field_num == 8 and wire_type == 2:
             info["enclosing_symbol"] = val.decode("utf-8", errors="replace")
     return info
+
+
+def _decode_typed_range(buf: bytes, *, multi_line: bool) -> list[int]:
+    """Decode SingleLineRange/MultiLineRange to the legacy 3- or 4-element list.
+
+    proto3 omits zero fields, so an absent line or column means 0.
+    """
+    values = [0] * (4 if multi_line else 3)
+    for field_num, wire_type, val in _iter_fields(buf):
+        if wire_type == 0 and 1 <= field_num <= len(values):
+            values[field_num - 1] = val
+    return values
 
 
 def _decode_occurrence(buf: bytes) -> dict[str, Any]:
@@ -340,6 +363,10 @@ def _decode_occurrence(buf: bytes) -> dict[str, Any]:
                 occ["enclosing_range"].extend(_decode_packed_int32(val))
             elif wire_type == 0:
                 occ["enclosing_range"].append(val)
+        elif field_num in (8, 9) and wire_type == 2:
+            occ["range"] = _decode_typed_range(val, multi_line=field_num == 9)
+        elif field_num in (10, 11) and wire_type == 2:
+            occ["enclosing_range"] = _decode_typed_range(val, multi_line=field_num == 11)
     return occ
 
 
@@ -465,12 +492,50 @@ def _is_callable_kind(kind: Any, scip_symbol: str) -> bool:
     return False
 
 
+_CALL_RE = re.compile(r"\s*(?:\?\.|!)?(?:(?:::)?<[^()]*>|\[[^()\]]*\])?\s*\(")
+
+
+def _is_call_site(lines: list[str], span: tuple[int, int, int, int]) -> bool:
+    """Whether the reference ending at `span` is followed by an argument list."""
+    end_line, end_col = span[2], span[3]
+    return end_line < len(lines) and _CALL_RE.match(lines[end_line], end_col) is not None
+
+
+_FUNCTION_RE = re.compile(
+    r"\b(?:def|func|fn|function)\s+([A-Za-z_]\w*)|\b(?:const|let|var)\s+([A-Za-z_]\w*)\b.*(?:=>|\bfunction\b)")
+
+
+def _inside_undefined_function(
+    lines: list[str], line: int, caller_line: int, defined: set[tuple[int, int]]
+) -> bool:
+    """Whether a function the index has no definition for encloses `line`, by indentation.
+
+    An indexer may keep a nested function as an unnamed local, or define a name once
+    that the source defines three times. Its calls would then be credited to the outer
+    function, and a tool that names the real caller marked wrong.
+    """
+    def indent(text: str) -> int:
+        return len(text) - len(text.lstrip())
+
+    depth = indent(lines[line])
+    for number in range(line - 1, caller_line, -1):
+        text = lines[number]
+        if not text.strip() or indent(text) >= depth:
+            continue
+        depth = indent(text)
+        match = _FUNCTION_RE.search(text)
+        if match and (number, match.start(match.lastindex)) not in defined:
+            return True
+    return False
+
+
 def extract_caller_truth(
     scip_index: dict[str, Any],
     *,
     language: str = "",
     repository: dict[str, Any] | None = None,
     indexer: dict[str, Any] | None = None,
+    source_root: Path | None = None,
 ) -> dict[str, Any]:
     """Extract normalized definitions and stratified direct caller edges from a SCIP index."""
     documents = scip_index.get("documents") or []
@@ -573,12 +638,22 @@ def extract_caller_truth(
     # Second pass: resolve direct caller -> callee edges from reference occurrences.
     seen_edges: set[tuple[str, str, int, str, str, int]] = set()
     edges: list[dict[str, Any]] = []
+    # Callees referenced from outside any indexed callable: module level, or a body
+    # the indexer gave no definition range (scip-python drops the implementation
+    # behind @overload). Their caller lists are incomplete, so sampling skips them.
+    unattributed: set[tuple[str, str, int]] = set()
+    # SCIP marks references, not calls. A callee also passed as a value has no single
+    # right answer to "who calls it", so sampling skips it too.
+    value_referenced: set[tuple[str, str, int]] = set()
 
     for rel_path, doc_lang, local_defs, occurrences in doc_defs:
+        source_lines = (
+            (source_root / rel_path).read_text(encoding="utf-8", errors="replace").splitlines()
+            if source_root is not None else None
+        )
         callable_defs = [d for d in local_defs if d["callable"]]
-        enclosing_pool = callable_defs if callable_defs else local_defs
-        if not enclosing_pool:
-            continue
+        enclosing_pool = callable_defs
+        defined_at = {d["range"][:2] for d in callable_defs}
 
         for occ in occurrences:
             roles = int(occ.get("symbol_roles") or 0)
@@ -588,12 +663,15 @@ def extract_caller_truth(
             callee = def_by_scip.get(callee_scip)
             if callee is None:
                 continue
-            if not callee["callable"] and callee_scip not in interface_symbols:
+            if not callee["callable"]:
+                # A class, trait or type name in an annotation is not a call.
                 continue
             occ_span = _expand_range(occ.get("range") or [])
             if occ_span is None:
                 continue
             occ_line, occ_col = occ_span[0], occ_span[1]
+            if source_lines is not None and not _is_call_site(source_lines, occ_span):
+                value_referenced.add((callee["file"], callee["symbol"], callee["line"]))
 
             # Find innermost enclosing definition containing this call reference.
             enclosing = [
@@ -601,8 +679,15 @@ def extract_caller_truth(
                 if _pos_in_span(occ_line, occ_col, d["enclosing_range"])
             ]
             if not enclosing:
+                unattributed.add((callee["file"], callee["symbol"], callee["line"]))
                 continue
             caller = min(enclosing, key=lambda d: _span_size(d["enclosing_range"]))
+            if occ_span[:2] < caller["range"][:2] or (source_lines is not None and _inside_undefined_function(
+                    source_lines, occ_line, caller["range"][0], defined_at)):
+                # A decorator or attribute sits in the definition's span but runs
+                # outside it, so tools rightly differ on who the caller is.
+                unattributed.add((callee["file"], callee["symbol"], callee["line"]))
+                continue
             if caller["scip_symbol"] == callee_scip:
                 continue
 
@@ -671,6 +756,139 @@ def extract_caller_truth(
         "definitions": definitions,
         "edges": edges,
         "callers": dict(sorted(callers_by_symbol.items())),
+        "unattributed_callees": sorted([list(row) for row in unattributed]),
+        "value_referenced_callees": sorted([list(row) for row in value_referenced]),
+        "indexed_files": sorted({row[0] for row in doc_defs}),
+    }
+
+
+_DECLARATION_RE = re.compile(
+    r"\b(?:def|func|fn|function|class|struct|trait|interface|enum|type|const|let|var|static)\s+"
+    r"(?:\([^)]*\)\s*)?(?:mut\s+)?([A-Za-z_]\w*)"
+)
+
+
+def declared_names(repo_root: Path) -> dict[str, int]:
+    """Count textual declarations per name across tracked source files.
+
+    A SCIP index leaves out nested functions and files outside the build, yet a
+    peer asked for that bare name still finds two definitions.
+    """
+    counts: dict[str, int] = {}
+    listed = run(["git", "ls-files"], cwd=repo_root).stdout.splitlines()
+    for rel in listed:
+        path = repo_root / rel
+        if path.suffix in {".py", ".go", ".rs", ".ts", ".tsx", ".js", ".mjs", ".jsx"} and path.is_file():
+            for match in _DECLARATION_RE.finditer(path.read_text(encoding="utf-8", errors="replace")):
+                counts[match[1]] = counts.get(match[1], 0) + 1
+    return counts
+
+
+_LANGUAGE_SUFFIXES = {
+    "python": {".py"}, "go": {".go"}, "rust": {".rs"},
+    "typescript": {".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".jsx"},
+}
+_COMMENT_RE = re.compile(r"\s*(?:#|//|/?\*)")
+
+
+def unresolved_names(scip_index: dict[str, Any], repo_root: Path, language: str) -> set[str]:
+    """Names of callables with a call in the source the indexer did not resolve.
+
+    Either the index has nothing at the call (a file outside the build, an import it
+    could not follow) or a symbol of this repository that nothing defines. The caller
+    list of such a name is short, and a tool that finds the rest would be marked wrong.
+    """
+    defined, names, packages = set(), set(), set()
+    uses: dict[str, dict[tuple[int, int], str]] = {}
+    for doc in scip_index.get("documents") or []:
+        placed = uses.setdefault(normalize_path(doc.get("relative_path") or ""), {})
+        for occ in doc.get("occurrences") or []:
+            symbol, span = occ.get("symbol") or "", _expand_range(occ.get("range") or [])
+            if not symbol or symbol.startswith("local ") or span is None:
+                continue
+            placed[span[0], span[1]] = symbol
+            if int(occ.get("symbol_roles") or 0) & ROLE_DEFINITION:
+                defined.add(symbol)
+                packages.add(tuple(symbol.split(" ")[:4]))
+                if _is_callable_kind(None, symbol):
+                    names.add(normalize_symbol_name(symbol, ""))
+
+    unresolved = set()
+    word = re.compile(r"[A-Za-z_]\w*")
+    for rel in run(["git", "ls-files"], cwd=repo_root).stdout.splitlines():
+        path = repo_root / rel
+        if path.suffix not in _LANGUAGE_SUFFIXES[language] or not path.is_file():
+            continue
+        placed = uses.get(normalize_path(rel), {})
+        for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines()):
+            if _COMMENT_RE.match(line):
+                continue
+            declared_here = {m.start(1) for m in _DECLARATION_RE.finditer(line)}
+            for match in word.finditer(line):
+                if (match[0] not in names or match.start() in declared_here
+                        or not _CALL_RE.match(line, match.end())):
+                    continue
+                symbol = placed.get((number, match.start()))
+                if symbol is None or (symbol not in defined and tuple(symbol.split(" ")[:4]) in packages):
+                    unresolved.add(match[0])
+    return unresolved
+
+
+def sample_callees(
+    manifest: dict[str, Any],
+    count: int,
+    seed: str = "devmap-parity",
+    declared: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Reduce a truth manifest to `count` callees every tool can be asked for by bare name.
+
+    Kept: callees whose short name is declared once in the repository, whose every
+    reference is a call inside an indexed callable, and whose every call the indexer
+    resolved. Order is a seeded hash, so the sample
+    depends on neither tool output nor edge counts.
+    """
+    names: dict[str, int] = {}
+    for _file, symbol, _line in manifest["definitions"]:
+        names[symbol] = names.get(symbol, 0) + 1
+    skip = {
+        tuple(row)
+        for key in ("unattributed_callees", "value_referenced_callees")
+        for row in manifest.get(key) or []
+    }
+    unresolved = set(manifest.get("unresolved_names") or [])
+    eligible: set[tuple[str, str, int]] = set()
+    for edge in manifest["edges"]:
+        callee = edge["callee"]
+        key = (callee["file"], callee["symbol"], callee["line"])
+        name = callee["symbol"]
+        if (declared or {}).get(name, 0) > 1 or name in unresolved:
+            continue
+        if names.get(name) == 1 and key not in skip and re.fullmatch(r"(?!__)[A-Za-z_]\w*", name):
+            eligible.add(key)
+    ranked = sorted(eligible, key=lambda k: hashlib.sha256(f"{seed}:{k[0]}:{k[1]}".encode()).hexdigest())
+    chosen = set(ranked[:count])
+    edges = [
+        edge for edge in manifest["edges"]
+        if (edge["callee"]["file"], edge["callee"]["symbol"], edge["callee"]["line"]) in chosen
+    ]
+    callers: dict[str, list[list[Any]]] = {}
+    for edge in edges:
+        caller = edge["caller"]
+        callers.setdefault(edge["callee"]["symbol"], []).append([caller["file"], caller["symbol"], caller["line"]])
+    return {
+        **manifest,
+        "sampling": {"seed": seed, "requested": count, "eligible": len(eligible), "chosen": len(chosen)},
+        "counts": {
+            "definitions": len(manifest["definitions"]),
+            "edges": len(edges),
+            "by_stratum": {name: sum(1 for e in edges if e["stratum"] == name) for name in STRATA},
+        },
+        "definitions": sorted(list(row) for row in chosen),
+        "edges": edges,
+        "callers": dict(sorted(callers.items())),
+        "unattributed_callees": [],
+        "value_referenced_callees": [],
+        "unresolved_names": [],
     }
 
 
@@ -769,7 +987,10 @@ def generate_repo_oracle(
     actual_commit = clone_pinned_repo(source, repo_spec["commit"], repo_dir)
 
     scip_out = work_dir / f"{repo_spec['name']}.scip"
-    argv = build_indexer_argv(language, str(binary_path.resolve()), scip_out)
+    argv = build_indexer_argv(language, str(binary_path.resolve()), scip_out) + list(repo_spec.get("indexer_args") or [])
+    if repo_spec.get("python_path"):
+        # scip-python names a package after the path it was imported from.
+        argv = ["env", f"PYTHONPATH={repo_dir / repo_spec['python_path']}", *argv]
     run(argv, cwd=repo_dir)
     if not scip_out.is_file():
         raise BenchError(f"SCIP indexer did not produce expected index file: {scip_out}")
@@ -790,7 +1011,11 @@ def generate_repo_oracle(
             "binary": str(binary_path.resolve()),
             "sha256": verified_sha,
         },
+        source_root=repo_dir,
     )
+    if repo_spec.get("sample_callees"):
+        manifest["unresolved_names"] = sorted(unresolved_names(scip_index, repo_dir, language))
+        manifest = sample_callees(manifest, int(repo_spec["sample_callees"]), declared=declared_names(repo_dir))
     write_truth_manifest(manifest, out_path, repo_root=repo_dir)
     return manifest
 

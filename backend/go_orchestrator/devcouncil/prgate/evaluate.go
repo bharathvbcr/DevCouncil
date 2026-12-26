@@ -352,6 +352,7 @@ func Evaluate(in EvalInput) Report {
 				Line:       bf.Line,
 				Message:    FixedGapMessage(gapType),
 			}
+			item.identify(bf.FilePath, bf.SymbolName)
 			findings = append(findings, item)
 			if bf.Blocking {
 				blockingCount++
@@ -484,6 +485,11 @@ func Evaluate(in EvalInput) Report {
 				Path:     redactedPath,
 				Message:  FixedGapMessage(gapType),
 			}
+			name := sym.QualifiedName
+			if name == "" {
+				name = sym.SymbolName
+			}
+			item.identify(path, name)
 			findings = append(findings, item)
 			if item.Blocking {
 				blockingCount++
@@ -525,6 +531,7 @@ func Evaluate(in EvalInput) Report {
 				Message: FixedDegradedMessage("shape_check_incomplete"),
 			})
 		}
+		mismatchRoutes := make(map[string]string)
 		seenMismatch := make(map[string]struct{})
 		var mismatchKeys []string
 		collectMismatch := func(c devmap.ShapeCheckItem) {
@@ -538,6 +545,7 @@ func Evaluate(in EvalInput) Report {
 			if _, dup := seenMismatch[key]; !dup {
 				seenMismatch[key] = struct{}{}
 				mismatchKeys = append(mismatchKeys, key)
+				mismatchRoutes[key] = strings.TrimSpace(c.Verb + " " + c.Route)
 			}
 		}
 		for _, m := range in.ShapeCheck.Mismatches {
@@ -556,6 +564,7 @@ func Evaluate(in EvalInput) Report {
 				Blocking: blockingBreaking,
 				Message:  FixedGapMessage("api_shape_mismatch"),
 			}
+			item.identify("", mismatchRoutes[mismatchKeys[i]])
 			findings = append(findings, item)
 			if item.Blocking {
 				blockingCount++
@@ -612,6 +621,28 @@ func Evaluate(in EvalInput) Report {
 			Code:    "merge_queue_plan_degraded",
 			Message: FixedDegradedMessage("merge_queue_plan_degraded"),
 		})
+	}
+
+	for _, f := range findings {
+		if breakingFamily(f.GapType) == "" {
+			continue
+		}
+		if f.Blocking {
+			blockingCount--
+		} else {
+			advisoryCount--
+		}
+	}
+	findings = deduplicateBreaking(findings)
+	for _, f := range findings {
+		if breakingFamily(f.GapType) == "" {
+			continue
+		}
+		if f.Blocking {
+			blockingCount++
+		} else {
+			advisoryCount++
+		}
 	}
 	degraded = sortDegradedItems(degraded)
 

@@ -1,0 +1,141 @@
+name: compile
+
+# Compiles the shapes the other pull request jobs do not, and runs no tests.
+#
+# rust.yml and analysis-plane.yml build the default shape on Linux, behind path
+# filters and in the same jobs as long test runs. That left three ways for a
+# merge to break a build unseen: Go that does not compile for Windows or macOS
+# (those legs run on main only), a crate that does not compile with its default
+# features off, and two pull requests that each compile but not together, whose
+# only early sign was a test job that nobody waited for.
+#
+# There is no `paths:` or `branches:` filter: a check that a filter skips never
+# reports, so it could not be made required, and an integration pull request
+# into a train branch is where two changes first meet.
+#
+# Every configuration runs even after one fails, and the last step of each job
+# names the ones that failed and the ones that were never reached.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: go vet (linux, windows, darwin)
+    timeout-minutes: 25
+    runs-on: ubuntu-latest
+    env:
+      GOOS_LIST: linux windows darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: backend/go_orchestrator/go.mod
+          # setup-go saves what it restores; this job saves no cache.
+          cache: false
+      # go.mod replaces Gusset with a sibling checkout. vet links nothing, so
+      # the engine archive is not built.
+      - name: Set up Gusset
+        uses: ./.github/actions/setup-gusset
+        with:
+          build-engine: "false"
+      # vet, not build: it type-checks the test files too, and it goes on to the
+      # other packages after one fails.
+      #
+      # Linux is the native target, so it keeps cgo: Gusset refuses to compile
+      # on a unix target without it. No C cross-compiler is installed, so the
+      # other two run without cgo. On Windows nothing imports Gusset. On darwin
+      # gussetfn and cmd/devcouncil do, so those two cannot be checked from
+      # here; analysis-plane.yml vets them on a macOS runner after the merge.
+      # They are named, not computed, so that a new package that comes to depend
+      # on Gusset fails here instead of dropping out silently.
+      - name: go vet for each GOOS
+        timeout-minutes: 15
+        working-directory: backend/go_orchestrator
+        run: |
+          set -uo pipefail
+          results="$RUNNER_TEMP/go-vet"
+          vet() {
+            local goos="$1" cgo=0 packages="./..."
+            if [[ "$goos" == linux ]]; then cgo=1; fi
+            if [[ "$goos" == darwin ]]; then
+              packages="$(GOOS=darwin CGO_ENABLED=0 go list ./...)" || return 1
+              packages="$(grep -vE '/(cmd/devcouncil|gussetfn)$' <<<"$packages")" || return 1
+              echo "::notice::not checked for darwin: cmd/devcouncil and gussetfn need cgo, which this runner cannot cross-compile"
+            fi
+            # shellcheck disable=SC2086 # one argument per package
+            GOOS="$goos" CGO_ENABLED="$cgo" go vet $packages
+          }
+          bad=0
+          for goos in $GOOS_LIST; do
+            echo "::group::go vet, GOOS=$goos"
+            if vet "$goos"; then echo "ok $goos" >> "$results"; else echo "failed $goos" >> "$results"; bad=1; fi
+            echo "::endgroup::"
+          done
+          exit "$bad"
+      - name: Every GOOS, by name
+        if: ${{ always() }}
+        run: |
+          # shellcheck disable=SC2086 # one argument per configuration
+          bash scripts/report-configs.sh "go vet" "$RUNNER_TEMP/go-vet" $GOOS_LIST
+
+  rust:
+    name: cargo check (--no-default-features, each crate)
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    env:
+      # Every workspace member, held complete by scripts/check-workflows.mjs.
+      # `crate+feature` is the crate with that feature on, listed for a feature
+      # that no other job compiles.
+      CRATE_CONFIGS: >-
+        dc-glob dc-proc dc-redact dc-redact-cli dc-grep dc-grep+schema dc-store
+        dc-verify dc-parse-repair dc-evidence dc-compat dc-parity dc-regress
+        dc-regress-store dc-lappi mcp-negotiation devmap-extract devmap-resolve
+        devmap-analyze devmap-store devmap-query dc-breaking-check
+        devmap-wire-budget devmap-serve devmap-cli devmap-accuracy-smoke
+        devmap-soak devmap-rustlabel devmap-tslabel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      # One crate at a time. A workspace-wide --no-default-features unifies the
+      # features back on and cannot fail; see feature-off in rust.yml.
+      - name: cargo check for each crate
+        timeout-minutes: 50
+        working-directory: rust
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          set -uo pipefail
+          results="$RUNNER_TEMP/cargo-check"
+          bad=0
+          for config in $CRATE_CONFIGS; do
+            crate="${config%%+*}"
+            features="${config#"$crate"}"
+            echo "::group::cargo check $config"
+            if cargo check --locked -p "$crate" --no-default-features --all-targets --features "${features#+}"; then
+              echo "ok $config" >> "$results"
+            else
+              echo "failed $config" >> "$results"
+              bad=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$bad"
+      - name: Every crate, by name
+        if: ${{ always() }}
+        run: |
+          # shellcheck disable=SC2086 # one argument per configuration
+          bash scripts/report-configs.sh "cargo check --no-default-features" "$RUNNER_TEMP/cargo-check" $CRATE_CONFIGS

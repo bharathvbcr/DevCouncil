@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="120" viewBox="0 0 720 120" role="img" aria-labelledby="t d">
+<title id="t">Reviewers reading the diff</title>
+<desc id="d">Two reviewers sweep the changed lines in opposite directions and make notes, showing that the review is still running.</desc>
+<style>
+.sh{fill:#ffffff;stroke:#9aa4af;stroke-width:1.5;stroke-linejoin:round}
+.ring{fill:none;stroke:#d92d3f;stroke-width:2.5;stroke-linejoin:round;opacity:.75;animation:ring 2.4s ease-in-out infinite}
+.r1{animation-delay:.22s}.r2{animation-delay:.44s}
+@keyframes ring{0%,70%,100%{opacity:.28}25%{opacity:1}}
+.row{fill:#dfe4ea}.on{fill:#0969da;opacity:.3;animation:scan 5.6s ease-out infinite backwards}
+.a,.r{fill:none;stroke-width:2;stroke-linecap:round}.a{stroke:#1a7f37}.r{stroke:#bc4c00}
+.beam{stroke:#d92d3f;stroke-opacity:.45;stroke-width:1.5;stroke-dasharray:3 5;fill:none}
+.lens{fill:#ffffff;stroke:#d92d3f;stroke-width:2.5;stroke-linejoin:round}.eye{fill:#d92d3f}
+.la{animation:down 5.6s ease-in-out infinite}.lb{animation:up 5.6s ease-in-out infinite}
+.n{fill:#ffffff;stroke:#9aa4af;stroke-width:1.5}.dot{fill:#d92d3f}.tx{stroke:#9aa4af;stroke-width:3;stroke-linecap:round;fill:none}
+.f{animation:pop 5.6s ease-out infinite backwards}.f0{animation-delay:.9s}.f1{animation-delay:1.8s}.f2{animation-delay:2.7s}
+@keyframes down{0%,100%{transform:translateY(0)}50%{transform:translateY(84px)}}
+@keyframes up{0%,100%{transform:translateY(0)}50%{transform:translateY(-84px)}}
+@keyframes scan{0%{opacity:0}5%{opacity:.95}40%,100%{opacity:0}}
+@keyframes pop{0%{opacity:.15;transform:translateX(-10px)}8%,50%{opacity:1;transform:none}62%,100%{opacity:.15;transform:none}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}}
+</style>
+<rect x=".5" y=".5" width="719" height="119" rx="12" fill="#fbfbfc" stroke="#1f2328" stroke-opacity=".12"/>
+<path class="sh" d="M68 11L106.6 32L106.6 75.6L89 94.1L68 108.4L47 94.1L29.4 75.6L29.4 32Z"/><path class="ring r0" d="M68 50.4L74.5 54.2L74.5 61.8L68 65.6L61.5 61.8L61.5 54.2Z"/><path class="ring r1" d="M68 41.2L82.5 49.6L82.5 66.4L68 74.8L53.5 66.4L53.5 49.6Z"/><path class="ring r2" d="M68 32L90.6 45L90.6 71L68 84L45.4 71L45.4 45Z"/>
+<rect class="row" x="172" y="16" width="210" height="6" rx="3"/><rect class="on" style="animation-delay:0.00s" x="172" y="16" width="210" height="6" rx="3"/><path class="a" d="M150 31h8m-4 -4v8"/><rect class="row" x="188" y="28" width="300" height="6" rx="3"/><rect class="on" style="animation-delay:0.37s" x="188" y="28" width="300" height="6" rx="3"/><path class="a" d="M150 43h8m-4 -4v8"/><rect class="row" x="188" y="40" width="250" height="6" rx="3"/><rect class="on" style="animation-delay:0.74s" x="188" y="40" width="250" height="6" rx="3"/><path class="r" d="M150 55h8"/><rect class="row" x="172" y="52" width="180" height="6" rx="3"/><rect class="on" style="animation-delay:1.10s" x="172" y="52" width="180" height="6" rx="3"/><path class="a" d="M150 67h8m-4 -4v8"/><rect class="row" x="188" y="64" width="330" height="6" rx="3"/><rect class="on" style="animation-delay:1.47s" x="188" y="64" width="330" height="6" rx="3"/><rect class="row" x="204" y="76" width="220" height="6" rx="3"/><rect class="on" style="animation-delay:1.84s" x="204" y="76" width="220" height="6" rx="3"/><path class="a" d="M150 91h8m-4 -4v8"/><rect class="row" x="188" y="88" width="270" height="6" rx="3"/><rect class="on" style="animation-delay:2.21s" x="188" y="88" width="270" height="6" rx="3"/><rect class="row" x="172" y="100" width="150" height="6" rx="3"/><rect class="on" style="animation-delay:2.58s" x="172" y="100" width="150" height="6" rx="3"/><g class="la"><path class="beam" d="M146 19H546"/><path class="lens" d="M546 6L557.3 12.5L557.3 25.5L546 32L534.7 25.5L534.7 12.5Z"/><path class="eye" d="M546 14L550.3 16.5L550.3 21.5L546 24L541.7 21.5L541.7 16.5Z"/></g><g class="lb"><path class="beam" d="M146 103H586"/><path class="lens" d="M586 90L597.3 96.5L597.3 109.5L586 116L574.7 109.5L574.7 96.5Z"/><path class="eye" d="M586 98L590.3 100.5L590.3 105.5L586 108L581.7 105.5L581.7 100.5Z"/></g><g class="f f0"><rect class="n" x="632" y="22" width="58" height="16" rx="5"/><circle class="dot" cx="643" cy="30" r="3"/><path class="tx" d="M652 30h28"/></g><g class="f f1"><rect class="n" x="632" y="52" width="58" height="16" rx="5"/><circle class="dot" cx="643" cy="60" r="3"/><path class="tx" d="M652 60h20"/></g><g class="f f2"><rect class="n" x="632" y="82" width="58" height="16" rx="5"/><circle class="dot" cx="643" cy="90" r="3"/><path class="tx" d="M652 90h25"/></g>
+</svg>

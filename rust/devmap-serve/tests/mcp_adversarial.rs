@@ -48,18 +48,19 @@ fn corpus() -> Arc<StoreSlot> {
     Arc::new(StoreSlot::ready("in-memory", corpus_store()).with_tool_set(ToolSet::All))
 }
 
-/// Removes every `verified_age_ms`: the moment a verdict was read differs
-/// between two transports even when both report the same verdict.
-fn strip_verified_age(value: &mut Value) {
+/// Removes every `verified_age_ms` and `queued_ms`: how old a verdict was and
+/// how long a call waited differ between two calls that give the same answer.
+fn strip_timings(value: &mut Value) {
     match value {
         Value::Object(map) => {
             map.remove("verified_age_ms");
-            map.values_mut().for_each(strip_verified_age);
+            map.remove("queued_ms");
+            map.values_mut().for_each(strip_timings);
         }
-        Value::Array(items) => items.iter_mut().for_each(strip_verified_age),
+        Value::Array(items) => items.iter_mut().for_each(strip_timings),
         Value::String(text) if text.starts_with('{') || text.starts_with('[') => {
             if let Ok(mut inner) = serde_json::from_str::<Value>(text) {
-                strip_verified_age(&mut inner);
+                strip_timings(&mut inner);
                 *text = inner.to_string();
             }
         }
@@ -458,8 +459,9 @@ async fn every_published_default_is_the_default_that_is_applied() {
             // runs `status`, which remembers a source-freshness verdict; every
             // later answer then reports that verdict's age. The age is when
             // each call read the verdict, not anything a default chose.
-            strip_verified_age(&mut omitted);
-            strip_verified_age(&mut explicit);
+            // `queued_ms` is likewise how long a workspace call waited its turn.
+            strip_timings(&mut omitted);
+            strip_timings(&mut explicit);
             checked += 1;
 
             assert_eq!(
@@ -522,12 +524,17 @@ async fn defect_a_directory_at_the_db_path_is_reported_as_an_unbuilt_index() {
 /// `candidate_roots` / `ambiguous`) because one process is shared across
 /// workspace tabs. The Unix socket is a single-store daemon and has no
 /// equivalent envelope; those keys are stripped before the payloads are
-/// compared so a genuine answer drift cannot hide behind them.
+/// compared so a genuine answer drift cannot hide behind them. The server sends
+/// full answers, as it does to a program: the default shape is cut for a model
+/// after the dispatch both transports share (`mcp_answer_shape`).
 #[tokio::test]
 async fn the_two_transports_answer_the_same_question_identically() {
     let raw = corpus_store();
-    let slot =
-        Arc::new(StoreSlot::ready("in-memory", Arc::clone(&raw)).with_tool_set(ToolSet::All));
+    let slot = Arc::new(
+        StoreSlot::ready("in-memory", Arc::clone(&raw))
+            .with_tool_set(ToolSet::All)
+            .with_full_answers(true),
+    );
 
     let cases: Vec<(&str, Value, Value)> = vec![
         ("devmap_status", json!({}), json!({"cmd": "status"})),
@@ -587,8 +594,8 @@ async fn the_two_transports_answer_the_same_question_identically() {
         }
         let mut socket_body = envelope["result"].clone();
         // The age is when each transport read the verdict, not what it says.
-        strip_verified_age(&mut mcp_body);
-        strip_verified_age(&mut socket_body);
+        strip_timings(&mut mcp_body);
+        strip_timings(&mut socket_body);
         assert_eq!(
             mcp_body, socket_body,
             "{tool} answered differently on the two transports"

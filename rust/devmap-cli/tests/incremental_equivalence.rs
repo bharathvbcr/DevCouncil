@@ -1139,6 +1139,97 @@ fn assert_matches_cold(root: &std::path::Path) {
     assert_eq!(incremental_analysis, analysis(root));
 }
 
+/// `#[cfg(test)]` on a `mod` declaration decides the scope of another file. An
+/// edit that adds or removes it must reach that file's dead rows, and those of
+/// the modules it declares, though neither changed.
+#[test]
+fn an_edit_of_a_test_only_mod_declaration_reaches_the_files_it_mounts() {
+    let root = scratch("test-mod");
+    write_independent_tree(&root);
+    let krate = root.join("crate/src");
+    std::fs::create_dir_all(krate.join("suite")).unwrap();
+    std::fs::write(
+        root.join("crate/Cargo.toml"),
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let lib = krate.join("lib.rs");
+    let plain = "mod suite;\npub fn entry() -> u32 { 1 }\n";
+    let gated = format!("#[cfg(test)]\n{plain}");
+    std::fs::write(&lib, plain).unwrap();
+    std::fs::write(
+        krate.join("suite/mod.rs"),
+        "mod helpers;\nfn unused_in_suite() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        krate.join("suite/helpers.rs"),
+        "fn unused_in_helpers() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    build(&root);
+    let before = dead(&root);
+    std::fs::write(&lib, &gated).unwrap();
+    build(&root);
+    assert_ne!(before, dead(&root), "the gate must change the dead rows");
+    let gated_rows = dead(&root);
+    assert_matches_cold(&root);
+    std::fs::write(&lib, plain).unwrap();
+    build(&root);
+    assert_ne!(
+        gated_rows,
+        dead(&root),
+        "removing the gate must change them back"
+    );
+    assert_matches_cold(&root);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What `from m import *` binds is decided by the `__all__` of another file, and
+/// an edit of that list must reach the importer, which did not change.
+#[test]
+fn an_edit_of_a_literal_all_reaches_the_star_importers() {
+    let root = scratch("literal-all");
+    write_independent_tree(&root);
+    let module = |all: &str| {
+        format!(
+            "{all}\n\n\ndef first_name():\n    return 1\n\n\ndef second_name():\n    return 2\n"
+        )
+    };
+    let names = root.join("src/names.py");
+    std::fs::write(&names, module("__all__ = ['first_name']")).unwrap();
+    std::fs::write(
+        root.join("src/reader.py"),
+        "from names import *\n\n\ndef read():\n    return first_name() + second_name()\n",
+    )
+    .unwrap();
+    let bound = |root: &std::path::Path| {
+        ["first_name", "second_name"].map(|name| {
+            let edge = format!("src/reader.py::read>src/names.py::{name}:Calls");
+            graph(root).iter().any(|row| row.starts_with(&edge))
+        })
+    };
+    build(&root);
+    assert_eq!(bound(&root), [true, false], "cold: {:?}", graph(&root));
+    for (all, expected) in [
+        ("__all__ = ['first_name', 'second_name']", [true, true]),
+        ("__all__ = ['second_name']", [false, true]),
+        ("__all__ = [n for n in dir()]", [true, true]),
+        ("__all__ = ['first_name']", [true, false]),
+        ("", [true, true]),
+    ] {
+        std::fs::write(&names, module(all)).unwrap();
+        build(&root);
+        assert_eq!(bound(&root), expected, "{all}: {:?}", graph(&root));
+        // Keep the incremental chain: the cold build is made in a copy.
+        let cold = scratch("literal-all-cold");
+        assert_eq!(generation(&root), cold_generation(&root, &cold), "{all}");
+        let _ = std::fs::remove_dir_all(&cold);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A contract artifact's node belongs to no source file, so an incremental
 /// build that reloads the graph file by file has to put it back.
 #[test]
@@ -4177,8 +4268,8 @@ fn persisted_delta_sidecars_multi_language_incremental_build_matches_cold_rebuil
     );
     assert_full_build_and_query_parity_with_cold(&root, "delta-sidecar-inc2");
 
-    // 4. inc3: adding a new JS/TS export mutates the global export surface,
-    //    cleanly falling back to full indexing while preserving exact cold parity.
+    // 4. inc3: a new JS/TS export no other file imports is in none of the tables
+    //    another file is resolved from, so it stays on the delta path.
     std::fs::write(
         src.join("filler.ts"),
         "function fillerTsHelper(): number { return 40 + 2; }\n\
@@ -4189,8 +4280,8 @@ fn persisted_delta_sidecars_multi_language_incremental_build_matches_cold_rebuil
     let inc3 = build_json(&root);
     assert_eq!(
         inc3["delta_index_used"].as_bool(),
-        Some(false),
-        "inc3 export surface change must cleanly fall back to full index: {inc3}"
+        Some(true),
+        "a new export under its own name must stay on the delta path: {inc3}"
     );
     assert_full_build_and_query_parity_with_cold(&root, "delta-sidecar-inc3");
 
@@ -4631,7 +4722,7 @@ fn external_reuse_dir_tampering_triggers_full_validation_and_fallback() {
 /// Old `DMRSLV02` snapshots (from before `FileIndexMeta` was removed from
 /// `Resolver`) stored in `delta_resolution_meta.resolver_snapshot_blob` must
 /// trigger a clean fallback to full indexing without errors or corrupt graphs,
-/// and the subsequent `DMRSLV03` delta build must achieve exact query parity
+/// and the subsequent `DMRSLV05` delta build must achieve exact query parity
 /// with a cold `--full` build.
 #[test]
 fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
@@ -4665,7 +4756,7 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
         .unwrap();
     }
 
-    // Edit math.ts: must fall back cleanly from DMRSLV02 and write a fresh DMRSLV03 snapshot.
+    // Edit math.ts: must fall back cleanly from DMRSLV02 and write a fresh DMRSLV05 snapshot.
     std::fs::write(
         src.join("math.ts"),
         "export function compute(x: number): number { return x + 10; }\n",
@@ -4679,7 +4770,7 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
     );
     assert_full_build_and_query_parity_with_cold(&root, "dmrslv02-fallback");
 
-    // Subsequent edit must take the DMRSLV03 delta fast path (computing prior
+    // Subsequent edit must take the DMRSLV05 delta fast path (computing prior
     // shared-table keys on demand from SQLite) and match a cold build on every query.
     std::fs::write(
         src.join("math.ts"),
@@ -4690,7 +4781,7 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
     assert_eq!(
         delta_build["delta_index_used"].as_bool(),
         Some(true),
-        "DMRSLV03 delta fast path should activate after fallback rebuild: {delta_build}"
+        "DMRSLV05 delta fast path should activate after fallback rebuild: {delta_build}"
     );
     assert_full_build_and_query_parity_with_cold(&root, "dmrslv03-delta-parity");
 
@@ -5407,5 +5498,791 @@ fn an_incremental_build_keeps_every_contract_node() {
     assert_eq!(graph(&root), cold_generation(&root, &cold).0);
 
     let _ = std::fs::remove_dir_all(&cold);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A tree and one edit of it: what it is, whether the edited file alone may be
+/// indexed again, the file and its new text.
+type TreeEdit = (&'static str, bool, &'static str, &'static str);
+
+/// Build `files`, then each edit in turn on top of the last, and hold the store
+/// to a cold build of the same tree after every one.
+fn assert_edits_match_cold(label: &str, files: &[(&str, &str)], edits: &[TreeEdit]) {
+    let root = scratch(label);
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    for (path, text) in files {
+        write(path, text);
+    }
+    build(&root);
+    for (what, by_delta, path, text) in edits {
+        write(path, text);
+        let out = build_json(&root);
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(*by_delta),
+            "{label}, {what}: {out}"
+        );
+        let cold = scratch(&format!("{label}-cold"));
+        copy_tree(&root, &cold);
+        build(&cold);
+        assert_eq!(node_rows(&root), node_rows(&cold), "{label}, {what}: nodes");
+        assert_eq!(graph(&root), graph(&cold), "{label}, {what}: edges");
+        assert_eq!(
+            unresolved_rows(&root),
+            unresolved_rows(&cold),
+            "{label}, {what}: unresolved"
+        );
+        assert_eq!(dead(&root), dead(&cold), "{label}, {what}: dead symbols");
+        let _ = std::fs::remove_dir_all(&cold);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What a file's imports bind is read off the files they name when it is
+/// indexed, so an edit that moves one of those names is no edit of one file.
+/// Each of these kept an edge a cold build does not have, or lacked one it has.
+#[test]
+fn an_edit_that_moves_what_another_file_binds_matches_a_cold_build() {
+    assert_edits_match_cold(
+        "py-init-retarget",
+        &[
+            ("pkg/__init__.py", "from .a import f\n"),
+            ("pkg/a.py", "def f():\n    return 1\n"),
+            ("pkg/b.py", "def f():\n    return 2\n"),
+            (
+                "user.py",
+                "from pkg import f\n\ndef go():\n    return f()\n",
+            ),
+        ],
+        &[
+            ("retarget", false, "pkg/__init__.py", "from .b import f\n"),
+            ("lift nothing", false, "pkg/__init__.py", "X = 1\n"),
+        ],
+    );
+    assert_edits_match_cold(
+        "py-target-gains-name",
+        &[
+            ("pkg/__init__.py", "X = 1\n"),
+            ("pkg/cmd.py", "def run():\n    return 1\n"),
+            (
+                "user.py",
+                "from pkg import cmd\n\ndef go():\n    return cmd()\n",
+            ),
+        ],
+        &[(
+            "a name of its submodule",
+            false,
+            "pkg/__init__.py",
+            "X = 1\ndef cmd():\n    return 2\n",
+        )],
+    );
+    assert_edits_match_cold(
+        "py-star-gain",
+        &[
+            ("m.py", "def b():\n    return 1\n"),
+            ("user.py", "from m import *\n\ndef go():\n    return a()\n"),
+            ("lone.py", "def one():\n    return 1\n"),
+        ],
+        &[
+            (
+                "a function",
+                false,
+                "m.py",
+                "def b():\n    return 1\ndef a():\n    return 1\n",
+            ),
+            (
+                "a body",
+                true,
+                "m.py",
+                "def b():\n    return a()\ndef a():\n    return 1\n",
+            ),
+            (
+                "a function no file imports",
+                true,
+                "lone.py",
+                "def one():\n    return two()\ndef two():\n    return 1\n",
+            ),
+        ],
+    );
+    assert_edits_match_cold(
+        "py-class-gain",
+        &[
+            ("m.py", "def b():\n    return 1\n"),
+            (
+                "user.py",
+                "from m import K\n\ndef go():\n    k = K()\n    return k.run()\n",
+            ),
+        ],
+        &[(
+            "the class",
+            false,
+            "m.py",
+            "def b():\n    return 1\nclass K:\n    def run(self):\n        return 1\n",
+        )],
+    );
+    assert_edits_match_cold(
+        "rs-super-glob",
+        &[
+            ("src/lib.rs", "pub mod m;\n"),
+            ("src/m.rs", "pub fn b() {}\nmod t;\n"),
+            ("src/m/t.rs", "use super::*;\npub fn go() { a(); }\n"),
+        ],
+        &[
+            (
+                "a private function",
+                false,
+                "src/m.rs",
+                "pub fn b() {}\nfn a() {}\nmod t;\n",
+            ),
+            ("and gone", false, "src/m.rs", "pub fn b() {}\nmod t;\n"),
+        ],
+    );
+    assert_edits_match_cold(
+        "ts-unexported-gain",
+        &[
+            ("m.ts", "export function b() { return 1; }\n"),
+            (
+                "user.ts",
+                "import { a } from './m';\nexport function go() { return a.x(); }\n",
+            ),
+        ],
+        &[(
+            "an object nothing exports",
+            false,
+            "m.ts",
+            "export function b() { return 1; }\nconst a = { x() { return 1; } };\n",
+        )],
+    );
+    assert_edits_match_cold(
+        "py-type-uniqueness",
+        &[
+            (
+                "a.py",
+                "class Engine:\n    def go(self):\n        return 1\n",
+            ),
+            ("other.py", "X = 1\n"),
+            ("use.py", "def f():\n    y = Engine()\n    y.go()\n"),
+        ],
+        &[
+            (
+                "a second class of the name",
+                false,
+                "other.py",
+                "class Engine:\n    def stop(self):\n        return 1\n",
+            ),
+            ("and gone", false, "other.py", "X = 2\n"),
+        ],
+    );
+}
+
+/// A workspace whose member `pk/a` has its `package.json` behind an ignore
+/// rule: discovery never admits the file, the manifest pass reads it anyway.
+fn write_ignored_member_workspace(root: &std::path::Path, member_manifest: &str) {
+    std::fs::create_dir_all(root.join("pk/a/src")).unwrap();
+    std::fs::create_dir_all(root.join("pk/b/src")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        "{\"name\":\"root\",\"private\":true,\"workspaces\":[\"pk/*\"]}",
+    )
+    .unwrap();
+    std::fs::write(root.join(".gitignore"), "pk/a/package.json\n").unwrap();
+    std::fs::write(root.join("pk/a/package.json"), member_manifest).unwrap();
+    for file in ["i", "j", "sub_i", "sub_j"] {
+        std::fs::write(
+            root.join(format!("pk/a/src/{file}.ts")),
+            "export function fa() { return 1; }\nexport function fs() { return 2; }\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.join("pk/b/package.json"),
+        "{\"name\":\"@x/b\",\"main\":\"src/i.ts\",\"dependencies\":{\"@x/a\":\"*\"}}",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pk/b/src/i.ts"),
+        "import { fa } from \"@x/a\";\nimport { fs } from \"@x/a/sub\";\n\
+         export function fb() { return fa() + fs(); }\n",
+    )
+    .unwrap();
+    if !root.join(".git").exists() {
+        let init = Command::new("git")
+            .args(["init", "-q", "."])
+            .current_dir(root)
+            .output()
+            .expect("git init");
+        assert!(init.status.success(), "git init failed");
+    }
+}
+
+/// No file hash covers a manifest discovery never admits, and the package
+/// fingerprint holds a member's name and directory, not its entry points. An
+/// edit of `main` or of an `exports` target in such a manifest must still stop
+/// the build from answering "unchanged" over edges bound through the old one.
+#[test]
+fn an_edit_of_an_ignored_member_manifest_is_not_an_unchanged_tree() {
+    let manifest = |main: &str, sub: &str| {
+        format!(
+            "{{\"name\":\"@x/a\",\"exports\":{{\".\":\"./src/{main}.ts\",\"./sub\":\"./src/{sub}.ts\"}}}}"
+        )
+    };
+    let calls = |root: &std::path::Path| -> Vec<String> {
+        graph(root)
+            .into_iter()
+            .filter(|row| row.starts_with("pk/b/src/i.ts::fb>") && row.contains(":Calls:"))
+            .collect()
+    };
+    let root = scratch("ignored-member");
+    write_ignored_member_workspace(&root, &manifest("i", "sub_i"));
+    build(&root);
+    let first = calls(&root);
+    assert!(
+        first.iter().any(|row| row.contains(">pk/a/src/i.ts::fa:"))
+            && first
+                .iter()
+                .any(|row| row.contains(">pk/a/src/sub_i.ts::fs:")),
+        "the ignored member's manifest links its entry points: {first:?}"
+    );
+    let again = build_json(&root);
+    assert_eq!(
+        again["unchanged"].as_bool(),
+        Some(true),
+        "an untouched tree with an ignored member is still unchanged: {again}"
+    );
+
+    // The package entry point.
+    std::fs::write(root.join("pk/a/package.json"), manifest("j", "sub_i")).unwrap();
+    let out = build_json(&root);
+    assert_ne!(
+        out["unchanged"].as_bool(),
+        Some(true),
+        "`main` moved: {out}"
+    );
+    let moved = calls(&root);
+    assert!(
+        moved.iter().any(|row| row.contains(">pk/a/src/j.ts::fa:")),
+        "the call follows the new entry point: {moved:?}"
+    );
+    let settled = build_json(&root);
+    assert_eq!(settled["unchanged"].as_bool(), Some(true), "{settled}");
+    assert_matches_cold(&root);
+
+    // An `exports` subpath target.
+    std::fs::write(root.join("pk/a/package.json"), manifest("j", "sub_j")).unwrap();
+    let out = build_json(&root);
+    assert_ne!(
+        out["unchanged"].as_bool(),
+        Some(true),
+        "a subpath moved: {out}"
+    );
+    let moved = calls(&root);
+    assert!(
+        moved
+            .iter()
+            .any(|row| row.contains(">pk/a/src/sub_j.ts::fs:")),
+        "the call follows the new subpath target: {moved:?}"
+    );
+    assert_matches_cold(&root);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A generated config a project's own `tsconfig.json` extends (SvelteKit's
+/// `.svelte-kit/tsconfig.json`) is as invisible to discovery, and its `paths`
+/// decide what an aliased import binds.
+#[test]
+fn an_edit_of_an_ignored_config_reached_through_extends_is_not_an_unchanged_tree() {
+    let generated = |target: &str| {
+        format!(
+            "{{\"compilerOptions\":{{\"baseUrl\":\"..\",\"paths\":{{\"@lib/*\":[\"{target}/*\"]}}}}}}"
+        )
+    };
+    let root = scratch("ignored-extends");
+    for dir in ["a", "b", "gen"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for dir in ["a", "b"] {
+        std::fs::write(
+            root.join(dir).join("m.ts"),
+            "export function f() { return 1; }\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(root.join(".gitignore"), "gen\n").unwrap();
+    std::fs::write(
+        root.join("tsconfig.json"),
+        "{\"extends\":\"./gen/tsconfig.json\"}",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("u.ts"),
+        "import { f } from '@lib/m';\nexport function go() { return f(); }\n",
+    )
+    .unwrap();
+    let init = Command::new("git")
+        .args(["init", "-q", "."])
+        .current_dir(&root)
+        .output()
+        .expect("git init");
+    assert!(init.status.success(), "git init failed");
+    for target in ["a", "b", "a"] {
+        std::fs::write(root.join("gen/tsconfig.json"), generated(target)).unwrap();
+        build(&root);
+        let bound = format!(">{target}/m.ts::f:");
+        let edges = graph(&root);
+        assert!(
+            edges
+                .iter()
+                .any(|row| row.starts_with("u.ts::go>") && row.contains(&bound)),
+            "the alias maps to `{target}`: {edges:?}"
+        );
+        assert_matches_cold(&root);
+        let settled = build_json(&root);
+        assert_eq!(settled["unchanged"].as_bool(), Some(true), "{settled}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What is above an object shape moves where it is written and not what it
+/// holds, so only a changed shape, or a changed name of another file's import,
+/// indexes the corpus again.
+#[test]
+fn an_edit_above_an_object_shape_stays_on_the_delta_path() {
+    const SHAPE: &str = "export function key(n: number): number { return n; }
+export type Api = { load: () => number; save: () => void };
+export function makeApi(): Api {
+  const load = () => key(1);
+  function save() {}
+  return { load, save };
+}
+";
+    assert_edits_match_cold(
+        "shape-moves",
+        &[
+            ("src/shape.ts", SHAPE),
+            (
+                "src/use.ts",
+                "import { key, makeApi } from \"./shape\";
+export function use(): number {
+  const api = makeApi();
+  api.save();
+  return api.load() + key(2);
+}
+",
+            ),
+        ],
+        &[
+            (
+                "a comment above",
+                true,
+                "src/shape.ts",
+                "// a longer first line
+export function key(n: number): number { return n; }
+export type Api = { load: () => number; save: () => void };
+export function makeApi(): Api {
+  const load = () => key(1);
+  function save() {}
+  return { load, save };
+}
+",
+            ),
+            (
+                "a longer body above",
+                true,
+                "src/shape.ts",
+                "export function key(n: number): number { const twice = n * 2; return twice; }
+export type Api = { load: () => number; save: () => void };
+export function makeApi(): Api {
+  const load = () => key(1);
+  function save() {}
+  return { load, save };
+}
+",
+            ),
+            (
+                "a private function above",
+                true,
+                "src/shape.ts",
+                "function added(): number { return 1; }
+export function key(n: number): number { return added(); }
+export type Api = { load: () => number; save: () => void };
+export function makeApi(): Api {
+  const load = () => key(1);
+  function save() {}
+  return { load, save };
+}
+",
+            ),
+            (
+                "another member",
+                false,
+                "src/shape.ts",
+                "export function key(n: number): number { return n; }
+export type Api = { load: () => number; save: () => void; extra: () => void };
+export function makeApi(): Api {
+  const load = () => key(1);
+  function save() {}
+  return { load, save, extra: key };
+}
+",
+            ),
+        ],
+    );
+}
+
+/// An edit to a document, a configuration file or a script applies in place
+/// like an edit to source: only that file is resolved, and the store matches a
+/// cold build. Such a file used to force the whole repository through the
+/// resolver because its language was not on the delta path's list.
+#[test]
+fn an_edit_to_a_document_or_configuration_file_stays_on_the_delta_path() {
+    let root = scratch("delta-data-languages");
+    write_fixture(&root.join("src"), 6);
+    let files: [(&str, &str, &str); 8] = [
+        (
+            "README.md",
+            "# Title\n\nSee [guide](docs/guide.md).\n",
+            "\n## Added\n\n`leaf_1` and [src](src/mod_1.py)\n",
+        ),
+        ("docs/guide.md", "# Guide\n\nText.\n", "\nMore.\n"),
+        ("data/table.json", "{\"alpha\": 1}\n", "\n"),
+        ("deploy.yaml", "name: demo\n", "added: leaf_1\n"),
+        (
+            "settings.toml",
+            "[demo]\nname = \"demo\"\n",
+            "extra = \"leaf_2\"\n",
+        ),
+        (
+            "schema.sql",
+            "CREATE TABLE a (id INTEGER);\n",
+            "-- one table\nCREATE INDEX a_id ON a (id);\n",
+        ),
+        ("site.css", ".a { color: red; }\n", ".b { color: blue; }\n"),
+        (
+            "run.sh",
+            "#!/bin/sh\nstart() { echo hi; }\nstart\n",
+            "stop() { start; }\nstop\n",
+        ),
+    ];
+    for (path, text, _) in &files {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    let cold = build_json(&root);
+    assert_eq!(cold["delta_index_used"].as_bool(), Some(false));
+    for (path, text, added) in &files {
+        std::fs::write(root.join(path), format!("{text}{added}")).unwrap();
+        let out = build_json(&root);
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(true),
+            "{path}: {out}"
+        );
+        assert_eq!(out["files_resolved"].as_u64(), Some(1), "{path}: {out}");
+    }
+    assert_full_build_and_query_parity_with_cold(&root, "delta-data-languages");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A script table makes a manifest an entry point of its subsystem. Adding or
+/// removing one reaches the stored row though the edit is applied in place and
+/// changes no symbol: the wiring the payload keeps does not list that kind.
+#[test]
+fn a_script_table_in_a_manifest_moves_its_entry_point_flag_on_the_delta_path() {
+    let root = scratch("delta-entry-point");
+    write_fixture(&root.join("src"), 3);
+    let plain = "[project]\nname = \"demo\"\nversion = \"1.0\"\n";
+    let scripted = format!("{plain}\n[project.scripts]\ndemo = \"src.hub:hub\"\n");
+    let manifest = root.join("pyproject.toml");
+    let entry_points = |root: &std::path::Path| -> Vec<String> {
+        let conn = rusqlite::Connection::open(db_path(root)).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.path FROM generation_file_subsystems s
+                   JOIN paths p ON p.id = s.file_id
+                  WHERE s.is_entry_point = 1
+                    AND s.generation_id = (SELECT MAX(id) FROM generations)
+                  ORDER BY p.path",
+            )
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    };
+    std::fs::write(&manifest, plain).unwrap();
+    build_json(&root);
+    let without = entry_points(&root);
+    for (text, listed) in [(scripted.as_str(), true), (plain, false)] {
+        std::fs::write(&manifest, text).unwrap();
+        let out = build_json(&root);
+        assert_eq!(out["delta_index_used"].as_bool(), Some(true), "{out}");
+        let now = entry_points(&root);
+        assert_eq!(now.contains(&"pyproject.toml".to_string()), listed);
+        if !listed {
+            assert_eq!(now, without);
+        }
+        assert_full_build_and_query_parity_with_cold(&root, "delta-entry-point");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Text that only moves inside a Rust file is no news to the files that read
+/// its declarations, its re-exports or its impls. Each reader used to resolve
+/// again, because the byte offsets of the file's scopes were part of what it
+/// had read. An edit that changes what a reader is told still reaches it.
+#[test]
+fn an_edit_that_moves_rust_items_resolves_the_edited_file_alone() {
+    let root = scratch("rust-moved-items");
+    let body = |vis: &str, attr: &str| {
+        format!(
+            "pub struct Thing {{ pub n: u32 }}\n\npub mod nested {{\n    pub use super::super::deep::deepest;\n    pub fn inside() -> u32 {{ 1 }}\n}}\n\n{attr}pub(crate) use crate::deep::deepest as lifted;\n\nimpl Thing {{\n    pub fn new() -> Self {{ Thing {{ n: helper() }} }}\n    {vis}fn grow(&self) -> u32 {{ self.n }}\n}}\n\npub fn helper() -> u32 {{ 2 }}\n"
+        )
+    };
+    let mut files = vec![
+        (
+            "Cargo.toml".to_string(),
+            "[package]\nname = \"moved\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_string(),
+        ),
+        (
+            "src/lib.rs".to_string(),
+            "pub mod core_items;\npub mod deep;\nmod r0;\nmod r1;\nmod r2;\nmod r3;\n".to_string(),
+        ),
+        (
+            "src/deep.rs".to_string(),
+            "pub fn deepest() -> u32 { 3 }\n".to_string(),
+        ),
+        ("src/core_items.rs".to_string(), body("pub ", "")),
+    ];
+    for index in 0..4 {
+        files.push((
+            format!("src/r{index}.rs"),
+            format!("use crate::core_items::{{helper, lifted, nested, Thing}};\n\npub fn go{index}() -> u32 {{\n    let thing = Thing::new();\n    thing.grow() + helper() + lifted() + nested::inside() + nested::deepest()\n}}\n"),
+        ));
+    }
+    for (path, text) in &files {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    build(&root);
+    let edited = root.join("src/core_items.rs");
+    let grown =
+        body("pub ", "").replace("Thing { n: helper() }", "Thing { n: helper() + helper() }");
+    for (what, text, delta, alone) in [
+        (
+            "a comment above everything",
+            format!("// a longer first line\n{}", body("pub ", "")),
+            true,
+            true,
+        ),
+        (
+            "a comment between items",
+            body("pub ", "").replace("\nimpl Thing", "\n// what a thing does\nimpl Thing"),
+            true,
+            true,
+        ),
+        ("a longer body", grown, true, true),
+        (
+            "a private item more",
+            format!("{}\nfn spare() {{}}\n", body("pub ", "")),
+            true,
+            false,
+        ),
+        ("a method turns private", body("", ""), false, false),
+        (
+            "a re-export under a cfg",
+            body("pub ", "#[cfg(unix)]\n"),
+            false,
+            false,
+        ),
+    ] {
+        std::fs::write(&edited, &text).unwrap();
+        let out = build_json(&root);
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(delta),
+            "{what}: {out}"
+        );
+        assert_eq!(
+            out["files_resolved"].as_u64() == Some(1),
+            alone,
+            "{what}: {out}"
+        );
+        assert_full_build_and_query_parity_with_cold(&root, "rust-moved-items");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A crate with a macro that only forwards to `println!`, a caller that passes
+/// it `stringify!`, and a glob chain through a file whose one item macro is
+/// `thread_local!`. `#![no_std]` and `#![no_implicit_prelude]` in the root
+/// decide both: whether the macro is inert, and whether the `thread_local!`
+/// file publishes through the glob.
+fn write_prelude_crate(root: &std::path::Path, root_attrs: &str) {
+    let src = root.join("src");
+    std::fs::create_dir_all(src.join("p")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        format!(
+            "{root_attrs}macro_rules! say {{\n    ($($t:tt)*) => {{ println!($($t)*) }};\n}}\n\
+             mod elsewhere;\nmod p;\nmod tl;\nmod user;\n\n\
+             pub fn entry() -> u32 {{\n    user::f() + u32::from(p::user())\n}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("tl.rs"),
+        "use std::cell::Cell;\n\nthread_local! {\n    static COUNTER: Cell<u32> = Cell::new(0);\n}\n\n\
+         pub fn helper() -> u32 {\n    COUNTER.with(|c| c.get())\n}\n\n\
+         pub fn other_helper() -> u32 {\n    2\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("user.rs"),
+        "use crate::tl::*;\n\npub fn f() -> u32 {\n    helper() + g()\n}\n\n\
+         fn g() -> u32 {\n    say!(\"x {}\", stringify!(y));\n    local() + other_helper()\n}\n\n\
+         fn local() -> u32 {\n    3\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("elsewhere.rs"),
+        "pub fn from_a() -> u8 {\n    7\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("p.rs"),
+        "mod a;\nmod user;\npub(crate) use self::a::*;\npub(crate) use self::user::*;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("p/a.rs"),
+        "use std::cell::Cell;\nthread_local! {\n    static DEPTH: Cell<u8> = const { Cell::new(0) };\n}\n\
+         pub(crate) fn from_a() -> u8 {\n    DEPTH.with(|d| d.get())\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("p/user.rs"),
+        "use super::*;\npub(crate) fn user() -> u8 {\n    from_a()\n}\n",
+    )
+    .unwrap();
+}
+
+/// `#![no_std]` and `#![no_implicit_prelude]` are one line in the crate root
+/// and change what a bare `stringify!` or `thread_local!` means in every other
+/// file of the crate. An incremental build that re-resolves only the root keeps
+/// the edges the old prelude allowed, or lacks the ones the new prelude allows.
+#[test]
+fn an_edit_of_the_crate_prelude_attributes_reaches_every_file_of_the_crate() {
+    let inert = "src/user.rs::g>src/user.rs::local:Calls";
+    let chained = "src/p/user.rs::user>src/p/a.rs::from_a:Calls";
+    let has =
+        |root: &std::path::Path, edge: &str| graph(root).iter().any(|row| row.starts_with(edge));
+    for (label, attr) in [
+        ("no-std", "#![no_std]\n"),
+        ("no-prelude", "#![no_implicit_prelude]\n"),
+        (
+            "cfg-no-std",
+            "#![cfg_attr(not(feature = \"std\"), no_std)]\n",
+        ),
+    ] {
+        // Gaining the attribute.
+        let root = scratch(&format!("prelude-gain-{label}"));
+        write_prelude_crate(&root, "");
+        build(&root);
+        assert!(
+            has(&root, inert),
+            "{label}: the inert macro leaves `g` readable: {:?}",
+            graph(&root)
+        );
+        assert!(
+            has(&root, chained),
+            "{label}: the glob chain binds: {:?}",
+            graph(&root)
+        );
+        write_prelude_crate(&root, attr);
+        let out = build_json(&root);
+        assert_ne!(
+            out["unchanged"].as_bool(),
+            Some(true),
+            "{label}: the root changed: {out}"
+        );
+        assert!(
+            !has(&root, chained),
+            "{label}: no std prelude, no `thread_local!`: {:?}",
+            graph(&root)
+        );
+        assert_matches_cold(&root);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Losing it.
+        let root = scratch(&format!("prelude-lose-{label}"));
+        write_prelude_crate(&root, attr);
+        build(&root);
+        assert!(!has(&root, chained), "{label}: {:?}", graph(&root));
+        write_prelude_crate(&root, "");
+        build(&root);
+        assert!(has(&root, inert), "{label}: {:?}", graph(&root));
+        assert!(has(&root, chained), "{label}: {:?}", graph(&root));
+        assert_matches_cold(&root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// A `thread_local!` publishes its statics through a glob only from the file
+/// root. Moving one there from an inline module changes no name the file
+/// records, and still puts a namesake in front of every reader of the glob.
+#[test]
+fn a_thread_local_moved_to_the_file_root_reaches_the_readers_of_its_glob() {
+    let nested = "use std::cell::Cell;\nmod inner {\n    use std::cell::Cell;\n    thread_local! {\n        \
+                  pub(crate) static LIMIT: Cell<u8> = const { Cell::new(0) };\n    }\n}\n\
+                  pub(crate) fn from_a() -> u8 {\n    1\n}\n";
+    let at_root = "use std::cell::Cell;\nthread_local! {\n    \
+                   pub(crate) static LIMIT: Cell<u8> = const { Cell::new(0) };\n}\n\
+                   mod inner {\n    use std::cell::Cell;\n}\n\
+                   pub(crate) fn from_a() -> u8 {\n    1\n}\n";
+    let limit = "src/p/user.rs::user>src/p/b.rs::LIMIT:References";
+    let has = |root: &std::path::Path| graph(root).iter().any(|row| row.starts_with(limit));
+    let root = scratch("thread-local-root");
+    write_prelude_crate(&root, "");
+    let p = root.join("src/p");
+    std::fs::write(
+        root.join("src/p.rs"),
+        "mod a;\nmod b;\nmod user;\npub(crate) use self::a::*;\npub(crate) use self::b::*;\n\
+         pub(crate) use self::user::*;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("b.rs"),
+        "pub(crate) const LIMIT: u8 = 3;\npub(crate) fn from_b() -> u8 {\n    2\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("user.rs"),
+        "use super::*;\npub(crate) fn user() -> u8 {\n    from_a() + from_b() + LIMIT\n}\n",
+    )
+    .unwrap();
+    std::fs::write(p.join("a.rs"), nested).unwrap();
+    build(&root);
+    assert!(has(&root), "`LIMIT` is `b`'s alone: {:?}", graph(&root));
+
+    std::fs::write(p.join("a.rs"), at_root).unwrap();
+    build(&root);
+    assert!(!has(&root), "`a` now holds a namesake: {:?}", graph(&root));
+    assert_matches_cold(&root);
+
+    std::fs::write(p.join("a.rs"), nested).unwrap();
+    build(&root);
+    assert!(has(&root), "and no longer does: {:?}", graph(&root));
+    assert_matches_cold(&root);
+
     let _ = std::fs::remove_dir_all(&root);
 }

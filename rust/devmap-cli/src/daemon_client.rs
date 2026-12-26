@@ -391,6 +391,9 @@ fn maybe_autospawn_daemon(cli: &Cli, root: &Path, db_path: &Path) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        // The daemon outlives this command: holding the caller's pipes would
+        // keep the caller waiting for output until the daemon retired.
+        crate::hook::stop_standard_handles_from_being_inherited();
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);

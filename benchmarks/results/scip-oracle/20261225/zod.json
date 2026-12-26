@@ -1,0 +1,2392 @@
+{
+  "schema": "scip-caller-oracle/v1",
+  "language": "typescript",
+  "repository": {
+    "name": "zod",
+    "language": "typescript",
+    "source": "/opt/corpora/zod",
+    "commit": "3202cedf255f9cb1df1b790ae481b8aa04009813"
+  },
+  "indexer": {
+    "name": "scip-typescript",
+    "version": "0.6.2",
+    "binary": "/opt/peers/npm/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js",
+    "sha256": "93af70e01acafc98d85aa31bf522b6f2fa1a39a482e8356826223245b7c9dc07"
+  },
+  "counts": {
+    "definitions": 19229,
+    "edges": 86,
+    "by_stratum": {
+      "direct": 86,
+      "namesake": 0,
+      "interface": 0
+    }
+  },
+  "definitions": [
+    [
+      "packages/zod/src/v3/types.ts",
+      "_processInputParams",
+      191
+    ],
+    [
+      "packages/zod/src/v4/classic/from-json-schema.ts",
+      "convertSchema",
+      808
+    ],
+    [
+      "packages/zod/src/v4/classic/from-json-schema.ts",
+      "decodeJSONPointerSegment",
+      121
+    ],
+    [
+      "packages/zod/src/v4/classic/from-json-schema.ts",
+      "getTupleRest",
+      377
+    ],
+    [
+      "packages/zod/src/v4/core/api.ts",
+      "_check",
+      1728
+    ],
+    [
+      "packages/zod/src/v4/core/api.ts",
+      "_float32",
+      648
+    ],
+    [
+      "packages/zod/src/v4/core/api.ts",
+      "_float64",
+      661
+    ],
+    [
+      "packages/zod/src/v4/core/api.ts",
+      "_iban",
+      505
+    ],
+    [
+      "packages/zod/src/v4/core/api.ts",
+      "_int",
+      635
+    ],
+    [
+      "packages/zod/src/v4/core/api.ts",
+      "_int32",
+      674
+    ],
+    [
+      "packages/zod/src/v4/core/api.ts",
+      "_mac",
+      386
+    ],
+    [
+      "packages/zod/src/v4/core/api.ts",
+      "_never",
+      834
+    ],
+    [
+      "packages/zod/src/v4/core/api.ts",
+      "_number",
+      617
+    ],
+    [
+      "packages/zod/src/v4/core/api.ts",
+      "_stringFormat",
+      1849
+    ],
+    [
+      "packages/zod/src/v4/core/api.ts",
+      "_superRefine",
+      1702
+    ],
+    [
+      "packages/zod/src/v4/core/api.ts",
+      "_uint64",
+      764
+    ],
+    [
+      "packages/zod/src/v4/core/api.ts",
+      "snapshotChecks",
+      65
+    ],
+    [
+      "packages/zod/src/v4/core/compile.ts",
+      "defaultValueExpr",
+      1667
+    ],
+    [
+      "packages/zod/src/v4/core/compile.ts",
+      "generateBigIntFormatCheck",
+      619
+    ],
+    [
+      "packages/zod/src/v4/core/compile.ts",
+      "generateDefaultCheck",
+      1685
+    ],
+    [
+      "packages/zod/src/v4/core/compile.ts",
+      "generateGreaterThanCheck",
+      549
+    ],
+    [
+      "packages/zod/src/v4/core/compile.ts",
+      "generateLessThanCheck",
+      559
+    ],
+    [
+      "packages/zod/src/v4/core/compile.ts",
+      "generateObjectCheck",
+      1224
+    ],
+    [
+      "packages/zod/src/v4/core/compile.ts",
+      "generateTemplateLiteralCheck",
+      2204
+    ],
+    [
+      "packages/zod/src/v4/core/compile.ts",
+      "installCompiledUserMethods",
+      206
+    ],
+    [
+      "packages/zod/src/v4/core/doc.ts",
+      "indented",
+      16
+    ],
+    [
+      "packages/zod/src/v4/core/schemas.ts",
+      "isIso7064Mod97",
+      1171
+    ],
+    [
+      "packages/zod/src/v4/core/schemas.ts",
+      "pushUnionIssues",
+      2503
+    ],
+    [
+      "packages/zod/src/v4/core/to-json-schema.ts",
+      "compactTypeUnion",
+      449
+    ],
+    [
+      "packages/zod/src/v4/core/util.ts",
+      "maskedKeys",
+      809
+    ]
+  ],
+  "edges": [
+    {
+      "caller": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_parse",
+        "line": 2241,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodArray#_parse()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_processInputParams",
+        "line": 191,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodType#_processInputParams()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_parse",
+        "line": 2477,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodObject#_parse()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_processInputParams",
+        "line": 191,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodType#_processInputParams()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_parse",
+        "line": 2955,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodUnion#_parse()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_processInputParams",
+        "line": 191,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodType#_processInputParams()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_parse",
+        "line": 3128,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodDiscriminatedUnion#_parse()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_processInputParams",
+        "line": 191,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodType#_processInputParams()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_parse",
+        "line": 3304,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodIntersection#_parse()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_processInputParams",
+        "line": 191,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodType#_processInputParams()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_parse",
+        "line": 3411,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodTuple#_parse()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_processInputParams",
+        "line": 191,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodType#_processInputParams()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_parse",
+        "line": 3526,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodRecord#_parse()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_processInputParams",
+        "line": 191,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodType#_processInputParams()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_parse",
+        "line": 3615,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodMap#_parse()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_processInputParams",
+        "line": 191,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodType#_processInputParams()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_parse",
+        "line": 3703,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodSet#_parse()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_processInputParams",
+        "line": 191,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodType#_processInputParams()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_parse",
+        "line": 3835,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodFunction#_parse()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_processInputParams",
+        "line": 191,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodType#_processInputParams()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_parse",
+        "line": 3990,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodLazy#_parse()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_processInputParams",
+        "line": 191,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodType#_processInputParams()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_parse",
+        "line": 4255,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodPromise#_parse()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_processInputParams",
+        "line": 191,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodType#_processInputParams()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_parse",
+        "line": 4333,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodEffects#_parse()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_processInputParams",
+        "line": 191,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodType#_processInputParams()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_parse",
+        "line": 4580,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodDefault#_parse()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_processInputParams",
+        "line": 191,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodType#_processInputParams()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_parse",
+        "line": 4630,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodCatch#_parse()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_processInputParams",
+        "line": 191,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodType#_processInputParams()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_parse",
+        "line": 4759,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodBranded#_parse()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_processInputParams",
+        "line": 191,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodType#_processInputParams()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_parse",
+        "line": 4793,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodPipeline#_parse()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v3/types.ts",
+        "symbol": "_processInputParams",
+        "line": 191,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v3/`types.ts`/ZodType#_processInputParams()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/from-json-schema.ts",
+        "symbol": "convertBaseSchema",
+        "line": 390,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`from-json-schema.ts`/convertBaseSchema()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/classic/from-json-schema.ts",
+        "symbol": "convertSchema",
+        "line": 808,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`from-json-schema.ts`/convertSchema()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/from-json-schema.ts",
+        "symbol": "fromJSONSchema",
+        "line": 917,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`from-json-schema.ts`/fromJSONSchema()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/classic/from-json-schema.ts",
+        "symbol": "convertSchema",
+        "line": 808,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`from-json-schema.ts`/convertSchema()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/from-json-schema.ts",
+        "symbol": "getTupleRest",
+        "line": 377,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`from-json-schema.ts`/getTupleRest()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/classic/from-json-schema.ts",
+        "symbol": "convertSchema",
+        "line": 808,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`from-json-schema.ts`/convertSchema()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/from-json-schema.ts",
+        "symbol": "resolveRef",
+        "line": 125,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`from-json-schema.ts`/resolveRef()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/classic/from-json-schema.ts",
+        "symbol": "decodeJSONPointerSegment",
+        "line": 121,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`from-json-schema.ts`/decodeJSONPointerSegment()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/from-json-schema.ts",
+        "symbol": "convertBaseSchema",
+        "line": 390,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`from-json-schema.ts`/convertBaseSchema()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/classic/from-json-schema.ts",
+        "symbol": "getTupleRest",
+        "line": 377,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`from-json-schema.ts`/getTupleRest()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_superRefine",
+        "line": 1702,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_superRefine()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_check",
+        "line": 1728,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_check()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/schemas.ts",
+        "symbol": "float32",
+        "line": 1267,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`schemas.ts`/float32()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_float32",
+        "line": 648,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_float32()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/mini/schemas.ts",
+        "symbol": "float32",
+        "line": 663,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/mini/`schemas.ts`/float32()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_float32",
+        "line": 648,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_float32()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/schemas.ts",
+        "symbol": "float64",
+        "line": 1273,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`schemas.ts`/float64()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_float64",
+        "line": 661,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_float64()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/mini/schemas.ts",
+        "symbol": "float64",
+        "line": 671,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/mini/`schemas.ts`/float64()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_float64",
+        "line": 661,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_float64()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/schemas.ts",
+        "symbol": "iban",
+        "line": 1044,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`schemas.ts`/iban()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_iban",
+        "line": 505,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_iban()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/mini/schemas.ts",
+        "symbol": "iban",
+        "line": 524,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/mini/`schemas.ts`/iban()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_iban",
+        "line": 505,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_iban()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/schemas.ts",
+        "symbol": "int",
+        "line": 1261,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`schemas.ts`/int()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_int",
+        "line": 635,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_int()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/mini/schemas.ts",
+        "symbol": "int",
+        "line": 655,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/mini/`schemas.ts`/int()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_int",
+        "line": 635,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_int()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/schemas.ts",
+        "symbol": "int32",
+        "line": 1279,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`schemas.ts`/int32()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_int32",
+        "line": 674,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_int32()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/mini/schemas.ts",
+        "symbol": "int32",
+        "line": 679,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/mini/`schemas.ts`/int32()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_int32",
+        "line": 674,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_int32()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/schemas.ts",
+        "symbol": "mac",
+        "line": 933,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`schemas.ts`/mac()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_mac",
+        "line": 386,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_mac()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/mini/schemas.ts",
+        "symbol": "mac",
+        "line": 445,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/mini/`schemas.ts`/mac()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_mac",
+        "line": 386,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_mac()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/schemas.ts",
+        "symbol": "never",
+        "line": 1477,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`schemas.ts`/never()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_never",
+        "line": 834,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_never()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/mini/schemas.ts",
+        "symbol": "never",
+        "line": 853,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/mini/`schemas.ts`/never()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_never",
+        "line": 834,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_never()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/schemas.ts",
+        "symbol": "number",
+        "line": 1243,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`schemas.ts`/number()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_number",
+        "line": 617,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_number()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/mini/schemas.ts",
+        "symbol": "number",
+        "line": 635,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/mini/`schemas.ts`/number()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_number",
+        "line": 617,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_number()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/schemas.ts",
+        "symbol": "currencyCode",
+        "line": 1093,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`schemas.ts`/currencyCode()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_stringFormat",
+        "line": 1849,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_stringFormat()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/schemas.ts",
+        "symbol": "hash",
+        "line": 1097,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`schemas.ts`/hash()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_stringFormat",
+        "line": 1849,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_stringFormat()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/schemas.ts",
+        "symbol": "hex",
+        "line": 1089,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`schemas.ts`/hex()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_stringFormat",
+        "line": 1849,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_stringFormat()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/schemas.ts",
+        "symbol": "hostname",
+        "line": 1085,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`schemas.ts`/hostname()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_stringFormat",
+        "line": 1849,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_stringFormat()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/schemas.ts",
+        "symbol": "stringFormat",
+        "line": 1077,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`schemas.ts`/stringFormat()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_stringFormat",
+        "line": 1849,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_stringFormat()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/mini/schemas.ts",
+        "symbol": "currencyCode",
+        "line": 576,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/mini/`schemas.ts`/currencyCode()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_stringFormat",
+        "line": 1849,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_stringFormat()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/mini/schemas.ts",
+        "symbol": "hash",
+        "line": 583,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/mini/`schemas.ts`/hash()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_stringFormat",
+        "line": 1849,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_stringFormat()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/mini/schemas.ts",
+        "symbol": "hex",
+        "line": 571,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/mini/`schemas.ts`/hex()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_stringFormat",
+        "line": 1849,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_stringFormat()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/mini/schemas.ts",
+        "symbol": "hostname",
+        "line": 566,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/mini/`schemas.ts`/hostname()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_stringFormat",
+        "line": 1849,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_stringFormat()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/mini/schemas.ts",
+        "symbol": "stringFormat",
+        "line": 557,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/mini/`schemas.ts`/stringFormat()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_stringFormat",
+        "line": 1849,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_stringFormat()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/schemas.ts",
+        "symbol": "superRefine",
+        "line": 2837,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`schemas.ts`/superRefine()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_superRefine",
+        "line": 1702,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_superRefine()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/mini/schemas.ts",
+        "symbol": "superRefine",
+        "line": 1917,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/mini/`schemas.ts`/superRefine()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_superRefine",
+        "line": 1702,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_superRefine()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/classic/schemas.ts",
+        "symbol": "uint64",
+        "line": 1400,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/classic/`schemas.ts`/uint64()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_uint64",
+        "line": 764,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_uint64()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/mini/schemas.ts",
+        "symbol": "uint64",
+        "line": 752,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/mini/`schemas.ts`/uint64()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_uint64",
+        "line": 764,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_uint64()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_coercedNumber",
+        "line": 625,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_coercedNumber()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "snapshotChecks",
+        "line": 65,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/snapshotChecks()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_coercedString",
+        "line": 78,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_coercedString()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "snapshotChecks",
+        "line": 65,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/snapshotChecks()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_number",
+        "line": 617,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_number()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "snapshotChecks",
+        "line": 65,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/snapshotChecks()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "_string",
+        "line": 70,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/_string()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/api.ts",
+        "symbol": "snapshotChecks",
+        "line": 65,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`api.ts`/snapshotChecks()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateDefaultCheck",
+        "line": 1685,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateDefaultCheck()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "defaultValueExpr",
+        "line": 1667,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/defaultValueExpr()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateChecks",
+        "line": 413,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateChecks()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateBigIntFormatCheck",
+        "line": 619,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateBigIntFormatCheck()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateCheck",
+        "line": 992,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateCheck()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateDefaultCheck",
+        "line": 1685,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateDefaultCheck()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateChecks",
+        "line": 413,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateChecks()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateGreaterThanCheck",
+        "line": 549,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateGreaterThanCheck()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateChecks",
+        "line": 413,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateChecks()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateLessThanCheck",
+        "line": 559,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateLessThanCheck()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateCheck",
+        "line": 992,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateCheck()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateObjectCheck",
+        "line": 1224,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateObjectCheck()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateCheck",
+        "line": 992,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateCheck()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateTemplateLiteralCheck",
+        "line": 2204,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateTemplateLiteralCheck()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "withParser",
+        "line": 155,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/withParser()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "installCompiledUserMethods",
+        "line": 206,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/installCompiledUserMethods()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "emitOwnKeys",
+        "line": 2120,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/emitOwnKeys()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/doc.ts",
+        "symbol": "indented",
+        "line": 16,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`doc.ts`/Doc#indented()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateArrayCheck",
+        "line": 1588,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateArrayCheck()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/doc.ts",
+        "symbol": "indented",
+        "line": 16,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`doc.ts`/Doc#indented()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateDefaultCheck",
+        "line": 1685,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateDefaultCheck()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/doc.ts",
+        "symbol": "indented",
+        "line": 16,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`doc.ts`/Doc#indented()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateDiscriminatedUnionCheck",
+        "line": 1894,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateDiscriminatedUnionCheck()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/doc.ts",
+        "symbol": "indented",
+        "line": 16,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`doc.ts`/Doc#indented()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateLazyCheck",
+        "line": 2215,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateLazyCheck()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/doc.ts",
+        "symbol": "indented",
+        "line": 16,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`doc.ts`/Doc#indented()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateMapCheck",
+        "line": 2156,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateMapCheck()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/doc.ts",
+        "symbol": "indented",
+        "line": 16,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`doc.ts`/Doc#indented()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateNullableCheck",
+        "line": 1563,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateNullableCheck()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/doc.ts",
+        "symbol": "indented",
+        "line": 16,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`doc.ts`/Doc#indented()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateObjectCheck",
+        "line": 1224,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateObjectCheck()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/doc.ts",
+        "symbol": "indented",
+        "line": 16,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`doc.ts`/Doc#indented()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateOptionalCheck",
+        "line": 1375,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateOptionalCheck()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/doc.ts",
+        "symbol": "indented",
+        "line": 16,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`doc.ts`/Doc#indented()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateRecordCheck",
+        "line": 1986,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateRecordCheck()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/doc.ts",
+        "symbol": "indented",
+        "line": 16,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`doc.ts`/Doc#indented()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateSetCheck",
+        "line": 2178,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateSetCheck()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/doc.ts",
+        "symbol": "indented",
+        "line": 16,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`doc.ts`/Doc#indented()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateTupleCheck",
+        "line": 1735,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateTupleCheck()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/doc.ts",
+        "symbol": "indented",
+        "line": 16,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`doc.ts`/Doc#indented()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/compile.ts",
+        "symbol": "generateUnionCheck",
+        "line": 1823,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`compile.ts`/generateUnionCheck()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/doc.ts",
+        "symbol": "indented",
+        "line": 16,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`doc.ts`/Doc#indented()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/schemas.ts",
+        "symbol": "isValidIBAN",
+        "line": 1185,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`schemas.ts`/isValidIBAN()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/schemas.ts",
+        "symbol": "isIso7064Mod97",
+        "line": 1171,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`schemas.ts`/isIso7064Mod97()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/schemas.ts",
+        "symbol": "handleExclusiveUnionResults",
+        "line": 2605,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`schemas.ts`/handleExclusiveUnionResults()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/schemas.ts",
+        "symbol": "pushUnionIssues",
+        "line": 2503,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`schemas.ts`/pushUnionIssues()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/schemas.ts",
+        "symbol": "handleUnionResults",
+        "line": 2456,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`schemas.ts`/handleUnionResults()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/schemas.ts",
+        "symbol": "pushUnionIssues",
+        "line": 2503,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`schemas.ts`/pushUnionIssues()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/to-json-schema.ts",
+        "symbol": "finalize",
+        "line": 573,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`to-json-schema.ts`/finalize()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/to-json-schema.ts",
+        "symbol": "compactTypeUnion",
+        "line": 449,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`to-json-schema.ts`/compactTypeUnion()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/util.ts",
+        "symbol": "omit",
+        "line": 822,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`util.ts`/omit()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/util.ts",
+        "symbol": "maskedKeys",
+        "line": 809,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`util.ts`/maskedKeys()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/util.ts",
+        "symbol": "partial",
+        "line": 899,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`util.ts`/partial()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/util.ts",
+        "symbol": "maskedKeys",
+        "line": 809,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`util.ts`/maskedKeys()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/util.ts",
+        "symbol": "pick",
+        "line": 793,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`util.ts`/pick()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/util.ts",
+        "symbol": "maskedKeys",
+        "line": 809,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`util.ts`/maskedKeys()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "packages/zod/src/v4/core/util.ts",
+        "symbol": "required",
+        "line": 925,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`util.ts`/required()."
+      },
+      "callee": {
+        "file": "packages/zod/src/v4/core/util.ts",
+        "symbol": "maskedKeys",
+        "line": 809,
+        "scip_symbol": "scip-typescript npm zod 4.6.7 src/v4/core/`util.ts`/maskedKeys()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    }
+  ],
+  "callers": {
+    "_check": [
+      [
+        "packages/zod/src/v4/core/api.ts",
+        "_superRefine",
+        1702
+      ]
+    ],
+    "_float32": [
+      [
+        "packages/zod/src/v4/classic/schemas.ts",
+        "float32",
+        1267
+      ],
+      [
+        "packages/zod/src/v4/mini/schemas.ts",
+        "float32",
+        663
+      ]
+    ],
+    "_float64": [
+      [
+        "packages/zod/src/v4/classic/schemas.ts",
+        "float64",
+        1273
+      ],
+      [
+        "packages/zod/src/v4/mini/schemas.ts",
+        "float64",
+        671
+      ]
+    ],
+    "_iban": [
+      [
+        "packages/zod/src/v4/classic/schemas.ts",
+        "iban",
+        1044
+      ],
+      [
+        "packages/zod/src/v4/mini/schemas.ts",
+        "iban",
+        524
+      ]
+    ],
+    "_int": [
+      [
+        "packages/zod/src/v4/classic/schemas.ts",
+        "int",
+        1261
+      ],
+      [
+        "packages/zod/src/v4/mini/schemas.ts",
+        "int",
+        655
+      ]
+    ],
+    "_int32": [
+      [
+        "packages/zod/src/v4/classic/schemas.ts",
+        "int32",
+        1279
+      ],
+      [
+        "packages/zod/src/v4/mini/schemas.ts",
+        "int32",
+        679
+      ]
+    ],
+    "_mac": [
+      [
+        "packages/zod/src/v4/classic/schemas.ts",
+        "mac",
+        933
+      ],
+      [
+        "packages/zod/src/v4/mini/schemas.ts",
+        "mac",
+        445
+      ]
+    ],
+    "_never": [
+      [
+        "packages/zod/src/v4/classic/schemas.ts",
+        "never",
+        1477
+      ],
+      [
+        "packages/zod/src/v4/mini/schemas.ts",
+        "never",
+        853
+      ]
+    ],
+    "_number": [
+      [
+        "packages/zod/src/v4/classic/schemas.ts",
+        "number",
+        1243
+      ],
+      [
+        "packages/zod/src/v4/mini/schemas.ts",
+        "number",
+        635
+      ]
+    ],
+    "_processInputParams": [
+      [
+        "packages/zod/src/v3/types.ts",
+        "_parse",
+        2241
+      ],
+      [
+        "packages/zod/src/v3/types.ts",
+        "_parse",
+        2477
+      ],
+      [
+        "packages/zod/src/v3/types.ts",
+        "_parse",
+        2955
+      ],
+      [
+        "packages/zod/src/v3/types.ts",
+        "_parse",
+        3128
+      ],
+      [
+        "packages/zod/src/v3/types.ts",
+        "_parse",
+        3304
+      ],
+      [
+        "packages/zod/src/v3/types.ts",
+        "_parse",
+        3411
+      ],
+      [
+        "packages/zod/src/v3/types.ts",
+        "_parse",
+        3526
+      ],
+      [
+        "packages/zod/src/v3/types.ts",
+        "_parse",
+        3615
+      ],
+      [
+        "packages/zod/src/v3/types.ts",
+        "_parse",
+        3703
+      ],
+      [
+        "packages/zod/src/v3/types.ts",
+        "_parse",
+        3835
+      ],
+      [
+        "packages/zod/src/v3/types.ts",
+        "_parse",
+        3990
+      ],
+      [
+        "packages/zod/src/v3/types.ts",
+        "_parse",
+        4255
+      ],
+      [
+        "packages/zod/src/v3/types.ts",
+        "_parse",
+        4333
+      ],
+      [
+        "packages/zod/src/v3/types.ts",
+        "_parse",
+        4580
+      ],
+      [
+        "packages/zod/src/v3/types.ts",
+        "_parse",
+        4630
+      ],
+      [
+        "packages/zod/src/v3/types.ts",
+        "_parse",
+        4759
+      ],
+      [
+        "packages/zod/src/v3/types.ts",
+        "_parse",
+        4793
+      ]
+    ],
+    "_stringFormat": [
+      [
+        "packages/zod/src/v4/classic/schemas.ts",
+        "currencyCode",
+        1093
+      ],
+      [
+        "packages/zod/src/v4/classic/schemas.ts",
+        "hash",
+        1097
+      ],
+      [
+        "packages/zod/src/v4/classic/schemas.ts",
+        "hex",
+        1089
+      ],
+      [
+        "packages/zod/src/v4/classic/schemas.ts",
+        "hostname",
+        1085
+      ],
+      [
+        "packages/zod/src/v4/classic/schemas.ts",
+        "stringFormat",
+        1077
+      ],
+      [
+        "packages/zod/src/v4/mini/schemas.ts",
+        "currencyCode",
+        576
+      ],
+      [
+        "packages/zod/src/v4/mini/schemas.ts",
+        "hash",
+        583
+      ],
+      [
+        "packages/zod/src/v4/mini/schemas.ts",
+        "hex",
+        571
+      ],
+      [
+        "packages/zod/src/v4/mini/schemas.ts",
+        "hostname",
+        566
+      ],
+      [
+        "packages/zod/src/v4/mini/schemas.ts",
+        "stringFormat",
+        557
+      ]
+    ],
+    "_superRefine": [
+      [
+        "packages/zod/src/v4/classic/schemas.ts",
+        "superRefine",
+        2837
+      ],
+      [
+        "packages/zod/src/v4/mini/schemas.ts",
+        "superRefine",
+        1917
+      ]
+    ],
+    "_uint64": [
+      [
+        "packages/zod/src/v4/classic/schemas.ts",
+        "uint64",
+        1400
+      ],
+      [
+        "packages/zod/src/v4/mini/schemas.ts",
+        "uint64",
+        752
+      ]
+    ],
+    "compactTypeUnion": [
+      [
+        "packages/zod/src/v4/core/to-json-schema.ts",
+        "finalize",
+        573
+      ]
+    ],
+    "convertSchema": [
+      [
+        "packages/zod/src/v4/classic/from-json-schema.ts",
+        "convertBaseSchema",
+        390
+      ],
+      [
+        "packages/zod/src/v4/classic/from-json-schema.ts",
+        "fromJSONSchema",
+        917
+      ],
+      [
+        "packages/zod/src/v4/classic/from-json-schema.ts",
+        "getTupleRest",
+        377
+      ]
+    ],
+    "decodeJSONPointerSegment": [
+      [
+        "packages/zod/src/v4/classic/from-json-schema.ts",
+        "resolveRef",
+        125
+      ]
+    ],
+    "defaultValueExpr": [
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateDefaultCheck",
+        1685
+      ]
+    ],
+    "generateBigIntFormatCheck": [
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateChecks",
+        413
+      ]
+    ],
+    "generateDefaultCheck": [
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateCheck",
+        992
+      ]
+    ],
+    "generateGreaterThanCheck": [
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateChecks",
+        413
+      ]
+    ],
+    "generateLessThanCheck": [
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateChecks",
+        413
+      ]
+    ],
+    "generateObjectCheck": [
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateCheck",
+        992
+      ]
+    ],
+    "generateTemplateLiteralCheck": [
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateCheck",
+        992
+      ]
+    ],
+    "getTupleRest": [
+      [
+        "packages/zod/src/v4/classic/from-json-schema.ts",
+        "convertBaseSchema",
+        390
+      ]
+    ],
+    "indented": [
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "emitOwnKeys",
+        2120
+      ],
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateArrayCheck",
+        1588
+      ],
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateDefaultCheck",
+        1685
+      ],
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateDiscriminatedUnionCheck",
+        1894
+      ],
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateLazyCheck",
+        2215
+      ],
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateMapCheck",
+        2156
+      ],
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateNullableCheck",
+        1563
+      ],
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateObjectCheck",
+        1224
+      ],
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateOptionalCheck",
+        1375
+      ],
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateRecordCheck",
+        1986
+      ],
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateSetCheck",
+        2178
+      ],
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateTupleCheck",
+        1735
+      ],
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "generateUnionCheck",
+        1823
+      ]
+    ],
+    "installCompiledUserMethods": [
+      [
+        "packages/zod/src/v4/core/compile.ts",
+        "withParser",
+        155
+      ]
+    ],
+    "isIso7064Mod97": [
+      [
+        "packages/zod/src/v4/core/schemas.ts",
+        "isValidIBAN",
+        1185
+      ]
+    ],
+    "maskedKeys": [
+      [
+        "packages/zod/src/v4/core/util.ts",
+        "omit",
+        822
+      ],
+      [
+        "packages/zod/src/v4/core/util.ts",
+        "partial",
+        899
+      ],
+      [
+        "packages/zod/src/v4/core/util.ts",
+        "pick",
+        793
+      ],
+      [
+        "packages/zod/src/v4/core/util.ts",
+        "required",
+        925
+      ]
+    ],
+    "pushUnionIssues": [
+      [
+        "packages/zod/src/v4/core/schemas.ts",
+        "handleExclusiveUnionResults",
+        2605
+      ],
+      [
+        "packages/zod/src/v4/core/schemas.ts",
+        "handleUnionResults",
+        2456
+      ]
+    ],
+    "snapshotChecks": [
+      [
+        "packages/zod/src/v4/core/api.ts",
+        "_coercedNumber",
+        625
+      ],
+      [
+        "packages/zod/src/v4/core/api.ts",
+        "_coercedString",
+        78
+      ],
+      [
+        "packages/zod/src/v4/core/api.ts",
+        "_number",
+        617
+      ],
+      [
+        "packages/zod/src/v4/core/api.ts",
+        "_string",
+        70
+      ]
+    ]
+  },
+  "unattributed_callees": [],
+  "value_referenced_callees": [],
+  "indexed_files": [
+    "packages/zod/src/compile.ts",
+    "packages/zod/src/index.ts",
+    "packages/zod/src/locales/index.ts",
+    "packages/zod/src/mini/index.ts",
+    "packages/zod/src/v3/ZodError.ts",
+    "packages/zod/src/v3/benchmarks/datetime.ts",
+    "packages/zod/src/v3/benchmarks/discriminatedUnion.ts",
+    "packages/zod/src/v3/benchmarks/index.ts",
+    "packages/zod/src/v3/benchmarks/ipv4.ts",
+    "packages/zod/src/v3/benchmarks/object.ts",
+    "packages/zod/src/v3/benchmarks/primitives.ts",
+    "packages/zod/src/v3/benchmarks/realworld.ts",
+    "packages/zod/src/v3/benchmarks/string.ts",
+    "packages/zod/src/v3/benchmarks/union.ts",
+    "packages/zod/src/v3/errors.ts",
+    "packages/zod/src/v3/external.ts",
+    "packages/zod/src/v3/helpers/enumUtil.ts",
+    "packages/zod/src/v3/helpers/errorUtil.ts",
+    "packages/zod/src/v3/helpers/parseUtil.ts",
+    "packages/zod/src/v3/helpers/partialUtil.ts",
+    "packages/zod/src/v3/helpers/typeAliases.ts",
+    "packages/zod/src/v3/helpers/util.ts",
+    "packages/zod/src/v3/index.ts",
+    "packages/zod/src/v3/locales/en.ts",
+    "packages/zod/src/v3/standard-schema.ts",
+    "packages/zod/src/v3/tests/Mocker.ts",
+    "packages/zod/src/v3/tests/all-errors.test.ts",
+    "packages/zod/src/v3/tests/anyunknown.test.ts",
+    "packages/zod/src/v3/tests/array.test.ts",
+    "packages/zod/src/v3/tests/async-parsing.test.ts",
+    "packages/zod/src/v3/tests/async-refinements.test.ts",
+    "packages/zod/src/v3/tests/base.test.ts",
+    "packages/zod/src/v3/tests/bigint.test.ts",
+    "packages/zod/src/v3/tests/branded.test.ts",
+    "packages/zod/src/v3/tests/catch.test.ts",
+    "packages/zod/src/v3/tests/coerce.test.ts",
+    "packages/zod/src/v3/tests/complex.test.ts",
+    "packages/zod/src/v3/tests/custom.test.ts",
+    "packages/zod/src/v3/tests/date.test.ts",
+    "packages/zod/src/v3/tests/deepmasking.test.ts",
+    "packages/zod/src/v3/tests/default.test.ts",
+    "packages/zod/src/v3/tests/description.test.ts",
+    "packages/zod/src/v3/tests/discriminated-unions.test.ts",
+    "packages/zod/src/v3/tests/enum.test.ts",
+    "packages/zod/src/v3/tests/error.test.ts",
+    "packages/zod/src/v3/tests/firstparty.test.ts",
+    "packages/zod/src/v3/tests/firstpartyschematypes.test.ts",
+    "packages/zod/src/v3/tests/function.test.ts",
+    "packages/zod/src/v3/tests/generics.test.ts",
+    "packages/zod/src/v3/tests/instanceof.test.ts",
+    "packages/zod/src/v3/tests/intersection.test.ts",
+    "packages/zod/src/v3/tests/language-server.source.ts",
+    "packages/zod/src/v3/tests/language-server.test.ts",
+    "packages/zod/src/v3/tests/literal.test.ts",
+    "packages/zod/src/v3/tests/map.test.ts",
+    "packages/zod/src/v3/tests/masking.test.ts",
+    "packages/zod/src/v3/tests/mocker.test.ts",
+    "packages/zod/src/v3/tests/nan.test.ts",
+    "packages/zod/src/v3/tests/nativeEnum.test.ts",
+    "packages/zod/src/v3/tests/nullable.test.ts",
+    "packages/zod/src/v3/tests/number.test.ts",
+    "packages/zod/src/v3/tests/object-augmentation.test.ts",
+    "packages/zod/src/v3/tests/object-in-es5-env.test.ts",
+    "packages/zod/src/v3/tests/object.test.ts",
+    "packages/zod/src/v3/tests/optional.test.ts",
+    "packages/zod/src/v3/tests/parseUtil.test.ts",
+    "packages/zod/src/v3/tests/parser.test.ts",
+    "packages/zod/src/v3/tests/partials.test.ts",
+    "packages/zod/src/v3/tests/pickomit.test.ts",
+    "packages/zod/src/v3/tests/pipeline.test.ts",
+    "packages/zod/src/v3/tests/preprocess.test.ts",
+    "packages/zod/src/v3/tests/primitive.test.ts",
+    "packages/zod/src/v3/tests/promise.test.ts",
+    "packages/zod/src/v3/tests/readonly.test.ts",
+    "packages/zod/src/v3/tests/record.test.ts",
+    "packages/zod/src/v3/tests/recursive.test.ts",
+    "packages/zod/src/v3/tests/refine.test.ts",
+    "packages/zod/src/v3/tests/safeparse.test.ts",
+    "packages/zod/src/v3/tests/set.test.ts",
+    "packages/zod/src/v3/tests/standard-schema.test.ts",
+    "packages/zod/src/v3/tests/string.test.ts",
+    "packages/zod/src/v3/tests/transformer.test.ts",
+    "packages/zod/src/v3/tests/tuple.test.ts",
+    "packages/zod/src/v3/tests/unions.test.ts",
+    "packages/zod/src/v3/tests/validations.test.ts",
+    "packages/zod/src/v3/tests/void.test.ts",
+    "packages/zod/src/v3/types.ts",
+    "packages/zod/src/v4-mini/index.ts",
+    "packages/zod/src/v4/classic/checks.ts",
+    "packages/zod/src/v4/classic/coerce.ts",
+    "packages/zod/src/v4/classic/compat.ts",
+    "packages/zod/src/v4/classic/deep-partial.ts",
+    "packages/zod/src/v4/classic/errors.ts",
+    "packages/zod/src/v4/classic/external.ts",
+    "packages/zod/src/v4/classic/from-json-schema.ts",
+    "packages/zod/src/v4/classic/in-out.ts",
+    "packages/zod/src/v4/classic/index.ts",
+    "packages/zod/src/v4/classic/iso.ts",
+    "packages/zod/src/v4/classic/parse.ts",
+    "packages/zod/src/v4/classic/schemas.ts",
+    "packages/zod/src/v4/classic/tests/anyunknown.test.ts",
+    "packages/zod/src/v4/classic/tests/apply.test.ts",
+    "packages/zod/src/v4/classic/tests/array.test.ts",
+    "packages/zod/src/v4/classic/tests/assignability.test.ts",
+    "packages/zod/src/v4/classic/tests/async-parsing.test.ts",
+    "packages/zod/src/v4/classic/tests/async-refinements.test.ts",
+    "packages/zod/src/v4/classic/tests/base.test.ts",
+    "packages/zod/src/v4/classic/tests/bigint.test.ts",
+    "packages/zod/src/v4/classic/tests/brand.test.ts",
+    "packages/zod/src/v4/classic/tests/catch.test.ts",
+    "packages/zod/src/v4/classic/tests/coalesce.test.ts",
+    "packages/zod/src/v4/classic/tests/codec-examples.test.ts",
+    "packages/zod/src/v4/classic/tests/codec.test.ts",
+    "packages/zod/src/v4/classic/tests/coerce.test.ts",
+    "packages/zod/src/v4/classic/tests/continuability.test.ts",
+    "packages/zod/src/v4/classic/tests/credit-card.test.ts",
+    "packages/zod/src/v4/classic/tests/custom.test.ts",
+    "packages/zod/src/v4/classic/tests/cyclic-data.test.ts",
+    "packages/zod/src/v4/classic/tests/date.test.ts",
+    "packages/zod/src/v4/classic/tests/datetime.test.ts",
+    "packages/zod/src/v4/classic/tests/deep-partial.test.ts",
+    "packages/zod/src/v4/classic/tests/default-locale.test.ts",
+    "packages/zod/src/v4/classic/tests/default.test.ts",
+    "packages/zod/src/v4/classic/tests/describe-meta-checks.test.ts",
+    "packages/zod/src/v4/classic/tests/description.test.ts",
+    "packages/zod/src/v4/classic/tests/detached-methods.test.ts",
+    "packages/zod/src/v4/classic/tests/discriminated-unions.test.ts",
+    "packages/zod/src/v4/classic/tests/enum.test.ts",
+    "packages/zod/src/v4/classic/tests/error-utils.test.ts",
+    "packages/zod/src/v4/classic/tests/error.test.ts",
+    "packages/zod/src/v4/classic/tests/file.test.ts",
+    "packages/zod/src/v4/classic/tests/firstparty.test.ts",
+    "packages/zod/src/v4/classic/tests/fix-json-issue.test.ts",
+    "packages/zod/src/v4/classic/tests/from-json-schema.test.ts",
+    "packages/zod/src/v4/classic/tests/function.test.ts",
+    "packages/zod/src/v4/classic/tests/generics.test.ts",
+    "packages/zod/src/v4/classic/tests/global-config.test.ts",
+    "packages/zod/src/v4/classic/tests/hash.test.ts",
+    "packages/zod/src/v4/classic/tests/iban.test.ts",
+    "packages/zod/src/v4/classic/tests/in-out.test.ts",
+    "packages/zod/src/v4/classic/tests/index.test.ts",
+    "packages/zod/src/v4/classic/tests/instance-footprint.test.ts",
+    "packages/zod/src/v4/classic/tests/instanceof.test.ts",
+    "packages/zod/src/v4/classic/tests/intersection.test.ts",
+    "packages/zod/src/v4/classic/tests/issue-schema.test.ts",
+    "packages/zod/src/v4/classic/tests/jitless-allows-eval.test.ts",
+    "packages/zod/src/v4/classic/tests/json.test.ts",
+    "packages/zod/src/v4/classic/tests/lazy.test.ts",
+    "packages/zod/src/v4/classic/tests/literal.test.ts",
+    "packages/zod/src/v4/classic/tests/locales_ka.test.ts",
+    "packages/zod/src/v4/classic/tests/locales_ro.test.ts",
+    "packages/zod/src/v4/classic/tests/map.test.ts",
+    "packages/zod/src/v4/classic/tests/nan.test.ts",
+    "packages/zod/src/v4/classic/tests/nested-refine.test.ts",
+    "packages/zod/src/v4/classic/tests/nonoptional.test.ts",
+    "packages/zod/src/v4/classic/tests/nullable.test.ts",
+    "packages/zod/src/v4/classic/tests/number.test.ts",
+    "packages/zod/src/v4/classic/tests/object.test.ts",
+    "packages/zod/src/v4/classic/tests/optin-ladder.test.ts",
+    "packages/zod/src/v4/classic/tests/optional.test.ts",
+    "packages/zod/src/v4/classic/tests/partial.test.ts",
+    "packages/zod/src/v4/classic/tests/pickomit.test.ts",
+    "packages/zod/src/v4/classic/tests/pipe.test.ts",
+    "packages/zod/src/v4/classic/tests/prefault.test.ts",
+    "packages/zod/src/v4/classic/tests/preprocess-types.test.ts",
+    "packages/zod/src/v4/classic/tests/preprocess.test.ts",
+    "packages/zod/src/v4/classic/tests/primitive.test.ts",
+    "packages/zod/src/v4/classic/tests/promise.test.ts",
+    "packages/zod/src/v4/classic/tests/properties.test.ts",
+    "packages/zod/src/v4/classic/tests/prototypes.test.ts",
+    "packages/zod/src/v4/classic/tests/readonly.test.ts",
+    "packages/zod/src/v4/classic/tests/record.test.ts",
+    "packages/zod/src/v4/classic/tests/recursive-types.test.ts",
+    "packages/zod/src/v4/classic/tests/redos.test.ts",
+    "packages/zod/src/v4/classic/tests/refine.test.ts",
+    "packages/zod/src/v4/classic/tests/registries.test.ts",
+    "packages/zod/src/v4/classic/tests/set.test.ts",
+    "packages/zod/src/v4/classic/tests/standard-schema.test.ts",
+    "packages/zod/src/v4/classic/tests/string-formats.test.ts",
+    "packages/zod/src/v4/classic/tests/string.test.ts",
+    "packages/zod/src/v4/classic/tests/stringbool.test.ts",
+    "packages/zod/src/v4/classic/tests/template-literal.test.ts",
+    "packages/zod/src/v4/classic/tests/to-json-schema-methods.test.ts",
+    "packages/zod/src/v4/classic/tests/to-json-schema.test.ts",
+    "packages/zod/src/v4/classic/tests/transform.test.ts",
+    "packages/zod/src/v4/classic/tests/tuple.test.ts",
+    "packages/zod/src/v4/classic/tests/union.test.ts",
+    "packages/zod/src/v4/classic/tests/url.test.ts",
+    "packages/zod/src/v4/classic/tests/validate.test.ts",
+    "packages/zod/src/v4/classic/tests/validations.test.ts",
+    "packages/zod/src/v4/classic/tests/void.test.ts",
+    "packages/zod/src/v4/core/api.ts",
+    "packages/zod/src/v4/core/checks.ts",
+    "packages/zod/src/v4/core/compile.ts",
+    "packages/zod/src/v4/core/core.ts",
+    "packages/zod/src/v4/core/doc.ts",
+    "packages/zod/src/v4/core/errors.ts",
+    "packages/zod/src/v4/core/index.ts",
+    "packages/zod/src/v4/core/json-schema-generator.ts",
+    "packages/zod/src/v4/core/json-schema-processors.ts",
+    "packages/zod/src/v4/core/json-schema.ts",
+    "packages/zod/src/v4/core/memoizer.ts",
+    "packages/zod/src/v4/core/parse.ts",
+    "packages/zod/src/v4/core/regexes.ts",
+    "packages/zod/src/v4/core/registries.ts",
+    "packages/zod/src/v4/core/schemas.ts",
+    "packages/zod/src/v4/core/standard-schema.ts",
+    "packages/zod/src/v4/core/tests/cached.test.ts",
+    "packages/zod/src/v4/core/tests/compile-differential.test.ts",
+    "packages/zod/src/v4/core/tests/compile-generative.test.ts",
+    "packages/zod/src/v4/core/tests/compile-global.test.ts",
+    "packages/zod/src/v4/core/tests/compile-off-by-default.test.ts",
+    "packages/zod/src/v4/core/tests/compile-stats.test.ts",
+    "packages/zod/src/v4/core/tests/compile.test.ts",
+    "packages/zod/src/v4/core/tests/email-regex.test.ts",
+    "packages/zod/src/v4/core/tests/extend.test.ts",
+    "packages/zod/src/v4/core/tests/index.test.ts",
+    "packages/zod/src/v4/core/tests/locales/be.test.ts",
+    "packages/zod/src/v4/core/tests/locales/el.test.ts",
+    "packages/zod/src/v4/core/tests/locales/en.test.ts",
+    "packages/zod/src/v4/core/tests/locales/es.test.ts",
+    "packages/zod/src/v4/core/tests/locales/fr.test.ts",
+    "packages/zod/src/v4/core/tests/locales/he.test.ts",
+    "packages/zod/src/v4/core/tests/locales/hr.test.ts",
+    "packages/zod/src/v4/core/tests/locales/hy.test.ts",
+    "packages/zod/src/v4/core/tests/locales/nl.test.ts",
+    "packages/zod/src/v4/core/tests/locales/parity.test.ts",
+    "packages/zod/src/v4/core/tests/locales/ru.test.ts",
+    "packages/zod/src/v4/core/tests/locales/tg.test.ts",
+    "packages/zod/src/v4/core/tests/locales/tk.test.ts",
+    "packages/zod/src/v4/core/tests/locales/tr.test.ts",
+    "packages/zod/src/v4/core/tests/locales/uz.test.ts",
+    "packages/zod/src/v4/core/tests/polyfill-collision.test.ts",
+    "packages/zod/src/v4/core/tests/record-constructor.test.ts",
+    "packages/zod/src/v4/core/tests/recursive-tuples.test.ts",
+    "packages/zod/src/v4/core/tests/treeshake.test.ts",
+    "packages/zod/src/v4/core/tests/url-no-canparse.test.ts",
+    "packages/zod/src/v4/core/to-json-schema.ts",
+    "packages/zod/src/v4/core/util.ts",
+    "packages/zod/src/v4/core/versions.ts",
+    "packages/zod/src/v4/core/visit.ts",
+    "packages/zod/src/v4/core/zsf.ts",
+    "packages/zod/src/v4/index.ts",
+    "packages/zod/src/v4/locales/ar.ts",
+    "packages/zod/src/v4/locales/az.ts",
+    "packages/zod/src/v4/locales/be.ts",
+    "packages/zod/src/v4/locales/bg.ts",
+    "packages/zod/src/v4/locales/bn.ts",
+    "packages/zod/src/v4/locales/ca.ts",
+    "packages/zod/src/v4/locales/ckb.ts",
+    "packages/zod/src/v4/locales/cs.ts",
+    "packages/zod/src/v4/locales/da.ts",
+    "packages/zod/src/v4/locales/de.ts",
+    "packages/zod/src/v4/locales/el.ts",
+    "packages/zod/src/v4/locales/en.ts",
+    "packages/zod/src/v4/locales/eo.ts",
+    "packages/zod/src/v4/locales/es.ts",
+    "packages/zod/src/v4/locales/fa.ts",
+    "packages/zod/src/v4/locales/fi.ts",
+    "packages/zod/src/v4/locales/fr-CA.ts",
+    "packages/zod/src/v4/locales/fr.ts",
+    "packages/zod/src/v4/locales/gu.ts",
+    "packages/zod/src/v4/locales/he.ts",
+    "packages/zod/src/v4/locales/hi.ts",
+    "packages/zod/src/v4/locales/hr.ts",
+    "packages/zod/src/v4/locales/hu.ts",
+    "packages/zod/src/v4/locales/hy.ts",
+    "packages/zod/src/v4/locales/id.ts",
+    "packages/zod/src/v4/locales/index.ts",
+    "packages/zod/src/v4/locales/is.ts",
+    "packages/zod/src/v4/locales/it.ts",
+    "packages/zod/src/v4/locales/ja.ts",
+    "packages/zod/src/v4/locales/ka.ts",
+    "packages/zod/src/v4/locales/kh.ts",
+    "packages/zod/src/v4/locales/km.ts",
+    "packages/zod/src/v4/locales/kn.ts",
+    "packages/zod/src/v4/locales/ko.ts",
+    "packages/zod/src/v4/locales/lt.ts",
+    "packages/zod/src/v4/locales/mk.ts",
+    "packages/zod/src/v4/locales/ms.ts",
+    "packages/zod/src/v4/locales/ne.ts",
+    "packages/zod/src/v4/locales/nl.ts",
+    "packages/zod/src/v4/locales/nn.ts",
+    "packages/zod/src/v4/locales/no.ts",
+    "packages/zod/src/v4/locales/ota.ts",
+    "packages/zod/src/v4/locales/pl.ts",
+    "packages/zod/src/v4/locales/ps.ts",
+    "packages/zod/src/v4/locales/pt-BR.ts",
+    "packages/zod/src/v4/locales/pt.ts",
+    "packages/zod/src/v4/locales/ro.ts",
+    "packages/zod/src/v4/locales/ru.ts",
+    "packages/zod/src/v4/locales/sk.ts",
+    "packages/zod/src/v4/locales/sl.ts",
+    "packages/zod/src/v4/locales/sv.ts",
+    "packages/zod/src/v4/locales/ta.ts",
+    "packages/zod/src/v4/locales/tg.ts",
+    "packages/zod/src/v4/locales/th.ts",
+    "packages/zod/src/v4/locales/tk.ts",
+    "packages/zod/src/v4/locales/tr.ts",
+    "packages/zod/src/v4/locales/ua.ts",
+    "packages/zod/src/v4/locales/uk.ts",
+    "packages/zod/src/v4/locales/ur.ts",
+    "packages/zod/src/v4/locales/uz.ts",
+    "packages/zod/src/v4/locales/vi.ts",
+    "packages/zod/src/v4/locales/yo.ts",
+    "packages/zod/src/v4/locales/zh-CN.ts",
+    "packages/zod/src/v4/locales/zh-TW.ts",
+    "packages/zod/src/v4/mini/checks.ts",
+    "packages/zod/src/v4/mini/coerce.ts",
+    "packages/zod/src/v4/mini/deep-partial.ts",
+    "packages/zod/src/v4/mini/external.ts",
+    "packages/zod/src/v4/mini/in-out.ts",
+    "packages/zod/src/v4/mini/index.ts",
+    "packages/zod/src/v4/mini/iso.ts",
+    "packages/zod/src/v4/mini/parse.ts",
+    "packages/zod/src/v4/mini/schemas.ts",
+    "packages/zod/src/v4/mini/tests/apply.test.ts",
+    "packages/zod/src/v4/mini/tests/assignability.test.ts",
+    "packages/zod/src/v4/mini/tests/brand.test.ts",
+    "packages/zod/src/v4/mini/tests/checks.test.ts",
+    "packages/zod/src/v4/mini/tests/codec.test.ts",
+    "packages/zod/src/v4/mini/tests/computed.test.ts",
+    "packages/zod/src/v4/mini/tests/cyclic-data.test.ts",
+    "packages/zod/src/v4/mini/tests/deep-partial.test.ts",
+    "packages/zod/src/v4/mini/tests/error.test.ts",
+    "packages/zod/src/v4/mini/tests/functions.test.ts",
+    "packages/zod/src/v4/mini/tests/index.test.ts",
+    "packages/zod/src/v4/mini/tests/number.test.ts",
+    "packages/zod/src/v4/mini/tests/object.test.ts",
+    "packages/zod/src/v4/mini/tests/prototypes.test.ts",
+    "packages/zod/src/v4/mini/tests/recursive-types.test.ts",
+    "packages/zod/src/v4/mini/tests/standard-schema.test.ts",
+    "packages/zod/src/v4/mini/tests/string.test.ts",
+    "packages/zod/vitest.config.ts"
+  ],
+  "unresolved_names": [],
+  "sampling": {
+    "seed": "devmap-parity",
+    "requested": 30,
+    "eligible": 153,
+    "chosen": 30
+  }
+}

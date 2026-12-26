@@ -123,6 +123,14 @@ func TestTheVerificationSwitchesAreNamedAsRetired(t *testing.T) {
 		}
 	}
 
+	// The coverage switch has a live namesake; whoever set the dead one is told
+	// which key works.
+	for _, r := range got {
+		if strings.Contains(r.Env, "DIFF_COVERAGE") && !strings.Contains(r.Why, "verification.diff_coverage.enforce") {
+			t.Errorf("%s does not name the setting that does enforce coverage: %q", r.Env, r.Why)
+		}
+	}
+
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(path, []byte("verify.diff_coverage.enforce: true\n"), 0o644); err != nil {

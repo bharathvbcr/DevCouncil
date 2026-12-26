@@ -120,9 +120,9 @@ class ScipPlugin(PeerAdapterPlugin):
         t0 = time.perf_counter()
         truth = self._load_truth(ctx)
         defs = [
-            {"file": d["file"], "symbol": d["symbol"]}
-            for d in truth.get("definitions", [])
-            if d.get("symbol") == query
+            {"file": file, "symbol": name}
+            for file, name, _line in truth["definitions"]
+            if name == query
         ]
         wall_ms = (time.perf_counter() - t0) * 1000.0
         return {

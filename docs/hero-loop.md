@@ -137,8 +137,10 @@ result’s own mode to interpret a run. Do not infer mode from an old README or
 from an agent’s claimed posture.
 
 Expected commands execute through the local shell in the project root.
-There is no Docker or Nix isolation: `--sandbox` accepts only `local`, and any
-other value is refused with exit 2 rather than recorded. A task lease is also not a filesystem lock
+`--sandbox readonly` runs them with the repository read-only, through
+`bwrap` on Linux or `sandbox-exec` on macOS, and is refused where that tool is
+missing or blocked. There is no Docker or Nix isolation: a sandbox this host cannot
+provide is refused with exit 2 rather than recorded. A task lease is also not a filesystem lock
 against arbitrary editors. [Repository boundaries](SECURITY_BOUNDARIES.md)
 provide the detailed implementation limits.
 

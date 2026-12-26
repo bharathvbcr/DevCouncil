@@ -93,6 +93,43 @@ pub fn retry_guidance(spec: Option<&ToolBudgetSpec>) -> String {
     }
 }
 
+/// Bytes one token of a caller's `budget` buys, as the query engine charges it.
+pub const BYTES_PER_BUDGET_TOKEN: usize = 4;
+
+/// The largest `budget` a request may carry; a refusal never suggests more.
+pub const MAX_CALLER_BUDGET_TOKENS: usize = 100_000;
+
+/// [`retry_guidance`] for a payload refused by the limit the caller's own
+/// `budget` sets, `needed` bytes long.
+///
+/// Nothing in such a payload can be cut, so a smaller `budget` only refuses it
+/// again. The way out is a larger one, or a narrower question.
+fn raise_budget_guidance(spec: Option<&ToolBudgetSpec>, needed: usize) -> String {
+    // With room for the attribution a transport adds after this measurement.
+    let enough = (needed + ENVELOPE_RESERVE_BYTES).div_ceil(BYTES_PER_BUDGET_TOKEN);
+    let Some(spec) = spec.filter(|spec| spec.narrowing_params.contains(&"budget")) else {
+        return retry_guidance(spec);
+    };
+    let others = spec
+        .narrowing_params
+        .iter()
+        .filter(|param| **param != "budget")
+        .map(|param| format!("`{param}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let raise = if enough <= MAX_CALLER_BUDGET_TOKENS {
+        format!("Raise `budget` to {enough} or more; a smaller `budget` is refused the same way")
+    } else {
+        "No `budget` is large enough".to_string()
+    };
+    match (others.is_empty(), spec.note) {
+        (true, None) => format!("{raise}."),
+        (false, None) => format!("{raise}. Or ask for less with {others}."),
+        (true, Some(note)) => format!("{raise}. {note}"),
+        (false, Some(note)) => format!("{raise}. Or ask for less with {others}. {note}"),
+    }
+}
+
 /// Format a hard refusal for a response that exceeds `limit` bytes and cannot
 /// be shortened, citing the tool's real narrowing parameters from `spec` while
 /// preserving `tool` (such as a `waylode_codeintel_*` alias) as the reported
@@ -227,7 +264,7 @@ pub fn fit_for_tool_with_limit(
         let original = compact.len();
         drop(compact);
         let cut = truncate(spec, payload, original, wire_budget, escaped_compact_len)
-            .map_err(|refusal| refusal_message(spec, &refusal, original, wire_budget))?;
+            .map_err(|refusal| refusal_message(spec, &refusal, original, wire_budget, false))?;
         return Ok(Fitted {
             text: to_compact(&cut)?,
             structured: None,
@@ -253,11 +290,11 @@ pub fn fit_for_tool_with_limit(
     let mut fitted = payload;
     if payload_limit < wire_budget / 2 && compact_len(&fitted) > payload_limit {
         fitted = truncate(spec, fitted, original, payload_limit, compact_len)
-            .map_err(|refusal| refusal_message(spec, &refusal, original, payload_limit))?;
+            .map_err(|refusal| refusal_message(spec, &refusal, original, payload_limit, true))?;
     }
     if modern_wire_len(&fitted) > wire_budget {
         fitted = truncate(spec, fitted, original, wire_budget, modern_wire_len)
-            .map_err(|refusal| refusal_message(spec, &refusal, original, wire_budget))?;
+            .map_err(|refusal| refusal_message(spec, &refusal, original, wire_budget, false))?;
     }
 
     Ok(Fitted {
@@ -289,7 +326,7 @@ pub fn fit_json(
         return Ok(payload);
     }
     truncate(spec, payload, original, max_bytes, compact_len)
-        .map_err(|refusal| refusal_message(spec, &refusal, original, max_bytes))
+        .map_err(|refusal| refusal_message(spec, &refusal, original, max_bytes, true))
 }
 
 fn to_compact(value: &Value) -> Result<String, String> {
@@ -430,18 +467,25 @@ enum Refusal {
 }
 
 /// The message of the tool execution error for a payload that cannot be cut
-/// down: what it weighs, what it may, and what the caller can do.
+/// down: what it weighs, what it may, and what the caller can do. `raisable` is
+/// whether a larger `budget` lifts the limit, which it never does for the
+/// frame's own.
 fn refusal_message(
     spec: Option<&ToolBudgetSpec>,
     refusal: &Refusal,
     original: usize,
     budget: usize,
+    raisable: bool,
 ) -> String {
     let prefix = match spec {
         Some(spec) => format!("{} result", spec.name),
         None => "tool result".to_string(),
     };
-    let guidance = retry_guidance(spec);
+    let guidance = if raisable {
+        raise_budget_guidance(spec, original)
+    } else {
+        retry_guidance(spec)
+    };
     match refusal {
         Refusal::NothingToCut => {
             format!(
@@ -1691,6 +1735,41 @@ mod tests {
             err.contains("cursor cannot be moved without skipping rows"),
             "expected Refusal::Paged, got: {err}"
         );
+    }
+
+    /// A page refused by the caller's own `budget` cannot be answered under a
+    /// smaller one, so the refusal names one that works and never says to lower it.
+    #[test]
+    fn a_refusal_by_the_callers_budget_names_a_budget_that_works() {
+        const SPEC: ToolBudgetSpec = ToolBudgetSpec {
+            name: "devmap_blast",
+            narrowing_params: &["budget", "depth"],
+            note: None,
+        };
+        let page = json!({
+            "impacted": rows(60, 200).into_iter().map(|mut row| {
+                row.as_object_mut().unwrap().remove("id");
+                row
+            }).collect::<Vec<_>>(),
+            "next_cursor": {"depth": 1, "after_symbol": "z"},
+        });
+        let refusal = fit_json(Some(&SPEC), page.clone(), 800).unwrap_err();
+        let named: usize = refusal
+            .split_once("Raise `budget` to ")
+            .and_then(|(_, rest)| rest.split_once(' '))
+            .and_then(|(number, _)| number.parse().ok())
+            .unwrap_or_else(|| panic!("no budget named: {refusal}"));
+        assert!(refusal.contains("ask for less with `depth`"), "{refusal}");
+        assert!(fit_json(Some(&SPEC), page.clone(), named * BYTES_PER_BUDGET_TOKEN).is_ok());
+
+        // Past the largest budget a request may carry, only narrowing is left.
+        let refusal = refusal_message(Some(&SPEC), &Refusal::Paged, 9_000_000, 800, true);
+        assert!(!refusal.contains("Raise"), "{refusal}");
+        assert!(refusal.contains("`depth`"), "{refusal}");
+
+        // The frame's own limit does not move with `budget`.
+        let refusal = fit_for_tool(Some(&SPEC), true, page, 800).unwrap_err();
+        assert!(!refusal.contains("Raise"), "{refusal}");
     }
 
     #[test]

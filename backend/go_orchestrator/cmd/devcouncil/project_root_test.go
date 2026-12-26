@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 // rootCommands are the commands that resolve a project root, each in a form
@@ -22,6 +23,20 @@ var rootCommands = [][]string{
 	{"verify", "TASK-1"},
 	{"grep", "needle"},
 	{"pr-gate", "--mode", "off"},
+	{"doctor"},
+	{"tool", "call", "devcouncil_next_task"},
+	{"task", "create", "--id", "T", "--title", "t"},
+	{"task", "status", "T", "--to", "done"},
+	{"task", "show", "T"},
+	{"review", "subject"},
+	{"review", "list", "--task", "T"},
+	// The files these name do not exist: the root is judged first.
+	{"review", "record", "--file", "missing.json"},
+	{"review", "waive-stub", "--path", "a.go", "--reason", "r", "--sign-key", "missing.json"},
+	{"spec", "init"},
+	{"spec", "validate", "x"},
+	{"workflow", "run", "w"},
+	{"search", "foo"},
 }
 
 func wantRootRefusalExitCode(args []string) int {
@@ -85,9 +100,6 @@ func TestBadProjectRootFlagIsRefused(t *testing.T) {
 		"empty":             "",
 	}
 	for _, args := range rootCommands {
-		if args[0] == "mcp" {
-			continue // takes no flags; its root is the environment's
-		}
 		want := wantRootRefusalExitCode(args)
 		for shape, root := range bad {
 			argv := append(append([]string{}, args...), "--project-root", root)
@@ -96,6 +108,30 @@ func TestBadProjectRootFlagIsRefused(t *testing.T) {
 				t.Errorf("%s exited %d, want %d", what, code, want)
 			}
 			assertEmpty(t, cwd, what)
+		}
+	}
+}
+
+// Ignoring the stray directory would hide the regression the tests above guard
+// against from `git status`.
+func TestTheStrayRootDirectoryIsNotIgnored(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(testsupport.RepoRoot(t), ".gitignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "#") && strings.Contains(line, "CLAUDE_PROJECT_DIR") {
+			t.Errorf(".gitignore hides a directory named after an unexpanded variable: %q", line)
+		}
+	}
+}
+
+// Only the root is a usage error: a good root with no task store still exits 1.
+func TestAMissingTaskStoreIsNotARefusedRoot(t *testing.T) {
+	root := t.TempDir()
+	for _, args := range [][]string{{"task", "show", "T"}, {"review", "list", "--task", "T"}} {
+		if code := dispatch(append(args, "--project-root", root)); code != 1 {
+			t.Errorf("%v with no store exited %d, want 1", args, code)
 		}
 	}
 }

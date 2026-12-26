@@ -270,6 +270,10 @@ type FindingItem struct {
 	Line             int    `json:"line,omitempty"`
 	Message          string `json:"message"`
 	EvidenceRedacted string `json:"evidence_redacted,omitempty"`
+
+	// dedupPath and dedupSymbol identify a breaking-change finding across the
+	// engines that report it. See deduplicateBreaking.
+	dedupPath, dedupSymbol string
 }
 
 // StubAllowedItem records an author-controlled `allow-stub:` marker.

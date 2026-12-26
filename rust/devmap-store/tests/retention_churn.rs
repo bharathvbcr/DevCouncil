@@ -237,6 +237,132 @@ fn edge_only_paths_live_until_their_last_retained_edge_range_ends() {
     fixture.assert_integrity();
 }
 
+const FULL_TEXT_INDEXES: [&str; 3] = ["nodes_fts", "ask_fts", "ask_body_fts"];
+
+/// `files` sources of twenty documented functions. A file's version is in every
+/// name and body, always at the same length.
+fn full_text_sources(files: usize, versions: &[usize]) -> Vec<(String, String)> {
+    (0..files)
+        .map(|file| {
+            let version = versions[file];
+            let mut text = String::new();
+            for n in 0..20 {
+                text.push_str(&format!(
+                    "def evict_{file:03}_{n:02}_v{version:05}(item):\n    \"\"\"Quarantine shard {file:03} entry {n:02}.\"\"\"\n    note = \"budget {version:05} retry {n:02}\"\n    return note\n\n"
+                ));
+            }
+            (format!("service/mod_{file:03}.py"), text)
+        })
+        .collect()
+}
+
+fn commit_owned(fixture: &Fixture, files: &[(String, String)]) {
+    let borrowed: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, body)| (path.as_str(), body.as_str()))
+        .collect();
+    fixture.commit(&borrowed);
+    fixture.store.prune_generations_except_latest(1).unwrap();
+}
+
+fn full_text_bytes(inspect: &Connection, index: &str) -> i64 {
+    inspect
+        .query_row(
+            &format!("SELECT SUM(LENGTH(block)) FROM {index}_data"),
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Pruning after an edit keeps every full-text index near the size of what it
+/// holds, however many edits there have been.
+///
+/// Two of forty files change per round. Without a whole rewrite now and then
+/// the postings of deleted rows pile up in segments no merge reaches; the body
+/// index never had one.
+#[test]
+fn full_text_indexes_stay_near_the_size_of_what_they_hold() {
+    let fixture = Fixture::new();
+    let mut versions = vec![0usize; 40];
+    commit_owned(&fixture, &full_text_sources(40, &versions));
+    let mut largest = [0i64; 3];
+    for round in 1..=80 {
+        for slot in [round * 2 % 40, (round * 2 + 1) % 40] {
+            versions[slot] = round;
+        }
+        commit_owned(&fixture, &full_text_sources(40, &versions));
+        for (size, index) in largest.iter_mut().zip(FULL_TEXT_INDEXES) {
+            *size = (*size).max(full_text_bytes(&fixture.inspect, index));
+        }
+    }
+    for (size, index) in largest.into_iter().zip(FULL_TEXT_INDEXES) {
+        fixture
+            .inspect
+            .execute(
+                &format!("INSERT INTO {index}({index}) VALUES('optimize')"),
+                [],
+            )
+            .unwrap();
+        let compact = full_text_bytes(&fixture.inspect, index);
+        assert!(
+            size * 10 <= compact * 17,
+            "{index} grew to {size} bytes; compacted it is {compact}"
+        );
+    }
+    let found = fixture.store.search_fts("evict_000_00_v00080", 5).unwrap();
+    assert_eq!(found[0].0, "evict_000_00_v00080");
+    assert!(!fixture
+        .store
+        .search_fts("evict_000_00_v00060", 50)
+        .unwrap()
+        .iter()
+        .any(|hit| hit.0 == "evict_000_00_v00060"));
+    fixture.assert_integrity();
+}
+
+/// A one-file edit leaves the segments that hold the rest of the repository
+/// where they are. Rewriting them was 19 MiB per edit on DevCouncil.
+#[test]
+fn a_one_file_edit_does_not_rewrite_the_full_text_indexes() {
+    let fixture = Fixture::new();
+    let mut versions = vec![0usize; 40];
+    commit_owned(&fixture, &full_text_sources(40, &versions));
+    for index in FULL_TEXT_INDEXES {
+        fixture
+            .inspect
+            .execute(
+                &format!("INSERT INTO {index}({index}) VALUES('optimize')"),
+                [],
+            )
+            .unwrap();
+    }
+    let segments = |index: &str| -> Vec<i64> {
+        fixture
+            .inspect
+            .prepare(&format!(
+                "SELECT DISTINCT segid FROM {index}_idx ORDER BY segid"
+            ))
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let whole = FULL_TEXT_INDEXES.map(segments);
+    versions[7] = 1;
+    commit_owned(&fixture, &full_text_sources(40, &versions));
+    for (before, index) in whole.iter().zip(FULL_TEXT_INDEXES) {
+        assert_eq!(before.len(), 1, "{index} was compacted");
+        let after = segments(index);
+        assert!(
+            after.contains(&before[0]) && after.len() > 1,
+            "{index}: segment {before:?} was rewritten into {after:?}"
+        );
+    }
+    fixture.assert_integrity();
+}
+
 // ---------------------------------------------------------------------------
 // Pool retirement at ledger scale.
 //

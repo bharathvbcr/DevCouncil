@@ -43,18 +43,26 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         cursor,
     } = args;
     let parsed_cursor = cursor.parse().map_err(anyhow::Error::msg)?;
-    match try_query(
-        cli,
-        serde_json::json!({
-            "version": devmap_serve::PROTOCOL_VERSION,
-            "cmd": "blast",
-            "since": since,
-            "at": at,
-            "depth": *depth,
-            "budget": *budget,
-            "cursor": parsed_cursor,
-        }),
-    ) {
+    // The experiment is applied below, so a resident daemon's answer would
+    // silently lack it.
+    let widen_tests = crate::commands::test_widen::enabled();
+    let answer = if widen_tests {
+        DaemonQueryOutcome::Fallback
+    } else {
+        try_query(
+            cli,
+            serde_json::json!({
+                "version": devmap_serve::PROTOCOL_VERSION,
+                "cmd": "blast",
+                "since": since,
+                "at": at,
+                "depth": *depth,
+                "budget": *budget,
+                "cursor": parsed_cursor,
+            }),
+        )
+    };
+    match answer {
         DaemonQueryOutcome::Answered(value) => {
             if cli.json {
                 emit_daemon_answer(cli, &cli.db(), value)?;
@@ -112,24 +120,39 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
              git repository first"
         )
     })?;
-    let mut report = match (since.as_deref(), at.as_deref()) {
-        (Some(since), _) => dc_regress::blast(&root, &graph, since, &until, *depth),
-        (None, Some(at)) => {
-            let (path, start, end) =
-                dc_regress::change::parse_location(at).map_err(|error| anyhow::anyhow!(error))?;
-            dc_regress::blast::blast_change_with_program(
-                std::ffi::OsStr::new("git"),
-                &root,
-                &graph,
-                &dc_regress::ChangeSet::at(&path, start, end),
-                at,
-                &until,
-                *depth,
-            )
-        }
-        // Refused in `validate` before the store was opened.
-        (None, None) => unreachable!("blast requires --since or --at"),
+    let analyze = |depth: u32| -> anyhow::Result<dc_regress::BlastReport> {
+        Ok(match (since.as_deref(), at.as_deref()) {
+            (Some(since), _) => dc_regress::blast(&root, &graph, since, &until, depth),
+            (None, Some(at)) => {
+                let (path, start, end) = dc_regress::change::parse_location(at)
+                    .map_err(|error| anyhow::anyhow!(error))?;
+                dc_regress::blast::blast_change_with_program(
+                    std::ffi::OsStr::new("git"),
+                    &root,
+                    &graph,
+                    &dc_regress::ChangeSet::at(&path, start, end),
+                    at,
+                    &until,
+                    depth,
+                )
+            }
+            // Refused in `validate` before the store was opened.
+            (None, None) => unreachable!("blast requires --since or --at"),
+        })
     };
+    let mut report = analyze(*depth)?;
+    if widen_tests {
+        use crate::commands::test_widen;
+        if report.tests.is_empty() && *depth < test_widen::DEEP_WALK {
+            report.tests = analyze(test_widen::DEEP_WALK)?.tests;
+        }
+        let changed: Vec<String> = report
+            .changed_files
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        test_widen::widen(&root, &changed, *depth, &mut report.tests)?;
+    }
     let (nodes_omitted, next_cursor) = devmap_serve::paginate_blast_report(
         &mut report,
         parsed_cursor.as_ref(),

@@ -22,6 +22,13 @@ const (
 	// DefaultMaxArchiveFiles bounds the total number of tar entries processed
 	// while extracting a redeemed checkout archive.
 	DefaultMaxArchiveFiles = 100_000
+	// DefaultMaxSnapshotBytes bounds the DevMap snapshot the exporter embeds
+	// under snapshotStoreDir (1 GiB). A store is one database that outgrows the
+	// per-file limit of a source tree, so it has its own.
+	DefaultMaxSnapshotBytes int64 = 1 << 30
+
+	// snapshotStoreDir is where an exported checkout carries its snapshot.
+	snapshotStoreDir = ".devcouncil"
 
 	// maxTrailingBytes bounds what may follow the end-of-archive marker. Tar
 	// writers pad the last record (10 KiB for git archive).
@@ -34,6 +41,9 @@ type ExtractLimits struct {
 	MaxTotalBytes int64
 	MaxFileBytes  int64
 	MaxFiles      int
+	// MaxSnapshotBytes bounds the entries under .devcouncil/, which do not
+	// count against MaxTotalBytes or MaxFileBytes.
+	MaxSnapshotBytes int64
 }
 
 func (l ExtractLimits) normalized() ExtractLimits {
@@ -48,6 +58,9 @@ func (l ExtractLimits) normalized() ExtractLimits {
 	}
 	if l.MaxFiles <= 0 {
 		l.MaxFiles = DefaultMaxArchiveFiles
+	}
+	if l.MaxSnapshotBytes <= 0 {
+		l.MaxSnapshotBytes = DefaultMaxSnapshotBytes
 	}
 	return l
 }
@@ -112,6 +125,7 @@ func ExtractCheckoutArchive(r io.Reader, destDir string, limits ExtractLimits) (
 	tr := tar.NewReader(gz)
 	var result ExtractResult
 	entryCount := 0
+	var snapshotBytes int64
 
 	for {
 		hdr, err := tr.Next()
@@ -152,11 +166,16 @@ func ExtractCheckoutArchive(r io.Reader, destDir string, limits ExtractLimits) (
 			if hdr.Size < 0 {
 				return ExtractResult{}, fmt.Errorf("archive entry %q has negative size", rel)
 			}
-			if hdr.Size > lim.MaxFileBytes {
-				return ExtractResult{}, fmt.Errorf("archive entry %q exceeds max file size (%d bytes)", rel, lim.MaxFileBytes)
+			fileLimit, totalLimit, used := lim.MaxFileBytes, lim.MaxTotalBytes, result.TotalBytes-snapshotBytes
+			isSnapshot := strings.HasPrefix(rel, snapshotStoreDir+"/")
+			if isSnapshot {
+				fileLimit, totalLimit, used = lim.MaxSnapshotBytes, lim.MaxSnapshotBytes, snapshotBytes
 			}
-			if result.TotalBytes+hdr.Size > lim.MaxTotalBytes {
-				return ExtractResult{}, fmt.Errorf("archive exceeds max total size (%d bytes)", lim.MaxTotalBytes)
+			if hdr.Size > fileLimit {
+				return ExtractResult{}, fmt.Errorf("archive entry %q exceeds max file size (%d bytes)", rel, fileLimit)
+			}
+			if hdr.Size > totalLimit-used {
+				return ExtractResult{}, fmt.Errorf("archive exceeds max total size (%d bytes)", totalLimit)
 			}
 
 			target, err := resolveContainedPath(cleanDest, rel)
@@ -173,11 +192,7 @@ func ExtractCheckoutArchive(r io.Reader, destDir string, limits ExtractLimits) (
 				return ExtractResult{}, fmt.Errorf("create file %q: %w", rel, err)
 			}
 
-			remaining := lim.MaxTotalBytes - result.TotalBytes
-			maxAllowed := lim.MaxFileBytes
-			if remaining < maxAllowed {
-				maxAllowed = remaining
-			}
+			maxAllowed := min(fileLimit, totalLimit-used)
 			written, copyErr := io.Copy(f, io.LimitReader(tr, maxAllowed+1))
 			closeErr := f.Close()
 			if copyErr != nil {
@@ -191,6 +206,9 @@ func ExtractCheckoutArchive(r io.Reader, destDir string, limits ExtractLimits) (
 			}
 			result.Files++
 			result.TotalBytes += written
+			if isSnapshot {
+				snapshotBytes += written
+			}
 
 		case tar.TypeSymlink:
 			return ExtractResult{}, fmt.Errorf("archive entry %q is a forbidden symlink", hdr.Name)

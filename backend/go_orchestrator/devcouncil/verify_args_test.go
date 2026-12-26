@@ -105,6 +105,7 @@ func TestVerifyTaskRefusesArgumentsOutsideItsSchema(t *testing.T) {
 	for _, extra := range []map[string]any{
 		{"sandbox": "docker"},
 		{"sandbox": "nix"},
+		{"sandbox": "readonly"},
 		{"coverage": "cover.out"},
 	} {
 		args := map[string]any{"task_id": "TASK-1", "lease_token": "tok"}
@@ -126,6 +127,10 @@ func TestVerifyTaskRefusesArgumentsOutsideItsSchema(t *testing.T) {
 		}
 		if !strings.Contains(payload.Error, name) {
 			t.Errorf("%v: the refusal must name the argument: %q", extra, payload.Error)
+		}
+		// The CLI has a read-only sandbox, so the hint speaks for MCP alone.
+		if name == "sandbox" && !strings.Contains(payload.Error, "MCP verification always runs with sandbox local") {
+			t.Errorf("%v: the refusal does not say which sandbox MCP uses: %q", extra, payload.Error)
 		}
 	}
 }

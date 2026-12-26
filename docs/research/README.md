@@ -42,3 +42,4 @@ Every `docs/research/<topic>.md` file must include these headings:
 | `semantic-conflict-prediction` | `DEVMAP_EXP_SEMANTIC_CONFLICT` | `env` | `drop` | `devmap-query` | [semantic-conflict-prediction.md](semantic-conflict-prediction.md) |
 | `suspects-fusion` | `DEVMAP_EXP_SUSPECTS_FUSION` | `env` | `active` | `dc-regress` | [suspects-fusion.md](suspects-fusion.md) |
 | `impact-resolver` | `DEVMAP_EXP_IMPACT_RESOLVER` | `env` | `drop` | `devmap-resolve` | [impact-resolver.md](impact-resolver.md) |
+| `test-selection` | `DEVMAP_EXP_TEST_SELECTION` | `env` | `active` | `dc-regress` | [test-selection.md](test-selection.md) |

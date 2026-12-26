@@ -45,11 +45,33 @@ const (
 // PullRequestEvent is the subset of GitHub's `pull_request` webhook payload
 // consumed by the PR Gate GitHub App.
 type PullRequestEvent struct {
-	Action       string          `json:"action"`
-	Number       int             `json:"number"`
-	PullRequest  PullRequestBody `json:"pull_request"`
-	Repository   RepositoryBody  `json:"repository"`
-	Installation InstallationRef `json:"installation"`
+	Action       string              `json:"action"`
+	Number       int                 `json:"number"`
+	PullRequest  PullRequestBody     `json:"pull_request"`
+	Changes      *PullRequestChanges `json:"changes,omitempty"`
+	Repository   RepositoryBody      `json:"repository"`
+	Installation InstallationRef     `json:"installation"`
+}
+
+// PullRequestChanges names what an `edited` action changed. Base is present
+// only when the pull request was retargeted onto another branch.
+type PullRequestChanges struct {
+	Base *struct{} `json:"base,omitempty"`
+}
+
+// RequestsRun reports whether the event can change the gate's verdict. A
+// retarget keeps the head commit, so without a run the checks posted for the
+// old base branch would go on standing for the new one. Other edits touch only
+// the title or description.
+func (e PullRequestEvent) RequestsRun() bool {
+	switch e.Action {
+	case "opened", "synchronize", "reopened":
+		return true
+	case "edited":
+		return e.Changes != nil && e.Changes.Base != nil
+	default:
+		return false
+	}
 }
 
 // MergeGroupEvent is the subset of GitHub's `merge_group` webhook payload
@@ -77,6 +99,9 @@ type PullRequestBody struct {
 	Body   string       `json:"body,omitempty"`
 	Base   GitCommitRef `json:"base"`
 	Head   GitCommitRef `json:"head"`
+	// UpdatedAt orders the events of one pull request. Kept as text so that an
+	// odd value costs the ordering and not the event.
+	UpdatedAt string `json:"updated_at,omitempty"`
 }
 
 // GitCommitRef identifies a commit SHA, optional branch ref, and its repository.
@@ -228,6 +253,15 @@ func (c *DeliveryCache) SeenOrRecord(deliveryID string) bool {
 	c.entries[deliveryID] = now.Add(c.ttl)
 	c.order = append(c.order, deliveryID)
 	return false
+}
+
+// Seen reports whether deliveryID was recorded within the TTL window, without
+// recording it.
+func (c *DeliveryCache) Seen(deliveryID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	exp, ok := c.entries[deliveryID]
+	return ok && c.now().Before(exp)
 }
 
 // Remove deletes deliveryID from the cache so a transient failure (queue full,

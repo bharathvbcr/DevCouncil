@@ -410,11 +410,14 @@ mod tests {
             .ok()
             .and_then(|t| t.trim().parse::<u32>().ok())
             .expect("the script recorded its child pid");
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(
-            dc_proc::signal_process(pid, dc_proc::Signal::Probe).is_err(),
-            "the killed command's child {pid} is still alive"
-        );
+        // A killed child answers the probe until init reaps it, and a container's
+        // init may take a second over that. Its `sleep 31` outlives this wait.
+        let gone = || dc_proc::signal_process(pid, dc_proc::Signal::Probe).is_err();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !gone() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(gone(), "the killed command's child {pid} is still alive");
         let _ = std::fs::remove_file(&pid_file);
         let _ = std::fs::remove_file(&log);
     }

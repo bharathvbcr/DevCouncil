@@ -79,6 +79,13 @@ class AiderPlugin(PeerAdapterPlugin):
                 "--show-repo-map",
                 "--no-auto-commits",
                 "--no-check-update",
+                # Without a model and key Aider opens an onboarding prompt and hangs.
+                # --show-repo-map makes no model request, so the endpoint is never used.
+                "--model", "openai/local", "--openai-api-key", "local",
+                "--openai-api-base", "http://127.0.0.1:9/v1",
+                "--no-show-model-warnings", "--no-analytics", "--yes-always", "--no-gitignore",
+                "--chat-history-file", str(ctx.state / "aider-chat.md"),
+                "--input-history-file", str(ctx.state / "aider-input.txt"),
             ],
             cwd=ctx.root,
         )

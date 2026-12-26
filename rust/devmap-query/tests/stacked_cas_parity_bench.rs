@@ -77,7 +77,12 @@ fn make_writable(path: &Path) {
 fn git(root: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(root)
-        .args(args)
+        // Git for Windows checks a worktree out with CRLF under its default
+        // autocrlf=true, which would make every lane look edited.
+        .args(["-c", "core.autocrlf=false"])
+        // git cannot create directories under a `\\?\` verbatim path, which is
+        // what `canonicalize` gives on Windows.
+        .args(args.iter().map(|arg| arg.trim_start_matches(r"\\?\")))
         .output()
         .expect("run git");
     assert!(

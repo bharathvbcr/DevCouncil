@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="120" viewBox="0 0 720 120" role="img" aria-labelledby="t d">
+<title id="t">Mapping the change</title>
+<desc id="d">A pulse travels from the changed symbol through its callers to the tests that cover them, showing that the check is still running.</desc>
+<style>
+.sh{fill:#20262e;stroke:#525d6b;stroke-width:1.5;stroke-linejoin:round}
+.ring{fill:none;stroke:#ff4d5e;stroke-width:2.5;stroke-linejoin:round;opacity:.75;animation:ring 2.4s ease-in-out infinite}
+.r1{animation-delay:.22s}.r2{animation-delay:.44s}
+@keyframes ring{0%,70%,100%{opacity:.28}25%{opacity:1}}
+.e{fill:none;stroke:#3a424d;stroke-width:1.5}
+.p{fill:none;stroke:#ff4d5e;stroke-width:3;stroke-linecap:round;stroke-dasharray:16 200;stroke-dashoffset:17;opacity:0;animation:run 4.8s linear infinite}
+.n{fill:#20262e;stroke:#525d6b;stroke-width:1.5}
+.g{fill:#ff4d5e;stroke:#ffd0d5;stroke-width:1.5;opacity:.35;animation:lit 4.8s ease-out infinite backwards}
+.seed{fill:#ff4d5e;stroke:#ffd0d5;stroke-width:1.5;stroke-linejoin:round}
+.halo{fill:none;stroke:#ff4d5e;stroke-width:2;opacity:.4;transform-origin:176px 60px;animation:halo 4.8s ease-out infinite}
+.d1{animation-delay:.75s}.d2{animation-delay:1.5s}.d3{animation-delay:2.25s}
+.h1{animation-delay:.7s}.h2{animation-delay:1.45s}.h3{animation-delay:2.2s}.h4{animation-delay:2.95s}
+@keyframes run{0%{stroke-dashoffset:17;opacity:1}16%{stroke-dashoffset:-100;opacity:1}16.1%,100%{stroke-dashoffset:-100;opacity:0}}
+@keyframes lit{0%{opacity:0}4%{opacity:1}45%,100%{opacity:0}}
+@keyframes halo{0%{transform:scale(.7);opacity:.9}22%,100%{transform:scale(1.45);opacity:0}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}}
+</style>
+<rect x=".5" y=".5" width="719" height="119" rx="12" fill="#0f1216" stroke="#ffffff" stroke-opacity=".10"/>
+<path class="sh" d="M68 11L106.6 32L106.6 75.6L89 94.1L68 108.4L47 94.1L29.4 75.6L29.4 32Z"/><path class="ring r0" d="M68 50.4L74.5 54.2L74.5 61.8L68 65.6L61.5 61.8L61.5 54.2Z"/><path class="ring r1" d="M68 41.2L82.5 49.6L82.5 66.4L68 74.8L53.5 66.4L53.5 49.6Z"/><path class="ring r2" d="M68 32L90.6 45L90.6 71L68 84L45.4 71L45.4 45Z"/>
+<path class="e" d="M176 60C231 60 231 30 286 30"/><path class="e" d="M176 60C231 60 231 90 286 90"/><path class="e" d="M286 30C343 30 343 20 400 20"/><path class="e" d="M286 30C343 30 343 60 400 60"/><path class="e" d="M286 90C343 90 343 60 400 60"/><path class="e" d="M286 90C343 90 343 100 400 100"/><path class="e" d="M400 20C457 20 457 38 514 38"/><path class="e" d="M400 60C457 60 457 38 514 38"/><path class="e" d="M400 60C457 60 457 82 514 82"/><path class="e" d="M400 100C457 100 457 82 514 82"/><path class="e" d="M514 38C577 38 577 24 640 24"/><path class="e" d="M514 38C577 38 577 60 640 60"/><path class="e" d="M514 82C577 82 577 60 640 60"/><path class="e" d="M514 82C577 82 577 96 640 96"/><path class="p d0" pathLength="100" d="M176 60C231 60 231 30 286 30"/><path class="p d0" pathLength="100" d="M176 60C231 60 231 90 286 90"/><path class="p d1" pathLength="100" d="M286 30C343 30 343 20 400 20"/><path class="p d1" pathLength="100" d="M286 30C343 30 343 60 400 60"/><path class="p d1" pathLength="100" d="M286 90C343 90 343 60 400 60"/><path class="p d1" pathLength="100" d="M286 90C343 90 343 100 400 100"/><path class="p d2" pathLength="100" d="M400 20C457 20 457 38 514 38"/><path class="p d2" pathLength="100" d="M400 60C457 60 457 38 514 38"/><path class="p d2" pathLength="100" d="M400 60C457 60 457 82 514 82"/><path class="p d2" pathLength="100" d="M400 100C457 100 457 82 514 82"/><path class="p d3" pathLength="100" d="M514 38C577 38 577 24 640 24"/><path class="p d3" pathLength="100" d="M514 38C577 38 577 60 640 60"/><path class="p d3" pathLength="100" d="M514 82C577 82 577 60 640 60"/><path class="p d3" pathLength="100" d="M514 82C577 82 577 96 640 96"/><path class="halo" d="M176 40L193.3 50L193.3 70L176 80L158.7 70L158.7 50Z"/><path class="seed" d="M176 47L187.3 53.5L187.3 66.5L176 73L164.7 66.5L164.7 53.5Z"/><circle class="n" cx="286" cy="30" r="9"/><circle class="g h1" cx="286" cy="30" r="9"/><circle class="n" cx="286" cy="90" r="9"/><circle class="g h1" cx="286" cy="90" r="9"/><circle class="n" cx="400" cy="20" r="9"/><circle class="g h2" cx="400" cy="20" r="9"/><circle class="n" cx="400" cy="60" r="9"/><circle class="g h2" cx="400" cy="60" r="9"/><circle class="n" cx="400" cy="100" r="9"/><circle class="g h2" cx="400" cy="100" r="9"/><circle class="n" cx="514" cy="38" r="9"/><circle class="g h3" cx="514" cy="38" r="9"/><circle class="n" cx="514" cy="82" r="9"/><circle class="g h3" cx="514" cy="82" r="9"/><rect class="n" x="631" y="15" width="18" height="18" rx="4"/><rect class="g h4" x="631" y="15" width="18" height="18" rx="4"/><rect class="n" x="631" y="51" width="18" height="18" rx="4"/><rect class="g h4" x="631" y="51" width="18" height="18" rx="4"/><rect class="n" x="631" y="87" width="18" height="18" rx="4"/><rect class="g h4" x="631" y="87" width="18" height="18" rx="4"/>
+</svg>

@@ -1,6 +1,6 @@
 {
   "schema_version": 4,
-  "updated_date": "2026-12-24",
+  "updated_date": "2026-12-25",
   "tools": [
     {
       "id": "devmap",
@@ -122,29 +122,72 @@
       "tool_id": "devmap",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "SCIP caller oracle (devcouncil): 0.469 P / 1.000 R / 0.639 F1 across CLI and MCP (9 unverified cells, 0 capped)",
+      "summary": "CLI and MCP each found 260 of 288 direct callers with 0 wrong (precision 1.000, recall 0.903) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-accuracy/summary.json"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "impact_affected_test_recall",
       "status": "verified",
-      "summary": "devmap impact 43.2% micro recall (82.5% walk_incomplete); devmap blast 48.6% recall (100.0% complete:false); devmap suspects 72.5% Hit@5 (refuted vs 90.0% git blame) across 8 repos at 3 repeats",
+      "summary": "Found 51.3% of affected files (precision 17.1%) and 34 of 55 affected test files over 80 breaking changes in 8 repositories; the truth is selected by name; devmap suspects 72.5% Hit@5, refuted vs 90.0% for git blame recency",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/accuracy/20261221-multirepo/REPORT.md",
-      "manifest_ref": "benchmarks/results/accuracy/20261221-multirepo/summary.json"
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "24.64 s cold (min of 5), 5.41 s 1-file edit (min of 10) on DevCouncil (schema 47, 4,955 files); slower there than CodeGraph's 0.74 s edit (min of 2, same run). The peer cells come from another run on devcouncil_scripts (73 files), where DevMap with the previous store layout took 1.96 s cold and 405.9 ms per edit",
+      "summary": "0.61 s to 3.31 s cold, 0.04 s to 0.05 s unchanged refresh, 278 ms to 2.16 s after a one-file edit on click, zap, ripgrep and zod (min of 3 interleaved runs) (measured before store schema 48); ahead of DevMap in this run: edit: Gortex (zod)",
+      "pinned_version": "0.2.5",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
+    },
+    {
+      "tool_id": "devmap",
+      "dimension_id": "query_latency",
+      "status": "verified",
+      "summary": "CLI symbol search 34 ms to 42 ms; CLI callers 38 ms to 55 ms; warm MCP search 2.3 ms to 5.0 ms, on click, zap, ripgrep and zod (min of 3 interleaved runs) (measured before store schema 48); ahead of DevMap in this run: warm MCP search: CodeGraph (click, ripgrep, zod); Graphify (all four)",
+      "pinned_version": "0.2.5",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
+    },
+    {
+      "tool_id": "devmap",
+      "dimension_id": "store_size",
+      "status": "verified",
+      "summary": "8.2 MiB to 30.3 MiB on click, zap, ripgrep and zod (174 to 748 files) (measured before store schema 48); ahead of DevMap in this run: CodeGraph (click, zap); Graphify (all four); Serena (click, zod); Aider repo-map (all four); GitHub CodeQL (click); Sourcegraph/SCIP indexers (click, zod); codebase-memory-mcp (zod)",
+      "pinned_version": "0.2.5",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
+    },
+    {
+      "tool_id": "devmap",
+      "dimension_id": "mcp_tool_coverage",
+      "status": "verified",
+      "summary": "39 native MCP tools in the read-only catalog, 11 of them in the core set; `devmap mcp` serves the core set by default and all 39 with `--tools all` ([flag source](https://github.com/bharathvbcr/DevCouncil/blob/fd3b27d139840fd33878d870a54e24cf9e1f2368/rust/devmap-cli/src/commands/mcp.rs))",
+      "pinned_version": "fd3b27d139840fd33878d870a54e24cf9e1f2368",
+      "verified_date": "2026-12-25",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/bharathvbcr/DevCouncil/blob/fd3b27d139840fd33878d870a54e24cf9e1f2368/docs/cli-reference.md"
+    },
+    {
+      "tool_id": "devmap",
+      "dimension_id": "install_footprint",
+      "status": "verified",
+      "summary": "Single native devmap binary; 1,754 MiB cold peak RSS on DevCouncil (4,955 files, measured before store schema 48), rising with repository size: the previous store layout took 52 MiB on an 846-file fixture",
       "pinned_version": "0.2.5",
       "verified_date": "2026-12-24",
       "source_type": "reproduced_run",
@@ -153,431 +196,444 @@
     },
     {
       "tool_id": "devmap",
-      "dimension_id": "query_latency",
+      "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "65.1 ms CLI symbol search median on DevCouncil (schema 47; min 60.9, max 68.0 ms, 20 samples). The peer cells come from another run on devcouncil_scripts, where DevMap with the previous store layout took 56.8 ms",
-      "pinned_version": "0.2.5",
-      "verified_date": "2026-12-24",
+      "summary": "Two documented host seams: link the read-only devmap-query Rust crate (path dependency), or invoke the devmap CLI and consume its JSON contract",
+      "pinned_version": "v0.2.3",
+      "verified_date": "2026-12-25",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/bharathvbcr/DevCouncil/blob/v0.2.3/docs/devmap/HOST_INTEGRATION.md"
+    },
+    {
+      "tool_id": "sourcegraph-scip",
+      "dimension_id": "languages_covered",
+      "status": "verified",
+      "summary": "Sourcegraph docs list generally available SCIP indexers for Go, TypeScript/JavaScript, C/C++/CUDA, Java/Kotlin/Scala, Rust (rust-analyzer), Python, Ruby, and C#/Visual Basic",
+      "pinned_version": "8.1",
+      "verified_date": "2026-12-25",
+      "source_type": "public_doc",
+      "source_ref": "https://8.1.sourcegraph.com/code-navigation/precise-code-navigation.md"
+    },
+    {
+      "tool_id": "sourcegraph-scip",
+      "dimension_id": "symbol_reference_accuracy",
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Its indexes are the reference the other tools are scored against, so it cannot be scored by the same run"
+    },
+    {
+      "tool_id": "sourcegraph-scip",
+      "dimension_id": "impact_affected_test_recall",
+      "status": "unverified",
+      "verification_path": "accuracy_harness",
+      "blocker_reason": "An index format with no impact command"
+    },
+    {
+      "tool_id": "sourcegraph-scip",
+      "dimension_id": "index_build_incremental_time",
+      "status": "verified",
+      "summary": "15.53 s to 17.52 s cold, 1.64 s to 18.09 s after a one-file edit (full rebuild) on click, zap, ripgrep and zod (min of 3 interleaved runs); scip-python 0.6.8, scip-go 0.2.10, scip-typescript 0.6.2 and rust-analyzer 1.97.0",
+      "pinned_version": "0.6.8",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261224-parity-refresh/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261224-parity-refresh/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
-      "tool_id": "devmap",
+      "tool_id": "sourcegraph-scip",
+      "dimension_id": "query_latency",
+      "status": "unverified",
+      "verification_path": "not_applicable",
+      "blocker_reason": "An index format with no query command, so there is no query to time"
+    },
+    {
+      "tool_id": "sourcegraph-scip",
       "dimension_id": "store_size",
       "status": "verified",
-      "summary": "444 MiB SQLite store on DevCouncil (schema 47, 4,955 files); larger there than CodeGraph's 324 MiB and Graphify's 213 MiB (same run). The peer cells come from another run on devcouncil_scripts (73 files), where DevMap with the previous store layout took 18 MiB",
-      "pinned_version": "0.2.5",
-      "verified_date": "2026-12-24",
+      "summary": "4.5 MiB to 186.9 MiB on click, zap, ripgrep and zod (174 to 748 files); scip-python 0.6.8, scip-go 0.2.10, scip-typescript 0.6.2 and rust-analyzer 1.97.0",
+      "pinned_version": "0.6.8",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261224-parity-refresh/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261224-parity-refresh/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
-      "tool_id": "devmap",
+      "tool_id": "sourcegraph-scip",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "39 native MCP tools served via devmap mcp over stdio",
-      "pinned_version": "0.2.5",
-      "verified_date": "2026-12-21",
+      "summary": "Sourcegraph (Enterprise plans) ships an MCP server; the 8.1 docs describe 16 tools, including `go_to_definition` and `find_references`",
+      "pinned_version": "8.1",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "docs/STACK.md"
+      "source_ref": "https://8.1.sourcegraph.com/api/mcp.md"
     },
     {
-      "tool_id": "devmap",
+      "tool_id": "sourcegraph-scip",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Single native devmap binary; 1,754 MiB cold peak RSS on DevCouncil (schema 47, 4,955 files), rising with repository size: the previous store layout took 52 MiB on an 846-file fixture",
-      "pinned_version": "0.2.5",
-      "verified_date": "2026-12-24",
+      "summary": "Separate indexer per language (e.g. scip-typescript, scip-python, scip-java, scip-clang, rust-analyzer), plus an optional scip CLI available as a binary or built with Go",
+      "pinned_version": "v0.10.0",
+      "verified_date": "2026-12-25",
+      "source_type": "public_doc",
+      "source_ref": "https://raw.githubusercontent.com/sourcegraph/scip/v0.10.0/README.md"
+    },
+    {
+      "tool_id": "sourcegraph-scip",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "Protobuf index schema with rich Go and Rust bindings and generated TypeScript and Haskell bindings for reading or writing indexes; the README documents no in-process indexer API",
+      "pinned_version": "v0.10.0",
+      "verified_date": "2026-12-25",
+      "source_type": "public_doc",
+      "source_ref": "https://raw.githubusercontent.com/sourcegraph/scip/v0.10.0/README.md"
+    },
+    {
+      "tool_id": "github-codeql",
+      "dimension_id": "languages_covered",
+      "status": "verified",
+      "summary": "C/C++, C#, Go, Java/Kotlin, JavaScript/TypeScript, Python, Ruby, Rust, Swift (macOS only), and GitHub Actions workflows",
+      "pinned_version": "v2.27.7",
+      "verified_date": "2026-12-25",
+      "source_type": "public_doc",
+      "source_ref": "https://raw.githubusercontent.com/github/codeql/codeql-cli/v2.27.7/docs/codeql/reusables/supported-versions-compilers.rst"
+    },
+    {
+      "tool_id": "github-codeql",
+      "dimension_id": "symbol_reference_accuracy",
+      "status": "verified",
+      "summary": "CLI found 288 of 288 direct callers with 0 wrong (precision 1.000, recall 1.000) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
+      "pinned_version": "2.27.7",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261224-parity-refresh/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261224-parity-refresh/summary.json"
-    },
-    {
-      "tool_id": "devmap",
-      "dimension_id": "embeddability",
-      "status": "verified",
-      "summary": "Embeddable Rust crates (read-side store/query/analyze crates vendored by Waylode), standalone CLI binary, and stdio MCP server",
-      "pinned_version": "0.2.5",
-      "verified_date": "2026-12-21",
-      "source_type": "public_doc",
-      "source_ref": "docs/STACK.md"
-    },
-    {
-      "tool_id": "sourcegraph-scip",
-      "dimension_id": "languages_covered",
-      "status": "verified",
-      "summary": "Compiler-backed SCIP indexers for TypeScript/JavaScript, Go, Rust (rust-analyzer), Python, Java/Scala/Kotlin, C/C++, Ruby, and C#",
-      "pinned_version": "v0.10.0",
-      "verified_date": "2026-12-18",
-      "source_type": "public_doc",
-      "source_ref": "https://github.com/sourcegraph/scip/releases/tag/v0.10.0"
-    },
-    {
-      "tool_id": "sourcegraph-scip",
-      "dimension_id": "symbol_reference_accuracy",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Sourcegraph/SCIP binary on the benchmark corpora to measure symbol and reference accuracy"
-    },
-    {
-      "tool_id": "sourcegraph-scip",
-      "dimension_id": "impact_affected_test_recall",
-      "status": "unverified",
-      "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters sourcegraph-scip=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
-    },
-    {
-      "tool_id": "sourcegraph-scip",
-      "dimension_id": "index_build_incremental_time",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Sourcegraph/SCIP binary on the benchmark corpora to measure index build and incremental update time"
-    },
-    {
-      "tool_id": "sourcegraph-scip",
-      "dimension_id": "query_latency",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Sourcegraph/SCIP binary on the benchmark corpora to measure query latency"
-    },
-    {
-      "tool_id": "sourcegraph-scip",
-      "dimension_id": "store_size",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Sourcegraph/SCIP binary on the benchmark corpora to measure store size"
-    },
-    {
-      "tool_id": "sourcegraph-scip",
-      "dimension_id": "mcp_tool_coverage",
-      "status": "verified",
-      "summary": "Index format and CLI; no built-in MCP server (consumed by external tools or Sourcegraph)",
-      "pinned_version": "v0.10.0",
-      "verified_date": "2026-12-18",
-      "source_type": "public_doc",
-      "source_ref": "https://github.com/sourcegraph/scip/releases/tag/v0.10.0"
-    },
-    {
-      "tool_id": "sourcegraph-scip",
-      "dimension_id": "install_footprint",
-      "status": "verified",
-      "summary": "Per-language SCIP indexer binaries (scip-go, scip-typescript, scip-python, rust-analyzer) plus language toolchains",
-      "pinned_version": "v0.10.0",
-      "verified_date": "2026-12-18",
-      "source_type": "public_doc",
-      "source_ref": "https://github.com/sourcegraph/scip/releases/tag/v0.10.0"
-    },
-    {
-      "tool_id": "sourcegraph-scip",
-      "dimension_id": "embeddability",
-      "status": "verified",
-      "summary": "Protobuf SCIP index schema with Go/Rust/TS bindings; indexers run as standalone CLIs rather than an in-process library",
-      "pinned_version": "v0.10.0",
-      "verified_date": "2026-12-20",
-      "source_type": "public_doc",
-      "source_ref": "https://github.com/sourcegraph/scip/releases/tag/v0.10.0"
+      "source_ref": "benchmarks/results/competition/20261225-peer-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-accuracy/summary.json"
     },
     {
       "tool_id": "github-codeql",
-      "dimension_id": "languages_covered",
+      "dimension_id": "impact_affected_test_recall",
+      "status": "unverified",
+      "verification_path": "accuracy_harness",
+      "blocker_reason": "The harness has a direct-caller query for CodeQL, and no transitive impact query"
+    },
+    {
+      "tool_id": "github-codeql",
+      "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "C/C++, C#, Go, Java/Kotlin, JavaScript/TypeScript, Python, Ruby, Swift, and GitHub Actions",
+      "summary": "10.06 s to 114.89 s cold, 9.16 s to 126.28 s after a one-file edit (full rebuild) on click, zap, ripgrep and zod (min of 3 interleaved runs)",
+      "pinned_version": "2.27.7",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
+    },
+    {
+      "tool_id": "github-codeql",
+      "dimension_id": "query_latency",
+      "status": "verified",
+      "summary": "CLI symbol search 4.61 s to 26.34 s; CLI callers 4.80 s to 117.47 s, on click, zap, ripgrep and zod (min of 3 interleaved runs)",
+      "pinned_version": "2.27.7",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
+    },
+    {
+      "tool_id": "github-codeql",
+      "dimension_id": "store_size",
+      "status": "verified",
+      "summary": "6.5 MiB to 400.4 MiB on click, zap, ripgrep and zod (174 to 748 files)",
+      "pinned_version": "2.27.7",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
+    },
+    {
+      "tool_id": "github-codeql",
+      "dimension_id": "mcp_tool_coverage",
+      "status": "verified",
+      "summary": "Separate npm package, `codeql-development-mcp-server`, maintained by GitHub's CodeQL Expert Services team, wraps CodeQL CLI query, test and database commands as MCP tools; the CodeQL CLI is installed separately",
       "pinned_version": "v2.27.7",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/github/codeql-cli-binaries/releases/tag/v2.27.7"
-    },
-    {
-      "tool_id": "github-codeql",
-      "dimension_id": "symbol_reference_accuracy",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned GitHub CodeQL binary on the benchmark corpora to measure symbol and reference accuracy"
-    },
-    {
-      "tool_id": "github-codeql",
-      "dimension_id": "impact_affected_test_recall",
-      "status": "unverified",
-      "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters github-codeql=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
-    },
-    {
-      "tool_id": "github-codeql",
-      "dimension_id": "index_build_incremental_time",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned GitHub CodeQL binary on the benchmark corpora to measure index build and incremental update time"
-    },
-    {
-      "tool_id": "github-codeql",
-      "dimension_id": "query_latency",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned GitHub CodeQL binary on the benchmark corpora to measure query latency"
-    },
-    {
-      "tool_id": "github-codeql",
-      "dimension_id": "store_size",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned GitHub CodeQL binary on the benchmark corpora to measure store size"
-    },
-    {
-      "tool_id": "github-codeql",
-      "dimension_id": "mcp_tool_coverage",
-      "status": "verified",
-      "summary": "CLI and VS Code extension for database creation and QL queries; no built-in MCP server",
-      "pinned_version": "v2.27.7",
-      "verified_date": "2026-12-18",
-      "source_type": "public_doc",
-      "source_ref": "https://github.com/github/codeql-cli-binaries/releases/tag/v2.27.7"
+      "source_ref": "https://raw.githubusercontent.com/advanced-security/codeql-development-mcp-server/v2.27.7/README.md"
     },
     {
       "tool_id": "github-codeql",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Standalone CodeQL CLI bundle (JVM-based extractors and query packs) plus build toolchains for compiled languages",
+      "summary": "Compiled languages need a working build, and extraction has per-language needs (Node.js for TypeScript, Python 3 for Python, rustup and cargo for Rust, a JDK for Java, macOS for Swift)",
       "pinned_version": "v2.27.7",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/github/codeql-cli-binaries/releases/tag/v2.27.7"
+      "source_ref": "https://raw.githubusercontent.com/github/codeql/codeql-cli/v2.27.7/docs/codeql/codeql-overview/system-requirements.rst"
     },
     {
       "tool_id": "github-codeql",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Standalone CLI and VS Code extension only; no embeddable library API for third-party hosts",
-      "pinned_version": "v2.27.7",
-      "verified_date": "2026-12-20",
+      "summary": "Used through CLI commands; the CLI manual index, read at this github/docs commit, also lists `execute language-server` and `execute query-server`, and lists no library API",
+      "pinned_version": "4810584fb4e8cbac9a162cda0bdcad0b35de0dea",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/github/codeql-cli-binaries/releases/tag/v2.27.7"
+      "source_ref": "https://raw.githubusercontent.com/github/docs/4810584fb4e8cbac9a162cda0bdcad0b35de0dea/content/code-security/reference/code-scanning/codeql/codeql-cli-manual/index.md"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "30+ languages (including Go, Python, JS/TS, Java, Rust, C/C++, C#, Ruby, Swift) plus generic pattern mode",
+      "summary": "30+ languages (including Go, Python, JavaScript/TypeScript, Java, Rust, C/C++, C#, Ruby, Swift) plus a generic mode",
       "pinned_version": "v1.190.0",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/semgrep/semgrep/releases/tag/v1.190.0"
+      "source_ref": "https://raw.githubusercontent.com/semgrep/semgrep/v1.190.0/README.md"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "symbol_reference_accuracy",
       "status": "unverified",
       "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Semgrep binary on the benchmark corpora to measure symbol and reference accuracy"
+      "blocker_reason": "Semgrep CE has no caller query, so the caller benchmark has nothing to ask it"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified",
-      "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters semgrep=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "status": "verified",
+      "summary": "Found 27.7% of affected files (precision 31.8%) and 2 of 55 affected test files over 80 breaking changes in 8 repositories; the truth is selected by name. Semgrep was given a pattern on the name, it has no call graph",
+      "pinned_version": "1.190.0",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "index_build_incremental_time",
       "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Semgrep binary on the benchmark corpora to measure index build and incremental update time"
+      "verification_path": "not_applicable",
+      "blocker_reason": "Scans the source on every run and builds no index"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "query_latency",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Semgrep binary on the benchmark corpora to measure query latency"
+      "status": "verified",
+      "summary": "CLI symbol search 1.72 s to 2.16 s, on click, zap, ripgrep and zod (min of 3 interleaved runs)",
+      "pinned_version": "1.190.0",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "store_size",
       "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Semgrep binary on the benchmark corpora to measure store size"
+      "verification_path": "not_applicable",
+      "blocker_reason": "Scans the source on every run and keeps no store"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "Official Semgrep MCP server for static analysis scanning, rule checks, and AST inspection",
+      "summary": "Built-in `semgrep mcp` server; source registers 9 tools (7 on local stdio), covering scans, custom rules, supply chain, findings, rule schema, languages and AST",
       "pinned_version": "v1.190.0",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/semgrep/semgrep/releases/tag/v1.190.0"
+      "source_ref": "https://raw.githubusercontent.com/semgrep/semgrep/v1.190.0/cli/src/semgrep/mcp/server.py"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Python CLI package (pip/Homebrew) wrapping native OCaml/Rust semgrep-core binary",
+      "summary": "Python CLI (pip or Homebrew, per the [README](https://github.com/semgrep/semgrep/blob/v1.190.0/README.md)) plus native OCaml semgrep-core engine",
       "pinned_version": "v1.190.0",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/semgrep/semgrep/releases/tag/v1.190.0"
+      "source_ref": "https://raw.githubusercontent.com/semgrep/semgrep/v1.190.0/AGENTS.md"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "CLI, Python package, and official MCP server; native OCaml/Rust engine is invoked via subprocess rather than embedded as a library",
+      "summary": "Integrate by wrapping the CLI: a source comment steers external users away from the internal Python scan function, which it says was part of an unofficial Python API",
       "pinned_version": "v1.190.0",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/semgrep/semgrep/releases/tag/v1.190.0"
+      "source_ref": "https://raw.githubusercontent.com/semgrep/semgrep/v1.190.0/cli/src/semgrep/run_scan.py"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Tree-sitter tag-based repo map covering Python, JS/TS, Go, Rust, Java, C/C++, C#, Ruby, and other tree-sitter languages",
-      "pinned_version": "v0.86.0",
-      "verified_date": "2026-12-18",
+      "summary": "Repo map marked supported for 39 language ids in the docs table, including Python, JavaScript, TypeScript, Go, Rust, Java, C, C++, C#, Ruby, PHP, Kotlin, Scala and Swift",
+      "pinned_version": "v0.86.2",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/Aider-AI/aider/releases/tag/v0.86.0"
+      "source_ref": "https://github.com/Aider-AI/aider/blob/v0.86.2/aider/website/docs/languages.md"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "symbol_reference_accuracy",
       "status": "unverified",
       "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Aider repo-map binary on the benchmark corpora to measure symbol and reference accuracy"
+      "blocker_reason": "Aider's repo map has no caller query, so the caller benchmark has nothing to ask it"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "impact_affected_test_recall",
       "status": "unverified",
       "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters aider-repo-map=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "blocker_reason": "The repo map has no caller or impact query"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "index_build_incremental_time",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Aider repo-map binary on the benchmark corpora to measure index build and incremental update time"
+      "status": "verified",
+      "summary": "4.33 s to 11.08 s cold, 3.73 s to 4.17 s unchanged refresh on click, zap, ripgrep and zod (min of 3 interleaved runs)",
+      "pinned_version": "0.86.2",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "query_latency",
       "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Aider repo-map binary on the benchmark corpora to measure query latency"
+      "verification_path": "not_applicable",
+      "blocker_reason": "Renders a ranked, truncated map and answers no symbol query, so there is no query to time"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "store_size",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Aider repo-map binary on the benchmark corpora to measure store size"
+      "status": "verified",
+      "summary": "0.4 MiB to 1.4 MiB on click, zap, ripgrep and zod (174 to 748 files)",
+      "pinned_version": "0.86.2",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "Internal prompt-context builder inside Aider CLI; not exposed as a standalone MCP server",
-      "pinned_version": "v0.86.0",
-      "verified_date": "2026-12-18",
+      "summary": "Repo map is sent to the LLM as prompt context with each change request; the repo-map docs page describes no MCP server",
+      "pinned_version": "v0.86.2",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/Aider-AI/aider/releases/tag/v0.86.0"
+      "source_ref": "https://github.com/Aider-AI/aider/blob/v0.86.2/aider/website/docs/repomap.md"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Installed as part of the Python aider-chat package with tree-sitter and networkx dependencies",
-      "pinned_version": "v0.86.0",
-      "verified_date": "2026-12-18",
+      "summary": "Part of aider, a Python tool; aider's pinned requirements include networkx 3.4.2, tree-sitter and tree-sitter-language-pack 0.13.0; installed size not measured",
+      "pinned_version": "v0.86.2",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/Aider-AI/aider/releases/tag/v0.86.0"
+      "source_ref": "https://github.com/Aider-AI/aider/blob/v0.86.2/requirements.txt"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Python module (`aider.repomap`) embedded inside aider-chat; importable from Python but not packaged as a standalone library or MCP server",
-      "pinned_version": "v0.86.0",
-      "verified_date": "2026-12-20",
+      "summary": "Aider can be scripted from Python, but the docs call that API unsupported and subject to change; the repo map is the `RepoMap` class in [aider/repomap.py](https://github.com/Aider-AI/aider/blob/v0.86.2/aider/repomap.py)",
+      "pinned_version": "v0.86.2",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/Aider-AI/aider/releases/tag/v0.86.0"
+      "source_ref": "https://github.com/Aider-AI/aider/blob/v0.86.2/aider/website/docs/scripting.md"
     },
     {
       "tool_id": "serena",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Multi-language semantic code navigation backed by language servers (Python, TS/JS, Go, Rust, Java, C/C++, C#, Ruby, PHP, etc.)",
+      "summary": "Over 40 programming languages through language servers per the README, including Python, TypeScript, JavaScript, Go, Rust, Java, C/C++, C#, Ruby and PHP; optional JetBrains backend",
       "pinned_version": "v2.1.0",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/oraios/serena/releases/tag/v2.1.0"
+      "source_ref": "https://github.com/oraios/serena/blob/v2.1.0/README.md"
     },
     {
       "tool_id": "serena",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Serena binary on the benchmark corpora to measure symbol and reference accuracy"
+      "status": "verified",
+      "summary": "MCP found 269 of 287 direct callers with 0 wrong (precision 1.000, recall 0.937, 1 name unverified) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
+      "pinned_version": "2.1.0",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-accuracy/summary.json"
     },
     {
       "tool_id": "serena",
       "dimension_id": "impact_affected_test_recall",
       "status": "unverified",
       "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters serena=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "blocker_reason": "Returns direct references only, and has no transitive impact query"
     },
     {
       "tool_id": "serena",
       "dimension_id": "index_build_incremental_time",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Serena binary on the benchmark corpora to measure index build and incremental update time"
+      "status": "verified",
+      "summary": "3.91 s to 10.82 s cold, 2.01 s to 4.95 s unchanged refresh, 1.95 s to 4.48 s after a one-file edit on click, zap, ripgrep and zod (min of 3 interleaved runs)",
+      "pinned_version": "2.1.0",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "serena",
       "dimension_id": "query_latency",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Serena binary on the benchmark corpora to measure query latency"
+      "status": "verified",
+      "summary": "warm MCP search 136.8 ms to 483.0 ms, on click, zap, ripgrep and zod (min of 3 interleaved runs)",
+      "pinned_version": "2.1.0",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "serena",
       "dimension_id": "store_size",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Serena binary on the benchmark corpora to measure store size"
+      "status": "verified",
+      "summary": "4.3 MiB to 196.8 MiB on click, zap, ripgrep and zod (174 to 748 files)",
+      "pinned_version": "2.1.0",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "serena",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "MCP server exposing LSP-backed symbol lookup, reference search, and symbol-level editing tools",
+      "summary": "MCP server with tools for finding symbols and referencing symbols, and for symbol-level editing (replace body, insert before or after, rename)",
       "pinned_version": "v2.1.0",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/oraios/serena/releases/tag/v2.1.0"
+      "source_ref": "https://github.com/oraios/serena/blob/v2.1.0/README.md"
     },
     {
       "tool_id": "serena",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Python/uvx package that spawns per-language LSP servers on demand",
+      "summary": "Python package installed with uv (uv tool install -p 3.13 serena-agent); many language-server dependencies are installed on the fly, some languages need manual installs",
       "pinned_version": "v2.1.0",
-      "verified_date": "2026-12-18",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/oraios/serena/releases/tag/v2.1.0"
+      "source_ref": "https://github.com/oraios/serena/blob/v2.1.0/docs/02-usage/010_installation.md"
     },
     {
       "tool_id": "serena",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Python MCP server and CLI wrapping external per-language LSP processes; embeddable via MCP or Python agent toolkit",
+      "summary": "Embeddable in Python without MCP through the reference Agno integration (`SerenaAgnoToolkit`); other agent frameworks need a tool adapter",
       "pinned_version": "v2.1.0",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/oraios/serena/releases/tag/v2.1.0"
+      "source_ref": "https://github.com/oraios/serena/blob/v2.1.0/docs/03-special-guides/custom_agent.md"
     },
     {
       "tool_id": "codegraph",
@@ -594,82 +650,86 @@
       "tool_id": "codegraph",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "SCIP caller oracle (devcouncil CLI): 0.049 P / 0.895 R / 0.092 F1 (0 unverified cells, 0 capped; MCP 27 unverified)",
+      "summary": "CLI and MCP each found 281 of 288 direct callers with 0 wrong (precision 1.000, recall 0.976) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
       "pinned_version": "1.6.7",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-accuracy/summary.json"
     },
     {
       "tool_id": "codegraph",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified",
-      "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters codegraph=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "status": "verified",
+      "summary": "Found 54.7% of affected files (precision 8.0%) and 36 of 55 affected test files over 80 breaking changes in 8 repositories; the truth is selected by name",
+      "pinned_version": "1.6.7",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "codegraph",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "5.57 s cold, 880.3 ms 1-file edit median (6 counterbalanced rounds; slower vs DevMap 405.9 ms, exceeds A/A noise floor 87.2 ms) on devcouncil_scripts",
+      "summary": "1.97 s to 7.12 s cold, 0.42 s to 0.57 s unchanged refresh, 821 ms to 2.29 s after a one-file edit on click, zap, ripgrep and zod (min of 3 interleaved runs)",
       "pinned_version": "1.6.7",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "codegraph",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "181.6 ms CLI symbol search median (min 174.4, max 187.9 ms; 6 samples) on devcouncil_scripts",
+      "summary": "CLI symbol search 143 ms to 163 ms; CLI callers 148 ms to 163 ms; warm MCP search 1.9 ms to 2.5 ms, on click, zap, ripgrep and zod (min of 3 interleaved runs)",
       "pinned_version": "1.6.7",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "codegraph",
       "dimension_id": "store_size",
       "status": "verified",
-      "summary": "10.2 MiB (.codegraph/) on devcouncil_scripts",
+      "summary": "7.3 MiB to 43.9 MiB on click, zap, ripgrep and zod (174 to 748 files)",
       "pinned_version": "1.6.7",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "codegraph",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "MCP stdio server (`codegraph serve --mcp`) exposing `codegraph_explore` by default; 7 additional tools (`node`, `search`, `callers`, `callees`, `impact`, `files`, `status`) opt-in via `CODEGRAPH_MCP_TOOLS`",
+      "summary": "MCP stdio server (`codegraph serve --mcp`) listing 1 tool by default (`codegraph_explore`); 7 more (`node`, `search`, `callers`, `callees`, `impact`, `files`, `status`) opt-in via `CODEGRAPH_MCP_TOOLS`",
       "pinned_version": "v1.6.0",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/colbymchenry/codegraph/releases/tag/v1.6.0"
+      "source_ref": "https://github.com/colbymchenry/codegraph/blob/v1.6.0/README.md"
     },
     {
       "tool_id": "codegraph",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Standalone release archive with bundled Node runtime (`codegraph-linux-x64.tar.gz`)",
+      "summary": "Self-contained bundle with a vendored Node runtime; no Node.js or build tools required; the [linux-x64 archive](https://github.com/colbymchenry/codegraph/releases/download/v1.6.7/codegraph-linux-x64.tar.gz) is 65.2 MB (measured by HTTP HEAD); [npm install](https://github.com/colbymchenry/codegraph/blob/v1.6.7/README.md) also documented",
       "pinned_version": "v1.6.7",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/colbymchenry/codegraph/releases/tag/v1.6.7"
+      "source_ref": "https://github.com/colbymchenry/codegraph/blob/v1.6.7/install.sh"
     },
     {
       "tool_id": "codegraph",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Standalone native CLI and stdio MCP server (`codegraph serve --mcp`); no published embeddable library crate",
+      "summary": "Embeddable in-process from JS/TS: npm `@colbymchenry/codegraph` exports a typed `CodeGraph` API (needs Node 22.5+); also a CLI and stdio MCP server",
       "pinned_version": "v1.6.0",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/colbymchenry/codegraph/releases/tag/v1.6.0"
+      "source_ref": "https://github.com/colbymchenry/codegraph/blob/v1.6.0/README.md"
     },
     {
       "tool_id": "codebase-memory-mcp",
@@ -686,82 +746,86 @@
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "SCIP caller oracle (devcouncil): 27/27 cells unverified across CLI and MCP in 20261221-sixtool-accuracy",
+      "summary": "CLI and MCP each found 238 of 288 direct callers with 8 wrong (precision 0.967, recall 0.826) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
       "pinned_version": "0.13.0",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-accuracy/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified",
-      "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters codebase-memory-mcp=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "status": "verified",
+      "summary": "Found 54.7% of affected files (precision 14.0%) and 32 of 55 affected test files over 80 breaking changes in 8 repositories; the truth is selected by name",
+      "pinned_version": "0.13.0",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "9.63 s cold, 9,636.7 ms 1-file edit median (6 counterbalanced rounds, --persistence true; slower vs DevMap 405.9 ms) on devcouncil_scripts",
+      "summary": "2.20 s to 3.94 s cold, 1.43 s to 1.68 s unchanged refresh, 2.21 s to 4.45 s after a one-file edit on click, zap, ripgrep and zod (min of 3 interleaved runs)",
       "pinned_version": "0.13.0",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "4,354.0 ms CLI symbol search median (min 4,335.4, max 5,087.9 ms; 6 samples) on devcouncil_scripts",
+      "summary": "CLI symbol search 682 ms to 703 ms; CLI callers 682 ms to 706 ms; warm MCP search 12.8 ms to 13.2 ms, on click, zap, ripgrep and zod (min of 3 interleaved runs)",
       "pinned_version": "0.13.0",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "store_size",
       "status": "verified",
-      "summary": "14.0 MiB persistent store (14,730,243 bytes with --persistence true) on devcouncil_scripts",
+      "summary": "12.8 MiB to 27.7 MiB on click, zap, ripgrep and zod (174 to 748 files)",
       "pinned_version": "0.13.0",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "15 native MCP tools over stdio (search, call-path trace, architecture, impact analysis, Cypher queries, dead-code detection, and ADR management) backed by a shared local daemon",
+      "summary": "15 MCP tools over stdio (search, call-path trace, architecture, git-diff impact, index-coverage checks, Cypher-like queries, dead-code detection, ADR management, trace ingest), backed by a shared per-account daemon",
       "pinned_version": "v0.10.8",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.10.8"
+      "source_ref": "https://github.com/DeusData/codebase-memory-mcp/blob/v0.10.8/README.md"
     },
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Single native C binary with vendored tree-sitter grammars (~40 MB release archive; no language runtime); cold peak RSS unstable under 50 ms sampling",
+      "summary": "One self-contained native executable with 158 vendored tree-sitter grammars compiled in; no language runtime needed",
       "pinned_version": "v0.10.8",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.10.8"
+      "source_ref": "https://github.com/DeusData/codebase-memory-mcp/blob/v0.10.8/README.md"
     },
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Standalone native C binary with stdio MCP server and shared local daemon; no embeddable library API",
+      "summary": "Ships as one self-contained executable (CLI and stdio MCP server, shared daemon); no embeddable library API documented in the README",
       "pinned_version": "v0.10.8",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.10.8"
+      "source_ref": "https://github.com/DeusData/codebase-memory-mcp/blob/v0.10.8/README.md"
     },
     {
       "tool_id": "graphify",
@@ -778,52 +842,56 @@
       "tool_id": "graphify",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "SCIP caller oracle (devcouncil CLI): 0.550 P / 0.917 R / 0.688 F1 (16 unverified cells, 0 capped; MCP not supported)",
-      "pinned_version": "0.9.132",
-      "verified_date": "2026-12-21",
+      "summary": "CLI found 236 of 287 direct callers with 1 wrong (precision 0.996, recall 0.822, 1 name unverified); MCP found 237 of 288 direct callers with 1 wrong (precision 0.996, recall 0.823) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
+      "pinned_version": "0.9.133",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-accuracy/summary.json"
     },
     {
       "tool_id": "graphify",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified",
-      "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters graphify=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "status": "verified",
+      "summary": "Found 33.8% of affected files (precision 8.0%) and 26 of 55 affected test files over 80 breaking changes in 8 repositories; the truth is selected by name",
+      "pinned_version": "0.9.133",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "graphify",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "5.88 s cold, 2,262.0 ms 1-file edit median (6 counterbalanced rounds; slower vs DevMap 405.9 ms; restore unverified) on devcouncil_scripts",
-      "pinned_version": "0.9.132",
-      "verified_date": "2026-12-21",
+      "summary": "1.26 s to 6.08 s cold, 0.51 s to 2.70 s unchanged refresh, 1.34 s to 3.83 s after a one-file edit on click, zap, ripgrep and zod (min of 3 interleaved runs)",
+      "pinned_version": "0.9.133",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "graphify",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "552.5 ms CLI symbol explain median (min 519.5, max 564.0 ms; 6 samples) on devcouncil_scripts",
-      "pinned_version": "0.9.132",
-      "verified_date": "2026-12-21",
+      "summary": "CLI symbol search 319 ms to 525 ms; CLI callers 329 ms to 526 ms; warm MCP search 1.3 ms to 1.4 ms, on click, zap, ripgrep and zod (min of 3 interleaved runs)",
+      "pinned_version": "0.9.133",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "graphify",
       "dimension_id": "store_size",
       "status": "verified",
-      "summary": "3.3 MiB (graphify-out/graph.json) on devcouncil_scripts (smallest in 20261221-sixtool set)",
-      "pinned_version": "0.9.132",
-      "verified_date": "2026-12-21",
+      "summary": "5.3 MiB to 9.2 MiB on click, zap, ripgrep and zod (174 to 748 files)",
+      "pinned_version": "0.9.133",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "graphify",
@@ -870,62 +938,66 @@
       "tool_id": "gitnexus",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "SCIP caller oracle (devcouncil CLI): 27/27 cells unverified (cold index timed out at 180 s); restore check failed post-revert absence on devcouncil_scripts",
+      "summary": "CLI and MCP each found 209 of 288 direct callers with 1 wrong (precision 0.995, recall 0.726) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
       "pinned_version": "1.6.12",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-accuracy/summary.json"
     },
     {
       "tool_id": "gitnexus",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified",
-      "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters gitnexus=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "status": "verified",
+      "summary": "Found 39.2% of affected files (precision 7.5%) and 25 of 55 affected test files over 80 breaking changes in 8 repositories; the truth is selected by name",
+      "pinned_version": "1.6.12",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "gitnexus",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "54.18 s cold, 14,952.8 ms 1-file edit median (6 counterbalanced rounds; slower vs DevMap 405.9 ms; restore unverified) on devcouncil_scripts",
+      "summary": "12.32 s to 32.71 s cold, 3.40 s to 3.60 s unchanged refresh, 7.55 s to 13.45 s after a one-file edit on click, zap, ripgrep and zod (min of 3 interleaved runs); still returned the removed symbol after the edit was reverted, on all four",
       "pinned_version": "1.6.12",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "gitnexus",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "930.6 ms CLI context query median (min 925.2, max 982.4 ms; 6 samples) on devcouncil_scripts",
+      "summary": "CLI symbol search 466 ms to 505 ms; CLI callers 461 ms to 497 ms; warm MCP search 64.3 ms to 97.9 ms, on click, zap, ripgrep and zod (min of 3 interleaved runs)",
       "pinned_version": "1.6.12",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "gitnexus",
       "dimension_id": "store_size",
       "status": "verified",
-      "summary": "55.4 MiB (.gitnexus/ + GITNEXUS_HOME) on devcouncil_scripts",
+      "summary": "36.2 MiB to 120.7 MiB on click, zap, ripgrep and zod (174 to 748 files)",
       "pinned_version": "1.6.12",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "gitnexus",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "Built-in MCP server (`gitnexus mcp`) exposing graph query, symbol context, blast-radius impact, and Cypher query tools over stdio",
+      "summary": "Built-in MCP server (`gitnexus mcp`, stdio) with 17 tools, including `query`, `context`, `impact`, `trace`, `detect_changes`, `rename` and `cypher`; [`--http`](https://github.com/abhigyanpatwari/GitNexus/blob/v1.6.9/gitnexus/src/cli/index.ts) serves it over HTTP instead",
       "pinned_version": "1.6.9",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/abhigyanpatwari/GitNexus/releases/tag/v1.6.9"
+      "source_ref": "https://github.com/abhigyanpatwari/GitNexus/blob/v1.6.9/gitnexus/README.md"
     },
     {
       "tool_id": "gitnexus",
@@ -941,86 +1013,106 @@
       "tool_id": "gitnexus",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Standalone CLI and stdio MCP server (`gitnexus mcp`); not packaged as an embeddable in-process library",
+      "summary": "npm package exposes only a `gitnexus` CLI bin (which includes the MCP server); no `main`, `exports` or `types` entry point declared in package.json",
       "pinned_version": "1.6.9",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/abhigyanpatwari/GitNexus/releases/tag/v1.6.9"
+      "source_ref": "https://github.com/abhigyanpatwari/GitNexus/blob/v1.6.9/gitnexus/package.json"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Multi-language AST/graph indexing via resident Go daemon (Rust, Go, TypeScript/JS, Python, Swift, Java, C/C++)",
+      "summary": "Docs state 258 languages in three tiers: ~31 bespoke tree-sitter (incl. Go, TS/JS, Python, Rust, Java, C/C++, C#, Swift), ~60 regex, ~165 signature-only; count not independently reproduced",
       "pinned_version": "v0.64.14",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/zzet/gortex/releases/tag/v0.64.14"
+      "source_ref": "https://github.com/zzet/gortex/blob/v0.64.14/docs/languages.md"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Gortex v0.64.14 requires a running resident daemon; isolated per-arm GORTEX_HOME cold reindex exited non-zero in 20261221-sixtool-accuracy"
+      "status": "verified",
+      "summary": "CLI and MCP each found 240 of 288 direct callers with 5 wrong (precision 0.980, recall 0.833) on 30 functions each in click, zap, ripgrep and zod, against SCIP compiler indexes",
+      "pinned_version": "v0.64.14+9c9e5c224",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-accuracy/summary.json"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified",
-      "verification_path": "accuracy_harness",
-      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters gortex=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
+      "status": "verified",
+      "summary": "Found 29.7% of affected files (precision 25.1%) and 20 of 55 affected test files over 80 breaking changes in 8 repositories; the truth is selected by name",
+      "pinned_version": "v0.64.14+9c9e5c224",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "index_build_incremental_time",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Gortex v0.64.14 requires a running resident daemon; isolated per-arm GORTEX_HOME cold reindex exited non-zero in 20261221-sixtool-latency"
+      "status": "verified",
+      "summary": "7.44 s to 19.29 s cold, 0.12 s to 0.20 s unchanged refresh, 392 ms to 2.24 s after a one-file edit on click, zap, ripgrep and zod (min of 3 interleaved runs)",
+      "pinned_version": "v0.64.14+9c9e5c224",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "query_latency",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Gortex v0.64.14 requires a running resident daemon; isolated per-arm GORTEX_HOME cold reindex exited non-zero in 20261221-sixtool-latency"
+      "status": "verified",
+      "summary": "CLI symbol search 174 ms to 198 ms; CLI callers 99 ms to 176 ms; the first caller query on zap took 7.9 s while its language server started; warm MCP search 6.2 ms to 27.9 ms, on click, zap, ripgrep and zod (min of 3 interleaved runs)",
+      "pinned_version": "v0.64.14+9c9e5c224",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "store_size",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "Gortex v0.64.14 requires a running resident daemon; isolated per-arm GORTEX_HOME cold reindex exited non-zero in 20261221-sixtool-latency"
+      "status": "verified",
+      "summary": "50.4 MiB to 195.2 MiB on click, zap, ripgrep and zod (174 to 748 files)",
+      "pinned_version": "v0.64.14+9c9e5c224",
+      "verified_date": "2026-12-25",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "16+ native MCP tools served via the Gortex daemon (`index_repository`, `reindex_repository`, `get_symbol`, `search_symbols`, `get_callers`, `get_call_chain`, `find_usages`, `find_implementations`, etc.)",
+      "summary": "Docs state 100+ MCP tools, 18 resources and 3 prompts over stdio, daemon socket or Streamable HTTP; named clients get a compact 21-tool surface by default",
       "pinned_version": "v0.64.3",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/zzet/gortex/releases/tag/v0.64.3"
+      "source_ref": "https://github.com/zzet/gortex/blob/v0.64.3/docs/mcp.md"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Single signed native Go binary (~51 MB release archive; Homebrew/tarball/deb/rpm/Scoop) running a resident background daemon; cold peak RSS not CLI-comparable",
+      "summary": "Cosign-signed self-contained binary via Homebrew, tarball, .deb, .rpm, .apk or Scoop, run with a [background daemon](https://github.com/zzet/gortex/blob/v0.64.3/README.md); archives measured by HTTP HEAD: [linux-amd64](https://github.com/zzet/gortex/releases/download/v0.64.3/gortex_linux_amd64.tar.gz) 52.9 MB, [darwin-arm64](https://github.com/zzet/gortex/releases/download/v0.64.3/gortex_darwin_arm64.tar.gz) 50.9 MB",
       "pinned_version": "v0.64.3",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/zzet/gortex/releases/tag/v0.64.3"
+      "source_ref": "https://github.com/zzet/gortex/blob/v0.64.3/docs/installation.md"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Standalone Go binary and resident daemon exposing CLI and MCP tools; Go packages live under `internal/` and are not externally importable",
+      "summary": "Embeddable from Go: public package `github.com/zzet/gortex/pkg/gortex` exposes an `Engine` API (`New`, `Close`, options)",
       "pinned_version": "v0.64.3",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-25",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/zzet/gortex/releases/tag/v0.64.3"
+      "source_ref": "https://github.com/zzet/gortex/blob/v0.64.3/pkg/gortex/api.go"
     }
   ]
 }

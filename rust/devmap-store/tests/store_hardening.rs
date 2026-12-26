@@ -67,6 +67,7 @@ fn deletion_reconciliation_removes_live_nodes() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+                unindexed_manifests: None,
                 package_manifests: None,
                 architecture: Some(devmap_store::derive_generation_architecture(
                     0,
@@ -530,7 +531,7 @@ fn test_s2_migration_v5_to_v6_preserves_graph_and_adds_history() {
         // Reconstruct the exact v5 shape from a current database: v6 added
         // only build_history, so removing it and stamping 5 is lossless.
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_TO_V45).unwrap();
         conn.execute_batch(
             "DROP TABLE build_history;
              PRAGMA user_version = 5;",
@@ -1534,6 +1535,7 @@ fn body_signatures_survive_an_incremental_carry_forward() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+                unindexed_manifests: None,
                 package_manifests: None,
                 architecture: Some(devmap_store::derive_generation_architecture(
                     0,
@@ -1769,6 +1771,7 @@ fn s2_build_history_counts_the_whole_generation_not_the_written_slice() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+                unindexed_manifests: None,
                 package_manifests: None,
                 architecture: Some(devmap_store::derive_generation_architecture(
                     0,
@@ -2106,6 +2109,7 @@ fn the_stored_parse_failure_rule_matches_the_canonical_classifier() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+                unindexed_manifests: None,
                 package_manifests: None,
                 architecture: Some(devmap_store::derive_generation_architecture(
                     0,
@@ -2129,4 +2133,74 @@ fn the_stored_parse_failure_rule_matches_the_canonical_classifier() {
         row.parse_failed, canonical,
         "the stored rule disagreed with the canonical classifier on an incremental build"
     );
+}
+
+/// A manifest read past an ignore rule is stored with the identity of its
+/// bytes and read back as part of the discovery inventory, which is what the
+/// "is this generation still the tree" checks compare. A writer that did not
+/// run the manifest pass stores no row rather than carrying the last one: it
+/// cannot vouch for a file it never read. And the row is not a coverage gap.
+#[test]
+fn an_unindexed_manifest_row_round_trips_and_is_never_carried_forward() {
+    let a = extract_file("a.py", "def keep():\n    return 1\n");
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(std::slice::from_ref(&a));
+    let resolution = resolver.resolve_all(std::slice::from_ref(&a)).unwrap();
+    let analysis = analyze(std::slice::from_ref(&a), &resolution);
+    let manifests = devmap_extract::ProjectManifests {
+        unindexed_manifests: vec![("pk/a/package.json".to_string(), 0xfeed)],
+        ..Default::default()
+    };
+    let rows = devmap_store::unindexed_manifest_inventory(&manifests);
+    assert_eq!(rows.len(), 1);
+    let moved = devmap_extract::ProjectManifests {
+        unindexed_manifests: vec![("pk/a/package.json".to_string(), 0xbeef)],
+        ..Default::default()
+    };
+    assert_ne!(rows, devmap_store::unindexed_manifest_inventory(&moved));
+
+    let store = Store::open_in_memory().unwrap();
+    let write = |unindexed: Option<Vec<devmap_store::DiscoveryRefusal>>, affected: Vec<String>| {
+        store
+            .save_generation_with_opts(
+                std::slice::from_ref(&a),
+                &resolution,
+                &analysis,
+                GenerationWriteOpts {
+                    affected_paths: affected,
+                    unindexed_manifests: unindexed,
+                    architecture: Some(devmap_store::derive_generation_architecture(
+                        0,
+                        std::slice::from_ref(&a),
+                        &resolution,
+                        &analysis,
+                    )),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    write(Some(rows.clone()), Vec::new());
+    let stored = store.latest_discovery_inventory().unwrap();
+    assert_eq!(stored.unindexed_manifests, rows);
+    assert!(stored.refusals.is_empty() && stored.over_limit.is_empty());
+    let gaps = format!(
+        "{:?}",
+        store
+            .status_without_freshness_walk(":memory:")
+            .unwrap()
+            .coverage_gaps
+    );
+    assert!(
+        !gaps.contains("pk/a/package.json"),
+        "not a coverage gap: {gaps}"
+    );
+
+    // A differential write by a caller that read no manifests.
+    write(None, vec!["a.py".to_string()]);
+    assert!(store
+        .latest_discovery_inventory()
+        .unwrap()
+        .unindexed_manifests
+        .is_empty());
 }

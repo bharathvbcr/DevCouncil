@@ -55,6 +55,11 @@ const (
 	defaultInitialFetchDepth = 50
 	defaultMaxFetchDepth     = 2000
 	defaultMaxDeepenAttempts = 8
+
+	// trashDirName is the CacheRoot subdirectory holding evicted tenant
+	// directories until they are deleted. It is outside repos/, which
+	// RunJanitor scans for tenants.
+	trashDirName = "trash"
 )
 
 // RepoCacheConfig configures persistent per-repository warm bare git mirrors
@@ -114,6 +119,8 @@ func NewRepoCacheManager(cfg RepoCacheConfig) (*RepoCacheManager, error) {
 	if err := os.MkdirAll(reposRoot, 0o700); err != nil {
 		return nil, fmt.Errorf("create cache root: %w", err)
 	}
+	// Deletions a previous process did not finish.
+	removeAllWritable(filepath.Join(absRoot, trashDirName))
 	maxMirrors := cfg.MaxMirrors
 	if maxMirrors <= 0 {
 		maxMirrors = DefaultMaxCachedMirrors
@@ -206,16 +213,16 @@ func (m *RepoCacheManager) RunJanitor(ctx context.Context) error {
 		mirrorDir := filepath.Join(repoDir, "mirror.git")
 		info, statErr := os.Stat(mirrorDir)
 		if statErr != nil || !info.IsDir() {
+			trash := ""
 			m.mu.Lock()
-			entry, exists := m.mirrors[tenantKey]
-			pinned := exists && entry.pins > 0
-			if !pinned {
-				delete(m.mirrors, tenantKey)
+			if entry, exists := m.mirrors[tenantKey]; !exists || entry.pins == 0 {
+				if moved, err := m.trashTenantLocked(repoDir); err == nil {
+					trash = moved
+					delete(m.mirrors, tenantKey)
+				}
 			}
 			m.mu.Unlock()
-			if !pinned {
-				removeAllWritable(repoDir)
-			}
+			removeAllWritable(trash)
 			continue
 		}
 
@@ -237,8 +244,9 @@ func (m *RepoCacheManager) RunJanitor(ctx context.Context) error {
 		m.mu.Unlock()
 
 		// Prune stale worktrees under the per-mirror mutex (never holding m.mu).
-		pruneCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		// The clock starts with the lock held, as in cleanupContext.
 		entry.mu.Lock()
+		pruneCtx, cancel := context.WithTimeout(ctx, worktreeCleanupTimeout)
 		_, _ = RunHardenedGit(pruneCtx, mirrorDir, noAuthEnv, "worktree", "prune")
 		sizeBytes := dirSizeBytes(repoDir)
 		entry.mu.Unlock()
@@ -451,6 +459,15 @@ func (l *RepoLease) RepoDir() string {
 	return l.entry.repoDir
 }
 
+// FetchScratchDir returns the path reserved for History.ScratchDir. It sits
+// beside mirror.git so that eviction removes both.
+func (l *RepoLease) FetchScratchDir() string {
+	if l == nil || l.entry == nil {
+		return ""
+	}
+	return filepath.Join(l.entry.repoDir, "fetch.git")
+}
+
 // TenantKey returns the hashed tenant partition key for this lease.
 func (l *RepoLease) TenantKey() string {
 	if l == nil || l.entry == nil {
@@ -496,8 +513,20 @@ func (l *RepoLease) AddDetachedWorktree(ctx context.Context, env []string, workt
 	return err
 }
 
+// worktreeCleanupTimeout bounds one remove or prune once the mirror is locked.
+const worktreeCleanupTimeout = 10 * time.Second
+
+// cleanupContext starts the clock of a cleanup command. It is called with the
+// mirror mutex held: the mutex ignores contexts, so a deadline set before
+// waiting for another worker's fetch would already have passed, and the
+// worktree entry would be left behind.
+func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), worktreeCleanupTimeout)
+}
+
 // RemoveWorktree forcefully detaches worktreeDir from the pinned bare mirror,
-// serialized under the per-mirror mutex with hardened git flags.
+// serialized under the per-mirror mutex with hardened git flags. It runs even
+// when ctx is done; see cleanupContext.
 func (l *RepoLease) RemoveWorktree(ctx context.Context, env []string, worktreeDir string) error {
 	if l == nil || l.entry == nil || strings.TrimSpace(l.entry.mirrorDir) == "" {
 		return errors.New("repo lease is not active")
@@ -511,12 +540,15 @@ func (l *RepoLease) RemoveWorktree(ctx context.Context, env []string, worktreeDi
 	entry := l.entry
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
+	ctx, cancel := cleanupContext(ctx)
+	defer cancel()
 	_, err := RunHardenedGit(ctx, entry.mirrorDir, env, "worktree", "remove", "--force", worktreeDir)
 	return err
 }
 
 // PruneWorktrees prunes stale worktree administrative metadata from the pinned
 // bare mirror, serialized under the per-mirror mutex with hardened git flags.
+// Like RemoveWorktree, it runs even when ctx is done.
 func (l *RepoLease) PruneWorktrees(ctx context.Context, env []string) error {
 	if l == nil || l.entry == nil || strings.TrimSpace(l.entry.mirrorDir) == "" {
 		return errors.New("repo lease is not active")
@@ -527,6 +559,8 @@ func (l *RepoLease) PruneWorktrees(ctx context.Context, env []string) error {
 	entry := l.entry
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
+	ctx, cancel := cleanupContext(ctx)
+	defer cancel()
 	_, err := RunHardenedGit(ctx, entry.mirrorDir, env, "worktree", "prune")
 	return err
 }
@@ -563,11 +597,13 @@ func (m *RepoCacheManager) AcquireRepo(installationID int64, owner, repo string)
 	tenantKey := TenantKey(installationID, owner, repo)
 	repoDir := filepath.Join(m.root, "repos", tenantKey)
 	mirrorDir := filepath.Join(repoDir, "mirror.git")
-	if err := os.MkdirAll(repoDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create tenant cache dir: %w", err)
-	}
 
 	m.mu.Lock()
+	// Under m.mu, so an eviction cannot move the directory away before the pin.
+	if err := os.MkdirAll(repoDir, 0o700); err != nil {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("create tenant cache dir: %w", err)
+	}
 	entry, ok := m.mirrors[tenantKey]
 	if !ok {
 		entry = &mirrorEntry{
@@ -717,52 +753,18 @@ func (m *RepoCacheManager) SyncMirror(ctx context.Context, p SyncMirrorParams) e
 		}
 	}
 
-	hasBase := commitExists(ctx, mirrorDir, noAuthEnv, p.BaseSHA)
-	hasHead := commitExists(ctx, mirrorDir, noAuthEnv, p.HeadSHA)
-	if !hasBase || !hasHead {
-		if _, err := mirrorGit(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--depth=%d", initialDepth), "origin", p.BaseSHA, p.HeadSHA); err != nil {
-			return err
-		}
+	h := &History{
+		GitDir:            mirrorDir,
+		ScratchDir:        lease.FetchScratchDir(),
+		RemoteURL:         cloneURL,
+		FetchEnv:          fetchEnv,
+		NoAuthEnv:         noAuthEnv,
+		InitialDepth:      initialDepth,
+		MaxDepth:          maxDepth,
+		MaxDeepenAttempts: maxDeepen,
+		Maintain:          true,
 	}
-
-	shallowPath := filepath.Join(mirrorDir, "shallow")
-	fetchedDepth := initialDepth
-	deepenStep := initialDepth
-	for attempt := 0; ; attempt++ {
-		mb, mbErr := mirrorGit(noAuthEnv, "merge-base", p.BaseSHA, p.HeadSHA)
-		if mbErr == nil && gitrev.IsSHA40(mb) {
-			break
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if _, statErr := os.Stat(shallowPath); statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) {
-				if mbErr != nil {
-					return fmt.Errorf("git merge-base failed after full history fetch: %w", mbErr)
-				}
-				return fmt.Errorf("git merge-base returned invalid SHA %q", mb)
-			}
-			return fmt.Errorf("stat shallow marker: %w", statErr)
-		}
-		if attempt >= maxDeepen || fetchedDepth >= maxDepth {
-			if mbErr != nil {
-				return fmt.Errorf("git merge-base did not resolve within depth limit (%d): %w", fetchedDepth, mbErr)
-			}
-			return fmt.Errorf("git merge-base returned invalid SHA %q within depth limit (%d)", mb, fetchedDepth)
-		}
-		step := deepenStep
-		if remaining := maxDepth - fetchedDepth; step > remaining {
-			step = remaining
-		}
-		if _, err := mirrorGit(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--deepen=%d", step), "origin", p.BaseSHA, p.HeadSHA); err != nil {
-			return err
-		}
-		fetchedDepth += step
-		deepenStep *= 2
-	}
-
-	return nil
+	return h.EnsureMergeBases(ctx, RevPair{A: p.BaseSHA, B: p.HeadSHA})
 }
 
 // ExportCheckoutArchive materializes a self-contained, credential-free git
@@ -814,8 +816,20 @@ func (m *RepoCacheManager) ExportCheckoutArchive(
 		lease.Unlock()
 		return fmt.Errorf("requested commits (%s, %s) are not present in warm mirror", baseSHA, headSHA)
 	}
+	// The mirror synced for this lease may since have been evicted and rebuilt
+	// with less history, and the archive inherits its shallow boundary.
+	if _, err := VerifiedMergeBase(ctx, mirrorDir, noAuthEnv, baseSHA, headSHA); err != nil {
+		lease.Unlock()
+		return err
+	}
 
 	if _, err := RunHardenedGit(ctx, repoDir, noAuthEnv, "init", "--quiet"); err != nil {
+		lease.Unlock()
+		return err
+	}
+	// Persisted, not only passed with -c: a symlink is checked out as a plain
+	// file, and a worker's ordinary git would report each one as a type change.
+	if _, err := RunHardenedGit(ctx, repoDir, noAuthEnv, "config", "core.symlinks", "false"); err != nil {
 		lease.Unlock()
 		return err
 	}
@@ -837,15 +851,47 @@ func (m *RepoCacheManager) ExportCheckoutArchive(
 
 	// Optionally embed a restored BaseSHA DevMap snapshot if available.
 	if snapCache != nil && snapKey != nil && snapKey.Valid() {
-		dstStore := filepath.Join(repoDir, ".devcouncil")
-		if _, restoreErr := snapCache.Restore(*snapKey, dstStore); restoreErr != nil {
-			// Corrupt snapshot is evicted by Restore; omit cleanly so worker
-			// can fall back to cold build or precomputed DevMap slices.
-			_ = os.RemoveAll(dstStore)
-		}
+		embedSnapshot(snapCache, *snapKey, filepath.Join(stageDir, "snapshot"), filepath.Join(repoDir, snapshotStoreDir), DefaultMaxSnapshotBytes)
 	}
 
 	return writeTarGzDir(w, repoDir)
+}
+
+// embedSnapshot moves the snapshot for key into dstStore, or leaves it out: a
+// worker can build cold, but it cannot redeem an archive its extractor refuses,
+// so a snapshot over limit is omitted. It is restored beside the checkout first,
+// so that leaving it out never removes a file the repository tracks there.
+func embedSnapshot(cache *SnapshotCache, key SnapshotKey, restoreDir, dstStore string, limit int64) {
+	if _, err := cache.Restore(key, restoreDir); err != nil {
+		// A corrupt snapshot is evicted by Restore.
+		return
+	}
+	entries, err := os.ReadDir(restoreDir)
+	if err != nil {
+		return
+	}
+	// The extractor counts what the repository tracks there against the same
+	// limit.
+	total := dirSizeBytes(dstStore)
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			return
+		}
+		total += info.Size()
+		// A tracked file of the same name is part of the checkout.
+		if _, err := os.Lstat(filepath.Join(dstStore, entry.Name())); !errors.Is(err, fs.ErrNotExist) {
+			return
+		}
+	}
+	if total > limit || len(entries) == 0 || os.MkdirAll(dstStore, 0o700) != nil {
+		return
+	}
+	for _, entry := range entries {
+		if os.Rename(filepath.Join(restoreDir, entry.Name()), filepath.Join(dstStore, entry.Name())) != nil {
+			return
+		}
+	}
 }
 
 func commitExists(ctx context.Context, repoDir string, env []string, sha string) bool {
@@ -928,7 +974,32 @@ func writeTarGzDir(w io.Writer, rootDir string) error {
 	return gz.Close()
 }
 
-func (m *RepoCacheManager) evictMirrorsLocked() []*mirrorEntry {
+// trashTenantLocked moves a tenant directory out of repos/ to a unique trash
+// path, which the caller deletes after releasing m.mu. A later AcquireRepo of
+// the same tenant then starts from a fresh directory instead of sharing a path
+// with the deletion. A directory that is already gone returns "".
+func (m *RepoCacheManager) trashTenantLocked(repoDir string) (string, error) {
+	trashRoot := filepath.Join(m.root, trashDirName)
+	if err := os.MkdirAll(trashRoot, 0o700); err != nil {
+		return "", err
+	}
+	slot, err := os.MkdirTemp(trashRoot, "evicted-*")
+	if err != nil {
+		return "", err
+	}
+	if err := os.Rename(repoDir, filepath.Join(slot, filepath.Base(repoDir))); err != nil {
+		_ = os.Remove(slot)
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	return slot, nil
+}
+
+// evictMirrorsLocked drops unpinned mirrors until the limits hold and returns
+// their trash paths for cleanupEvictedMirrors.
+func (m *RepoCacheManager) evictMirrorsLocked() []string {
 	overCount := len(m.mirrors) > m.maxMirrors
 	overBytes := m.maxBytes > 0 && m.totalBytesLocked() > m.maxBytes
 	if !overCount && !overBytes {
@@ -948,22 +1019,27 @@ func (m *RepoCacheManager) evictMirrorsLocked() []*mirrorEntry {
 	sort.Slice(cands, func(i, j int) bool {
 		return cands[i].lastUsed.Before(cands[j].lastUsed)
 	})
-	var evicted []*mirrorEntry
+	var evicted []string
 	for _, c := range cands {
 		if len(m.mirrors) <= m.maxMirrors && (m.maxBytes <= 0 || m.totalBytesLocked() <= m.maxBytes) {
 			break
 		}
+		trash, err := m.trashTenantLocked(c.entry.repoDir)
+		if err != nil {
+			// Still on disk, so it stays tracked and counted.
+			continue
+		}
 		delete(m.mirrors, c.key)
-		evicted = append(evicted, c.entry)
+		evicted = append(evicted, trash)
 	}
 	return evicted
 }
 
-func (m *RepoCacheManager) cleanupEvictedMirrors(evicted []*mirrorEntry) {
-	for _, entry := range evicted {
-		entry.mu.Lock()
-		removeAllWritable(entry.repoDir)
-		entry.mu.Unlock()
+// cleanupEvictedMirrors deletes trash paths. It needs no lock: nothing else
+// refers to them.
+func (m *RepoCacheManager) cleanupEvictedMirrors(trash []string) {
+	for _, p := range trash {
+		removeAllWritable(p)
 	}
 }
 

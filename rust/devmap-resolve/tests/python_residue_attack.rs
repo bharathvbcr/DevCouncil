@@ -76,7 +76,6 @@ fn all_single_quotes() {
 }
 
 #[test]
-#[ignore = "pre-existing, ft-572bb69d: the extractor text-scans a comment inside a literal `__all__` as a name"]
 fn all_multiline_comments_trailing_comma() {
     assert_literal_all_keeps_the_binding(
         "__all__ = [\n    # the public surface\n    \"x\",  # first\n    'y',\n    # \"helper\" is deliberately absent\n]\nx = 1\ny = 2\n",
@@ -106,7 +105,6 @@ fn all_with_a_docstring_mentioning_a_name() {
 }
 
 #[test]
-#[ignore = "recall gap, ft-572bb69d: a docstring quoting an `__all__` assignment makes the module read as dynamic (abstains)"]
 fn all_with_a_module_docstring_that_quotes_an_all_assignment() {
     // A docstring that shows the literal form. CPython: the module-level
     // `__all__` is the real one. The extractor text-scans the docstring too.
@@ -200,7 +198,6 @@ fn all_set_through_setattr_on_module_is_dynamic() {
 }
 
 #[test]
-#[ignore = "needs extractor change (schema frozen at 97), ft-572bb69d: `__all__ += name` leaves no fact linking the name to `__all__`"]
 fn all_augmented_with_a_name_reference_is_dynamic() {
     let got = star_case(
         "_extra = [\"helper\"]\n__all__ = [\"x\"]\n__all__ += _extra\nx = 1\ndef helper():\n    return 2\n",

@@ -128,12 +128,29 @@ func parseTaskFlags(args []string, valueFlags ...string) (taskFlags, bool) {
 	return out, true
 }
 
+// refusedRootError marks a project root that was refused, as opposed to a store
+// that could not be opened under a good one.
+type refusedRootError struct{ err error }
+
+func (e refusedRootError) Error() string { return e.err.Error() }
+func (e refusedRootError) Unwrap() error { return e.err }
+
+// taskClientExit is the exit code for a taskClient error: 2 for a refused
+// root, as every command that resolves one answers, and 1 for the store.
+func taskClientExit(err error) int {
+	var refused refusedRootError
+	if errors.As(err, &refused) {
+		return 2
+	}
+	return 1
+}
+
 // taskClient opens the store the task commands act on. create may bring the
 // store into existence; the others require it.
 func taskClient(root string, create bool) (*store.Client, string, error) {
 	root, err := resolveRoot(root)
 	if err != nil {
-		return nil, "", err
+		return nil, "", refusedRootError{err}
 	}
 	loc, err := gatescfg.ResolveWorkbenchDB(root)
 	if err != nil {
@@ -205,7 +222,7 @@ func runTaskCreate(args []string) int {
 	client, _, err := taskClient(f.root, true)
 	if err != nil {
 		console.Errorf("task create: %v\n", err)
-		return 1
+		return taskClientExit(err)
 	}
 	defer client.Close()
 	ctx := console.Context()
@@ -273,7 +290,7 @@ func runTaskStatus(args []string) int {
 	client, _, err := taskClient(f.root, false)
 	if err != nil {
 		console.Errorf("task status: %v\n", err)
-		return 1
+		return taskClientExit(err)
 	}
 	defer client.Close()
 	moved, err := client.MoveTaskStatus(console.Context(), f.rest[0], "", to)
@@ -313,7 +330,7 @@ func runTaskShow(args []string) int {
 	client, _, err := taskClient(f.root, false)
 	if err != nil {
 		console.Errorf("task show: %v\n", err)
-		return 1
+		return taskClientExit(err)
 	}
 	defer client.Close()
 	ctx := console.Context()

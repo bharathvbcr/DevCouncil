@@ -114,7 +114,9 @@ func ExtractRangeDiff(ctx context.Context, root, baseRev, headRev string) (devco
 
 // ParseUnifiedDiff parses a unified diff string (e.g. from devcouncil.DiffResult.UnifiedDiff)
 // into per-file DiffHunk items, skipping secret paths and recording exact post-image
-// line ranges and changed-line counts.
+// line ranges and changed-line counts. A hunk's body is the number of lines its
+// header announces: an added or deleted line can itself read like a header, such
+// as a deleted SQL comment ("--- drop") or an added "+++ b/x".
 func ParseUnifiedDiff(unified string) []DiffHunk {
 	if strings.TrimSpace(unified) == "" {
 		return nil
@@ -129,6 +131,8 @@ func ParseUnifiedDiff(unified string) []DiffHunk {
 		inHunk      bool
 		cur         DiffHunk
 		bodyLines   []string
+		// Pre- and post-image lines the current hunk still owes.
+		oldLeft, newLeft int
 	)
 
 	flush := func() {
@@ -145,6 +149,37 @@ func ParseUnifiedDiff(unified string) []DiffHunk {
 	}
 
 	for _, line := range lines {
+		if oldLeft > 0 || newLeft > 0 {
+			body := true
+			switch {
+			case strings.HasPrefix(line, "+"):
+				cur.Additions++
+				newLeft--
+			case strings.HasPrefix(line, "-"):
+				cur.Deletions++
+				oldLeft--
+			case line == "" || line[0] == ' ':
+				// Some tools strip the space of an empty context line.
+				oldLeft--
+				newLeft--
+			case line[0] == '\\':
+				// "\ No newline at end of file" belongs to the line before it.
+			default:
+				// The hunk was cut short, or its counts are wrong.
+				body = false
+			}
+			if body {
+				// A hunk that is not kept is still counted through, so its text
+				// cannot name the file of the next one.
+				bodyLines = append(bodyLines, line)
+				continue
+			}
+			oldLeft, newLeft = 0, 0
+		}
+		if inHunk && strings.HasPrefix(line, "\\") {
+			bodyLines = append(bodyLines, line)
+			continue
+		}
 		if strings.HasPrefix(line, "diff --git ") {
 			flush()
 			currentFile = parseDiffGitPath(line)
@@ -160,11 +195,12 @@ func ParseUnifiedDiff(unified string) []DiffHunk {
 		}
 		if strings.HasPrefix(line, "@@ ") {
 			flush()
-			if currentFile == "" || policy.SecretPathSpelling(currentFile) {
-				continue
-			}
 			oldStart, oldCount, newStart, newCount, ok := parseHunkHeader(line)
 			if !ok {
+				continue
+			}
+			oldLeft, newLeft = oldCount, newCount
+			if currentFile == "" || policy.SecretPathSpelling(currentFile) {
 				continue
 			}
 			inHunk = true
@@ -177,15 +213,6 @@ func ParseUnifiedDiff(unified string) []DiffHunk {
 				NewCount: newCount,
 			}
 			bodyLines = nil
-			continue
-		}
-		if inHunk {
-			if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
-				cur.Additions++
-			} else if strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---") {
-				cur.Deletions++
-			}
-			bodyLines = append(bodyLines, line)
 		}
 	}
 	flush()

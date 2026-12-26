@@ -136,7 +136,7 @@ func QualifyDiffCheck(dc *devmap.DiffCheck, dcErr error, headSHA, mode string) (
 		if f.Line != nil && *f.Line > 0 {
 			line = *f.Line
 		}
-		findings = append(findings, FindingItem{
+		item := FindingItem{
 			ID:         fmt.Sprintf("devmap-diff-check-%03d", i+1),
 			GapType:    gapType,
 			Severity:   severity,
@@ -145,7 +145,16 @@ func QualifyDiffCheck(dc *devmap.DiffCheck, dcErr error, headSHA, mode string) (
 			Path:       redactSecretPath(f.Path),
 			Line:       line,
 			Message:    FixedGapMessage(gapType),
-		})
+		}
+		name := f.QualifiedName
+		if name == "" {
+			name = f.Symbol
+		}
+		if name == "" && f.Route != "" {
+			name = f.Verb + " " + f.Route
+		}
+		item.identify(f.Path, name)
+		findings = append(findings, item)
 	}
 	sort.Slice(findings, func(i, j int) bool {
 		if findings[i].Path != findings[j].Path {

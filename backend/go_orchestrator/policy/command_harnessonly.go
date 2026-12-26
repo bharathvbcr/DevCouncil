@@ -510,7 +510,8 @@ func hostReviewWrite(args []shellWord) string {
 		"in an agent's shell. `devcouncil review record` writes the independent review an llm_review " +
 		"acceptance criterion is discharged by; it is run by the harness that ran the reviewers, or by " +
 		"a person, never by the agent whose work was reviewed — an agent that could record its own " +
-		"review could discharge the criterion by asserting it. Finish the change and ask for the review."
+		"review could discharge the criterion by asserting it. `devcouncil review waive-stub` signs off a " +
+		"declared stub, and only a person may. Finish the change and ask for the review or the waiver."
 }
 
 func storeReviewWrite(args []shellWord) string {

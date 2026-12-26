@@ -314,3 +314,109 @@ export class Runner {
         );
     }
 }
+
+const MODEL: &str = r#"
+export interface LaidOutNode { id: string; x: number; y: number; radius: number; }
+export interface Other { id: string; }
+export interface LayoutModel { nodes: LaidOutNode[]; tags: string[]; }
+export interface CommunityGroup { members: readonly LaidOutNode[]; }
+"#;
+
+#[test]
+fn a_collection_field_of_a_typed_name_types_its_elements_across_files() {
+    let result = resolve(&[
+        ("types.ts", MODEL),
+        (
+            "nav.ts",
+            r#"
+import type { LayoutModel, CommunityGroup } from "./types";
+export function visible(model: LayoutModel) { return model.nodes.filter(node => node.id.length > 0); }
+export function sorted(g: CommunityGroup) { return [...g.members].sort((a, b) => b.radius - a.radius); }
+export function loop(model: LayoutModel) { let t = 0; for (const n of model.nodes) { t += n.x; } return t; }
+export function first(model: LayoutModel) { const n = model.nodes[0]; return n.y; }
+export function local() { const model: LayoutModel = load(); for (const n of model.nodes) { use(n.x); } }
+"#,
+        ),
+    ]);
+    for (from, field) in [
+        ("visible", "id"),
+        ("sorted", "radius"),
+        ("loop", "x"),
+        ("first", "y"),
+        ("local", "x"),
+    ] {
+        let targets = receiver_type_targets(&result, &format!("nav.ts::{from}"));
+        assert!(
+            targets.contains(&format!("types.ts::LaidOutNode.{field}")),
+            "{from}: {targets:?}"
+        );
+    }
+}
+
+#[test]
+fn a_collection_field_of_a_shadowed_or_untyped_name_types_nothing() {
+    let result = resolve(&[
+        ("types.ts", MODEL),
+        (
+            "bad.ts",
+            r#"
+import type { LayoutModel } from "./types";
+export function loops(model: LayoutModel, xs: any[]) { for (const model of xs) { for (const n of model.nodes) { use(n.x); } } }
+export function inner(model: LayoutModel) { { const model = other(); for (const n of model.nodes) { use(n.x); } } }
+export function callback(model: LayoutModel, xs: any[]) { xs.forEach(model => { model.nodes.forEach(n => n.x); }); }
+export function destructured(model: LayoutModel, xs: any) { const { model: m } = xs; { const { model } = xs; for (const n of model.nodes) { use(n.x); } } }
+export function strings(model: LayoutModel) { for (const n of model.tags) { use(n.x); } }
+export function mapped(model: LayoutModel) { for (const n of model.nodes.map(wrap)) { use(n.x); } }
+export function deeper(model: any) { for (const n of model.layout.nodes) { use(n.x); } }
+"#,
+        ),
+    ]);
+    for from in [
+        "loops",
+        "inner",
+        "callback",
+        "destructured",
+        "strings",
+        "mapped",
+        "deeper",
+    ] {
+        let targets = receiver_type_targets(&result, &format!("bad.ts::{from}"));
+        assert!(
+            !targets
+                .iter()
+                .any(|target| target.contains("LaidOutNode.x")),
+            "{from}: {targets:?}"
+        );
+    }
+}
+
+/// A module constant is a symbol of its file. Reading it out of a collection
+/// field must not make the names that use it look like a local's.
+#[test]
+fn a_module_constant_read_out_of_a_field_keeps_the_references_to_it() {
+    let result = resolve(&[
+        ("types.ts", MODEL),
+        (
+            "main.ts",
+            r#"
+import type { LayoutModel } from "./types";
+const model: LayoutModel = build();
+const bad = [];
+const entry = process.argv[1];
+const first = model.nodes[0];
+if (entry !== undefined && check(first)) { run(entry); }
+"#,
+        ),
+    ]);
+    for name in ["entry", "first"] {
+        let target = format!("main.ts::{name}");
+        assert!(
+            result
+                .edges
+                .iter()
+                .any(|edge| edge.edge_kind == EdgeKind::References && edge.target_symbol == target),
+            "{name}: {:#?}",
+            result.edges
+        );
+    }
+}

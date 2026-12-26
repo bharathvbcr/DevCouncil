@@ -289,3 +289,25 @@ mod local {
     let dead = dead_names(&analyze_rust(&[("src/lib.rs", src)]));
     assert!(dead.iter().any(|d| d.ends_with("Display")), "{dead:?}");
 }
+
+/// A test-only `mod` makes test files of the modules its file declares, and a
+/// file that production code mounts too stays production code.
+#[test]
+fn a_test_only_mount_reaches_nested_modules_and_yields_to_a_plain_one() {
+    let lib = "#[cfg(test)]\nmod suite;\npub mod kept;\n";
+    let suite = "mod helpers;\n";
+    let helper = "fn unused_helper() -> u32 { 1 }\n";
+    let report = analyze_rust(&[
+        ("src/lib.rs", lib),
+        ("src/main.rs", "#[cfg(test)]\nmod kept;\nfn main() {}\n"),
+        ("src/suite/mod.rs", suite),
+        ("src/suite/helpers.rs", helper),
+        ("src/kept.rs", "fn unused_in_production() -> u32 { 1 }\n"),
+    ]);
+    let dead = dead_names(&report);
+    assert_eq!(
+        dead,
+        ["src/kept.rs::unused_in_production"],
+        "only the file every mount of which is test-only is a test file"
+    );
+}

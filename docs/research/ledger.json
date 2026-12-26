@@ -94,6 +94,16 @@
       "aliases": [
         "DEVMAP_EXP_IMPACT_MAX_DEPTH"
       ]
+    },
+    {
+      "study_id": "test-selection",
+      "repository": "DevCouncil",
+      "flag_name": "DEVMAP_EXP_TEST_SELECTION",
+      "flag_kind": "env",
+      "status": "active",
+      "hypothesis_summary": "The test files devmap blast selects for a change include a failing one for at least 95% of injected faults while selecting at most half of the suite, on nine external repositories in five languages, and no import-closure, name-reachability or filename baseline does at least as well on both.",
+      "owning_loop": "dc-regress",
+      "study_path": "docs/research/test-selection.md"
     }
   ]
 }

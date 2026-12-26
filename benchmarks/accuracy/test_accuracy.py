@@ -303,7 +303,7 @@ class AccuracyMetricsTest(unittest.TestCase):
             )
             out_dir = root / "out"
 
-            impact_walls = iter([0.10, 0.20, 0.40, 0.11, 0.21, 0.41])
+            impact_walls = iter([0.10, 0.20, 0.40, 0.12, 0.22, 0.42, 0.11, 0.21, 0.41])
             blast_at_walls = iter([0.05, 0.15, 0.25])
             blast_walls = iter([0.08, 0.18, 0.38])
             rg_walls = iter([0.01, 0.02, 0.04])
@@ -675,8 +675,8 @@ class AccuracyMetricsTest(unittest.TestCase):
                 "  echo 'offline env missing' >&2; exit 2\n"
                 "fi\n"
                 "if [ \"$1\" = \"init\" ]; then exit 0; fi\n"
-                "if [ \"$1\" = \"callers\" ]; then\n"
-                "  echo '{\"callers\": [{\"file_path\": \"caller.rs\"}, {\"file_path\": \"lib.rs\"}]}'\n"
+                "if [ \"$1\" = \"impact\" ]; then\n"
+                "  echo '{\"affected\": [{\"filePath\": \"caller.rs\"}, {\"filePath\": \"lib.rs\"}]}'\n"
                 "  exit 0\n"
                 "fi\n"
                 "exit 1\n"
@@ -705,13 +705,13 @@ class AccuracyMetricsTest(unittest.TestCase):
                 "        p.mkdir(parents=True, exist_ok=True)\n"
                 "        (p / f'{proj}.json').write_text(json.dumps({'indexed': True}))\n"
                 "    sys.exit(0)\n"
-                "if len(args) >= 2 and args[0] == 'cli' and args[1] == 'trace_call_path':\n"
+                "if len(args) >= 2 and args[0] == 'cli' and args[1] == 'trace_path':\n"
                 "    proj = args[args.index('--project') + 1]\n"
                 "    idx_file = pathlib.Path(cache_dir) / f'{proj}.json'\n"
                 "    if not idx_file.is_file():\n"
                 "        print('project not indexed (persistence was false)', file=sys.stderr)\n"
                 "        sys.exit(3)\n"
-                "    print(json.dumps({'results': [{'file': 'caller.rs'}]}))\n"
+                "    print(json.dumps({'callers': {'cols': ['name', 'hop'], 'groups': [{'file': 'caller.rs', 'rows': [['c', 1]]}]}}))\n"
                 "    sys.exit(0)\n"
                 "sys.exit(1)\n"
             )
@@ -1053,12 +1053,12 @@ class AccuracyMetricsTest(unittest.TestCase):
                 "        cache.mkdir(parents=True, exist_ok=True)\n"
                 "        (cache / f'{proj}.idx').write_text('ok')\n"
                 "    sys.exit(0)\n"
-                "if args[:2] == ['cli', 'trace_call_path']:\n"
+                "if args[:2] == ['cli', 'trace_path']:\n"
                 "    proj = args[args.index('--project') + 1]\n"
                 "    if not (cache / f'{proj}.idx').is_file():\n"
                 "        print('missing index', file=sys.stderr)\n"
                 "        sys.exit(2)\n"
-                "    print(json.dumps({'results': [{'file': 'caller.py'}]}))\n"
+                "    print(json.dumps({'callers': {'cols': ['name', 'hop'], 'groups': [{'file': 'caller.py', 'rows': [['c', 1]]}]}}))\n"
                 "    sys.exit(0)\n"
                 "sys.exit(1)\n"
             )
@@ -1101,14 +1101,14 @@ class AccuracyMetricsTest(unittest.TestCase):
             self.assertFalse(aider_res["ok"])
             self.assertIs(aider_res.get("supported"), False)
 
-            # 2. Semgrep passes --lang and rejects missing --lang.
+            # 2. Semgrep scans with a rule scoped to one language.
             fake_semgrep = root / "fake-semgrep"
             fake_semgrep.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, sys\n"
                 "args = sys.argv[1:]\n"
-                "if '--lang' not in args:\n"
-                "    print('missing --lang', file=sys.stderr)\n"
+                "rule = json.load(open(args[args.index('--config') + 1]))['rules'][0]\n"
+                "if rule['languages'] != ['python']:\n"
                 "    sys.exit(2)\n"
                 "print(json.dumps({'results': [{'path': 'caller.py'}], 'errors': []}))\n"
             )
@@ -1491,6 +1491,129 @@ class AccuracyMetricsTest(unittest.TestCase):
             self.assertFalse(ok_null)
             self.assertTrue(any("micro_recall" in e for e in errs_null), errs_null)
 
+    def _ask_fake_peer(self, name: str, script: str, files: dict[str, str], def_file: str) -> dict:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp) / "wt"
+            for path, body in files.items():
+                (wt / path).parent.mkdir(parents=True, exist_ok=True)
+                (wt / path).write_text(body)
+            ra.run_cmd(["git", "init", "-q"], cwd=wt)
+            ra.run_cmd(["git", "add", "-A"], cwd=wt)
+            binary = Path(tmp) / "peer"
+            binary.write_text("#!/usr/bin/env python3\nimport json, sys\na = sys.argv[1:]\n" + script)
+            binary.chmod(0o755)
+            return ra.run_peer_blast_adapter(
+                ra.PEER_ADAPTER_REGISTRY[name], binary, wt, Path(tmp) / "st", "proj", "f", def_file)
+
+    def test_ambiguous_peer_is_asked_about_every_definition_in_the_file(self) -> None:
+        files = {"a.py": "", "b.py": "", "x.py": "", "y.py": ""}
+        ids = {"A.f": "x.py", "B.f": "y.py", "other": "b.py"}
+        cases = {
+            "gortex": f"""
+ids = {{"r/a.py::" + k: v for k, v in {ids!r}.items()}}
+if a[1] == "dependents":
+    print(json.dumps({{"nodes": [], "edges": [{{"from": ids[a[2]] + "::c"}}]}}))
+else:
+    print(json.dumps({{"results": [
+        {{"file_path": "r/" + ("b.py" if i.endswith("other") else "a.py"), "id": i, "repo_prefix": "r",
+          "name": "f", "kind": "method"}} for i in ids]}}))
+""",
+            "gitnexus": f"""
+ids = {{"Method:a.py:" + k: v for k, v in {ids!r}.items()}}
+if "--uid" in a:
+    print(json.dumps({{"byDepth": {{"1": [{{"filePath": ids[a[a.index("--uid") + 1]]}}]}}}}))
+else:
+    print(json.dumps({{"status": "ambiguous", "candidates": [
+        {{"filePath": "b.py" if i.endswith("other") else "a.py", "uid": i}} for i in ids]}}))
+""",
+            "codebase-memory-mcp": f"""
+ids = {ids!r}
+name = a[a.index("--function-name") + 1]
+if name in ids:
+    print(json.dumps({{"callers": {{"cols": ["name"], "groups": [{{"file": ids[name], "rows": [["c"]]}}]}}}}))
+else:
+    print(json.dumps({{"status": "ambiguous", "suggestions": [
+        {{"file_path": "b.py" if i == "other" else "a.py", "qualified_name": i}} for i in ids]}}))
+""",
+            "graphify": f"""
+ids = {ids!r}
+if a[1] in ids:
+    print("Affected nodes for f\\nRelations: calls\\nDepth: 3\\n- .c() [calls] " + ids[a[1]] + ":L3,L9")
+else:
+    print("Ambiguous: 'f' matches 3 nodes in different files.\\n" + "\\n".join(
+        ("  b.py" if i == "other" else "  a.py") + "\\n    id: " + i for i in ids), file=sys.stderr)
+    sys.exit(3)
+""",
+        }
+        for name, script in cases.items():
+            with self.subTest(name):
+                res = self._ask_fake_peer(name, script, files, "a.py")
+                self.assertTrue(res["ok"], res["error"])
+                self.assertEqual(res["files"], ["x.py", "y.py"])
+                self.assertEqual(res["questions"], 3)
+
+    def test_peer_without_the_name_in_that_file_is_asked_for_the_bare_name(self) -> None:
+        script = """
+if "--file" in a:
+    print(json.dumps({"error": "not found"}))
+    sys.exit(1)
+print(json.dumps({"byDepth": {"1": [{"filePath": "x.c"}]}}))
+"""
+        res = self._ask_fake_peer("gitnexus", script, {"a.h": "", "x.c": ""}, "a.h")
+        self.assertEqual((res["ok"], res["files"]), (True, ["x.c"]))
+
+    def test_a_long_answer_survives_a_peer_that_exits_before_a_pipe_drains(self) -> None:
+        # What node does on process.exit(): whatever a pipe has not taken is lost.
+        script = "import os\nos.set_blocking(1, False)\nos.write(1, b'x' * 300000)\nos._exit(0)\n"
+        proc = ra.run_cmd([sys.executable, "-c", script])
+        self.assertEqual(len(proc.stdout), 300000)
+
+    def test_impact_questions_are_not_limited_to_calls(self) -> None:
+        wt, st = Path("/tmp/wt"), Path("/tmp/st")
+
+        def argv(peer: str, symbol: str = "f") -> list[str]:
+            cmd = ra.PEER_ADAPTER_REGISTRY[peer].query_cmd(Path("/bin/peer"), wt, st, "proj", symbol, "a.py")
+            assert cmd is not None
+            return cmd
+
+        self.assertNotIn("--relation", argv("graphify"))
+        self.assertIn("USAGE", argv("codebase-memory-mcp")[argv("codebase-memory-mcp").index("--edge-types") + 1])
+        self.assertIn("dependents", argv("gortex", "r/a.py::A.f"))
+
+    def test_cbm_file_node_is_that_file(self) -> None:
+        script = """
+print(json.dumps({"callers": {"cols": ["name"], "groups": [{"qn_prefix": "proj.app.main.py", "rows": [["__file__"]]}]}}))
+"""
+        res = self._ask_fake_peer("codebase-memory-mcp", script, {"a.py": "", "app/main.py": ""}, "a.py")
+        self.assertEqual((res["ok"], res["files"]), (True, ["app/main.py"]))
+
+    def test_devmap_is_also_asked_without_its_default_answer_limit(self) -> None:
+        from unittest import mock
+
+        answer = mock.Mock(returncode=0, stdout='{"resolution": "Available", "items": []}')
+        with mock.patch.object(ra, "run_cmd", return_value=answer) as run:
+            ra.run_devmap_impact(Path("devmap"), Path("db"), Path("wt"), "f", "a.py", budget=ra.IMPACT_BUDGET_ALL)
+            ra.run_devmap_impact(Path("devmap"), Path("db"), Path("wt"), "f", "a.py")
+        self.assertIn("--budget", run.call_args_list[0].args[0])
+        self.assertNotIn("--budget", run.call_args_list[1].args[0])
+
+    def test_cbm_module_is_not_confused_with_a_data_file_of_the_same_name(self) -> None:
+        script = """
+print(json.dumps({"callers": {"cols": ["name"], "groups": [{"qn_prefix": "proj.app", "rows": [["main"]]}]}}))
+"""
+        res = self._ask_fake_peer("codebase-memory-mcp", script, {"a.py": "", "app/main.py": "", "app/main.ini": ""}, "a.py")
+        self.assertEqual((res["ok"], res["files"]), (True, ["app/main.py"]))
+
+    def test_cbm_c_function_is_in_the_file_with_its_body(self) -> None:
+        script = """
+print(json.dumps({"callers": {"cols": ["name"], "groups": [{"qn_prefix": "proj.lib.io", "rows": [["g"]]}]}}))
+"""
+        files = {"lib/a.c": "", "lib/io.h": "int g(int x);\n", "lib/io.c": "int g(int x)\n{ return f(x); }\n"}
+        res = self._ask_fake_peer("codebase-memory-mcp", script, files, "lib/a.c")
+        self.assertEqual((res["ok"], res["files"]), (True, ["lib/io.c"]))
+
     def test_local_peer_adapters_use_transitive_impact_commands(self) -> None:
         wt = Path("/tmp/wt")
         st = Path("/tmp/st")
@@ -1507,7 +1630,7 @@ class AccuracyMetricsTest(unittest.TestCase):
         cbm_cmd = cbm.query_cmd(Path("/usr/bin/codebase-memory-mcp"), wt, st, "proj", "target", "src/lib.py")
         self.assertIsNotNone(cbm_cmd)
         assert cbm_cmd is not None
-        self.assertIn("trace_call_path", cbm_cmd)
+        self.assertIn("trace_path", cbm_cmd)
         self.assertIn("--depth", cbm_cmd)
         self.assertEqual(cbm_cmd[cbm_cmd.index("--depth") + 1], "3")
 
@@ -1515,7 +1638,7 @@ class AccuracyMetricsTest(unittest.TestCase):
         cg_cmd = cg.query_cmd(Path("/usr/bin/codegraph"), wt, st, "proj", "target", "src/lib.py")
         self.assertIsNotNone(cg_cmd)
         assert cg_cmd is not None
-        self.assertIn("callers", cg_cmd)
+        self.assertIn("impact", cg_cmd)
         self.assertIn("--json", cg_cmd)
 
     def test_extract_peer_caller_files_handles_graphify_text_and_cbm_json(self) -> None:
@@ -1657,6 +1780,11 @@ class AccuracyMetricsTest(unittest.TestCase):
         self.assertIn("not run", lsp_line)
         self.assertNotIn("%", lsp_line)
         self.assertNotIn("(0%)", report)
+
+        latest = run.with_name("20261225-peer-impact")
+        report = ra.render_report(json.loads((latest / "summary.json").read_text()))
+        self.assertEqual(report.strip(), (latest / "REPORT.md").read_text().strip())
+        self.assertIn("favours `rg`", report)
 
         # A run that did query a server and found nothing still shows its zeros.
         summary["blast_radius"]["overall"]["lsp"]["lsp_skipped_count"] = 0

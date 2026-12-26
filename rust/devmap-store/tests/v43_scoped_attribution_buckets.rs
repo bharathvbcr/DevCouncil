@@ -1,9 +1,9 @@
-//! Integration tests for schema v43 `generation_scoped_attribution_buckets`:
+//! Integration tests for the scoped attribution buckets of schema v43:
 //! - Schema version and v30 read-only reader floor compatibility
-//! - Explained classes never enter `generation_scoped_attribution_buckets`
+//! - Explained classes never enter the stored buckets
 //! - Bounded top-`SUMMARY_UNATTRIBUTED_SITES_PER_KEY` sample sites + exact `overflow_count`
 //! - Package-scoped (`package`) vs unpackaged (`lang`) bucketing + `file` bucketing
-//! - Generation pruning deletes `generation_scoped_attribution_buckets` rows
+//! - Generation pruning deletes a generation's buckets
 //! - Incremental generation updates and `DeltaStore` scoped bucket round-trip / cascade
 
 use devmap_analyze::analyze;
@@ -14,7 +14,6 @@ use devmap_store::{
     ScopedBucketKey, Store, CURRENT_SCHEMA_VERSION, GENERATION_RETENTION,
     MIN_READER_SCHEMA_VERSION, SCHEMA_READER_FLOORS, SUMMARY_UNATTRIBUTED_SITES_PER_KEY,
 };
-use rusqlite::Connection;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -62,9 +61,9 @@ fn manifest(package_id: &str, root_dir: &str, declared_deps: &[&str]) -> Package
 
 #[test]
 fn schema_version_and_reader_floor_stay_v30_compatible() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 47);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 48);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
-    assert_eq!(SCHEMA_READER_FLOORS.last(), Some(&(47, 30)));
+    assert_eq!(SCHEMA_READER_FLOORS.last(), Some(&(48, 30)));
 
     let dir = tmp_dir("compat");
     let db = dir.join("devmap.sqlite");
@@ -220,23 +219,16 @@ fn pruning_deletes_old_generation_scoped_attribution_buckets() {
     let pruned = gens[0];
     let latest = *gens.last().unwrap();
 
-    let conn = Connection::open(&db).unwrap();
-    let pruned_rows: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM generation_scoped_attribution_buckets WHERE generation_id = ?1",
-            [pruned],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let latest_rows: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM generation_scoped_attribution_buckets WHERE generation_id = ?1",
-            [latest],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(pruned_rows, 0, "pruned generation buckets must be deleted");
-    assert!(latest_rows > 0, "latest generation buckets must remain");
+    // Reopened, so neither answer comes from what the writer kept in memory.
+    let store = Store::open(&db).unwrap();
+    assert!(
+        store.scoped_attribution_index(pruned).unwrap().is_none(),
+        "pruned generation buckets must be deleted"
+    );
+    assert!(
+        store.scoped_attribution_index(latest).unwrap().is_some(),
+        "latest generation buckets must remain"
+    );
 }
 
 #[test]

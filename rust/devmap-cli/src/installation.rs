@@ -410,10 +410,14 @@ fn host_mcp_config_paths(root: &Path) -> Vec<McpConfigSite> {
     host_mcp_config_sites(home.as_deref(), root)
 }
 
-/// `path` spelled `~/...` when it lives under `home`, else as is.
+/// `path` spelled `~/...` when it lives under `home`, else as is. The `~`
+/// spelling is separated by `/` on every platform, like the literal labels.
 fn display_under_home(path: &Path, home: &Path) -> String {
     match path.strip_prefix(home) {
-        Ok(rest) => format!("~/{}", rest.display()),
+        Ok(rest) => {
+            let parts: Vec<_> = rest.iter().map(|part| part.to_string_lossy()).collect();
+            format!("~/{}", parts.join("/"))
+        }
         Err(_) => path.display().to_string(),
     }
 }

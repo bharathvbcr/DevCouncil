@@ -2,10 +2,10 @@
 //! HTTP route-to-client matching, abstention on ambiguity, determinism, and
 //! preservation of normal single-language isolation.
 
-use devmap_extract::model::EdgeKind;
+use devmap_extract::model::{Confidence, EdgeKind};
 use devmap_extract::{extract_file, AssetBundleMapping, ProjectManifests, WorkspaceBinary};
-use devmap_resolve::model::Resolution;
-use devmap_resolve::resolver::Resolver;
+use devmap_resolve::model::{Resolution, ResolutionLimits};
+use devmap_resolve::resolver::{ResolutionStateSnapshot, Resolver};
 
 fn resolve_with_manifests(
     extractions: &[devmap_extract::model::Extraction],
@@ -153,6 +153,160 @@ func runCommand(ctx context.Context, shell string) {
                 &b.source_symbol,
                 &b.target_symbol
             ),
+        );
+    }
+}
+
+fn cargo_binary(name: &str, root_file: &str) -> WorkspaceBinary {
+    WorkspaceBinary {
+        name: name.into(),
+        root_file: root_file.into(),
+        ecosystem: "cargo".into(),
+    }
+}
+
+/// Resolve from scratch and as a one-file edit over a stored state, and require
+/// the `WiredTo` edges to agree. `edited` is the file the delta changes.
+fn wired_edges_by_both_paths(
+    extractions: &[devmap_extract::model::Extraction],
+    manifests: &ProjectManifests,
+    edited: &str,
+) -> Vec<devmap_resolve::model::ResolvedEdge> {
+    let wired = |edges: Vec<devmap_resolve::model::ResolvedEdge>| {
+        edges
+            .into_iter()
+            .filter(|e| e.edge_kind == EdgeKind::WiredTo)
+            .collect::<Vec<_>>()
+    };
+    let limits = ResolutionLimits::default();
+    let full = wired(resolve_with_manifests(extractions, manifests));
+
+    // The stored state is one in which the edited file held nothing.
+    let mut before = extractions.to_vec();
+    let slot = before.iter_mut().find(|e| e.file_path == edited).unwrap();
+    *slot = extract_file(edited, "package empty\n");
+    let mut old_resolver = Resolver::new();
+    old_resolver.index_project_manifests(manifests);
+    old_resolver.index_extractions(&before);
+    let first = old_resolver
+        .resolve_all_with_limits_reusing(&before, limits, Default::default())
+        .unwrap();
+    let mut state = ResolutionStateSnapshot::from_full_resolve(
+        &before,
+        first.result.edges,
+        first.result.unresolved,
+        first.file_index_deps,
+        first.budget,
+    );
+
+    let mut resolver = Resolver::new();
+    resolver.index_project_manifests(manifests);
+    resolver.index_extractions(extractions);
+    let changed: Vec<_> = extractions
+        .iter()
+        .filter(|e| e.file_path == edited)
+        .cloned()
+        .collect();
+    resolver
+        .resolve_delta_with_limits(&changed, &[], &[], &mut state, limits)
+        .unwrap();
+    let delta = wired(state.into_resolution_result(&resolver).edges);
+    assert_eq!(
+        serde_json::to_string(&full).unwrap(),
+        serde_json::to_string(&delta).unwrap(),
+        "full and delta builds disagree"
+    );
+    full
+}
+
+/// Two names for one binary (a crate's package name and its bin name) are one
+/// target, so the package resolves as if it had named it once.
+#[test]
+fn two_names_for_one_binary_resolve_to_one_edge() {
+    let extractions = [
+        extract_file(
+            "backend/dc/dcverify/dcverify.go",
+            "package dcverify\nimport \"os/exec\"\ntype Client struct { Binary string }\nfunc (c *Client) Run() { _ = exec.Command(c.Binary, \"check\") }\n",
+        ),
+        extract_file(
+            "backend/dc/dcverify/wire_gen.go",
+            "package dcverify\nconst (\n\tcomponentID = \"dcverify\"\n\tidentity = \"dc-verify\"\n)\n",
+        ),
+        extract_file("rust/dc-verify/src/bin/dcverify.rs", "fn main() {}\n"),
+    ];
+    assert_eq!(extractions[1].go_binary_hints.len(), 2);
+    let root = "rust/dc-verify/src/bin/dcverify.rs";
+    let manifests = ProjectManifests {
+        workspace_binaries: vec![
+            cargo_binary("dcverify", root),
+            cargo_binary("dc-verify", root),
+        ],
+        ..Default::default()
+    };
+    let wired =
+        wired_edges_by_both_paths(&extractions, &manifests, "backend/dc/dcverify/wire_gen.go");
+    assert_eq!(wired.len(), 1, "{wired:?}");
+    assert_eq!(wired[0].target_file, root);
+    assert_eq!(
+        wired[0].source_symbol,
+        "backend/dc/dcverify/dcverify.go::Client.Run"
+    );
+    assert!(
+        matches!(
+            wired[0].resolution.as_deref(),
+            Some(Resolution::UniqueNamespaced { .. })
+        ),
+        "{wired:?}"
+    );
+}
+
+/// A package that names two binaries may start either one through its
+/// binary-path field, so each gets a low-confidence candidate edge. Dropping
+/// them would leave both binaries looking as if no Go code ran them.
+#[test]
+fn a_package_naming_two_binaries_gets_a_low_confidence_edge_to_each() {
+    let extractions = [
+        extract_file(
+            "backend/dc/devmap/client.go",
+            "package devmap\nimport \"os/exec\"\ntype Client struct { Binary string }\nfunc (c *Client) invoke() { _ = exec.Command(c.Binary, \"build\") }\nfunc Find() { _, _ = exec.LookPath(\"devmap\") }\n",
+        ),
+        extract_file(
+            "backend/dc/devmap/fallback.go",
+            "package devmap\nimport \"os/exec\"\nfunc FindGrep() { _, _ = exec.LookPath(\"dcgrep\") }\n",
+        ),
+        extract_file("rust/devmap-cli/src/main.rs", "fn main() {}\n"),
+        extract_file("rust/dc-grep/src/bin/dcgrep.rs", "fn main() {}\n"),
+    ];
+    let manifests = ProjectManifests {
+        workspace_binaries: vec![
+            cargo_binary("devmap", "rust/devmap-cli/src/main.rs"),
+            cargo_binary("dcgrep", "rust/dc-grep/src/bin/dcgrep.rs"),
+        ],
+        ..Default::default()
+    };
+    let wired =
+        wired_edges_by_both_paths(&extractions, &manifests, "backend/dc/devmap/fallback.go");
+    let invoke: Vec<_> = wired
+        .iter()
+        .filter(|e| e.source_symbol == "backend/dc/devmap/client.go::Client.invoke")
+        .collect();
+    let targets: Vec<&str> = invoke.iter().map(|e| e.target_file.as_str()).collect();
+    assert_eq!(
+        targets,
+        [
+            "rust/dc-grep/src/bin/dcgrep.rs",
+            "rust/devmap-cli/src/main.rs"
+        ],
+        "{wired:?}"
+    );
+    for edge in invoke {
+        assert_eq!(edge.confidence, Confidence::LOW, "{edge:?}");
+        assert!(
+            matches!(
+                edge.resolution.as_deref(),
+                Some(Resolution::Dispatch { candidates, .. }) if candidates.len() == 2
+            ),
+            "{edge:?}"
         );
     }
 }

@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -129,6 +130,23 @@ func TestRecordingAReviewIsRefusedInEveryAgentShell(t *testing.T) {
 		`python3 -c "__import__('os').system('\U00000064evcouncil\x20review\x20record')"`,
 		`python3 -c "import os; os.system('echo hi\ndevc review record')"`,
 	}
+	// Signing off a stub is refused wherever recording a review is: the same
+	// spellings, with the other action.
+	for _, command := range refused {
+		if waive := asWaiveStub(command); waive != command {
+			refused = append(refused, waive)
+		}
+	}
+	refused = append(refused,
+		"devcouncil review waive-stub --path a.go --reason r --sign-key k.json",
+		"devcouncil review {waive-stub,} --path a.go",
+		"devcouncil review waive-st?b --path a.go",
+		"devcouncil review $'waive-stub' --path a.go",
+		`devcouncil review "$(echo waive-stub)" --path a.go`,
+		"devcouncil review waive\\-stub --path a.go",
+		"devcouncil review waive-\\\nstub --path a.go",
+		`python3 -c "import os; os.system('\x64evc\x20review\x20waive-stub')"`,
+	)
 	for name, gate := range gates {
 		for _, command := range refused {
 			d := gate.EvaluateCommand(command, task)
@@ -136,6 +154,27 @@ func TestRecordingAReviewIsRefusedInEveryAgentShell(t *testing.T) {
 				t.Errorf("%s: %q: %s %s/%s, want a hard %s", name, command, d.Action, d.Rule, d.Severity, RuleCommandHarnessOnly)
 			}
 		}
+	}
+}
+
+// asWaiveStub is a command that spells `review record` plainly, with
+// `waive-stub` as the action instead.
+func asWaiveStub(command string) string {
+	return strings.NewReplacer(
+		"review record", "review waive-stub",
+		"review   record", "review   waive-stub",
+		"review\\\n record", "review\\\n waive-stub",
+		"${IFS}record", "${IFS}waive-stub",
+		"review,record", "review,waive-stub",
+		`\x20record`, `\x20waive-stub`,
+	).Replace(command)
+}
+
+// The refusal names what was tried and who may run it.
+func TestTheWaiverRefusalSaysWhoMayRunIt(t *testing.T) {
+	reason := harnessOnlyViolation("devcouncil review waive-stub --path a.go --reason r --sign-key k.json")
+	if !strings.Contains(reason, "`devcouncil review waive-stub` is refused") || !strings.Contains(reason, "only a person may") {
+		t.Errorf("reason = %q", reason)
 	}
 }
 
@@ -157,6 +196,7 @@ func TestEveryCompositionThatRecordsAReviewIsRefused(t *testing.T) {
 	actions := []string{
 		"review record", "review\\\n record", "rev\\\niew record", "review 'record'", `review "record"`,
 		"review {record,}", "review rec?rd", "review $'record'", "review \"$(echo record)\"",
+		"review waive-stub", "review\\\n waive-stub", "review 'waive-stub'", "review {waive-stub,}", "review waive-st?b",
 	}
 	var checked int
 	for _, prefix := range prefixes {

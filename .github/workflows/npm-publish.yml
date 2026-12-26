@@ -92,6 +92,19 @@ jobs:
       published: ${{ steps.decide.outputs.published }}
 
     steps:
+      # This workflow starts on the same tag as release.yml and does not wait for
+      # it. Without the signing key that release is certain to fail, and an npm
+      # version cannot be taken back, so do not publish one with no release behind
+      # it. The step sees whether the secret is set, never its value.
+      - name: The release signing key is set
+        env:
+          SIGNING_KEY_IS_SET: ${{ secrets.WAYLODE_RELEASE_MANIFEST_SIGNING_KEY != '' }}
+        run: |
+          if [ "$SIGNING_KEY_IS_SET" != "true" ]; then
+            echo "::error::the WAYLODE_RELEASE_MANIFEST_SIGNING_KEY secret is not set, so release.yml cannot publish this tag; set it, then re-run"
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 

@@ -45,6 +45,7 @@ fn build_repo(root: &Path, files: &[(&str, &str)]) {
                 repo_root: Some(root.to_string_lossy().into_owned()),
                 discovery_refusals: None,
                 over_limit: None,
+                unindexed_manifests: None,
                 package_manifests: None,
                 architecture: None,
                 verify_every_row: false,

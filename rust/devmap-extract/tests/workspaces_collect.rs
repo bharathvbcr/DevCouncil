@@ -221,3 +221,62 @@ fn a_member_manifest_an_ignore_rule_hides_is_still_linked() {
     assert_eq!(names, ["zod"]);
     assert!(manifests.refusals.is_empty(), "{:?}", manifests.refusals);
 }
+
+/// A manifest read past an ignore rule is in no file hash, so the pass names it
+/// with the identity of the bytes it read. One the walk admits is not listed:
+/// its file hash already answers.
+#[test]
+fn a_member_manifest_read_past_an_ignore_rule_is_listed_with_its_identity() {
+    let files = |main: &'static str| {
+        let dir = tree(&[
+            (
+                "package.json",
+                r#"{"name":"root","workspaces":["packages/*"]}"#,
+            ),
+            (".gitignore", "packages/hidden/package.json\n"),
+            ("packages/hidden/package.json", main),
+            ("packages/seen/package.json", r#"{"name":"seen"}"#),
+        ]);
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        dir
+    };
+    let first = files(r#"{"name":"hidden","main":"src/i.ts"}"#);
+    let second = files(r#"{"name":"hidden","main":"src/j.ts"}"#);
+    let read = |dir: &tempdir_lite::Dir| {
+        collect_project_manifests(dir.path())
+            .unwrap()
+            .unindexed_manifests
+    };
+    let (before, after) = (read(&first), read(&second));
+    let paths = |rows: &[(String, u64)]| -> Vec<String> {
+        rows.iter().map(|(path, _)| path.clone()).collect()
+    };
+    assert_eq!(paths(&before), ["packages/hidden/package.json"]);
+    assert_eq!(paths(&after), ["packages/hidden/package.json"]);
+    assert_ne!(before[0].1, after[0].1, "the identity follows the bytes");
+    assert_eq!(before, read(&first), "and is stable for the same bytes");
+}
+
+/// SvelteKit writes `.svelte-kit/tsconfig.json`, ignores it, and has the
+/// project's own config extend it.
+#[test]
+fn a_config_reached_through_extends_is_listed_with_its_identity() {
+    let read = |target: &str| {
+        let generated = format!(
+            r#"{{"compilerOptions":{{"baseUrl":"..","paths":{{"@lib/*":["{target}/*"]}}}}}}"#
+        );
+        let dir = tree(&[
+            ("tsconfig.json", r#"{"extends":"./gen/tsconfig.json"}"#),
+            ("gen/tsconfig.json", &generated),
+            (".gitignore", "gen\n"),
+        ]);
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        collect_project_manifests(dir.path())
+            .unwrap()
+            .unindexed_manifests
+    };
+    let (before, after) = (read("a"), read("b"));
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert_eq!(before[0].0, "gen/tsconfig.json");
+    assert_ne!(before, after, "the identity follows the bytes");
+}

@@ -76,6 +76,9 @@ fn make_tree_writable(dir: &Path) {
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
+        // Git for Windows checks files out with CRLF under its default
+        // autocrlf=true, which would make every lane look edited.
+        .args(["-c", "core.autocrlf=false"])
         .args(args)
         .current_dir(dir)
         .output()
