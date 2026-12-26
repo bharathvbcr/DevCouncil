@@ -31,6 +31,8 @@ const (
 	// takes in one post.
 	MaxPullRequestReviewBodyBytes = 60_000
 
+	pendingStatusDescription = "devcouncil pr-gate: review in progress"
+
 	maxGitHubResponseBytes = 4 << 20
 	maxPaginationPages     = 100
 )
@@ -43,6 +45,15 @@ type GitHubClient struct {
 	BotLogin   string
 	HTTPClient *http.Client
 	Scrubber   *redact.Scrubber
+
+	// Marker identifies the sticky comment; empty means StickyMarker.
+	Marker string
+	// DisableRetry makes every request a single attempt. Progress writes set
+	// it: a missed one is better than a late one.
+	DisableRetry bool
+	// Sleep and Now replace the clock used between attempts, for tests.
+	Sleep func(ctx context.Context, d time.Duration) error
+	Now   func() time.Time
 }
 
 // PullRequestReviewComment is one inline diff comment submitted via
@@ -52,6 +63,12 @@ type PullRequestReviewComment struct {
 	Line int    `json:"line"`
 	Side string `json:"side,omitempty"` // LEFT or RIGHT (defaults to RIGHT)
 	Body string `json:"body"`
+
+	// Severity orders comments when some must be left out. Never sent.
+	Severity string `json:"-"`
+	// Fingerprint, from FindingFingerprint, is added to the posted body as a
+	// hidden marker after scrubbing. Never sent as a field.
+	Fingerprint string `json:"-"`
 }
 
 // PullRequestReviewRequest is the payload for CreatePullRequestReview.
@@ -60,6 +77,10 @@ type PullRequestReviewRequest struct {
 	Body     string                     `json:"body,omitempty"`
 	Event    string                     `json:"event,omitempty"` // COMMENT (default)
 	Comments []PullRequestReviewComment `json:"comments,omitempty"`
+
+	// Unplaced holds findings that belong on no changed line.
+	// PreparePullRequestReview lists them in the body. Never sent as a field.
+	Unplaced []PullRequestReviewComment `json:"-"`
 }
 
 // PullRequestReviewResponse holds the GitHub Pull Request Review response fields.
@@ -119,6 +140,13 @@ func (p apiPullRequest) baseRepoID() int64 {
 	return p.Base.Repo.ID
 }
 
+// ErrCommentNotFound means the comment to edit no longer exists.
+var ErrCommentNotFound = errors.New("github comment not found")
+
+type issueCommentPayload struct {
+	Body string `json:"body"`
+}
+
 type apiIssueComment struct {
 	ID   int64  `json:"id"`
 	Body string `json:"body"`
@@ -165,7 +193,17 @@ func (c *GitHubClient) botLogin() string {
 	return DefaultStickyBotLogin
 }
 
-func (c *GitHubClient) doRequest(ctx context.Context, method, endpoint string, body any) ([]byte, http.Header, int, error) {
+// marker returns the hidden line that identifies this client's sticky comment.
+func (c *GitHubClient) marker() string {
+	if strings.TrimSpace(c.Marker) != "" {
+		return strings.TrimSpace(c.Marker)
+	}
+	return StickyMarker
+}
+
+// doRequestOnce makes one attempt. Callers use doRequest or doIdempotentRequest,
+// which also apply the retry rules.
+func (c *GitHubClient) doRequestOnce(ctx context.Context, method, endpoint string, body any) ([]byte, http.Header, int, error) {
 	token := strings.TrimSpace(c.Token)
 	if token == "" {
 		return nil, nil, 0, errors.New("GitHub token is empty")
@@ -192,13 +230,13 @@ func (c *GitHubClient) doRequest(ctx context.Context, method, endpoint string, b
 
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return nil, nil, 0, fmt.Errorf("github %s %s: %w", method, endpoint, err)
+		return nil, nil, 0, &transportError{fmt.Errorf("github %s %s: %w", method, endpoint, err)}
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubResponseBytes))
 	if err != nil {
-		return nil, resp.Header, resp.StatusCode, fmt.Errorf("read github response: %w", err)
+		return nil, resp.Header, resp.StatusCode, &transportError{fmt.Errorf("read github response: %w", err)}
 	}
 	return respBody, resp.Header, resp.StatusCode, nil
 }
@@ -206,16 +244,39 @@ func (c *GitHubClient) doRequest(ctx context.Context, method, endpoint string, b
 // CreateCommitStatus posts a commit status strictly on a 40-hex commit SHA
 // under the dedicated `devcouncil/pr-gate` context.
 func (c *GitHubClient) CreateCommitStatus(ctx context.Context, owner, repo, sha, state, description string) error {
+	return c.CreateCommitStatusWithTarget(ctx, owner, repo, sha, state, description, "")
+}
+
+// CreateCommitStatusWithTarget is CreateCommitStatus with a link for the
+// status's "Details". Like it, it posts results only and refuses `pending`. A
+// target that is not an https or loopback URL is left out, not an error: a bad
+// link must not cost the pull request its result.
+func (c *GitHubClient) CreateCommitStatusWithTarget(ctx context.Context, owner, repo, sha, state, description, targetURL string) error {
+	switch state {
+	case "success", "failure", "error":
+	default:
+		return fmt.Errorf("refusing invalid commit status state %q", state)
+	}
+	return c.postCommitStatus(ctx, owner, repo, sha, state, description, targetURL)
+}
+
+// CreatePendingStatus marks the commit as being reviewed. It is separate from
+// CreateCommitStatus so no result path can end up posting `pending`.
+func (c *GitHubClient) CreatePendingStatus(ctx context.Context, owner, repo, sha, targetURL string) error {
+	return c.postCommitStatus(ctx, owner, repo, sha, "pending", pendingStatusDescription, targetURL)
+}
+
+func (c *GitHubClient) postCommitStatus(ctx context.Context, owner, repo, sha, state, description, targetURL string) error {
 	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
 		return errors.New("owner and repo are required")
 	}
 	if !gitrev.IsSHA40(sha) {
 		return fmt.Errorf("refusing to post commit status without a valid 40-hex SHA (got %q)", sha)
 	}
-	switch state {
-	case "success", "failure", "error":
-	default:
-		return fmt.Errorf("refusing invalid commit status state %q", state)
+	if target, err := validateHTTPSOrLoopbackURL(targetURL, "target_url"); err == nil {
+		targetURL = target
+	} else {
+		targetURL = ""
 	}
 	base, err := c.baseURL()
 	if err != nil {
@@ -226,91 +287,156 @@ func (c *GitHubClient) CreateCommitStatus(ctx context.Context, owner, repo, sha,
 		State       string `json:"state"`
 		Context     string `json:"context"`
 		Description string `json:"description"`
+		TargetURL   string `json:"target_url,omitempty"`
 	}{
 		State:       state,
 		Context:     StatusContext,
 		Description: clampDescription(description),
+		TargetURL:   targetURL,
 	}
-	_, _, status, err := c.doRequest(ctx, http.MethodPost, endpoint, payload)
+	// Posting the same status twice leaves the commit in the same state.
+	raw, _, status, err := c.doIdempotentRequest(ctx, http.MethodPost, endpoint, payload)
 	if err != nil {
 		return err
 	}
 	if status < 200 || status >= 300 {
-		return fmt.Errorf("github POST commit status failed (HTTP %d)", status)
+		return c.apiError("POST commit status", status, raw)
 	}
 	return nil
 }
 
-// UpsertStickyComment finds an existing bot-authored sticky comment containing
-// StickyMarker across all comment pages and updates it, or creates a new one.
+// FindStickyComment looks through all comment pages for the bot-authored
+// comment carrying the client's Marker, and returns its ID and body.
 // Matching requires BOTH `user.type == "Bot"` + `user.login == BotLogin` AND
-// `StickyMarker` so a PR author cannot hijack updates by planting the marker.
-func (c *GitHubClient) UpsertStickyComment(ctx context.Context, owner, repo string, prNumber int, body string) (int64, bool, error) {
+// the marker so a PR author cannot hijack updates by planting the marker.
+func (c *GitHubClient) FindStickyComment(ctx context.Context, owner, repo string, prNumber int) (id int64, body string, found bool, err error) {
 	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
-		return 0, false, errors.New("owner and repo are required")
+		return 0, "", false, errors.New("owner and repo are required")
 	}
 	if prNumber <= 0 {
-		return 0, false, fmt.Errorf("invalid pull request number: %d", prNumber)
+		return 0, "", false, fmt.Errorf("invalid pull request number: %d", prNumber)
 	}
 	base, err := c.baseURL()
 	if err != nil {
-		return 0, false, err
+		return 0, "", false, err
 	}
 
 	nextURL := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments?per_page=100", base, url.PathEscape(owner), url.PathEscape(repo), prNumber)
-	botLogin := c.botLogin()
-	var existingID int64
+	botLogin, marker := c.botLogin(), c.marker()
 
 	for page := 0; nextURL != "" && page < maxPaginationPages; page++ {
 		raw, headers, status, err := c.doRequest(ctx, http.MethodGet, nextURL, nil)
 		if err != nil {
-			return 0, false, err
+			return 0, "", false, err
 		}
 		if status < 200 || status >= 300 {
-			return 0, false, fmt.Errorf("github GET issue comments failed (HTTP %d)", status)
+			return 0, "", false, c.apiError("GET issue comments", status, raw)
 		}
 		var comments []apiIssueComment
 		if err := json.Unmarshal(raw, &comments); err != nil {
-			return 0, false, fmt.Errorf("decode issue comments: %w", err)
+			return 0, "", false, fmt.Errorf("decode issue comments: %w", err)
 		}
 		for _, cm := range comments {
-			if cm.User.Type == "Bot" && cm.User.Login == botLogin && strings.Contains(cm.Body, StickyMarker) && cm.ID > 0 {
-				existingID = cm.ID
-				break
+			if cm.User.Type == "Bot" && cm.User.Login == botLogin && strings.Contains(cm.Body, marker) && cm.ID > 0 {
+				return cm.ID, cm.Body, true, nil
 			}
-		}
-		if existingID > 0 {
-			break
 		}
 		nextURL, err = parseNextLink(headers.Get("Link"), base)
 		if err != nil {
+			return 0, "", false, err
+		}
+	}
+	return 0, "", false, nil
+}
+
+// CommentBody returns the body of one comment as it is now. It returns an error
+// wrapping ErrCommentNotFound if the comment has been deleted.
+func (c *GitHubClient) CommentBody(ctx context.Context, owner, repo string, commentID int64) (string, error) {
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return "", errors.New("owner and repo are required")
+	}
+	if commentID <= 0 {
+		return "", fmt.Errorf("invalid comment ID: %d", commentID)
+	}
+	base, err := c.baseURL()
+	if err != nil {
+		return "", err
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/comments/%d", base, url.PathEscape(owner), url.PathEscape(repo), commentID)
+	raw, _, status, err := c.doRequest(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	if status == http.StatusNotFound || status == http.StatusGone {
+		return "", fmt.Errorf("%w: %w", ErrCommentNotFound, c.apiError("GET issue comment", status, raw))
+	}
+	if status < 200 || status >= 300 {
+		return "", c.apiError("GET issue comment", status, raw)
+	}
+	var comment apiIssueComment
+	if err := json.Unmarshal(raw, &comment); err != nil {
+		return "", fmt.Errorf("decode issue comment: %w", err)
+	}
+	return comment.Body, nil
+}
+
+// EditComment replaces the body of one existing comment. It returns an error
+// wrapping ErrCommentNotFound if the comment has been deleted, so the caller
+// can fall back to UpsertStickyComment.
+func (c *GitHubClient) EditComment(ctx context.Context, owner, repo string, commentID int64, body string) error {
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return errors.New("owner and repo are required")
+	}
+	if commentID <= 0 {
+		return fmt.Errorf("invalid comment ID: %d", commentID)
+	}
+	base, err := c.baseURL()
+	if err != nil {
+		return err
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/comments/%d", base, url.PathEscape(owner), url.PathEscape(repo), commentID)
+	raw, _, status, err := c.doRequest(ctx, http.MethodPatch, endpoint, issueCommentPayload{Body: body})
+	if err != nil {
+		return err
+	}
+	if status == http.StatusNotFound || status == http.StatusGone {
+		return fmt.Errorf("%w: %w", ErrCommentNotFound, c.apiError("PATCH issue comment", status, raw))
+	}
+	if status < 200 || status >= 300 {
+		return c.apiError("PATCH issue comment", status, raw)
+	}
+	return nil
+}
+
+// UpsertStickyComment updates the comment FindStickyComment finds, or creates
+// one if there is none.
+func (c *GitHubClient) UpsertStickyComment(ctx context.Context, owner, repo string, prNumber int, body string) (int64, bool, error) {
+	existingID, _, found, err := c.FindStickyComment(ctx, owner, repo, prNumber)
+	if err != nil {
+		return 0, false, err
+	}
+	if found {
+		err := c.EditComment(ctx, owner, repo, existingID, body)
+		if err == nil {
+			return existingID, false, nil
+		}
+		// Deleted since it was found: post a new one below.
+		if !errors.Is(err, ErrCommentNotFound) {
 			return 0, false, err
 		}
 	}
 
-	payload := struct {
-		Body string `json:"body"`
-	}{Body: body}
-
-	if existingID > 0 {
-		endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/comments/%d", base, url.PathEscape(owner), url.PathEscape(repo), existingID)
-		_, _, status, err := c.doRequest(ctx, http.MethodPatch, endpoint, payload)
-		if err != nil {
-			return 0, false, err
-		}
-		if status < 200 || status >= 300 {
-			return 0, false, fmt.Errorf("github PATCH issue comment failed (HTTP %d)", status)
-		}
-		return existingID, false, nil
+	base, err := c.baseURL()
+	if err != nil {
+		return 0, false, err
 	}
-
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments", base, url.PathEscape(owner), url.PathEscape(repo), prNumber)
-	raw, _, status, err := c.doRequest(ctx, http.MethodPost, endpoint, payload)
+	raw, _, status, err := c.doRequest(ctx, http.MethodPost, endpoint, issueCommentPayload{Body: body})
 	if err != nil {
 		return 0, false, err
 	}
 	if status < 200 || status >= 300 {
-		return 0, false, fmt.Errorf("github POST issue comment failed (HTTP %d)", status)
+		return 0, false, c.apiError("POST issue comment", status, raw)
 	}
 	var created struct {
 		ID int64 `json:"id"`
@@ -325,25 +451,54 @@ func containsReviewRedactionMarker(s string) bool {
 		strings.Contains(s, "… (")
 }
 
-// clampReviewBody cuts an oversized review body on a rune boundary and says so.
-func clampReviewBody(body string) string {
+// clampReviewBody cuts a review body of more than limit bytes on a rune boundary
+// and says so. A code block that the cut leaves open is closed first, or the note
+// would be part of it, so the result can be longer than limit.
+func clampReviewBody(body string, limit int) string {
 	const marker = "\n\n_(truncated)_"
-	if len(body) <= MaxPullRequestReviewBodyBytes {
-		return body
-	}
-	cut := MaxPullRequestReviewBodyBytes - len(marker)
+	cut := max(limit-len(marker), 0)
 	for cut > 0 && !utf8.RuneStart(body[cut]) {
 		cut--
 	}
-	return body[:cut] + marker
+	return uncoverReviewMarkdown(body[:cut]) + marker
+}
+
+// cleanReviewBody cleans a review body and cuts it to size. The cut comes after
+// scrubbing, which can lengthen the text and must see whole tokens. It can leave
+// half a code span or fence, so what is left is cleaned again. That can make it
+// longer, and then the next cut is made that much earlier.
+func cleanReviewBody(body string, scrub func(string) (string, error)) (string, error) {
+	whole, err := CleanReviewMarkdown(body, scrub)
+	if err != nil {
+		return "", err
+	}
+	if len(whole) <= MaxPullRequestReviewBodyBytes {
+		return whole, nil
+	}
+	limit := MaxPullRequestReviewBodyBytes
+	for range maxReviewCleanRounds {
+		cleaned, err := CleanReviewMarkdown(clampReviewBody(whole, limit), scrub)
+		if err != nil {
+			return "", err
+		}
+		over := len(cleaned) - MaxPullRequestReviewBodyBytes
+		if over <= 0 {
+			return cleaned, nil
+		}
+		// At most half, because escaping can lengthen the text about fourfold.
+		limit -= min(over, limit/2)
+	}
+	return WithheldReviewText, nil
 }
 
 // ScrubPullRequestReviewRequest validates and scrubs a PullRequestReviewRequest
 // fail-closed via scrubber (falling back to built-in pure-Go redaction when
 // scrubber is nil). Any inline comment whose path mutates under redaction,
 // contains redaction markers, fails gitrev.CheckRepoPath, has line <= 0, or
-// scrubs to an empty body is dropped. The scrubbed review body is cut to
-// MaxPullRequestReviewBodyBytes.
+// scrubs to an empty body is dropped. All text is sanitized along with the scrub;
+// see CleanReviewMarkdown. The review body is cut to
+// MaxPullRequestReviewBodyBytes. A comment's Fingerprint marker is appended
+// after scrubbing; scrubbing an already scrubbed request changes nothing.
 func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewRequest, scrubber *redact.Scrubber) (PullRequestReviewRequest, error) {
 	if !gitrev.IsSHA40(req.CommitID) {
 		return PullRequestReviewRequest{}, fmt.Errorf("refusing to post pull request review without a valid 40-hex commit_id (got %q)", req.CommitID)
@@ -358,15 +513,10 @@ func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewReq
 		return PullRequestReviewRequest{}, fmt.Errorf("refusing invalid pull request review event %q", event)
 	}
 
-	body := req.Body
-	if body != "" {
-		var err error
-		body, err = scrubber.Scrub(ctx, body)
-		if err != nil {
-			return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review body: %w", err)
-		}
-		// After scrubbing, which can lengthen the text.
-		body = clampReviewBody(body)
+	scrub := func(text string) (string, error) { return scrubber.Scrub(ctx, text) }
+	body, err := cleanReviewBody(req.Body, scrub)
+	if err != nil {
+		return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review body: %w", err)
 	}
 
 	var scrubbedComments []PullRequestReviewComment
@@ -381,11 +531,16 @@ func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewReq
 		if scrubbedPath == "" || scrubbedPath != cm.Path || containsReviewRedactionMarker(scrubbedPath) || gitrev.CheckRepoPath(scrubbedPath) != nil {
 			continue
 		}
-		scrubbedBody, err := scrubber.Scrub(ctx, cm.Body)
+		// Our marker is set aside so a second scrub neither reads it nor adds
+		// another, and goes back on last.
+		plainBody := cm.Body
+		if marker := FindingMarker(cm.Fingerprint); marker != "" {
+			plainBody = strings.TrimSuffix(strings.TrimSpace(plainBody), marker)
+		}
+		scrubbedBody, err := CleanReviewMarkdown(plainBody, scrub)
 		if err != nil {
 			return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review comment body: %w", err)
 		}
-		scrubbedBody = strings.TrimSpace(scrubbedBody)
 		if scrubbedBody == "" {
 			continue
 		}
@@ -396,11 +551,16 @@ func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewReq
 		if side != "LEFT" && side != "RIGHT" {
 			side = "RIGHT"
 		}
+		if marker := FindingMarker(cm.Fingerprint); marker != "" {
+			scrubbedBody += "\n\n" + marker
+		}
 		scrubbedComments = append(scrubbedComments, PullRequestReviewComment{
-			Path: scrubbedPath,
-			Line: cm.Line,
-			Side: side,
-			Body: scrubbedBody,
+			Path:        scrubbedPath,
+			Line:        cm.Line,
+			Side:        side,
+			Body:        scrubbedBody,
+			Severity:    cm.Severity,
+			Fingerprint: cm.Fingerprint,
 		})
 	}
 
@@ -436,11 +596,58 @@ func (c *GitHubClient) CreatePullRequestReview(ctx context.Context, owner, repo 
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, fmt.Errorf("github POST pull request review failed (HTTP %d)", status)
+		return nil, c.apiError("POST pull request review", status, raw)
 	}
 	var created PullRequestReviewResponse
 	_ = json.Unmarshal(raw, &created)
 	return &created, nil
+}
+
+// ListPullRequestReviewComments returns the inline comments this client's bot
+// has posted on a pull request, across all pages. Everyone else's are left out,
+// matching on user type and login as FindStickyComment does, so a marker someone
+// else wrote can never make a finding look already posted.
+func (c *GitHubClient) ListPullRequestReviewComments(ctx context.Context, owner, repo string, prNumber int) ([]ExistingReviewComment, error) {
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if prNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull request number: %d", prNumber)
+	}
+	base, err := c.baseURL()
+	if err != nil {
+		return nil, err
+	}
+	nextURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/comments?per_page=100", base, url.PathEscape(owner), url.PathEscape(repo), prNumber)
+	botLogin := c.botLogin()
+	var out []ExistingReviewComment
+	for page := 0; nextURL != "" && page < maxPaginationPages; page++ {
+		raw, headers, status, err := c.doRequest(ctx, http.MethodGet, nextURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		if status < 200 || status >= 300 {
+			return nil, c.apiError("GET pull request review comments", status, raw)
+		}
+		var comments []struct {
+			apiIssueComment
+			Path string `json:"path"`
+			Line int    `json:"line"` // null, so 0, once the comment is outdated
+		}
+		if err := json.Unmarshal(raw, &comments); err != nil {
+			return nil, fmt.Errorf("decode pull request review comments: %w", err)
+		}
+		for _, cm := range comments {
+			if cm.User.Type == "Bot" && cm.User.Login == botLogin {
+				out = append(out, ExistingReviewComment{ID: cm.ID, Path: cm.Path, Line: cm.Line, Body: cm.Body})
+			}
+		}
+		nextURL, err = parseNextLink(headers.Get("Link"), base)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // GetPullRequest fetches authoritative pull request metadata from GitHub.
@@ -461,7 +668,7 @@ func (c *GitHubClient) GetPullRequest(ctx context.Context, owner, repo string, p
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, fmt.Errorf("github GET pull request #%d failed (HTTP %d)", prNumber, status)
+		return nil, c.apiError(fmt.Sprintf("GET pull request #%d", prNumber), status, raw)
 	}
 	var pr apiPullRequest
 	if err := json.Unmarshal(raw, &pr); err != nil {
@@ -539,7 +746,7 @@ func (c *GitHubClient) ResolvePullRequest(ctx context.Context, req ResolvePRRequ
 				return nil, err
 			}
 			if status < 200 || status >= 300 {
-				return nil, fmt.Errorf("github GET open pulls failed (HTTP %d)", status)
+				return nil, c.apiError("GET open pulls", status, raw)
 			}
 			var openPRs []apiPullRequest
 			if err := json.Unmarshal(raw, &openPRs); err != nil {

@@ -25,8 +25,7 @@ func TestRunManviReviewActionInvokesRefreshDevMapIndexAndBoundsOutput(t *testing
 	argsFile := filepath.Join(tmp, "args.txt")
 	envFile := filepath.Join(tmp, "env.txt")
 	fakeManvi := filepath.Join(tmp, "manvi")
-	script := `#!/bin/sh
-set -eu
+	script := oldManviCLI + `set -eu
 printf '%s\n' "$@" > "` + argsFile + `"
 printf 'MAP=%s\nVERIFY=%s\nREDACT=%s\n' "${MANVI_MAP_BINARY:-}" "${MANVI_VERIFY_BINARY:-}" "${MANVI_REDACT_BINARY:-}" > "` + envFile + `"
 cat <<'JSON'
@@ -108,8 +107,7 @@ func TestRunManviReviewActionRejectsOversizedOutput(t *testing.T) {
 	tmp := t.TempDir()
 	fakeManvi := filepath.Join(tmp, "manvi")
 	// Emit slightly over MaxReviewArtifactBytes (2 MiB).
-	script := `#!/bin/sh
-dd if=/dev/zero bs=1024 count=2100 2>/dev/null | tr '\0' 'a'
+	script := oldManviCLI + `dd if=/dev/zero bs=1024 count=2100 2>/dev/null | tr '\0' 'a'
 `
 	if err := os.WriteFile(fakeManvi, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake manvi: %v", err)
@@ -240,7 +238,7 @@ func TestBuildPRGateReviewRequestFiltersAndCaps(t *testing.T) {
 			Body: "comment body",
 		})
 	}
-	req, ok := boundPRGateReviewRequest(prgate.PullRequestReviewRequest{
+	req, ok := prgate.BoundPullRequestReview(prgate.PullRequestReviewRequest{
 		CommitID: headSHA,
 		Body:     "Review summary",
 		Event:    "COMMENT",
@@ -267,7 +265,7 @@ func TestPRGateReviewOmissionNoteSurvivesTheBodyClamp(t *testing.T) {
 	for i := range comments {
 		comments[i] = prgate.PullRequestReviewComment{Path: "pkg/ok.go", Line: i + 1, Body: "comment body"}
 	}
-	req, ok := boundPRGateReviewRequest(prgate.PullRequestReviewRequest{
+	req, ok := prgate.BoundPullRequestReview(prgate.PullRequestReviewRequest{
 		CommitID: strings.Repeat("c", 40),
 		Body:     strings.Repeat("summary ", 70_000/8),
 		Comments: comments,
@@ -401,8 +399,7 @@ func TestRunPRGateActionManviReviewForkSafetyAndSameRepoPost(t *testing.T) {
 	}
 	fakeManvi := filepath.Join(binDir, "manvi")
 	secretToken := "ghp_" + "1234567890" + "abcdefghijklmnopqrstuvwxyz"
-	manviScript := `#!/bin/sh
-cat <<'JSON'
+	manviScript := oldManviCLI + `cat <<'JSON'
 {"summary":"Found issue with ` + secretToken + `","comments":[{"path":"pkg/app.go","line":7,"body":"Avoid logging ` + secretToken + `","severity":"warning"}]}
 JSON
 `
@@ -493,8 +490,7 @@ func TestRunManviReviewActionStripsGitHubTokensFromEnv(t *testing.T) {
 	tmp := t.TempDir()
 	envFile := filepath.Join(tmp, "env.txt")
 	fakeManvi := filepath.Join(tmp, "manvi")
-	script := `#!/bin/sh
-set -eu
+	script := oldManviCLI + `set -eu
 {
   printf 'GITHUB_TOKEN=%s\n' "${GITHUB_TOKEN-__UNSET__}"
   printf 'GH_TOKEN=%s\n' "${GH_TOKEN-__UNSET__}"
@@ -568,7 +564,7 @@ func TestRunPRGateActionManviReviewErrorRewritesReportAndPostsErrorStatus(t *tes
 
 	binDir := makeFakeBinDirForPRGateAction(t, baseSHA, headSHA, e2eCleanDCVerify)
 	// Failing manvi binary.
-	if err := os.WriteFile(filepath.Join(binDir, "manvi"), []byte("#!/bin/sh\necho 'manvi crashed' >&2\nexit 1\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(binDir, "manvi"), []byte(oldManviCLI+"echo 'manvi crashed' >&2\nexit 1\n"), 0o755); err != nil {
 		t.Fatalf("write failing manvi: %v", err)
 	}
 
@@ -672,8 +668,7 @@ func TestRunPRGateActionSameRepoReviewAPIErrorFailsClosed(t *testing.T) {
 	headSHA := git("rev-parse", "HEAD")
 
 	binDir := makeFakeBinDirForPRGateAction(t, baseSHA, headSHA, e2eCleanDCVerify)
-	manviScript := `#!/bin/sh
-printf '{"reviewed_head_sha":"` + headSHA + `","summary":"Review summary","comments":[{"path":"app.go","line":2,"body":"Check return value"}]}\n'
+	manviScript := oldManviCLI + `printf '{"reviewed_head_sha":"` + headSHA + `","summary":"Review summary","comments":[{"path":"app.go","line":2,"body":"Check return value"}]}\n'
 `
 	if err := os.WriteFile(filepath.Join(binDir, "manvi"), []byte(manviScript), 0o755); err != nil {
 		t.Fatalf("write fake manvi: %v", err)
@@ -868,11 +863,11 @@ print(json.dumps({"ok": True, "id": "dcredact", "component": "dc-redact", "schem
 
 func writeFakeManviReviewScript(t *testing.T, path, headSHA, secretToken, verdict, summary string, exitCode int) {
 	t.Helper()
-	script := "#!/bin/sh\ncat <<'JSON'\n" +
+	script := oldManviCLI + "cat <<'JSON'\n" +
 		`{"reviewed_head_sha":"` + headSHA + `","verdict":"` + verdict + `","summary":"` + summary + ` ` + secretToken + `","comments":[{"path":"app.go","line":2,"body":"Check token ` + secretToken + `","severity":"warning"}]}` +
 		"\nJSON\nexit " + string(rune('0'+exitCode/10)) + string(rune('0'+exitCode%10)) + "\n"
 	if exitCode < 10 {
-		script = "#!/bin/sh\ncat <<'JSON'\n" +
+		script = oldManviCLI + "cat <<'JSON'\n" +
 			`{"reviewed_head_sha":"` + headSHA + `","verdict":"` + verdict + `","summary":"` + summary + ` ` + secretToken + `","comments":[{"path":"app.go","line":2,"body":"Check token ` + secretToken + `","severity":"warning"}]}` +
 			"\nJSON\nexit " + string(rune('0'+exitCode)) + "\n"
 	}
