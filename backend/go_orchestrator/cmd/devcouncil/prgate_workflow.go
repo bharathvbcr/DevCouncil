@@ -134,14 +134,15 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 	}
 
 	var extraEval func(ctx context.Context, git *proc.GitSession, mergeBaseSHA, headSHA string, rangeGitErr error, in *prgate.EvalInput)
-	siblingChecks := opts.MergeTree || opts.MergeQueue
-	noSibling := siblingChecks && len(opts.Siblings) == 0
-	if siblingChecks && !noSibling {
+	var siblingNotice *prgate.NoticeItem
+	if siblingChecks := opts.MergeTree || opts.MergeQueue; siblingChecks && len(opts.Siblings) == 0 {
+		siblingNotice = noSiblingNotice()
+	} else if siblingChecks {
 		extraEval = func(runCtx context.Context, git *proc.GitSession, mergeBaseSHA, headSHA string, rangeGitErr error, in *prgate.EvalInput) {
 			if rangeGitErr != nil {
 				return
 			}
-			noSibling = !attachStandaloneSiblingChecks(runCtx, opts, git, mergeBaseSHA, headSHA, in)
+			siblingNotice = attachStandaloneSiblingChecks(runCtx, opts, git, mergeBaseSHA, headSHA, in)
 		}
 	}
 
@@ -167,8 +168,9 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		PrecomputedRange:         precomputedRange,
 		ExtraEval:                extraEval,
 	})
-	if noSibling {
-		addNoSiblingNotice(&res.Report)
+	if siblingNotice != nil {
+		res.Report.Notices = append(res.Report.Notices, *siblingNotice)
+		res.Report.Summary.Notices = len(res.Report.Notices)
 	}
 
 	if err := emitPRGateOutputs(ctx, res.Report, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {

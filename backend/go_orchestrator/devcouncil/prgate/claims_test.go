@@ -305,7 +305,7 @@ func newClaimRepo(t *testing.T) claimRepo {
 	}
 	r.write = func(body string) {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join(r.dir, "a.go"), []byte("package a\nfunc Foo() { "+body+" }\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(r.dir, "a.go"), []byte("package a\nfunc Foo() { "+body+" }\n\n// Kept apart so edits to Foo and Bar merge cleanly.\n\nfunc Bar() {}\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -343,6 +343,22 @@ func (r claimRepo) commitHead(from string) string {
 	r.write("_ = 2")
 	r.run("commit", "-am", "current PR edit")
 	return r.run("rev-parse", "HEAD")
+}
+
+// commitBarOnMain checks out main and commits an edit to a.go away from Foo.
+func (r claimRepo) commitBarOnMain(t *testing.T) {
+	t.Helper()
+	r.run("checkout", "main")
+	path := filepath.Join(r.dir, "a.go")
+	src, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := strings.Replace(string(src), "func Bar() {}", "func Bar() { _ = 3 }", 1)
+	if err := os.WriteFile(path, []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.run("commit", "-am", "base edits Bar")
 }
 
 func (r claimRepo) check(ctx context.Context, head, base string) CollisionCheckResult {
@@ -404,6 +420,26 @@ func TestCheckRemoteClaimCollisionsIgnoresLandedPeers(t *testing.T) {
 		res := r.check(context.Background(), r.commitHead(base), base)
 		if len(res.Collisions) != 0 || res.Incomplete {
 			t.Fatalf("squash-merged peer still active: %+v", res)
+		}
+	})
+	t.Run("squash-merged after base changed the same file", func(t *testing.T) {
+		r := newClaimRepo(t)
+		r.commitBarOnMain(t)
+		r.run("merge", "--squash", r.peer)
+		r.run("commit", "-m", "squash peer")
+		base := r.run("rev-parse", "HEAD")
+		res := r.check(context.Background(), r.commitHead(base), base)
+		if len(res.Collisions) != 0 || res.Incomplete {
+			t.Fatalf("squash-merged peer still active: %+v", res)
+		}
+	})
+	t.Run("open peer after base changed the same file", func(t *testing.T) {
+		r := newClaimRepo(t)
+		r.commitBarOnMain(t)
+		base := r.run("rev-parse", "HEAD")
+		res := r.check(context.Background(), r.commitHead(base), base)
+		if len(res.Collisions) != 1 {
+			t.Fatalf("open peer was dropped: %+v", res)
 		}
 	})
 	t.Run("open peer behind a moved base", func(t *testing.T) {
