@@ -379,3 +379,213 @@ fn warm_daemon_enforces_memory_cap_and_idle_eviction() {
     assert_eq!(idle_daemon.warm_cache().stats().entries, 0);
     assert!(idle_daemon.warm_cache().stats().idle_evictions >= 1);
 }
+
+/// Everything a generation says about the graph, in a form two stores of the
+/// same tree must agree on byte for byte.
+fn graph(store: &Store) -> Vec<(&'static str, String)> {
+    let generation = store.latest_generation_id().unwrap().unwrap();
+    let paths: Vec<String> = store.latest_file_hashes().unwrap().into_keys().collect();
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let mut edges = store.latest_edges_for_test().unwrap();
+    edges.sort();
+    vec![
+        ("edges", format!("{edges:#?}")),
+        (
+            "analysis",
+            serde_json::to_string_pretty(&store.latest_analysis().unwrap()).unwrap(),
+        ),
+        (
+            "god nodes",
+            format!(
+                "{:#?}",
+                store
+                    .precomputed_god_nodes(generation, None, None, true)
+                    .unwrap()
+            ),
+        ),
+        (
+            "file coupling",
+            format!(
+                "{:#?}",
+                store
+                    .precomputed_file_coupling_for_paths(generation, &paths)
+                    .unwrap()
+            ),
+        ),
+    ]
+}
+
+/// Drain (or build) `before`, then an unrelated edit so that the warm entry is
+/// the product of an incremental step, then `edits` one at a time, and compare
+/// each step with a cold build of the same tree.
+fn assert_warm_steps_equal_cold(label: &str, before: &[(&str, &str)], edits: &[(&str, &str)]) {
+    for through_build in [false, true] {
+        let warm = Fixture::new(label);
+        let write = |fixture: &Fixture, files: &[(&str, &str)]| {
+            for (path, text) in files {
+                let path = fixture.root.join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            }
+        };
+        write(&warm, before);
+        let daemon = warm.daemon();
+        let mut tree: Vec<(&str, &str)> = before.to_vec();
+        daemon
+            .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+            .unwrap();
+        for (step, edit) in [("z.py", "def z():\n    return 5\n")]
+            .iter()
+            .chain(edits)
+            .enumerate()
+        {
+            write(&warm, &[*edit]);
+            tree.retain(|(path, _)| *path != edit.0);
+            tree.push(*edit);
+            if through_build {
+                daemon
+                    .run_incremental_build(devmap_serve::DaemonBuildRequest { full: false })
+                    .unwrap();
+            } else {
+                warm.enqueue(edit.0);
+                assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+            }
+            let cold = Fixture::new(label);
+            write(&cold, &tree);
+            cold.daemon()
+                .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+                .unwrap();
+            for ((what, warm), (_, cold)) in graph(&warm.store()).iter().zip(graph(&cold.store())) {
+                assert_eq!(
+                    *warm, cold,
+                    "{label}: {what} after step {step} ({}), through_build={through_build}",
+                    edit.0
+                );
+            }
+        }
+        assert!(daemon.warm_cache().stats().hits as usize >= edits.len());
+    }
+}
+
+const RUST_TYPES: &str = "pub struct A;\nimpl A { pub fn hit(&self) {} }\n\
+                          pub struct B;\nimpl B { pub fn hit(&self) {} }\n";
+
+/// The type of a field, or of what a container holds, is no symbol, import or
+/// export of its file, and the calls it decides are in other files. The warm
+/// daemon kept its old index across such an edit and stored `u1 -> A.hit`.
+#[test]
+fn a_warm_daemon_follows_a_changed_field_type_into_unedited_callers() {
+    let user = "use crate::h::H;\npub fn u1(h: &H) { h.a.hit(); }\n\
+                pub fn u2(h: &H) { h.l[0].hit(); }\n";
+    assert_warm_steps_equal_cold(
+        "warm-rs-field",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/lib.rs", "pub mod t;\npub mod h;\npub mod u;\n"),
+            ("src/t.rs", RUST_TYPES),
+            (
+                "src/h.rs",
+                "use crate::t::*;\npub struct H { pub a: A, pub l: Vec<A> }\n",
+            ),
+            ("src/u.rs", user),
+        ],
+        &[
+            (
+                "src/h.rs",
+                "use crate::t::*;\npub struct H { pub a: B, pub l: Vec<A> }\n",
+            ),
+            (
+                "src/h.rs",
+                "use crate::t::*;\npub struct H { pub a: B, pub l: Vec<B> }\n",
+            ),
+        ],
+    );
+    let ts_user = "import { H } from './h';\nexport function u1(h: H) { h.a.hit(); }\n";
+    assert_warm_steps_equal_cold(
+        "warm-ts-field",
+        &[
+            (
+                "t.ts",
+                "export class A { hit() {} }\nexport class B { hit() {} }\n",
+            ),
+            (
+                "h.ts",
+                "import { A, B } from './t';\nexport class H { a: A; }\n",
+            ),
+            ("u.ts", ts_user),
+        ],
+        &[(
+            "h.ts",
+            "import { A, B } from './t';\nexport class H { a: B; }\n",
+        )],
+    );
+    let go_types = "package p\n\ntype A struct{}\n\nfunc (a A) Hit() {}\n\n\
+                    type B struct{}\n\nfunc (b B) Hit() {}\n";
+    assert_warm_steps_equal_cold(
+        "warm-go-field",
+        &[
+            ("go.mod", "module ex.com/p\n\ngo 1.22\n"),
+            ("t.go", go_types),
+            ("h.go", "package p\n\ntype H struct{ F A }\n"),
+            ("u.go", "package p\n\nfunc U1(h H) { h.F.Hit() }\n"),
+        ],
+        &[("h.go", "package p\n\ntype H struct{ F B }\n")],
+    );
+}
+
+/// A macro that starts to declare a name changes how a glob importer of the
+/// file reads that name.
+#[test]
+fn a_warm_daemon_follows_a_macro_that_starts_to_declare_a_name() {
+    let lib = "#[macro_use]\nmod mac;\npub mod t;\npub mod g;\n";
+    assert_warm_steps_equal_cold(
+        "warm-rs-macro",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/lib.rs", lib),
+            (
+                "src/mac.rs",
+                "macro_rules! say { ($($t:tt)*) => { println!($($t)*) } }\n",
+            ),
+            ("src/t.rs", "pub fn other() {}\n"),
+            (
+                "src/g.rs",
+                "use crate::t::*;\npub fn g1() { say!(\"x\"); loc(); }\nfn loc() {}\n",
+            ),
+        ],
+        &[(
+            "src/mac.rs",
+            "macro_rules! say { ($($t:tt)*) => { fn loc() {} } }\n",
+        )],
+    );
+}
+
+/// Pointing a re-export at another module moves edges between two files nobody
+/// edited. The warm daemon stored the new edges with the old god nodes and file
+/// coupling, which both still credited `p/a.py`.
+#[test]
+fn a_warm_daemon_recounts_edges_that_moved_between_unedited_files() {
+    assert_warm_steps_equal_cold(
+        "warm-py-reexport",
+        &[
+            ("p/__init__.py", "from .a import thing\n"),
+            ("p/a.py", "def thing():\n    return 1\n"),
+            ("p/b.py", "def thing():\n    return 2\n"),
+            (
+                "p/u.py",
+                "from p import thing\n\ndef u1():\n    return thing()\n",
+            ),
+        ],
+        &[
+            ("p/__init__.py", "from .b import thing\n"),
+            ("p/__init__.py", "from .b import thing\nx = 1\n"),
+            ("p/__init__.py", "from .a import thing\n"),
+        ],
+    );
+}

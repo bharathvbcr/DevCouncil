@@ -49,6 +49,8 @@
 
 mod common;
 
+include!("../../testsupport/registry_stubs.rs");
+
 use common::Built;
 use devmap_analyze::dead_tier::in_confident_branch;
 use devmap_analyze::record_identity::{is_evidence_category, is_identity_hash};
@@ -3073,14 +3075,132 @@ fn the_go_oracle_labels_name_the_fixture_build_and_score_it_clean() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The confident Calls/References edges `labels`' oracle judges wrong, and the
+/// recall rows with no use edge from the caller to a truth, by name: what a
+/// scorer test pins, since a rate alone does not say which row moved.
+fn wrong_and_missed(
+    built: &Built,
+    labels: &Labels,
+    lang: &str,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let callable: BTreeSet<&str> = built
+        .extractions
+        .iter()
+        .flat_map(|x| &x.symbols)
+        .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    let oracle = &labels.oracle[0];
+    let wrong: BTreeSet<String> = built
+        .resolution
+        .edges
+        .iter()
+        .filter(|e| {
+            matches!(e.edge_kind, EdgeKind::Calls | EdgeKind::References)
+                && e.confidence.to_millis() >= HIGH_MILLIS
+                && callable.contains(e.target_symbol.as_str())
+                && language_of(&e.source_file) == lang
+                && oracle.covered_callers.contains(&e.source_symbol)
+                && !oracle
+                    .uses
+                    .contains(&(e.source_symbol.clone(), e.target_symbol.clone()))
+        })
+        .map(|e| format!("{} -> {}", e.source_symbol, e.target_symbol))
+        .collect();
+    let any_edge: BTreeSet<(&str, &str)> = built
+        .resolution
+        .edges
+        .iter()
+        .filter(|e| is_use(e.edge_kind))
+        .map(|e| (e.source_symbol.as_str(), e.target_symbol.as_str()))
+        .collect();
+    let missed: BTreeSet<String> = labels
+        .recall
+        .iter()
+        .filter(|l| {
+            !l.truth
+                .split('|')
+                .any(|t| any_edge.contains(&(l.caller.as_str(), t)))
+        })
+        .map(|l| format!("{} {} -> {}", l.construct, l.caller, l.truth))
+        .collect();
+    (wrong, missed)
+}
+
+/// The confident edges rustlabel's oracle judges wrong on the Rust fixture.
+/// Only the last is DevMap's error.
+const RUST_JUDGED_WRONG: [&str; 5] = [
+    // DevMap sees through `const FPTR_C24: fn() -> u8 = helper_c24; ...
+    // FPTR_C24()`. rust-analyzer binds the call to the const, which is not a
+    // function, so the oracle has no such use.
+    "corelib/src/lib.rs::c24_caller -> corelib/src/lib.rs::helper_c24",
+    // `#[pm::with_use(..)]` and `#[pm::body_use(..)]` name the macro's function;
+    // an attribute is not a site the labeller asks about.
+    "scopes/src/c46.rs -> pm/src/lib.rs::with_use",
+    "scopes/src/c46b.rs -> pm/src/lib.rs::body_use",
+    // `rs.g5d`: two globs publish `made_g5`, one from a macro. rustc calls the
+    // name ambiguous (E0659); rust-analyzer picks the macro's, which no label
+    // can name, and DevMap the one it can see.
+    "callers/src/g5c.rs::call_made_g5 -> callers/src/g5v.rs::made_g5",
+    // `rs.s46a`, a known limit (known_failing.tsv): an attribute macro on a
+    // module-level item emits a `use` the resolver does not see.
+    "scopes/src/c46.rs::attr_module -> scopes/src/p_da.rs::Dup.mk16",
+];
+
+/// Labelled Rust sites DevMap declines: no edge, and a ledger row naming the
+/// call.
+const RUST_DECLINED: [&str; 21] = [
+    // `rs.g6a`, `rs.g6d`: which of two `From` impls runs depends on the
+    // argument's type, which no call site records.
+    "non_self callers/src/g6two.rs::conv_two_g6 -> callers/src/g6two.rs::Twice.from@232",
+    "non_self callers/src/g6use.rs::conv_g6 -> callers/src/g6src.rs::CmdErr.from",
+    // A macro rebinds `Dup` to the second type of that name. The fixture's row
+    // for each (`rs.s33`, `s40`-`s43`, `s45`, `s47`, `s48`, `s50`, `s51`,
+    // `s54a`, `s55a`, `s56a`) forbids the first; DevMap binds neither.
+    "non_self cfgmu/src/user.rs::via_cfg_attr -> cfgmu/src/mdb.rs::Dup.mk16",
+    "non_self macrouse/src/user.rs::via_macro_use -> macrouse/src/mdb.rs::Dup.mk16",
+    "non_self nopre/src/lib.rs::nopre_println -> nopre/src/pb.rs::Dup.mk16",
+    "non_self nostd/src/c1.rs::nostd_println -> nostd/src/nb.rs::Dup.mk16",
+    "non_self renames/src/c1.rs::aliased_bail -> renames/src/rdb.rs::Dup.mk16",
+    "non_self renames/src/c2.rs::renamed_log -> renames/src/rdb.rs::Dup.mk16",
+    "non_self scopes/src/c33.rs::mac_block -> scopes/src/p_db.rs::Dup.mk16",
+    "non_self scopes/src/c33.rs::mac_block2_value -> scopes/src/p_db.rs::Dup.mk16",
+    "non_self scopes/src/c40.rs::imported_info -> scopes/src/p_db.rs::Dup.mk16",
+    "non_self scopes/src/c42.rs::aliased_log -> scopes/src/p_db.rs::Dup.mk16",
+    "non_self scopes/src/c43.rs::attr_use -> scopes/src/p_db.rs::Dup.mk16",
+    "non_self scopes/src/c45.rs::glob_bail -> scopes/src/p_db.rs::Dup.mk16",
+    "non_self scopes/src/c45b.rs::prelude_bail -> scopes/src/p_db.rs::Dup.mk16",
+    "non_self scopes/src/c47.rs::cfg_attr_use -> scopes/src/p_db.rs::Dup.mk16",
+    "non_self scopes/src/c47b.rs::pathed_derive -> scopes/src/p_db.rs::Dup.mk16",
+    "non_self scopes/src/c48.rs::pm_bail -> scopes/src/p_db.rs::Dup.mk16",
+    "non_self scopes/src/c54.rs::cfg_import -> scopes/src/p_db.rs::Dup.mk16",
+    // `rs.s70a`, `rs.s70b`: `#[cfg(unix)]` and `#[cfg(windows)]` imports of one
+    // name. The labels are a unix host's; DevMap holds for every host.
+    "non_self scopes/src/c55.rs::alternative_imports -> scopes/src/p_da.rs::Dup.mk16",
+    "non_self scopes/src/c56.rs::alternative_globs -> scopes/src/p_da.rs::Dup.mk16",
+];
+
+/// Labelled Rust sites DevMap binds to another function of the same name.
+const RUST_BOUND_TO_A_NAMESAKE: [&str; 2] = [
+    // Two `#[cfg]` copies of `algo_c20`. The extractor names the later one
+    // `algo_c20@<byte>`, and it is the one compiled with default features;
+    // DevMap binds the bare name to the first copy.
+    "free_self corelib/src/lib.rs::c20_caller -> corelib/src/lib.rs::algo_c20@4675",
+    // `rs.s46a`, as above.
+    "non_self scopes/src/c46.rs::attr_module -> scopes/src/p_db.rs::Dup.mk16",
+];
+
+fn names(list: &[&str]) -> BTreeSet<String> {
+    list.iter().map(ToString::to_string).collect()
+}
+
 /// The committed Rust oracle labels (`rust.labels.json`, written by
 /// `rust/tools/rustlabel -root rust/testdata/accuracy/rust`) scored against the
 /// Rust fixture build. Every id the oracle names is one the build has, so the
 /// labeller's symbol ids and DevMap's agree; the two recall classes the Rust
-/// gates are set on are both measured, and every labelled site has its edge.
-/// Precision is not perfect, and the one edge it loses is named below: an
-/// oracle that binds written names does not see through a `const` function
-/// pointer.
+/// gates are set on are both measured. The edges the oracle judges wrong and
+/// the labelled sites with no edge are pinned by name, each with its reason, so
+/// one more of either fails.
 #[test]
 fn the_rust_oracle_labels_name_the_fixture_build_and_score_it() {
     let (dir, _) = fixture_checkout("rust", "rustlabel");
@@ -3136,27 +3256,41 @@ fn the_rust_oracle_labels_name_the_fixture_build_and_score_it() {
         "rust fixture scored against rustlabel: recall {} honest_miss {} unique {}",
         rust["recall"], rust["honest_miss"], rust["unique_global_precision"]
     );
+    let (wrong, missed) = wrong_and_missed(&built, &labels, "rust");
+    eprintln!("judged wrong: {wrong:#?}\nmissed: {missed:#?}");
     let precision = &rust["confident_edge_precision"];
     let (total, correct) = (
         precision["total"].as_u64().unwrap(),
         precision["correct"].as_u64().unwrap(),
     );
     assert!(total > 50, "{rust}");
-    // `c24_caller -> helper_c24` is DevMap seeing through `const FPTR_C24:
-    // fn() -> u8 = helper_c24; ... FPTR_C24()`. rust-analyzer binds the call to
-    // the const, which is not a function, so the oracle has no such use: the
-    // edge is judged wrong without being wrong. Nothing else may be.
-    assert!(total - correct <= 1, "{rust}");
+    assert_eq!(total - correct, wrong.len() as u64, "{rust}");
+    assert_eq!(wrong, names(&RUST_JUDGED_WRONG), "{rust}");
     for class in ["free_self", "non_self"] {
         let counts = &rust["recall"]["by_construct"][class];
         assert!(
             counts["total"].as_u64().unwrap() > 20,
             "{class} is not measured on the fixture: {rust}"
         );
-        assert_eq!(counts["correct"], counts["total"], "{class}: {rust}");
     }
-    assert_eq!(rust["recall"]["present"], rust["recall"]["total"], "{rust}");
-    assert_eq!(rust["honest_miss"]["absent"], 0, "{rust}");
+    assert_eq!(
+        missed,
+        &names(&RUST_DECLINED) | &names(&RUST_BOUND_TO_A_NAMESAKE),
+        "{rust}"
+    );
+    // A miss is honest when the ledger names the call. None is silent, and the
+    // calls bound to a namesake are the two known ones.
+    assert_eq!(
+        rust["honest_miss"],
+        json!({
+            "absent": missed.len(),
+            "recorded": RUST_DECLINED.len(),
+            "silent": 0,
+            "wrongly_bound": RUST_BOUND_TO_A_NAMESAKE.len(),
+            "rate": 1.0,
+        }),
+        "{rust}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3166,13 +3300,14 @@ fn the_rust_oracle_labels_name_the_fixture_build_and_score_it() {
 ///   known static limits (`rs.g6a` argument-driven `From` impl, renamed Cargo
 ///   dependencies, macro-generated imports), reduces `uninferred_receiver`
 ///   counts, tags every enriched edge with `lsp:rust-analyzer@...`, rejects
-///   stdlib targets outside the repo, and achieves full recall on both
-///   `free_self` and `non_self`.
+///   stdlib targets outside the repo, and leaves only the labelled sites the
+///   static pass bound to a namesake (`RUST_BOUND_TO_A_NAMESAKE`).
 /// - When `rust-analyzer` is absent, enrichment skips cleanly and preserves
 ///   the exact static graph.
 #[test]
 fn the_rust_fixture_enrichment_resolves_rs_g6a_and_preserves_static_fallback() {
     let (dir, _) = fixture_checkout("rust", "rust-enrichment");
+    let stubs = registry_stubs::install(&dir);
     let static_built = common::build(&dir);
     let has_rs_g6a = |built: &Built| {
         built.resolution.edges.iter().any(|edge| {
@@ -3210,7 +3345,7 @@ fn the_rust_fixture_enrichment_resolves_rs_g6a_and_preserves_static_fallback() {
         assert!(
             enriched_built.resolution.edges.iter().any(|edge| {
                 edge.source_symbol == "renames/src/c1.rs::aliased_bail"
-                    && edge.target_symbol == "renames/src/rda.rs::Dup.mk16"
+                    && edge.target_symbol == "renames/src/rdb.rs::Dup.mk16"
             }),
             "renamed Cargo dependency call must resolve under rust-analyzer enrichment"
         );
@@ -3257,18 +3392,10 @@ fn the_rust_fixture_enrichment_resolves_rs_g6a_and_preserves_static_fallback() {
         let path = accuracy_root().join("rust.labels.json");
         let raw = std::fs::read_to_string(&path).unwrap();
         let labels = parse_labels(&raw).unwrap();
-        let scored = score_labels(
-            "FixtureEnriched",
-            &enriched_built,
-            &labels,
-            &["rust".to_string()],
-        )
-        .unwrap();
-        let rust = &scored["rust"];
-        for class in ["free_self", "non_self"] {
-            let counts = &rust["recall"]["by_construct"][class];
-            assert_eq!(counts["correct"], counts["total"], "{class}: {rust}");
-        }
+        // Enrichment asks about calls the static pass left open. It does not
+        // revisit one already bound, so those two sites stay.
+        let (_, missed) = wrong_and_missed(&enriched_built, &labels, "rust");
+        assert_eq!(missed, names(&RUST_BOUND_TO_A_NAMESAKE));
     } else {
         // Zero-toolchain environment: static graph must be preserved intact.
         assert_eq!(report.edges_added, 0);
@@ -3277,6 +3404,7 @@ fn the_rust_fixture_enrichment_resolves_rs_g6a_and_preserves_static_fallback() {
             static_built.resolution.edges.len()
         );
     }
+    let _ = std::fs::remove_dir_all(&stubs);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3335,47 +3463,7 @@ fn the_ts_oracle_labels_name_the_fixture_build_and_score_it() {
 
     // The confident edges the oracle judges wrong, and the recall rows DevMap
     // misses, by name: each is one the fixture was written to hold.
-    let callable: BTreeSet<&str> = built
-        .extractions
-        .iter()
-        .flat_map(|x| &x.symbols)
-        .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
-        .map(|s| s.qualified_name.as_str())
-        .collect();
-    let oracle = &labels.oracle[0];
-    let wrong: BTreeSet<String> = built
-        .resolution
-        .edges
-        .iter()
-        .filter(|e| {
-            matches!(e.edge_kind, EdgeKind::Calls | EdgeKind::References)
-                && e.confidence.to_millis() >= HIGH_MILLIS
-                && callable.contains(e.target_symbol.as_str())
-                && language_of(&e.source_file) == "typescript"
-                && oracle.covered_callers.contains(&e.source_symbol)
-                && !oracle
-                    .uses
-                    .contains(&(e.source_symbol.clone(), e.target_symbol.clone()))
-        })
-        .map(|e| format!("{} -> {}", e.source_symbol, e.target_symbol))
-        .collect();
-    let any_edge: BTreeSet<(&str, &str)> = built
-        .resolution
-        .edges
-        .iter()
-        .filter(|e| is_use(e.edge_kind))
-        .map(|e| (e.source_symbol.as_str(), e.target_symbol.as_str()))
-        .collect();
-    let missed: BTreeSet<String> = labels
-        .recall
-        .iter()
-        .filter(|l| {
-            !l.truth
-                .split('|')
-                .any(|t| any_edge.contains(&(l.caller.as_str(), t)))
-        })
-        .map(|l| format!("{} {} -> {}", l.construct, l.caller, l.truth))
-        .collect();
+    let (wrong, missed) = wrong_and_missed(&built, &labels, "typescript");
     eprintln!("judged wrong: {wrong:#?}\nmissed: {missed:#?}");
     let precision = &ts["confident_edge_precision"];
     assert!(precision["total"].as_u64().unwrap() > 50, "{ts}");

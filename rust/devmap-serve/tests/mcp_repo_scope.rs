@@ -1779,14 +1779,19 @@ async fn mcp_stacked_graph_tools_merge_delta_with_zero_writes_and_refuse_legacy_
         "an MCP read changed the shared base"
     );
     let after = state_snapshot(&state);
-    // `stack/sessions/` is the MCP query log (`session_log`), which every
-    // `tools/call` appends to beside the store. It is documented, best-effort
+    assert!(
+        after.contains_key(Path::new("sessions/live.jsonl")),
+        "the lane's queries must be logged beside its lease: {:?}",
+        after.keys().collect::<Vec<_>>()
+    );
+    // `sessions/` is the MCP query log (`session_log`), which every
+    // `tools/call` appends to beside the lane's lease. It is documented, best-effort
     // telemetry and holds neither the base, the lease nor the delta, so it is the
     // one thing a read may write.
     let changed: Vec<&PathBuf> = before
         .keys()
         .chain(after.keys())
-        .filter(|path| !path.starts_with("stack/sessions"))
+        .filter(|path| !path.starts_with("sessions"))
         .filter(|path| before.get(*path) != after.get(*path))
         .collect();
     assert!(
@@ -2484,6 +2489,9 @@ async fn stacked_semantic_conflicts_scans_worktree_root_not_donor_root() {
         let out = std::process::Command::new("git")
             .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
             .args(["-c", "commit.gpgSign=false", "-c", "core.hooksPath="])
+            // Git for Windows checks files out with CRLF under its default
+            // autocrlf=true, which would change the donor after it was indexed.
+            .args(["-c", "core.autocrlf=false"])
             .args(args)
             .current_dir(dir)
             .output()

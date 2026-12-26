@@ -126,6 +126,8 @@ mod import_paths_resolve_to_real_files;
 #[cfg(feature = "parse")]
 mod imports_stay_in_the_named_tree;
 #[cfg(feature = "parse")]
+mod index_projection_parity;
+#[cfg(feature = "parse")]
 mod interface_dispatch_and_receiver_chains;
 #[cfg(feature = "parse")]
 mod java_records_and_enum_members;
@@ -147,6 +149,8 @@ mod language_server_edges;
 mod markup_selectors_resolve;
 #[cfg(feature = "parse")]
 mod module_singleton_receivers;
+#[cfg(feature = "parse")]
+mod module_value_index_scales;
 #[cfg(feature = "parse")]
 mod namespace_over_a_barrel;
 #[cfg(feature = "parse")]
@@ -204,6 +208,8 @@ mod python_residue_attack;
 #[cfg(feature = "parse")]
 mod python_residue_attack2;
 #[cfg(feature = "parse")]
+mod python_star_import_all;
+#[cfg(feature = "parse")]
 mod python_sys_path_imports;
 #[cfg(feature = "parse")]
 mod qualified_module_paths;
@@ -245,6 +251,8 @@ mod rust_element_of_rayon_default_self;
 #[cfg(feature = "parse")]
 mod rust_glob_publication;
 #[cfg(feature = "parse")]
+mod rust_guard_and_accessor_receivers;
+#[cfg(feature = "parse")]
 mod rust_macro_and_glob_scope;
 #[cfg(feature = "parse")]
 mod rust_macro_rebinding_sources;
@@ -265,6 +273,8 @@ mod rust_same_file_typed_receiver;
 #[cfg(feature = "parse")]
 mod rust_scope_manifest_generic;
 #[cfg(feature = "parse")]
+mod rust_scope_recall;
+#[cfg(feature = "parse")]
 mod rust_self_type;
 #[cfg(feature = "parse")]
 mod rust_trait_dispatch;
@@ -282,6 +292,8 @@ mod self_in_a_type_is_that_type;
 mod semantic_scope_and_identity;
 #[cfg(feature = "parse")]
 mod shell_source_resolves;
+#[cfg(feature = "parse")]
+mod stored_extractions_resolve_like_fresh_ones;
 #[cfg(feature = "parse")]
 mod structural_object_types;
 #[cfg(feature = "parse")]

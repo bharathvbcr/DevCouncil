@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
@@ -204,5 +207,191 @@ func TestReviewUsageErrors(t *testing.T) {
 		if code, out := cli(t, args...); code != 2 {
 			t.Errorf("%v: exit %d, want 2: %s", args, code, out)
 		}
+	}
+}
+
+// waiverRoot is a repository directory that trusts one key, and that key.
+func waiverRoot(t *testing.T) (root, key string) {
+	t.Helper()
+	root, key = t.TempDir(), reviewKey(t)
+	keyID, priv, err := dc.LoadSigningKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, err := dc.PublicSignerLine(keyID, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, ".devcouncil"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, dc.ReviewSignersRel), []byte(`{"signers":[`+line+`]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "a.py"),
+		[]byte("def parse():\n    # allow-stub: waiting on the v2 API\n    raise NotImplementedError\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return root, key
+}
+
+// The waiver the command writes is one verify honours, for the stub it names
+// and nothing else.
+func TestReviewWaiveStubWritesAWaiverVerifyHonours(t *testing.T) {
+	root, key := waiverRoot(t)
+	waive := func(extra ...string) (int, string) {
+		return cli(t, append([]string{"review", "waive-stub", "--sign-key", key, "--project-root", root}, extra...)...)
+	}
+	code, out := waive("--path", "./a.py", "--reason", "waiting on the v2 API", "--task", "TASK-1", "--json")
+	var receipt struct {
+		OK          bool `json:"ok"`
+		Added       bool `json:"added"`
+		MarkerFound bool `json:"marker_found"`
+	}
+	if err := json.Unmarshal([]byte(out), &receipt); err != nil || code != 0 || !receipt.OK || !receipt.Added || !receipt.MarkerFound {
+		t.Fatalf("exit %d: %s (%v)", code, out, err)
+	}
+	// A second waiver joins the first; repeating one adds nothing.
+	if code, out := waive("--path", "b.py", "--reason", "a <b> & c"); code != 0 || !strings.Contains(out, "waives nothing until") {
+		t.Fatalf("a waiver for a stub that is not there was not flagged: exit %d: %s", code, out)
+	}
+	if code, out := waive("--path", "b.py", "--reason", "a <b> & c"); code != 0 || !strings.Contains(out, "already holds") {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+
+	set, err := dc.LoadStubWaivers(root)
+	if err != nil || len(set.Waivers) != 2 {
+		t.Fatalf("waivers %+v (%v), want 2", set, err)
+	}
+	signers, err := dc.LoadReviewSigners(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const message = "stub allowed: waiting on the v2 API (was: added code whose body is a placeholder)"
+	for _, tc := range []struct {
+		task, path, message string
+		want                bool
+	}{
+		{"TASK-1", "a.py", message, true},
+		{"TASK-2", "a.py", message, false},
+		{"TASK-1", "c.py", message, false},
+		{"TASK-1", "a.py", "stub allowed: some other reason", false},
+		{"TASK-2", "b.py", "stub allowed: a <b> & c", true},
+	} {
+		if got := set.Authorizes(tc.task, tc.path, tc.message, signers); got != tc.want {
+			t.Errorf("Authorizes(%s, %s, %q) = %v, want %v", tc.task, tc.path, tc.message, got, tc.want)
+		}
+	}
+}
+
+// dcverify trims comment punctuation from both ends of a declared reason before
+// verify matches it. The text a person copies from the comment must still sign a
+// waiver that covers the stub, so each row goes through the real dcverify.
+func TestReviewWaiveStubCoversAReasonDcverifyTrims(t *testing.T) {
+	bin := testsupport.DCVerify(t)
+	for _, tc := range []struct{ name, path, open, reason, end string }{
+		{"plain", "a.py", "# allow-stub: ", "waiting on the v2 API", ""},
+		{"closing parenthesis", "a.py", "# allow-stub: ", "waiting on the parser rewrite (v2)", ""},
+		{"trailing slash", "a.py", "# allow-stub: ", "see https://tracker.example/issue/12/", ""},
+		{"trailing star", "a.py", "# allow-stub: ", "port from C*", ""},
+		{"trailing arrow", "a.py", "# allow-stub: ", "moves to the new parser ->", ""},
+		{"opening parenthesis", "a.py", "# allow-stub: ", "(v2) parser rewrite", ""},
+		{"leading equals", "a.py", "# allow-stub: ", "== the old parser", ""},
+		{"marker in capitals", "a.py", "# ALLOW-STUB: ", "waiting on the v2 API", ""},
+		{"block comment", "a.rs", "/* allow-stub: ", "waiting on the parser (v2)", " */"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, key := waiverRoot(t)
+			marker := "    " + tc.open + tc.reason + tc.end
+			lines := []string{"def parse():", marker, "    raise NotImplementedError"}
+			if tc.path == "a.rs" {
+				lines = []string{"pub fn parse() {", marker, "    todo!()", "}"}
+			}
+			if err := os.WriteFile(filepath.Join(root, tc.path), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, out := cli(t, "review", "waive-stub", "--path", tc.path, "--reason", tc.reason, "--sign-key", key, "--project-root", root, "--json")
+			if code != 0 || !strings.Contains(strings.ReplaceAll(out, " ", ""), `"marker_found":true`) {
+				t.Fatalf("exit %d: %s", code, out)
+			}
+
+			in := verify.Input{
+				Task:     &store.Task{ID: "TASK-1", PlannedFiles: []dc.PlannedFile{{Path: tc.path, AllowedChange: dc.ChangeCreate}}},
+				GateMode: "enforce", ChangedFiles: []string{tc.path}, WorkPresent: true, Rigor: dcverify.New(bin, root),
+				DiffContent: fmt.Sprintf("diff --git a/%[1]s b/%[1]s\nnew file mode 100644\n--- /dev/null\n+++ b/%[1]s\n@@ -0,0 +1,%[2]d @@\n+%[3]s\n",
+					tc.path, len(lines), strings.Join(lines, "\n+")),
+			}
+			stubGaps := func() (declared, blocking int) {
+				gaps, _ := verify.Run(context.Background(), in)
+				for _, g := range gaps {
+					if strings.HasPrefix(g.GapType, "stub_") {
+						declared++
+						if g.Blocking {
+							blocking++
+						}
+					}
+				}
+				return declared, blocking
+			}
+			if declared, blocking := stubGaps(); declared == 0 || blocking == 0 {
+				t.Fatalf("without a waiver: %d stub gaps, %d blocking; want the stub to block", declared, blocking)
+			}
+			var err error
+			if in.StubWaivers, err = dc.LoadStubWaivers(root); err != nil {
+				t.Fatal(err)
+			}
+			if in.StubSigners, err = dc.LoadReviewSigners(root); err != nil {
+				t.Fatal(err)
+			}
+			if declared, blocking := stubGaps(); declared == 0 || blocking != 0 {
+				t.Errorf("with waiver %+v: %d stub gaps, %d blocking; want the stub waived", in.StubWaivers.Waivers, declared, blocking)
+			}
+		})
+	}
+}
+
+// Whatever would leave a waiver verify does not honour, or a waivers file it
+// cannot trust, is refused and leaves the file as it was.
+func TestReviewWaiveStubRefusesAndWritesNothing(t *testing.T) {
+	root, key := waiverRoot(t)
+	untrusted := filepath.Join(t.TempDir(), "other.json")
+	if code, out := cli(t, "review", "keygen", "--key-id", "other", "--out", untrusted); code != 0 {
+		t.Fatalf("keygen: %d %s", code, out)
+	}
+	file := filepath.Join(root, dc.StubWaiversRel)
+	for name, tc := range map[string]struct {
+		args []string
+		code int
+	}{
+		"no key":            {[]string{"--path", "a.py", "--reason", "r"}, 2},
+		"no reason":         {[]string{"--path", "a.py", "--sign-key", key}, 2},
+		"blank reason":      {[]string{"--path", "a.py", "--reason", "  ", "--sign-key", key}, 2},
+		"only punctuation":  {[]string{"--path", "a.py", "--reason", "(-->)", "--sign-key", key}, 2},
+		"two-line reason":   {[]string{"--path", "a.py", "--reason", "a\nb", "--sign-key", key}, 2},
+		"reason not UTF-8":  {[]string{"--path", "a.py", "--reason", "a\xffb", "--sign-key", key}, 2},
+		"absolute path":     {[]string{"--path", "/etc/passwd", "--reason", "r", "--sign-key", key}, 2},
+		"path outside":      {[]string{"--path", "../a.py", "--reason", "r", "--sign-key", key}, 2},
+		"the repository":    {[]string{"--path", ".", "--reason", "r", "--sign-key", key}, 2},
+		"untrusted key":     {[]string{"--path", "a.py", "--reason", "r", "--sign-key", untrusted}, 1},
+		"missing key file":  {[]string{"--path", "a.py", "--reason", "r", "--sign-key", key + ".no"}, 1},
+		"an extra argument": {[]string{"--path", "a.py", "--reason", "r", "--sign-key", key, "x"}, 2},
+	} {
+		if code, out := cli(t, append([]string{"review", "waive-stub", "--project-root", root}, tc.args...)...); code != tc.code {
+			t.Errorf("%s: exit %d, want %d: %s", name, code, tc.code, out)
+		}
+		if _, err := os.Lstat(file); !os.IsNotExist(err) {
+			t.Fatalf("%s: a waivers file was written (%v)", name, err)
+		}
+	}
+
+	const damaged = `{"waivers":[{"path":"a.py"`
+	if err := os.WriteFile(file, []byte(damaged), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := cli(t, "review", "waive-stub", "--path", "a.py", "--reason", "r", "--sign-key", key, "--project-root", root); code != 1 {
+		t.Errorf("a damaged waivers file: exit %d, want 1: %s", code, out)
+	}
+	if got, err := os.ReadFile(file); err != nil || string(got) != damaged {
+		t.Errorf("the damaged file was replaced: %q (%v)", got, err)
 	}
 }

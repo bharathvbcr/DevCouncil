@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,7 +15,9 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
-const maxStandaloneSiblings = 31 // 1 target + up to 31 siblings = 32 max merge-queue targets
+// maxStandaloneSiblings caps the merge-queue plan only: 1 target + up to 31
+// siblings = 32 max planner targets. merge-tree is pairwise and has no such limit.
+const maxStandaloneSiblings = 31
 
 type stringSliceFlag []string
 
@@ -61,6 +64,98 @@ type resolvedSiblingRef struct {
 	HeadSHA string
 }
 
+// attachStandaloneSiblingChecks runs the opt-in sibling checks and records them
+// on in. A sibling a requested check did not cover is always recorded as an
+// error, never left out. The returned notice, if any, tells the author what was
+// not compared, because the report's degraded entries carry fixed text only.
+func attachStandaloneSiblingChecks(
+	ctx context.Context,
+	opts prGateEvalOptions,
+	git *proc.GitSession,
+	mergeBaseSHA string,
+	headSHA string,
+	in *prgate.EvalInput,
+) *prgate.NoticeItem {
+	summary, conflicts, resolved, unresolved := runStandaloneMergeTree(ctx, opts.Root, git, headSHA, opts.Siblings, opts.MergeTree)
+	if len(resolved) == 0 && unresolved == 0 {
+		return noSiblingNotice()
+	}
+	in.MergeTree = summary
+	if opts.MergeTree {
+		in.MergeQueueExternalScope = "target_vs_siblings"
+	}
+	if !opts.MergeQueue {
+		return nil
+	}
+
+	planned, plannedConflicts := capPlanSiblings(resolved, conflicts)
+	var planErr error
+	var notice *prgate.NoticeItem
+	if len(planned) > 0 {
+		devmapBin, err := resolvePRGateDevmap(opts.Root, opts.DevmapFlag)
+		if err != nil {
+			planErr = err
+		} else {
+			mqCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
+			defer cancel()
+			in.MergeQueuePlan, in.MergeQueueLabels, planErr = runStandaloneMergeQueuePlan(
+				mqCtx, opts.Root, git, devmapBin, mergeBaseSHA, headSHA, planned, plannedConflicts, opts.Timeout)
+		}
+	}
+	if unplanned := unresolved + len(resolved) - len(planned); unplanned > 0 {
+		reason := fmt.Sprintf("%d requested sibling(s) not planned: %d unresolved, %d over the limit of %d",
+			unplanned, unresolved, len(resolved)-len(planned), maxStandaloneSiblings)
+		planErr = errors.Join(planErr, errors.New(reason))
+		notice = &prgate.NoticeItem{
+			Code:    "merge_queue_siblings_not_planned",
+			Message: "The merge-queue plan is incomplete: " + reason + ".",
+		}
+		if in.MergeQueuePlan != nil {
+			// The planner verified only the targets it was given.
+			in.MergeQueuePlan.Verified = false
+			if in.MergeQueuePlan.DegradedReason == "" {
+				in.MergeQueuePlan.DegradedReason = reason
+			}
+		}
+	}
+	in.MergeQueueErr = planErr
+	return notice
+}
+
+// capPlanSiblings returns the siblings that fit in one merge-queue plan, and
+// the conflicts among those targets: a conflict may only name a planned target.
+func capPlanSiblings(resolved []resolvedSiblingRef, conflicts []devmap.ExternalConflictPair) ([]resolvedSiblingRef, []devmap.ExternalConflictPair) {
+	if len(resolved) <= maxStandaloneSiblings {
+		return resolved, conflicts
+	}
+	planned := resolved[:maxStandaloneSiblings]
+	inPlan := make(map[string]struct{}, len(planned))
+	for _, s := range planned {
+		inPlan[s.HeadSHA] = struct{}{}
+	}
+	var kept []devmap.ExternalConflictPair
+	for _, c := range conflicts {
+		if _, ok := inPlan[c.TargetB]; ok {
+			kept = append(kept, c)
+		}
+	}
+	return planned, kept
+}
+
+// noSiblingNotice says that a requested sibling check had nothing to compare. An
+// empty queue is normal, so it does not degrade the gate, but the report must
+// not look as if the check ran.
+func noSiblingNotice() *prgate.NoticeItem {
+	return &prgate.NoticeItem{
+		Code:    "no_sibling_to_compare",
+		Message: "Merge-tree or merge-queue checks were requested, but no sibling other than the PR head was given; they did not run.",
+	}
+}
+
+// runStandaloneMergeTree resolves siblings and, with runMergeTree, checks each
+// against headSHA. The last result counts siblings that did not resolve, so a
+// caller without a summary can still tell they were dropped. A ref that names
+// headSHA or an already seen commit is skipped, not failed.
 func runStandaloneMergeTree(
 	ctx context.Context,
 	repoDir string,
@@ -68,7 +163,7 @@ func runStandaloneMergeTree(
 	headSHA string,
 	siblings []string,
 	runMergeTree bool,
-) (*prgate.MergeTreeSummary, []devmap.ExternalConflictPair, []resolvedSiblingRef) {
+) (*prgate.MergeTreeSummary, []devmap.ExternalConflictPair, []resolvedSiblingRef, int) {
 	var summary *prgate.MergeTreeSummary
 	if runMergeTree {
 		summary = &prgate.MergeTreeSummary{
@@ -77,16 +172,14 @@ func runStandaloneMergeTree(
 	}
 	var externalConflicts []devmap.ExternalConflictPair
 	var resolved []resolvedSiblingRef
+	unresolved := 0
 	seenSHA := map[string]struct{}{headSHA: {}}
 
 	for _, rawRef := range siblings {
-		if len(resolved) >= maxStandaloneSiblings {
-			break
-		}
 		sibSHA, err := gitrev.ResolveRevSession(ctx, git, rawRef)
 		if err != nil {
+			unresolved++
 			if summary != nil {
-				summary.SiblingsChecked++
 				summary.Results = append(summary.Results, prgate.MergeTreeSiblingResult{
 					Ref:   rawRef,
 					Error: "resolve_failed",
@@ -107,7 +200,6 @@ func runStandaloneMergeTree(
 			continue
 		}
 
-		summary.SiblingsChecked++
 		res := prgate.MergeTreeSiblingResult{
 			Ref:     rawRef,
 			HeadSHA: sibSHA,
@@ -124,6 +216,7 @@ func runStandaloneMergeTree(
 			summary.Results = append(summary.Results, res)
 			continue
 		}
+		summary.SiblingsChecked++
 		if hasConflict {
 			res.HasConflict = true
 			res.ConflictPaths = conflictPaths
@@ -138,7 +231,7 @@ func runStandaloneMergeTree(
 		summary.Results = append(summary.Results, res)
 	}
 
-	return summary, externalConflicts, resolved
+	return summary, externalConflicts, resolved, unresolved
 }
 
 func runStandaloneMergeQueuePlan(

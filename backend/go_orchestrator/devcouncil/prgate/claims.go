@@ -234,9 +234,14 @@ func CheckRemoteClaimCollisions(ctx context.Context, git *proc.GitSession, blast
 	runner := gitrev.SessionRunner{Session: git, Limit: maxClaimsRefListingBytes}
 
 	// Check whether refs/notes/waylode-claims exists in this repository.
-	if _, err := runner.Output(ctx, git.Root(), "git", "rev-parse", "--verify", "--quiet", ClaimsNotesRef); err != nil {
-		// Absent notes ref is normal when a repository has not published branch claims yet.
-		res.NotesRefFound = false
+	if ref, err := git.RunEnv(ctx, maxClaimNoteBytes, []string{"LC_ALL=C"}, "rev-parse", "--verify", "--quiet", ClaimsNotesRef); err != nil {
+		// Absent notes ref (exit 1) is normal when a repository has not published
+		// branch claims yet. Git also exits 1 for a ref it cannot follow, with only
+		// a warning naming the ref; that and any other failure is unknown.
+		if ref.ExitCode != 1 || strings.Contains(string(ref.Stderr), ClaimsNotesRef) {
+			res.Incomplete = true
+			res.IncompleteReason = "notes_ref_unreadable"
+		}
 		return res
 	}
 	res.NotesRefFound = true
@@ -248,6 +253,8 @@ func CheckRemoteClaimCollisions(ctx context.Context, git *proc.GitSession, blast
 		res.IncompleteReason = "remote_refs_unavailable"
 		return res
 	}
+
+	merged := mergedRemoteHeads(ctx, runner, headSHA, baseSHA)
 
 	type peerHead struct {
 		ref string
@@ -271,6 +278,9 @@ func CheckRemoteClaimCollisions(ctx context.Context, git *proc.GitSession, blast
 			continue
 		}
 		if sha == headSHA || sha == baseSHA {
+			continue
+		}
+		if _, ok := merged[sha]; ok {
 			continue
 		}
 		peers = append(peers, peerHead{ref: refName, sha: sha})
@@ -329,8 +339,21 @@ func CheckRemoteClaimCollisions(ctx context.Context, git *proc.GitSession, blast
 
 	if blast != nil {
 		matches := MatchBlastSeedsAgainstClaims(blast.Seeds, peerClaims, headSHA)
-		if matches != nil {
-			res.Collisions = matches
+		landed := make(map[string]bool)
+		for _, m := range matches {
+			if _, isTip := seenSHA[m.PeerHeadSHA]; isTip {
+				if sameBlob(ctx, runner, baseSHA, m.PeerHeadSHA, m.Path) {
+					continue
+				}
+				// One merge answers for every path the peer claims.
+				if _, asked := landed[m.PeerHeadSHA]; !asked {
+					landed[m.PeerHeadSHA] = mergeAddsNothing(ctx, runner, baseSHA, m.PeerHeadSHA)
+				}
+				if landed[m.PeerHeadSHA] {
+					continue
+				}
+			}
+			res.Collisions = append(res.Collisions, m)
 		}
 		if len(peerClaims) > 0 && blast.Truncation.Cut("/seeds") {
 			// What matched is real; the seeds that were cut were not compared.
@@ -339,6 +362,66 @@ func CheckRemoteClaimCollisions(ctx context.Context, git *proc.GitSession, blast
 		}
 	}
 	return res
+}
+
+// mergedRemoteHeads returns the remote heads already contained in head or base:
+// their work has landed, so their claims are no longer active. A listing that
+// fails, or a shallow history that hides the ancestry, leaves a head out of the
+// set, and its claims are then still compared.
+func mergedRemoteHeads(ctx context.Context, runner gitrev.SessionRunner, headSHA, baseSHA string) map[string]struct{} {
+	merged := make(map[string]struct{})
+	for _, into := range []string{headSHA, baseSHA} {
+		if !gitrev.IsRefToken(into) {
+			continue
+		}
+		out, err := runner.Output(ctx, runner.Session.Root(), "git", "for-each-ref", "--format=%(objectname)", "--merged="+into, "refs/remotes/")
+		if err != nil {
+			continue
+		}
+		for _, sha := range strings.Fields(string(out)) {
+			merged[sha] = struct{}{}
+		}
+	}
+	return merged
+}
+
+// sameBlob reports whether path is the same file content in both commits. A
+// squash- or rebase-merged branch is not an ancestor of base, but its version
+// of the claimed file is base's version, so it holds nothing to collide with.
+// Any read that fails, including a path missing on either side, answers false.
+func sameBlob(ctx context.Context, runner gitrev.SessionRunner, baseSHA, peerSHA, path string) bool {
+	if !gitrev.IsRefToken(baseSHA) {
+		return false
+	}
+	blob := func(rev string) string {
+		out, err := runner.Output(ctx, runner.Session.Root(), "git", "rev-parse", "--verify", "--quiet", rev+":"+path)
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(out))
+	}
+	base := blob(baseSHA)
+	return base != "" && base == blob(peerSHA)
+}
+
+// mergeAddsNothing reports whether merging peer into base would give base's own
+// tree. That finds a squash- or rebase-merged branch whose claimed file also
+// changed elsewhere on base, which sameBlob cannot. A conflict, an unrelated
+// history or a git without `merge-tree --write-tree` answers false.
+func mergeAddsNothing(ctx context.Context, runner gitrev.SessionRunner, baseSHA, peerSHA string) bool {
+	if !gitrev.IsRefToken(baseSHA) || !gitrev.IsRefToken(peerSHA) {
+		return false
+	}
+	baseTree, err := runner.Output(ctx, runner.Session.Root(), "git", "rev-parse", "--verify", "--quiet", baseSHA+"^{tree}")
+	if err != nil {
+		return false
+	}
+	merged, err := runner.Output(ctx, runner.Session.Root(), "git", "merge-tree", "--write-tree", "--no-messages", baseSHA, peerSHA)
+	if err != nil {
+		return false
+	}
+	tree := strings.TrimSpace(string(baseTree))
+	return tree != "" && tree == strings.TrimSpace(string(merged))
 }
 
 func isNoNoteError(err error) bool {

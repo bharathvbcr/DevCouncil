@@ -554,61 +554,21 @@ func (r *CLIRunner) prepareWarmMirrorWorktree(
 		}
 	}
 
-	shallowPath := filepath.Join(mirrorDir, "shallow")
-
-	// Fetch base + head only if either commit is missing or merge-base does not yet resolve.
-	hasBase := commitExists(runCtx, mirrorDir, noAuthGitEnv, req.BaseSHA)
-	hasHead := commitExists(runCtx, mirrorDir, noAuthGitEnv, req.HeadSHA)
-	if !hasBase || !hasHead {
-		if _, err := mirrorGit(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--depth=%d", initialDepth), "origin", req.BaseSHA, req.HeadSHA); err != nil {
-			return nil, nil, err
-		}
+	history := &repocache.History{
+		GitDir:            mirrorDir,
+		ScratchDir:        lease.FetchScratchDir(),
+		RemoteURL:         req.CloneURL,
+		FetchEnv:          fetchEnv,
+		NoAuthEnv:         noAuthGitEnv,
+		InitialDepth:      initialDepth,
+		MaxDepth:          maxDepth,
+		MaxDeepenAttempts: maxDeepenAttempts,
+		Maintain:          true,
 	}
-
-	fetchedDepth := initialDepth
-	deepenStep := initialDepth
-	for attempt := 0; ; attempt++ {
-		mb, mbErr := mirrorGit(noAuthGitEnv, "merge-base", req.BaseSHA, req.HeadSHA)
-		if mbErr == nil && gitrev.IsSHA40(mb) {
-			break
-		}
-		if runCtx.Err() != nil {
-			if mbErr != nil {
-				return nil, nil, mbErr
-			}
-			return nil, nil, runCtx.Err()
-		}
-		if _, statErr := os.Stat(shallowPath); statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) {
-				if mbErr != nil {
-					return nil, nil, fmt.Errorf("git merge-base failed after fetching full reachable history (unrelated histories): %w", mbErr)
-				}
-				return nil, nil, fmt.Errorf("git merge-base returned invalid commit SHA %q after fetching full reachable history", mb)
-			}
-			return nil, nil, fmt.Errorf("stat shallow marker: %w", statErr)
-		}
-		if attempt >= maxDeepenAttempts || fetchedDepth >= maxDepth {
-			if mbErr != nil {
-				return nil, nil, fmt.Errorf("git merge-base did not resolve within shallow fetch depth limit (%d): %w", fetchedDepth, mbErr)
-			}
-			return nil, nil, fmt.Errorf("git merge-base returned invalid commit SHA %q within shallow fetch depth limit (%d)", mb, fetchedDepth)
-		}
-		step := deepenStep
-		if remaining := maxDepth - fetchedDepth; step > remaining {
-			step = remaining
-		}
-		if _, err := mirrorGit(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--deepen=%d", step), "origin", req.BaseSHA, req.HeadSHA); err != nil {
-			return nil, nil, err
-		}
-		fetchedDepth += step
-		deepenStep *= 2
+	if err := history.EnsureMergeBases(runCtx, repocache.RevPair{A: req.BaseSHA, B: req.HeadSHA}); err != nil {
+		return nil, nil, err
 	}
-
-	fetchedSiblings, dedupDegraded := fetchSiblingsBounded(
-		runCtx, mirrorDir, shallowPath, req,
-		fetchEnv, noAuthGitEnv,
-		initialDepth, maxDepth, maxDeepenAttempts,
-	)
+	fetchedSiblings, dedupDegraded := fetchSiblingsBounded(runCtx, history, req)
 
 	// CRITICAL SECURITY INVARIANT (C3): destroy the installation token and
 	// askpass helper IMMEDIATELY after `git fetch` — before attaching any
@@ -647,55 +607,20 @@ func (r *CLIRunner) prepareEphemeralRepo(
 	// Avoid --filter=blob:none: partial clones configure a promisor remote that
 	// triggers lazy network fetches during checkout and `devcouncil pr-gate`,
 	// breaking private repositories after purgeAuthFiles() deletes the token.
-	if _, err := gitRun(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--depth=%d", initialDepth), "origin", req.BaseSHA, req.HeadSHA); err != nil {
+	history := &repocache.History{
+		GitDir:            filepath.Join(repoDir, ".git"),
+		ScratchDir:        filepath.Join(filepath.Dir(repoDir), "fetch.git"),
+		RemoteURL:         req.CloneURL,
+		FetchEnv:          fetchEnv,
+		NoAuthEnv:         noAuthGitEnv,
+		InitialDepth:      initialDepth,
+		MaxDepth:          maxDepth,
+		MaxDeepenAttempts: maxDeepenAttempts,
+	}
+	if err := history.EnsureMergeBases(runCtx, repocache.RevPair{A: req.BaseSHA, B: req.HeadSHA}); err != nil {
 		return nil, nil, err
 	}
-
-	shallowPath := filepath.Join(repoDir, ".git", "shallow")
-	fetchedDepth := initialDepth
-	deepenStep := initialDepth
-	for attempt := 0; ; attempt++ {
-		mb, mbErr := gitRun(noAuthGitEnv, "merge-base", req.BaseSHA, req.HeadSHA)
-		if mbErr == nil && gitrev.IsSHA40(mb) {
-			break
-		}
-		if runCtx.Err() != nil {
-			if mbErr != nil {
-				return nil, nil, mbErr
-			}
-			return nil, nil, runCtx.Err()
-		}
-		if _, statErr := os.Stat(shallowPath); statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) {
-				if mbErr != nil {
-					return nil, nil, fmt.Errorf("git merge-base failed after fetching full reachable history (unrelated histories): %w", mbErr)
-				}
-				return nil, nil, fmt.Errorf("git merge-base returned invalid commit SHA %q after fetching full reachable history", mb)
-			}
-			return nil, nil, fmt.Errorf("stat shallow marker: %w", statErr)
-		}
-		if attempt >= maxDeepenAttempts || fetchedDepth >= maxDepth {
-			if mbErr != nil {
-				return nil, nil, fmt.Errorf("git merge-base did not resolve within shallow fetch depth limit (%d): %w", fetchedDepth, mbErr)
-			}
-			return nil, nil, fmt.Errorf("git merge-base returned invalid commit SHA %q within shallow fetch depth limit (%d)", mb, fetchedDepth)
-		}
-		step := deepenStep
-		if remaining := maxDepth - fetchedDepth; step > remaining {
-			step = remaining
-		}
-		if _, err := gitRun(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--deepen=%d", step), "origin", req.BaseSHA, req.HeadSHA); err != nil {
-			return nil, nil, err
-		}
-		fetchedDepth += step
-		deepenStep *= 2
-	}
-
-	fetchedSiblings, dedupDegraded := fetchSiblingsBounded(
-		runCtx, repoDir, shallowPath, req,
-		fetchEnv, noAuthGitEnv,
-		initialDepth, maxDepth, maxDeepenAttempts,
-	)
+	fetchedSiblings, dedupDegraded := fetchSiblingsBounded(runCtx, history, req)
 
 	// CRITICAL SECURITY INVARIANT (C3): destroy the installation token and
 	// askpass helper IMMEDIATELY after `git fetch` — before checking out
@@ -709,29 +634,18 @@ func (r *CLIRunner) prepareEphemeralRepo(
 	return fetchedSiblings, dedupDegraded, nil
 }
 
-func commitExists(ctx context.Context, gitDir string, env []string, sha string) bool {
-	if !gitrev.IsSHA40(sha) {
-		return false
+// runFailureText ends the sentence a check run reports for a run that returned
+// err. Only a cause the pull request's author can act on is spelled out.
+func runFailureText(err error) string {
+	if errors.Is(err, repocache.ErrDepthLimit) {
+		return "could not confirm the merge base within the shallow fetch depth limit, so the changed files are unknown; merge the latest base commit into the pull request, or rebase onto it, and run again; failing closed"
 	}
-	_, err := runHardenedGit(ctx, gitDir, env, "cat-file", "-e", sha+"^{commit}")
-	return err == nil
+	return "failed to complete cleanly; failing closed"
 }
 
-func fetchSiblingsBounded(
-	runCtx context.Context,
-	gitDir string,
-	shallowPath string,
-	req RunRequest,
-	fetchEnv []string,
-	noAuthGitEnv []string,
-	initialDepth int,
-	maxDepth int,
-	maxDeepenAttempts int,
-) ([]SiblingPR, []string) {
-	gitRun := func(env []string, args ...string) (string, error) {
-		return runHardenedGit(runCtx, gitDir, env, args...)
-	}
-
+// fetchSiblingsBounded makes the merge bases dedup needs for up to
+// MaxSiblingFetches siblings available, and names the siblings it could not.
+func fetchSiblingsBounded(runCtx context.Context, history *repocache.History, req RunRequest) ([]SiblingPR, []string) {
 	dedupDegraded := append([]string(nil), req.DedupDegraded...)
 	var fetchedSiblings []SiblingPR
 	for _, sib := range req.Siblings {
@@ -752,68 +666,19 @@ func fetchSiblingsBounded(
 			sibBaseRef = sib.BaseSHA
 		}
 
-		needFetch := !commitExists(runCtx, gitDir, noAuthGitEnv, sib.HeadSHA) ||
-			(sibBaseRef != sib.HeadSHA && !commitExists(runCtx, gitDir, noAuthGitEnv, sibBaseRef))
-		if needFetch {
-			fetchArgs := []string{"fetch", "--no-tags", fmt.Sprintf("--depth=%d", initialDepth), "origin", sib.HeadSHA}
-			if sibBaseRef != sib.HeadSHA && sibBaseRef != req.BaseSHA && sibBaseRef != req.HeadSHA {
-				fetchArgs = append(fetchArgs, sibBaseRef)
-			}
-			if _, err := gitRun(fetchEnv, fetchArgs...); err != nil {
-				dedupDegraded = append(dedupDegraded, fmt.Sprintf("sibling_fetch_failed_pr_%d", sib.Number))
-				continue
-			}
-		}
-
-		sibFetchedDepth := initialDepth
-		sibDeepenStep := initialDepth
-		sibResolved := false
-		for attempt := 0; ; attempt++ {
-			sibMB, sibMBErr := gitRun(noAuthGitEnv, "merge-base", sibBaseRef, sib.HeadSHA)
-			commonMB, commonMBErr := gitRun(noAuthGitEnv, "merge-base", req.HeadSHA, sib.HeadSHA)
-			sibOK := sibMBErr == nil && gitrev.IsSHA40(sibMB)
-			commonOK := commonMBErr == nil && gitrev.IsSHA40(commonMB)
-			if sibOK && commonOK {
-				sibResolved = true
-				break
-			}
-			if runCtx.Err() != nil {
-				dedupDegraded = append(dedupDegraded, fmt.Sprintf("sibling_merge_base_failed_pr_%d", sib.Number))
-				break
-			}
-			if _, statErr := os.Stat(shallowPath); statErr != nil {
-				dedupDegraded = append(dedupDegraded, fmt.Sprintf("sibling_merge_base_failed_pr_%d", sib.Number))
-				break
-			}
-			if attempt >= maxDeepenAttempts || sibFetchedDepth >= maxDepth {
-				dedupDegraded = append(dedupDegraded, fmt.Sprintf("sibling_merge_base_failed_pr_%d", sib.Number))
-				break
-			}
-			step := sibDeepenStep
-			if remaining := maxDepth - sibFetchedDepth; step > remaining {
-				step = remaining
-			}
-			deepenRefs := uniqueRefs(sib.HeadSHA, func() string {
-				if !sibOK {
-					return sibBaseRef
-				}
-				return ""
-			}(), func() string {
-				if !commonOK {
-					return req.HeadSHA
-				}
-				return ""
-			}())
-			deepenArgs := append([]string{"fetch", "--no-tags", fmt.Sprintf("--deepen=%d", step), "origin"}, deepenRefs...)
-			if _, err := gitRun(fetchEnv, deepenArgs...); err != nil {
-				dedupDegraded = append(dedupDegraded, fmt.Sprintf("sibling_fetch_failed_pr_%d", sib.Number))
-				break
-			}
-			sibFetchedDepth += step
-			sibDeepenStep *= 2
-		}
-		if sibResolved {
+		err := history.EnsureMergeBases(runCtx,
+			repocache.RevPair{A: sibBaseRef, B: sib.HeadSHA},
+			repocache.RevPair{A: req.HeadSHA, B: sib.HeadSHA},
+		)
+		switch {
+		case err == nil:
 			fetchedSiblings = append(fetchedSiblings, sib)
+		case errors.Is(err, repocache.ErrHistoryFetch):
+			dedupDegraded = append(dedupDegraded, fmt.Sprintf("sibling_fetch_failed_pr_%d", sib.Number))
+		case errors.Is(err, repocache.ErrMergeBaseUnverified):
+			dedupDegraded = append(dedupDegraded, fmt.Sprintf("sibling_merge_base_unverified_pr_%d", sib.Number))
+		default:
+			dedupDegraded = append(dedupDegraded, fmt.Sprintf("sibling_merge_base_failed_pr_%d", sib.Number))
 		}
 	}
 	return fetchedSiblings, dedupAndSortStrings(dedupDegraded)
@@ -1236,7 +1101,13 @@ func (r *CLIRunner) ToolVersion() string {
 		if p == "" {
 			continue
 		}
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+		// A bare name runs from PATH, so stat what the lookup finds, not a file
+		// of that name in the working directory.
+		file := p
+		if !strings.ContainsAny(p, `/\`) {
+			file, _ = exec.LookPath(p)
+		}
+		if info, err := os.Stat(file); err == nil && !info.IsDir() {
 			parts = append(parts, fmt.Sprintf("%s:%d:%d", pair.name, info.Size(), info.ModTime().UnixNano()))
 		} else {
 			parts = append(parts, fmt.Sprintf("%s:%s", pair.name, p))
@@ -2164,19 +2035,4 @@ func ensurePathOutside(root, candidate string) error {
 		return fmt.Errorf("refusing binary %q inside untrusted repository checkout", candidate)
 	}
 	return nil
-}
-
-func uniqueRefs(refs ...string) []string {
-	seen := make(map[string]struct{}, len(refs))
-	out := make([]string, 0, len(refs))
-	for _, ref := range refs {
-		if ref == "" {
-			continue
-		}
-		if _, ok := seen[ref]; !ok {
-			seen[ref] = struct{}{}
-			out = append(out, ref)
-		}
-	}
-	return out
 }

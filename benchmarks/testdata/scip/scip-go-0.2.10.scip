@@ -1,0 +1,20 @@
+
+€_
+scip-go0.2.10--outputB/workspace/DevCouncil/benchmarks/testdata/scip/scip-go-0.2.10.scipfile:///tmp/scip-fixture/go Á
+svc.goQEscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/B_Mscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/Handler#BR&hTscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/Handler#Handle.BR$\Jscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/Impl#B	RdPscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/Impl#value.BRlocal 0BVJscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/Impl#BeSscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/Impl#Handle().BR,XLscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/leaf().B$(^Lscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/leaf().B		R	aMscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/Entry().B
+Z local 1BYMscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/Handler#Blocal 1B	`Tscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/Handler#Handle.B
+XLscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/leaf().Bm
+Lscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/leaf().(2leaf:"go*func leaf() inty
+Mscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/Entry().(2Entry:"go*func Entry(h Handler) int´
+Escip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/IPackage fixture is indexed by a real scip-go for the SCIP decoder tests.
+(#2fixture:"go*package fixtureˆ
+Mscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/Handler#(2Handler:,"go*&type Handler interface{ Handle() int }ƒ
+Tscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/Handler#Handle.(C2Handle:!"go*func (Handler).Handle() intÌ
+Jscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/Impl#"Q
+Mscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/Handler#(12Impl:#"go*type Impl struct{ value int }y
+Pscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/Impl#value.(2value:"go*struct field value intÙ
+Sscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/Impl#Handle()."X
+Tscip-go gomod example.com/fixture de10b5f16705 `example.com/fixture`/Handler#Handle.(2Handle:"go*func (Impl).Handle() int 
+local 0(=2i:"go*
+var i Impl#
+local 1(=2h:"go*var h Handler"go0

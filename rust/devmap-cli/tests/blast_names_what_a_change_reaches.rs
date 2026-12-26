@@ -577,3 +577,59 @@ fn stacked_worktree_blast_suspects_and_route_commands_answer_from_the_lane() {
         );
     }
 }
+
+/// A test that runs the program has no call edge to the program. Without the
+/// flag nothing is claimed about it; with the flag it is selected.
+#[test]
+fn a_test_that_runs_the_binary_is_selected_only_under_the_experiment_flag() {
+    let repo = temp_root("black-box");
+    std::fs::create_dir_all(repo.join("tests")).expect("tests dir");
+    for (path, text) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/main.rs",
+            "fn answer() -> u32 {\n    42\n}\n\nfn main() {\n    println!(\"{}\", answer());\n}\n",
+        ),
+        (
+            "tests/cli.rs",
+            "#[test]\nfn prints() {\n    let out = std::process::Command::new(env!(\"CARGO_BIN_EXE_app\")).output().unwrap();\n    assert_eq!(out.stdout, b\"42\\n\");\n}\n",
+        ),
+    ] {
+        std::fs::write(repo.join(path), text).expect("fixture");
+    }
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "base"]);
+    let (ok, out, err) = devmap(&repo, &["build"]);
+    assert!(ok, "build failed: {out}{err}");
+
+    let ask = |flag: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_devmap"));
+        command
+            .args(["--json", "blast", "--at", "src/main.rs:2", "--root"])
+            .arg(&repo)
+            .env_remove("DEVMAP_EXP_TEST_SELECTION");
+        if let Some(value) = flag {
+            command.env("DEVMAP_EXP_TEST_SELECTION", value);
+        }
+        let out = command.output().expect("devmap runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("JSON")
+    };
+    let off = ask(None);
+    assert_eq!(off["tests"], serde_json::json!([]));
+    assert_eq!(ask(Some("0"))["tests"], off["tests"]);
+    let on = ask(Some("1"));
+    assert_eq!(on["tests"][0]["path"], "tests/cli.rs");
+    assert_eq!(
+        on["complete"], off["complete"],
+        "a wider list is not a proven one"
+    );
+}

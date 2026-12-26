@@ -201,7 +201,11 @@ fn many_tiny_literals_cost_memory_linear_in_the_line() {
 /// `redact_secrets`): adjacent literals 25 times the line, `+`-joined 26, one
 /// tiny join in front of a long line 5. The per-byte map this replaced (and
 /// the literal list it built twice) took 73, 58 and 13. The bounds sit a
-/// quarter above what a join costs now and well below what it cost.
+/// quarter above what a join cost then and well below what the map cost.
+/// Peak memory counts pages the allocator was given back and kept, so it rose
+/// and fell with how many copies of a growing list were reused; the list is now
+/// allocated once. With an allocator that reuses nothing (measured on Linux)
+/// the three shapes take 15, 11 and 6 times the line.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_join_costs_a_bounded_multiple_of_the_line_in_memory() {

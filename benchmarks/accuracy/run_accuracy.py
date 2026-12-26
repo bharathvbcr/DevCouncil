@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -79,15 +80,20 @@ def run_cmd(
         for k, v in extra_env.items():
             if k not in ("GIT_TERMINAL_PROMPT", "GIT_CONFIG_GLOBAL", "GOPROXY", "CARGO_NET_OFFLINE", "NO_PROXY"):
                 env[k] = v
-    return subprocess.run(
-        cmd,
-        cwd=str(cwd) if cwd else None,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        timeout=timeout,
+    # A file, not a pipe: GitNexus exits before a pipe has taken more than 64 KiB.
+    with tempfile.TemporaryFile() as out:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            stdout=out,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=timeout,
+        )
+        out.seek(0)
+        stdout = out.read()
+    return subprocess.CompletedProcess(
+        cmd, proc.returncode, stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
     )
 
 
@@ -301,7 +307,7 @@ def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
             "macro_recall": compute_spread(rep_macro_r),
         },
     }
-    if arm in ("devmap_impact", "devmap_impact_legacy"):
+    if arm in ("devmap_impact", "devmap_impact_all", "devmap_impact_legacy"):
         wi = sum(1 for r in rows if r[arm].get("walk_incomplete"))
         unavail = sum(1 for r in rows if r[arm].get("unavailable"))
         trunc = sum(1 for r in rows if r[arm].get("truncated"))
@@ -739,6 +745,28 @@ def extract_peer_caller_files(stdout: str, worktree: Path, def_file: str) -> lis
     return sorted(f for f in candidates if f != def_file)
 
 
+def _maps_impact(adapter: PeerBlastAdapter) -> bool:
+    return type(adapter.plugin).impact_files is not PeerAdapterPlugin.impact_files
+
+
+def run_peer_lifecycle(
+    adapter: PeerBlastAdapter, binary: Path, worktree: Path, state_dir: Path, project_name: str, phase: str
+) -> None:
+    """Start or stop the resident daemon a peer documents for CLI use."""
+    ctx = PeerContext(binary=str(binary), root=worktree, state=state_dir, project=project_name)
+    for spec in getattr(adapter.plugin, f"{phase}_commands")(ctx):
+        try:
+            run_cmd(spec.argv, cwd=worktree, timeout=60.0, extra_env=adapter.env_overrides(state_dir))
+        except subprocess.TimeoutExpired:
+            pass
+    ready = adapter.plugin.ready_command(ctx) if phase == "start" else None
+    deadline = time.monotonic() + 60
+    while ready is not None and time.monotonic() < deadline:
+        if run_cmd(ready.argv, cwd=worktree, extra_env=adapter.env_overrides(state_dir)).returncode == 0:
+            break
+        time.sleep(0.5)
+
+
 def run_peer_blast_adapter(
     adapter: PeerBlastAdapter,
     binary: Path,
@@ -780,39 +808,71 @@ def run_peer_blast_adapter(
         return custom_result
 
     extra_env = adapter.env_overrides(state_dir)
-    cmd = adapter.query_cmd(binary, worktree, state_dir, project_name, symbol, def_file, language=language)
-    if cmd is None:
-        return {
-            "ok": False,
-            "supported": False,
-            "error": f"{adapter.name} does not support callers/impact queries",
-            "files": [],
-            "wall_s": 0.0,
-        }
-    t0 = time.perf_counter()
+    tracked = run_cmd(["git", "ls-files"], cwd=worktree).stdout.splitlines()
+    seconds = 0.0
+    asked: list[list[str]] = []
+
+    def ask(name: str, file: str) -> tuple[set[str] | None, object, str | None]:
+        """Files one question names, the parsed answer, and why there are none."""
+        nonlocal seconds
+        cmd = adapter.query_cmd(binary, worktree, state_dir, project_name, name, file, language=language)
+        if cmd is None:
+            return None, None, "unsupported"
+        if cmd in asked:
+            return None, None, None
+        asked.append(cmd)
+        t0 = time.perf_counter()
+        try:
+            proc = run_cmd(cmd, cwd=worktree, timeout=max(timeout - seconds, 0.1), extra_env=extra_env)
+        finally:
+            seconds += time.perf_counter() - t0
+        # Graphify lists the definitions it cannot choose between on stderr, with exit 3.
+        text = proc.stdout if proc.stdout.strip() else proc.stderr
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            payload = {"native_text": text}
+        if proc.returncode != 0:
+            return None, payload, (proc.stdout.strip() or proc.stderr.strip() or f"exit {proc.returncode}")[-300:]
+        if not _maps_impact(adapter):
+            return set(extract_peer_caller_files(proc.stdout, worktree, def_file)), payload, None
+        try:
+            return adapter.plugin.impact_files(payload, tracked, worktree), payload, None
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            return None, payload, f"unrecognized impact output: {exc!r}"[-300:]
+
+    # DevMap is asked about every definition of the name in the file, and about the bare
+    # name when that finds none. A peer that answers "ambiguous" or "not found" gets both.
+    files, error = None, None
     try:
-        proc = run_cmd(cmd, cwd=worktree, timeout=timeout, extra_env=extra_env)
-        wall = time.perf_counter() - t0
+        for file in (def_file, ""):
+            files, payload, why = ask(symbol, file)
+            if files is not None:
+                break
+            if why == "unsupported":
+                return {
+                    "ok": False,
+                    "supported": False,
+                    "error": f"{adapter.name} does not support callers/impact queries",
+                    "files": [],
+                    "wall_s": 0.0,
+                }
+            error = error or why
+            offered = adapter.plugin.impact_candidates(payload, symbol) if isinstance(payload, dict) else []
+            ids = [i for f, i in offered if f == def_file or re.fullmatch(r"L\d+", f)] or [i for _, i in offered]
+            answers = [ask(i, "") for i in ids]
+            if answers and all(found is not None for found, _, _ in answers):
+                files = set().union(*(found for found, _, _ in answers))
+                break
+            error = next((why for found, _, why in answers if found is None and why), error)
     except subprocess.TimeoutExpired:
-        return {
-            "ok": False,
-            "error": f"timeout after {timeout}s",
-            "files": [],
-            "wall_s": time.perf_counter() - t0,
-        }
-    if proc.returncode != 0:
-        return {
-            "ok": False,
-            "error": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-300:],
-            "files": [],
-            "wall_s": wall,
-        }
-    files = extract_peer_caller_files(proc.stdout, worktree, def_file)
+        files, error = None, f"timeout after {timeout}s"
     return {
-        "ok": True,
-        "error": None,
-        "files": files,
-        "wall_s": wall,
+        "ok": files is not None,
+        "error": None if files is not None else error,
+        "files": sorted(f for f in files or () if f != def_file),
+        "questions": len(asked),
+        "wall_s": seconds,
     }
 
 
@@ -876,9 +936,21 @@ def _parse_impact_output(data: dict, def_file: str, query: str, wall: float) -> 
     }
 
 
-def _invoke_impact(devmap_bin: Path, db: Path, worktree: Path, query: str) -> tuple[int, dict]:
+# Reports of earlier runs are frozen without it.
+TRUTH_NOTE = (
+    "The truth is every other source file whose edited lines in the same commit mention the changed name. "
+    "It is selected by name, so it favours `rg`, can include another definition of that name, and misses "
+    "affected files the commit did not edit. Read precision as a lower bound."
+)
+
+# The largest it accepts.
+IMPACT_BUDGET_ALL = 100_000
+
+
+def _invoke_impact(devmap_bin: Path, db: Path, worktree: Path, query: str, budget: int | None = None) -> tuple[int, dict]:
     proc = run_cmd(
-        [str(devmap_bin), "--db", str(db), "--root", str(worktree), "--json", "--progress", "never", "impact", query],
+        [str(devmap_bin), "--db", str(db), "--root", str(worktree), "--json", "--progress", "never", "impact", query,
+         *(["--budget", str(budget)] if budget else [])],
     )
     data = {}
     if proc.returncode == 0 and proc.stdout.strip():
@@ -897,6 +969,7 @@ def run_devmap_impact(
     def_file: str,
     *,
     qualified_first: bool = True,
+    budget: int | None = None,
 ) -> dict:
     t0 = time.perf_counter()
     if qualified_first and def_file:
@@ -907,9 +980,9 @@ def run_devmap_impact(
         fallback = f"{def_file}::{symbol}" if def_file else None
 
     query = primary
-    rc, data = _invoke_impact(devmap_bin, db, worktree, primary)
+    rc, data = _invoke_impact(devmap_bin, db, worktree, primary, budget)
     if (rc != 0 or data.get("resolution") != "Available") and fallback:
-        rc2, data2 = _invoke_impact(devmap_bin, db, worktree, fallback)
+        rc2, data2 = _invoke_impact(devmap_bin, db, worktree, fallback, budget)
         if rc2 == 0 and data2.get("resolution") == "Available":
             data = data2
             query = fallback
@@ -1150,6 +1223,7 @@ def render_report(summary: dict) -> str:
         "",
         "## 2. Blast-Radius Accuracy (DevMap vs `rg` and LSP)",
         "",
+        *([TRUTH_NOTE, ""] if "devmap_impact_all" in blast["overall"] else []),
         "| Arm | Cases | Micro Precision | Micro Recall | Micro F1 | Macro Recall | `walk_incomplete` | `complete: false` | `seeds_capped` | `change_unattributed` | Median Wall (s) | Wall Spread (min / IQR / max) |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
@@ -1162,6 +1236,8 @@ def render_report(summary: dict) -> str:
         ("`rg` (literal)", "rg"),
         ("LSP (`references`)", "lsp"),
     ]
+    if "devmap_impact_all" in blast["overall"]:
+        arm_rows.insert(1, (f"`devmap impact` (`--budget {IMPACT_BUDGET_ALL}`, as peers are asked)", "devmap_impact_all"))
     if "devmap_impact_exp" in exp_verdicts:
         # Only the 20261222 run has this arm; its flag was dropped afterwards.
         flag = exp_verdicts["devmap_impact_exp"]["flag"]
@@ -1444,6 +1520,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lsp-timeout", type=float, default=12.0)
     parser.add_argument("--limit-blast", type=int, default=0)
     parser.add_argument("--limit-suspects", type=int, default=0)
+    parser.add_argument("--jobs", type=int, default=0,
+                        help="repositories to run at once (default: all); lower it when the host has few cores")
     parser.add_argument(
         "--repeats",
         type=int,
@@ -1612,6 +1690,13 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                     args.repeats,
                 )
+                # The default answer stops at 2,000 tokens. Peers are asked for everything.
+                dm_imp_all = run_repeated(
+                    lambda: run_devmap_impact(
+                        devmap_bin, db_parent, wt, case["symbol"], case["def_file"], budget=IMPACT_BUDGET_ALL
+                    ),
+                    args.repeats,
+                )
                 dm_imp_legacy = run_repeated(
                     lambda: run_devmap_impact(
                         devmap_bin, db_parent, wt, case["symbol"], case["def_file"], qualified_first=False
@@ -1653,7 +1738,8 @@ def main(argv: list[str] | None = None) -> int:
 
                 peer_results: dict[str, dict] = {}
                 for adapter, bin_path in peer_adapters:
-                    peer_state = scratch_root / f"peer-{adapter.name}-{rname}-{idx}"
+                    # Short: CBM's socket lives in here, and a socket path has a length limit.
+                    peer_state = scratch_root / f"p{zlib.crc32(f'{adapter.name}-{rname}-{idx}'.encode()):08x}"
                     if peer_state.exists():
                         shutil.rmtree(peer_state, ignore_errors=True)
                     peer_state.mkdir(parents=True, exist_ok=True)
@@ -1663,6 +1749,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     build_ok = True
                     build_err: str | None = None
+                    run_peer_lifecycle(adapter, bin_path, wt, peer_state, peer_proj, "start")
                     if build_argv is not None:
                         try:
                             bp = run_cmd(
@@ -1693,6 +1780,7 @@ def main(argv: list[str] | None = None) -> int:
                             "files": [],
                             **compute_wall_stats([]),
                         }
+                    run_peer_lifecycle(adapter, bin_path, wt, peer_state, peer_proj, "stop")
                     p_repeat_metrics = [
                         {
                             **compute_prf(set(rep.get("files", [])), gt),
@@ -1766,6 +1854,7 @@ def main(argv: list[str] | None = None) -> int:
                     "def_file": case["def_file"],
                     "ground_truth_count": len(gt),
                     "devmap_impact": _blast_arm_row(dm_imp),
+                    "devmap_impact_all": _blast_arm_row(dm_imp_all),
                     "devmap_impact_legacy": _blast_arm_row(dm_imp_legacy),
                     "devmap_impact_with_namesakes": {
                         **compute_prf(set(dm_imp["files_with_namesakes"]), gt),
@@ -1930,7 +2019,7 @@ def main(argv: list[str] | None = None) -> int:
 
             return local_blast, local_susp, local_loads
 
-        with ThreadPoolExecutor(max_workers=max(1, len(repo_by_name))) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs or len(repo_by_name))) as pool:
             futures = [pool.submit(eval_repo, rname) for rname in sorted(repo_by_name)]
             for fut in futures:
                 lb, ls, ll = fut.result()
@@ -1956,6 +2045,7 @@ def main(argv: list[str] | None = None) -> int:
 
     blast_arms = (
         "devmap_impact",
+        "devmap_impact_all",
         "devmap_impact_legacy",
         "devmap_impact_with_namesakes",
         "devmap_blast",

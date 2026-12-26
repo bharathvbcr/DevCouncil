@@ -69,6 +69,19 @@ jobs:
       "contents": "read"
     runs-on: "ubuntu-22.04"
     steps:
+      # The host job signs with this key only after every build has finished, and
+      # a dry run never reaches that job. Checked here, a missing key fails in
+      # seconds, on a dry run too. The step sees whether the secret is set, never
+      # its value. npm-publish.yml has the same step.
+      - name: The release signing key is set
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          SIGNING_KEY_IS_SET: ${{ secrets.WAYLODE_RELEASE_MANIFEST_SIGNING_KEY != '' }}
+        run: |
+          if [ "$SIGNING_KEY_IS_SET" != "true" ]; then
+            echo "::error::the WAYLODE_RELEASE_MANIFEST_SIGNING_KEY secret is not set, so release.yml cannot publish this tag; set it, then re-run"
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false

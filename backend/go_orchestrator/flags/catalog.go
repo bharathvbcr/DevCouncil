@@ -797,9 +797,8 @@ var retirements = []Retirement{
 	// "coverage profile not supplied" on every run. TASK-P7-1 has since landed
 	// and verify.Run() does spawn dcverify — which changes nothing for these
 	// keys, and is the point. The gates are reached by finding the binary, and
-	// what blocks is fixed in verify/rigor.go; no code path consults either
-	// key, so restoring them would re-advertise a switch that still switches
-	// nothing.
+	// verify/rigor.go decides what blocks without consulting either key, so
+	// restoring them would re-advertise a switch that still switches nothing.
 	//
 	// That is worse than a switch with no effect. These two were documented to
 	// teams as the way to opt into blocking, so setting enforce: true bought a
@@ -809,14 +808,14 @@ var retirements = []Retirement{
 	// where the gate lives instead of two that disagree.
 	//
 	// The DevCouncil spellings verification.rigor.enabled and
-	// verification.diff_coverage.enforce are deliberately not listed here.
-	// Those are core config shared with Manvi through .devcouncil/config.yaml,
-	// consumed outside this tree; this harness passes over the whole
-	// verification.* namespace, as it always has for every sibling key it
-	// never aliased. Retiring them would refuse the real shared file.
+	// verification.diff_coverage.enforce are deliberately not listed here: they
+	// are live, and the verifier reads them (gatescfg/validate.go). They are
+	// core config shared with Manvi through .devcouncil/config.yaml, not harness
+	// flags, so this registry passes over the whole verification.* namespace.
+	// Retiring them would refuse the real shared file.
 	{
 		Key: "verify.diff_coverage.enforce",
-		Why: "it was never read; the diff↔coverage gate runs in dcverify, and the gap it produces is non-blocking by construction in verify/rigor.go — no code path consults this key to decide otherwise",
+		Why: "it was never read; the diff↔coverage gate runs in dcverify, and what makes its gap block is verification.diff_coverage.enforce or verification.rigor.enforce_coverage_on_hard in .devcouncil/config.yaml — not this key",
 	},
 	{
 		Key: "verify.rigor.enabled",

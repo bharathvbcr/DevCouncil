@@ -66,7 +66,7 @@ func TestRenderInlineFindingBoundsItsLength(t *testing.T) {
 
 func TestFindingFingerprint(t *testing.T) {
 	fp := FindingFingerprint("a.go", "auth", "x := f()")
-	if !fingerprintRE.MatchString(fp) {
+	if !fingerprintRE().MatchString(fp) {
 		t.Fatalf("fingerprint = %q", fp)
 	}
 	if same := FindingFingerprint("a.go", " Auth ", "\tx  :=\n f() "); same != fp {

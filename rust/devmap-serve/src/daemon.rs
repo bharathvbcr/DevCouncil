@@ -5,8 +5,8 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use devmap_extract::{
-    collect_project_manifests_with_policy, collect_sources_with_report, extract_file,
-    source_identity, DiscoverySkipReason, PathPolicy, MAX_SOURCE_BYTES,
+    collect_project_manifests_with_policy, collect_sources_with_report, extract_file_with_budget,
+    source_identity, DiscoverySkipReason, ParseBudgets, PathPolicy, MAX_SOURCE_BYTES,
 };
 use devmap_resolve::lsp::{
     enrich_with_language_servers_with_reuse, site_is_lsp_eligible, LspEnrichmentConfig, LSP_SERVERS,
@@ -273,6 +273,8 @@ pub struct Daemon {
     batch_limit: usize,
     /// Where the drain's ignore verdicts come from; a test substitutes one.
     ignore_verdicts: DrainVerdictSource,
+    /// The parse budgets of a changed file; a test substitutes smaller ones.
+    parse_budgets: ParseBudgets,
     idle_poll: Duration,
     ipc_path: std::path::PathBuf,
     /// How long the daemon may sit with no IPC request, no pending work and
@@ -447,6 +449,9 @@ struct PendingDelta {
     affected: std::collections::BTreeSet<String>,
     deleted: std::collections::BTreeSet<String>,
     fresh: Vec<devmap_extract::Extraction>,
+    /// The sources of the files in `fresh` that overran the first-pass parse
+    /// budget, by path. See [`Daemon::retry_over_budget`].
+    over_budget: std::collections::BTreeMap<String, String>,
     /// Paths this delta could not read because discovery refuses them, each
     /// with the verdict that says why.
     ///
@@ -618,6 +623,7 @@ impl Daemon {
             root,
             batch_limit: DEFAULT_DRAIN_BATCH_LIMIT,
             ignore_verdicts: devmap_extract::ignore_verdicts_with,
+            parse_budgets: ParseBudgets::default(),
             idle_poll: Duration::from_secs(2),
             ipc_path,
             max_idle: None,
@@ -934,6 +940,13 @@ impl Daemon {
     #[cfg(test)]
     fn with_ignore_verdicts(mut self, source: DrainVerdictSource) -> Self {
         self.ignore_verdicts = source;
+        self
+    }
+
+    /// Extract changed files under `budgets` instead of the default ones.
+    #[cfg(test)]
+    fn with_parse_budgets(mut self, budgets: ParseBudgets) -> Self {
+        self.parse_budgets = budgets;
         self
     }
 
@@ -1502,7 +1515,7 @@ impl Daemon {
                 };
                 live_under_directory.insert(path.clone());
                 delta.affected.insert(path.clone());
-                delta.fresh.push(extract_file(&path, &source));
+                self.extract_first_pass(path, source, &mut delta.fresh, &mut delta.over_budget);
             }
             for extraction in previous {
                 if (prefix.is_empty() || extraction.file_path.starts_with(&prefix))
@@ -1613,8 +1626,78 @@ impl Daemon {
             Ok(source) => source,
             Err(error) => return vanished(error),
         };
-        delta.fresh.push(extract_file(&relative, &source));
+        self.extract_first_pass(relative, source, &mut delta.fresh, &mut delta.over_budget);
         Ok(delta)
+    }
+
+    /// Extract one changed file into `fresh` under the first-pass budget. A
+    /// file that overruns it also leaves its source in `over_budget`, for
+    /// [`Self::retry_over_budget`].
+    fn extract_first_pass(
+        &self,
+        path: String,
+        source: String,
+        fresh: &mut Vec<devmap_extract::Extraction>,
+        over_budget: &mut std::collections::BTreeMap<String, String>,
+    ) {
+        let extraction = extract_file_with_budget(&path, &source, self.parse_budgets.first_pass);
+        if extraction.is_budget_refusal() {
+            over_budget.insert(path, source);
+        }
+        fresh.push(extraction);
+    }
+
+    /// Extract again, under the retry budget, every file the first pass refused
+    /// for time, as a build does.
+    ///
+    /// The budget is wall-clock, so a stalled host refuses a file of any size.
+    /// Such a refusal carries the file's real content hash and none of its
+    /// symbols, and the drain that stores it acknowledges the edit: nothing
+    /// would read the file again until its content changed.
+    fn retry_over_budget(
+        &self,
+        sources: &std::collections::BTreeMap<String, String>,
+        fresh: &mut [devmap_extract::Extraction],
+    ) -> anyhow::Result<()> {
+        if sources.is_empty() {
+            return Ok(());
+        }
+        // The retry pairs each file with its extraction by position, so the
+        // refused ones are brought to the front, in the order of `files`.
+        let mut files = Vec::with_capacity(sources.len());
+        for index in 0..fresh.len() {
+            let Some((path, source)) = sources.get_key_value(&fresh[index].file_path) else {
+                continue;
+            };
+            fresh.swap(files.len(), index);
+            files.push(devmap_extract::FileRef { path, source });
+        }
+        let refused = files.len();
+        let report = devmap_extract::retry_budget_refusals(
+            &files,
+            &mut fresh[..refused],
+            None,
+            self.parse_budgets,
+            Some(self.build_cancel.flag()),
+        );
+        if report.was_cancelled() {
+            return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
+        }
+        // Back in the callers' order.
+        fresh.sort_by(|left, right| left.file_path.cmp(&right.file_path));
+        info!(
+            "{} changed file(s) overran the parse budget; {} parsed on the retry",
+            report.first_pass_refused, report.recovered
+        );
+        if report.still_refused_total > 0 {
+            warn!(
+                "{} changed file(s) overran the retry budget too and have no symbols in the \
+                 index (`devmap status` lists them as budget_refused), including {:?}",
+                report.still_refused_total,
+                &report.still_refused[..report.still_refused.len().min(DRAIN_FAILURE_SAMPLE)]
+            );
+        }
+        Ok(())
     }
 
     /// The git HEAD one drain builds against, read exactly once. (B5)
@@ -1832,6 +1915,9 @@ impl Daemon {
         let mut fresh: std::collections::BTreeMap<String, devmap_extract::Extraction> =
             std::collections::BTreeMap::new();
 
+        let mut over_budget: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+
         let mut succeeded: Vec<devmap_store::PendingClaim> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         let mut failures = Vec::new();
@@ -1891,8 +1977,10 @@ impl Daemon {
                     refused.extend(delta.refused);
                     over_limit.extend(delta.over_limit);
                     for extraction in delta.fresh {
+                        over_budget.remove(&extraction.file_path);
                         fresh.insert(extraction.file_path.clone(), extraction);
                     }
+                    over_budget.extend(delta.over_budget);
                     succeeded.push(claim_of(pending));
                 }
                 Err(error) => {
@@ -1938,7 +2026,9 @@ impl Daemon {
             anyhow::bail!("all {} claimed path(s) failed: {shown}", failed.len());
         }
         // One entry per file from here down, whatever the queue asked for.
-        let fresh: Vec<devmap_extract::Extraction> = fresh.into_values().collect();
+        let mut fresh: Vec<devmap_extract::Extraction> = fresh.into_values().collect();
+        self.retry_over_budget(&over_budget, &mut fresh)?;
+        drop(over_budget);
 
         // Everything below reuses `previous` — the payloads stored by whichever
         // kernel last wrote a generation. After an extractor or grammar upgrade
@@ -2046,6 +2136,9 @@ impl Daemon {
                     devmap_store::DiscoveryInventory {
                         refusals: inventory.into_iter().map(row).collect(),
                         over_limit: carried_over_limit.into_iter().map(row).collect(),
+                        // Read by this pass, never carried: no watcher reports
+                        // a file an ignore rule hides.
+                        unindexed_manifests: devmap_store::unindexed_manifest_inventory(&manifests),
                     },
                     None,
                 )
@@ -2195,9 +2288,14 @@ impl Daemon {
         // Determine if warm resolver index inputs are completely unchanged so we
         // can skip `resolver.index_extractions` and reuse in-memory per-file
         // resolution blobs without touching disk.
+        let go_dirs_incomplete = devmap_extract::go_dirs_with_unindexed_files(
+            &self.root,
+            extractions.iter().map(|ext| ext.file_path.as_str()),
+        );
         let warm_index_unchanged = warm_entry.as_ref().is_some_and(|w| {
             !full_resolve_scope
                 && !manifest_changed
+                && w.go_dirs_incomplete == go_dirs_incomplete
                 && scope_deleted.is_empty()
                 && w.extractions.len() == extractions.len()
                 && {
@@ -2220,75 +2318,64 @@ impl Daemon {
                 }
         });
 
-        let resolver = if warm_index_unchanged {
-            if let Some(entry) = warm_entry.as_mut() {
-                std::mem::replace(&mut entry.resolver, Resolver::new())
-            } else {
-                let mut r = Resolver::new();
-                r.index_project_manifests(&manifests);
-                r.index_extractions(&extractions);
-                r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
-                    &self.root,
-                    extractions.iter().map(|ext| ext.file_path.as_str()),
-                ));
-                r
-            }
-        } else {
+        let reindexed = || {
             let mut r = Resolver::new();
             r.index_project_manifests(&manifests);
             r.index_extractions(&extractions);
             // After `index_extractions`, which resets the set this extends.
-            r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
-                &self.root,
-                extractions.iter().map(|ext| ext.file_path.as_str()),
-            ));
+            r.mark_go_dirs_incomplete(go_dirs_incomplete.iter().cloned());
             r
+        };
+        let resolver = match warm_entry.as_mut() {
+            Some(entry) if warm_index_unchanged => {
+                std::mem::replace(&mut entry.resolver, Resolver::new())
+            }
+            _ => reindexed(),
         };
         let resolver_degraded_reason = resolver.degraded_reason();
         let disabled_rung = resolver_degraded_reason
             .as_deref()
             .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
 
-        let (reused_files, mut reused_lsp_files, saved_usage) =
-            if warm_index_unchanged && !lsp_enabled && !disabled_rung {
-                if let Some(entry) = warm_entry.as_mut() {
-                    let mut in_mem = std::mem::take(&mut entry.reused_files);
-                    for path in &scope_affected {
-                        in_mem.remove(path);
-                    }
-                    let usage = entry.reuse_usage;
-                    (in_mem, std::collections::BTreeMap::new(), usage)
-                } else {
-                    (
-                        std::collections::BTreeMap::new(),
-                        std::collections::BTreeMap::new(),
-                        None,
-                    )
-                }
+        let (reused_files, mut reused_lsp_files, saved_usage) = if let Some(entry) =
+            warm_entry.as_mut().filter(|entry| {
+                // A build this daemon ran for the CLI retains no resolutions;
+                // the shared cache on disk has them.
+                warm_index_unchanged
+                    && !lsp_enabled
+                    && !disabled_rung
+                    && !entry.reused_files.is_empty()
+            }) {
+            let mut in_mem = std::mem::take(&mut entry.reused_files);
+            for path in &scope_affected {
+                in_mem.remove(path);
+            }
+            let usage = entry.reuse_usage;
+            (in_mem, std::collections::BTreeMap::new(), usage)
+        } else {
+            let force_full_resolve = full_resolve_scope || manifest_changed;
+            let reuse_change_state = if force_full_resolve {
+                None
             } else {
-                let force_full_resolve = full_resolve_scope || manifest_changed;
-                let reuse_change_state = if force_full_resolve {
-                    None
-                } else {
-                    Some(changed_file_state(&self.store, &extractions)?)
-                };
-                let loaded = load_resolution_reuse_with_path(
-                    &self.root,
-                    &self.store,
-                    &resolver,
-                    &extractions,
-                    reuse_change_state.as_ref(),
-                    force_full_resolve,
-                    lsp_enabled,
-                    lsp_path_override,
-                    disabled_rung,
-                    &limits,
-                )?;
-                for line in &loaded.diagnostics {
-                    debug!("{line}");
-                }
-                (loaded.files, loaded.lsp_files, loaded.usage)
+                Some(changed_file_state(&self.store, &extractions)?)
             };
+            let loaded = load_resolution_reuse_with_path(
+                &self.root,
+                &self.store,
+                &resolver,
+                &extractions,
+                reuse_change_state.as_ref(),
+                force_full_resolve,
+                lsp_enabled,
+                lsp_path_override,
+                disabled_rung,
+                &limits,
+            )?;
+            for line in &loaded.diagnostics {
+                debug!("{line}");
+            }
+            (loaded.files, loaded.lsp_files, loaded.usage)
+        };
 
         let mut retained_reused_files: std::collections::BTreeMap<
             String,
@@ -2365,6 +2452,13 @@ impl Daemon {
         let analyzed = with_resolved_files(scope_affected, &produced);
         let (mut analysis, architecture, precomputed_intel, symbol_sizes) =
             if let Some(prev) = warm_entry.take() {
+                // The edited files, those resolved again, and those the edit made
+                // resolve differently: the passes below compare only what this names.
+                let mut analyzed = analyzed;
+                analyzed.extend(devmap_analyze::files_with_moved_resolution(
+                    &prev.resolution,
+                    &resolution,
+                ));
                 let inc =
                     devmap_analyze::analyze_incremental(devmap_analyze::IncrementalAnalysisInput {
                         prev_extractions: &prev.extractions,
@@ -2499,6 +2593,7 @@ impl Daemon {
                 // discovery even when it did not re-walk it.
                 discovery_refusals: Some(inventory.refusals),
                 over_limit: Some(inventory.over_limit),
+                unindexed_manifests: Some(inventory.unindexed_manifests),
                 package_manifests: Some(package_manifests),
                 architecture: Some(architecture.clone()),
                 precomputed_intel: Some(precomputed_intel.clone()),
@@ -2564,6 +2659,7 @@ impl Daemon {
                 },
                 extractions,
                 project_manifests: manifests,
+                go_dirs_incomplete,
                 resolver,
                 resolution,
                 reused_files: retained_reused_files,
@@ -2796,13 +2892,15 @@ impl Daemon {
                 None => self.store.latest_extractions()?,
             };
             let mut fresh = Vec::with_capacity(affected_set.len());
+            let mut over_budget = std::collections::BTreeMap::new();
             for rel in &affected_set {
                 let abs = root.join(rel);
                 let source = read_stable_source_with(&abs, rel, || {
                     devmap_extract::read_listed_source(&root, rel)
                 })?;
-                fresh.push(extract_file(rel, &source));
+                self.extract_first_pass(rel.clone(), source, &mut fresh, &mut over_budget);
             }
+            self.retry_over_budget(&over_budget, &mut fresh)?;
             let mut merged: Vec<devmap_extract::Extraction> = previous_extractions
                 .into_iter()
                 .filter(|e| {
@@ -2832,9 +2930,14 @@ impl Daemon {
                 .as_ref()
                 .is_some_and(|w| w.key.package_manifest_fingerprint != manifest_fingerprint);
 
+        let go_dirs_incomplete = devmap_extract::go_dirs_with_unindexed_files(
+            &self.root,
+            extractions.iter().map(|ext| ext.file_path.as_str()),
+        );
         let warm_index_unchanged = warm_entry.as_ref().is_some_and(|w| {
             !full_scope
                 && !manifest_changed
+                && w.go_dirs_incomplete == go_dirs_incomplete
                 && deleted_set.is_empty()
                 && w.extractions.len() == extractions.len()
                 && {
@@ -2857,28 +2960,19 @@ impl Daemon {
                 }
         });
 
-        let resolver = if warm_index_unchanged {
-            if let Some(entry) = warm_entry.as_mut() {
-                std::mem::replace(&mut entry.resolver, Resolver::new())
-            } else {
-                let mut r = Resolver::new();
-                r.index_project_manifests(&manifests);
-                r.index_extractions(&extractions);
-                r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
-                    &self.root,
-                    extractions.iter().map(|ext| ext.file_path.as_str()),
-                ));
-                r
-            }
-        } else {
+        let reindexed = || {
             let mut r = Resolver::new();
             r.index_project_manifests(&manifests);
             r.index_extractions(&extractions);
-            r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
-                &self.root,
-                extractions.iter().map(|ext| ext.file_path.as_str()),
-            ));
+            // After `index_extractions`, which resets the set this extends.
+            r.mark_go_dirs_incomplete(go_dirs_incomplete.iter().cloned());
             r
+        };
+        let resolver = match warm_entry.as_mut() {
+            Some(entry) if warm_index_unchanged => {
+                std::mem::replace(&mut entry.resolver, Resolver::new())
+            }
+            _ => reindexed(),
         };
 
         let resolver_degraded_reason = resolver.degraded_reason();
@@ -2930,6 +3024,13 @@ impl Daemon {
         let analyzed = with_resolved_files(affected_set.clone(), &produced);
         let (mut analysis, architecture, precomputed_intel, symbol_sizes, incremental_analysis) =
             if let Some(prev) = warm_entry.take() {
+                // The edited files, those resolved again, and those the edit made
+                // resolve differently: the passes below compare only what this names.
+                let mut analyzed = analyzed;
+                analyzed.extend(devmap_analyze::files_with_moved_resolution(
+                    &prev.resolution,
+                    &resolution,
+                ));
                 let inc =
                     devmap_analyze::analyze_incremental(devmap_analyze::IncrementalAnalysisInput {
                         prev_extractions: &prev.extractions,
@@ -3051,6 +3152,7 @@ impl Daemon {
                 build_started: Some(build_started),
                 discovery_refusals: Some(inventory.refusals),
                 over_limit: Some(inventory.over_limit),
+                unindexed_manifests: Some(inventory.unindexed_manifests),
                 package_manifests: Some(package_manifests),
                 architecture: Some(architecture.clone()),
                 precomputed_intel: Some(precomputed_intel.clone()),
@@ -3138,6 +3240,7 @@ impl Daemon {
                 },
                 extractions,
                 project_manifests: manifests,
+                go_dirs_incomplete,
                 resolver,
                 resolution,
                 reused_files: retained_reused_files,
@@ -4854,6 +4957,7 @@ mod tests {
     // assembled. The drain itself must never use it.
     use devmap_analyze::analyze;
     use devmap_analyze::model::AnalysisStatus;
+    use devmap_extract::extract_file;
 
     /// Wait until `daemon`'s IPC endpoint is live, or until the task running it
     /// stops trying — and say which.
@@ -6039,6 +6143,106 @@ mod tests {
             .unwrap();
         assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
         assert_a_refusal_survives_and_the_next_build_recovers_it(&daemon, &root);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A daemon whose first extraction of every file overruns its budget, as on
+    /// a stalled host, over a store that holds `a.py` before its edit.
+    fn stalled_daemon_with_an_edit(tag: &str) -> (std::path::PathBuf, Daemon) {
+        let (root, daemon) = budget_refused_daemon(tag);
+        let daemon = daemon.with_parse_budgets(ParseBudgets {
+            first_pass: Duration::ZERO,
+            ..ParseBudgets::default()
+        });
+        fs::write(root.join("a.py"), "def edited():\n    return 2\n").unwrap();
+        (root, daemon)
+    }
+
+    fn symbols_of_a(daemon: &Daemon) -> Vec<String> {
+        let stored = daemon.store.latest_extractions().unwrap();
+        let a = stored.into_iter().find(|ext| ext.file_path == "a.py");
+        let symbols = a.expect("a.py is indexed").symbols;
+        symbols.into_iter().map(|symbol| symbol.name).collect()
+    }
+
+    /// The budget is wall-clock, so a host that stalls while the daemon is
+    /// inside one small file refuses it. The drain used to store that refusal
+    /// and acknowledge the edit: nothing pending, no symbols, and nothing that
+    /// would look at the file again.
+    #[test]
+    fn an_edit_whose_first_extraction_overran_the_budget_is_not_lost() {
+        let (root, daemon) = stalled_daemon_with_an_edit("stalled-drain");
+        for queued in ["a.py", ""] {
+            daemon
+                .store
+                .enqueue_pending_paths(&[root.join(queued).display().to_string()])
+                .unwrap();
+            assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+            assert_eq!(daemon.store.queued_path_count().unwrap(), 0);
+            let names = symbols_of_a(&daemon);
+            assert!(names.iter().any(|name| name == "edited"), "{names:?}");
+            let refused = daemon.store.latest_budget_refused_paths().unwrap();
+            assert!(!refused.contains(&"a.py".to_string()), "{refused:?}");
+            // For the second pass, which queues the directory instead.
+            fs::write(root.join("a.py"), "def edited():\n    return 3\n").unwrap();
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_build_through_the_daemon_retries_a_file_that_overran_the_budget() {
+        let (root, daemon) = stalled_daemon_with_an_edit("stalled-build");
+        daemon
+            .run_incremental_build(DaemonBuildRequest { full: false })
+            .unwrap();
+        let names = symbols_of_a(&daemon);
+        assert!(names.iter().any(|name| name == "edited"), "{names:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Several refused files among accepted ones each get their own source back.
+    #[test]
+    fn a_retry_pairs_each_refused_file_with_its_own_source() {
+        let (root, daemon) = daemon_with_one_indexed_source("stalled-pairs");
+        let source = |name: &str| format!("def {name}():\n    return 1\n");
+        let mut fresh = Vec::new();
+        let mut over_budget = std::collections::BTreeMap::new();
+        for name in ["a", "b", "c", "d", "e"] {
+            let path = format!("{name}.py");
+            if ["b", "d", "e"].contains(&name) {
+                let refused = extract_file_with_budget(&path, &source(name), Duration::ZERO);
+                assert!(refused.is_budget_refusal());
+                fresh.push(refused);
+                over_budget.insert(path, source(name));
+            } else {
+                fresh.push(extract_file(&path, &source(name)));
+            }
+        }
+        daemon.retry_over_budget(&over_budget, &mut fresh).unwrap();
+        assert_eq!(fresh.len(), 5);
+        for extraction in &fresh {
+            let name = extraction.file_path.trim_end_matches(".py");
+            assert!(
+                extraction.symbols.iter().any(|symbol| symbol.name == name),
+                "{extraction:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A shutdown during the retry leaves the edit queued for the next daemon.
+    #[test]
+    fn a_retry_stopped_by_shutdown_leaves_the_edit_queued() {
+        let (root, daemon) = stalled_daemon_with_an_edit("stalled-shutdown");
+        daemon
+            .store
+            .enqueue_pending_paths(&[root.join("a.py").display().to_string()])
+            .unwrap();
+        daemon.build_cancel.cancel();
+        let error = daemon.drain_pending_batch().unwrap_err();
+        assert!(is_cancelled_build(&error), "{error:#}");
+        assert_eq!(daemon.store.queued_path_count().unwrap(), 1);
+        assert!(!symbols_of_a(&daemon).iter().any(|name| name == "edited"));
         let _ = fs::remove_dir_all(&root);
     }
 

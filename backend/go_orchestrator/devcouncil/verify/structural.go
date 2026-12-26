@@ -304,11 +304,6 @@ func EvaluateStructural(
 			}
 			cloneSeen[key] = struct{}{}
 			report.DuplicateGroups++
-			var linePtr *int
-			if matchedMember.SpanStart > 0 {
-				ln := matchedMember.SpanStart
-				linePtr = &ln
-			}
 			gaps = append(gaps, Gap{
 				ID:       StableGapID(taskID, "CLONE-"+strconv.FormatUint(grp.Signature, 16)+"-"+p),
 				Severity: "low",
@@ -325,7 +320,7 @@ func EvaluateStructural(
 				RecommendedFix: fmt.Sprintf("Extract shared logic for %s in %s to eliminate duplicate code, or document why the copy is intentional.", matchedMember.SymbolName, p),
 				Blocking:       blocking,
 				File:           filePtr(p),
-				Line:           linePtr,
+				// No Line: CloneMember.SpanStart is a byte offset.
 			})
 		}
 	}

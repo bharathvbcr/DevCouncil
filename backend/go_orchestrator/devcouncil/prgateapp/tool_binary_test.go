@@ -175,3 +175,19 @@ func TestCLIRunnerRunsABareToolNameFromPATH(t *testing.T) {
 		t.Fatalf("devmap calls = %q, %v", calls, err)
 	}
 }
+
+func TestToolVersionFollowsBareNameOnPath(t *testing.T) {
+	testsupport.RequireShellFakes(t)
+	dir := t.TempDir()
+	bin := writeExecutable(t, filepath.Join(dir, "devmap"), "#!/bin/sh\n")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if found, err := exec.LookPath("devmap"); err != nil || found != bin {
+		t.Fatalf("lookup found %q, %v", found, err)
+	}
+	r := &CLIRunner{DevMapBin: "devmap"}
+	before := r.ToolVersion()
+	writeExecutable(t, bin, "#!/bin/sh\n# upgraded\n")
+	if after := r.ToolVersion(); after == before {
+		t.Fatalf("version stayed %q after the binary was replaced", after)
+	}
+}

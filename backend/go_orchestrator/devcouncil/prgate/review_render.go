@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -50,8 +49,8 @@ type InlineFinding struct {
 var (
 	// manviLabelRE is the "**[persona · severity]** " Manvi puts before a
 	// finding's text.
-	manviLabelRE = regexp.MustCompile(`^\*\*\[[^\[\]\n]*·[ \t]*([A-Za-z]+)[ \t]*\]\*\*[ \t]*`)
-	reviewWordRE = regexp.MustCompile(`[^A-Za-z0-9 _,\-]+`)
+	manviLabelRE = lazyRegexp(`^\*\*\[[^\[\]\n]*·[ \t]*([A-Za-z]+)[ \t]*\]\*\*[ \t]*`)
+	reviewWordRE = lazyRegexp(`[^A-Za-z0-9 _,\-]+`)
 )
 
 func severityBadge(severity string) string {
@@ -86,7 +85,7 @@ func severityRank(severity string) int {
 
 // reviewLabel reduces a short model-written label to plain words.
 func reviewLabel(s string) string {
-	s = strings.Join(strings.Fields(reviewWordRE.ReplaceAllString(s, " ")), " ")
+	s = strings.Join(strings.Fields(reviewWordRE().ReplaceAllString(s, " ")), " ")
 	if len(s) > 80 { // ASCII only by now
 		s = s[:80]
 	}
@@ -99,7 +98,7 @@ func reviewLabel(s string) string {
 func RenderInlineFinding(f InlineFinding) string {
 	body := strings.TrimSpace(f.Body)
 	severity := reviewLabel(f.Severity)
-	if m := manviLabelRE.FindStringSubmatch(body); m != nil && strings.EqualFold(m[1], severity) {
+	if m := manviLabelRE().FindStringSubmatch(body); m != nil && strings.EqualFold(m[1], severity) {
 		body = body[len(m[0]):]
 	}
 	if len(body) > maxInlineFindingBytes {
@@ -146,14 +145,14 @@ func FindingFingerprint(path, category, quote string) string {
 }
 
 var (
-	fingerprintRE   = regexp.MustCompile(`^[0-9a-f]{16}$`)
-	findingMarkerRE = regexp.MustCompile(`^<!-- devcouncil:finding v1 ([0-9a-f]{16}) -->$`)
+	fingerprintRE   = lazyRegexp(`^[0-9a-f]{16}$`)
+	findingMarkerRE = lazyRegexp(`^<!-- devcouncil:finding v1 ([0-9a-f]{16}) -->$`)
 )
 
 // FindingMarker is the hidden line that carries a fingerprint in a posted
 // comment, or "" if fp is not a fingerprint.
 func FindingMarker(fp string) string {
-	if !fingerprintRE.MatchString(fp) {
+	if !fingerprintRE().MatchString(fp) {
 		return ""
 	}
 	return "<!-- devcouncil:finding v1 " + fp + " -->"
@@ -165,7 +164,7 @@ func ParseFindingMarkers(body string) []string {
 	lines := strings.Split(strings.TrimSpace(body), "\n")
 	var fps []string
 	for _, line := range slices.Backward(lines) {
-		m := findingMarkerRE.FindStringSubmatch(strings.TrimSpace(line))
+		m := findingMarkerRE().FindStringSubmatch(strings.TrimSpace(line))
 		if m == nil {
 			break
 		}
@@ -190,13 +189,13 @@ type ReviewCommentLister interface {
 }
 
 // postedSeverityRE is the first line RenderInlineFinding gives a comment.
-var postedSeverityRE = regexp.MustCompile(`^\S+ \*\*([A-Za-z0-9 _,\-]+)\*\*$`)
+var postedSeverityRE = lazyRegexp(`^\S+ \*\*([A-Za-z0-9 _,\-]+)\*\*$`)
 
 // postedSeverity reads the severity off a comment RenderInlineFinding made, or
 // returns "" if it shows none.
 func postedSeverity(body string) string {
 	first, _, _ := strings.Cut(strings.TrimSpace(body), "\n")
-	if m := postedSeverityRE.FindStringSubmatch(strings.TrimSpace(first)); m != nil {
+	if m := postedSeverityRE().FindStringSubmatch(strings.TrimSpace(first)); m != nil {
 		return m[1]
 	}
 	return ""

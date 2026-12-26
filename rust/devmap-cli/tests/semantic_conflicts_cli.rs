@@ -19,6 +19,9 @@ fn run_git(dir: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_EMAIL", "test@example.com")
         .env("GIT_COMMITTER_NAME", "test")
         .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        // Git for Windows checks files out with CRLF under its default
+        // autocrlf=true, which would change the donor after it was indexed.
+        .args(["-c", "core.autocrlf=false"])
         .args(args)
         .output()
         .expect("spawn git");

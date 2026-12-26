@@ -140,6 +140,11 @@ func TestVerifyRunEmitsAllFiveStructuralGapsScopedToChangedFiles(t *testing.T) {
 		"duplicate_code":   "fix_code",
 		"structural_bloat": "review",
 	}
+	for _, g := range gaps {
+		if g.GapType == "duplicate_code" && g.Line != nil {
+			t.Errorf("duplicate_code line = %d: a clone member's span is in bytes, not lines", *g.Line)
+		}
+	}
 	for _, want := range []string{"unwired_file", "dead_symbol", "stranded_code", "duplicate_code", "structural_bloat"} {
 		if !seenTypes[want] {
 			t.Errorf("missing expected gap_type %q in %+v", want, seenTypes)

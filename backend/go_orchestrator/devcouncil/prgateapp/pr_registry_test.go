@@ -31,8 +31,9 @@ func TestRegistrySupersedesOnlyWhatIsCertainlyOlder(t *testing.T) {
 		install int64
 		repo    string
 		kind    string
+		base    string
 	}
-	on := func(sha, at string) event { return event{sha, at, 42, 777, "widget", "pull_request"} }
+	on := func(sha, at string) event { return event{sha, at, 42, 777, "widget", "pull_request", "main"} }
 	with := func(e event, f func(*event)) event { f(&e); return e }
 	for _, tc := range []struct {
 		name          string
@@ -47,6 +48,10 @@ func TestRegistrySupersedesOnlyWhatIsCertainlyOlder(t *testing.T) {
 		{"no time on the old event", on(shaA, ""), on(shaB, late), false, false},
 		{"unreadable time", on(shaA, early), on(shaB, "tomorrow"), false, false},
 		{"same commit, for example reopened", on(shaA, early), on(shaA, late), false, false},
+		{"another base, same commit", with(on(shaA, early), func(e *event) { e.base = "dev" }), on(shaA, late), true, false},
+		{"earlier base delivered late", on(shaA, late), with(on(shaA, early), func(e *event) { e.base = "dev" }), false, true},
+		{"moved to another base branch", on(shaA, early), with(on(shaA, late), func(e *event) { e.base = "release" }), true, false},
+		{"base branch move delivered late", with(on(shaA, late), func(e *event) { e.base = "release" }), on(shaA, early), false, true},
 		{"another pull request", on(shaA, early), with(on(shaB, late), func(e *event) { e.pr = 43 }), false, false},
 		{"another installation", on(shaA, early), with(on(shaB, late), func(e *event) { e.install = 1 }), false, false},
 		{"another repository", on(shaA, early), with(on(shaB, late), func(e *event) { e.repo = "gadget" }), false, false},
@@ -57,7 +62,7 @@ func TestRegistrySupersedesOnlyWhatIsCertainlyOlder(t *testing.T) {
 			g := newPRRegistry()
 			admit := func(e event) *prRun {
 				run := newPRRun(context.Background(), prGateJob{
-					eventType: e.kind, pullNumber: e.pr, headSHA: e.sha, owner: "acme", repoName: e.repo,
+					eventType: e.kind, pullNumber: e.pr, headSHA: e.sha, owner: "acme", repoName: e.repo, baseRef: e.base,
 					installation: InstallationRef{ID: e.install},
 				}, e.at)
 				if !g.admit(run, func() bool { return true }) {
@@ -178,7 +183,7 @@ func TestNewerPushCancelsTheRunningJob(t *testing.T) {
 		t.Errorf("unexpected check %+v", got)
 	}
 	key := func(head string) VerdictCommitKey {
-		return VerdictCommitKey{InstallationID: 777, Owner: "acme", Repo: "widget", BaseSHA: testBaseSHA, HeadSHA: head, ToolVersion: srv.toolVersion}
+		return VerdictCommitKey{InstallationID: 777, Owner: "acme", Repo: "widget", BaseSHA: testBaseSHA, HeadSHA: head, ToolVersion: srv.currentToolVersion()}
 	}
 	if _, hit := srv.verdicts.GetByCommit(key(shaA)); hit {
 		t.Error("the stopped job cached a verdict")

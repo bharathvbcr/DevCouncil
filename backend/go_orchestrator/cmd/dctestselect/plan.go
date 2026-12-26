@@ -594,9 +594,11 @@ func changedPaths(in Inputs) []string {
 	return out
 }
 
-// crossProcess implements the rule the graph cannot: no edge joins a Rust
-// dc-*/devmap-cli source file to the Go tests that run its binary through
-// testsupport (gap blast-no-cross-process-rust-to-go-tests-2026-11-06).
+// crossProcess selects the Go tests that run a changed Rust binary. The graph
+// can join a Go client package to the binary it starts, but this rule does not
+// rely on it: no edge follows a test that starts a binary through testsupport,
+// and one that exists can lie past the walk's depth limit
+// (gap blast-no-cross-process-rust-to-go-tests-2026-11-06).
 func crossProcess(in Inputs, changed []string) (scope, reason string, ok bool) {
 	for _, pkg := range in.Rust.Packages {
 		if !in.Rust.DriverClosure[pkg.Name] && !strings.HasPrefix(pkg.Name, "dc-") && pkg.Name != "devmap-cli" {

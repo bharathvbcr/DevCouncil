@@ -1086,6 +1086,28 @@ fn watch_error_paths(root: &Path, error: &notify::Error) -> Vec<String> {
     whole_tree_rescan(root)
 }
 
+/// Whether `path` lies inside a state directory (`.devmap/`, `.devcouncil/`)
+/// directly under `root`.
+///
+/// Discovery never indexes anything there, so no event about it is work, and
+/// the daemon writes there itself: a drain stores one resolution file per
+/// source. Refused only by the consumer, 10,000 drained files put 60,000 events
+/// through a queue of [`WATCH_QUEUE_CAPACITY`], the overflow read as lost
+/// coverage, and each large drain asked for a whole-tree rescan of a tree
+/// nobody had touched. The directory itself is not inside itself: its removal
+/// still reaches the consumer.
+fn is_inside_state_dir(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut components = relative.components();
+    let in_state_dir = components
+        .next()
+        .and_then(|first| first.as_os_str().to_str())
+        .is_some_and(|first| STATE_DIR_NAMES.contains(&first));
+    in_state_dir && components.next().is_some()
+}
+
 /// Hand one raw notify event to the consumer thread, or record that it could
 /// not be handed over.
 ///
@@ -1943,6 +1965,7 @@ fn start_file_watcher_inner<
     let overflowed = Arc::new(AtomicBool::new(false));
     let overflow_writer = Arc::clone(&overflowed);
     let offer_backlog = backlog.clone();
+    let event_root = root.clone();
     let mut watcher = RecommendedWatcher::new(
         move |event: notify::Result<notify::Event>| {
             if silence_os_events {
@@ -1951,7 +1974,9 @@ fn start_file_watcher_inner<
             let event = match event {
                 Ok(mut ev) => {
                     let had_paths = !ev.paths.is_empty();
-                    ev.paths.retain(|path| !is_excluded(path));
+                    ev.paths.retain(|path| {
+                        !is_excluded(path) && !is_inside_state_dir(&event_root, path)
+                    });
                     if had_paths && ev.paths.is_empty() {
                         return;
                     }
@@ -4293,6 +4318,58 @@ mod tests {
             "gitignored source escaped watcher filter: {observed:?}"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_what_is_inside_a_state_directory_is_kept_from_the_queue() {
+        let root = std::path::Path::new("/repo");
+        for name in STATE_DIR_NAMES {
+            assert!(is_inside_state_dir(root, &root.join(name).join("a/b.zst")));
+            // The directory itself, one that is not at the root, and a file
+            // that only starts with the name are still the consumer's to judge.
+            for kept in [
+                root.join(name),
+                root.join("src").join(name).join("a"),
+                root.join(format!("{name}-notes/a.py")),
+                std::path::Path::new("/other").join(name).join("a"),
+            ] {
+                assert!(!is_inside_state_dir(root, &kept), "{kept:?}");
+            }
+        }
+        assert!(!is_inside_state_dir(root, &root.join(".git/HEAD")));
+    }
+
+    /// A drain writes one resolution file per source under `.devmap/`. Counted
+    /// against the queue, those events overflowed it, and the daemon answered
+    /// its own writes with a whole-tree rescan after every large drain.
+    ///
+    /// Linux only: the backends elsewhere may report a loss of their own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn writes_to_the_state_directory_do_not_overflow_the_queue() {
+        let root = scratch_root("state-dir-flood");
+        let state = root.join(STATE_DIR_NAMES[0]).join("reuse");
+        std::fs::create_dir_all(&state).unwrap();
+        let (sender, batches) = mpsc::channel();
+        let handle = start_file_watcher(&root, move |paths| {
+            let _ = sender.send(paths);
+        })
+        .unwrap();
+        for index in 0..WATCH_QUEUE_CAPACITY {
+            std::fs::write(state.join(format!("{index}.zst")), b"x").unwrap();
+        }
+        let edited = root.join("edited.py");
+        std::fs::write(&edited, "def edited():\n    return 1\n").unwrap();
+        let first = batches
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the edit is delivered");
+        handle.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            first,
+            vec![edited.to_string_lossy().into_owned()],
+            "only the edit is work"
+        );
     }
 
     /// K-B2: the debounce buffer must be bounded, and bounded by collapsing

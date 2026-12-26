@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -98,6 +99,99 @@ func sampleCleanSuite(baseSHA, headSHA, baseRef, patchID string, changedFiles []
 			HeadSHA:       headSHA,
 			TargetPatchID: patchID,
 		},
+	}
+}
+
+// upgradedRunner reports the version of a tool that is replaced while its first
+// run is in progress.
+type upgradedRunner struct {
+	trackingSuiteRunner
+	version string
+}
+
+func (r *upgradedRunner) ToolVersion() string { return r.version }
+
+func (r *upgradedRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, error) {
+	r.version = "v2"
+	return r.trackingSuiteRunner.RunSuite(ctx, req)
+}
+
+func TestVerdictCacheMissesAfterToolUpgradeInPlace(t *testing.T) {
+	runner := &upgradedRunner{version: "v1"}
+	runner.suiteResult = sampleCleanSuite(testBaseSHA, testHeadSHA, "main", "aaaa111122223333444455556666777788889999", []string{"src/app.go"})
+	srv := NewServer(ServerConfig{WebhookSecret: testSecret, GitHub: &fakeGitHub{}, Runner: runner})
+	defer srv.Shutdown(context.Background())
+
+	body := makePRPayload(t, false, "public")
+	// The first verdict belongs to v1, so the second run is needed; the third
+	// has a v2 verdict to reuse.
+	for i, wantRuns := range []int{1, 2, 2} {
+		rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), fmt.Sprintf("delivery-upgrade-%d", i), "pull_request")
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("delivery %d: status %d", i, rec.Code)
+		}
+		waitIdle(t, srv)
+		if got, _ := runner.counts(); got != wantRuns {
+			t.Fatalf("after delivery %d: %d suite runs, want %d", i, got, wantRuns)
+		}
+	}
+	if first, second := runner.suiteCalls[0].ToolVersion, runner.suiteCalls[1].ToolVersion; first != "v1" || second != "v2" {
+		t.Fatalf("runs were given versions %q and %q, want v1 and v2", first, second)
+	}
+}
+
+func TestVerdictCacheRetriesDedupAfterAdvisoryReport(t *testing.T) {
+	gh := &fakeGitHub{
+		openPRs: []OpenPullRequest{
+			{Number: 42, Base: GitCommitRef{SHA: testBaseSHA, Ref: "main"}, Head: GitCommitRef{SHA: testHeadSHA}},
+			{Number: 9, Base: GitCommitRef{SHA: testBaseSHA, Ref: "main"}, Head: GitCommitRef{SHA: strings.Repeat("3", 40)}},
+		},
+		prFiles: map[int][]PullRequestFile{42: {{Filename: "src/app.py"}}, 9: {{Filename: "src/app.py"}}},
+	}
+	suite := sampleCleanSuite(testBaseSHA, testHeadSHA, "main", "aaaa111122223333444455556666777788889999", []string{"src/app.py"})
+	complete := suite.Dedup
+	suite.Dedup.Advisory = []string{"sibling_fingerprint_failed_pr_9"}
+	runner := &trackingSuiteRunner{suiteResult: suite, dedupResult: suite.Dedup}
+	srv := NewServer(ServerConfig{WebhookSecret: testSecret, GitHub: gh, Runner: runner, ToolVersion: "v1"})
+	defer srv.Shutdown(context.Background())
+
+	event := PullRequestEvent{
+		Action: "opened",
+		Number: 42,
+		PullRequest: PullRequestBody{
+			Number: 42,
+			Base:   GitCommitRef{SHA: testBaseSHA, Ref: "main"},
+			Head:   GitCommitRef{SHA: testHeadSHA, Ref: "feat-1"},
+		},
+		Repository: RepositoryBody{
+			ID:         42,
+			Name:       "widget",
+			FullName:   "acme/widget",
+			Visibility: "public",
+			CloneURL:   "https://github.com/acme/widget.git",
+			Owner:      AccountOwner{ID: 1001, Login: "acme"},
+		},
+		Installation: InstallationRef{ID: 555},
+	}
+	// The retry fails again on the second delivery and completes on the third,
+	// so only the fourth has a full comparison to reuse.
+	for i, wantDedup := range []int{0, 1, 2, 2} {
+		if i == 2 {
+			runner.mu.Lock()
+			runner.dedupResult = complete
+			runner.mu.Unlock()
+		}
+		rec := sendSignedWebhook(t, srv.Handler(), "pull_request", fmt.Sprintf("delivery-advisory-%d", i), event)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("delivery %d: status %d", i, rec.Code)
+		}
+		waitIdle(t, srv)
+		if got := len(runner.suiteCalls[0].Siblings); got != 1 {
+			t.Fatalf("the suite was given %d siblings, want 1", got)
+		}
+		if sc, dc := runner.counts(); sc != 1 || dc != wantDedup {
+			t.Fatalf("after delivery %d: suiteCalls=%d dedupCalls=%d, want 1, %d", i, sc, dc, wantDedup)
+		}
 	}
 }
 
@@ -887,5 +981,60 @@ exec %q "$@"
 	}
 	if got := readDCVerifyCount(); got != 2 {
 		t.Fatalf("slow devmap blast must fail closed and run fresh verification: dcverify=%d, want 2", got)
+	}
+}
+
+// A pull request moved to a branch at the same base commit reuses the verdict,
+// but the report must name the branch it targets now.
+func TestVerdictCacheNamesTheBranchAfterARetarget(t *testing.T) {
+	gh := &fakeGitHub{}
+	suite := sampleCleanSuite(testBaseSHA, testHeadSHA, "main", "aaaa111122223333444455556666777788889999", []string{"src/app.py"})
+	runner := &trackingSuiteRunner{suiteResult: suite, dedupResult: suite.Dedup}
+	srv := NewServer(ServerConfig{WebhookSecret: testSecret, GitHub: gh, Runner: runner, ToolVersion: "v1"})
+	defer srv.Shutdown(context.Background())
+
+	event := PullRequestEvent{
+		Action: "opened",
+		Number: 42,
+		PullRequest: PullRequestBody{
+			Number: 42,
+			Base:   GitCommitRef{SHA: testBaseSHA, Ref: "main"},
+			Head:   GitCommitRef{SHA: testHeadSHA, Ref: "feat-1"},
+		},
+		Repository: RepositoryBody{
+			ID:         42,
+			Name:       "widget",
+			FullName:   "acme/widget",
+			Visibility: "public",
+			CloneURL:   "https://github.com/acme/widget.git",
+			Owner:      AccountOwner{ID: 1001, Login: "acme"},
+		},
+		Installation: InstallationRef{ID: 555},
+	}
+	for i, branch := range []string{"main", "release"} {
+		event.PullRequest.Base.Ref = branch
+		if i > 0 {
+			event.Action = "reopened"
+		}
+		rec := sendSignedWebhook(t, srv.Handler(), "pull_request", fmt.Sprintf("delivery-retarget-%d", i), event)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("delivery %d: status %d", i, rec.Code)
+		}
+		waitIdle(t, srv)
+	}
+	if sc, dc := runner.counts(); sc != 1 || dc != 0 {
+		t.Fatalf("got %d suite and %d dedup runs, want the second delivery to reuse the first", sc, dc)
+	}
+	var named []string
+	gh.mu.Lock()
+	defer gh.mu.Unlock()
+	for _, run := range gh.createCalls {
+		if _, rest, ok := strings.Cut(run.Output.Summary, "**Base branch:** `"); ok {
+			branch, _, _ := strings.Cut(rest, "`")
+			named = append(named, branch)
+		}
+	}
+	if want := []string{"main", "release"}; !slices.Equal(named, want) {
+		t.Fatalf("dedup checks named base branches %q, want %q", named, want)
 	}
 }

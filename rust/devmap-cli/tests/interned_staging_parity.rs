@@ -34,6 +34,9 @@ fn run_devmap_json(root: &Path, db: &Path, args: &[&str]) -> serde_json::Value {
         .arg(root)
         .args(args)
         .current_dir(root)
+        // The answers are compared whole, `fresh` included, and the default
+        // 30 ms walk is cancelled on a busy host in one of the two runs.
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "60000")
         .output()
         .expect("run devmap");
     assert!(

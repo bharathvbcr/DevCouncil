@@ -643,8 +643,9 @@ func gapsFromFindingsWithWaivers(
 				gapType = "stub_detected"
 				severity = "high"
 				blocking = true
-				fix = "Remove the stub or add an out-of-band signed stub waiver in " +
-					dc.StubWaiversRel + " signed by a trusted key in " + dc.ReviewSignersRel + "."
+				fix = "Remove the stub, or have a person add a signed stub waiver to " +
+					dc.StubWaiversRel + " with `devcouncil review waive-stub`, under a trusted key in " +
+					dc.ReviewSignersRel + "."
 			}
 		case dcverify.GateAssertFreeTest, dcverify.GateSkippedTest:
 			severity = "medium"
