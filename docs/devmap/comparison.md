@@ -409,11 +409,12 @@ that commit mention the function's name. **That rule favours a text search**: it
 selects files by name, so it can include a different function of the same name,
 and it leaves out affected files that never mention it. Use the `rg` row as a
 baseline, not as evidence that text search beats a graph. The graph tools are
-all scored against the same truth. DevMap and every peer
-are asked about the changed name in its file, three hops deep, then about the
-bare name if that finds nothing. A tool that calls the name ambiguous is asked
-about each definition it offers in that file. Each peer gets its own impact
-command with its answer limit raised.
+all scored against the same truth, three hops deep. DevMap, CodeGraph and
+GitNexus are asked about the changed name in its file, then about the bare name
+if they cannot find it there. **Graphify, codebase-memory-mcp and Gortex are
+asked about the bare name first**, without the file. A tool that calls the name
+ambiguous is asked about each definition it offers in that file. Each peer gets
+its own impact command with its answer limit raised.
 
 A question a tool cannot answer counts as nothing found. The truth misses files
 that were affected but not edited, so precision is a lower bound for every tool.
