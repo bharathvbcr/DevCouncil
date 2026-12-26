@@ -154,6 +154,7 @@ mod platform {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const WAIT_TIMEOUT: u32 = 258;
+    const WAIT_FAILED: u32 = u32::MAX;
 
     #[allow(
         unsafe_code,
@@ -181,6 +182,9 @@ mod platform {
         // platforms call that no reading, and so does this one.
         // SAFETY: `process` is open for the length of the call.
         let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) };
+        if waited == WAIT_FAILED {
+            return Err(io::Error::last_os_error());
+        }
         if waited != WAIT_TIMEOUT {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
