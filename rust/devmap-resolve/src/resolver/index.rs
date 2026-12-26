@@ -3432,28 +3432,28 @@ impl Resolver {
         &self,
         extractions: &[Extraction],
     ) -> BTreeSet<String> {
-        let mut opaque = BTreeSet::new();
-        for ext in extractions
+        extractions
             .iter()
             .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
-        {
-            let unseen_glob = ext.exports.iter().any(|export| {
-                export.exported_name == "*"
-                    && export.module_specifier.as_deref().is_none_or(|specifier| {
-                        self.resolve_import_path(&ext.file_path, &ext.language, specifier)
-                            .is_none()
-                    })
-            });
-            if ext.rust_scope_facts.as_ref().is_none_or(|facts| {
-                !facts.item_macros.is_empty()
-                    && !self.rust_item_macros_are_std_thread_locals(&ext.file_path, facts)
-            }) || unseen_glob
-                || !matches!(ext.parse_outcome, ParseOutcome::Clean)
-            {
-                opaque.insert(ext.file_path.clone());
-            }
-        }
-        opaque
+            .filter(|ext| self.rust_file_is_opaque(ext))
+            .map(|ext| ext.file_path.clone())
+            .collect()
+    }
+
+    /// Whether the Rust file `ext` may publish a name the index does not hold.
+    pub(super) fn rust_file_is_opaque(&self, ext: &Extraction) -> bool {
+        let unseen_glob = ext.exports.iter().any(|export| {
+            export.exported_name == "*"
+                && export.module_specifier.as_deref().is_none_or(|specifier| {
+                    self.resolve_import_path(&ext.file_path, &ext.language, specifier)
+                        .is_none()
+                })
+        });
+        ext.rust_scope_facts.as_ref().is_none_or(|facts| {
+            !facts.item_macros.is_empty()
+                && !self.rust_item_macros_are_std_thread_locals(&ext.file_path, facts)
+        }) || unseen_glob
+            || !matches!(ext.parse_outcome, ParseOutcome::Clean)
     }
 
     /// Whether every item-position macro of `file` is the std `thread_local!`,
@@ -3754,10 +3754,9 @@ impl Resolver {
             // What the crate exports by name: every exported item too, which
             // covers a `#[proc_macro]` function. A file the parser could not read
             // whole may hold more.
-            env.parse_gaps |= !matches!(
-                ext.parse_outcome,
-                devmap_extract::model::ParseOutcome::Clean
-            );
+            if !matches!(ext.parse_outcome, ParseOutcome::Clean) {
+                env.parse_gaps.insert(ext.file_path.clone());
+            }
             for symbol in ext.symbols.iter().filter(|symbol| symbol.is_exported) {
                 env.exported_names.insert(symbol.name.clone());
             }

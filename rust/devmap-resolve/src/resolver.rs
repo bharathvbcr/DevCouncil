@@ -15,6 +15,7 @@ use deps::{Fingerprint, TableId, TrackedMap, TrackedSet, TrackedValue, TrackedVe
 mod glob_memo;
 mod gotypes;
 mod jsobjects;
+mod parse_state;
 mod published;
 mod snapshot;
 pub use snapshot::DeltaIndexOutcome;
