@@ -210,6 +210,14 @@ func TestPRGateMergeQueueUnresolvedSiblingFailsClosed(t *testing.T) {
 	if got := mergeQueueCheckStatus(rep); got != "not_run" {
 		t.Fatalf("merge_queue_plan check = %q, want not_run", got)
 	}
+	// The degraded entry only names DevMap; the author needs the actual cause.
+	if len(rep.Notices) == 0 || rep.Notices[len(rep.Notices)-1].Code != "merge_queue_siblings_not_planned" || rep.Summary.Notices != len(rep.Notices) ||
+		!strings.Contains(rep.Notices[len(rep.Notices)-1].Message, "1 unresolved, 0 over the limit of 31") {
+		t.Fatalf("notices = %+v (summary %d), want the unplanned sibling count", rep.Notices, rep.Summary.Notices)
+	}
+	if md := prgate.RenderMarkdown(rep); !strings.Contains(md, "1 unresolved, 0 over the limit of 31") {
+		t.Fatalf("markdown does not say why the plan is missing:\n%s", md)
+	}
 }
 
 func TestPRGateSiblingChecksWithNothingToCompareSayTheyDidNotRun(t *testing.T) {
@@ -277,11 +285,15 @@ func TestAttachStandaloneSiblingChecksReportsPartialPlans(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 			var in prgate.EvalInput
-			if !attachStandaloneSiblingChecks(ctx, prGateEvalOptions{
+			notice := attachStandaloneSiblingChecks(ctx, prGateEvalOptions{
 				Root: repo, DevmapFlag: devmapBin, Timeout: 2 * time.Minute,
 				MergeTree: true, MergeQueue: true, Siblings: tc.siblings,
-			}, git, base, head, &in) {
-				t.Fatal("reported nothing to compare")
+			}, git, base, head, &in)
+			if tc.wantErr == "" && notice != nil {
+				t.Fatalf("complete plan carries a notice: %+v", notice)
+			}
+			if tc.wantErr != "" && (notice == nil || !strings.Contains(notice.Message, tc.wantErr)) {
+				t.Fatalf("notice = %+v, want %q", notice, tc.wantErr)
 			}
 			if in.MergeQueuePlan == nil {
 				t.Fatalf("no plan for the siblings that could be planned: %v", in.MergeQueueErr)

@@ -66,8 +66,8 @@ type resolvedSiblingRef struct {
 
 // attachStandaloneSiblingChecks runs the opt-in sibling checks and records them
 // on in. A sibling a requested check did not cover is always recorded as an
-// error, never left out. It reports whether there was anything to compare:
-// false means every ref named the PR head itself, so no check ran.
+// error, never left out. The returned notice, if any, tells the author what was
+// not compared, because the report's degraded entries carry fixed text only.
 func attachStandaloneSiblingChecks(
 	ctx context.Context,
 	opts prGateEvalOptions,
@@ -75,21 +75,22 @@ func attachStandaloneSiblingChecks(
 	mergeBaseSHA string,
 	headSHA string,
 	in *prgate.EvalInput,
-) bool {
+) *prgate.NoticeItem {
 	summary, conflicts, resolved, unresolved := runStandaloneMergeTree(ctx, opts.Root, git, headSHA, opts.Siblings, opts.MergeTree)
 	if len(resolved) == 0 && unresolved == 0 {
-		return false
+		return noSiblingNotice()
 	}
 	in.MergeTree = summary
 	if opts.MergeTree {
 		in.MergeQueueExternalScope = "target_vs_siblings"
 	}
 	if !opts.MergeQueue {
-		return true
+		return nil
 	}
 
 	planned, plannedConflicts := capPlanSiblings(resolved, conflicts)
 	var planErr error
+	var notice *prgate.NoticeItem
 	if len(planned) > 0 {
 		devmapBin, err := resolvePRGateDevmap(opts.Root, opts.DevmapFlag)
 		if err != nil {
@@ -105,6 +106,10 @@ func attachStandaloneSiblingChecks(
 		reason := fmt.Sprintf("%d requested sibling(s) not planned: %d unresolved, %d over the limit of %d",
 			unplanned, unresolved, len(resolved)-len(planned), maxStandaloneSiblings)
 		planErr = errors.Join(planErr, errors.New(reason))
+		notice = &prgate.NoticeItem{
+			Code:    "merge_queue_siblings_not_planned",
+			Message: "The merge-queue plan is incomplete: " + reason + ".",
+		}
 		if in.MergeQueuePlan != nil {
 			// The planner verified only the targets it was given.
 			in.MergeQueuePlan.Verified = false
@@ -114,7 +119,7 @@ func attachStandaloneSiblingChecks(
 		}
 	}
 	in.MergeQueueErr = planErr
-	return true
+	return notice
 }
 
 // capPlanSiblings returns the siblings that fit in one merge-queue plan, and
@@ -137,15 +142,14 @@ func capPlanSiblings(resolved []resolvedSiblingRef, conflicts []devmap.ExternalC
 	return planned, kept
 }
 
-// addNoSiblingNotice records that a requested sibling check had nothing to
-// compare. An empty queue is normal, so it does not degrade the gate, but the
-// report must not look as if the check ran.
-func addNoSiblingNotice(rep *prgate.Report) {
-	rep.Notices = append(rep.Notices, prgate.NoticeItem{
+// noSiblingNotice says that a requested sibling check had nothing to compare. An
+// empty queue is normal, so it does not degrade the gate, but the report must
+// not look as if the check ran.
+func noSiblingNotice() *prgate.NoticeItem {
+	return &prgate.NoticeItem{
 		Code:    "no_sibling_to_compare",
 		Message: "Merge-tree or merge-queue checks were requested, but no sibling other than the PR head was given; they did not run.",
-	})
-	rep.Summary.Notices = len(rep.Notices)
+	}
 }
 
 // runStandaloneMergeTree resolves siblings and, with runMergeTree, checks each
