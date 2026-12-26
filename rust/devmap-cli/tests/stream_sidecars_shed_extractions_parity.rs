@@ -132,6 +132,9 @@ fn run_cli_json(db: &Path, args: &[&str]) -> serde_json::Value {
     let out = Command::new(devmap_bin())
         .args(["--db", db.to_str().unwrap(), "--json"])
         .args(args)
+        // The answers are compared whole, `fresh` included, and the default
+        // 30 ms walk is cancelled on a busy host in one of the two runs.
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "60000")
         .output()
         .expect("run devmap cli");
     assert!(
