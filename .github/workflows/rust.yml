@@ -19,6 +19,9 @@ on:
       # include!'d by devmap-cli tests. Not a workspace member, so the member
       # check never asks for it, and a change here would not start this job.
       - "rust/testsupport/**"
+      # Its own workspace, compiled only by the nightly fuzz.yml; its format
+      # step below is the one pull request check that reads it.
+      - "rust/fuzz/**"
       # Every devmap crate depends on these three.
       - "rust/dc-proc/**"
       - "rust/dc-regress/**"
@@ -68,6 +71,9 @@ on:
       # include!'d by devmap-cli tests. Not a workspace member, so the member
       # check never asks for it, and a change here would not start this job.
       - "rust/testsupport/**"
+      # Its own workspace, compiled only by the nightly fuzz.yml; its format
+      # step below is the one pull request check that reads it.
+      - "rust/fuzz/**"
       # Every devmap crate depends on these three.
       - "rust/dc-proc/**"
       - "rust/dc-regress/**"
@@ -176,6 +182,12 @@ jobs:
       # that only compiles on one target.
       - name: Format
         run: cargo fmt --all -- --check
+
+      # fuzz is excluded from this workspace, so --all does not reach it, and
+      # fuzz.yml stops at the same check before it fuzzes anything.
+      - name: Format the standalone fuzz workspace
+        if: ${{ !cancelled() }}
+        run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
       # `--workspace --exclude dc-*` rather than a named `-p` list: a new
       # `devmap-*` crate would match `rust/devmap-*/**` and still skip tests
