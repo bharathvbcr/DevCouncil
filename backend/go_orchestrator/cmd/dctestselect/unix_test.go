@@ -31,8 +31,13 @@ func TestATimeoutKillsTheWholeProcessGroup(t *testing.T) {
 	if pid == 0 {
 		t.Skip("no pid")
 	}
-	time.Sleep(300 * time.Millisecond)
-	if syscall.Kill(pid, 0) == nil {
+	// A killed grandchild answers signal 0 until init reaps it, and a
+	// container's init may take a second over that. The sleep outlives this
+	// wait many times over, so a survivor is still caught.
+	for deadline := time.Now().Add(10 * time.Second); syscall.Kill(pid, 0) == nil; time.Sleep(50 * time.Millisecond) {
+		if time.Now().Before(deadline) {
+			continue
+		}
 		// we started this sleep ourselves; clean it up by explicit PID.
 		_ = exec.Command("kill", strconv.Itoa(pid)).Run()
 		t.Fatalf("grandchild %d survived the timeout", pid)
