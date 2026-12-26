@@ -1654,7 +1654,7 @@ pub fn known_subcommands<C: clap::CommandFactory>() -> Vec<String> {
 
 /// `path` with its deepest existing ancestor canonicalized and the missing
 /// tail re-appended. A tail with `..` or no file name is refused.
-fn canonical_with_missing_tail(path: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn canonical_with_missing_tail(path: &Path) -> anyhow::Result<PathBuf> {
     let mut tail = Vec::new();
     let mut current = path.to_path_buf();
     loop {

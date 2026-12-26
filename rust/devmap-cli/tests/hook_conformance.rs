@@ -30,9 +30,10 @@ fn scratch(tag: &str) -> PathBuf {
 
 fn seed_store(root: &Path) {
     std::fs::create_dir_all(root.join(".devcouncil/codeintel")).unwrap();
-    // Minimal sqlite header so `is_file` is true; hook never opens it for
-    // post-tool-use beyond existence checks before spawning build.
-    std::fs::write(root.join(".devcouncil/codeintel/devmap.sqlite"), b"x").unwrap();
+    // An empty database: `is_file` is true, which is all post-tool-use asks
+    // before spawning a build, and session-start's probe can build it. Not one
+    // byte, which SQLite reads as empty on Unix only and as damage on Windows.
+    std::fs::write(root.join(".devcouncil/codeintel/devmap.sqlite"), b"").unwrap();
 }
 
 /// A store `status` will call `query_ready`. Required for PreToolUse, which
