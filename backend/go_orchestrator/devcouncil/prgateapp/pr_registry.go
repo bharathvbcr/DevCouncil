@@ -16,7 +16,8 @@ type prKey struct {
 	number         int
 }
 
-// supersededError is the reason a run was cancelled for a newer push.
+// supersededError is the reason a run was cancelled for a newer push, or for
+// another base branch under the same head.
 type supersededError struct{ headSHA string }
 
 func (e supersededError) Error() string { return "superseded by " + e.headSHA }
@@ -26,6 +27,8 @@ func (e supersededError) Error() string { return "superseded by " + e.headSHA }
 type prRun struct {
 	key       prKey
 	headSHA   string
+	baseRef   string
+	baseSHA   string
 	updatedAt time.Time // when GitHub says the pull request changed; zero if unknown
 	ctx       context.Context
 	cancel    context.CancelCauseFunc
@@ -48,10 +51,17 @@ func newPRRun(base context.Context, job prGateJob, updatedAt string) *prRun {
 			number:         job.pullNumber,
 		},
 		headSHA:   job.headSHA,
+		baseRef:   job.baseRef,
+		baseSHA:   job.baseSHA,
 		updatedAt: at,
 		ctx:       ctx,
 		cancel:    cancel,
 	}
+}
+
+// sameWork reports whether both runs judge the same head on the same base.
+func (r *prRun) sameWork(other *prRun) bool {
+	return r.headSHA == other.headSHA && r.baseRef == other.baseRef && r.baseSHA == other.baseSHA
 }
 
 // context returns the context to work under, which ends if the run is superseded.
@@ -62,7 +72,8 @@ func (r *prRun) context(base context.Context) context.Context {
 	return r.ctx
 }
 
-// supersededBy returns the newer commit that replaced this run, if one did.
+// supersededBy returns the head commit of the newer run that replaced this one,
+// if one did. It is this run's own head when only the base changed.
 func (r *prRun) supersededBy() (string, bool) {
 	var newer supersededError
 	if r == nil || !errors.As(context.Cause(r.ctx), &newer) {
@@ -83,7 +94,7 @@ func newPRRegistry() *prRegistry {
 }
 
 // admit queues run with enqueue, which must not block, and then stops the runs
-// that a newer push has replaced. If the queue is full nothing is stopped: the
+// that a newer push or a newer base branch has replaced. If the queue is full nothing is stopped: the
 // new job will not run, so the old one still has to.
 //
 // Deliveries can arrive out of order, so "newer" is GitHub's own time for the
@@ -103,7 +114,7 @@ func (g *prRegistry) admit(run *prRun, enqueue func() bool) bool {
 		return false
 	}
 	for _, other := range g.runs[run.key] {
-		if other.headSHA == run.headSHA || other.updatedAt.IsZero() || run.updatedAt.IsZero() {
+		if other.sameWork(run) || other.updatedAt.IsZero() || run.updatedAt.IsZero() {
 			continue
 		}
 		switch {
@@ -139,18 +150,26 @@ func (g *prRegistry) release(run *prRun) {
 	g.runs[run.key] = kept
 }
 
-// buildSupersededCheckRun ends a check whose commit is no longer the head.
+// buildSupersededCheckRun ends a check whose commit is no longer the head, or
+// whose base is no longer the one to merge into.
 // "cancelled" does not satisfy a required check, so it can never read as a pass.
 func buildSupersededCheckRun(name, label, headSHA, newerSHA string) CheckRunRequest {
+	title := label + ": cancelled, a newer commit replaced this run"
+	summary := fmt.Sprintf("Commit `%.12s` was pushed to this pull request before this run finished, so it was stopped.\n\n"+
+		"This is not a pass. The result for the newer commit is on that commit.", newerSHA)
+	if newerSHA == headSHA {
+		title = label + ": cancelled, the base of this pull request changed"
+		summary = "The base of this pull request changed before this run finished, so it was stopped.\n\n" +
+			"This is not a pass. Another run checks the same commit against the new base."
+	}
 	return CheckRunRequest{
 		Name:       name,
 		HeadSHA:    headSHA,
 		Status:     "completed",
 		Conclusion: "cancelled",
 		Output: CheckRunOutput{
-			Title: label + ": cancelled, a newer commit replaced this run",
-			Summary: fmt.Sprintf("Commit `%.12s` was pushed to this pull request before this run finished, so it was stopped.\n\n"+
-				"This is not a pass. The result for the newer commit is on that commit.", newerSHA),
+			Title:   title,
+			Summary: summary,
 		},
 	}
 }

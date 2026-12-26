@@ -117,7 +117,9 @@ next:
 	return out
 }
 
-var severityRank = map[string]int{"low": 1, "medium": 2, "high": 3, "error": 3, "blocking": 4, "critical": 4}
+// mergeSeverity orders severities for mergeFinding, worst highest; an unknown word
+// is lowest, so it never replaces a known one.
+var mergeSeverity = map[string]int{"low": 1, "medium": 2, "high": 3, "error": 3, "blocking": 4, "critical": 4}
 
 func mergeFinding(dst *FindingItem, src FindingItem) {
 	if dst.Line == 0 {
@@ -129,7 +131,7 @@ func mergeFinding(dst *FindingItem, src FindingItem) {
 	}
 	dst.Blocking = dst.Blocking || src.Blocking
 	dst.HardSafety = dst.HardSafety || src.HardSafety
-	if severityRank[strings.ToLower(src.Severity)] > severityRank[strings.ToLower(dst.Severity)] {
+	if mergeSeverity[strings.ToLower(src.Severity)] > mergeSeverity[strings.ToLower(dst.Severity)] {
 		dst.Severity = src.Severity
 	}
 }
