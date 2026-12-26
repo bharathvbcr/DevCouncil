@@ -14,8 +14,9 @@ mod support;
 
 use support::{
     classify_startup, daemon_exit_report, finalize_pass_flag, graph_proves_equivalence,
-    index_history, require_ipc_probe, retry_file_operation, AdmissionTimeout, ProbeAdmission,
-    StartBarrier, StartupDecision, DAEMON_EXIT_LOG_TAIL_BYTES,
+    index_history, latency_summary, require_ipc_probe, retry_file_operation, too_slow,
+    ProbeAdmission, ProbesStalled, StartBarrier, StartupDecision, DAEMON_EXIT_LOG_TAIL_BYTES,
+    MEDIAN_EXCHANGE_LIMIT_MS, PROBE_STALL_SECONDS,
 };
 
 fn windows_error(code: i32) -> io::Error {
@@ -125,7 +126,7 @@ fn parallel_editors_cannot_create_unbounded_probe_processes() {
             let lock = Arc::clone(&lock);
             joins.push(scope.spawn(move || {
                 admission
-                    .run(|| {
+                    .run(|_| {
                         {
                             let _g = lock.lock().expect("peak");
                             let now = active.fetch_add(1, Ordering::Relaxed) + 1;
@@ -149,8 +150,8 @@ fn parallel_editors_cannot_create_unbounded_probe_processes() {
 #[test]
 fn timeout_and_failure_do_not_leak_or_create_slots() {
     let admission = ProbeAdmission::new(1, 0.0).expect("admission");
-    let inner = admission.run(|| {
-        match admission.run(|| -> Result<(), io::Error> {
+    let inner = admission.run(|_| {
+        match admission.run(|_| -> Result<(), io::Error> {
             panic!("over-admitted");
         }) {
             Err(err) if err.kind() == io::ErrorKind::TimedOut => {}
@@ -160,8 +161,83 @@ fn timeout_and_failure_do_not_leak_or_create_slots() {
     });
     let err = inner.expect_err("outer failure");
     assert_eq!(err.kind(), io::ErrorKind::Other);
-    assert_eq!(admission.run(|| Ok::<_, io::Error>(7)).expect("slot"), 7);
+    assert_eq!(admission.run(|_| Ok::<_, io::Error>(7)).expect("slot"), 7);
     assert_eq!(admission.peak(), 1);
+}
+
+/// CI's Windows runs failed with every daemon answering: 256 editors shared 8
+/// slots at about 2 s a probe, so the last of them had to wait over a minute.
+#[test]
+fn a_long_queue_is_not_a_stall_while_probes_are_answered() {
+    let admission = ProbeAdmission::new(1, 2.0).expect("admission");
+    let waited = Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        for _ in 0..30 {
+            scope.spawn(|| {
+                admission
+                    .run(|wait| {
+                        thread::sleep(Duration::from_millis(100));
+                        waited.lock().expect("waited").push(wait);
+                        Ok::<_, io::Error>(())
+                    })
+                    .expect("an answered queue is served to its end")
+            });
+        }
+    });
+    let longest = waited.into_inner().expect("waited").into_iter().max();
+    assert!(longest > Some(Duration::from_secs(2)), "{longest:?}");
+}
+
+/// Daemons that stop answering fail each probe at its own timeout. Those
+/// failures must not keep the rest of the queue waiting for its turn to fail.
+#[test]
+fn probes_that_only_fail_stall_the_queue() {
+    let admission = ProbeAdmission::new(1, 0.2).expect("admission");
+    let ran = AtomicUsize::new(0);
+    let stalled = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..40 {
+            scope.spawn(|| {
+                let error = admission
+                    .run(|_| {
+                        ran.fetch_add(1, Ordering::Relaxed);
+                        thread::sleep(Duration::from_millis(150));
+                        Err::<(), _>(io::Error::other("IPC exchange exceeded 30 seconds"))
+                    })
+                    .expect_err("nothing was answered");
+                if error.kind() == io::ErrorKind::TimedOut {
+                    stalled.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let (ran, stalled) = (ran.into_inner(), stalled.into_inner());
+    assert_eq!(ran + stalled, 40);
+    assert!(
+        stalled > 0,
+        "all {ran} probes ran, one timeout after another"
+    );
+}
+
+#[test]
+fn slow_answers_fail_a_round_and_a_few_slow_ones_do_not() {
+    let limit = MEDIAN_EXCHANGE_LIMIT_MS;
+    assert_eq!(too_slow(&[]), None);
+    assert_eq!(too_slow(&[10.0, limit, limit * 2.0]), None);
+    let reason = too_slow(&[limit + 1.0, 10.0, limit + 2.0]).expect("slow");
+    assert!(reason.contains("5001 ms"), "{reason}");
+    // The stall limit cannot see these: each one is an answer in time.
+    assert!(limit < PROBE_STALL_SECONDS * 1000.0);
+}
+
+#[test]
+fn a_latency_summary_names_its_samples() {
+    assert_eq!(latency_summary(Vec::new()), None);
+    let summary = latency_summary((1..=100).rev().map(f64::from).collect()).expect("samples");
+    assert_eq!(
+        summary,
+        serde_json::json!({"samples": 100, "p50": 51.0, "p95": 96.0, "max": 100.0})
+    );
 }
 
 #[test]
@@ -172,7 +248,7 @@ fn unbounded_or_invalid_admission_is_refused() {
     for timeout in [-1.0, 31.0, f64::INFINITY, f64::NAN] {
         assert!(ProbeAdmission::new(1, timeout).is_err());
     }
-    let _ok: Result<(), AdmissionTimeout> = Ok(());
+    let _ok: Result<(), ProbesStalled> = Ok(());
 }
 
 #[test]
@@ -233,8 +309,8 @@ fn timeout_zero_admission_refuses_a_second_slot_immediately() {
     let admission = ProbeAdmission::new(1, 0.0).expect("admission");
     let start = Instant::now();
     admission
-        .run(|| {
-            let inner = admission.run(|| -> Result<(), io::Error> { Ok(()) });
+        .run(|_| {
+            let inner = admission.run(|_| -> Result<(), io::Error> { Ok(()) });
             assert_eq!(
                 inner.expect_err("no spare slot").kind(),
                 io::ErrorKind::TimedOut

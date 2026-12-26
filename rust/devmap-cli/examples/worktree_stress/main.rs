@@ -31,8 +31,9 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use support::{
     classify_startup, daemon_exit_report, finalize_pass_flag, graph_proves_equivalence,
-    index_history, require_ipc_probe, retry_file_operation, ProbeAdmission, StartBarrier,
-    StartupDecision, DAEMON_EXIT_LOG_TAIL_BYTES,
+    index_history, latency_summary, require_ipc_probe, retry_file_operation, too_slow,
+    ProbeAdmission, StartBarrier, StartupDecision, DAEMON_EXIT_LOG_TAIL_BYTES,
+    MEDIAN_EXCHANGE_LIMIT_MS, PROBE_STALL_SECONDS,
 };
 
 #[cfg(windows)]
@@ -95,7 +96,7 @@ fn run() -> Result<()> {
         None => None,
     };
     let probe_admission =
-        ProbeAdmission::new(args.probe_workers, 30.0).map_err(anyhow::Error::msg)?;
+        ProbeAdmission::new(args.probe_workers, PROBE_STALL_SECONDS).map_err(anyhow::Error::msg)?;
     let binary = args.binary.canonicalize().context("binary")?;
     let binary_hash = sha256_file(&binary)?;
     let mut env: HashMap<OsString, OsString> = std::env::vars_os().collect();
@@ -127,7 +128,8 @@ fn run() -> Result<()> {
         "latency_includes_probe_startup": probe.is_some(),
         "latency_includes_probe_admission": probe.is_some(),
         "ipc_probe_workers": if probe.is_some() { args.probe_workers } else { 0 },
-        "ipc_probe_admission_timeout_seconds": if probe.is_some() { 30 } else { 0 },
+        "ipc_probe_stall_limit_seconds": if probe.is_some() { PROBE_STALL_SECONDS } else { 0.0 },
+        "median_exchange_limit_ms": MEDIAN_EXCHANGE_LIMIT_MS,
         "initial_source_files_per_worktree": 1 + args.fixture_files,
         "initial_symbols_per_worktree": 3 + args.fixture_files * (1 + args.functions_per_file),
         "initial_functions_per_worktree": 2 + args.fixture_files * args.functions_per_file,
@@ -161,7 +163,7 @@ fn run() -> Result<()> {
     let mut active: Vec<Mutex<Child>> = Vec::new();
     let mut log_paths: Vec<PathBuf> = Vec::new();
     let retries = AtomicU64::new(0);
-    let query_ms: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+    let queries: Mutex<Vec<IpcTiming>> = Mutex::new(Vec::new());
     let rss_samples: Mutex<Vec<i64>> = Mutex::new(Vec::new());
     let outcome = execute(
         &args,
@@ -174,7 +176,7 @@ fn run() -> Result<()> {
         &mut active,
         &mut log_paths,
         &retries,
-        &query_ms,
+        &queries,
         &rss_samples,
     );
 
@@ -207,19 +209,21 @@ fn run() -> Result<()> {
     report["ipc_probe_peak_active"] = json!(probe_admission.peak());
     report["filesystem_retry_attempts"] = json!(retries.load(Ordering::Relaxed));
     report["daemon_rss_kib_samples"] = json!(&*rss_samples.lock().expect("rss"));
-    let measured = {
-        let mut ms = query_ms.lock().expect("query_ms").clone();
-        ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        ms
-    };
-    if !measured.is_empty() {
-        let p95_idx = ((measured.len() as f64) * 0.95) as usize;
-        report["query_latency_ms"] = json!({
-            "samples": measured.len(),
-            "p50": (measured[measured.len() / 2] * 1000.0).round() / 1000.0,
-            "p95": (measured[p95_idx.min(measured.len() - 1)] * 1000.0).round() / 1000.0,
-            "max": (measured[measured.len() - 1] * 1000.0).round() / 1000.0,
-        });
+    {
+        // `query_latency_ms` is what one editor waited; the other two say how
+        // much of that was the harness's queue and how much the daemon.
+        let queries = queries.lock().expect("queries");
+        type Part = fn(&IpcTiming) -> f64;
+        let parts: [(&str, Part); 3] = [
+            ("query_latency_ms", |query| query.total_ms),
+            ("query_admission_wait_ms", |query| query.admission_ms),
+            ("query_exchange_ms", |query| query.exchange_ms),
+        ];
+        for (key, part) in parts {
+            if let Some(summary) = latency_summary(queries.iter().map(part).collect()) {
+                report[key] = summary;
+            }
+        }
     }
     if !cleanup_errors.is_empty() {
         report["cleanup_errors"] = json!(cleanup_errors);
@@ -254,7 +258,7 @@ fn execute(
     active: &mut Vec<Mutex<Child>>,
     log_paths: &mut Vec<PathBuf>,
     retries: &AtomicU64,
-    query_ms: &Mutex<Vec<f64>>,
+    queries: &Mutex<Vec<IpcTiming>>,
     rss_samples: &Mutex<Vec<i64>>,
 ) -> Result<()> {
     let main_tree = scratch.join("main");
@@ -512,7 +516,7 @@ fn execute(
                 let barrier = Arc::clone(&barrier);
                 let root = &roots[session / 2];
                 let endpoint = &endpoints[session / 2];
-                joins.push(scope.spawn(move || -> Result<(u64, f64)> {
+                joins.push(scope.spawn(move || -> Result<u64> {
                     let i = session / 2;
                     let agent = session % 2;
                     let path = root.join(format!("agent{agent}.py"));
@@ -532,8 +536,7 @@ fn execute(
                         fs::write(&transient, "def must_disappear():\n    return 1\n")
                     })?;
                     mutate(&transient, retries, windows, || fs::remove_file(&transient))?;
-                    let query_start = Instant::now();
-                    let result = ipc(
+                    let (result, timing) = ipc(
                         probe,
                         probe_admission,
                         env,
@@ -541,10 +544,9 @@ fn execute(
                         endpoint,
                         json!({"cmd": "search", "query": "stable_helper"}),
                     )?;
-                    let elapsed = query_start.elapsed().as_secs_f64() * 1000.0;
+                    queries.lock().expect("queries").push(timing);
                     ensure!(result["total"] == json!(1), "{result}");
-                    query_ms.lock().expect("query_ms").push(elapsed);
-                    Ok((12, elapsed))
+                    Ok(12)
                 }));
             }
             joins
@@ -553,10 +555,17 @@ fn execute(
                 .collect::<Vec<_>>()
         });
         for item in results {
-            let (ops, _) = item?;
-            edit_operations += ops;
+            edit_operations += item?;
         }
         ipc_queries += 2 * n as u64;
+        let round: Vec<f64> = {
+            let queries = queries.lock().expect("queries");
+            let this_round = &queries[queries.len() - 2 * n..];
+            this_round.iter().map(|query| query.exchange_ms).collect()
+        };
+        if let Some(reason) = too_slow(&round) {
+            bail!("round {}: {reason}", cycle + 1);
+        }
 
         let victims: Vec<usize> = (cycle % 4..n).step_by(4).collect();
         for &i in &victims {
@@ -1238,6 +1247,20 @@ fn stored_head(db: &Path) -> Result<String> {
     .context("head_sha")
 }
 
+/// Where one query's time went.
+struct IpcTiming {
+    /// From asking for a probe slot to holding the answer.
+    total_ms: f64,
+    /// Of that, waiting for a slot: this harness's queue, not the daemon.
+    admission_ms: f64,
+    /// Of that, connecting to the endpoint until the last byte of the reply.
+    exchange_ms: f64,
+}
+
+fn millis(elapsed: Duration) -> f64 {
+    elapsed.as_secs_f64() * 1000.0
+}
+
 fn ipc(
     probe: Option<&Path>,
     admission: &ProbeAdmission,
@@ -1245,44 +1268,51 @@ fn ipc(
     scratch: &Path,
     endpoint: &Path,
     command: Value,
-) -> Result<Value> {
+) -> Result<(Value, IpcTiming)> {
     let mut body = command;
     if let Some(obj) = body.as_object_mut() {
         obj.insert("version".into(), json!(1));
     }
-    if let Some(probe) = probe {
+    let started = Instant::now();
+    let (reply, admission_ms, exchange_ms) = if let Some(probe) = probe {
         let frame = serde_json::to_string(&body)?;
-        let endpoint_s = endpoint.as_os_str().to_os_string();
-        let probe_s = probe.as_os_str().to_os_string();
-        let data = admission.run(|| -> Result<Vec<u8>> {
-            match run_cmd_outcome(
-                &[probe_s.clone(), endpoint_s.clone(), OsString::from(&frame)],
-                None,
-                env,
-                scratch,
-            )? {
-                CmdOutcome::Ok(data) => Ok(data),
-                CmdOutcome::Failed { status, .. } if status.code() == Some(2) => {
-                    Err(io::Error::new(
-                        io::ErrorKind::ConnectionRefused,
-                        endpoint.display().to_string(),
-                    )
-                    .into())
-                }
-                CmdOutcome::Failed { status, stderr } => {
+        let (outcome, waited) = admission.run(|waited| -> Result<_> {
+            let argv = [os(probe), os(endpoint), OsString::from(&frame)];
+            match run_cmd_outcome(&argv, None, env, scratch)? {
+                CmdOutcome::Failed { status, stderr } if status.code() != Some(2) => {
                     let tail = String::from_utf8_lossy(&stderr[..stderr.len().min(8192)]);
-                    bail!("ipc probe failed ({status:?}): {tail}")
+                    bail!(
+                        "ipc probe of {} failed ({status:?}): {tail}",
+                        endpoint.display()
+                    )
                 }
+                // An absent endpoint is an answer to this probe too.
+                outcome => Ok((outcome, waited)),
             }
         })?;
-        let result: Value = serde_json::from_slice(&data)?;
-        ensure!(
-            result.get("ok") == Some(&json!(true)),
-            "IPC error: {result}"
-        );
-        return Ok(result["result"].clone());
-    }
-    ipc_unix(endpoint, &body)
+        let CmdOutcome::Ok(data) = outcome else {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                endpoint.display().to_string(),
+            )
+            .into());
+        };
+        let mut answer: Value = serde_json::from_slice(&data)?;
+        let exchange_ms = answer["exchange_ms"].as_f64().context("exchange_ms")?;
+        (answer["reply"].take(), millis(waited), exchange_ms)
+    } else {
+        let reply = ipc_unix(endpoint, &body)?;
+        (reply, 0.0, millis(started.elapsed()))
+    };
+    ensure!(reply.get("ok") == Some(&json!(true)), "IPC error: {reply}");
+    Ok((
+        reply["result"].clone(),
+        IpcTiming {
+            total_ms: millis(started.elapsed()),
+            admission_ms,
+            exchange_ms,
+        },
+    ))
 }
 
 #[cfg(unix)]
@@ -1320,12 +1350,7 @@ fn ipc_unix(endpoint: &Path, command: &Value) -> Result<Value> {
             Err(error) => return Err(error.into()),
         }
     }
-    let result: Value = serde_json::from_slice(&data)?;
-    ensure!(
-        result.get("ok") == Some(&json!(true)),
-        "IPC error: {result}"
-    );
-    Ok(result["result"].clone())
+    Ok(serde_json::from_slice(&data)?)
 }
 
 #[cfg(windows)]
