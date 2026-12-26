@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "train_id": "baseline-2026-12-19",
-  "paused": false,
-  "pause_reason": "",
+  "paused": true,
+  "pause_reason": "The RELEASE_TRAIN_* credentials are not set, so every daily run failed. Set them, then set paused to false.",
   "lag_limits": {
     "max_commits": 50,
     "max_days": 7
