@@ -107,7 +107,7 @@ func (s *GitSession) dirtySubmodules(ctx context.Context, depth int, pathspecs [
 		if !ok {
 			continue
 		}
-		sub := &GitSession{root: dir, git: s.git}
+		sub := s.In(dir)
 		changed, err := sub.output(ctx, 1<<20, "diff", "HEAD", "--name-only", "-z")
 		if err != nil {
 			return nil, fmt.Errorf("submodule %s: %w", path, err)
@@ -181,7 +181,7 @@ func (s *GitSession) submoduleWorktreeFiles(ctx context.Context, submodulePath s
 	if !ok {
 		return SubmoduleChanges{}, fmt.Errorf("submodule %s is not a checked-out directory", submodulePath)
 	}
-	sub := &GitSession{root: dir, git: s.git}
+	sub := s.In(dir)
 	// The tracked changes git names, then the files it does not track: a file
 	// created inside the submodule is "modified content" to git and appears in
 	// neither listing of the superproject.

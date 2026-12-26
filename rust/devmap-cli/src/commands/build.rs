@@ -821,7 +821,7 @@ fn run_build(
             // generation was written, so there is nothing new to prune,
             // and pruning on a read-shaped path would delete history a
             // caller did not ask to lose.
-            let vacuum = progress.timed("persist:vacuum", || store.vacuum_if_needed())?;
+            let vacuum = progress.timed("persist:vacuum", || vacuum(&store, path, progress))?;
             if vacuum
                 .checkpoint
                 .is_none_or(|checkpoint| checkpoint.busy != 0)
@@ -2656,7 +2656,7 @@ fn run_build(
         ));
     }
     let vacuum = if !skip_delta_maintenance || store.freelist_needs_vacuum_without_checkpoint()? {
-        Some(progress.timed("persist:vacuum", || store.vacuum_if_needed())?)
+        Some(progress.timed("persist:vacuum", || vacuum(&store, path, progress))?)
     } else {
         None
     };
@@ -3155,6 +3155,23 @@ fn reclaim_note(vacuum: &devmap_store::VacuumOutcome) -> String {
 /// `StoreStatus::quarantined_paths`, which caps the same way for the same
 /// reason.
 const REFUSAL_SAMPLE: usize = 20;
+
+/// Reclaim free pages, and take out what an earlier extractor stored once the
+/// files that were exported from it are written again.
+fn vacuum(
+    store: &Store,
+    root: &std::path::Path,
+    progress: &crate::reporter::ProgressReporter,
+) -> anyhow::Result<devmap_store::VacuumOutcome> {
+    Ok(store.vacuum_if_needed_after(&mut || {
+        let unrenewed = devmap_query::renew_exports(store, root)
+            .map_err(|error| format!("an exported file could not be written again: {error:#}"))?;
+        if let Some(note) = unrenewed.note() {
+            progress.display.diagnostic(format_args!("{note}"));
+        }
+        Ok(())
+    })?)
+}
 
 /// The `--manifest` half of a build: the artifacts and the store's own status,
 /// as one JSON object, or `None` when the build was not asked to write them.

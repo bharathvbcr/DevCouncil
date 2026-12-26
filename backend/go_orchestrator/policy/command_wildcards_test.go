@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -48,6 +49,10 @@ func writeFiles(t *testing.T, root string, names ...string) {
 // judgeLine is the verdict of the hard rules on line, with nothing allowlisted.
 func judgeLine(root, line string) Decision {
 	return CommandGate{HardRules: true, Root: root}.EvaluateCommand(line, nil)
+}
+
+func judgeInTime(root, line string, allowance time.Duration) Decision {
+	return CommandGate{HardRules: true, Root: root, Time: NewLineTime(nil, allowance)}.EvaluateCommand(line, nil)
 }
 
 func TestAPatternAimedAtAProtectedNameIsRefused(t *testing.T) {
@@ -267,6 +272,61 @@ func TestAskingGitRunsNoProgramOfTheRepositorys(t *testing.T) {
 	}
 }
 
+const slowGitEnv = "DC_TEST_SLOW_GIT"
+
+// TestMain is the stand-in slowGit puts on PATH, when it is started as git.
+func TestMain(m *testing.M) {
+	if strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "git" {
+		wait, err := time.ParseDuration(os.Getenv(slowGitEnv))
+		if err != nil {
+			os.Exit(2)
+		}
+		time.Sleep(wait)
+		os.Exit(0)
+	}
+	lineAllowance = 10 * time.Minute // see shippedLineAllowance
+	// After a commit git may tidy up in the background and prune the record of a
+	// worktree that the next command is still adding.
+	for name, value := range map[string]string{
+		"GIT_CONFIG_COUNT": "2",
+		"GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false",
+		"GIT_CONFIG_KEY_1": "gc.auto", "GIT_CONFIG_VALUE_1": "0",
+	} {
+		if err := os.Setenv(name, value); err != nil {
+			panic(err)
+		}
+	}
+	os.Exit(m.Run())
+}
+
+// slowGit puts a git first on PATH that says nothing for wait and then ends
+// well. It is this program under another name: Windows starts no script by the
+// name of git, and would ask the real one.
+func slowGit(t *testing.T, wait time.Duration) {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	program, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "git"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, name), program, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(slowGitEnv, wait.String())
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if found, err := exec.LookPath("git"); err != nil || filepath.Dir(found) != bin {
+		t.Fatalf("git is %s (%v), not the stand-in", found, err)
+	}
+}
+
 func TestAnUnansweredQuestionIsARefusal(t *testing.T) {
 	root := patternRepo(t)
 	if err := os.WriteFile(filepath.Join(root, ".git", "index"), []byte("not an index"), 0o644); err != nil {
@@ -278,12 +338,9 @@ func TestAnUnansweredQuestionIsARefusal(t *testing.T) {
 	}
 
 	// A git that does not come back is stopped, not waited for.
-	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	d = judgeLine(patternDir(t), "git checkout .")
+	root = patternDir(t)
+	slowGit(t, time.Minute)
+	d = judgeInTime(root, "git checkout .", LineAllowance)
 	if d.Action != Deny || !strings.Contains(d.Reason, "took longer") {
 		t.Fatalf("a git that hangs: got %s %s: %s", d.Action, d.Rule, d.Reason)
 	}
@@ -297,8 +354,15 @@ func TestAQuestionTooLongToAskIsARefusal(t *testing.T) {
 	if d := judgeLine(root, line); d.Severity == Hard {
 		t.Fatalf("before: %s", d.Reason)
 	}
-	for i := range 80 { // past the largest limit of macOS and of Linux
-		t.Setenv("FILLER_"+strconv.Itoa(i), strings.Repeat("x", 100<<10))
+	if runtime.GOOS == "windows" {
+		// It counts the arguments alone, and takes 32767 characters of them.
+		for i := range 400 {
+			line += " " + strings.Repeat("x", 100) + strconv.Itoa(i)
+		}
+	} else {
+		for i := range 80 { // past the largest limit of macOS and of Linux
+			t.Setenv("FILLER_"+strconv.Itoa(i), strings.Repeat("x", 100<<10))
+		}
 	}
 	if d := judgeLine(root, line); d.Action != Deny || d.Severity != Hard || !strings.Contains(d.Reason, "could not be checked") {
 		t.Fatalf("got %s %s: %s", d.Action, d.Rule, d.Reason)
@@ -308,21 +372,17 @@ func TestAQuestionTooLongToAskIsARefusal(t *testing.T) {
 // One line has one allowance of time, however many commands it holds, and what
 // is past it is refused.
 func TestTheTimeToAskGitIsSharedByTheWholeLine(t *testing.T) {
-	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nexec sleep 0.7\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	root := patternDir(t)
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	slowGit(t, 300*time.Millisecond)
 	if d := judgeLine(root, "git checkout ."); d.Severity == Hard {
 		t.Fatalf("one slow answer is still an answer: %s", d.Reason)
 	}
 	start := time.Now()
-	d := judgeLine(root, strings.Repeat("git checkout .; ", 40)+"true")
+	d := judgeInTime(root, strings.Repeat("git checkout .; ", 40)+"true", LineAllowance)
 	if d.Action != Deny || d.Severity != Hard || !strings.Contains(d.Reason, "took longer") {
 		t.Fatalf("got %s %s: %s", d.Action, d.Rule, d.Reason)
 	}
-	if took := time.Since(start); took > 20*time.Second { // 40 of them take 28
+	if took := time.Since(start); took > 10*time.Second { // 40 of them take 12
 		t.Fatalf("took %s", took)
 	}
 }

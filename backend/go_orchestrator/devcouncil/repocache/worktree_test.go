@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -147,5 +148,28 @@ func TestRepoLeaseWorktreeLifecycleConcurrent(t *testing.T) {
 			names = append(names, e.Name())
 		}
 		t.Fatalf("expected zero leftover entries in mirror.git/worktrees, got %d: %v", len(entries), names)
+	}
+}
+
+func TestMirrorGitIsNotTheRepositorys(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the planted git is a shell script")
+	}
+	repo := t.TempDir()
+	if _, err := RunHardenedGit(t.Context(), repo, StartupNoAuthGitEnv(), "init", "--quiet"); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(repo, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G306 -- an executable stand-in; the execute bit is the point.
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\necho made up\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	got, err := RunHardenedGit(t.Context(), repo, StartupNoAuthGitEnv(), "rev-parse", "--is-inside-work-tree")
+	if err != nil || got != "true" {
+		t.Fatalf("git said %q (%v), want true", got, err)
 	}
 }

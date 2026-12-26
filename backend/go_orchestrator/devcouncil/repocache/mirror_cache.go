@@ -307,11 +307,11 @@ func runLocalMirrorGit(ctx context.Context, dir string, env []string, args ...st
 }
 
 func runGitWithArgs(ctx context.Context, dir string, env []string, fullArgs []string, verb string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	proc.ConfigureGroup(cmd)
+	cmd, err := proc.CommandOutside(ctx, "git", dir, env, fullArgs...)
+	if err != nil {
+		return "", fmt.Errorf("git %s failed: %w", verb, err)
+	}
 	cmd.WaitDelay = subprocessWaitDelay
-	cmd.Dir = dir
-	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

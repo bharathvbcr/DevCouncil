@@ -7,7 +7,6 @@ import (
 	"io"
 	"math/bits"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
@@ -35,9 +34,6 @@ import (
 // `git restore --staged`, `git add`): the file itself is not touched.
 
 const (
-	// wildcardTimeout bounds asking git what broad patterns reach, for all the
-	// commands of one line together: a line can hold thousands.
-	wildcardTimeout = 3 * time.Second
 	// maxWildcardComplaint bounds what is kept of its error text.
 	maxWildcardComplaint = 64 << 10
 )
@@ -47,10 +43,17 @@ var maxWildcardOutput int64 = 32 << 20
 
 const nameTheFiles = " Name the files instead of using a pattern."
 
+// gitListedNothing is all a refusal says about a question without an answer. The
+// error itself can hold a path of this machine.
+const gitListedNothing = "git could not list them"
+
 // wildcardViolation reports a file-changing command in line whose pattern or
 // directory reaches a protected path, with the rule that protects it.
 func (g CommandGate) wildcardViolation(line string) (RuleID, string) {
 	for _, clause := range SplitCommandChain(line) {
+		if g.Time.Up(slowCommands) {
+			return "", ""
+		}
 		words := shellWords(clause)
 		peel := peelCommand(words)
 		if peel.reparse != "" {
@@ -95,14 +98,13 @@ func (g CommandGate) gitPatternViolation(args []shellWord) (RuleID, string) {
 	if at < 0 {
 		return "", ""
 	}
-	ask := gitQuestion{dir: g.Root, sub: args[at].text, args: args[at+1:], time: g.gitTime}
+	ask := gitQuestion{root: g.Root, dir: g.Root, sub: args[at].text, args: args[at+1:], time: g.Time}
+	dirKnown := true
 	for i := 0; i < at; {
 		name, value, _, next := stepGitGlobalOption(args, i)
-		switch {
-		case name == "-C" && filepath.IsAbs(value):
-			ask.dir = value
-		case name == "-C":
-			ask.dir = filepath.Join(ask.dir, filepath.FromSlash(value))
+		if name == "-C" {
+			into, ok := changeInto(ask.dir, value)
+			ask.dir, dirKnown = into, dirKnown && ok
 		}
 		i = next
 	}
@@ -132,13 +134,19 @@ func (g CommandGate) gitPatternViolation(args []shellWord) (RuleID, string) {
 			if rule, reason := aimedPattern(named); rule != "" {
 				return rule, reason
 			}
-		} else if info, err := os.Lstat(filepath.Join(ask.dir, filepath.FromSlash(cleaned))); err == nil && !info.IsDir() {
+		} else if info, err := os.Lstat(filepath.Join(ask.dir, filepath.FromSlash(cleaned))); dirKnown && err == nil && !info.IsDir() {
 			continue // one file, already judged by its name
 		}
 		ask.operands = append(ask.operands, operand)
 	}
-	if info, err := os.Stat(ask.dir); len(ask.operands) == 0 || g.Root == "" || err != nil || !info.IsDir() {
-		return "", "" // nothing broad, or nowhere for the command to act
+	if len(ask.operands) == 0 || g.Root == "" {
+		return "", "" // nothing broad
+	}
+	if !dirKnown {
+		return ask.unchecked(gitListedNothing)
+	}
+	if info, err := os.Stat(ask.dir); err != nil || !info.IsDir() {
+		return "", "" // nowhere for the command to act
 	}
 	return ask.reached()
 }
@@ -449,11 +457,12 @@ func (n *protectedName) heldFrom(text string, held []uint64, i, end int) uint64 
 
 // gitQuestion is one broad git command, as it is put to `git ls-files`.
 type gitQuestion struct {
+	root     string      // the gate's
 	dir      string      // where it runs
 	sub      string      // the subcommand
 	args     []shellWord // what follows it
 	operands []string    // the paths and patterns nobody has judged yet
-	time     *time.Duration
+	time     *LineTime
 }
 
 // reached asks git which files the command would change and reports the first
@@ -470,9 +479,13 @@ func (q gitQuestion) reached() (RuleID, string) {
 	}
 	rule, reason, answered := q.list()
 	if !answered && rule == "" {
-		return RuleSecretPath, q.named() + " could not be checked for protected files (git could not list them)." + nameTheFiles
+		return q.unchecked(gitListedNothing)
 	}
 	return rule, reason
+}
+
+func (q gitQuestion) unchecked(why string) (RuleID, string) {
+	return RuleSecretPath, q.named() + " could not be checked for protected files (" + why + ")." + nameTheFiles
 }
 
 func (q gitQuestion) named() string {
@@ -504,14 +517,15 @@ func (q gitQuestion) source() string {
 }
 
 // list runs `git ls-files` for the operands and stops at the first protected
-// path. answered is false when git refused the question; what took too long or
-// ran past the bound is reported as a refusal here.
+// path. answered is false when git refused the question; what ran past the bound
+// is reported as a refusal here, and what took too long is noted in time.
 func (q gitQuestion) list(extra ...string) (rule RuleID, reason string, answered bool) {
 	// `ls-files` starts a program of the repository's choosing only for the
 	// filesystem monitor. The question is the widest reading of the operands,
 	// so no --icase-pathspecs, GIT_GLOB_PATHSPECS=1 or the like on the line can
 	// make the command reach a file this did not ask about.
-	argv := append([]string{"-C", q.dir, "-c", "core.fsmonitor=false", "--icase-pathspecs", "ls-files", "-z", "--full-name"}, extra...)
+	dir, noDir := inFull(q.dir)
+	argv := append([]string{"-C", dir, "-c", "core.fsmonitor=false", "--icase-pathspecs", "ls-files", "-z", "--full-name"}, extra...)
 	if q.sub == "clean" {
 		argv = append(argv, cleanSelection(q.args)...)
 	}
@@ -524,23 +538,40 @@ func (q gitQuestion) list(extra ...string) (rule RuleID, reason string, answered
 	}
 
 	unchecked := func(why string) (RuleID, string, bool) {
-		return RuleSecretPath, q.named() + " could not be checked for protected files (" + why + ")." + nameTheFiles, false
+		rule, reason := q.unchecked(why)
+		return rule, reason, false
 	}
-	if *q.time <= 0 {
-		return unchecked("git took longer than " + wildcardTimeout.String())
+	if noDir != nil {
+		return unchecked(gitListedNothing)
 	}
-	began := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), *q.time)
-	defer func() { cancel(); *q.time -= time.Since(began) }()
+	// A line can hold thousands of commands that ask, so they share its time.
+	late := func() (RuleID, string, bool) {
+		if q.time.stopped(slowAnswer) {
+			return "", "", true // refused for the time (LineTime.TimeRefusal)
+		}
+		return unchecked("git took longer than it may")
+	}
+	left := q.time.left()
+	if left <= 0 {
+		return late()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), left)
+	defer cancel()
+	git, err := findGit(ctx, q.root, dir)
+	switch {
+	case ctx.Err() != nil:
+		return late()
+	case err != nil:
+		return unchecked(gitListedNothing)
+	}
 	// Stopping git early is not the deadline, which RunBounded watches.
 	running, stop := context.WithCancel(ctx)
 	defer stop()
-	cmd := exec.CommandContext(running, "git", argv...)
-	proc.ConfigureGroup(cmd)
-	cmd.WaitDelay = time.Second
-	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(pair string) bool {
+	env := append(slices.DeleteFunc(os.Environ(), func(pair string) bool {
 		return strings.HasPrefix(pair, "GIT_")
 	}), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	cmd := gitCommand(running, git, env, argv...)
+	cmd.WaitDelay = time.Second
 	complaint := &proc.CappedBuffer{Limit: maxWildcardComplaint}
 	cmd.Stderr = complaint
 	// Whether an operand names a folder of secrets is asked once, not per file.
@@ -584,16 +615,16 @@ func (q gitQuestion) list(extra ...string) (rule RuleID, reason string, answered
 	})
 	switch {
 	case timedOut:
-		return unchecked("git took longer than " + wildcardTimeout.String())
+		return late()
 	case failed != nil:
-		return unchecked(failed.Error())
+		return unchecked(gitListedNothing)
 	case secret != "":
 		return RuleSecretPath, q.named() + " reaches `" + secret + "`, which may hold credentials. " +
 			"List the paths you want without that one, such as `git " + q.sub + " -- <folder>`.", true
 	case truncated:
 		return unchecked("it reaches too many files")
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		return unchecked("git took longer than " + wildcardTimeout.String())
+		return late()
 	case err != nil && strings.Contains(complaint.String(), "not a git repository"):
 		return "", "", true // the command itself has nothing to act on
 	case err != nil:

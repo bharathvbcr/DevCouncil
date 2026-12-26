@@ -427,6 +427,10 @@ pub fn read_repo_source(root: Option<&Path>, path: &str, limit: u64) -> io::Resu
     if !resolved.starts_with(&root) {
         return Err(refused("source resolves outside the repository"));
     }
+    let name = candidate.strip_prefix(&root).unwrap_or(&candidate);
+    if crate::hides_a_secret_file(&root, &resolved, name) {
+        return Err(refused("source is a link to a secret file"));
+    }
     if names_a_database(&resolved) {
         return Err(refused("a SQLite database is not source"));
     }

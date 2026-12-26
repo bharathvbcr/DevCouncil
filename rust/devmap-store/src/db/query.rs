@@ -6441,15 +6441,15 @@ impl Store {
         if unindexed > 0 {
             return Ok(None);
         }
-        let mut stmt = conn.prepare(
-            "SELECT p.path, prs.line, prs.url, prs.verb, prs.response_var,
-                    prs.keys_json, prs.unreadable_count
+        let mut stmt = conn.prepare(&format!(
+            "SELECT p.path, {}
                FROM file_rows r
                JOIN paths p ON p.id = r.file_id
                JOIN payload_route_sites prs ON prs.payload_id = r.payload_id
               WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
               ORDER BY p.path ASC, prs.ord_in_file ASC",
-        )?;
+            crate::route_site_rows::COLUMNS
+        ))?;
         let mut rows_iter = stmt.query(params![gen_id])?;
         let mut rows = Vec::new();
         let mut seen = 0usize;
@@ -6458,19 +6458,19 @@ impl Store {
             if seen.is_multiple_of(256) && stop() {
                 return Ok(None);
             }
-            // A row written before site URLs followed the literal rule, and
-            // not yet rewritten, answers as a fresh one does.
+            // A row written before sites followed today's rule, and not yet
+            // rewritten, answers as a fresh one does.
             let path: String = row.get(0)?;
-            let mut url: String = row.get(2)?;
-            devmap_extract::route_sites::withhold_site_url(&path, &mut url);
+            let mut site = crate::route_site_rows::site_of(row, 1)?;
+            devmap_extract::route_sites::withhold_site(&path, &mut site);
             rows.push(super::StoredRouteSite {
                 path,
-                line: usize::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0),
-                url,
-                verb: row.get(3)?,
-                response_var: row.get(4)?,
-                keys_json: row.get(5)?,
-                unreadable_count: usize::try_from(row.get::<_, i64>(6)?.max(0)).unwrap_or(0),
+                line: site.line,
+                url: site.url,
+                verb: site.verb,
+                response_var: site.response_var,
+                keys_json: serde_json::Value::from(site.accessed_keys).to_string(),
+                unreadable_count: site.unreadable_count,
             });
         }
         Ok(Some(super::StoredRouteSiteScan {

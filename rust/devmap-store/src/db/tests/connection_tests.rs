@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(feature = "parse")]
 use crate::v45_shape;
 
 use crate::schema::declared_index_names;

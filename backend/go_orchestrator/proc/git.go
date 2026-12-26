@@ -31,7 +31,7 @@ func GitCommand(ctx context.Context, root string, args ...string) (*exec.Cmd, er
 }
 
 // GitSession is one operation's git reads against one root: the git
-// LookPathOutside finds, its version, and the repository config the guards
+// SearchOutside finds, its version, and the repository config the guards
 // are computed from. Both of the host's git runners build their commands
 // here, so which git runs and with which guards has one owner. Capping output
 // and classifying failures stay with the runners.
@@ -44,7 +44,7 @@ func GitCommand(ctx context.Context, root string, args ...string) (*exec.Cmd, er
 // outlive the operation it was made for.
 type GitSession struct {
 	root string
-	git  string
+	git  OutsideProgram
 
 	mu       sync.Mutex
 	config   *repositoryConfig
@@ -52,9 +52,16 @@ type GitSession struct {
 	stampSet bool
 }
 
-// NewGitSession resolves git for reads against root.
+// gitSearchLimit bounds the search for git, which is asked between folders.
+const gitSearchLimit = 10 * time.Second
+
+// NewGitSession finds the git for reads against root: the first on PATH that no
+// checkout of root's repository chose. What git starts by name comes from the
+// same folders.
 func NewGitSession(root string) (*GitSession, error) {
-	git, err := LookPathOutside("git", root)
+	ctx, cancel := context.WithTimeout(context.Background(), gitSearchLimit)
+	defer cancel()
+	git, err := SearchOutside(ctx, "git", os.Getenv("PATH"), root)
 	if err != nil {
 		return nil, &exec.Error{Name: "git", Err: err}
 	}
@@ -63,6 +70,13 @@ func NewGitSession(root string) (*GitSession, error) {
 
 // Root is the directory the session reads.
 func (s *GitSession) Root() string { return s.root }
+
+// In is a session for a repository inside this one, a submodule for one. It uses
+// this session's git: to the inner repository, a program the outer one carries
+// would be from outside.
+func (s *GitSession) In(dir string) *GitSession {
+	return &GitSession{root: dir, git: s.git}
+}
 
 // Command builds a git read: run in the session's root in its own process
 // group, with the guards GitArgs adds, the repository's filter drivers
@@ -100,19 +114,19 @@ func (s *GitSession) Command(ctx context.Context, args ...string) (*exec.Cmd, er
 				return nil, &exec.Error{Name: "git", Err: err}
 			}
 			if !version.HonorsNoLazyFetch() {
-				return nil, &exec.Error{Name: "git", Err: &LazyFetchUnguardedError{Git: s.git, Version: version, Root: s.root}}
+				return nil, &exec.Error{Name: "git", Err: &LazyFetchUnguardedError{Git: s.git.Path, Version: version, Root: s.root}}
 			}
 		}
 		if !free {
 			filters = config.filters
 		}
 	}
-	cmd := exec.CommandContext(ctx, s.git, append(filters, GitArgs(args)...)...)
+	cmd := exec.CommandContext(ctx, s.git.Path, append(filters, GitArgs(args)...)...)
 	// Group isolation, as at every subprocess boundary in this module: a
 	// deadline must reach the hooks, helpers and pagers git itself starts.
 	ConfigureGroup(cmd)
 	cmd.Dir = s.root
-	cmd.Env = gitEnv()
+	cmd.Env = gitEnv(s.git)
 	return cmd, nil
 }
 
@@ -260,12 +274,12 @@ type repositoryConfig struct {
 // A driver name a -c argument cannot spell (one containing "=") is refused
 // rather than left running. A root git cannot enter has no repository config
 // to neutralize; git reports the root itself.
-func readRepositoryConfig(ctx context.Context, git, root string) (*repositoryConfig, error) {
+func readRepositoryConfig(ctx context.Context, git OutsideProgram, root string) (*repositoryConfig, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, git, "-C", root, "config", "--show-scope", "-z", "--get-regexp", repositoryConfigPattern)
+	cmd := exec.CommandContext(ctx, git.Path, "-C", root, "config", "--show-scope", "-z", "--get-regexp", repositoryConfigPattern)
 	ConfigureGroup(cmd)
-	cmd.Env = gitEnv()
+	cmd.Env = gitEnv(git)
 	out := &CappedBuffer{Limit: filterConfigLimit}
 	var stderr bytes.Buffer
 	cmd.Stdout = out
@@ -342,42 +356,70 @@ type fileStamp struct {
 	statFailed bool
 }
 
-// stampRepositoryConfig finds root's git directory without running git — a
-// .git directory, or a .git file naming one, and its commondir — and stamps
-// the config files in it. ok is false when root is not a checkout's top
-// (a subdirectory, a bare repository): then nothing is cached.
+// stampRepositoryConfig stamps the config files of the checkout whose top is
+// root. ok is false when root is not one (a subdirectory, a bare repository):
+// then nothing says when its config changes, and it is read each time.
 func stampRepositoryConfig(root string) (configStamp, bool) {
-	gitDir := filepath.Join(root, ".git")
-	info, err := os.Stat(gitDir)
-	if err != nil {
+	gitDir, commonDir, ok := checkoutGitDirs(root)
+	if !ok {
 		return configStamp{}, false
-	}
-	if !info.IsDir() {
-		data, err := os.ReadFile(gitDir)
-		if err != nil {
-			return configStamp{}, false
-		}
-		target, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir: ")
-		if !ok {
-			return configStamp{}, false
-		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(root, target)
-		}
-		gitDir = target
-	}
-	commonDir := gitDir
-	if data, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
-		common := strings.TrimSpace(string(data))
-		if !filepath.IsAbs(common) {
-			common = filepath.Join(gitDir, common)
-		}
-		commonDir = common
 	}
 	return configStamp{
 		stampFile(filepath.Join(commonDir, "config")),
 		stampFile(filepath.Join(gitDir, "config.worktree")),
 	}, true
+}
+
+// checkoutGitDirs reads, from files alone, which git directory the checkout
+// whose top is root uses (its .git directory, or the one a .git file names) and
+// which one that shares with the repository's other checkouts. ok is false when
+// root is no such top or a file does not say.
+func checkoutGitDirs(root string) (gitDir, commonDir string, ok bool) {
+	gitDir = filepath.Join(root, ".git")
+	info, err := os.Stat(gitDir)
+	if err != nil {
+		return "", "", false
+	}
+	if !info.IsDir() {
+		text, err := readPointer(gitDir)
+		if err != nil {
+			return "", "", false
+		}
+		target, ok := strings.CutPrefix(text, "gitdir: ")
+		if !ok || target == "" {
+			return "", "", false
+		}
+		gitDir = pointedAt(root, target)
+	}
+	target, err := readPointer(filepath.Join(gitDir, "commondir"))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return gitDir, gitDir, true
+	case err != nil || target == "":
+		return "", "", false
+	}
+	return gitDir, pointedAt(gitDir, target), true
+}
+
+// readPointer reads one of the small files in which git names a directory.
+func readPointer(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 64<<10 {
+		return "", fmt.Errorf("%s is not a file that names a directory", path)
+	}
+	data, err := os.ReadFile(path)
+	return strings.TrimRight(string(data), "\r\n"), err
+}
+
+func pointedAt(from, target string) string {
+	target = filepath.FromSlash(target)
+	if filepath.IsAbs(target) {
+		return target
+	}
+	return filepath.Join(from, target)
 }
 
 // filterOverrides turns `git config --show-scope -z --get-regexp ^filter\.`

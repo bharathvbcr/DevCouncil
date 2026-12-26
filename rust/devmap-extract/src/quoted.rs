@@ -15,7 +15,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use crate::secret::WITHHELD_LITERAL_VALUE;
+use crate::secret::{WITHHELD_CUT_LITERAL, WITHHELD_LITERAL_VALUE};
 
 /// What ends a text that was cut at a length.
 const CUT: char = '\u{2026}';
@@ -31,8 +31,8 @@ enum Scan {
         open: bool,
     },
     /// A literal starts before this byte, and where it or a later one ends is
-    /// not certain.
-    Unsure { inside: usize },
+    /// not certain. `open` if one was not closed in the text.
+    Unsure { inside: usize, open: bool },
 }
 
 /// `text` with the inside of every string literal replaced by
@@ -43,15 +43,19 @@ enum Scan {
 ///
 /// `language` is an [`crate::Extraction`]'s; pass `""` when it is not known.
 pub fn withhold_string_contents<'a>(language: &str, text: &'a str) -> Cow<'a, str> {
+    settled(language, text, withhold_once, LITERAL_SIGN)
+}
+
+fn withhold_once<'a>(language: &str, text: &'a str) -> Cow<'a, str> {
     if !language.is_empty() && !KNOWN.contains(&language) && holds_bare_words(text) {
-        return withhold_from(text, 0);
+        return withhold_from(text, 0, LITERAL_SIGN);
     }
     match scan(language, text) {
         Scan::NoLiteral => Cow::Borrowed(text),
-        Scan::Unsure { inside } => withhold_from(text, inside),
+        Scan::Unsure { inside, .. } => withhold_from(text, inside, LITERAL_SIGN),
         Scan::Literals { insides, .. } => replace(text, &insides, |inside, _| {
             // The module's own export list is a name, not a value.
-            (!inside.is_empty() && inside != "__all__").then(|| WITHHELD_LITERAL_VALUE.to_string())
+            (!inside.is_empty() && inside != "__all__").then(|| LITERAL_SIGN.to_string())
         }),
     }
 }
@@ -64,28 +68,155 @@ fn holds_bare_words(text: &str) -> bool {
         || text[quote..].starts_with("''")
 }
 
-/// `text` with every credential shape in it redacted. A literal that was cut, or
-/// whose end is not certain, is withheld: a cut credential has lost its shape.
+/// `text` with every credential shape in its literals redacted. A literal that
+/// was cut is withheld, and so is the rest of a text that has one where the
+/// literals are not certain: a cut credential has lost its shape. Where they are
+/// not certain and nothing was cut, the text is returned as it is, for the caller
+/// to search as a whole.
 pub(crate) fn redact_string_contents<'a>(language: &str, text: &'a str) -> Cow<'a, str> {
+    settled(language, text, redact_once, CUT_SIGN)
+}
+
+fn redact_once<'a>(language: &str, text: &'a str) -> Cow<'a, str> {
     match scan(language, text) {
         Scan::NoLiteral => Cow::Borrowed(text),
-        Scan::Unsure { inside } => withhold_from(text, inside),
+        Scan::Unsure { inside, open } if open || text.contains(CUT) => {
+            withhold_from(text, inside, CUT_SIGN)
+        }
+        Scan::Unsure { .. } => Cow::Borrowed(text),
         Scan::Literals { insides, open } => replace(text, &insides, |inside, last| {
             if !inside.is_empty() && (inside.contains(CUT) || (open && last)) {
-                return Some(WITHHELD_LITERAL_VALUE.to_string());
+                return Some(CUT_SIGN.to_string());
             }
-            dc_redact::contains_secret(inside).then(|| dc_redact::redact_secrets(inside))
+            let inside = written(inside);
+            dc_redact::contains_secret(&inside)
+                .then(|| signed(&dc_redact::redact_secrets(&inside)).into_owned())
         }),
     }
 }
 
-/// `text` up to `inside`, then the marker. The literal stays open, so no
-/// reader takes what is left for a finished call or a finished string.
-fn withhold_from(text: &str, inside: usize) -> Cow<'_, str> {
-    if &text[inside..] == WITHHELD_LITERAL_VALUE {
+/// While a text is judged, each mark the index left in it is one character that
+/// means nothing in any language. Written out, a mark has spaces, brackets and
+/// the ellipsis of a cut text, and the next reader takes them for the file's.
+/// These are the last private-use characters. A text's own are replaced.
+const LITERAL_SIGN: &str = "\u{10FF00}";
+const CUT_SIGN: &str = "\u{10FF01}";
+/// Starts the `… (20 chars)` of a redacted token. Its digits follow as signs.
+const LENGTH_SIGN: char = '\u{10FF02}';
+const DIGIT_SIGNS: [char; 10] = [
+    '\u{10FF10}',
+    '\u{10FF11}',
+    '\u{10FF12}',
+    '\u{10FF13}',
+    '\u{10FF14}',
+    '\u{10FF15}',
+    '\u{10FF16}',
+    '\u{10FF17}',
+    '\u{10FF18}',
+    '\u{10FF19}',
+];
+const LENGTH_START: &str = "\u{2026} (";
+const LENGTH_END: &str = " chars)";
+
+fn is_sign(c: char) -> bool {
+    ('\u{10FF00}'..='\u{10FF1F}').contains(&c)
+}
+
+/// `text` with its marks as signs. [`written`] is the way back.
+fn signed(text: &str) -> Cow<'_, str> {
+    if !text.contains("<withheld: ") && !text.contains(LENGTH_START) && !text.contains(is_sign) {
         return Cow::Borrowed(text);
     }
-    Cow::Owned(format!("{}{WITHHELD_LITERAL_VALUE}", &text[..inside]))
+    let text = text
+        .replace(is_sign, "\u{FFFD}")
+        .replace(WITHHELD_LITERAL_VALUE, LITERAL_SIGN)
+        .replace(WITHHELD_CUT_LITERAL, CUT_SIGN);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(LENGTH_START) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + LENGTH_START.len()..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        match rest[digits..].strip_prefix(LENGTH_END) {
+            Some(after) if digits > 0 => {
+                out.push(LENGTH_SIGN);
+                out.extend(
+                    rest.bytes()
+                        .take(digits)
+                        .map(|digit| DIGIT_SIGNS[usize::from(digit - b'0')]),
+                );
+                rest = after;
+            }
+            _ => out.push_str(LENGTH_START),
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// `text` with its signs as the marks they stand for.
+fn written(text: &str) -> Cow<'_, str> {
+    if !text.contains(is_sign) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == LENGTH_SIGN {
+            out.push_str(LENGTH_START);
+            while let Some(digit) = chars
+                .peek()
+                .and_then(|c| DIGIT_SIGNS.iter().position(|sign| sign == c))
+            {
+                out.push_str(&digit.to_string());
+                chars.next();
+            }
+            out.push_str(LENGTH_END);
+        } else if LITERAL_SIGN.starts_with(c) {
+            out.push_str(WITHHELD_LITERAL_VALUE);
+        } else if CUT_SIGN.starts_with(c) {
+            out.push_str(WITHHELD_CUT_LITERAL);
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// How often a text is judged before all of it is withheld.
+pub(crate) const PASSES: usize = 8;
+
+/// `text` after `judge` until that changes nothing more. What is stored is the
+/// same however often it is judged again, by a scrub or by a rebuild. With the
+/// marks as signs one judgement is enough for every text the tests know; the
+/// loop is there for one they don't.
+fn settled<'a>(
+    language: &str,
+    text: &'a str,
+    judge: for<'b> fn(&str, &'b str) -> Cow<'b, str>,
+    all: &str,
+) -> Cow<'a, str> {
+    let mut now = signed(text).into_owned();
+    let mut changed = false;
+    for _ in 0..PASSES {
+        let next = match judge(language, &now) {
+            Cow::Owned(next) if next != now => next,
+            _ if changed => return Cow::Owned(written(&now).into_owned()),
+            _ => return Cow::Borrowed(text),
+        };
+        changed = true;
+        now = next;
+    }
+    Cow::Owned(written(all).into_owned())
+}
+
+/// `text` up to `inside`, then the marker. The literal stays open, so no
+/// reader takes what is left for a finished call or a finished string.
+fn withhold_from<'a>(text: &'a str, inside: usize, marker: &str) -> Cow<'a, str> {
+    if &text[inside..] == marker {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(format!("{}{marker}", &text[..inside]))
 }
 
 fn replace<'a>(
@@ -175,7 +306,10 @@ fn scan(language: &str, text: &str) -> Scan {
         let Some(next) = literal.next else {
             // Never closed. Certain only if the text was cut inside it.
             if odd || !literal.sure || !cut {
-                return Scan::Unsure { inside: first };
+                return Scan::Unsure {
+                    inside: first,
+                    open: true,
+                };
             }
             insides.push(literal.inside);
             return Scan::Literals {
@@ -184,7 +318,10 @@ fn scan(language: &str, text: &str) -> Scan {
             };
         };
         if odd || !literal.sure {
-            return Scan::Unsure { inside: first };
+            return Scan::Unsure {
+                inside: first,
+                open: false,
+            };
         }
         insides.push(literal.inside);
         at = next;
@@ -193,6 +330,7 @@ fn scan(language: &str, text: &str) -> Scan {
         None => Scan::NoLiteral,
         Some(first) if odd => Scan::Unsure {
             inside: first.start,
+            open: false,
         },
         Some(_) => Scan::Literals {
             insides,
@@ -237,7 +375,10 @@ fn is_plain_quote(language: &str, bytes: &[u8], at: usize) -> bool {
                 Some(lead) if *lead >= 0xc0 => 2,
                 Some(_) => 1,
             };
-            rest.get(width) != Some(&b'\'') && !rest.starts_with(WITHHELD_LITERAL_VALUE.as_bytes())
+            rest.get(width) != Some(&b'\'')
+                && ![LITERAL_SIGN, CUT_SIGN]
+                    .iter()
+                    .any(|sign| rest.starts_with(sign.as_bytes()))
         }
         // `1'000`.
         b'\'' if matches!(language, "c" | "cpp" | "objc") => {
@@ -263,7 +404,8 @@ fn is_plain_quote(language: &str, bytes: &[u8], at: usize) -> bool {
 /// One string literal.
 struct Literal {
     inside: Range<usize>,
-    /// Where the text goes on after it, or `None` if it is never closed.
+    /// Where the text goes on after it, or `None` if it is never closed. The end
+    /// of the text for one whose own end can't be told.
     next: Option<usize>,
     /// Whether its end is certain.
     sure: bool,
@@ -353,7 +495,7 @@ fn here_document(bytes: &[u8], at: usize) -> Option<Literal> {
     let starts = |b: &u8| b.is_ascii_alphabetic() || b"<~-_\"'`".contains(b);
     (bytes[at..].starts_with(b"<<") && bytes.get(at + 2).is_some_and(starts)).then(|| Literal {
         inside: at + 2..bytes.len(),
-        next: None,
+        next: Some(bytes.len()),
         sure: false,
     })
 }
@@ -371,9 +513,12 @@ fn comment(language: &str, bytes: &[u8], at: usize) -> Option<Literal> {
     let sign = sign
         .iter()
         .find(|s| bytes[at..].starts_with(s.as_bytes()))?;
+    let inside = at + sign.len()..bytes.len();
+    // A block comment that is not closed was cut.
+    let closed = *sign != "/*" || bytes[inside.clone()].windows(2).any(|two| two == b"*/");
     Some(Literal {
-        inside: at + sign.len()..bytes.len(),
-        next: None,
+        next: closed.then_some(inside.end),
+        inside,
         sure: false,
     })
 }
@@ -403,7 +548,7 @@ fn percent_literal(text: &str, end: usize, at: usize) -> Option<Literal> {
     let open = *bytes.get(at + 1 + letter)?;
     (open.is_ascii_punctuation() && open != b'_').then(|| Literal {
         inside: at + 2 + letter..end,
-        next: None,
+        next: Some(end),
         sure: false,
     })
 }
@@ -527,6 +672,32 @@ mod tests {
         let shaped = redact_string_contents("java", &format!("connect(\"{key}\").x")).into_owned();
         assert!(!shaped.contains(&key), "{shaped}");
         assert!(shaped.starts_with("connect(\"") && shaped.ends_with("\").x"));
+        // Not certain, but whole: kept, for its shape to be found outside.
+        for text in ["\"=,;{\".contains(x)", "f(\"a\\\"b\").x"] {
+            assert_eq!(redact_string_contents("rust", text), text);
+        }
+        // A comment, a here-document and a shift hide the end of nothing.
+        for (language, text) in [
+            ("rust", "use a::{ // why\n b}"),
+            ("java", "foo(/* x */ y).z"),
+            ("typescript", "import(/* x */ \"./a\")"),
+            ("python", "f(a, # why\n b).c"),
+            ("ruby", "(list <<item).size"),
+            ("ruby", "f(%w[a b]).size"),
+            ("php", "open(<<<EOT\na\nEOT)->run()"),
+        ] {
+            assert_eq!(redact_string_contents(language, text), text);
+            let cut = format!("{text}\u{2026}");
+            let kept = redact_string_contents(language, &cut);
+            assert!(kept.ends_with(WITHHELD_CUT_LITERAL), "{language}: {kept}");
+        }
+        assert_eq!(
+            redact_string_contents("java", "foo(/* x"),
+            format!("foo(/*{WITHHELD_CUT_LITERAL}")
+        );
+        // Not certain, and cut before a method was put after it.
+        let cut = format!("f(\"{{\", \"{}\u{2026}.run", &key[..12]);
+        assert!(!redact_string_contents("java", &cut).contains(&key[..12]));
         assert_eq!(
             redact_string_contents("java", "connect(\"plain\").x"),
             "connect(\"plain\").x"
@@ -534,32 +705,94 @@ mod tests {
         let cut = format!("connect(\"{}\u{2026}", &key[..12]);
         assert_eq!(
             redact_string_contents("java", &cut),
-            format!("connect(\"{WITHHELD_LITERAL_VALUE}\u{2026}")
+            format!("connect(\"{WITHHELD_CUT_LITERAL}\u{2026}")
         );
     }
 
-    /// No text makes the scan panic, loop or cut a character in half.
+    /// What a mark says is not the file's text, and a mark vouches for nothing.
+    #[test]
+    fn a_mark_is_one_character_and_hides_nothing_beside_it() {
+        let w = WITHHELD_LITERAL_VALUE;
+        for (language, text, kept) in [
+            ("scala", "a//b", format!("a//{w}")),
+            ("r", "df[[1]]", format!("df[[{w}]]")),
+            (
+                "java",
+                &format!("f(\"{w}\", \"{V}\")"),
+                format!("f(\"{w}\", \"{w}\")"),
+            ),
+            ("java", &format!("f(\"{w} {V}\")"), format!("f(\"{w}\")")),
+        ] {
+            let once = withhold_string_contents(language, text).into_owned();
+            assert_eq!(once, kept, "{language}: {text}");
+            assert_eq!(withhold_string_contents(language, &once), once);
+        }
+        let key = ["AKIA", "IOSFODNN7", "EXAMPLQ"].concat();
+        let once = redact_string_contents("java", &format!("connect(\"{key}\").x")).into_owned();
+        assert!(once.contains(" chars)\").x"), "{once}");
+        assert_eq!(redact_string_contents("java", &once), once);
+        // The file's own private-use characters are not taken for marks.
+        let own = format!("f(\"{LITERAL_SIGN}{LENGTH_SIGN}{key}\")");
+        assert!(!redact_string_contents("java", &own).contains("withheld"));
+    }
+
+    /// No text makes the scan panic, loop or cut a character in half, and what
+    /// it leaves of one stays as it is when the rule is applied again.
     #[test]
     fn any_text_is_handled() {
+        let token = ["AKIA", "IOSFODNN7", "EXAMPLQ"].concat();
         let parts = [
-            "\"", "'", "`", "\\", "#", "[", "]", "=", "%q(", "<<~", "R\"", "(", ")", "{", "${",
-            "é", "\u{2026}", "a", "1",
+            "\"",
+            "'",
+            "`",
+            "\\",
+            "#",
+            "[",
+            "]",
+            "=",
+            "%q(",
+            "<<~",
+            "R\"",
+            "(",
+            ")",
+            "{",
+            "${",
+            "é",
+            "\u{2026}",
+            "a",
+            "1",
+            "//",
+            "/*",
+            "*/",
+            " ",
+            ", ",
+            "\\n",
+            "\u{10FF00}",
+            WITHHELD_LITERAL_VALUE,
+            WITHHELD_CUT_LITERAL,
+            "AKIA\u{2026} (20 chars)",
+            &token,
         ];
         let mut seed = 7_u32;
-        for _ in 0..20_000 {
+        for _ in 0..4_000 {
             let mut text = String::new();
             for _ in 0..8 {
                 seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
                 text.push_str(parts[(seed >> 16) as usize % parts.len()]);
             }
-            for language in ["", "rust", "cpp", "ruby", "lua", "swift", "typescript"] {
+            for language in KNOWN.iter().copied().chain(["", "scala", "r"]) {
                 let once = withhold_string_contents(language, &text).into_owned();
                 assert_eq!(
                     withhold_string_contents(language, &once),
                     once,
                     "{language}: {text}"
                 );
-                let _ = redact_string_contents(language, &text);
+                let once = redact_string_contents(language, &text).into_owned();
+                assert_eq!(
+                    redact_string_contents(language, &once),
+                    once,
+                    "{language}: {text}"
+                );
             }
         }
     }

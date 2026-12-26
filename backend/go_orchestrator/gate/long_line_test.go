@@ -54,6 +54,8 @@ func TestTheLongestLineIsJudgedSoon(t *testing.T) {
 		}
 	}
 	g := newGateAtRoot(t, root, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	longAllowance := lineAllowance
+	t.Cleanup(func() { lineAllowance = longAllowance })
 	const (
 		rm    = "git rm -f -- "
 		aimed = "'.e*'"
@@ -82,6 +84,12 @@ func TestTheLongestLineIsJudgedSoon(t *testing.T) {
 		{"many git commands", asking, longLine("", rm+"'*q'", "; ", "true")},
 		{"many shell commands", asking, longLine("", "rm *q", "; ", "true")},
 	} {
+		// What aims at .env is refused for that, however slow the machine is.
+		// The other lines end with the time a line has.
+		lineAllowance = longAllowance
+		if !strings.HasSuffix(c.line, aimed) {
+			lineAllowance = shippedLineAllowance
+		}
 		start := time.Now()
 		d, err := g.EvaluateCommand(c.line, nil)
 		took := time.Since(start)

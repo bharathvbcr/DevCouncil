@@ -220,7 +220,7 @@ func TestALargeIndexWithNoSubmoduleIsNotRefused(t *testing.T) {
   exec perl -e 'for my $i (0..999999) { print "100644 0123456789abcdef0123456789abcdef01234567 0\tdirectory/file-$i.txt\0" } print "160000 0123456789abcdef0123456789abcdef01234567 0\tabsent\0"'
   ;;
 esac
-exec `+"'"+mustLookGit(t, root)+"'"+` "$@"
+exec `+"'"+mustLookGit(t, root).Path+"'"+` "$@"
 `)
 	dirty, err := session.DirtySubmodules(t.Context())
 	if err != nil {
@@ -242,7 +242,7 @@ func TestAnIndexRecordWithoutAnEndIsRefused(t *testing.T) {
   exec perl -e 'print "100644 0123456789abcdef0123456789abcdef01234567 0\t" . ("x" x (4 << 20))'
   ;;
 esac
-exec `+"'"+mustLookGit(t, root)+"'"+` "$@"
+exec `+"'"+mustLookGit(t, root).Path+"'"+` "$@"
 `)
 	if _, err := session.DirtySubmodules(t.Context()); err == nil {
 		t.Fatal("a 4 MiB record was accepted")

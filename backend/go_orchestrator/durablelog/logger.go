@@ -262,6 +262,7 @@ func qualify(groups []string, as []slog.Attr) []slog.Attr {
 func (h *handler) Handle(_ context.Context, r slog.Record) error {
 	target := h.target
 	var b strings.Builder
+	var values []quotedValue
 	b.WriteString(oneLine(r.Message))
 	emit := func(a slog.Attr) {
 		a.Value = a.Value.Resolve()
@@ -275,13 +276,18 @@ func (h *handler) Handle(_ context.Context, r slog.Record) error {
 		b.WriteByte(' ')
 		b.WriteString(oneLine(a.Key))
 		b.WriteByte('=')
-		b.WriteString(quoteValue(valueString(a.Value)))
+		v := valueString(a.Value)
+		quoted := quoteValue(v)
+		if quoted != v {
+			values = append(values, quotedValue{b.Len(), v})
+		}
+		b.WriteString(quoted)
 	}
 	for _, a := range h.attrs {
 		emit(a)
 	}
 	r.Attrs(func(a slog.Attr) bool { emit(qualify(h.groups, []slog.Attr{a})[0]); return true })
-	body := Redact(b.String())
+	body := redactRecord(b.String(), values)
 	if len(body) > maxLineBytes {
 		cut := maxLineBytes
 		for cut > 0 && !utf8.RuneStart(body[cut]) {

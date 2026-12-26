@@ -544,6 +544,11 @@ pub enum DiscoverySkipReason {
     EscapesRoot {
         target: String,
     },
+    /// A symlink to one of the repository's secret files, under a name that does
+    /// not say so. What may be kept or shown is decided by the name, so nothing
+    /// is read through it. The file has rows under its own name, unless that is
+    /// ignored.
+    LinksToSecret,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -578,6 +583,12 @@ impl std::fmt::Display for DiscoverySkipReason {
                 f,
                 "a symlink the repository does not contain ({target}), which discovery refuses"
             ),
+            DiscoverySkipReason::LinksToSecret => {
+                write!(
+                    f,
+                    "a symlink to a secret file, which is not indexed under this name"
+                )
+            }
         }
     }
 }
@@ -622,6 +633,9 @@ impl DiscoverySkipReason {
             // path was a source this indexer was pointed at and declined to
             // read, which is the definition on this side of the line.
             DiscoverySkipReason::EscapesRoot { .. } => true,
+            // The file may be ignored under its own name, and then nothing says
+            // what it calls.
+            DiscoverySkipReason::LinksToSecret => true,
         }
     }
 
@@ -675,9 +689,13 @@ impl DiscoverySkipReason {
     /// to somebody else's directory — and a `devmap build` writes no rows for
     /// it, so a drain that kept them would leave the graph claiming symbols the
     /// build path had already stopped claiming, which is the disagreement
-    /// between the two walks that this rule exists to end.
+    /// between the two walks that this rule exists to end. `LinksToSecret` is
+    /// about the path as well.
     pub fn is_containment_refusal(&self) -> bool {
-        matches!(self, DiscoverySkipReason::EscapesRoot { .. })
+        matches!(
+            self,
+            DiscoverySkipReason::EscapesRoot { .. } | DiscoverySkipReason::LinksToSecret
+        )
     }
 }
 

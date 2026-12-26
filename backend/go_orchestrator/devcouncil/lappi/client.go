@@ -33,6 +33,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 )
@@ -263,7 +264,11 @@ func (c *Client) exchange(ctx context.Context, deadline time.Time, line []byte) 
 		writeFailure = UnavailableClosedWithoutReply
 	}
 
-	reader := bufio.NewReader(io.LimitReader(conn, MaxPayloadBytes+1))
+	var source io.Reader = conn
+	if runtime.GOOS == "windows" {
+		source = &askingReader{conn: conn, deadline: deadline, every: askAgainEvery}
+	}
+	reader := bufio.NewReader(io.LimitReader(source, MaxPayloadBytes+1))
 	reply, err := reader.ReadBytes('\n')
 	if err != nil && writeFailure != "" {
 		return nil, writeFailure
@@ -287,6 +292,38 @@ func (c *Client) exchange(ctx context.Context, deadline time.Time, line []byte) 
 		return nil, UnavailableClosedWithoutReply
 	default:
 		return nil, classifyIO(ctx, err)
+	}
+}
+
+// askAgainEvery is how long one read waits on Windows before it is made anew.
+const askAgainEvery = 100 * time.Millisecond
+
+// askingReader reads conn until deadline in reads of at most every.
+//
+// Windows does not always wake a read that waits on a Unix socket when the peer
+// closes right after it wrote: about one such close in a hundred went unnoticed
+// until the deadline, and the next read then reported it at once. An agent that
+// hung up would be taken for one that is slow, after the whole wait.
+type askingReader struct {
+	conn     net.Conn
+	deadline time.Time
+	every    time.Duration
+}
+
+func (r *askingReader) Read(p []byte) (int, error) {
+	for {
+		until := time.Now().Add(r.every)
+		last := !until.Before(r.deadline)
+		if last {
+			until = r.deadline
+		}
+		if err := r.conn.SetReadDeadline(until); err != nil {
+			return 0, err
+		}
+		n, err := r.conn.Read(p)
+		if n > 0 || last || !errors.Is(err, os.ErrDeadlineExceeded) {
+			return n, err
+		}
 	}
 }
 

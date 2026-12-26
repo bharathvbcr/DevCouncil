@@ -14,12 +14,14 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgateapp"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 func TestBuildServerFailsClosedWithoutWebhookSecret(t *testing.T) {
@@ -120,7 +122,7 @@ func TestBuildServerManviReviewRequiresFailClosedConfig(t *testing.T) {
 	if err := os.WriteFile(keyPath, pemBytes, 0o600); err != nil {
 		t.Fatalf("write key: %v", err)
 	}
-	fakeRedact := filepath.Join(tmp, "dcredact")
+	fakeRedact := filepath.Join(tmp, testsupport.ExecutableName("dcredact"))
 	if err := os.WriteFile(fakeRedact, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatalf("write fake dcredact: %v", err)
 	}
@@ -342,7 +344,7 @@ func TestBuildServerRefusesUnusableToolPaths(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, "bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	tool := filepath.Join(root, "bin", "tool")
+	tool := filepath.Join(root, "bin", testsupport.ExecutableName("tool"))
 	if err := os.WriteFile(tool, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -353,6 +355,12 @@ func TestBuildServerRefusesUnusableToolPaths(t *testing.T) {
 	t.Chdir(root)
 	t.Setenv("PATH", filepath.Dir(tool))
 	t.Setenv("DEVCOUNCIL_WEBHOOK_SECRET", "whsec_tool_paths")
+	missing, denied := "no such file", "permission denied"
+	if runtime.GOOS == "windows" {
+		// It has one answer for a file that is not there and for one whose name
+		// is not a program's.
+		missing, denied = "executable file not found", "executable file not found"
+	}
 
 	for flagName, set := range map[string]func(*appConfig, string){
 		"--devmap-bin":   func(c *appConfig, p string) { c.devmapBin = p },
@@ -363,9 +371,9 @@ func TestBuildServerRefusesUnusableToolPaths(t *testing.T) {
 			name, path, wantErr string
 		}{
 			{"relative", "./bin/tool", "refusing relative binary path"},
-			{"missing", filepath.Join(root, "missing"), "no such file"},
+			{"missing", filepath.Join(root, "missing"), missing},
 			{"directory", filepath.Join(root, "bin"), "bin"},
-			{"not executable", notExecutable, "permission denied"},
+			{"not executable", notExecutable, denied},
 			{"bare name not on PATH", "no-such-tool", "not found"},
 			{"absolute", tool, ""},
 			{"bare name on PATH", "tool", ""},

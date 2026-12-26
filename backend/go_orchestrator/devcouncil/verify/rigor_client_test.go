@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
@@ -49,6 +50,11 @@ func TestAVerifierInsideTheRepositoryIsNotUsed(t *testing.T) {
 
 	if client := verify.RigorClient(root); client != nil {
 		t.Fatalf("RigorClient resolved %q, which is inside the repository under analysis", client.Binary)
+	}
+	// Installing one would not help, so the reason is not that there is none.
+	_, meta := verify.Run(t.Context(), verify.Input{Root: root, DiffContent: "diff", ChangedFiles: []string{"a.go"}})
+	if reason := meta.RigorSkippedReason; !strings.Contains(reason, "found and not run") || !strings.Contains(reason, "inside the repository") {
+		t.Fatalf("the reason hides the refusal: %q", reason)
 	}
 }
 

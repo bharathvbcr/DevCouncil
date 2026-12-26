@@ -508,6 +508,41 @@ fn a_payload_without_the_static_import_member_fails_closed() {
     );
 }
 
+/// A secret file keeps a statement up to its first comment. The members the
+/// extractor read still bind, and without them the file abstains.
+#[test]
+fn a_static_import_with_a_comment_binds_in_a_secret_file() {
+    for (path, named) in [
+        ("q/Use.java", "single"),
+        ("secrets/Use.java", "single"),
+        ("q/Use.java", "*"),
+        ("secrets/Use.java", "*"),
+    ] {
+        let user = format!("package q;\nimport static /* why */ p.Text.{named};\npublic class Use {{\n  String g(String s) {{ return single(s); }}\n}}\n");
+        let mut extractions: Vec<Extraction> =
+            vec![extract_file("p/Text.java", TEXT), extract_file(path, &user)];
+        let kept = extractions[1].imports[0].raw_import.contains("p.Text");
+        assert_eq!(kept, path == "q/Use.java", "premise");
+        let from = format!("{path}::Use.g");
+        let bound = resolve_extractions(&extractions);
+        assert!(
+            has(&bound, EdgeKind::Calls, &from, "p/Text.java::Text.single"),
+            "{path} {named}: {:#?}",
+            edges(&bound)
+        );
+        extractions[1].imports[0].imported_names.clear();
+        let old = resolve_extractions(&extractions);
+        assert!(!reaches(&old, &from, "p/Text.java"), "{:#?}", edges(&old));
+        assert!(
+            reasons(&old)
+                .iter()
+                .any(|reason| reason.contains("before extract-v98 M1")),
+            "{path} {named}: {:?}",
+            reasons(&old)
+        );
+    }
+}
+
 // ---------------------------------------------------------- what must not move
 
 /// Kotlin keeps the global-namesake rung: nothing in this change touches it.

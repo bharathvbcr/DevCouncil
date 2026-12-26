@@ -419,8 +419,12 @@ func openStore(root string) *store.Client {
 func dcstoreClient(root, db string) *store.Client {
 	bin, err := proc.ResolveComponent("dcstore", root, proc.Override{})
 	if err != nil {
-		console.Errorf("devcouncil: %s exists but no dcstore can run against it: %v; "+
-			"install it with `devcouncil install dcstore`\n", db, err)
+		remedy := "install it with `devcouncil install dcstore`"
+		if errors.Is(err, proc.ErrRepositoryLocal) {
+			remedy = "put a folder with a dcstore from outside the repository first on PATH " +
+				"(`devcouncil install dcstore` puts one in ~/.local/bin)"
+		}
+		console.Errorf("devcouncil: %s exists but no dcstore can run against it: %v; %s\n", db, err, remedy)
 		return nil
 	}
 	return store.New(bin, db)

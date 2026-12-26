@@ -871,8 +871,14 @@ fn handler_span(line_count: usize, handler: &Value) -> Option<(usize, usize)> {
 ///
 /// `None` means the handler's span is unknown, which is not "returns no keys":
 /// the caller must report the keys as unavailable, or every consumer key would
-/// read as missing from the handler.
+/// read as missing from the handler. A handler in a secret file is answered
+/// the same way: its keys are read from the source by pattern, which also
+/// matches inside a string.
 fn handler_return_keys(text: &str, handler: &Value) -> Option<Vec<String>> {
+    let path = handler["path"].as_str().unwrap_or("");
+    if devmap_extract::secret::is_secret_path(path) {
+        return None;
+    }
     let lines: Vec<&str> = text.lines().collect();
     let (start, end) = handler_span(lines.len(), handler)?;
     let chunk = lines[start..end].join("\n");

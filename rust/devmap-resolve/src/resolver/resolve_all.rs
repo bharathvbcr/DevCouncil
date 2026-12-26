@@ -270,7 +270,10 @@ use super::*;
 /// 47: a Rust type name belongs to the crate that wrote it, so bindings that
 /// crossed crates to a namesake are gone, and a Go file's surface digest no
 /// longer covers byte positions, so digests and models saved before it differ.
-pub const RESOLUTION_REUSE_EPOCH: &str = "47";
+/// 48: a Java static import with a comment in it binds in every file, and the
+/// language-server answers saved before extraction v156 name receivers as that
+/// version no longer writes them. Their folder was not keyed by it until now.
+pub const RESOLUTION_REUSE_EPOCH: &str = "48";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

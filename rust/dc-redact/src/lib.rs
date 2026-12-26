@@ -1354,6 +1354,11 @@ struct ContextPattern {
     /// Bytes of which a match holds at least one. A line with none of them is
     /// not searched.
     needs: ByteSet,
+    /// Words of which a line with a match holds at least one, in either case:
+    /// the lists the detector itself reads. Empty where it reads none.
+    words: &'static [&'static [&'static str]],
+    /// Bytes of the shortest match.
+    min_len: usize,
     spans: ContextSpanFn,
 }
 
@@ -1366,24 +1371,54 @@ struct ByteSet {
 
 impl ByteSet {
     const fn of(bytes: &[u8]) -> Self {
-        let mut set = ByteSet {
-            ascii: 0,
-            other: false,
-        };
+        // Two bits of a byte choose the word, six the bit in it: every line is
+        // read here, so without a branch.
+        let mut seen = [0u64; 4];
         let mut at = 0;
         while at < bytes.len() {
-            if bytes[at].is_ascii() {
-                set.ascii |= 1 << bytes[at];
-            } else {
-                set.other = true;
-            }
+            seen[(bytes[at] >> 6) as usize] |= 1 << (bytes[at] & 63);
             at += 1;
         }
-        set
+        ByteSet {
+            ascii: seen[0] as u128 | ((seen[1] as u128) << 64),
+            other: seen[2] | seen[3] != 0,
+        }
     }
 
     fn meets(self, other: ByteSet) -> bool {
         self.ascii & other.ascii != 0 || (self.other && other.other)
+    }
+}
+
+/// The pairs of neighbouring bytes in a line, by the low five bits of each. Those
+/// are the same for both cases of a letter, so a word whose pairs are not all
+/// here is not in the line in any case. The other way round it may be missing
+/// all the same.
+#[derive(Clone, Copy)]
+struct BytePairs([u64; 16]);
+
+impl BytePairs {
+    const NONE: Self = BytePairs([0; 16]);
+
+    fn of(line: &str) -> Self {
+        let mut pairs = Self::NONE;
+        for pair in line.as_bytes().windows(2) {
+            let at = Self::at(pair);
+            pairs.0[at >> 6] |= 1 << (at & 63);
+        }
+        pairs
+    }
+
+    fn at(pair: &[u8]) -> usize {
+        (usize::from(pair[0] & 31) << 5) | usize::from(pair[1] & 31)
+    }
+
+    /// Whether the line may hold `word`. False is certain.
+    fn may_hold(&self, word: &str) -> bool {
+        word.as_bytes().windows(2).all(|pair| {
+            let at = Self::at(pair);
+            (self.0[at >> 6] >> (at & 63)) & 1 == 1
+        })
     }
 }
 
@@ -1455,6 +1490,23 @@ impl PatternGate {
     }
 }
 
+impl ContextPattern {
+    /// Whether `line` has the bytes and the length of a match.
+    fn has_room(&self, line: &str, bytes: ByteSet) -> bool {
+        self.needs.meets(bytes) && line.len() >= self.min_len
+    }
+
+    fn may_hold_a_word(&self, pairs: &BytePairs) -> bool {
+        self.words.is_empty()
+            || self
+                .words
+                .iter()
+                .copied()
+                .flatten()
+                .any(|w| pairs.may_hold(w))
+    }
+}
+
 /// Searched after [`SECRET_PATTERNS`], so a vendor-shaped value is named by its
 /// vendor even where it is also assigned to a credential-named key.
 const CONTEXT_PATTERNS: &[ContextPattern] = &[
@@ -1462,54 +1514,75 @@ const CONTEXT_PATTERNS: &[ContextPattern] = &[
         name: "private key block",
         keep: "-----BEGIN".len(),
         needs: ByteSet::of(b"-"),
+        words: &[],
+        min_len: 0,
         spans: pem_partial_block_spans,
     },
     ContextPattern {
         name: "json web token",
         keep: 3,
         needs: ByteSet::of(b"."),
+        words: &[],
+        // `<10>.<10>.`, an unsigned one.
+        min_len: 22,
         spans: jwt_spans,
     },
     ContextPattern {
         name: "discord bot token",
         keep: 0,
         needs: ByteSet::of(b"."),
+        words: &[],
+        // `<24>.<6>.<27>`.
+        min_len: 59,
         spans: discord_bot_token_spans,
     },
     ContextPattern {
         name: "telegram bot token",
         keep: 0,
         needs: ByteSet::of(b":"),
+        words: &[],
+        // `<8>:<35>`.
+        min_len: 44,
         spans: telegram_bot_token_spans,
     },
     ContextPattern {
         name: "http authorization credential",
         keep: 0,
         needs: ByteSet::of(b" \t"),
+        words: &[AUTH_SCHEMES],
+        min_len: 0,
         spans: auth_scheme_spans,
     },
     ContextPattern {
         name: "http cookie credential",
         keep: 0,
         needs: ByteSet::of(b":"),
+        words: &[&["cookie"]],
+        min_len: 0,
         spans: cookie_header_spans,
     },
     ContextPattern {
         name: "http auth header",
         keep: 0,
         needs: ByteSet::of(b":="),
+        words: &[AUTH_HEADERS],
+        min_len: 0,
         spans: auth_header_spans,
     },
     ContextPattern {
         name: "password in a url",
         keep: 0,
         needs: ByteSet::of(b":"),
+        words: &[&["://"]],
+        min_len: 0,
         spans: url_password_spans,
     },
     ContextPattern {
         name: "gitlab incoming email token",
         keep: 0,
         needs: ByteSet::of(b"+"),
+        words: &[&["incoming+"]],
+        min_len: 0,
         spans: gitlab_incoming_email_spans,
     },
     ContextPattern {
@@ -1517,24 +1590,37 @@ const CONTEXT_PATTERNS: &[ContextPattern] = &[
         keep: 0,
         // A second word, which any Unicode white space can start.
         needs: ByteSet::of(b" \t\n\x0b\x0c\r\x80"),
+        words: &[
+            CLI_ATTACHED,
+            CLI_CLIENTS,
+            CLI_LONG_FLAGS,
+            &[CLI_DOCKER, NETRC_PASSWORD],
+        ],
+        min_len: 0,
         spans: cli_password_spans,
     },
     ContextPattern {
         name: "http authorization header",
         keep: 0,
         needs: ByteSet::of(b":="),
+        words: &[],
+        min_len: 0,
         spans: strict_authorization_header_spans,
     },
     ContextPattern {
         name: "http cookie header",
         keep: 0,
         needs: ByteSet::of(b":"),
+        words: &[],
+        min_len: 0,
         spans: strict_cookie_header_spans,
     },
     ContextPattern {
         name: "credential assigned to a named key",
         keep: 0,
         needs: ByteSet::of(b":="),
+        words: &[CREDENTIAL_WORDS, CREDENTIAL_ENDINGS, &[CREDENTIAL_KEY]],
+        min_len: 0,
         spans: assignment_spans,
     },
 ];
@@ -2274,7 +2360,8 @@ fn push_identity_segment(
 /// `None` when there is no joinable run, so plain lines allocate nothing.
 fn join_quoted_literals_step(line: &str) -> Option<(String, ShadowStep)> {
     let b = line.as_bytes();
-    if !b.contains(&b'"') && !b.contains(&b'\'') {
+    // Two literals that both close.
+    if b.iter().filter(|c| matches!(c, b'"' | b'\'')).count() < 4 {
         return None;
     }
     let dead = Dead::default();
@@ -2565,15 +2652,27 @@ fn detections_at<'a>(
 ) -> impl Iterator<Item = (&'static str, std::ops::Range<usize>, usize)> + 'a {
     let bytes = ByteSet::of(line.as_bytes());
     let rows = PATTERN_GATE.rows(line, bytes);
-    let possible = (0..SECRET_PATTERNS.len()).filter(move |row| (rows >> row) & 1 == 1);
-    let prefixed = possible.flat_map(move |row| {
-        let p = &SECRET_PATTERNS[row];
+    // A short plain word, as most texts are, asks no row for its words.
+    let asked = rows != 0
+        || CONTEXT_PATTERNS
+            .iter()
+            .any(|p| !p.words.is_empty() && p.has_room(line, bytes));
+    let pairs = if asked {
+        BytePairs::of(line)
+    } else {
+        BytePairs::NONE
+    };
+    let possible = (0..SECRET_PATTERNS.len())
+        .filter(move |row| (rows >> row) & 1 == 1)
+        .map(|row| &SECRET_PATTERNS[row])
+        .filter(move |p| pairs.may_hold(p.prefix));
+    let prefixed = possible.flat_map(move |p| {
         p.spans(line, boundary)
             .map(move |s| (p.name, s, p.prefix.len()))
     });
     let contextual = CONTEXT_PATTERNS
         .iter()
-        .filter(move |p| p.needs.meets(bytes));
+        .filter(move |p| p.has_room(line, bytes) && p.may_hold_a_word(&pairs));
     let contextual = contextual.flat_map(move |p| {
         (p.spans)(line, boundary, options)
             .into_iter()
@@ -3186,6 +3285,16 @@ fn json_parse_number(bytes: &[u8], i: &mut usize) -> bool {
     true
 }
 
+/// What [`auth_scheme_spans`] looks for, in lower case.
+const AUTH_SCHEMES: &[&str] = &[
+    "bearer",
+    "token",
+    "basic",
+    "negotiate",
+    "digest",
+    "aws4-hmac-sha256",
+];
+
 /// An HTTP authorization credential: `Bearer <token>` or `Token <token>`
 /// whose token is a literal — long, with both a letter and a digit, so
 /// `Bearer ${TOKEN}` and prose do not match — `Negotiate <token>`,
@@ -3199,14 +3308,7 @@ fn auth_scheme_spans(
     let lowered = line.to_ascii_lowercase();
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
-    for scheme in [
-        "bearer",
-        "token",
-        "basic",
-        "negotiate",
-        "digest",
-        "aws4-hmac-sha256",
-    ] {
+    for scheme in AUTH_SCHEMES.iter().copied() {
         for (at, word) in lowered.match_indices(scheme) {
             if !starts_a_token(line, at) {
                 continue;
@@ -3386,6 +3488,14 @@ fn cookie_header_spans(
     spans
 }
 
+/// What [`auth_header_spans`] looks for, in lower case.
+const AUTH_HEADERS: &[&str] = &[
+    "private-token",
+    "x-api-key",
+    "x-auth-token",
+    "x-access-token",
+];
+
 /// Explicit HTTP authentication headers whose value is a credential even when
 /// it carries no vendor prefix or `Bearer`/`Basic` scheme (e.g. GitLab's
 /// `PRIVATE-TOKEN: <token>`, `X-API-Key: <token>`, `X-Auth-Token: <token>`,
@@ -3395,16 +3505,10 @@ fn auth_header_spans(
     _boundary: &dyn Fn(usize) -> bool,
     options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
-    const HEADERS: &[&str] = &[
-        "private-token",
-        "x-api-key",
-        "x-auth-token",
-        "x-access-token",
-    ];
     let lowered = line.to_ascii_lowercase();
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
-    for header in HEADERS {
+    for header in AUTH_HEADERS {
         let mut scanned_until = 0usize;
         for (at, word) in lowered.match_indices(header) {
             if at < scanned_until
@@ -3951,29 +4055,37 @@ fn words(identifier: &str) -> Vec<String> {
     out
 }
 
+/// A word that names a credential on its own.
+const CREDENTIAL_WORDS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "token",
+    "apikey",
+    "credential",
+    "credentials",
+    "auth",
+];
+/// A word that names one directly before [`CREDENTIAL_KEY`].
+const CREDENTIAL_KEYS: &[&str] = &[
+    "api",
+    "access",
+    "private",
+    "account",
+    "signing",
+    "encryption",
+    "master",
+    "jwt",
+    "secret",
+];
+const CREDENTIAL_KEY: &str = "key";
+// Distinctive enough to match at the end of a fused word: `PGPASSWORD`,
+// `dbpasswd`, `password2`. Only at the end: `passwordless` names a way of
+// not having one. `token` is not fused at all — `tokenizer` contains it.
+const CREDENTIAL_ENDINGS: &[&str] = &["password", "passwd", "passphrase"];
+
 fn names_a_credential(key: &str) -> bool {
-    const SINGLE: &[&str] = &[
-        "password",
-        "passwd",
-        "passphrase",
-        "secret",
-        "token",
-        "apikey",
-        "credential",
-        "credentials",
-        "auth",
-    ];
-    const PAIRS: &[(&str, &str)] = &[
-        ("api", "key"),
-        ("access", "key"),
-        ("private", "key"),
-        ("account", "key"),
-        ("signing", "key"),
-        ("encryption", "key"),
-        ("master", "key"),
-        ("jwt", "key"),
-        ("secret", "key"),
-    ];
     // A last word that makes the key a fact *about* a credential.
     const ABOUT: &[&str] = &[
         "name",
@@ -4031,20 +4143,16 @@ fn names_a_credential(key: &str) -> bool {
         "handler",
         "class",
     ];
-    // Distinctive enough to match at the end of a fused word: `PGPASSWORD`,
-    // `dbpasswd`, `password2`. Only at the end: `passwordless` names a way of
-    // not having one. `token` is not fused at all — `tokenizer` contains it.
-    const FUSED: &[&str] = &["password", "passwd", "passphrase"];
     let w = words(key);
     if w.last().is_some_and(|last| ABOUT.contains(&last.as_str())) {
         return false;
     }
     w.iter().any(|x| {
         let x = x.trim_end_matches(|c: char| c.is_ascii_digit());
-        SINGLE.contains(&x) || FUSED.iter().any(|f| x.ends_with(f))
+        CREDENTIAL_WORDS.contains(&x) || CREDENTIAL_ENDINGS.iter().any(|f| x.ends_with(f))
     }) || w
         .windows(2)
-        .any(|p| PAIRS.contains(&(p[0].as_str(), p[1].as_str())))
+        .any(|p| p[1] == CREDENTIAL_KEY && CREDENTIAL_KEYS.contains(&p[0].as_str()))
 }
 
 /// The first position at or after a query where a scan stops, remembered.
@@ -4355,6 +4463,20 @@ fn reads_as_words(text: &str, min: usize) -> bool {
             .all(|x| x.len() >= 3 && x.bytes().all(|b| b.is_ascii_alphabetic()))
 }
 
+/// The clients of the MySQL family, which take `-p<password>`.
+const CLI_ATTACHED: &[&str] = &[
+    "mysql",
+    "mysqldump",
+    "mysqladmin",
+    "mysqlimport",
+    "mariadb",
+    "mariadb-dump",
+];
+const CLI_CLIENTS: &[&str] = &["sshpass", "curl"];
+const CLI_DOCKER: &str = "docker";
+const CLI_LONG_FLAGS: &[&str] = &["--password", "--passwd", "--passphrase"];
+const NETRC_PASSWORD: &str = "password";
+
 /// A password given to a command-line client, in the spellings each client
 /// documents:
 ///
@@ -4379,15 +4501,6 @@ fn cli_password_spans(
     _boundary: &dyn Fn(usize) -> bool,
     options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
-    const ATTACHED: &[&str] = &[
-        "mysql",
-        "mysqldump",
-        "mysqladmin",
-        "mysqlimport",
-        "mariadb",
-        "mariadb-dump",
-    ];
-    const LONG_FLAGS: &[&str] = &["--password", "--passwd", "--passphrase"];
     let words: Vec<(usize, &str)> = line
         .split_whitespace()
         .map(|w| (w.as_ptr() as usize - line.as_ptr() as usize, w))
@@ -4396,7 +4509,7 @@ fn cli_password_spans(
     let mut client: Option<&str> = None;
     // Whether this command is a `.netrc` entry: it names a machine, a login or
     // the default, or the line starts with `password`.
-    let netrc_entry = words.first().is_some_and(|&(_, w)| w == "password")
+    let netrc_entry = words.first().is_some_and(|&(_, w)| w == NETRC_PASSWORD)
         || words
             .iter()
             .any(|&(_, w)| matches!(w, "machine" | "login" | "default"));
@@ -4411,11 +4524,11 @@ fn cli_password_spans(
             .rsplit(['/', '=', '(', '`', '"', '\''])
             .next()
             .unwrap_or(word);
-        if ATTACHED.contains(&program) || matches!(program, "sshpass" | "curl") {
+        if CLI_ATTACHED.contains(&program) || CLI_CLIENTS.contains(&program) {
             client = Some(program);
             continue;
         }
-        if program == "docker" && words.get(i + 1).is_some_and(|&(_, w)| w == "login") {
+        if program == CLI_DOCKER && words.get(i + 1).is_some_and(|&(_, w)| w == "login") {
             client = Some("docker login");
             continue;
         }
@@ -4424,7 +4537,7 @@ fn cli_password_spans(
             continue;
         }
         // A flag or keyword whose value is the next word.
-        let detached = LONG_FLAGS.contains(&word) || (netrc_entry && word == "password");
+        let detached = CLI_LONG_FLAGS.contains(&word) || (netrc_entry && word == NETRC_PASSWORD);
         let start = if detached {
             next_word_at(i)
         } else {
@@ -4443,7 +4556,7 @@ fn cli_password_spans(
                     Some(at + 2)
                 }
                 Some(c)
-                    if ATTACHED.contains(&c)
+                    if CLI_ATTACHED.contains(&c)
                         && word.len() > 2
                         && word.starts_with("-p")
                         && !word.starts_with("--") =>
@@ -4468,7 +4581,7 @@ fn cli_password_spans(
         }
         let raw = &line[start..end];
         // A flag after `--password` is the next option, not its value.
-        if raw.is_empty() || (LONG_FLAGS.contains(&word) && raw.starts_with('-')) {
+        if raw.is_empty() || (CLI_LONG_FLAGS.contains(&word) && raw.starts_with('-')) {
             continue;
         }
         let quoted = raw.contains(['"', '\'']);
@@ -7270,6 +7383,86 @@ mod redaction_tests {
         prefixed.chain(contextual).collect()
     }
 
+    /// `line` with none of `words` left in it, in any case.
+    fn without_words(line: &str, words: &[&[&str]]) -> String {
+        let mut line = line.to_string();
+        while let Some(at) = words.iter().copied().flatten().find_map(|word| {
+            let held = |w: &[u8]| w.eq_ignore_ascii_case(word.as_bytes());
+            let at = line.as_bytes().windows(word.len()).position(held)?;
+            Some(at..at + word.len())
+        }) {
+            line.replace_range(at, "~");
+        }
+        line
+    }
+
+    /// The gate itself: what it lets through on a line, by name.
+    fn admitted(line: &str) -> Vec<&'static str> {
+        let bytes = ByteSet::of(line.as_bytes());
+        let rows = PATTERN_GATE.rows(line, bytes);
+        let pairs = BytePairs::of(line);
+        let prefixed = SECRET_PATTERNS.iter().enumerate();
+        let prefixed = prefixed
+            .filter(|(row, p)| (rows >> row) & 1 == 1 && pairs.may_hold(p.prefix))
+            .map(|(_, p)| p.name);
+        let contextual = CONTEXT_PATTERNS
+            .iter()
+            .filter(|p| p.has_room(line, bytes) && p.may_hold_a_word(&pairs))
+            .map(|p| p.name);
+        prefixed.chain(contextual).collect()
+    }
+
+    /// Source lines without a credential's words cost no search for one.
+    #[test]
+    fn ordinary_lines_are_searched_for_next_to_nothing() {
+        for line in [
+            "    let mut found = std::collections::BTreeSet::new();",
+            "        for (name, span) in rows.iter().zip(others) {",
+            "import { readFileSync } from \"node:fs\";",
+            "// The end of a line that says what the next one does.",
+            "\tif err := walk(dir, func(path string) error { return nil }); err != nil {",
+        ] {
+            let admitted = admitted(line);
+            let words = |name: &&str| {
+                let row = CONTEXT_PATTERNS.iter().find(|p| p.name == *name);
+                row.is_some_and(|p| !p.words.is_empty())
+            };
+            assert_eq!(
+                admitted.iter().filter(|n| words(n)).count(),
+                0,
+                "{line}: {admitted:?}"
+            );
+            assert!(admitted.len() <= 4, "{line}: {admitted:?}");
+        }
+    }
+
+    /// A word is found by its pairs wherever it stands and in either case.
+    #[test]
+    fn no_word_of_a_table_is_missed_by_its_pairs() {
+        let words = CONTEXT_PATTERNS
+            .iter()
+            .flat_map(|p| p.words.iter().copied().flatten());
+        for word in words
+            .copied()
+            .chain(SECRET_PATTERNS.iter().map(|p| p.prefix))
+        {
+            for written in [word.to_string(), word.to_ascii_uppercase()] {
+                for line in [
+                    written.clone(),
+                    format!("é{written}é"),
+                    format!("a {written}\t1"),
+                ] {
+                    assert!(BytePairs::of(&line).may_hold(word), "{word} in {line:?}");
+                }
+            }
+        }
+        for p in CONTEXT_PATTERNS {
+            for word in p.words.iter().copied().flatten() {
+                assert_eq!(*word, word.to_ascii_lowercase(), "{}", p.name);
+            }
+        }
+    }
+
     /// Scans `line` in both profiles with the gate and without, and returns the
     /// rows that matched.
     fn assert_the_gate_skips_nothing(line: &str) -> std::collections::BTreeSet<&'static str> {
@@ -7293,8 +7486,18 @@ mod redaction_tests {
                 let without = line.replace(needed, "x");
                 let spans = (p.spans)(&without, &|_| true, options);
                 assert!(spans.is_empty(), "{mode:?}, {}: {without:?}", p.name);
+                for span in (p.spans)(line, &|_| true, options) {
+                    assert!(span.len() >= p.min_len, "{}: {line:?}", p.name);
+                }
+                if !p.words.is_empty() {
+                    let without = without_words(line, p.words);
+                    let spans = (p.spans)(&without, &|_| true, options);
+                    assert!(spans.is_empty(), "{mode:?}, {}: {without:?}", p.name);
+                }
             }
         }
+        let quotes = line.matches(['"', '\'']).count();
+        assert!(quotes >= 4 || !has_quoted_join(line, &Dead::default()));
         found
     }
 
@@ -7367,6 +7570,25 @@ mod redaction_tests {
         }
         for line in include_str!("../tests/corpus_golden.tsv").lines() {
             check(line);
+        }
+        let last = concat!("abcdefghijklmnopqrst", "uvwxyz1");
+        for line in [
+            concat!(
+                "-----BE",
+                "GIN… (20 chars) MIIB -----E",
+                "ND RSA PRIVATE KEY-----"
+            )
+            .to_string(),
+            format!("MTIzNDU2Nzg5MDEyMzQ1Njc4.GaBcDe.{last}"),
+        ] {
+            check(&line);
+        }
+        for p in CONTEXT_PATTERNS {
+            assert!(
+                found.contains(p.name),
+                "{} never matched: {found:?}",
+                p.name
+            );
         }
         assert!(
             found.len() > 60,

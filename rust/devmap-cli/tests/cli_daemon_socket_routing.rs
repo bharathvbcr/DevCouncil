@@ -495,3 +495,65 @@ fn autospawn_starts_daemon_on_first_miss_and_retires_after_idle_timeout() {
         sock.display()
     );
 }
+
+/// Write over the first page of `table`.
+fn smash_page_of(db: &Path, table: &str) {
+    use std::io::{Seek, SeekFrom, Write};
+    let (page, size): (u32, u32) = {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        conn.query_row(
+            "SELECT rootpage, (SELECT page_size FROM pragma_page_size)
+               FROM sqlite_master WHERE name = ?1",
+            [table],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    let mut file = std::fs::OpenOptions::new().write(true).open(db).unwrap();
+    file.seek(SeekFrom::Start(u64::from(page - 1) * u64::from(size)))
+        .unwrap();
+    file.write_all(&vec![0xAB; size as usize]).unwrap();
+}
+
+/// The daemon answers for a store whose search index is damaged. What the
+/// command adds to that answer from the store itself must not end it: it is
+/// read where the rest of the store can be, and `null` where it cannot.
+#[test]
+fn a_routed_status_survives_a_damaged_search_index() {
+    // Whether older text is left is asked of an index of the documents, so the
+    // table itself may be damaged.
+    let known = serde_json::json!(false);
+    for (tables, pending) in [
+        (&["nodes_fts_idx"][..], &known),
+        (&["nodes_fts_config"], &known),
+        (&["file_payloads"], &known),
+        (
+            &[
+                "idx_file_payloads_version",
+                "idx_file_payloads_cache_identity",
+            ],
+            &serde_json::Value::Null,
+        ),
+    ] {
+        let repo = build_fixture_repo("damaged-index");
+        let root = repo.path();
+        let (_daemon, _sock) = spawn_daemon(root);
+        for table in tables {
+            smash_page_of(&root.join(".devmap/codeintel/devmap.sqlite"), table);
+        }
+        let out = run_cli(root, &["status", "--json"], ROUTED);
+        assert!(
+            out.status.success(),
+            "{tables:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            status.get("older_text_pending"),
+            Some(pending),
+            "{tables:?}: {status}"
+        );
+    }
+}

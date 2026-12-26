@@ -20,6 +20,27 @@ pub fn upgrade_needs(size: u64) -> u64 {
     size.saturating_add(size.saturating_mul(2).min(RESERVE))
 }
 
+/// Where SQLite puts a temporary file: the first of these that is a directory.
+pub fn sqlite_temp_dir() -> std::path::PathBuf {
+    if cfg!(unix) {
+        let named = ["SQLITE_TMPDIR", "TMPDIR"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(std::path::PathBuf::from);
+        let usual = ["/var/tmp", "/usr/tmp", "/tmp"].into_iter().map(Into::into);
+        if let Some(dir) = named.chain(usual).find(|dir| dir.is_dir()) {
+            return dir;
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// Free bytes a rewrite of a `size` byte store asks for: SQLite writes the new
+/// file once beside the old one and once more to the log.
+pub fn rewrite_needs(size: u64) -> u64 {
+    upgrade_needs(size).saturating_add(size)
+}
+
 /// Bytes this process may still write to the filesystem holding `dir`, or
 /// `None` where the filesystem does not say.
 pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
@@ -139,6 +160,8 @@ mod tests {
         assert_eq!(upgrade_needs(1 << 20), 3 << 20);
         assert_eq!(upgrade_needs(10 << 30), 12 << 30);
         assert_eq!(upgrade_needs(u64::MAX), u64::MAX);
+        assert_eq!(rewrite_needs(10 << 30), 22 << 30);
+        assert_eq!(rewrite_needs(u64::MAX), u64::MAX);
     }
 
     #[cfg(any(unix, windows))]
