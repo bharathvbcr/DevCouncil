@@ -43,9 +43,10 @@ one named explicitly; the refusal names the record and how to mend it. On Window
 the host does not ask who can change a program, and an account that can change
 every file, root's, has none it cannot: there one such record stops every search
 by name, git's included, until it is mended. The policy gate can refuse the
-repair to an agent for the same record, so the user runs it. The host's git runners (`get_diff`, repository
-probing and verification's diff) resolve `git` through `proc.LookPathOutside`
-too.
+repair to an agent for the same record, so the user runs it. The host's git
+runners (`get_diff`, repository probing and verification's diff) resolve `git`
+through `proc.SearchOutside`, which has the same boundary and goes on past what
+it refuses.
 
 Containment is decided by identity, not spelling: directories are compared by
 file identity, because a filesystem that folds case or Unicode normalization
@@ -54,10 +55,10 @@ program is checked, not only where the chain ends: a link the repository
 carries, such as `bin/git -> /usr/bin/true`, chooses the program even though
 the bytes live outside, and a `true` standing in for git reads as "nothing
 changed". A root that does not exist contains nothing, so the command run
-against it reports the missing root itself. The Rust kernels apply the same
-rule to every `git` they run, in `dc_proc::resolve_outside`, which also refuses
-a relative or empty PATH entry (Go's `os/exec` already does; Rust's standard
-library does not). What it returns is a `dc_proc::Resolved`: the file the link
+against it reports the missing root itself. For every `git` they run, the Rust
+kernels refuse what lies inside the repository's top, in
+`dc_proc::resolve_outside`, which also refuses a relative or empty PATH entry
+(Go's `os/exec` already does; Rust's standard library does not). What it returns is a `dc_proc::Resolved`: the file the link
 chain reached, which is the file the boundary check examined and the only
 file that runs, together with the name the program was asked for. The name is
 kept because a program can decide what it is from its `argv[0]` — rustup's
