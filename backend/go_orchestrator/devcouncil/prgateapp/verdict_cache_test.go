@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -980,5 +981,60 @@ exec %q "$@"
 	}
 	if got := readDCVerifyCount(); got != 2 {
 		t.Fatalf("slow devmap blast must fail closed and run fresh verification: dcverify=%d, want 2", got)
+	}
+}
+
+// A pull request moved to a branch at the same base commit reuses the verdict,
+// but the report must name the branch it targets now.
+func TestVerdictCacheNamesTheBranchAfterARetarget(t *testing.T) {
+	gh := &fakeGitHub{}
+	suite := sampleCleanSuite(testBaseSHA, testHeadSHA, "main", "aaaa111122223333444455556666777788889999", []string{"src/app.py"})
+	runner := &trackingSuiteRunner{suiteResult: suite, dedupResult: suite.Dedup}
+	srv := NewServer(ServerConfig{WebhookSecret: testSecret, GitHub: gh, Runner: runner, ToolVersion: "v1"})
+	defer srv.Shutdown(context.Background())
+
+	event := PullRequestEvent{
+		Action: "opened",
+		Number: 42,
+		PullRequest: PullRequestBody{
+			Number: 42,
+			Base:   GitCommitRef{SHA: testBaseSHA, Ref: "main"},
+			Head:   GitCommitRef{SHA: testHeadSHA, Ref: "feat-1"},
+		},
+		Repository: RepositoryBody{
+			ID:         42,
+			Name:       "widget",
+			FullName:   "acme/widget",
+			Visibility: "public",
+			CloneURL:   "https://github.com/acme/widget.git",
+			Owner:      AccountOwner{ID: 1001, Login: "acme"},
+		},
+		Installation: InstallationRef{ID: 555},
+	}
+	for i, branch := range []string{"main", "release"} {
+		event.PullRequest.Base.Ref = branch
+		if i > 0 {
+			event.Action = "reopened"
+		}
+		rec := sendSignedWebhook(t, srv.Handler(), "pull_request", fmt.Sprintf("delivery-retarget-%d", i), event)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("delivery %d: status %d", i, rec.Code)
+		}
+		waitIdle(t, srv)
+	}
+	if sc, dc := runner.counts(); sc != 1 || dc != 0 {
+		t.Fatalf("got %d suite and %d dedup runs, want the second delivery to reuse the first", sc, dc)
+	}
+	var named []string
+	gh.mu.Lock()
+	defer gh.mu.Unlock()
+	for _, run := range gh.createCalls {
+		if _, rest, ok := strings.Cut(run.Output.Summary, "**Base branch:** `"); ok {
+			branch, _, _ := strings.Cut(rest, "`")
+			named = append(named, branch)
+		}
+	}
+	if want := []string{"main", "release"}; !slices.Equal(named, want) {
+		t.Fatalf("dedup checks named base branches %q, want %q", named, want)
 	}
 }

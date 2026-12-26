@@ -568,6 +568,9 @@ func (s *Server) processJob(job prGateJob) {
 		var dedupReport DedupReport
 		if cached.DedupValid && cached.SiblingFingerprint == siblingFP {
 			dedupReport = cached.Dedup
+			// The commits decide the verdict, but a pull request can move to
+			// another branch at the same base commit.
+			dedupReport.BaseRef = job.baseRef
 			dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, dedupReport)
 		} else if len(siblings) == 0 {
 			dedupReport = DedupReport{
