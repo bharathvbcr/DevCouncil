@@ -14,6 +14,9 @@ fn devmap_bin() -> &'static str {
 
 fn git(root: &Path, args: &[&str]) {
     let out = Command::new("git")
+        // Git for Windows checks files out with CRLF under its default
+        // autocrlf=true, which would make a clean lane differ from its donor.
+        .args(["-c", "core.autocrlf=false"])
         .args(args)
         .current_dir(root)
         .env("GIT_AUTHOR_NAME", "Test")

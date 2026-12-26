@@ -124,17 +124,18 @@ impl RepositoryRef {
     /// for store-free workspace roots (whose parent is `<root>/.devmap`, yielding
     /// `<root>/.devmap/sessions/live.jsonl`).
     ///
-    /// A stacked worktree answers from a base store that other worktrees share.
-    /// Its log goes beside its own lease, where the hooks and `session_log` look
-    /// for it, and the shared base is not written.
+    /// A stacked lane reads a base every lane of the repository shares, so its
+    /// telemetry goes beside its own lease, where the CLI and the hooks look for
+    /// it, and never into that base's directory.
     pub fn session_log_anchor(&self) -> PathBuf {
+        let Some(store) = &self.store else {
+            return devmap_extract::paths::workspace_path(&self.root);
+        };
         let own_store = devmap_extract::paths::store_path(&self.root);
         if !own_store.is_file() && devmap_extract::paths::stack_lease_path(&self.root).is_file() {
             return own_store;
         }
-        self.store
-            .clone()
-            .unwrap_or_else(|| devmap_extract::paths::workspace_path(&self.root))
+        store.clone()
     }
 
     pub fn to_json(&self) -> Value {
@@ -2216,35 +2217,16 @@ pub(crate) mod tests {
         let mut wal_name = delta_path.as_os_str().to_owned();
         wal_name.push("-wal");
         let wal_path = PathBuf::from(wal_name);
-        let base_dv = third.base_store().data_version().unwrap();
-        let delta_dv = third.delta_data_version().unwrap();
         std::fs::write(&wal_path, b"wal-change-1").unwrap();
         let fourth = cache.open_for_call(&lane).unwrap().expect("leased lane");
         assert!(
             !Arc::ptr_eq(&third, &fourth),
             "-wal sidecar change must invalidate cached lane"
         );
-        // A lane opened beside a `-wal` holds it open, and Windows deletes no
-        // file SQLite holds. So the lane cached for the removal is `third`,
-        // which was opened before there was one. Closing the other may take the
-        // `-wal` with it, hence the second write.
-        cache.evict(&lane);
-        drop(fourth);
-        std::fs::write(&wal_path, b"wal-change-2").unwrap();
-        let key = super::canonicalize_path(&lane);
-        let stamp = super::LaneFileStamp::capture(&key).unwrap();
-        let evicted = crate::lock_recover(&cache.lru).insert(
-            key,
-            Arc::clone(&third),
-            stamp,
-            base_dv,
-            delta_dv,
-        );
-        assert!(evicted.is_empty());
         std::fs::remove_file(&wal_path).unwrap();
         let fifth = cache.open_for_call(&lane).unwrap().expect("leased lane");
         assert!(
-            !Arc::ptr_eq(&third, &fifth),
+            !Arc::ptr_eq(&fourth, &fifth),
             "-wal removal must invalidate cached lane"
         );
 

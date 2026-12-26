@@ -401,10 +401,9 @@ untracked registry lists, or call through an unpinned server.",
         let Ok(attr) = self.resolve_path(TargetKind::RepositoryStore) else {
             return;
         };
-        if let Some(store) = &attr.store {
-            if let Err(error) = crate::session_log::record_attribution_capability(store) {
-                tracing::warn!("attribution capability marker skipped: {error}");
-            }
+        let anchor = attr.session_log_anchor();
+        if let Err(error) = crate::session_log::record_attribution_capability(&anchor) {
+            tracing::warn!("attribution capability marker skipped: {error}");
         }
     }
 
