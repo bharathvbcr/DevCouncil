@@ -9331,6 +9331,30 @@ mod tests {
         assert_eq!(drain_pause(1, 0), Duration::from_secs(1));
     }
 
+    /// The drain loop reads its own write counter on every platform CI runs.
+    ///
+    /// Without a reading it waits as long as the last drain took. Windows had
+    /// none: with 128 daemons on one runner a drain that waited a minute for
+    /// the processor held the next edit for another minute, and the capacity
+    /// run's third metadata wait passed its 90 s limit doing nothing.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_drain_loop_can_read_what_this_process_wrote() {
+        let (root, daemon) = daemon_with_one_indexed_source("own-meter");
+        let before = daemon
+            .written_bytes()
+            .expect("without a counter the loop paces by elapsed time");
+        const BYTES: usize = 1024 * 1024;
+        fs::write(root.join("written.bin"), vec![0x5a; BYTES]).unwrap();
+        let after = daemon.written_bytes().unwrap();
+        assert!(
+            after - before >= BYTES as u64,
+            "{BYTES} bytes were written and the counter moved by {}",
+            after - before
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// A drain that wrote waits out its write budget before the next one may
     /// start, however soon the next edit arrives.
     ///
