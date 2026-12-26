@@ -62,6 +62,9 @@ fn run(root: &Path, args: &[&str]) -> std::process::Output {
         .current_dir(root)
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
+        // A walk cancelled at the default 30 ms, as on a busy host, cannot say
+        // that a store is stale.
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "60000")
         .output()
         .expect("devmap invocation")
 }

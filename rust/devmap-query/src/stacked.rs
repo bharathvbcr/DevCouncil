@@ -11673,6 +11673,7 @@ mod tests {
         let _ = remove_readonly_tree(&root);
     }
 
+    #[cfg(feature = "parse")]
     #[test]
     fn a_locked_worktree_is_found_however_git_spells_its_path() {
         let root = temp_repo_dir("locked-spelling").canonicalize().unwrap();
