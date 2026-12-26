@@ -116,20 +116,13 @@ impl Resolver {
                 .iter()
                 .filter(|(file, _)| self.rust_crate_key(file) != key)
                 .any(|(file, scope)| {
-                    scope
-                        .glob_specifiers()
-                        // These name this crate, never another.
-                        .filter(|specifier| {
-                            !matches!(
-                                specifier.split("::").next(),
-                                Some("crate" | "self" | "super" | "std" | "core" | "alloc")
-                            )
-                        })
-                        .any(|specifier| {
-                            self.resolve_import_path(file, "rust", specifier)
-                                .map(ResolvedImportTarget::into_path)
-                                .is_some_and(|target| self.rust_crate_key(&target) == key)
-                        })
+                    // Whatever root it starts at: a `#[path]` module puts another
+                    // crate's file below `crate` and `super`.
+                    scope.glob_specifiers().any(|specifier| {
+                        self.resolve_import_path(file, "rust", specifier)
+                            .map(ResolvedImportTarget::into_path)
+                            .is_some_and(|target| self.rust_crate_key(&target) == key)
+                    })
                 })
     }
 

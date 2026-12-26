@@ -8,7 +8,7 @@ use super::*;
 use devmap_extract::extract_file;
 use snapshot::DeltaIndexOutcome;
 
-type Files = [(&'static str, &'static str)];
+type Files<'a> = [(&'a str, &'a str)];
 
 struct Edit {
     what: &'static str,
@@ -664,6 +664,46 @@ fn a_file_of_a_macro_use_crate_that_stops_parsing() {
             full("mended", "dep/src/part.rs", part),
         ],
     );
+}
+
+/// A path that starts at this crate leads into another where a `#[path]` module
+/// is that crate's file, so the glob asks the other crate too. A root the index
+/// does not follow there may bring anything, whatever state the crate is in.
+#[test]
+fn a_file_of_a_crate_globbed_by_a_local_path_that_stops_parsing() {
+    let part = "pub fn part() -> i32 {\n    1\n}\n";
+    let broken = "pub fn part() -> i32 {\n    let x = (1 + ;\n    1\n}\n";
+    let module = "#[path = \"../../dep/src/api.rs\"]\nmod common;\n";
+    let user = "macro_rules! noop { () => {}; }\npub fn g() {}\npub fn f() {\n    noop!();\n    shared();\n    g();\n}\n";
+    let root = format!("{module}use crate::common::*;\n{user}");
+    let own = format!("{module}use self::common::*;\n{user}");
+    let parent = format!("{module}mod user;\n");
+    let child = format!("use super::common::*;\n{user}");
+    let core = format!("extern crate dep as core;\nuse core::api::*;\n{user}");
+    type Kind = fn(&'static str, &'static str, &'static str) -> Edit;
+    let cases: [(&str, &str, &str, Kind); 4] = [
+        ("crate", &root, "", full),
+        ("super", &parent, &child, full),
+        ("self", &own, "", delta),
+        ("core", &core, "", delta),
+    ];
+    for (glob, lib, child, kind) in cases {
+        eprintln!("globbed through `{glob}`");
+        edits_equal_a_cold_index_of(
+            &crates(&[("app", &["dep"]), ("dep", &[])]),
+            &[
+                ("app/src/lib.rs", lib),
+                ("app/src/user.rs", child),
+                ("dep/src/lib.rs", "pub mod api;\nmod part;\n"),
+                ("dep/src/api.rs", "pub fn shared() {}\n"),
+                ("dep/src/part.rs", part),
+            ],
+            &[
+                kind("the crate breaks", "dep/src/part.rs", broken),
+                kind("the crate is mended", "dep/src/part.rs", part),
+            ],
+        );
+    }
 }
 
 /// A stray character at every place of every file: whatever the update accepts,
