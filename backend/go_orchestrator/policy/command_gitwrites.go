@@ -220,7 +220,7 @@ func protectedSpelling(word string) bool {
 	if word == "" || hasExpansion(word) {
 		return false
 	}
-	if classifyReadOperand("", word) != ReadAllowed {
+	if classifyReadOperand("", word, nil) != ReadAllowed {
 		return true
 	}
 	cleaned := strings.TrimPrefix(normalizeSlashes(word), "./")

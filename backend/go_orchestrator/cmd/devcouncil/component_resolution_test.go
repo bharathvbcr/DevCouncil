@@ -70,6 +70,9 @@ func TestOpenStoreRefusesRepositoryLocalDcstore(t *testing.T) {
 	if !strings.Contains(stderr.String(), "inside the repository") {
 		t.Fatalf("the refusal was silent: stderr = %q", stderr.String())
 	}
+	if !strings.Contains(stderr.String(), "first on PATH") {
+		t.Fatalf("an install alone does not help here: stderr = %q", stderr.String())
+	}
 }
 
 // Without a dcstore anywhere the client is nil rather than the bare name,

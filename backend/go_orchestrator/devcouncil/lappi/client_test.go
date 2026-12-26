@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -330,6 +332,49 @@ func TestACloseWithoutANewlineIsClosedWithoutReply(t *testing.T) {
 	res := askWith(t, agent.path, 2*time.Second)
 	if res.Reading != Unavailable || res.Kind != UnavailableClosedWithoutReply {
 		t.Fatalf("got %s/%q", res.Reading, res.Kind)
+	}
+}
+
+// sleepingConn is a connection whose peer hung up while a read was waiting, and
+// that does not wake it: reads up to deaf wait for their deadline, the next one
+// says that the peer is gone.
+type sleepingConn struct {
+	net.Conn
+	deaf, reads int
+	until       time.Time
+}
+
+func (c *sleepingConn) SetReadDeadline(at time.Time) error {
+	c.until = at
+	return nil
+}
+
+func (c *sleepingConn) Read([]byte) (int, error) {
+	c.reads++
+	if c.reads > c.deaf {
+		return 0, io.EOF
+	}
+	time.Sleep(time.Until(c.until))
+	return 0, os.ErrDeadlineExceeded
+}
+
+func TestAReadThatIsNotWokenIsMadeAgain(t *testing.T) {
+	const every = 10 * time.Millisecond
+	start := time.Now()
+	hungUp := &sleepingConn{deaf: 1}
+	if _, err := (&askingReader{conn: hungUp, deadline: start.Add(time.Minute), every: every}).Read(nil); err != io.EOF || hungUp.reads != 2 {
+		t.Errorf("a peer that hung up: %v after %d reads", err, hungUp.reads)
+	}
+	if took := time.Since(start); took > 30*time.Second {
+		t.Errorf("a peer that hung up was noticed after %v", took)
+	}
+
+	// A peer that says nothing is still waited for, and no longer than allowed.
+	start = time.Now()
+	silent := &sleepingConn{deaf: 1 << 30}
+	_, err := (&askingReader{conn: silent, deadline: start.Add(5 * every), every: every}).Read(nil)
+	if took := time.Since(start); !errors.Is(err, os.ErrDeadlineExceeded) || took < 5*every || silent.reads < 2 {
+		t.Errorf("a silent peer: %v after %v and %d reads", err, took, silent.reads)
 	}
 }
 

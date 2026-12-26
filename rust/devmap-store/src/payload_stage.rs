@@ -31,6 +31,9 @@ use crate::ask_fts::{extract_symbol_body_tokens, tokenize_for_fts, MAX_ASK_FTS_D
 use crate::db::{payload_digest, refusal, serialize_route_middleware};
 use crate::payload_codec::{compress_document, entry_wiring_json, inflate_json_frame};
 
+/// Name prefix of the staging database; the owning process id follows it.
+pub(crate) const STAGE_DB_PREFIX: &str = ".devmap-stage-";
+
 static STAGE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// One staged file's precomputed rows ready for a single transaction append
@@ -355,7 +358,7 @@ impl PayloadStagingDb {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path = dir.join(format!(".devmap-stage-{pid}-{nonce}-{nanos}.sqlite"));
+        let path = dir.join(format!("{STAGE_DB_PREFIX}{pid}-{nonce}-{nanos}.sqlite"));
         let conn = Connection::open(&path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = OFF;

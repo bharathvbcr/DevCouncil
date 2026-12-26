@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -106,5 +107,30 @@ func TestParseMergeTreeConflictPaths(t *testing.T) {
 	want := []string{"a/c.go", "b.txt"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ParseMergeTreeConflictPaths = %v, want %v", got, want)
+	}
+}
+
+// Whether two changes conflict is not for a git the checkout carries to say.
+func TestMergeTreeCheckRunsNoGitOfTheCheckout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the planted git is a shell script")
+	}
+	repo := t.TempDir()
+	runGitForTest(t, repo, "init", "-q")
+	runGitForTest(t, repo, "commit", "-q", "--allow-empty", "-m", "one")
+	head := runGitForTest(t, repo, "rev-parse", "HEAD")
+	bin := filepath.Join(repo, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G306 -- an executable stand-in; the execute bit is the point.
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\necho tree\necho made-up.txt\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, env := range [][]string{nil, os.Environ()} {
+		if conflict, paths, err := MergeTreeCheck(t.Context(), repo, env, head, head, head); err != nil || conflict {
+			t.Errorf("conflict %v in %v (%v), want none", conflict, paths, err)
+		}
 	}
 }

@@ -654,17 +654,8 @@ impl Store {
             "UPDATE file_payloads SET extraction_json = ?2, entry_wiring_json = ?3
               WHERE payload_id = ?1",
         )?;
-        // A scanned client call site's URL is a literal too, kept in its own
-        // table. The empty URL is the unreadable-shape marker row.
-        let mut withhold_site_urls = if Self::relation_is_table(tx, "payload_route_sites")? {
-            Some(tx.prepare(
-                "UPDATE payload_route_sites SET url = ?2
-                  WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
-                    AND url <> '' AND url <> ?2",
-            )?)
-        } else {
-            None
-        };
+        // What a scanned client call site quotes is kept in its own table.
+        let has_route_sites = Self::relation_is_table(tx, "payload_route_sites")?;
         let has_ask_body_fts = Self::has_ask_body_fts(tx)?;
         let mut drop_body_fts = if has_ask_body_fts {
             Some(tx.prepare("DELETE FROM ask_body_fts WHERE rowid >= ?1 AND rowid < ?2")?)
@@ -697,8 +688,8 @@ impl Store {
                 )?;
                 retire_literal_values(tx, &withheld)?;
             }
-            if let Some(ref mut stmt) = withhold_site_urls {
-                stmt.execute(params![id, WITHHELD_LITERAL_VALUE])?;
+            if has_route_sites {
+                crate::route_site_rows::withhold(tx, Some(id))?;
             }
             let rows = payloads
                 .query_map(params![id], |row| {

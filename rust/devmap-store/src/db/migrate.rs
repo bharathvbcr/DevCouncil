@@ -663,9 +663,7 @@ impl Store {
     /// unconditionally so body tokens from credential files are never read from
     /// disk or stored in `ask_body_fts`.
     pub(super) fn backfill_ask_body_fts(conn: &Connection) -> Result<()> {
-        use crate::ask_fts::{
-            extract_symbol_body_tokens, tokenize_for_fts, MAX_ASK_FTS_BODY_TOKENS,
-        };
+        use crate::ask_fts::extract_symbol_body_tokens;
 
         conn.execute("DELETE FROM ask_body_fts", [])?;
 
@@ -797,11 +795,7 @@ impl Store {
                             combined.push_str(val);
                         }
                     }
-                    if combined.is_empty() {
-                        String::new()
-                    } else {
-                        tokenize_for_fts(&combined, Some(MAX_ASK_FTS_BODY_TOKENS))
-                    }
+                    extract_symbol_body_tokens(&combined, 0, combined.len())
                 } else {
                     String::new()
                 };
@@ -1479,6 +1473,7 @@ impl Store {
             // reclaiming" to `vacuum_if_needed`. Nothing is referenced by
             // them, so give the pages back before the file is first used.
             Self::release_free_pages(tx, 0)?;
+            Self::stamp_new(tx)?;
             Self::stamp_reader_compat(tx)?;
             Self::heal_seed_rebind_table(tx)?;
             Self::heal_additive_metadata_tables(tx)?;

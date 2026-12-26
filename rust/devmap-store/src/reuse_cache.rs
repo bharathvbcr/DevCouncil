@@ -1629,7 +1629,10 @@ pub fn lsp_reuse_dir(repo: &Path) -> PathBuf {
 }
 
 fn lsp_reuse_dir_name() -> String {
-    format!("lsp-reuse-{RESOLUTION_REUSE_EPOCH}-zst1")
+    format!(
+        "lsp-reuse-{RESOLUTION_REUSE_EPOCH}-ext{}-zst1",
+        devmap_extract::cache::EXTRACTION_SCHEMA_VERSION
+    )
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -3203,6 +3206,38 @@ mod tests {
             e.resolution.as_deref(),
             Some(Resolution::LanguageServer { .. })
         )));
+
+        // Answers an older extraction left behind are never read, even when the
+        // store has become current without a language server since.
+        let state_dir = devmap_extract::paths::state_dir(&repo);
+        let current = lsp_reuse_dir(&repo);
+        for older in [
+            "lsp-reuse-47-zst1".to_string(),
+            format!("lsp-reuse-{RESOLUTION_REUSE_EPOCH}-zst1"),
+            format!("lsp-reuse-{RESOLUTION_REUSE_EPOCH}-ext156-zst1"),
+        ] {
+            let older = state_dir.join(older);
+            std::fs::rename(&current, &older).unwrap();
+            let left = load_resolution_reuse_with_path(
+                &repo,
+                &store,
+                &resolver,
+                &exts,
+                Some(&state),
+                false,
+                true,
+                Some(bin_dir.as_os_str()),
+                false,
+                &limits,
+            )
+            .unwrap();
+            assert!(left.lsp_files.is_empty(), "{}", older.display());
+            assert!(
+                !left.files.contains_key("src/caller.py"),
+                "the language server must see this file again"
+            );
+            std::fs::rename(&older, &current).unwrap();
+        }
 
         // Modifying the server binary invalidates the cached LSP blob and
         // forces syntax + LSP re-resolution for src/caller.py.

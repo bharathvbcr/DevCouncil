@@ -41,6 +41,10 @@ fn temp_repo(tag: &str) -> PathBuf {
     root
 }
 
+/// A walk that has to end with a verdict gets this long: on a busy machine the
+/// default of 30 ms can pass before a walk over one file does.
+const UNHURRIED: (&str, &str) = ("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "120000");
+
 fn run_json(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
     let mut cmd = Command::new(devmap());
     cmd.current_dir(root)
@@ -67,7 +71,7 @@ fn cli_lazy_walk_verifies_clean_and_stale_trees_and_honours_opt_out_and_budget()
     let root = temp_repo("walk");
 
     // 1. Clean tree: default CLI query verifies freshness inline without a prior `status`.
-    let clean = run_json(&root, &["search", "alpha"], &[]);
+    let clean = run_json(&root, &["search", "alpha"], &[UNHURRIED]);
     assert_eq!(
         clean["source_freshness"]["fresh"],
         Value::Bool(true),
@@ -97,7 +101,7 @@ fn cli_lazy_walk_verifies_clean_and_stale_trees_and_honours_opt_out_and_budget()
     let env_enabled = run_json(
         &root,
         &["search", "alpha"],
-        &[("DEVMAP_NO_CLI_FRESHNESS", "0")],
+        &[("DEVMAP_NO_CLI_FRESHNESS", "0"), UNHURRIED],
     );
     assert_eq!(
         env_enabled["source_freshness"]["fresh"],
@@ -127,7 +131,7 @@ fn cli_lazy_walk_verifies_clean_and_stale_trees_and_honours_opt_out_and_budget()
     // 5. Edited tree without rebuilding or running `status`: default CLI query
     //    catches the edit and reports `fresh=false`.
     std::fs::write(root.join("src/mod_a.py"), "def alpha():\n    return 2\n").unwrap();
-    let stale = run_json(&root, &["explore", "alpha"], &[]);
+    let stale = run_json(&root, &["explore", "alpha"], &[UNHURRIED]);
     assert_eq!(
         stale["definitions"]["source_freshness"]["fresh"],
         Value::Bool(false),

@@ -32,6 +32,7 @@ package verify
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -148,10 +149,13 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 	}
 
 	if in.Rigor == nil {
-		out := rigorSkipped(
-			"no dcverify binary configured; install it with `devcouncil install --only=dcverify` "+
-				"or point "+dcverify.BinaryEnv+" at a build",
-			coverageReason)
+		reason := "no dcverify binary configured; install it with `devcouncil install --only=dcverify` " +
+			"or point " + dcverify.BinaryEnv + " at a build"
+		if _, err := proc.ResolveComponent("dcverify", in.Root, proc.Override{}); errors.Is(err, proc.ErrRepositoryLocal) {
+			reason = "dcverify was found and not run: " + err.Error() + "; put one from outside the repository first on PATH, " +
+				"or point " + dcverify.BinaryEnv + " at a build"
+		}
+		out := rigorSkipped(reason, coverageReason)
 		out.unavailable = true
 		return out
 	}

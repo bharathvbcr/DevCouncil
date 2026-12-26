@@ -257,6 +257,98 @@ fn warm_daemon_reuses_workspace_state_and_incremental_analysis() {
     );
 }
 
+/// An edit can change what another file reaches and nothing in the edited file
+/// itself. The warm analysis has to say what a cold one says of the new edges.
+#[test]
+fn a_warm_analysis_follows_the_files_that_were_resolved_again() {
+    let write = |fixture: &Fixture, returned: &str| {
+        for (name, source) in [
+            (
+                "models.ts",
+                "export class Alpha {\n  run() { return 1; }\n}\n".to_string(),
+            ),
+            (
+                "factory.ts",
+                format!("import {{ Alpha }} from './models';\nexport function make(): {returned} {{\n  return new Alpha();\n}}\n"),
+            ),
+            (
+                "caller.ts",
+                "import { make } from './factory';\nexport function go() {\n  const x = make();\n  return x.run();\n}\n".to_string(),
+            ),
+        ] {
+            fs::write(fixture.root.join(name), source).unwrap();
+        }
+    };
+    let full = || devmap_serve::DaemonBuildRequest { full: true };
+    // The rows come in no order, and a warm build writes them in another one.
+    let said = |store: &Store| {
+        let analysis = serde_json::to_value(store.latest_analysis().unwrap()).unwrap();
+        let dead = analysis["dead_symbols"].as_array().unwrap();
+        let mut said = [
+            store.latest_edges_for_test().unwrap(),
+            dead.iter().map(|symbol| symbol.to_string()).collect(),
+            vec![analysis["resolution_rate"].to_string()],
+        ];
+        said.iter_mut()
+            .for_each(|rows: &mut Vec<String>| rows.sort());
+        said
+    };
+    // Every row counts as often as it is there.
+    let only_in = |rows: &[String], others: &[String]| {
+        let mut others = others.to_vec();
+        let mut only = rows.to_vec();
+        only.retain(|row| match others.iter().position(|other| other == row) {
+            Some(at) => {
+                others.swap_remove(at);
+                false
+            }
+            None => true,
+        });
+        only
+    };
+    let mut wrong = Vec::new();
+    for (before, after) in [("Alpha | string", "Alpha"), ("Alpha", "Alpha | string")] {
+        for drained in [false, true] {
+            let warm = Fixture::new("warm-reach");
+            write(&warm, before);
+            let daemon = warm.daemon();
+            daemon.run_incremental_build(full()).unwrap();
+            let first = said(&warm.store());
+
+            write(&warm, after);
+            if drained {
+                warm.enqueue("factory.ts");
+                assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+            } else {
+                daemon
+                    .run_incremental_build(devmap_serve::DaemonBuildRequest { full: false })
+                    .unwrap();
+            }
+            assert!(daemon.warm_cache().stats().hits >= 1, "premise: warm");
+
+            let cold = Fixture::new("cold-reach");
+            write(&cold, after);
+            cold.daemon().run_incremental_build(full()).unwrap();
+            let (warm, cold) = (said(&warm.store()), said(&cold.store()));
+            assert_ne!(first[0], cold[0], "premise: the edges differ");
+            assert_ne!(first[1], cold[1], "premise: the dead symbols differ");
+            for (what, (warm, cold)) in ["edges", "dead symbols", "resolution rate"]
+                .into_iter()
+                .zip(warm.iter().zip(&cold))
+            {
+                if warm != cold {
+                    wrong.push(format!(
+                        "{what}, {before} to {after}, drained: {drained}: only warm {:?}, only cold {:?}",
+                        only_in(warm, cold),
+                        only_in(cold, warm)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "stale after: {wrong:#?}");
+}
+
 #[test]
 fn warm_daemon_enforces_memory_cap_and_idle_eviction() {
     // 1. Tight memory cap (1 byte) refuses retention and counts eviction.

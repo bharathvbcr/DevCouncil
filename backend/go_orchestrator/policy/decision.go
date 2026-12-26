@@ -185,7 +185,8 @@ const (
 	// (see Matcher) failed to answer. Their own rules, not the rung that
 	// asked: an engine outage recorded as path.secret would say something
 	// false about the path. Hard, because nothing was judged, so there is
-	// nothing a grant could be scoped to.
+	// nothing a grant could be scoped to. A command whose judging was not
+	// finished in the time it may take (see LineTime) is refused by the second.
 	RulePathEngineUnavailable    RuleID = "path.engine_unavailable"
 	RuleCommandEngineUnavailable RuleID = "command.engine_unavailable"
 

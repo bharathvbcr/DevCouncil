@@ -11,7 +11,6 @@ import (
 	"go/token"
 	"hash"
 	"io"
-	"os/exec"
 	"sort"
 	"strings"
 
@@ -606,11 +605,11 @@ func streamHardenedGit(ctx context.Context, repoDir string, env []string, stdin 
 		"-c", "submodule.recurse=false",
 		"-c", "core.quotePath=false",
 	}, args...)
-	cmd := exec.CommandContext(ctx, "git", hardened...)
-	proc.ConfigureGroup(cmd)
+	cmd, err := proc.CommandOutside(ctx, "git", repoDir, env, hardened...)
+	if err != nil {
+		return fmt.Errorf("git %s failed: %w", args[0], err)
+	}
 	cmd.WaitDelay = subprocessWaitDelay
-	cmd.Dir = repoDir
-	cmd.Env = env
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	err, timedOut := proc.RunBounded(ctx, cmd.Run)

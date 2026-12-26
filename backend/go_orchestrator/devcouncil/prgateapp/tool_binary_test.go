@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 func writeExecutable(t *testing.T, path, body string) string {
@@ -30,10 +31,11 @@ func TestResolveBinaryOutside(t *testing.T) {
 		t.Fatal(err)
 	}
 	repo := filepath.Join(root, "repo")
-	inside := writeExecutable(t, filepath.Join(repo, "bin", "devmap"), "#!/bin/sh\n")
-	writeExecutable(t, filepath.Join(repo, "devmap"), "#!/bin/sh\n")
-	writeExecutable(t, filepath.Join(repo, "bin", "only-in-repo"), "#!/bin/sh\n")
-	outside := writeExecutable(t, filepath.Join(root, "tools", "devmap"), "#!/bin/sh\n")
+	program := testsupport.ExecutableName("devmap")
+	inside := writeExecutable(t, filepath.Join(repo, "bin", program), "#!/bin/sh\n")
+	writeExecutable(t, filepath.Join(repo, program), "#!/bin/sh\n")
+	writeExecutable(t, filepath.Join(repo, "bin", testsupport.ExecutableName("only-in-repo")), "#!/bin/sh\n")
+	outside := writeExecutable(t, filepath.Join(root, "tools", program), "#!/bin/sh\n")
 	link := func(name, target string) string {
 		p := filepath.Join(root, name)
 		if err := os.Symlink(target, p); err != nil {

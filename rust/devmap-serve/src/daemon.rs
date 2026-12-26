@@ -586,6 +586,30 @@ fn refusal_lies_in_excluded_dir(root: &Path, policy: &PathPolicy, rel_path: &str
                 .is_ok_and(|metadata| metadata.is_dir()))
 }
 
+/// The files an analysis has to look at after an edit: the edited ones, and
+/// every one that was resolved again. An edit can move an edge in a file it did
+/// not touch, by changing what a function there returns.
+fn with_resolved_files(
+    mut edited: std::collections::BTreeSet<String>,
+    produced: &std::collections::BTreeMap<String, devmap_resolve::resolver::ReusedFileResolution>,
+) -> std::collections::BTreeSet<String> {
+    edited.extend(produced.keys().cloned());
+    edited
+}
+
+/// Reclaim free pages, and take out what an earlier extractor stored once the
+/// files that were exported from it are written again.
+fn vacuum(store: &Store, root: &Path) -> anyhow::Result<devmap_store::VacuumOutcome> {
+    Ok(store.vacuum_if_needed_after(&mut || {
+        let unrenewed = devmap_query::renew_exports(store, root)
+            .map_err(|error| format!("an exported file could not be written again: {error:#}"))?;
+        if let Some(note) = unrenewed.note() {
+            warn!("{note}");
+        }
+        Ok(())
+    })?)
+}
+
 impl Daemon {
     pub fn new(store: Store, root: std::path::PathBuf) -> Self {
         let ipc_path = default_ipc_path_for(&root);
@@ -1094,6 +1118,9 @@ impl Daemon {
                          the repository root, so it is absent from the graph and is NOT queued"
                     );
                 }
+                DiscoverySkipReason::LinksToSecret => {
+                    warn!("connect-time sweep refused {path:?} ({reason}); it is NOT queued");
+                }
                 DiscoverySkipReason::Oversized { .. } => {
                     // Never queued as *retryable* work: no retry shrinks a
                     // file. K1(c) found the 30 MB vendored `parser.c` queued
@@ -1278,8 +1305,10 @@ impl Daemon {
             // replaced, or a real directory it replaced — are deleted, by the
             // same rule the Refused and over-limit arms apply. Naming the path
             // affected with no extraction and no deletion is what the store
-            // refuses as a silent drop.
-            devmap_extract::CandidateKind::LinkedDirectory => {
+            // refuses as a silent drop. The same holds for any other name a full
+            // build has no rows under.
+            devmap_extract::CandidateKind::LinkedDirectory
+            | devmap_extract::CandidateKind::NotUnderThisName => {
                 let under = format!("{relative}/");
                 for extraction in previous {
                     if extraction.file_path.starts_with(&under) {
@@ -1374,7 +1403,53 @@ impl Daemon {
             } else {
                 format!("{directory_prefix}/")
             };
-            let (sources, discovery) = collect_sources_with_report(&canonical)?;
+            // Discovery reports paths relative to the changed directory;
+            // stored rows are relative to the daemon root. Map through the same
+            // prefix the sources below use, or the deletion guard misses them.
+            let at_root = |path: &str| format!("{prefix}{path}");
+            // The walk took the changed directory for the root, so for a link it
+            // knew neither where the repository ends nor the names in full. Each
+            // file, and each link it refused, is judged again as a build does.
+            let (walked, mut discovery) = collect_sources_with_report(&canonical)?;
+            let mut sources = Vec::with_capacity(walked.len());
+            let (again, mut skipped): (Vec<_>, Vec<_>) = discovery
+                .skipped_paths
+                .into_iter()
+                .partition(|(_, reason)| reason.is_containment_refusal());
+            let read = walked
+                .into_iter()
+                .map(|(path, source)| (path, Some(source)));
+            for (path, source) in read.chain(again.into_iter().map(|(path, _)| (path, None))) {
+                match devmap_extract::candidate_kind(root, &root.join(at_root(&path))) {
+                    devmap_extract::CandidateKind::Refused(reason) => skipped.push((path, reason)),
+                    devmap_extract::CandidateKind::File { bytes } if bytes > MAX_SOURCE_BYTES => {
+                        let limit = MAX_SOURCE_BYTES;
+                        skipped.push((path, DiscoverySkipReason::Oversized { bytes, limit }));
+                    }
+                    devmap_extract::CandidateKind::File { .. } => {
+                        let source = source.map_or_else(
+                            || devmap_extract::read_listed_source(root, &at_root(&path)),
+                            Ok,
+                        );
+                        match source {
+                            Ok(source) => sources.push((path, source)),
+                            Err(error) => {
+                                let reason = error.to_string();
+                                skipped.push((path, DiscoverySkipReason::Unreadable { reason }));
+                            }
+                        }
+                    }
+                    devmap_extract::CandidateKind::Undecidable(reason) => {
+                        skipped.push((path, DiscoverySkipReason::Unreadable { reason }));
+                    }
+                    devmap_extract::CandidateKind::Directory
+                    | devmap_extract::CandidateKind::LinkedDirectory
+                    | devmap_extract::CandidateKind::NotUnderThisName
+                    | devmap_extract::CandidateKind::Other
+                    | devmap_extract::CandidateKind::Absent => {}
+                }
+            }
+            discovery.skipped_paths = skipped;
             // Discovery refusals inside a changed directory degrade to
             // skipping that one path. Bailing the whole batch made a single
             // poison file permanently block its directory — the watcher then
@@ -1394,16 +1469,6 @@ impl Daemon {
             for (path, reason) in discovery.refusals() {
                 warn!("refused source {path:?} in changed directory {canonical:?}: {reason:?}");
             }
-            // Discovery reports paths relative to the changed directory;
-            // stored rows are relative to the daemon root. Map through the same
-            // prefix the sources below use, or the deletion guard misses them.
-            let at_root = |path: &String| {
-                if prefix.is_empty() {
-                    path.clone()
-                } else {
-                    format!("{prefix}{path}")
-                }
-            };
             delta.refused.extend(
                 discovery
                     .refusals()
@@ -1503,6 +1568,10 @@ impl Daemon {
         };
         if !canonical.starts_with(root) {
             anyhow::bail!("watched file resolves outside daemon root: {canonical:?}");
+        }
+        // Redirected since it was classified above. The next attempt sees that.
+        if devmap_extract::hides_a_secret_file(root, &canonical, std::path::Path::new(&relative)) {
+            anyhow::bail!("changed source {relative:?} became a link to a secret file");
         }
         // Same rule as the existence check above: `is_file()` is another stat,
         // and swallowing its failure into `false` turns "I could not look" into
@@ -2264,9 +2333,9 @@ impl Daemon {
             if needs_live_lsp {
                 let mut sources = std::collections::BTreeMap::new();
                 for extraction in &extractions {
-                    let abs = self.root.join(&extraction.file_path);
-                    if let Ok(source) = devmap_extract::read_source(&abs) {
-                        sources.insert(extraction.file_path.clone(), source);
+                    let path = &extraction.file_path;
+                    if let Ok(source) = devmap_extract::read_listed_source(&self.root, path) {
+                        sources.insert(path.clone(), source);
                     }
                 }
                 let lsp_outcome = enrich_with_language_servers_with_reuse(
@@ -2293,6 +2362,7 @@ impl Daemon {
             drop(reused_lsp_files);
         }
 
+        let analyzed = with_resolved_files(scope_affected, &produced);
         let (mut analysis, architecture, precomputed_intel, symbol_sizes) =
             if let Some(prev) = warm_entry.take() {
                 let inc =
@@ -2304,7 +2374,7 @@ impl Daemon {
                         new_resolution: &resolution,
                         discovery,
                         packages: Some(&package_manifests),
-                        affected_files: &scope_affected,
+                        affected_files: &analyzed,
                         deleted_files: &scope_deleted,
                         full: full_resolve_scope,
                         manifest_changed,
@@ -2323,7 +2393,7 @@ impl Daemon {
                         &prev.resolution,
                         &resolution,
                         &inc.summary,
-                        &scope_affected,
+                        &analyzed,
                         &scope_deleted,
                         inc.communities_changed || full_resolve_scope || manifest_changed,
                     );
@@ -2332,12 +2402,7 @@ impl Daemon {
                 let symbol_sizes = if full_resolve_scope {
                     build_symbol_sizes(&extractions)
                 } else {
-                    update_symbol_sizes(
-                        &prev.symbol_sizes,
-                        &extractions,
-                        &scope_affected,
-                        &scope_deleted,
-                    )
+                    update_symbol_sizes(&prev.symbol_sizes, &extractions, &analyzed, &scope_deleted)
                 };
                 let precomputed_intel = if full_resolve_scope {
                     devmap_analyze::compute_precomputed_intel(
@@ -2353,7 +2418,7 @@ impl Daemon {
                         &prev.symbol_sizes,
                         &symbol_sizes,
                         &live_files,
-                        &scope_affected,
+                        &analyzed,
                         &scope_deleted,
                     )
                 };
@@ -2733,7 +2798,9 @@ impl Daemon {
             let mut fresh = Vec::with_capacity(affected_set.len());
             for rel in &affected_set {
                 let abs = root.join(rel);
-                let source = read_stable_source(&abs, rel)?;
+                let source = read_stable_source_with(&abs, rel, || {
+                    devmap_extract::read_listed_source(&root, rel)
+                })?;
                 fresh.push(extract_file(rel, &source));
             }
             let mut merged: Vec<devmap_extract::Extraction> = previous_extractions
@@ -2860,6 +2927,7 @@ impl Daemon {
         let resolve_seconds = resolve_started.elapsed().as_secs_f64();
 
         let analyze_started = std::time::Instant::now();
+        let analyzed = with_resolved_files(affected_set.clone(), &produced);
         let (mut analysis, architecture, precomputed_intel, symbol_sizes, incremental_analysis) =
             if let Some(prev) = warm_entry.take() {
                 let inc =
@@ -2871,7 +2939,7 @@ impl Daemon {
                         new_resolution: &resolution,
                         discovery,
                         packages: Some(&package_manifests),
-                        affected_files: &affected_set,
+                        affected_files: &analyzed,
                         deleted_files: &deleted_set,
                         full: full_scope,
                         manifest_changed,
@@ -2890,7 +2958,7 @@ impl Daemon {
                         &prev.resolution,
                         &resolution,
                         &inc.summary,
-                        &affected_set,
+                        &analyzed,
                         &deleted_set,
                         inc.communities_changed || full_scope || manifest_changed,
                     );
@@ -2899,12 +2967,7 @@ impl Daemon {
                 let symbol_sizes = if full_scope {
                     build_symbol_sizes(&extractions)
                 } else {
-                    update_symbol_sizes(
-                        &prev.symbol_sizes,
-                        &extractions,
-                        &affected_set,
-                        &deleted_set,
-                    )
+                    update_symbol_sizes(&prev.symbol_sizes, &extractions, &analyzed, &deleted_set)
                 };
                 let precomputed_intel = if full_scope {
                     devmap_analyze::compute_precomputed_intel(
@@ -2920,7 +2983,7 @@ impl Daemon {
                         &prev.symbol_sizes,
                         &symbol_sizes,
                         &live_files,
-                        &affected_set,
+                        &analyzed,
                         &deleted_set,
                     )
                 };
@@ -3012,7 +3075,7 @@ impl Daemon {
         let prune_ext_seconds = prune_ext_started.elapsed().as_secs_f64();
 
         let vacuum_started = std::time::Instant::now();
-        let _ = self.store.vacuum_if_needed();
+        let _ = vacuum(&self.store, &self.root);
         let vacuum_seconds = vacuum_started.elapsed().as_secs_f64();
 
         if disabled_rung {
@@ -3444,6 +3507,7 @@ impl Daemon {
         }
 
         let maintenance_store = Arc::clone(&self.store);
+        let maintenance_root = self.root.clone();
         let _maintenance_task = AbortTaskOnDrop(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(300));
             // Skip the immediate t=0 tick so daemon startup does not emit a
@@ -3468,7 +3532,7 @@ impl Daemon {
                 // reclaim pages would be the wrong trade.
                 match maintenance_store.lock_writer(Duration::from_secs(5)) {
                     Ok(_writer) => {
-                        if let Err(err) = maintenance_store.vacuum_if_needed() {
+                        if let Err(err) = vacuum(&maintenance_store, &maintenance_root) {
                             warn!("vacuum_if_needed failed: {err}");
                         }
                     }
