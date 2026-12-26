@@ -11468,6 +11468,9 @@ pub fn entry() -> i32 {
                 .env("GIT_AUTHOR_EMAIL", "test@example.com")
                 .env("GIT_COMMITTER_NAME", "test")
                 .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                // Git for Windows checks a branch or a worktree out with CRLF
+                // under its default autocrlf=true, not the bytes indexed here.
+                .args(["-c", "core.autocrlf=false"])
                 .args(args)
                 .output()
                 .expect("spawn git");
@@ -11530,8 +11533,9 @@ pub fn entry() -> i32 {
         run_git(&repo, &["checkout", "main"]);
 
         // Worktree pair
-        let wt_a = root.join("wt-a");
-        let wt_b = root.join("wt-b");
+        let plain_root = dc_proc::plain_path(&root);
+        let wt_a = plain_root.join("wt-a");
+        let wt_b = plain_root.join("wt-b");
         run_git(
             &repo,
             &[

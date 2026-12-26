@@ -215,8 +215,14 @@ fn git(root: &Path, args: &[&str]) {
             "user.email=test@example.com",
             "-c",
             "commit.gpgsign=false",
+            // Git for Windows checks a clone or a worktree out with CRLF under
+            // its default autocrlf=true, so its files would not be the root's.
+            "-c",
+            "core.autocrlf=false",
         ])
-        .args(args)
+        // git cannot create directories under a `\\?\` verbatim path, which is
+        // what `canonicalize` gives on Windows.
+        .args(args.iter().map(|arg| arg.trim_start_matches(r"\\?\")))
         .current_dir(root)
         .output()
         .expect("run git");
