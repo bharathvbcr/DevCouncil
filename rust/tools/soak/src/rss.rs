@@ -417,10 +417,7 @@ mod tests {
         while !gone() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(
-            gone(),
-            "the killed command's child {pid} is still alive"
-        );
+        assert!(gone(), "the killed command's child {pid} is still alive");
         let _ = std::fs::remove_file(&pid_file);
         let _ = std::fs::remove_file(&log);
     }
