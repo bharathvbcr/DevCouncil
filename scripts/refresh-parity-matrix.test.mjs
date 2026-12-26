@@ -160,7 +160,7 @@ function refresh(currentData, { manifest = makeSampleManifest(), onKept } = {}) 
   return refreshParityMatrixData(currentData, {
     competitionManifest: { ...manifest, run_date: "2027-01-01" },
     competitionRunDirRel: RUN_DIR,
-    schemas: { devmapStoreCurrent: 47, devmapStoreMinReader: 30 },
+    schemas: { devmapStoreCurrent: 48, devmapStoreMinReader: 30 },
     mcpToolCount: 39,
     updatedDate: "2027-01-01",
     onKept,
@@ -232,13 +232,13 @@ test("an unverified cell stays unverified when a check of that tool failed", () 
 test("a DevMap figure of another run is replaced only when its store schema is outdated", () => {
   const cells = [
     measuredCell("devmap", "index_build_incremental_time", GATED_REF, "1.96 s cold (schema 45, 73 files)"),
-    measuredCell("devmap", "query_latency", GATED_REF, "56.8 ms (schema 47)"),
+    measuredCell("devmap", "query_latency", GATED_REF, "56.8 ms (schema 48)"),
     measuredCell("devmap", "store_size", GATED_REF, "18 MiB"),
   ];
   const after = refresh(matrixWith(cells));
   const build = cellOf(after, "devmap", "index_build_incremental_time");
   assert.equal(build.manifest_ref, RUN_REF);
-  assert.match(build.summary, /schema 47, 2,150 files/);
+  assert.match(build.summary, /schema 48, 2,150 files/);
   assert.deepEqual(cellOf(after, "devmap", "query_latency"), cells[1]);
   assert.deepEqual(cellOf(after, "devmap", "store_size"), cells[2]);
 });

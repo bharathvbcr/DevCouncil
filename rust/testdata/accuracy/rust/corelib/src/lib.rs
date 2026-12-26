@@ -2,6 +2,7 @@
 //! expected symbols and edges are listed in ../../expected.tsv.
 
 pub mod asyncs;
+pub mod probes3;
 pub mod dead_tier_probes;
 #[cfg(test)]
 mod dead_tier_probes_tests;

@@ -73,6 +73,66 @@ const TESTS_BUDGET: u32 = 60_000;
 /// compiled into it.
 const SEAM_WALK_DEPTH: usize = 8;
 
+/// Symbols of some files, with the nodes that name a file kept apart.
+#[derive(Default)]
+struct FileTable {
+    by_file: HashMap<String, Vec<GraphSymbol>>,
+    /// Node ids that name a file rather than a symbol in one.
+    ///
+    /// Retained so `resolve_symptom` still accepts a path — asking about a
+    /// whole file is a real question — without letting the file node reach
+    /// [`CodeGraph::symbols_in`].
+    nodes: BTreeSet<String>,
+}
+
+impl FileTable {
+    fn of(symbols: Vec<devmap_store::StoredSymbol>) -> Self {
+        let mut table = Self::default();
+        for symbol in symbols {
+            // The node-id shape decides, not the stored `kind`: `file_of` and
+            // the cone walk already agree that an id without `::` names a
+            // file, and a second rule here could disagree with them about the
+            // same node. One convention, checked in one way.
+            if file_of(&symbol.qualified_name).is_none() {
+                table.nodes.insert(symbol.qualified_name);
+                continue;
+            }
+            table
+                .by_file
+                .entry(symbol.path.clone())
+                .or_default()
+                .push(GraphSymbol {
+                    qualified_name: symbol.qualified_name,
+                    file_path: symbol.path,
+                    span_start: symbol.span_start,
+                    span_end: symbol.span_end,
+                    // The store keeps two generations, which is not enough to
+                    // compare a symbol's body signature across an arbitrary
+                    // commit in the window. Carried as `None` — "not asked" —
+                    // rather than invented.
+                    body_exact: None,
+                });
+        }
+        table
+    }
+}
+
+/// Where a graph's symbols come from.
+enum SymbolSource {
+    /// All of them, read when the graph was made.
+    Read(FileTable),
+    /// One generation of the store, a file at a time. Pinned to the generation
+    /// that was latest when the graph was made, so files read minutes apart
+    /// still describe one index.
+    Pinned {
+        generation: u32,
+        files: std::sync::Mutex<HashMap<String, std::sync::Arc<FileRead>>>,
+    },
+}
+
+/// One file of a pinned generation, or why it could not be read.
+type FileRead = Result<FileTable, String>;
+
 pub struct StoreGraph<'a> {
     store: &'a Store,
     /// Optional stacked-worktree delta overlay (`base.sqlite` + `delta.sqlite` + tombstones).
@@ -87,9 +147,11 @@ pub struct StoreGraph<'a> {
     /// worktree `HEAD`, so unsynced commits on the stacked branch surface as a
     /// `BlobMismatch` instead of matching stale base byte offsets.
     base_head_sha: Option<String>,
-    /// Symbols by file, read once. The alternative is a full table scan per
-    /// file in the cone, and the cone is chosen precisely because it spans
-    /// several files.
+    /// Symbols by file, as [`Self::file_symbols`] serves them: every file's at
+    /// once for a stacked lane, whose merged symbols come as one page, and each
+    /// file's the first time it is asked for otherwise. A change touches a few
+    /// files, and reading the whole generation to place it was a quarter of
+    /// `blast`.
     ///
     /// **File nodes are not in here.** The store holds one node per file whose
     /// span is the entire file and whose id is the bare path, and presenting
@@ -98,15 +160,9 @@ pub struct StoreGraph<'a> {
     /// as landing outside every symbol. A changed import, a changed top-level
     /// constant and a changed license header would all be silently credited to
     /// "the file", and the report would claim to have placed lines it had not
-    /// placed. They are kept in [`Self::file_nodes`] for resolution, where
+    /// placed. They are kept in [`FileTable::nodes`] for resolution, where
     /// naming a whole file is a legitimate thing to ask for.
-    by_file: HashMap<String, Vec<GraphSymbol>>,
-    /// Node ids that name a file rather than a symbol in one.
-    ///
-    /// Retained so `resolve_symptom` still accepts a path — asking about a
-    /// whole file is a real question — without letting the file node reach
-    /// [`CodeGraph::symbols_in`].
-    file_nodes: std::collections::BTreeSet<String>,
+    symbols: SymbolSource,
     /// Where blob ids come from. One reader for the graph's life, so the
     /// basis of every file costs one `cat-file` process between them, and an
     /// analysis run over this graph reads its blobs through the same one.
@@ -142,57 +198,40 @@ impl<'a> StoreGraph<'a> {
             .ok(),
             None => base_head_sha.clone(),
         };
-        let mut by_file: HashMap<String, Vec<GraphSymbol>> = HashMap::new();
-        let mut file_nodes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let symbols = match stacked {
-            Some(stacked) => stacked
-                .all_merged_symbols()?
-                .map(|page| page.rows)
-                .unwrap_or_default(),
-            None => store.all_symbols()?,
-        };
-        for symbol in symbols {
-            // The node-id shape decides, not the stored `kind`: `file_of` and
-            // the cone walk already agree that an id without `::` names a
-            // file, and a second rule here could disagree with them about the
-            // same node. One convention, checked in one way.
-            if file_of(&symbol.qualified_name).is_none() {
-                file_nodes.insert(symbol.qualified_name);
-                continue;
-            }
-            by_file
-                .entry(symbol.path.clone())
-                .or_default()
-                .push(GraphSymbol {
-                    qualified_name: symbol.qualified_name,
-                    file_path: symbol.path,
-                    span_start: symbol.span_start,
-                    span_end: symbol.span_end,
-                    // The store keeps two generations, which is not enough to
-                    // compare a symbol's body signature across an arbitrary
-                    // commit in the window. Carried as `None` — "not asked" —
-                    // rather than invented.
-                    body_exact: None,
-                });
-        }
-        if let Some(stacked) = stacked {
-            // Delta-overlay extractions store symbol entries without bare file
-            // nodes; retain the overlay file paths so whole-file symptom lookup
-            // still resolves against newly added or edited files.
-            for path in stacked.overlay().added_extractions.keys() {
-                if !stacked.overlay().is_file_tombstoned(Path::new(path)) {
-                    file_nodes.insert(path.clone());
+            Some(stacked) => {
+                let mut table = FileTable::of(
+                    stacked
+                        .all_merged_symbols()?
+                        .map(|page| page.rows)
+                        .unwrap_or_default(),
+                );
+                // Delta-overlay extractions store symbol entries without bare
+                // file nodes; retain the overlay file paths so whole-file
+                // symptom lookup still resolves against newly added or edited
+                // files.
+                for path in stacked.overlay().added_extractions.keys() {
+                    if !stacked.overlay().is_file_tombstoned(Path::new(path)) {
+                        table.nodes.insert(path.clone());
+                    }
                 }
+                SymbolSource::Read(table)
             }
-        }
+            None => match store.latest_generation_id()? {
+                Some(generation) => SymbolSource::Pinned {
+                    generation,
+                    files: std::sync::Mutex::new(HashMap::new()),
+                },
+                None => SymbolSource::Read(FileTable::default()),
+            },
+        };
         Ok(Self {
             store,
             stacked,
             repo: repo.to_path_buf(),
             head_sha,
             base_head_sha,
-            by_file,
-            file_nodes,
+            symbols,
             blobs: BlobReader::new(std::ffi::OsStr::new("git"), repo),
         })
     }
@@ -253,15 +292,66 @@ impl<'a> StoreGraph<'a> {
         &self.repo
     }
 
-    fn is_known_symbol(&self, target: &str) -> bool {
-        if self.file_nodes.contains(target) {
-            return true;
+    /// `file`'s part of a pinned generation, read once.
+    fn pinned_file(
+        &self,
+        generation: u32,
+        files: &std::sync::Mutex<HashMap<String, std::sync::Arc<FileRead>>>,
+        file: &str,
+    ) -> std::sync::Arc<FileRead> {
+        let mut files = files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(read) = files.get(file) {
+            return std::sync::Arc::clone(read);
         }
-        file_of(target).is_some_and(|file| {
-            self.by_file
-                .get(file)
-                .is_some_and(|symbols| symbols.iter().any(|s| s.qualified_name == target))
-        })
+        let read = match self.store.symbols_for_file_in_generation(generation, file) {
+            Ok(Some(symbols)) => Ok(FileTable::of(symbols)),
+            Ok(None) => Err(format!(
+                "index generation {generation}, the one this analysis started from, was pruned \
+                 before the symbols of {file} were read; ask again"
+            )),
+            Err(error) => Err(format!("the symbols of {file} could not be read: {error}")),
+        };
+        let read = std::sync::Arc::new(read);
+        files.insert(file.to_string(), std::sync::Arc::clone(&read));
+        read
+    }
+
+    /// The symbols declared in `file`, or why they could not be read.
+    fn file_symbols(&self, file: &str) -> Result<Vec<GraphSymbol>, String> {
+        let of = |table: &FileTable| table.by_file.get(file).cloned().unwrap_or_default();
+        match &self.symbols {
+            SymbolSource::Read(table) => Ok(of(table)),
+            SymbolSource::Pinned { generation, files } => {
+                match &*self.pinned_file(*generation, files, file) {
+                    Ok(table) => Ok(of(table)),
+                    Err(reason) => Err(reason.clone()),
+                }
+            }
+        }
+    }
+
+    fn is_known_symbol(&self, target: &str) -> bool {
+        let known = |table: &FileTable| {
+            table.nodes.contains(target)
+                || file_of(target).is_some_and(|file| {
+                    table
+                        .by_file
+                        .get(file)
+                        .is_some_and(|symbols| symbols.iter().any(|s| s.qualified_name == target))
+                })
+        };
+        match &self.symbols {
+            SymbolSource::Read(table) => known(table),
+            SymbolSource::Pinned { generation, files } => {
+                let file = file_of(target).unwrap_or(target);
+                self.pinned_file(*generation, files, file)
+                    .as_ref()
+                    .as_ref()
+                    .is_ok_and(known)
+            }
+        }
     }
 
     /// Returns `true` only when `target` names a symbol or file node known to
@@ -577,8 +667,12 @@ impl CodeGraph for StoreGraph<'_> {
     }
 
     fn symbols_in(&self, file: &str) -> (Vec<GraphSymbol>, BlobIdentity) {
-        let symbols = self.by_file.get(file).cloned().unwrap_or_default();
-        (symbols, self.basis_for(file))
+        match self.file_symbols(file) {
+            Ok(symbols) => (symbols, self.basis_for(file)),
+            // Not "this file declares nothing": the read did not happen, and a
+            // basis that says so is refused by name.
+            Err(reason) => (Vec::new(), BlobIdentity::Unreadable { reason }),
+        }
     }
 
     fn cone(&self, symbol: &str, depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
@@ -922,20 +1016,30 @@ impl CodeGraph for StoreGraph<'_> {
         // devmap answer means that symbol and not everything sharing its name.
         // A bare path is checked too — naming a whole file is a legitimate
         // question, and the file node is the only node that answers it.
-        if self.file_nodes.contains(symptom)
-            || self
-                .by_file
-                .values()
-                .flatten()
-                .any(|s| s.qualified_name == symptom)
-        {
+        if self.is_known_symbol(symptom) {
             return vec![symptom.to_string()];
         }
         // Otherwise match by name against the symbol table directly rather
         // than through `search`: the table already holds every exact
         // `qualified_name` (including type-owned methods such as
         // `file::Thing.method`), so reading it avoids an extra search query.
-        let mut matches: Vec<String> = self
+        let everything;
+        let table = match &self.symbols {
+            SymbolSource::Read(table) => table,
+            SymbolSource::Pinned { generation, .. } => {
+                match self.store.all_symbols_in_generation(*generation) {
+                    Ok(Some(symbols)) => {
+                        everything = FileTable::of(symbols);
+                        &everything
+                    }
+                    // The table could not be read, which is not "no symbol has
+                    // this name". Handed on as given, the name is a seed the
+                    // walk reports as unmatched, and the answer as incomplete.
+                    Ok(None) | Err(_) => return vec![symptom.to_string()],
+                }
+            }
+        };
+        let mut matches: Vec<String> = table
             .by_file
             .values()
             .flatten()
@@ -1346,6 +1450,65 @@ mod tests {
         let (tests, completeness) = dc_regress::CodeGraph::affected_tests(&graph, &seeds, 5);
         assert_eq!(tests.len(), 2, "{tests:?}");
         assert_eq!(completeness, dc_regress::WalkCompleteness::Complete);
+    }
+
+    /// A graph over a plain store reads the files it is asked about, and each
+    /// holds what a read of the whole generation puts in it.
+    #[test]
+    fn a_files_symbols_are_read_when_it_is_asked_for_and_are_all_of_them() {
+        use dc_regress::CodeGraph;
+        let extractions = vec![
+            devmap_extract::extract_file(
+                "src/a.py",
+                "def one():\n    return two()\n\nclass Box:\n    def two(self):\n        return 1\n",
+            ),
+            devmap_extract::extract_file("src/b.py", "def three():\n    return 3\n"),
+        ];
+        let save = |store: &devmap_store::Store, files: &[devmap_extract::Extraction]| {
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(files);
+            let resolution = resolver.resolve_all(files).unwrap();
+            let analysis = devmap_analyze::analyze(files, &resolution);
+            store
+                .save_generation(files, &resolution, &analysis)
+                .unwrap()
+        };
+        let store = devmap_store::Store::open_in_memory().unwrap();
+        save(&store, &extractions);
+        let whole = super::FileTable::of(store.all_symbols().unwrap());
+
+        let graph = super::StoreGraph::new(&store, std::path::Path::new(".")).unwrap();
+        let read = || match &graph.symbols {
+            super::SymbolSource::Pinned { files, .. } => {
+                let mut names: Vec<String> = files.lock().unwrap().keys().cloned().collect();
+                names.sort();
+                names
+            }
+            super::SymbolSource::Read(_) => panic!("a plain store is read a file at a time"),
+        };
+        assert!(read().is_empty());
+        assert_eq!(graph.symbols_in("src/a.py").0, whole.by_file["src/a.py"]);
+        assert_eq!(graph.symbols_in("src/a.py").0.len(), 3);
+        assert_eq!(read(), ["src/a.py"]);
+        assert!(graph.is_known_symbol("src/b.py"));
+        assert!(graph.is_known_symbol("src/b.py::three"));
+        assert!(!graph.is_known_symbol("src/b.py::four"));
+        assert!(graph.symbols_in("src/absent.py").0.is_empty());
+
+        // The generation goes away under a graph: a file read before still
+        // answers, one that was not says why instead of "declares nothing".
+        let graph = super::StoreGraph::new(&store, std::path::Path::new(".")).unwrap();
+        graph.symbols_in("src/a.py");
+        save(&store, &extractions[..1]);
+        save(&store, &extractions[..1]);
+        store.prune_generations_except_latest(1).unwrap();
+        assert_eq!(graph.symbols_in("src/a.py").0.len(), 3);
+        let (symbols, basis) = graph.symbols_in("src/b.py");
+        assert!(symbols.is_empty());
+        assert!(
+            matches!(&basis, dc_regress::BlobIdentity::Unreadable { reason } if reason.contains("was pruned")),
+            "{basis:?}"
+        );
     }
 
     /// Regression test: `StoreGraph::impacted` must consume unsampled blast bands

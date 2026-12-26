@@ -123,7 +123,15 @@ impl RepositoryRef {
     /// written: the SQLite store when present, or `<root>/.devmap/workspace.json`
     /// for store-free workspace roots (whose parent is `<root>/.devmap`, yielding
     /// `<root>/.devmap/sessions/live.jsonl`).
+    ///
+    /// A stacked worktree answers from a base store that other worktrees share.
+    /// Its log goes beside its own lease, where the hooks and `session_log` look
+    /// for it, and the shared base is not written.
     pub fn session_log_anchor(&self) -> PathBuf {
+        let own_store = devmap_extract::paths::store_path(&self.root);
+        if !own_store.is_file() && devmap_extract::paths::stack_lease_path(&self.root).is_file() {
+            return own_store;
+        }
         self.store
             .clone()
             .unwrap_or_else(|| devmap_extract::paths::workspace_path(&self.root))

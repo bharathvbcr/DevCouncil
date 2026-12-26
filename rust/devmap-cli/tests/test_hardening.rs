@@ -1104,6 +1104,7 @@ fn test_incremental_store() -> anyhow::Result<()> {
         repo_root: None,
         discovery_refusals: None,
         over_limit: None,
+        unindexed_manifests: None,
         package_manifests: None,
         architecture: Some(devmap_store::derive_generation_architecture(
             0,

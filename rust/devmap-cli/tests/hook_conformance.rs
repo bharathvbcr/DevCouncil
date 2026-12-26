@@ -930,41 +930,57 @@ fn cursor_pre_tool_use_on_a_permission_event_emits_no_stdout() {
 
 /// The first-nav nudge on Cursor is `postToolUse` (additional_context is
 /// documented there). Matcher `Read|Grep` is what the installer emits; this
-/// is the binary contract that handler must satisfy.
+/// is the binary contract that handler must satisfy: a `Read` of an indexed
+/// file answers with that file's signature list, and a `Grep`, which names no
+/// file, with the directive.
+///
+/// The header names the repository's directory, so a check for `devmap`
+/// anywhere in the text passes or fails with the scratch path, not the answer.
 #[test]
 fn cursor_post_tool_use_navigation_emits_additional_context_json() {
-    let root = scratch("cursor-post-nav");
-    seed_queryable(&root);
-    let payload = json!({
-        "cursor_version": "3.20.7",
-        "hook_event_name": "postToolUse",
-        "session_id": "post-nav-1",
-        "workspace_roots": [root.to_string_lossy()],
-        "tool_name": "Read",
-        "tool_input": {"file_path": root.join("a.rs").to_string_lossy()},
-    });
-    let run = run_hook(
-        "pre-tool-use",
-        serde_json::to_string(&payload).unwrap().as_bytes(),
-        &[],
-    );
-    assert_eq!(run.code, Some(0), "{}", run.stderr);
-    let value: serde_json::Value = serde_json::from_str(run.stdout.trim()).unwrap_or_else(|err| {
-        panic!(
-            "Cursor postToolUse stdout must be JSON ({err}):\n{}",
-            run.stdout
-        )
-    });
-    let ctx = value["additional_context"]
-        .as_str()
-        .unwrap_or_else(|| panic!("missing additional_context: {value}"));
-    // The payload names a file, so the answer about it stands in for the directive.
-    assert!(
-        ctx.starts_with("DevMap has ") && ctx.contains("a.rs: "),
-        "first-nav context missing: {ctx}"
-    );
-    assert!(value.get("permission").is_none(), "{value}");
-    let _ = std::fs::remove_dir_all(&root);
+    for (tool, tool_input, wanted) in [
+        ("Read", None, "a.py::a (Function)"),
+        (
+            "Grep",
+            Some(json!({"pattern": "def a"})),
+            "Ask DevMap before reading files or grepping: run `devmap impact <name>",
+        ),
+    ] {
+        let root = scratch("cursor-post-nav");
+        seed_queryable(&root);
+        let tool_input =
+            tool_input.unwrap_or_else(|| json!({"file_path": root.join("a.py").to_string_lossy()}));
+        let payload = json!({
+            "cursor_version": "3.20.7",
+            "hook_event_name": "postToolUse",
+            "session_id": "post-nav-1",
+            "workspace_roots": [root.to_string_lossy()],
+            "tool_name": tool,
+            "tool_input": tool_input,
+        });
+        let run = run_hook(
+            "pre-tool-use",
+            serde_json::to_string(&payload).unwrap().as_bytes(),
+            &[],
+        );
+        assert_eq!(run.code, Some(0), "{tool}: {}", run.stderr);
+        let value: serde_json::Value =
+            serde_json::from_str(run.stdout.trim()).unwrap_or_else(|err| {
+                panic!(
+                    "{tool}: Cursor postToolUse stdout must be JSON ({err}):\n{}",
+                    run.stdout
+                )
+            });
+        let ctx = value["additional_context"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{tool}: missing additional_context: {value}"));
+        assert!(
+            ctx.contains(wanted),
+            "{tool}: want `{wanted}` in the first-nav context: {ctx}"
+        );
+        assert!(value.get("permission").is_none(), "{value}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 /// `--json` is the debug/CI shape: Claude nested document, even when stdin

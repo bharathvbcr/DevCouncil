@@ -14,7 +14,7 @@ use super::Resolver;
 
 /// Format magic and version header for serialized [`Resolver`] snapshots.
 /// Bump this whenever any serialized field or semantic invariant changes.
-const RESOLVER_SNAPSHOT_MAGIC: &[u8; 8] = b"DMRSLV03";
+const RESOLVER_SNAPSHOT_MAGIC: &[u8; 8] = b"DMRSLV04";
 
 /// Lightweight per-file surface digest recorded during
 /// [`Resolver::index_extractions`] and maintained by

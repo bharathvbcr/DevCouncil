@@ -6,7 +6,7 @@
 //!
 //! Includes explicit read-count regression assertions via `count_query_reads`
 //! that fail if `snapshots` decodes any `extraction_json` blob or if `explore` /
-//! `impact` scans all rows of `generation_scoped_attribution_buckets`.
+//! `impact` scans all rows of `attribution_chunks`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -208,7 +208,7 @@ fn keyed_scoped_attribution_matches_legacy_index_and_avoids_full_table_scan() {
     ];
 
     // Add 25 unrelated packages with distinct unattributed calls so
-    // `generation_scoped_attribution_buckets` has > 50 rows.
+    // `attribution_chunks` has > 50 rows.
     for i in 0..25 {
         let pkg = format!("noise_{i:02}");
         manifests.push(manifest(&pkg, &format!("packages/{pkg}"), &[]));
@@ -228,12 +228,12 @@ fn keyed_scoped_attribution_matches_legacy_index_and_avoids_full_table_scan() {
         files.iter().map(|(p, s)| (p.as_str(), s.clone())).collect();
     let (db, store, generation) = build_store("keyed-attribution", &file_refs, manifests);
 
-    // Count total rows in `generation_scoped_attribution_buckets`.
+    // Count total rows in `attribution_chunks`.
     let total_bucket_rows: usize = {
         let conn = Connection::open(&db).unwrap();
         conn.query_row(
-            "SELECT COUNT(*) FROM generation_scoped_attribution_buckets WHERE generation_id = ?1",
-            [generation],
+            "SELECT SUM(bucket_count) FROM attribution_chunks WHERE valid_to IS NULL",
+            [],
             |r| r.get::<_, i64>(0),
         )
         .unwrap() as usize
@@ -341,18 +341,14 @@ fn keyed_scoped_attribution_matches_legacy_index_and_avoids_full_table_scan() {
         "explore should return the target symbol"
     );
 
-    // Verify malformed JSON in a probed bucket triggers clean fallback to
+    // Verify a damaged run triggers clean fallback to
     // `unattributed_sites_naming` (Requirement 7).
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute(
-            "UPDATE generation_scoped_attribution_buckets
-                SET sites_json = '{not-valid-json'
-              WHERE generation_id = ?1
-                AND scope_kind = 'package'
-                AND scope_id = 'pkg_b'
-                AND callee_name = 'render'",
-            [generation],
+            "UPDATE attribution_chunks SET buckets = x'00'
+              WHERE scope_kind = 2 AND scope_id = 'pkg_b'",
+            [],
         )
         .unwrap();
     }
@@ -362,7 +358,7 @@ fn keyed_scoped_attribution_matches_legacy_index_and_avoids_full_table_scan() {
             .scoped_attribution_buckets(generation, &probe_keys)
             .unwrap()
             .is_none(),
-        "malformed sites_json must return None to trigger fallback"
+        "a damaged run must return None to trigger fallback"
     );
     let fallback_impact = StoreQueryEngine::new(&fallback_store)
         .impact(Request {

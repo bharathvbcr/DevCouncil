@@ -23,6 +23,8 @@ pub(crate) fn rebuild(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
+    // Nothing deleted is left in them for a prune to compact.
+    conn.execute("DELETE FROM full_text_compaction", [])?;
     Ok(())
 }
 
