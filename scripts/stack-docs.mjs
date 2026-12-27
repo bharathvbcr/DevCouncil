@@ -15,6 +15,7 @@
  *   node scripts/stack-docs.mjs [--repo DevCouncil|Manvi|GitPulse|Jarvis] [--root DIR] [--manifest-root DIR] [--check]
  */
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -672,8 +673,55 @@ export function renderStackDocsForRoot({
     });
   }
 
+  results.push(...checksumManifestUpdates(results));
   const claimIssues = checkStaleClaims(repoName, root, manifest);
   return { repoName, manifest, results, missingMarkers, claimIssues };
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * A target that sits beside a `CHECKSUMS` manifest naming it is a checksummed
+ * contract (`lease.schema.md` in DevCouncil `backend/contracts/`, and in the
+ * Manvi and GitPulse `contracts/` copies). Rewriting its generated block
+ * changes its digest, and consumers verify the file against that manifest, so
+ * the manifest line has to move with it. Returns one result per manifest whose
+ * recorded digest no longer matches the rendered file, in the same shape as a
+ * rendered target so `--check` reports it and a write updates it.
+ *
+ * Only a line the manifest already has is rewritten. A manifest that does not
+ * name the file is left alone: adding an entry is the manifest owner's call.
+ */
+export function checksumManifestUpdates(results) {
+  const byManifest = new Map();
+  for (const result of results) {
+    const manifestAbs = path.join(path.dirname(result.absPath), "CHECKSUMS");
+    if (!fs.existsSync(manifestAbs)) continue;
+    let entry = byManifest.get(manifestAbs);
+    if (!entry) {
+      const original = readUtf8(manifestAbs);
+      entry = {
+        relPath: path.posix.join(path.posix.dirname(result.relPath), "CHECKSUMS"),
+        absPath: manifestAbs,
+        original,
+        updated: original,
+      };
+      byManifest.set(manifestAbs, entry);
+    }
+    const name = path.basename(result.absPath);
+    const line = new RegExp(`^[0-9a-f]{64}  ${escapeRegExp(name)}$`, "m");
+    if (!line.test(entry.updated)) continue;
+    const digest = createHash("sha256").update(result.updated, "utf8").digest("hex");
+    entry.updated = entry.updated.replace(line, `${digest}  ${name}`);
+  }
+  return [...byManifest.values()].map((entry) => ({
+    ...entry,
+    changed: entry.original !== entry.updated,
+    missingMarkers: [],
+    problem: "recorded digest does not match the generated file",
+  }));
 }
 
 export function runStackDocsCli(argv) {
@@ -711,7 +759,7 @@ export function runStackDocsCli(argv) {
   if (check) {
     const problems = [
       ...missingMarkers,
-      ...drifted.map((item) => `${item.relPath}: generated block is out of date`),
+      ...drifted.map((item) => `${item.relPath}: ${item.problem ?? "generated block is out of date"}`),
       ...claimIssues,
     ];
     if (problems.length > 0) {

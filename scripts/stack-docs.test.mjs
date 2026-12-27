@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -20,6 +21,7 @@ function copyDevCouncilFixture(dst) {
     "README.md",
     "docs/quickstart.md",
     "backend/contracts/lease.schema.md",
+    "backend/contracts/CHECKSUMS",
     "docs/releases/v0.2.5.md",
   ];
   for (const rel of relFiles) {
@@ -69,6 +71,53 @@ test("human prose outside generated markers can be edited without breaking --che
     const readmePath = path.join(tmp, "README.md");
     fs.appendFileSync(readmePath, "\n<!-- human edit outside generated markers -->\n", "utf8");
     assert.equal(runStackDocsCli(["--check", "--repo", "DevCouncil", "--root", tmp]), 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("regenerating a checksummed contract moves its CHECKSUMS line, and --check catches a stale one", () => {
+  // #818 rewrote lease.schema.md's generated block (host contract 3 -> 4) and
+  // left backend/contracts/CHECKSUMS on the old digest, which Manvi and
+  // Waylode verify the vendored copy against.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dc-stack-checksums-"));
+  try {
+    copyDevCouncilFixture(tmp);
+    const leasePath = path.join(tmp, "backend/contracts/lease.schema.md");
+    const checksumsPath = path.join(tmp, "backend/contracts/CHECKSUMS");
+    const lease = fs.readFileSync(leasePath, "utf8");
+    const staleLease = lease.replace(/WORKBENCH_SCHEMA = \d+/, "WORKBENCH_SCHEMA = 17");
+    assert.notEqual(staleLease, lease, "the fixture edit must change the generated block");
+    fs.writeFileSync(leasePath, staleLease, "utf8");
+    const staleDigest = createHash("sha256").update(fs.readFileSync(leasePath)).digest("hex");
+    const checksums = fs.readFileSync(checksumsPath, "utf8");
+    fs.writeFileSync(checksumsPath, checksums.replace(/^[0-9a-f]{64}(  lease\.schema\.md)$/m, `${staleDigest}$1`), "utf8");
+
+    assert.equal(runStackDocsCli(["--check", "--repo", "DevCouncil", "--root", tmp]), 1);
+    assert.equal(runStackDocsCli(["--repo", "DevCouncil", "--root", tmp]), 0);
+
+    const freshDigest = createHash("sha256").update(fs.readFileSync(leasePath)).digest("hex");
+    assert.notEqual(freshDigest, staleDigest);
+    assert.match(fs.readFileSync(checksumsPath, "utf8"), new RegExp(`^${freshDigest}  lease\\.schema\\.md$`, "m"));
+    assert.equal(runStackDocsCli(["--check", "--repo", "DevCouncil", "--root", tmp]), 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("a CHECKSUMS manifest that does not name a generated file is left alone", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dc-stack-checksums-unnamed-"));
+  try {
+    copyDevCouncilFixture(tmp);
+    const checksumsPath = path.join(tmp, "backend/contracts/CHECKSUMS");
+    const without = fs
+      .readFileSync(checksumsPath, "utf8")
+      .split("\n")
+      .filter((line) => !line.endsWith("  lease.schema.md"))
+      .join("\n");
+    fs.writeFileSync(checksumsPath, without, "utf8");
+    assert.equal(runStackDocsCli(["--repo", "DevCouncil", "--root", tmp]), 0);
+    assert.equal(fs.readFileSync(checksumsPath, "utf8"), without);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
