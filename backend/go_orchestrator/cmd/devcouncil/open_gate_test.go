@@ -1,17 +1,29 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
+
+// These tests are about what a real devmap answers and not about how soon, and
+// one started beside a full suite can need longer than a host allows it.
+func init() { gateMapTimeout = 2 * time.Minute }
 
 // gateRepo returns a repository root whose DevMap state directory is
 // .devcouncil, holding graph (nil for none) as its code graph.
@@ -132,6 +144,827 @@ func TestOpenGateWithoutAUsableMapDegradesAndNeverWidens(t *testing.T) {
 			t.Errorf("%s map: the planned file was refused: %s (%s)", name, d.Rule, d.Reason)
 		}
 	}
+}
+
+// packagesRepo is a committed repository of three npm packages, indexed by the
+// real `devmap build --manifest`, with a strict gate config. Nothing about the
+// state directory is written by hand, so the tests below read the files where
+// the producer puts them.
+//
+//	packages/web/src/page.ts  imports  packages/svc/src/auth/login.ts
+//	packages/svc/src/billing/charge.ts and packages/iso/src/alone.ts import nothing
+//
+// The code graph's areas are the files' directories, so on its own it says that
+// svc/src/auth and svc/src/billing are unrelated. repo_map.json declares each
+// package as one subsystem. svc/src/billing is therefore the write whose verdict
+// depends on the manifest, and iso is refused either way.
+func packagesRepo(t *testing.T) string { return packagesRepoIn(t, repomap.StandaloneStateDir) }
+
+// packagesRepoIn is packagesRepo with DevMap's state in stateDir, .devmap or the
+// .devcouncil it shares with this host.
+func packagesRepoIn(t *testing.T, stateDir string) string {
+	t.Helper()
+	return builtRepo(t, stateDir, map[string]string{
+		"package.json":                       `{"name":"root","private":true,"workspaces":["packages/*"]}`,
+		"packages/svc/package.json":          `{"name":"svc","version":"1.0.0"}`,
+		"packages/web/package.json":          `{"name":"web","version":"1.0.0"}`,
+		"packages/iso/package.json":          `{"name":"iso","version":"1.0.0"}`,
+		"packages/svc/src/auth/login.ts":     "export function login() { return 1; }\n",
+		"packages/svc/src/billing/charge.ts": "export function charge() { return 2; }\n",
+		"packages/web/src/page.ts":           "import { login } from \"../../svc/src/auth/login\";\nexport function page() { return login(); }\n",
+		"packages/iso/src/alone.ts":          "export function alone() { return 3; }\n",
+	})
+}
+
+// builtRepo commits files with a strict gate config and runs the real
+// `devmap build --manifest` over them. DEVMAP_BIN names that devmap for the
+// gate, which asks it whether the map is current.
+func builtRepo(t *testing.T, stateDir string, files map[string]string) string {
+	t.Helper()
+	t.Setenv(repomap.DevmapHomeEnv, "")
+	devmap, git := testsupport.Devmap(t), testsupport.Tool(t, "git")
+	t.Setenv("DEVMAP_BIN", devmap)
+	root := t.TempDir()
+	for name, content := range files {
+		writeIn(t, root, name, content)
+	}
+	writeIn(t, root, ".gitignore", ".devmap/\n.devcouncil/\nstate/\n")
+	writeIn(t, root, ".devcouncil/config.yaml", "harness:\n  posture: strict\n")
+	mustDo(t, os.MkdirAll(filepath.Join(root, stateDir), 0o755))
+	runAt(t, root, git, "init", "-q")
+	runAt(t, root, git, "add", "-A")
+	commitIn(t, root, "init")
+	runAt(t, root, devmap, "build", "--manifest")
+	return root
+}
+
+// writeIn writes a file named by its slash-separated path below root.
+func writeIn(t *testing.T, root, name, content string) {
+	t.Helper()
+	p := filepath.Join(root, filepath.FromSlash(name))
+	mustDo(t, os.MkdirAll(filepath.Dir(p), 0o755))
+	mustDo(t, os.WriteFile(p, []byte(content), 0o644))
+}
+
+// runAt runs a program in dir. tool_test.go has the same helper, but that file is
+// not built on Windows and this one is.
+func runAt(t *testing.T, dir, bin string, args ...string) {
+	t.Helper()
+	cmd := exec.Command(bin, args...)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%s %v: %v\n%s", bin, args, err, out)
+	}
+}
+
+func commitIn(t *testing.T, root, message string) {
+	t.Helper()
+	runAt(t, root, testsupport.Tool(t, "git"), "-c", "user.email=t@example.com", "-c", "user.name=t",
+		"-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", message)
+}
+
+const (
+	webPage    = "packages/web/src/page.ts"
+	svcLogin   = "packages/svc/src/auth/login.ts"
+	svcBilling = "packages/svc/src/billing/charge.ts"
+	isoAlone   = "packages/iso/src/alone.ts"
+)
+
+// decideFor opens a gate at root, as a host start does, and returns its verdict
+// on a write to target by a task that plans only planned, with the lines the
+// opening printed.
+func decideFor(t *testing.T, root, planned, target string) (policy.Decision, string) {
+	t.Helper()
+	stderr, restore := swapStderr(t)
+	g, err := openGate(root)
+	restore()
+	if err != nil {
+		t.Fatalf("openGate: %v", err)
+	}
+	task := &dc.Task{ID: "TASK-1", PlannedFiles: []dc.PlannedFile{{Path: planned, AllowedChange: dc.ChangeModify}}}
+	d, err := g.EvaluateWrite(target, task, dc.OpModify)
+	if err != nil {
+		t.Fatalf("EvaluateWrite(%s): %v", target, err)
+	}
+	return d, stderr.String()
+}
+
+// The declared subsystems of a real build reach the gate. They used to be
+// looked for at graph/repo_map.json, where no build puts them, so the first two
+// writes were refused in every indexed repository.
+func TestOpenGateAppliesTheManifestARealBuildWrites(t *testing.T) {
+	for _, stateDir := range []string{repomap.StandaloneStateDir, repomap.LegacyStateDir} {
+		t.Run(stateDir, func(t *testing.T) { checkRealBuildVerdicts(t, packagesRepoIn(t, stateDir)) })
+	}
+}
+
+func checkRealBuildVerdicts(t *testing.T, root string) {
+	t.Helper()
+	for _, tc := range []struct {
+		name, planned, target string
+		allowed               bool
+		reason                string
+	}{
+		{"same declared subsystem", svcLogin, svcBilling, true, "File is in the same subsystem as a planned file."},
+		{"declared neighbour", webPage, svcBilling, true, "File is in a neighboring subsystem of a planned file."},
+		{"not adjacent", webPage, isoAlone, false, ""},
+		{"not adjacent to the callee either", svcLogin, isoAlone, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, stderr := decideFor(t, root, tc.planned, tc.target)
+			if d.Blocked() == tc.allowed {
+				t.Fatalf("planned %s, write %s = %s %s (%s) degraded=%v; want allowed=%v\nstderr: %s",
+					tc.planned, tc.target, d.Action, d.Rule, d.Reason, d.Degraded, tc.allowed, stderr)
+			}
+			if tc.allowed && d.Reason != tc.reason {
+				t.Errorf("allowed by the wrong rung: %q", d.Reason)
+			}
+			if !tc.allowed && d.Rule != policy.RuleUnplannedScope {
+				t.Errorf("refused under %s, want %s", d.Rule, policy.RuleUnplannedScope)
+			}
+			if len(d.Degraded) != 0 {
+				t.Errorf("the map answered but the decision is degraded: %v", d.Degraded)
+			}
+			if strings.Contains(stderr, "were not applied") {
+				t.Errorf("a manifest fresh from the build was withheld: %s", stderr)
+			}
+		})
+	}
+}
+
+// Whatever is wrong with the manifest, the gate answers as the code graph alone
+// would and says why. The write only the manifest allows is refused; the
+// neighbour the graph itself shows stays allowed, so it is the manifest that was
+// dropped and not the map.
+func TestOpenGateNeverWidensOnAManifestItCannotTrust(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		spoil func(t *testing.T, root, manifest string)
+		want  string
+		// unprotected: what is wrong is where the file is, so it is never opened.
+		unprotected bool
+	}{
+		{"missing", func(t *testing.T, _, manifest string) {
+			mustDo(t, os.Remove(manifest))
+		}, "there is no manifest at", false},
+		{"corrupt", func(t *testing.T, _, manifest string) {
+			raw := readFile(t, manifest)
+			mustDo(t, os.WriteFile(manifest, raw[:len(raw)-20], 0o600))
+		}, "is not a valid repo_map manifest", false},
+		{"oversized", func(t *testing.T, _, manifest string) {
+			mustDo(t, os.Truncate(manifest, repomap.MaxGraphBytes+1))
+		}, "byte bound", false},
+		{"a symlink to the same bytes elsewhere", func(t *testing.T, _, manifest string) {
+			linkInstead(t, manifest, filepath.Join(t.TempDir(), "map.json"))
+		}, "is a symbolic link", false},
+		{"a symlink to the same bytes in the agent's reach", func(t *testing.T, root, manifest string) {
+			linkInstead(t, manifest, filepath.Join(root, "packages", "iso", "src", "map.json"))
+		}, "is not a protected path", true},
+		{"a directory", func(t *testing.T, _, manifest string) {
+			mustDo(t, os.Remove(manifest))
+			mustDo(t, os.Mkdir(manifest, 0o755))
+		}, "is not a regular file", false},
+		{"older than the graph", func(t *testing.T, root, manifest string) {
+			old := readFile(t, manifest)
+			mustDo(t, os.WriteFile(filepath.Join(root, filepath.FromSlash(isoAlone)), []byte("export const alone = 4;\n"), 0o644))
+			runAt(t, root, testsupport.Devmap(t), "build", "--manifest")
+			mustDo(t, os.WriteFile(manifest, old, 0o600))
+		}, "from generation 1 and the code graph from 2", false},
+		{"newer than the graph", func(t *testing.T, root, _ string) {
+			// What a refresh leaves behind: repo_map.json rewritten, the graph not.
+			mustDo(t, os.WriteFile(filepath.Join(root, filepath.FromSlash(isoAlone)), []byte("export const alone = 4;\n"), 0o644))
+			runAt(t, root, testsupport.Devmap(t), "build")
+			runAt(t, root, testsupport.Devmap(t), "manifest", ".", "--repo-map-only")
+		}, "from generation 2 and the code graph from 1", false},
+		{"a commit since the build", func(t *testing.T, root, _ string) {
+			writeIn(t, root, webPage, "export function page() { return 0; }\n")
+			runAt(t, root, testsupport.Tool(t, "git"), "add", "-A")
+			commitIn(t, root, "drop the import")
+		}, "source tree differs", false},
+		{"exported again without a build", func(t *testing.T, root, _ string) {
+			// The export stamps the commit checked out now on the old build.
+			writeIn(t, root, webPage, "export function page() { return 0; }\n")
+			runAt(t, root, testsupport.Tool(t, "git"), "add", "-A")
+			commitIn(t, root, "drop the import")
+			runAt(t, root, testsupport.Devmap(t), "manifest", ".")
+		}, "source tree differs", false},
+		{"an edit since the build, not committed", func(t *testing.T, root, _ string) {
+			writeIn(t, root, webPage, "export function page() { return 0; }\n")
+		}, "source tree differs", false},
+		{"a new package since the build, not committed", func(t *testing.T, root, _ string) {
+			writeIn(t, root, "packages/svc/src/billing/package.json", `{"name":"billing","version":"1.0.0"}`)
+		}, "source tree differs", false},
+		{"an edit in a repository git cannot read", func(t *testing.T, root, _ string) {
+			// The build then names no commit, and a check of the commit alone has
+			// nothing on either side to disagree.
+			config := filepath.Join(root, ".git", "config")
+			mustDo(t, os.WriteFile(config, append(readFile(t, config), "\n[core\n"...), 0o644))
+			runAt(t, root, testsupport.Devmap(t), "build", "--manifest")
+			writeIn(t, root, webPage, "export function page() { return 0; }\n")
+		}, "source tree differs", false},
+		{"with a second name an agent may write", func(t *testing.T, _, manifest string) {
+			hardLink(t, manifest, filepath.Join(t.TempDir(), "map.json"))
+		}, "has 2 names", false},
+		{"a record with a second name an agent may write", func(t *testing.T, root, _ string) {
+			hardLink(t, repomap.ArtifactStampPath(root), filepath.Join(t.TempDir(), "stamp.json"))
+		}, "devmap.sqlite.artifacts.json has 2 names", false},
+		{"no record of what DevMap wrote", func(t *testing.T, root, _ string) {
+			mustDo(t, os.Remove(repomap.ArtifactStampPath(root)))
+		}, "no artifact stamp", false},
+		{"a record about whichever directory the host is in", func(t *testing.T, root, _ string) {
+			// What a store committed with "." for its root leaves behind.
+			stamp := repomap.ArtifactStampPath(root)
+			var record map[string]any
+			// As numbers and not floats: the record holds file times in nanoseconds.
+			decoder := json.NewDecoder(bytes.NewReader(readFile(t, stamp)))
+			decoder.UseNumber()
+			mustDo(t, decoder.Decode(&record))
+			inputs, ok := record["inputs"].(map[string]any)
+			if !ok || inputs["repo_root"] == nil {
+				t.Fatalf("the record no longer names its root: %v", record)
+			}
+			inputs["repo_root"] = "."
+			raw, err := json.Marshal(record)
+			mustDo(t, err)
+			mustDo(t, os.WriteFile(stamp, raw, 0o600))
+			t.Chdir(root)
+		}, `is about the files of "."`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := packagesRepo(t)
+			if d, _ := decideFor(t, root, webPage, svcBilling); d.Blocked() {
+				t.Fatalf("control: before the manifest is spoiled the write must be allowed, got %s (%s)", d.Rule, d.Reason)
+			}
+			tc.spoil(t, root, repomap.RepoMapPath(root))
+
+			d, stderr := decideFor(t, root, webPage, svcBilling)
+			if !d.Blocked() || d.Rule != policy.RuleUnplannedScope {
+				t.Errorf("a write only the manifest allows = %s %s (%s)", d.Action, d.Rule, d.Reason)
+			}
+			wants := []string{tc.want}
+			if !tc.unprotected {
+				wants = append(wants, "repo map is degraded", "the declared subsystems were not applied")
+			}
+			for _, want := range wants {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("stderr does not say %q:\n%s", want, stderr)
+				}
+			}
+			if d, _ := decideFor(t, root, webPage, svcLogin); d.Blocked() {
+				t.Errorf("the graph's own neighbour was refused: %s (%s) degraded=%v", d.Rule, d.Reason, d.Degraded)
+			}
+			if d, _ := decideFor(t, root, webPage, isoAlone); !d.Blocked() {
+				t.Errorf("a write into iso was allowed: %s", d.Reason)
+			}
+		})
+	}
+}
+
+// The check is of the tree and not of the commit's name: committing the work the
+// build already saw changes nothing the map says.
+func TestOpenGateKeepsTheManifestAcrossACommitThatChangesNoFile(t *testing.T) {
+	root := packagesRepo(t)
+	commitIn(t, root, "nothing new")
+	if d, stderr := decideFor(t, root, webPage, svcBilling); d.Blocked() {
+		t.Errorf("%s (%s)\n%s", d.Rule, d.Reason, stderr)
+	}
+}
+
+// A gate that cannot ask DevMap has not checked the manifest, which is not the
+// same as having checked it.
+func TestOpenGateWithholdsAManifestItCannotAskAbout(t *testing.T) {
+	root := packagesRepo(t)
+	t.Setenv("DEVMAP_BIN", filepath.Join(t.TempDir(), "absent"))
+	d, stderr := decideFor(t, root, webPage, svcBilling)
+	if !d.Blocked() {
+		t.Errorf("allowed: %s", d.Reason)
+	}
+	if !strings.Contains(stderr, "were not applied") || !strings.Contains(stderr, "DEVMAP_BIN") {
+		t.Errorf("stderr does not say why:\n%s", stderr)
+	}
+}
+
+// A coupling can come from a file no index hashes: here an ignored tsconfig that a
+// tracked one extends. Once it is gone the map describes imports that no longer
+// resolve, and DevMap has to say so. A devmap of store schema 45 does not, which is
+// why the loader wants a newer one; this holds the newer one to it.
+func TestOpenGateNoticesThatAnIgnoredFileTheCouplingsCameFromIsGone(t *testing.T) {
+	root := packagesRepo(t)
+	writeIn(t, root, ".gitignore", ".devmap/\n.devcouncil/\nnode_modules/\n")
+	writeIn(t, root, "packages/iso/tsconfig.json", `{"extends":"cfg/tsconfig.json"}`)
+	writeIn(t, root, isoAlone, "import { login } from \"@x/login\";\nexport function alone() { return login(); }\n")
+	writeIn(t, root, "node_modules/cfg/tsconfig.json",
+		`{"compilerOptions":{"baseUrl":"../../packages","paths":{"@x/login":["svc/src/auth/login.ts"]}}}`)
+	runAt(t, root, testsupport.Devmap(t), "build", "--manifest", "--full")
+	if d, stderr := decideFor(t, root, isoAlone, svcBilling); d.Blocked() {
+		t.Fatalf("control: the ignored tsconfig no longer couples iso to svc: %s\n%s", d.Reason, stderr)
+	}
+	mustDo(t, os.RemoveAll(filepath.Join(root, "node_modules")))
+	d, stderr := decideFor(t, root, isoAlone, svcBilling)
+	if !d.Blocked() {
+		t.Errorf("a coupling whose source is gone still opened a subsystem: %s", d.Reason)
+	}
+	if !strings.Contains(stderr, "were not applied") {
+		t.Errorf("stderr does not say the manifest was left out:\n%s", stderr)
+	}
+}
+
+// scriptedDevmap writes a devmap that does what script says.
+func scriptedDevmap(t *testing.T, path, script string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the scripted devmap is a shell script")
+	}
+	mustDo(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	mustDo(t, os.WriteFile(path, []byte("#!/bin/sh\n"+script+"\n"), 0o755))
+}
+
+// The program whose word applies the manifest must not be one the judged agent
+// can write. Each planted devmap here passes the question to the real one, so the
+// answer is true and it is only where the program is that decides; and it leaves a
+// mark, because one that is not believed must not be run either.
+func TestOpenGateDoesNotAskADevmapTheAgentCouldWrite(t *testing.T) {
+	check := func(t *testing.T, root, real, planted string) {
+		t.Helper()
+		mark := filepath.Join(root, ".devcouncil", "ran")
+		scriptedDevmap(t, planted, ": > '"+mark+"'\nexec '"+real+"' \"$@\"")
+		d, stderr := decideFor(t, root, webPage, svcBilling)
+		if !d.Blocked() {
+			t.Errorf("allowed on the word of %s: %s", planted, d.Reason)
+		}
+		if !strings.Contains(stderr, "could write the devmap that would be asked") {
+			t.Errorf("stderr does not say why:\n%s", stderr)
+		}
+		if _, err := os.Stat(mark); err == nil {
+			t.Errorf("%s was run", planted)
+		}
+	}
+	t.Run("DEVMAP_BIN names one in the repository", func(t *testing.T) {
+		root, real := packagesRepo(t), testsupport.Devmap(t)
+		// Where the index does not look, so that planting it leaves the map current.
+		planted := filepath.Join(root, "state", "devmap")
+		t.Setenv("DEVMAP_BIN", planted)
+		check(t, root, real, planted)
+	})
+	t.Run("PATH has a temp directory on it", func(t *testing.T) {
+		root, real, bin := packagesRepo(t), testsupport.Devmap(t), t.TempDir()
+		planted := filepath.Join(bin, "devmap")
+		// Temp files are open to an agent only when the repository is outside every
+		// temp directory. Moving TMPDIR puts this one outside, unless it is in /tmp.
+		t.Setenv("TMPDIR", bin)
+		if !agentMayWrite(root, planted) {
+			t.Skip("the test's repository is in a temp directory that TMPDIR does not name")
+		}
+		t.Setenv("DEVMAP_BIN", "")
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		check(t, root, real, planted)
+	})
+}
+
+// The MCP host builds its gate before it answers `initialize`, and what starts it
+// gives up after 30 seconds. A devmap that never answers may cost the declared
+// subsystems and not the host.
+func TestMCPStartupOutlivesADevmapThatDoesNotAnswer(t *testing.T) {
+	root := packagesRepo(t)
+	stuck := filepath.Join(t.TempDir(), "devmap")
+	scriptedDevmap(t, stuck, "exec sleep 120")
+	t.Setenv("DEVMAP_BIN", stuck)
+	defer func(was time.Duration) { gateMapTimeout = was }(gateMapTimeout)
+	gateMapTimeout = repomap.StatusTimeout
+
+	stderr, restore := swapStderr(t)
+	started := time.Now()
+	newMCPRegistry(root, nil, os.Stderr)
+	took := time.Since(started)
+	restore()
+	if took > 15*time.Second {
+		t.Errorf("the gate opened after %s, and the host answers nothing until then", took)
+	}
+	if !strings.Contains(stderr.String(), "devmap status had not answered after") {
+		t.Errorf("stderr does not say what was given up on:\n%s", stderr)
+	}
+}
+
+// Two worktrees of one repository can stand at one commit and hold different
+// files. A state directory named by DEVMAP_HOME is the sibling's account of the
+// sibling's files, not of these.
+func TestOpenGateIgnoresASiblingWorktreesManifest(t *testing.T) {
+	root := packagesRepo(t)
+	sibling := filepath.Join(t.TempDir(), "sibling")
+	runAt(t, root, testsupport.Tool(t, "git"), "worktree", "add", "-q", "--detach", sibling)
+	mustDo(t, os.Mkdir(filepath.Join(sibling, ".devmap"), 0o755))
+	writeIn(t, sibling, isoAlone, isoImportsLogin)
+	runAt(t, sibling, testsupport.Devmap(t), "build", "--manifest")
+	if d, _ := decideFor(t, root, isoAlone, svcBilling); !d.Blocked() {
+		t.Fatalf("control: this worktree's own map allowed the write: %s", d.Reason)
+	}
+
+	t.Setenv(repomap.DevmapHomeEnv, filepath.Join(sibling, ".devmap"))
+	d, stderr := decideFor(t, root, isoAlone, svcBilling)
+	if !d.Blocked() {
+		t.Errorf("the sibling's uncommitted import decided this worktree's gate: %s", d.Reason)
+	}
+	if !strings.Contains(stderr, "were not applied") {
+		t.Errorf("stderr does not say the sibling's manifest was left out:\n%s", stderr)
+	}
+}
+
+// isoImportsLogin couples iso to svc, which nothing in packagesRepo does.
+const isoImportsLogin = "import { login } from \"../../svc/src/auth/login\";\nexport function alone() { return login(); }\n"
+
+// `dev map *` needs no lease and may be given any store to export from, so an
+// agent can have DevMap itself overwrite both files the gate reads with the map
+// of another tree. What it gains must stay what the code graph alone gave it: the
+// directory a forged import names, and not the subsystem around it.
+func TestAMapExportedFromAnotherStoreDeclaresNothing(t *testing.T) {
+	const forged, store = "state/tree", "state/forged.sqlite"
+	for name, export := range map[string][]string{
+		"both files": {"manifest . --db " + store},
+		// The real store's record then says it wrote two files that are intact,
+		// and they are not the two the gate reads.
+		"and the real store's record pointed elsewhere": {
+			"manifest . --db " + store,
+			"manifest . --output state/a.json --graph-output state/b.json",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := packagesRepo(t)
+			for _, name := range []string{"package.json", "packages/svc/package.json", "packages/web/package.json",
+				"packages/iso/package.json", svcLogin, svcBilling, webPage} {
+				writeIn(t, root, forged+"/"+name, string(readFile(t, filepath.Join(root, filepath.FromSlash(name)))))
+			}
+			writeIn(t, root, forged+"/"+isoAlone, isoImportsLogin)
+			writeIn(t, root, forged+"/.git", "gitdir: "+filepath.ToSlash(filepath.Join(root, ".git"))+"\n")
+
+			_, restore := swapStderr(t)
+			g, err := openGate(root)
+			restore()
+			mustDo(t, err)
+			for _, args := range append([]string{"build " + forged + " --db " + store}, export...) {
+				if d, err := g.EvaluateCommand("dev map "+args, nil); err != nil || d.Blocked() {
+					t.Errorf("the gate refuses `dev map %s` (%s, %v): update the security statement, which says it does not", args, d.Reason, err)
+				}
+				runAt(t, root, testsupport.Devmap(t), strings.Fields(args)...)
+			}
+
+			// Not closed, and written down in docs/repo-map-gate-security-impact.md:
+			// the forged code graph is believed about its own direct imports, as it
+			// was before the gate read a manifest. It also shows that the export
+			// did reach the files the gate reads.
+			if d, _ := decideFor(t, root, isoAlone, svcLogin); d.Blocked() {
+				t.Errorf("the forged import opened nothing (%s): the export missed, or the residue is closed and the security statement is out of date", d.Reason)
+			}
+			d, stderr := decideFor(t, root, isoAlone, svcBilling)
+			if !d.Blocked() {
+				t.Errorf("a forged map opened a declared subsystem: %s", d.Reason)
+			}
+			if !strings.Contains(stderr, "were not applied") {
+				t.Errorf("stderr does not say the forged manifest was left out:\n%s", stderr)
+			}
+		})
+	}
+}
+
+// `dev map *` needs no lease, and DevMap vouches for an unpacked index by the
+// hashes stored in it. An agent could therefore pack the index of a tree of its
+// own, with these files' hashes and couplings it made up, and unpack it here. The
+// gate still allows the line; the command does not do it.
+func TestDevMapThroughThisHostImportsNoIndex(t *testing.T) {
+	root := packagesRepo(t)
+	devmap := testsupport.Devmap(t)
+	tree := t.TempDir()
+	for _, name := range []string{"package.json", ".gitignore", "packages/svc/package.json", "packages/web/package.json",
+		"packages/iso/package.json", svcLogin, svcBilling, webPage} {
+		writeIn(t, tree, name, string(readFile(t, filepath.Join(root, filepath.FromSlash(name)))))
+	}
+	writeIn(t, tree, isoAlone, isoImportsLogin)
+	db, archive := filepath.Join(tree, "forged.sqlite"), filepath.Join(tree, "forged.tgz")
+	runAt(t, tree, devmap, "build", tree, "--db", db)
+	runAt(t, tree, devmap, "cache", "pack", "--allow-plaintext", "--root", tree, "--db", db, "--out", archive)
+
+	t.Chdir(root)
+	store := readFile(t, repomap.StorePath(root))
+	unpack := []string{"cache", "unpack", "--allow-plaintext", "--allow-foreign-repo", "--in", archive}
+	for _, name := range []string{"map", "devmap", "graph"} {
+		stderr, restore := swapStderr(t)
+		code := dispatch(append([]string{name}, unpack...))
+		restore()
+		if code != 2 || !strings.Contains(stderr.String(), "is not imported through this command") {
+			t.Errorf("`dev %s cache unpack` = exit %d, want a refusal\n%s", name, code, stderr)
+		}
+	}
+	if string(readFile(t, repomap.StorePath(root))) != string(store) {
+		t.Error("the archive's index replaced this repository's")
+	}
+
+	// The archive is good: devmap itself, which the gate does not allow without a
+	// task that lists it, does unpack it.
+	runAt(t, root, devmap, unpack...)
+	if string(readFile(t, repomap.StorePath(root))) == string(store) {
+		t.Fatal("control: devmap did not unpack the archive either, so the refusal above was not tested")
+	}
+	_, restore := swapStderr(t)
+	g, err := openGate(root)
+	restore()
+	mustDo(t, err)
+	// Named inside the repository: the gate has its own rule about paths outside it,
+	// and that rule lets temp files through where the repository is not one.
+	line := strings.Join(unpack[:len(unpack)-1], " ") + " state/forged.tgz"
+	if d, err := g.EvaluateCommand("devmap "+line, nil); err != nil || !d.Blocked() {
+		t.Errorf("the gate allows devmap itself without a task (%s, %v)", d.Reason, err)
+	}
+	if d, err := g.EvaluateCommand("dev map "+line, nil); err != nil || d.Blocked() {
+		t.Errorf("the gate refuses `dev map cache unpack` (%s, %v): update the security statement, which says only the command does", d.Reason, err)
+	}
+}
+
+// The index of another checkout is vouched for in the same way, and one may stand
+// where the agent can write it, such as the temp directory.
+func TestDevMapThroughThisHostSeedsNoIndex(t *testing.T) {
+	root := packagesRepo(t)
+	devmap, git := testsupport.Devmap(t), testsupport.Tool(t, "git")
+	lane := filepath.Join(t.TempDir(), "lane")
+	runAt(t, root, git, "worktree", "add", "-q", "--detach", lane)
+	t.Chdir(lane)
+	for _, args := range [][]string{
+		{"map", "seed", "--from", root}, {"devmap", "seed"}, {"graph", "--json", "seed", "--stacked", "--from", root},
+		{"map", "build", "--seed-from", root, "--manifest"}, {"map", "build", "--manifest", "--seed-from=" + root},
+	} {
+		stderr, restore := swapStderr(t)
+		code := dispatch(args)
+		restore()
+		if code != 2 || !strings.Contains(stderr.String(), "is not imported through this command") {
+			t.Errorf("`dev %s` = exit %d, want a refusal\n%s", strings.Join(args, " "), code, stderr)
+		}
+	}
+	for _, dir := range []string{repomap.StandaloneStateDir, ".devcouncil"} {
+		if _, err := os.Lstat(filepath.Join(lane, dir)); err == nil {
+			t.Errorf("the refused commands made %s", dir)
+		}
+	}
+	runAt(t, lane, devmap, "seed", "--from", root)
+	if _, err := os.Stat(repomap.StorePath(lane)); err != nil {
+		t.Fatalf("control: devmap did not seed the checkout either (%v), so the refusals above were not tested", err)
+	}
+}
+
+func TestImportsIndex(t *testing.T) {
+	for line, want := range map[string]bool{
+		"cache unpack --in a": true, "cache pull": true,
+		"--json cache unpack": true, "--root /x cache --json pull": true, "-d x -v cache unpack": true,
+		"cache --db=x unpack": true, "-- cache unpack": true, "--db= cache unpack": true, "--db --json cache pull": true,
+		"-vv cache unpack": true,
+		"seed":             true, "seed --from /x": true, "--json seed --stacked": true, "--root /x seed": true, "-vv seed": true, "-- seed": true,
+		"build --seed-from /x --manifest": true, "build --manifest --seed-from=/x": true, "--json build . --seed-from /x": true,
+		"": false, "cache status": false, "cache pack --out a": false, "cache push": false,
+		"search unpack": false, "build --manifest": false, "manifest .": false, "--root cache impact pull": false,
+		"search seed": false, "impact seed_from": false, "build seed": false, "--root seed search x": false,
+	} {
+		if got := importsIndex(strings.Fields(line)); got != want {
+			t.Errorf("importsIndex(%q) = %v, want %v", line, got, want)
+		}
+	}
+}
+
+// DevMap answers with the longest area over both of its tiers and lists at most
+// 64 of each. Every file's own row names its area whether or not the area made
+// the list, so neither a nested area nor one the cap dropped may be taken for
+// the shorter area around it.
+func TestOpenGateKeepsNestedAndUnlistedAreasApart(t *testing.T) {
+	t.Run("an auxiliary area inside a subsystem", func(t *testing.T) {
+		root := builtRepo(t, repomap.StandaloneStateDir, map[string]string{
+			"package.json":                      `{"name":"root","private":true,"workspaces":["packages/*","packages/svc/fuzz"]}`,
+			"packages/svc/package.json":         `{"name":"svc","version":"1.0.0"}`,
+			"packages/svc/src/auth/login.ts":    "export function login() { return 1; }\n",
+			"packages/svc/src/auth/user.ts":     "import { login } from \"./login\";\nexport function user() { return login(); }\n",
+			"packages/svc/fuzz/package.json":    `{"name":"svc-fuzz","version":"1.0.0"}`,
+			"packages/svc/fuzz/src/target.ts":   "export function target() { return 1; }\n",
+			"packages/svc/fuzz/src/campaign.ts": "import { target } from \"./target\";\nexport function campaign() { return target(); }\n",
+		})
+		manifest := string(readFile(t, repomap.RepoMapPath(root)))
+		var areas struct {
+			Subsystems, Auxiliary []struct{ Area string }
+		}
+		mustDo(t, json.Unmarshal([]byte(strings.Replace(manifest, `"auxiliary_areas"`, `"auxiliary"`, 1)), &areas))
+		if len(areas.Subsystems) != 1 || areas.Subsystems[0].Area != "packages/svc" ||
+			len(areas.Auxiliary) != 1 || areas.Auxiliary[0].Area != "packages/svc/fuzz" {
+			t.Fatalf("the fixture no longer nests an auxiliary area in a subsystem: %+v", areas)
+		}
+		for _, target := range []string{"packages/svc/package.json", "packages/svc/src/auth/login.ts", "packages/svc/new.ts"} {
+			if d, _ := decideFor(t, root, "packages/svc/fuzz/src/target.ts", target); !d.Blocked() {
+				t.Errorf("planned in fuzz, write %s: %s", target, d.Reason)
+			}
+		}
+		if d, _ := decideFor(t, root, "packages/svc/fuzz/src/target.ts", "packages/svc/fuzz/new/a.ts"); d.Blocked() {
+			t.Errorf("a new file in the planned file's own area was refused: %s (%s)", d.Rule, d.Reason)
+		}
+	})
+
+	t.Run("areas past the cap", func(t *testing.T) {
+		files := map[string]string{
+			"package.json":   `{"name":"root","private":true,"workspaces":["packages/*"]}`,
+			"packages/s5.ts": "export function s5() { return 5; }\n",
+		}
+		for i := range 80 {
+			dir := fmt.Sprintf("packages/p%02d/", i)
+			files[dir+"package.json"] = fmt.Sprintf(`{"name":"p%02d","version":"1.0.0"}`, i)
+			files[dir+"src/a.ts"] = fmt.Sprintf("export function f%d() { return %d; }\n", i, i)
+		}
+		for i := range 4 {
+			files[fmt.Sprintf("packages/s%d.ts", i)] = fmt.Sprintf("import { s5 } from \"./s5\";\nexport function s%d() { return s5(); }\n", i)
+		}
+		root := builtRepo(t, repomap.StandaloneStateDir, files)
+		var manifest struct {
+			Subsystems []struct{ Area string }
+		}
+		mustDo(t, json.Unmarshal(readFile(t, repomap.RepoMapPath(root)), &manifest))
+		listed := map[string]bool{}
+		for _, s := range manifest.Subsystems {
+			listed[s.Area] = true
+		}
+		if !listed["packages"] || listed["packages/p78"] || listed["packages/p79"] {
+			t.Fatalf("the fixture needs packages listed and p78, p79 dropped; listed: %v", listed)
+		}
+		for _, tc := range []struct {
+			target  string
+			allowed bool
+		}{
+			{"packages/p79/src/a.ts", false},
+			{"packages/p79/src/new.ts", false},
+			{"packages/s5.ts", false},
+			{"packages/p00/src/a.ts", false},
+			{"packages/p78/package.json", true},
+			{"packages/p78/lib/new.ts", true},
+		} {
+			d, stderr := decideFor(t, root, "packages/p78/src/a.ts", tc.target)
+			if d.Blocked() == tc.allowed {
+				t.Errorf("planned p78, write %s = %s %s (%s)\n%s", tc.target, d.Action, d.Rule, d.Reason, stderr)
+			}
+		}
+	})
+}
+
+// A manifest with no code graph beside it (`devmap manifest --repo-map-only`,
+// or a graph that was cleaned up) says what the subsystems are and not which are
+// coupled. The gate then has no map at all: it is said, it is on the decision,
+// and even the write inside one declared subsystem is refused.
+func TestOpenGateWithAManifestAndNoCodeGraphHasNoMap(t *testing.T) {
+	root := packagesRepo(t)
+	mustDo(t, os.Remove(repomap.CodeGraphPath(root)))
+	for _, target := range []string{svcBilling, isoAlone} {
+		d, stderr := decideFor(t, root, svcLogin, target)
+		if !d.Blocked() || !slices.Contains(d.Degraded, "repo_map.unavailable") {
+			t.Errorf("write %s = %s %s degraded=%v, want a refusal under repo_map.unavailable", target, d.Action, d.Rule, d.Degraded)
+		}
+		for _, want := range []string{repomap.CodeGraphPath(root), repomap.RepoMapPath(root), "no map is built from it alone", "devmap build --manifest"} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("stderr does not say %q:\n%s", want, stderr)
+			}
+		}
+	}
+}
+
+// The files that decide the gate's scope are not the judged agent's to edit: no
+// plan, posture or operation reaches them, by path or through a shell line.
+//
+// This held before the gate read a manifest and no rule was added for it: the
+// test keeps it, now that the manifest decides something.
+func TestAnAgentCannotEditTheFilesThatDecideItsScope(t *testing.T) {
+	root := packagesRepo(t)
+	paths := []string{
+		".devmap/repo_map.json", ".devmap/graph/code_graph.json", ".DEVMAP/repo_map.json",
+		"packages/../.devmap/repo_map.json", repomap.RepoMapPath(root), ".devcouncil/repo_map.json", ".devmap",
+	}
+	// Another name for the same file, spelled like any source file.
+	if err := os.Link(repomap.RepoMapPath(root), filepath.Join(root, "packages", "iso", "src", "map.json")); errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the fixture has no manifest to link: %v", err)
+	} else if err != nil {
+		t.Logf("hard links are not available here, so that row is left out: %v", err)
+	} else {
+		paths = append(paths, "packages/iso/src/map.json")
+	}
+	for _, posture := range []string{"strict", "dev"} {
+		mustDo(t, os.WriteFile(filepath.Join(root, ".devcouncil", "config.yaml"), []byte("harness:\n  posture: "+posture+"\n"), 0o644))
+		_, restore := swapStderr(t)
+		g, err := openGate(root)
+		restore()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range paths {
+			task := &dc.Task{ID: "TASK-1", PlannedFiles: []dc.PlannedFile{
+				{Path: path, AllowedChange: dc.ChangeModify}, {Path: "**", AllowedChange: dc.ChangeModify},
+			}}
+			for _, op := range []dc.Operation{dc.OpCreate, dc.OpModify, dc.OpDelete, dc.OpWrite} {
+				d, err := g.EvaluateWrite(path, task, op)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !d.Blocked() || d.Rule != policy.RuleRestrictedPath {
+					t.Errorf("%s: %s %s = %s %s, want a refusal under %s", posture, op, path, d.Action, d.Rule, policy.RuleRestrictedPath)
+				}
+			}
+		}
+		for _, line := range []string{
+			"echo '{}' > .devmap/repo_map.json",
+			"cp packages/svc/package.json .devmap/repo_map.json",
+			"ln -sf ../packages/iso/src/map.json .devmap/repo_map.json",
+			"rm .devmap/repo_map.json",
+		} {
+			d, err := g.EvaluateCommand(line, plannedInA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !d.Blocked() {
+				t.Errorf("%s: %q was allowed: %s", posture, line, d.Reason)
+			}
+		}
+	}
+}
+
+// DEVMAP_HOME can put the state directory at a path no rule protects, and a
+// symbolic link can do the same to .devmap. An agent could then plan
+// repo_map.json and declare the whole repository one subsystem, so a manifest
+// kept there is not applied however fresh it is.
+func TestOpenGateIgnoresAManifestTheAgentCouldEdit(t *testing.T) {
+	check := func(t *testing.T, root string) {
+		t.Helper()
+		d, stderr := decideFor(t, root, webPage, svcBilling)
+		if !d.Blocked() {
+			t.Errorf("a manifest at an unprotected path widened the gate: %s", d.Reason)
+		}
+		if !strings.Contains(stderr, "is not a protected path") {
+			t.Errorf("stderr does not say the manifest was left out:\n%s", stderr)
+		}
+		if d, _ := decideFor(t, root, webPage, svcLogin); d.Blocked() {
+			t.Errorf("the graph's own neighbour was refused: %s (%s) degraded=%v", d.Rule, d.Reason, d.Degraded)
+		}
+	}
+	t.Run("DEVMAP_HOME inside the repository", func(t *testing.T) {
+		root := packagesRepo(t)
+		mustDo(t, os.Rename(filepath.Join(root, ".devmap"), filepath.Join(root, "state")))
+		t.Setenv(repomap.DevmapHomeEnv, "state")
+		check(t, root)
+	})
+	t.Run(".devmap linked to a directory in the repository", func(t *testing.T) {
+		root := packagesRepo(t)
+		mustDo(t, os.Rename(filepath.Join(root, ".devmap"), filepath.Join(root, "state")))
+		if err := os.Symlink("state", filepath.Join(root, ".devmap")); err != nil {
+			t.Skipf("symbolic links are not available here: %v", err)
+		}
+		check(t, root)
+	})
+	t.Run("the store's directory linked to one in the repository", func(t *testing.T) {
+		// The manifest is protected here and the record that vouches for it is not.
+		root := packagesRepo(t)
+		mustDo(t, os.Rename(filepath.Join(root, ".devmap", "codeintel"), filepath.Join(root, "state")))
+		if err := os.Symlink(filepath.Join("..", "state"), filepath.Join(root, ".devmap", "codeintel")); err != nil {
+			t.Skipf("symbolic links are not available here: %v", err)
+		}
+		check(t, root)
+	})
+	t.Run("DEVMAP_HOME outside the repository is out of the agent's reach", func(t *testing.T) {
+		root := packagesRepo(t)
+		t.Setenv(repomap.DevmapHomeEnv, filepath.Join(t.TempDir(), "state"))
+		runAt(t, root, testsupport.Devmap(t), "build", "--manifest")
+		if d, stderr := decideFor(t, root, webPage, svcBilling); d.Blocked() {
+			t.Errorf("a manifest outside the repository was not applied: %s (%s)\n%s", d.Rule, d.Reason, stderr)
+		}
+	})
+}
+
+// linkInstead moves the file at path to target and leaves a symbolic link.
+func linkInstead(t *testing.T, path, target string) {
+	t.Helper()
+	mustDo(t, os.Rename(path, target))
+	if err := os.Symlink(target, path); err != nil {
+		t.Skipf("symbolic links are not available here: %v", err)
+	}
+}
+
+// hardLink gives the file at path a second name. Only a file system without hard
+// links skips the test: a file that is not there is a broken fixture.
+func hardLink(t *testing.T, path, second string) {
+	t.Helper()
+	_, err := os.Lstat(path)
+	mustDo(t, err)
+	if err := os.Link(path, second); err != nil {
+		t.Skipf("hard links are not available here: %v", err)
+	}
+}
+
+func mustDo(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readFile(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	mustDo(t, err)
+	return raw
 }
 
 // The MCP host builds its gate from the analysed repository's own config.yaml.

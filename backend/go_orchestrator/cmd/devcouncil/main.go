@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil"
@@ -440,33 +441,24 @@ func dcstoreClient(root, db string) *store.Client {
 }
 
 // openGate builds the write gate the MCP policy tool consults, with the
-// repository's code graph behind its subsystem-neighbour rung.
+// repository's DevMap subsystem map behind its subsystem-neighbour rung.
 //
-// The graph is read from DevMap's resolved state directory (repomap.CodeGraphPath),
-// the same file Manvi's buildGate reads. It used to be nil here, so every
-// unplanned write recorded `repo_map.unavailable` and fell back to the
-// same-directory rung even in a repository with a built index.
+// The map is the code graph plus the subsystems repo_map.json declares, both
+// read from DevMap's resolved state directory (repomap.LoadForRoot).
 //
-// A graph that is absent leaves the map nil, which the policy layer records as
-// `repo_map.unavailable` on each decision it would have consulted. A graph that
-// is present but unreadable does the same and is also reported here, because
-// "never built" and "built and damaged" send an operator to different places.
-// Neither case allows anything the map would have refused: without a map the
-// rung falls back to same-directory, which is narrower than the neighbour
-// relation, never wider.
+// Every way the map can be less than whole is said on stderr and none of them
+// allows a write the whole map would refuse. No graph, or one that cannot be
+// read, leaves the map nil: the policy layer records `repo_map.unavailable` on
+// each decision it would have consulted and falls back to same-directory, which
+// is narrower than the neighbour relation, never wider. A manifest that is
+// missing, unreadable or stale is left out, and the rung then judges by the
+// graph's single-directory areas, exactly as if the file did not exist.
 func openGate(root string) (*gate.Gate, error) {
 	regFlags, err := flags.NewHarnessRegistry(filepath.Join(root, ".devcouncil", "config.yaml"))
 	if err != nil {
 		return nil, err
 	}
-	graphPath := repomap.CodeGraphPath(root)
-	m, err := repomap.LoadIfPresent(graphPath)
-	if err != nil {
-		console.Errorf("devcouncil: repo map %s is unreadable (%v); the write gate's "+
-			"subsystem-neighbour rung is unavailable and unplanned writes fall back to "+
-			"same-directory scope. Rebuild it with `dev map`.\n", graphPath, err)
-		m = nil
-	}
+	m := loadGateMap(root)
 	// Assigned through the nil check, as Manvi's buildGate does: a nil
 	// *repomap.Map stored in the policy.SubsystemMap interface is a non-nil
 	// interface, and the policy layer would consult a map that answers nothing
@@ -480,6 +472,66 @@ func openGate(root string) (*gate.Gate, error) {
 	// The gate's Matcher stays nil: fnmatch decides every pattern question
 	// (docs/gusset-candidates.md).
 	return gate.New(regFlags, root, subsystems)
+}
+
+// gateMapTimeout is how long opening a gate waits for DevMap to say whether the
+// map is current. A variable so tests over a real devmap can allow for a machine
+// that is slow to start one.
+var gateMapTimeout = repomap.StatusTimeout
+
+// loadGateMap loads the map a gate at root judges by, or nil when there is no
+// usable code graph, and prints what is missing from it.
+func loadGateMap(root string) *repomap.Map {
+	const noMap = "the write gate's subsystem-neighbour rung is unavailable and unplanned writes fall back to same-directory scope"
+	var m *repomap.Map
+	var err error
+	// The manifest, and the two files that say whether to believe it.
+	decides := []string{repomap.RepoMapPath(root), repomap.ArtifactStampPath(root), repomap.StorePath(root)}
+	if i := slices.IndexFunc(decides, func(p string) bool { return agentMayWrite(root, p) }); i >= 0 {
+		m, err = repomap.LoadIfPresent(repomap.CodeGraphPath(root))
+		if _, statErr := os.Lstat(decides[i]); statErr == nil || m != nil {
+			console.Errorf("devcouncil: %s is not a protected path, so the agent this gate judges could edit it to widen "+
+				"its own scope; no declared subsystem was applied. Keep DevMap's state in .devmap or .devcouncil, "+
+				"or outside the repository and the temp directories.\n", decides[i])
+		}
+	} else {
+		// console.Context ends on a signal wherever the command handles signals
+		// itself; the MCP host at startup does not, and a signal ends it outright.
+		ctx, cancel := context.WithTimeout(console.Context(), gateMapTimeout)
+		defer cancel()
+		m, err = repomap.LoadForRootContext(ctx, root, func(devmap string) error {
+			if agentMayWrite(root, devmap) {
+				return fmt.Errorf("the agent this gate judges could write the devmap that would be asked, %s; "+
+					"put one outside the repository and the temp directories first on PATH, or name it in DEVMAP_BIN", devmap)
+			}
+			return nil
+		})
+	}
+	switch {
+	case errors.Is(err, repomap.ErrNotBuilt):
+		console.Errorf("devcouncil: %v; %s. Write both with `devmap build --manifest`.\n", err, noMap)
+		return nil
+	case err != nil:
+		console.Errorf("devcouncil: repo map %s is unreadable (%v); %s. Rebuild it with `devmap build --manifest`.\n",
+			repomap.CodeGraphPath(root), err, noMap)
+		return nil
+	case m == nil:
+		return nil
+	}
+	for _, line := range m.Degraded() {
+		console.Errorf("devcouncil: the write gate's repo map is degraded: %s\n", line)
+	}
+	return m
+}
+
+// agentMayWrite reports whether some task could authorise a write to path. It
+// asks the write ladder itself, with no task: a path no task can reach is
+// refused before the ladder looks for one, and every other path is refused only
+// for having none, or is a temp file and allowed. DEVMAP_HOME can put the state
+// directory in either of the last two places.
+func agentMayWrite(root, path string) bool {
+	d := policy.FileGate{Root: root, HardRules: true}.EvaluateFileChange(path, nil, dc.OpModify, false)
+	return !d.Blocked() || d.Rule == policy.RuleNoTask
 }
 
 // newMCPRegistry is the registry runMCP serves: its write gate follows
@@ -636,7 +688,40 @@ func concat(head []string, extra ...string) []string {
 // a hang bound, not a performance budget.
 const devmapPassthroughTimeout = 10 * time.Minute
 
+// importsIndex reports whether a devmap command line puts an index made elsewhere
+// in the place of a repository's own: from an archive, a relay or another checkout.
+//
+// `dev map *` is allowed to an agent with no lease (policy.NoTaskAllowedCommands),
+// and the write gate decides by the index which unplanned files that agent may
+// write. DevMap vouches for an imported index by the hashes stored in it, so one
+// made elsewhere, with the hashes of these files and couplings of the maker's
+// choosing, would be believed.
+func importsIndex(args []string) bool {
+	for _, a := range args {
+		if a == "--seed-from" || strings.HasPrefix(a, "--seed-from=") {
+			return true
+		}
+	}
+	_, tail, ok := peelDevmapGlobals(args)
+	if !ok {
+		tail = args
+	} else if len(tail) == 0 {
+		return false
+	}
+	if ok && !isFlagToken(tail[0]) {
+		return tail[0] == "seed" || tail[0] == "cache" && (slices.Contains(tail, "unpack") || slices.Contains(tail, "pull"))
+	}
+	// What is left starts with something this host cannot read.
+	return slices.Contains(tail, "unpack") || slices.Contains(tail, "pull") || slices.Contains(tail, "seed")
+}
+
 func runDevmap(args []string) int {
+	if importsIndex(args) {
+		console.Errorln("devcouncil: an index from an archive, a relay or another checkout is not imported through this command, because " +
+			"agents may run it without a task and the write gate decides by the index what they may write; run `devmap cache unpack`, " +
+			"`devmap cache pull`, `devmap seed` or `devmap build --seed-from` itself")
+		return 2
+	}
 	bin, err := resolveDevmap(devmapRoot(args))
 	if err != nil {
 		console.Errorln(err)

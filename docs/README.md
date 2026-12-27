@@ -32,6 +32,7 @@ CLI. [Project overview](../README.md) · [Website](https://devcouncil.vbcr.dev/)
 - [Security overview](security.md): security documentation and disclosure context.
 - [Verification sandbox security impact](verify-sandbox-security-impact.md): draft, awaiting approval, for Docker/Nix isolation of verification commands.
 - [Analysis reads security impact](git-analysis-security-impact.md): what a repository under analysis can no longer make DevCouncil run, and the owner decisions behind it (ft-ff2153d9).
+- [Repository map gate security impact](repo-map-gate-security-impact.md): which unplanned writes DevMap's declared subsystems now allow, what makes a map trusted, and the `devmap status` run that decides it (issue #16).
 - [`cmd /C` drive path security impact](cmd-c-drive-paths-security-impact.md): what the command gate now admits inside a `cmd /C` string (issue #71).
 - [Model routing boundary](model-routing.md): configure models in the consuming harness.
 - [Rust workspace](../rust/README.md): native engine development and verification.
