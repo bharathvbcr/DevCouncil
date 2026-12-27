@@ -2,7 +2,7 @@
 //! active `PayloadStagingDb` + `InterningResolutionChunkSink` staged pipeline.
 //!
 //! Verifies:
-//! 1. `CURRENT_SCHEMA_VERSION == 48` and `MIN_READER_SCHEMA_VERSION == 30` are preserved.
+//! 1. `CURRENT_SCHEMA_VERSION == 48` and `MIN_READER_SCHEMA_VERSION == 48` are preserved.
 //! 2. `PayloadStagingDb`, `Extraction::into_index_projection`,
 //!    `Extraction::into_liveness_projection`,
 //!    `InterningResolutionChunkSink::with_sidecar(Stage2SidecarWriter::new(true))`,
@@ -250,7 +250,7 @@ fn query_summary_snapshot_blobs(db: &Path) -> Vec<(i64, Vec<u8>)> {
 #[test]
 fn streaming_sidecars_and_staged_pipeline_match_in_memory_and_leave_no_orphans() {
     assert_eq!(devmap_store::CURRENT_SCHEMA_VERSION, 48);
-    assert_eq!(devmap_store::MIN_READER_SCHEMA_VERSION, 30);
+    assert_eq!(devmap_store::MIN_READER_SCHEMA_VERSION, 48);
 
     let dir = TestTempDir::new("stream_sidecars_parity");
     let repo = dir.path().join("repo");

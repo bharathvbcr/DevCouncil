@@ -560,8 +560,10 @@ fn a_v45_store_with_reasons_and_no_rows_migrates_with_its_symbol_index() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Waylode 0.2.0-beta.2 reads at schema 30 and is admitted by the floor, so
-/// what it sends must be answered. These are its statements for `status` and
+/// Schema 47 kept the reader floor at 30, so it had to answer a reader of
+/// schema 30. Schema 48 refuses that reader; a store that an earlier schema 48
+/// build stamped with a floor of 30 still admits it. These are the statements
+/// such a reader (Waylode's vendored copy at schema 30) sends for `status` and
 /// for a search, copied from its `db/generation.rs` and `db/query.rs`.
 #[test]
 fn a_schema_30_reader_is_answered_by_the_search_index() {

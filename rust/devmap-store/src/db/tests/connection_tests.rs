@@ -1190,7 +1190,7 @@ fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchan
     use devmap_analyze::{AnalysisSummary, DeadSymbolReport, TestReachability};
 
     assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 48);
-    assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
+    assert!(crate::schema::SCHEMA_READER_FLOORS.contains(&(42, 30)));
 
     let store = Store::open_in_memory().expect("store");
     let analysis = AnalysisSummary {
@@ -1270,7 +1270,7 @@ fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchan
 #[test]
 fn v44_migrates_to_v45_backfills_ask_body_fts_and_preserves_min_reader_30() {
     assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 48);
-    assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
+    assert!(crate::schema::SCHEMA_READER_FLOORS.contains(&(45, 30)));
 
     let dir = std::env::temp_dir().join(format!(
         "devmap-v44-to-v45-{}-{}",
@@ -1334,7 +1334,7 @@ fn v44_migrates_to_v45_backfills_ask_body_fts_and_preserves_min_reader_30() {
                 |row| row.get(0),
             )
             .expect("reader_compat");
-        assert_eq!(floor, 30);
+        assert_eq!(floor, crate::schema::MIN_READER_SCHEMA_VERSION);
         let integrity = Store::check_full_text_index_integrity(&conn).expect("integrity");
         assert!(integrity.is_none(), "integrity detail: {integrity:?}");
     }
