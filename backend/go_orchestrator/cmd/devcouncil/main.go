@@ -689,7 +689,8 @@ func concat(head []string, extra ...string) []string {
 const devmapPassthroughTimeout = 10 * time.Minute
 
 // importsIndex reports whether a devmap command line puts an index made elsewhere
-// in the place of a repository's own: from an archive, a relay or another checkout.
+// in the place of a repository's own, from an archive, a relay or another checkout,
+// or on the relay, from which a daemon that this host did not start pulls it.
 //
 // `dev map *` is allowed to an agent with no lease (policy.NoTaskAllowedCommands),
 // and the write gate decides by the index which unplanned files that agent may
@@ -709,16 +710,19 @@ func importsIndex(args []string) bool {
 		return false
 	}
 	if ok && !isFlagToken(tail[0]) {
-		return tail[0] == "seed" || tail[0] == "cache" && (slices.Contains(tail, "unpack") || slices.Contains(tail, "pull"))
+		return tail[0] == "seed" || tail[0] == "cache" && slices.ContainsFunc(tail, movesArchive)
 	}
 	// What is left starts with something this host cannot read.
-	return slices.Contains(tail, "unpack") || slices.Contains(tail, "pull") || slices.Contains(tail, "seed")
+	return slices.Contains(tail, "seed") || slices.ContainsFunc(tail, movesArchive)
 }
+
+// movesArchive reports whether word is a `devmap cache` command importsIndex means.
+func movesArchive(word string) bool { return word == "unpack" || word == "pull" || word == "push" }
 
 // devmapEnv is the environment devmap gets from this command. DevMap's daemon, which
 // `serve` is and other commands can start, pulls an index from the relay by itself
-// when it finds a relay token, so only `cache` (whose `pull` importsIndex refuses)
-// gets the token, and `cache` starts no daemon.
+// when it finds a relay token, so only `cache` gets the token, whose `status` reports
+// on it, and `cache` starts no daemon.
 func devmapEnv(args, environ []string) []string {
 	if _, tail, ok := peelDevmapGlobals(args); ok && len(tail) > 0 && tail[0] == "cache" {
 		return append(slices.Clip(environ), "DEVMAP_AUTOSPAWN=0")
@@ -731,9 +735,9 @@ func devmapEnv(args, environ []string) []string {
 
 func runDevmap(args []string) int {
 	if importsIndex(args) {
-		console.Errorln("devcouncil: an index from an archive, a relay or another checkout is not imported through this command, because " +
+		console.Errorln("devcouncil: an index from an archive, a relay or another checkout is not imported through this command, nor one pushed to a relay, because " +
 			"agents may run it without a task and the write gate decides by the index what they may write; run `devmap cache unpack`, " +
-			"`devmap cache pull`, `devmap seed` or `devmap build --seed-from` itself")
+			"`devmap cache pull`, `devmap cache push`, `devmap seed` or `devmap build --seed-from` itself")
 		return 2
 	}
 	bin, err := resolveDevmap(devmapRoot(args))

@@ -710,13 +710,13 @@ func TestDevMapThroughThisHostSeedsNoIndex(t *testing.T) {
 
 func TestImportsIndex(t *testing.T) {
 	for line, want := range map[string]bool{
-		"cache unpack --in a": true, "cache pull": true,
+		"cache unpack --in a": true, "cache pull": true, "cache push": true, "--json cache --db x push": true,
 		"--json cache unpack": true, "--root /x cache --json pull": true, "-d x -v cache unpack": true,
 		"cache --db=x unpack": true, "-- cache unpack": true, "--db= cache unpack": true, "--db --json cache pull": true,
 		"-vv cache unpack": true,
 		"seed":             true, "seed --from /x": true, "--json seed --stacked": true, "--root /x seed": true, "-vv seed": true, "-- seed": true,
 		"build --seed-from /x --manifest": true, "build --manifest --seed-from=/x": true, "--json build . --seed-from /x": true,
-		"": false, "cache status": false, "cache pack --out a": false, "cache push": false,
+		"": false, "cache status": false, "cache pack --out a": false, "search push": false,
 		"search unpack": false, "build --manifest": false, "manifest .": false, "--root cache impact pull": false,
 		"search seed": false, "impact seed_from": false, "build seed": false, "--root seed search x": false,
 	} {
@@ -732,8 +732,8 @@ func TestDevMapThroughThisHostHandsNoDaemonTheRelayToken(t *testing.T) {
 	environ := []string{"PATH=/bin", "GITPULSE_RELAY_URL=http://r", "GITPULSE_RELAY_TOKEN=t", "DEVMAP_AUTOSPAWN=1"}
 	for line, token := range map[string]bool{
 		"serve": false, "--root /x serve": false, "status": false, "hook session-start": false, "mcp": false, "": false,
-		"search cache": false, "-vv cache push": false,
-		"cache push": true, "--json cache status": true, "-- cache status": true,
+		"search cache": false, "-vv cache status": false,
+		"cache status": true, "--json cache status": true, "-- cache status": true,
 	} {
 		env := devmapEnv(strings.Fields(line), environ)
 		if got := slices.Contains(env, "GITPULSE_RELAY_TOKEN=t"); got != token {
