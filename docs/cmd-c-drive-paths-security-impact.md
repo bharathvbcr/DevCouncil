@@ -150,7 +150,9 @@ word is `(cmd`, so the files the string writes were not named: `(cmd /C 'echo x 
 AGENTS.md')`, or the same into a file the organisation forbids, was admitted in yolo, and
 in strict and dev a refusal of the string carried the marker a host may soften on. The
 brackets of a subshell change neither now (`TestCmdInASubshellIsJudgedAsItIsAlone`).
-Other shell forms still do ("Residual risk").
+Other shell forms still do ("Residual risk"). A `case` pattern `(cmd)`, or a heredoc body
+that holds `(cmd /C x)`, is read as a run of cmd, so a refusal of such a line that a host
+could soften loses the marker.
 
 ## Residual risk
 
