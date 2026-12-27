@@ -8,7 +8,8 @@ import (
 
 // RemotePrMutation describes a detected remote pull-request mutation command.
 type RemotePrMutation struct {
-	// Action is "merge", "close", "reopen", or "api_mutation".
+	// Action is "merge", "close", "ready" (also with --undo), "reopen", or
+	// "api_mutation".
 	Action string
 	// Number is the pull request number when statically parseable (0 if unknown).
 	Number uint64
@@ -20,7 +21,7 @@ type RemotePrMutation struct {
 
 // ParseRemotePrMutation inspects a shell command line and reports whether any
 // clause invokes a mutating GitHub PR command (`gh pr merge`, `gh pr close`,
-// `gh pr reopen`, or a mutating `gh api` call against pull requests).
+// `gh pr ready`, `gh pr reopen`, or a mutating `gh api` call against pull requests).
 func ParseRemotePrMutation(command string) (RemotePrMutation, bool) {
 	if m, ok := remotePrMutationIn(command, 0); ok {
 		return m, true
@@ -224,7 +225,7 @@ func inspectGhPrArgs(args []shellWord) (RemotePrMutation, bool) {
 		}
 		verb := strings.ToLower(word.text)
 		switch verb {
-		case "merge", "close", "reopen":
+		case "merge", "close", "ready", "reopen":
 			num, headOID := extractGhPrNumberAndHead(verb, args[idx+1:])
 			return RemotePrMutation{
 				Action:  verb,
@@ -270,7 +271,7 @@ func inspectGhPrArgsFirstWord(args []shellWord) (RemotePrMutation, bool) {
 	}
 	verb := strings.ToLower(args[idx].text)
 	switch verb {
-	case "merge", "close", "reopen":
+	case "merge", "close", "ready", "reopen":
 		num, headOID := extractGhPrNumberAndHead(verb, args[idx+1:])
 		return RemotePrMutation{
 			Action:  verb,
