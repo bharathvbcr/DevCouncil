@@ -429,11 +429,6 @@ type Decision struct {
 	GrantID   string `json:"grant_id,omitempty"`
 	GrantedBy string `json:"granted_by,omitempty"`
 
-	// TicketID and KeyID are set when a verified single-use signed approval
-	// ticket authorized a remote pull-request write.
-	TicketID string `json:"ticket_id,omitempty"`
-	KeyID    string `json:"key_id,omitempty"`
-
 	// Widened names the path pattern that authorised this write when the
 	// pattern came from scope an executor appended to its own task, rather than
 	// from the plan the task was created with.
