@@ -2642,16 +2642,9 @@ impl Daemon {
             for (path, blob) in produced {
                 retained_reused_files.insert(path, blob);
             }
-            let estimated_bytes = WarmWorkspaceEntry::estimate_bytes(
-                &extractions,
-                &resolution,
-                &retained_reused_files,
-                &analysis,
-                &symbol_sizes,
-            );
             let mut stamped_arch = architecture;
             stamped_arch.generation_id = generation_id;
-            self.warm_cache.put(WarmWorkspaceEntry {
+            self.warm_cache.retain(WarmWorkspaceEntry {
                 key: WarmWorkspaceKey {
                     repo_root: root.clone(),
                     generation_id,
@@ -2668,7 +2661,7 @@ impl Daemon {
                 architecture: stamped_arch,
                 precomputed_intel,
                 symbol_sizes,
-                estimated_bytes,
+                estimated_bytes: 0,
                 last_accessed: std::time::Instant::now(),
             });
         } else {
@@ -3223,16 +3216,9 @@ impl Daemon {
 
         if !disabled_rung {
             drop(produced);
-            let estimated_bytes = WarmWorkspaceEntry::estimate_bytes(
-                &extractions,
-                &resolution,
-                &retained_reused_files,
-                &analysis,
-                &symbol_sizes,
-            );
             let mut stamped_arch = architecture;
             stamped_arch.generation_id = generation_id;
-            self.warm_cache.put(WarmWorkspaceEntry {
+            self.warm_cache.retain(WarmWorkspaceEntry {
                 key: WarmWorkspaceKey {
                     repo_root: root,
                     generation_id,
@@ -3249,7 +3235,7 @@ impl Daemon {
                 architecture: stamped_arch,
                 precomputed_intel,
                 symbol_sizes,
-                estimated_bytes,
+                estimated_bytes: 0,
                 last_accessed: std::time::Instant::now(),
             });
         } else {
