@@ -3684,7 +3684,7 @@ impl Resolver {
     ) -> Option<String> {
         if self
             .poisoned_receiver_keys
-            .contains(&format!("field-initializer-unowned:{file}:{field}"))
+            .contains(&format!("{file}:{field}:field-initializer-unowned"))
         {
             return None;
         }
@@ -3779,11 +3779,11 @@ impl Resolver {
         };
         let Some(owner) = self.python_owning_class(file, scope) else {
             self.poisoned_receiver_keys
-                .insert(format!("field-initializer-unowned:{file}:{field}"));
+                .insert(format!("{file}:{field}:field-initializer-unowned"));
             return;
         };
         let key = format!("{file}:{file}::{owner}:{field}");
-        let poison = format!("field-initializer:{key}");
+        let poison = format!("{key}:field-initializer");
         if self.poisoned_receiver_keys.contains(&poison) {
             return;
         }
@@ -3860,11 +3860,11 @@ impl Resolver {
         };
         let Some(owner) = self.jsts_enclosing_or_self_class(file, scope) else {
             self.poisoned_receiver_keys
-                .insert(format!("field-initializer-unowned:{file}:{field}"));
+                .insert(format!("{file}:{field}:field-initializer-unowned"));
             return;
         };
         let key = format!("{file}:{file}::{owner}:{field}");
-        let poison = format!("field-initializer:{key}");
+        let poison = format!("{key}:field-initializer");
         if self.poisoned_receiver_keys.contains(&poison) {
             return;
         }
