@@ -1,6 +1,9 @@
 # Security Impact: the write gate reads DevMap's declared subsystems
 
-Issue #16, part 2. This change **widens** which unplanned writes the DevCouncil write gate allows, and to decide whether it may, opening the gate now **runs a program**: `devmap status`, described in section 3. Before, opening the gate only read files.
+Issue #16, part 2. Two changes are described here:
+
+- The gate reads the declared subsystems. This **widens** which unplanned writes the DevCouncil write gate allows, and to decide whether it may, opening the gate **runs a program**: `devmap status`, described in section 3. Before, opening the gate only read files.
+- The gate uses a code graph only when it is shown to be this checkout's own. This **narrows** the gate: an agent without a lease could put another graph there and open the directories its false imports name. Where nothing shows whose the graph is, the gate has no map and lends only the planned file's own directory. The owner chose this over keeping the graph with a warning.
 
 ## 1. What was wrong
 
@@ -18,7 +21,9 @@ The Go loader looked for the second one at `<state>/graph/repo_map.json`. No pro
 
 So the declared subsystems never reached the gate, and the tests did not notice because they put the file where the reader looked. The wrong location is gone, with no fallback to it.
 
-## 2. What changes
+## 2. What the declared subsystems change
+
+This section compares a gate that uses only the code graph ("before") with one that also uses the declared subsystems, where both files are believed. What is believed is section 3.
 
 `openGate` now loads both files from the resolved state directory. Files in one declared subsystem count as one subsystem, and a coupling between any two files couples the whole of both subsystems.
 
@@ -43,9 +48,18 @@ Example, from `TestOpenGateAppliesTheManifestARealBuildWrites`: three npm packag
 
 What does not change: secret paths, protected paths, paths outside the repository, `forbidden_changes`, read-only planned files, and the rule that a root-level planned file lends nothing. Those are judged before this rung. Verification still judges the planned files only, so a write allowed here can still be reported there as unplanned. An operator who does not want the rung at all can turn off its flag (`flags.PolicyNeighborScope`), as before.
 
-## 3. A manifest that cannot be trusted never widens
+## 3. A file that cannot be trusted never widens
 
-A manifest is applied whole or not at all. When it is not applied, the gate answers as the code graph alone would, exactly as if the file did not exist, and says so on stderr when it opens.
+The two files are judged separately, and by different questions:
+
+| | Used when | Otherwise |
+|---|---|---|
+| code graph | this checkout's own store wrote it, and it is unchanged since. **It may be out of date** | the gate has **no map**: decisions record `repo_map.unavailable` and only the planned file's own directory is lent |
+| repo map | the code graph is used, and both files are DevMap's current account of the tree | **graph only**: the gate answers as the code graph alone would, exactly as if the file did not exist |
+
+Either is said on stderr when the gate opens. A manifest is applied whole or not at all.
+
+Age does not disqualify the code graph, because that would cost it in ordinary work: an edit, a commit, a `devmap build` without `--manifest` and a refresh of `repo_map.json` alone all leave it behind. Its couplings were real in the tree it was made from.
 
 | State of `repo_map.json` | Result |
 |---|---|
@@ -53,25 +67,32 @@ A manifest is applied whole or not at all. When it is not applied, the gate answ
 | Not JSON, wrong types, or written by another tool | graph only, reported |
 | Larger than 256 MiB | graph only, reported, not read |
 | A symbolic link, directory, FIFO or device | graph only, reported; a link is not followed |
-| It or the record beside the store has a second hard link anywhere | graph only, reported |
+| It has a second hard link anywhere | graph only, reported |
+| The record beside the store has a second hard link anywhere, or is missing | **no map**, reported: nothing else says who wrote the code graph |
 | Its generation, file list or content digest differs from the code graph's, in either direction, or either file has none | graph only, reported |
 | Files were pending, the inventory was capped, or a file has no row | graph only, reported |
 | The tree has changed since the build: an edit, a new or deleted file, or a commit that changes files. Exporting the files again without a build does not help | graph only, reported |
-| Built for another worktree or directory (`DEVMAP_HOME` or a link names its state) | graph only, reported |
 | Not the file this repository's own store last wrote | graph only, reported |
-| `devmap` is not installed, fails, or has not answered after 5 seconds | graph only, reported |
-| The `devmap` speaks a store schema older than 48 | graph only, reported |
-| The `devmap` does not say where the index was made, or the store does not (one made before DevMap recorded it) | graph only, reported |
-| The index was imported: unpacked from an archive, pulled from a relay, seeded from another checkout than the main one, or made for another directory | graph only, reported |
-| The index began as a copy of the main checkout's own, and the judged agent could write that store | graph only, reported. This row too holds for the write gate alone |
+| The `devmap` speaks a store schema older than 48 | graph only, reported. No such `devmap` says where an index was made, so in practice the row on that below applies |
+| Built for another worktree or directory (`DEVMAP_HOME` or a link names its state) | **no map**, reported |
+| The code graph is not the file this repository's own store last wrote, or it is a link or has a second name | **no map**, reported |
+| `devmap` is not installed, fails, or has not answered after 5 seconds | **no map**, reported |
+| The `devmap` does not say where the index was made, or the store does not (one made before DevMap recorded it) | **no map**, reported |
+| The index was imported: unpacked from an archive, pulled from a relay, seeded from another checkout than the main one, or made for another directory | **no map**, reported |
+| The index began as a copy of the main checkout's own, and the judged agent could write that store | **no map**, reported |
 | The index began as a copy of the main checkout's own, as in a worktree that DevMap's session hook seeds | **applied** |
-| The judged agent could write the `devmap` that would be asked: it is in the repository, or in a temp directory | graph only, reported; it is not run. This row holds when the gate opens. The other readers in section 5 do not ask it |
+| The judged agent could write the `devmap` that would be asked: it is in the repository, or in a temp directory | **no map**, reported; it is not run |
+| The judged agent could write the code graph, the store or its record, because the state directory is not a protected path | **no map**, reported |
 | The producer marked its analysis partial (`graph_degraded`) | **applied**, reported. The code graph of the same build is partial in the same way and is already used |
 | Present, but `code_graph.json` is not | **no map**: the decision records `repo_map.unavailable`, only the planned file's own directory is lent, and the missing file is named. Subsystems without couplings are not a map |
+
+The rows that say "no map" for a reason other than a missing code graph hold for the write gate, which judges an agent. The other readers in section 5 use the code graph whoever wrote it.
 
 `openGate` prints every line of `Map.Degraded()`, which it used to drop, so problems in the code graph are now shown too.
 
 **How "current" is decided.** Nothing inside the two files can prove it. `devmap manifest` accepts any store (`--db`) and any digest (`--content-fingerprint` and others), and stamps the commit that is checked out at that moment even when the store is older. So the loader asks two things from outside them. `devmap status` on this repository's store must say that the index matches the working tree, which it reads to answer, and that the files it wrote are unchanged. And the record DevMap keeps beside that store (`devmap.sqlite.artifacts.json`) must name this repository, by an absolute path, and these two files.
+
+**How "this checkout's own" is decided for the code graph.** From the same answer and the same record, without the questions about age. `devmap status` reports for each file whether it is still exactly as the store wrote it (`artifacts.outputs.code_graph`), separately from whether it is current, and a refresh of `repo_map.json` alone keeps the code graph's entry. The record must name this repository and the file that was read, with the same size and time, and the index must have been made here, as described next. A full build that replaces an imported store also removes the record, so a graph the import left behind is not taken for the new store's (`TestAFullBuildDoesNotVouchForTheGraphAnImportLeft`).
 
 **How "made here" is decided.** Both answers above compare the files with hashes that the store holds, so whoever made the store chose the answer. The store therefore also records where its index was made, in a table `index_origin` that `devmap status --json` reports as `index_origin`, and the loader reads that:
 
@@ -94,52 +115,59 @@ The table is optional and additive. The store schema stays 48 and its reader flo
 
 **This has a cost.**
 
-- Until a devmap of schema 48 or later is installed, no declared subsystem is applied and this change has no effect.
-- **Every store made before this change has no record**, so each checkout needs `devmap build --full --manifest` once before its declared subsystems are applied. The gate says so when it opens. A worktree is seeded with `seeded` only from a main checkout that has done this. No declared subsystem that is applied today is lost, because the devmap installed today is already refused for its schema.
+- **Until a devmap that reports `index_origin` is installed, the gate has no map.** The one installed here on 2026-12-27 does not report it. The code graph that was used until now is then not used either, and each task can write only its planned files and their own directories. On this repository that is 1.4 % of the ordered pairs of section 2, where the code graph alone allows 5.2 % (3,760 files, measured on `854369498`).
+- **Every store made before this change has no record**, so each checkout needs `devmap build --full --manifest` once before the gate uses its map. The gate says so when it opens. A worktree is seeded with `seeded` only from a main checkout that has done this.
+- Later, the map is lost in the same way whenever `devmap` is missing or does not answer in time. The gate asks again when it next opens.
 - That build starts a new store: generations count from 1 again and `devmap history` starts over. The build says so. Paths queued while it runs are carried over. On a store that is `built`, `--full` does what it did before.
-- Opening the gate runs `devmap status` once when both files are present and agree. It took 0.8 seconds on this repository. The MCP host opens the gate before it answers `initialize`, so a devmap that never answers delays the host by 5 seconds. What starts the host allows 30.
+- Opening the gate runs `devmap status` once whenever there is a code graph. It took 0.8 seconds on this repository, and 1.1 to 1.9 seconds in eight runs on a host with a load of 56. The MCP host opens the gate before it answers `initialize`, so a devmap that never answers delays the host by 5 seconds. What starts the host allows 30.
 - `CurrentGate` opens a new gate when `config.yaml` changes, and other policy checks on that server wait for it, up to the same 5 seconds. They are not answered from the old gate, because the new `config.yaml` may be stricter.
 - The PR gate and the lease areas call `LoadForRoot`, which takes no deadline from them. They can overrun their own by up to 5 seconds when devmap does not answer. For `devcouncil_checkout_task` that wait comes after the lease is taken.
 - A DevMap refresh (the daemon, a hook, `devmap manifest --repo-map-only`) rewrites `repo_map.json` and leaves the code graph as it was. The two then disagree, and the declared subsystems are not applied until `devmap build --manifest` writes both. On 2026-12-27 that was the state of all four sibling checkouts that had both files.
 - A gate that opens over uncommitted work done since the last build does not apply them either. A commit that changes no file does not matter, because the check is of the files and not of the commit's name.
 
-**What is not checked again:** the gate keeps the map it opened with until `config.yaml` changes or the host restarts. Files edited in that time, by the judged agent too, do not change it. The code graph has always been used in that way.
+**What is not checked again:** the gate keeps the map it opened with until `config.yaml` changes or the host restarts. Files edited in that time, by the judged agent too, do not change it. The code graph is used in that way too.
 
-**The same write can get two answers.** `devcouncil tool call devcouncil_policy_check_write`, the fallback for when MCP does not work, opens a new gate for each call. After the agent's first edit the tree is newer than the build, so this path applies no declared subsystem until the next `devmap build --manifest`, while a running MCP host still does. A change of `config.yaml` has the same effect on the MCP host. The difference is always that the new gate is the narrower one.
+**The same write can get two answers.** `devcouncil tool call devcouncil_policy_check_write`, the fallback for when MCP does not work, opens a new gate for each call. After the agent's first edit the tree is newer than the build, so this path applies no declared subsystem until the next `devmap build --manifest`, while a running MCP host still does. It goes on using the code graph. A change of `config.yaml` has the same effect on the MCP host. The difference is always that the new gate is the narrower one.
 
-## 4. Who can write `repo_map.json`
+## 4. Who can write the two files
 
 - DevMap itself, run by the user, a hook or its daemon.
-- Any process with the user's file permissions. The file is not signed and the digests in it are not secrets: they show that two files belong together, not who wrote them.
-- A repository that commits its state directory. Its `repo_map.json` is then the repository author's.
+- Any process with the user's file permissions. The files are not signed and the digests in them are not secrets: they show that two files belong together, not who wrote them.
+- A repository that commits its state directory. Its files are then the repository author's. The record and the store name the directory they were made in, so the files are used in another checkout only if the author guessed its path.
 
-**Can the agent this gate judges edit it to widen its own access?**
+**Can the agent this gate judges edit them to widen its own access?**
 
-- **By writing the file through the gate, no.** `.devmap` and `.devcouncil` are protected paths. The refusal is a hard rule that runs before the task is read, so no plan, posture or operation reaches it, including through `..`, a different letter case or a hard link inside the repository. Shell redirections, `cp`, `ln -sf` and `rm` onto the file are refused as well. `TestAnAgentCannotEditTheFilesThatDecideItsScope` checks this, and it held before this change too: no rule in `policy/file.go` had to change. It depends on `policy.hard_rules.enabled`. An operator who turns that off (a repository's own `config.yaml` cannot) turns off this protection with the others.
-- **Through a second name in the temp directory, it could have.** The gate allows temp writes without looking for other names of the file. `ln .devmap/repo_map.json /tmp/m.json` is refused without a lease, but a task that allows `ln *` or `cp *` would have opened it. A manifest with more than one name is not applied, and neither is one whose record (`devmap.sqlite.artifacts.json`) has more than one.
-- **By having DevMap write the file, yes, but it gains no subsystem.** `dev map *` needs no lease and the gate does not check which store it is given. An agent can copy the tree to the temp directory, add an import to the copy, run `dev map build` on it with a store of its own, and run `dev map manifest . --db <that store>`. Both files in `.devmap` are then the forged ones, and every stamp in them agrees. The gate does not apply such a manifest, because this repository's own store did not write it. It also does not when the agent runs a second export to make the real store's record name two other files. `TestAMapExportedFromAnotherStoreDeclaresNothing` runs both. **The forged code graph is still used.** It opens the directory its false import names, as it did before this change. Closing that means either refusing `--db`, `--output` and `--graph-output` on the always-allowed `dev map *` commands (`policy/command.go`) or not using a code graph the store did not write.
-- **By having DevMap replace the store, it could have.** `devmap cache unpack` puts the index from an archive in the place of this repository's own and rebinds it to this repository, and `cache pull` and a daemon with relay settings do the same from a relay. `devmap seed` copies the index of another registered checkout, which may stand in the temp directory, where the gate lets an agent write. An agent could index a tree of its own, set the hashes in that index to the honest ones, import it here and export. Every other check passed, and the declared subsystem its false import names was opened. Such an index is now recorded as `imported` and lends no declared subsystem, whichever command, daemon or program ran DevMap to import it. `TestAnUnpackedIndexDeclaresNothing` and `TestAnIndexSeededFromAnotherCheckoutDeclaresNothing` make the forgery through `dev map`, and both then set the record to `built` by hand to show that it is the record that stops it. `rust/devmap-cli/tests/a_store_says_where_its_index_was_made.rs` checks each route into a store. **The forged code graph is still used**, as in the case above.
-- **By seeding from the main checkout, no.** `devmap build --seed-from`, which the session hook runs and an agent can run too, takes the main checkout's store only. The copy is believed because the original is that checkout's own and the main checkout's gate would believe it. When the agent could write that store, for example because the main checkout stands in the temp directory, it is not (`TestAWorktreeSeededFromAStoreTheAgentCouldWriteDeclaresNothing`). Ordinary worktrees keep their declared subsystems (`TestAWorktreeSeededFromItsMainCheckoutKeepsItsSubsystems`).
-- **When the state directory is somewhere unprotected, it could have.** `DEVMAP_HOME` may name a directory in the repository or in the temp directory, and `.devmap` or a directory in it may be a symbolic link to one. The gate now asks its own rules whether a task could be allowed to write the manifest, the store or the store's record, and applies no manifest if it could (`agentMayWrite`). `TestOpenGateIgnoresAManifestTheAgentCouldEdit` covers the directory and the links in the repository. The temp directory was checked by hand only, because test repositories are themselves in it.
+- **By writing a file through the gate, no.** `.devmap` and `.devcouncil` are protected paths. The refusal is a hard rule that runs before the task is read, so no plan, posture or operation reaches it, including through `..`, a different letter case or a hard link inside the repository. Shell redirections, `cp`, `ln -sf` and `rm` onto the file are refused as well. `TestAnAgentCannotEditTheFilesThatDecideItsScope` checks this, and it held before this change too: no rule in `policy/file.go` had to change. It depends on `policy.hard_rules.enabled`. An operator who turns that off (a repository's own `config.yaml` cannot) turns off this protection with the others.
+- **Through a second name in the temp directory, it could have.** The gate allows temp writes without looking for other names of the file. `ln .devmap/repo_map.json /tmp/m.json` is refused without a lease, but a task that allows `ln *` or `cp *` would have opened it. A manifest or a code graph with more than one name is not used, and neither is one whose record (`devmap.sqlite.artifacts.json`) has more than one.
+- **By having DevMap write the files, it could have.** `dev map *` needs no lease and the gate does not check which store it is given. An agent can copy the tree to the temp directory, add an import to the copy, run `dev map build` on it with a store of its own, and run `dev map manifest . --db <that store>`. Both files in `.devmap` are then the forged ones, and every stamp in them agrees. Until this change the forged code graph was used, and opened the directory its false import names. Now neither file is, because this repository's own store did not write them. They also are not when the agent runs a second export to make the real store's record name two other files. `TestAMapExportedFromAnotherStoreOpensNothing` runs both. Such an export leaves the gate without a map until someone runs `devmap build --manifest`.
+- **By having DevMap replace the store, it could have.** `devmap cache unpack` puts the index from an archive in the place of this repository's own and rebinds it to this repository, and `cache pull` and a daemon with relay settings do the same from a relay. `devmap seed` copies the index of another registered checkout, which may stand in the temp directory, where the gate lets an agent write. An agent could index a tree of its own, set the hashes in that index to the honest ones, import it here and export. Every other check passed, and the directory its false import names was opened, with the declared subsystem around it. Such an index is now recorded as `imported`, and neither file exported from it is used, whichever command, daemon or program ran DevMap to import it. `TestAnUnpackedIndexOpensNothing` and `TestAnIndexSeededFromAnotherCheckoutOpensNothing` make the forgery through `dev map`, and both then set the record to `built` by hand to show that it is the record that stops it. `rust/devmap-cli/tests/a_store_says_where_its_index_was_made.rs` checks each route into a store.
+- **By seeding from the main checkout, no.** `devmap build --seed-from`, which the session hook runs and an agent can run too, takes the main checkout's store only. The copy is believed because the original is that checkout's own and the main checkout's gate would believe it. When the agent could write that store, for example because the main checkout stands in the temp directory, it is not (`TestAWorktreeSeededFromAStoreTheAgentCouldWriteOpensNothing`). Ordinary worktrees keep their declared subsystems (`TestAWorktreeSeededFromItsMainCheckoutKeepsItsSubsystems`).
+- **When the state directory is somewhere unprotected, it could have.** `DEVMAP_HOME` may name a directory in the repository or in the temp directory, and `.devmap` or a directory in it may be a symbolic link to one. The gate now asks its own rules whether a task could be allowed to write the code graph, the manifest, the store or the store's record, and does not use what it could (`agentMayWrite`). `TestOpenGateIgnoresAMapTheAgentCouldEdit` covers the directory and the links in the repository. The temp directory was checked by hand only, because test repositories are themselves in it.
 - **Outside the gate, yes.** A program the agent is allowed to run can write any file the user can. This gate has never contained that.
+
+**Why the flags of `dev map` are not refused.** Refusing `--db`, `--output` and `--graph-output` on the lines that need no lease would close the export and not the import: `dev map cache unpack` and then a plain `dev map manifest .` use none of them. It would also have to follow every flag DevMap adds.
 
 **`dev map` no longer refuses the commands that import.** A version of this change that was never released refused `cache pull`, `cache unpack`, `seed` and `build --seed-from` by name. That list had to follow every command DevMap adds, and the agent's `PATH` decided which `dev` ran. The record covers what it covered, so these commands work through `dev map` again. Two rules stay, because they protect other checkouts and not this gate: `dev map cache push` is refused, since an agent without a task should not decide what everyone on a relay reads (`TestDevMapThroughThisHostPublishesNoIndex`), and `dev map` hands the relay token to `cache` alone, since DevMap's daemon pushes by itself when it has one (`TestDevMapThroughThisHostHandsNoDaemonTheRelayToken`).
 
 **Not closed here:**
 
-- An agent with no lease can still replace this checkout's index by importing one. That narrows its own gate and makes DevMap's answers here wrong until someone runs `devmap build --full --manifest`.
+- An agent with no lease can still replace this checkout's index by importing one, or its code graph by an export. That takes the map from its own gate, and from every other agent's in this checkout, and an import makes DevMap's answers here wrong until someone runs `devmap build --full --manifest`.
 - The record is as good as the `devmap` that wrote it. One of schema 48 from before this change copies an index with whatever record it holds, so an archive forged to say `built` for this repository's path would be believed. The gate refuses to start another devmap for an agent without a lease (`DEVMAP_BIN=…`, `PATH=…` and `env` in front of `dev map` are denied), so this needs an old one to be the installed one (`TestAnAgentWithoutATaskDoesNotChooseTheDevmap`).
 - DevMap names file contents by a 64-bit FNV-1a hash, which is not made to resist someone who looks for two contents with the same one. An agent that finds such a pair could show the index one and the tree the other. This is so for a store built here too.
-- With such a `DEVMAP_HOME`, `code_graph.json` is just as editable and is still used, as it was before this change. An agent that can edit it can add couplings.
-- Subsystems and couplings are derived from the repository's contents, package manifests and imports among them. An agent that changes those within its scope and runs `dev map build --manifest`, which it may, decides what the next gate reads. A real import it adds to its own planned file now opens the whole subsystem that import names, where it used to open one directory. The change has to stay in the tree for that: taking it out again makes the map stale.
-- The check trusts the `devmap` that `DEVMAP_BIN` or `PATH` names, as the rest of the host does, unless it is where the gate's own rules would let the agent write. A developer of DevMap whose `DEVMAP_BIN` is a build in the repository gets no declared subsystems.
+- **An export that lands while this store exports can be recorded as this store's own.** `write_consumer_artifacts` (`rust/devmap-query/src/artifacts.rs`) writes `repo_map.json`, then the code graph, then looks at both again by name to record them, and `devmap manifest` takes no lock. An agent without a lease can run both exports. Measured with DevMap 0.2.5 on 1,923 files (a code graph of 77 MB):
+  - `repo_map.json` is open to this for about 3 seconds, while the code graph is written. An export from another store, started when the file changed, was recorded as this store's own in 2 of 2 tries, and `devmap status` then called both files current. The checks of section 3 rest on that answer. What is left is that the forged map must agree with the code graph in generation, digests and files, which its maker can arrange. This was not carried through to a write that the gate allowed.
+  - The code graph is written last and is open for about 27 milliseconds when `--compact-graph-output` adds a file after it, and for less without. It was not hit: 0 of 7 aimed tries on that tree and 0 of 451 unaimed ones on a small one. That is no proof that it cannot be.
+
+  Closing it means that DevMap records each file from the handle that wrote it.
+- Subsystems and couplings are derived from the repository's contents, package manifests and imports among them. An agent that changes those within its scope and runs `dev map build --manifest`, which it may, decides what the next gate reads. A real import it adds to its own planned file now opens the whole subsystem that import names, where it used to open one directory. The change has to stay in the tree for that: taking it out again makes the map stale. The one directory stays open until the next `devmap build --manifest`, because a stale code graph is still used.
+- The check trusts the `devmap` that `DEVMAP_BIN` or `PATH` names, as the rest of the host does, unless it is where the gate's own rules would let the agent write. A developer of DevMap whose `DEVMAP_BIN` is a build in the repository gets no map.
 - A task that allows `devmap *`, or any program that can write a file, can replace the store. That is the last case in the list above.
 
 ## 5. Other readers of these files
 
 | Reader | Effect |
 |---|---|
-| `Registry.SubsystemAreas` (lease areas) and the PR gate pipeline, through `repomap.LoadForRoot` | now see the declared subsystems and layers; the PR gate report uses them for labels, not for its verdict. Each load over a matching pair now runs `devmap status`, with the `devmap` from `DEVMAP_BIN` or `PATH` even when the PR gate was given `--devmap`; without one they get the single-directory areas. They do not ask whether the agent could write that `devmap`, so one in the repository or a temp directory is run and believed here, and so is an index seeded from a store there; the write gate alone refuses both. The PR gate judges a commit in a snapshot whose store it unpacks, copies or moves there, so its index counts as imported and its labels are single directories |
+| `Registry.SubsystemAreas` (lease areas) and the PR gate pipeline, through `repomap.LoadForRoot` | now see the declared subsystems and layers; the PR gate report uses them for labels, not for its verdict. Each load over a matching pair now runs `devmap status`, with the `devmap` from `DEVMAP_BIN` or `PATH` even when the PR gate was given `--devmap`; without one they get the single-directory areas. They do not ask whether the agent could write that `devmap`, so one in the repository or a temp directory is run and believed here, and so is an index seeded from a store there; the write gate alone refuses both. They also use the code graph whoever wrote it, for these labels: a forged one can still give `devcouncil_checkout_task` and the PR gate report wrong area names. The lease areas come from the gate's own map when it has one. The PR gate judges a commit in a snapshot whose store it unpacks, copies or moves there, so its index counts as imported and its labels are single directories |
 | `verify.HasDevMapIndex`, through `repomap.RepoMapPath` | now finds a real `repo_map.json` and no longer accepts one at `graph/repo_map.json` |
 | Manvi, through `repomap.Load` and `LoadIfPresent` | **no wider.** Both now read only the graph they are given. Neither applies the declared subsystems, so at its next pin bump Manvi's gate stays narrower than this one until it calls `LoadForRoot` or `LoadForRootContext`, which run `devmap status`. Its cache is keyed on the graph file alone and would have to cover the manifest and the tree too |
 

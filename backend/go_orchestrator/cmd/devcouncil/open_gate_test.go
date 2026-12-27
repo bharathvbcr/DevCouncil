@@ -91,13 +91,14 @@ func writeDecision(t *testing.T, root, path string) policy.Decision {
 	return d
 }
 
-// The gate used to be built with a nil map, so this write was judged by the
-// same-directory fallback (b is not a's directory) and refused with
-// repo_map.unavailable.
-func TestOpenGateAllowsAnAdjacentSubsystemThroughTheNeighbourRung(t *testing.T) {
-	d := writeDecision(t, gateRepo(t, fiveAreaGraph(t)), "b/y.go")
+// The code graph on its own is a map: a real build's, with no manifest beside it,
+// allows a write into the directory the planned file imports and no other.
+func TestOpenGateJudgesByTheCodeGraphAlone(t *testing.T) {
+	root := packagesRepo(t)
+	mustDo(t, os.Remove(repomap.RepoMapPath(root)))
+	d, stderr := decideFor(t, root, webPage, svcLogin)
 	if d.Blocked() {
-		t.Fatalf("a write into a's neighbour b was refused: %s (%s) degraded=%v", d.Rule, d.Reason, d.Degraded)
+		t.Fatalf("a write into web's neighbour was refused: %s (%s) degraded=%v\n%s", d.Rule, d.Reason, d.Degraded, stderr)
 	}
 	if d.Reason != "File is in a neighboring subsystem of a planned file." {
 		t.Fatalf("allowed by the wrong rung: %q", d.Reason)
@@ -105,15 +106,32 @@ func TestOpenGateAllowsAnAdjacentSubsystemThroughTheNeighbourRung(t *testing.T) 
 	if len(d.Degraded) != 0 {
 		t.Fatalf("degraded = %v, want none", d.Degraded)
 	}
+	for _, target := range []string{svcBilling, isoAlone} {
+		d, _ := decideFor(t, root, webPage, target)
+		if !d.Blocked() || d.Rule != policy.RuleUnplannedScope {
+			t.Errorf("a write into %s, which web does not touch, = %s %s (%s)", target, d.Action, d.Rule, d.Reason)
+		}
+		if slices.Contains(d.Degraded, "repo_map.unavailable") {
+			t.Errorf("the map was loaded but the decision says it was not: %v", d.Degraded)
+		}
+	}
 }
 
-func TestOpenGateDeniesANonAdjacentSubsystemWithTheMap(t *testing.T) {
-	d := writeDecision(t, gateRepo(t, fiveAreaGraph(t)), "c/z.go")
-	if !d.Blocked() || d.Rule != policy.RuleUnplannedScope {
-		t.Fatalf("a write into c, which a does not touch, = %s %s (%s)", d.Action, d.Rule, d.Reason)
+// A graph that no store wrote opens nothing, though it is a good one: DevMap has not
+// said whose it is.
+func TestOpenGateDoesNotUseAGraphNoStoreWrote(t *testing.T) {
+	root := gateRepo(t, fiveAreaGraph(t))
+	t.Setenv("DEVMAP_BIN", testsupport.Devmap(t))
+	if m, err := repomap.Load(repomap.CodeGraphPath(root)); err != nil || !m.AreNeighbors("a", "b") {
+		t.Fatalf("control: the graph does not couple a and b: %v", err)
 	}
-	if slices.Contains(d.Degraded, "repo_map.unavailable") {
-		t.Fatalf("the map was loaded but the decision says it was not: %v", d.Degraded)
+	for _, path := range []string{"b/y.go", "c/z.go"} {
+		if d := writeDecision(t, root, path); !d.Blocked() || !slices.Contains(d.Degraded, "repo_map.unavailable") {
+			t.Errorf("a write into %s = %s %s degraded=%v, want a refusal under repo_map.unavailable", path, d.Action, d.Rule, d.Degraded)
+		}
+	}
+	if d := writeDecision(t, root, "a/x.go"); d.Blocked() {
+		t.Errorf("the planned file was refused: %s (%s)", d.Rule, d.Reason)
 	}
 }
 
@@ -295,14 +313,16 @@ func checkRealBuildVerdicts(t *testing.T, root string) {
 // Whatever is wrong with the manifest, the gate answers as the code graph alone
 // would and says why. The write only the manifest allows is refused; the
 // neighbour the graph itself shows stays allowed, so it is the manifest that was
-// dropped and not the map.
+// dropped and not the map. Among these are all the ways a map is merely out of date.
+//
+// Where what is wrong is the record that says whose files they are, the graph goes too.
 func TestOpenGateNeverWidensOnAManifestItCannotTrust(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		spoil func(t *testing.T, root, manifest string)
 		want  string
-		// unprotected: what is wrong is where the file is, so it is never opened.
-		unprotected bool
+		// unvouched: nothing is left to say that the graph is this checkout's own.
+		unvouched bool
 	}{
 		{"missing", func(t *testing.T, _, manifest string) {
 			mustDo(t, os.Remove(manifest))
@@ -319,7 +339,7 @@ func TestOpenGateNeverWidensOnAManifestItCannotTrust(t *testing.T) {
 		}, "is a symbolic link", false},
 		{"a symlink to the same bytes in the agent's reach", func(t *testing.T, root, manifest string) {
 			linkInstead(t, manifest, filepath.Join(root, "packages", "iso", "src", "map.json"))
-		}, "is not a protected path", true},
+		}, "is a symbolic link", false},
 		{"a directory", func(t *testing.T, _, manifest string) {
 			mustDo(t, os.Remove(manifest))
 			mustDo(t, os.Mkdir(manifest, 0o755))
@@ -367,10 +387,10 @@ func TestOpenGateNeverWidensOnAManifestItCannotTrust(t *testing.T) {
 		}, "has 2 names", false},
 		{"a record with a second name an agent may write", func(t *testing.T, root, _ string) {
 			hardLink(t, repomap.ArtifactStampPath(root), filepath.Join(t.TempDir(), "stamp.json"))
-		}, "devmap.sqlite.artifacts.json has 2 names", false},
+		}, "devmap.sqlite.artifacts.json has 2 names", true},
 		{"no record of what DevMap wrote", func(t *testing.T, root, _ string) {
 			mustDo(t, os.Remove(repomap.ArtifactStampPath(root)))
-		}, "no artifact stamp", false},
+		}, "no artifact stamp", true},
 		{"a record about whichever directory the host is in", func(t *testing.T, root, _ string) {
 			// What a store committed with "." for its root leaves behind.
 			stamp := repomap.ArtifactStampPath(root)
@@ -388,7 +408,7 @@ func TestOpenGateNeverWidensOnAManifestItCannotTrust(t *testing.T) {
 			mustDo(t, err)
 			mustDo(t, os.WriteFile(stamp, raw, 0o600))
 			t.Chdir(root)
-		}, `is about the files of "."`, false},
+		}, `is about the files of "."`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := packagesRepo(t)
@@ -401,17 +421,17 @@ func TestOpenGateNeverWidensOnAManifestItCannotTrust(t *testing.T) {
 			if !d.Blocked() || d.Rule != policy.RuleUnplannedScope {
 				t.Errorf("a write only the manifest allows = %s %s (%s)", d.Action, d.Rule, d.Reason)
 			}
-			wants := []string{tc.want}
-			if !tc.unprotected {
-				wants = append(wants, "repo map is degraded", "the declared subsystems were not applied")
+			wants := []string{tc.want, "repo map is degraded", "the declared subsystems were not applied"}
+			if tc.unvouched {
+				wants = []string{tc.want, "is not shown to be this checkout's own"}
 			}
 			for _, want := range wants {
 				if !strings.Contains(stderr, want) {
 					t.Errorf("stderr does not say %q:\n%s", want, stderr)
 				}
 			}
-			if d, _ := decideFor(t, root, webPage, svcLogin); d.Blocked() {
-				t.Errorf("the graph's own neighbour was refused: %s (%s) degraded=%v", d.Rule, d.Reason, d.Degraded)
+			if d, _ := decideFor(t, root, webPage, svcLogin); d.Blocked() != tc.unvouched {
+				t.Errorf("the graph's own neighbour = %s %s (%s) degraded=%v, want refused = %v", d.Action, d.Rule, d.Reason, d.Degraded, tc.unvouched)
 			}
 			if d, _ := decideFor(t, root, webPage, isoAlone); !d.Blocked() {
 				t.Errorf("a write into iso was allowed: %s", d.Reason)
@@ -430,17 +450,19 @@ func TestOpenGateKeepsTheManifestAcrossACommitThatChangesNoFile(t *testing.T) {
 	}
 }
 
-// A gate that cannot ask DevMap has not checked the manifest, which is not the
-// same as having checked it.
-func TestOpenGateWithholdsAManifestItCannotAskAbout(t *testing.T) {
+// A gate that cannot ask DevMap has not checked the files, which is not the same as
+// having checked them.
+func TestOpenGateUsesNoMapItCannotAskAbout(t *testing.T) {
 	root := packagesRepo(t)
 	t.Setenv("DEVMAP_BIN", filepath.Join(t.TempDir(), "absent"))
-	d, stderr := decideFor(t, root, webPage, svcBilling)
-	if !d.Blocked() {
-		t.Errorf("allowed: %s", d.Reason)
-	}
-	if !strings.Contains(stderr, "were not applied") || !strings.Contains(stderr, "DEVMAP_BIN") {
-		t.Errorf("stderr does not say why:\n%s", stderr)
+	for _, target := range []string{svcLogin, svcBilling} {
+		d, stderr := decideFor(t, root, webPage, target)
+		if !d.Blocked() || !slices.Contains(d.Degraded, "repo_map.unavailable") {
+			t.Errorf("write %s = %s %s degraded=%v, want a refusal under repo_map.unavailable", target, d.Action, d.Rule, d.Degraded)
+		}
+		if !strings.Contains(stderr, "is not shown to be this checkout's own") || !strings.Contains(stderr, "DEVMAP_BIN") {
+			t.Errorf("stderr does not say why:\n%s", stderr)
+		}
 	}
 }
 
@@ -479,7 +501,7 @@ func scriptedDevmap(t *testing.T, path, script string) {
 	mustDo(t, os.WriteFile(path, []byte("#!/bin/sh\n"+script+"\n"), 0o755))
 }
 
-// The program whose word applies the manifest must not be one the judged agent
+// The program whose word the map is used on must not be one the judged agent
 // can write. Each planted devmap here passes the question to the real one, so the
 // answer is true and it is only where the program is that decides; and it leaves a
 // mark, because one that is not believed must not be run either.
@@ -488,9 +510,12 @@ func TestOpenGateDoesNotAskADevmapTheAgentCouldWrite(t *testing.T) {
 		t.Helper()
 		mark := filepath.Join(root, ".devcouncil", "ran")
 		scriptedDevmap(t, planted, ": > '"+mark+"'\nexec '"+real+"' \"$@\"")
-		d, stderr := decideFor(t, root, webPage, svcBilling)
+		if d, _ := decideFor(t, root, webPage, svcBilling); !d.Blocked() {
+			t.Errorf("a declared subsystem was opened on the word of %s: %s", planted, d.Reason)
+		}
+		d, stderr := decideFor(t, root, webPage, svcLogin)
 		if !d.Blocked() {
-			t.Errorf("allowed on the word of %s: %s", planted, d.Reason)
+			t.Errorf("the code graph was used on the word of %s: %s", planted, d.Reason)
 		}
 		if !strings.Contains(stderr, "could write the devmap that would be asked") {
 			t.Errorf("stderr does not say why:\n%s", stderr)
@@ -522,8 +547,8 @@ func TestOpenGateDoesNotAskADevmapTheAgentCouldWrite(t *testing.T) {
 }
 
 // The MCP host builds its gate before it answers `initialize`, and what starts it
-// gives up after 30 seconds. A devmap that never answers may cost the declared
-// subsystems and not the host.
+// gives up after 30 seconds. A devmap that never answers may cost the map and not the
+// host.
 func TestMCPStartupOutlivesADevmapThatDoesNotAnswer(t *testing.T) {
 	root := packagesRepo(t)
 	stuck := filepath.Join(t.TempDir(), "devmap")
@@ -548,7 +573,7 @@ func TestMCPStartupOutlivesADevmapThatDoesNotAnswer(t *testing.T) {
 // Two worktrees of one repository can stand at one commit and hold different
 // files. A state directory named by DEVMAP_HOME is the sibling's account of the
 // sibling's files, not of these.
-func TestOpenGateIgnoresASiblingWorktreesManifest(t *testing.T) {
+func TestOpenGateIgnoresASiblingWorktreesMap(t *testing.T) {
 	root := packagesRepo(t)
 	sibling := filepath.Join(t.TempDir(), "sibling")
 	runAt(t, root, testsupport.Tool(t, "git"), "worktree", "add", "-q", "--detach", sibling)
@@ -560,12 +585,14 @@ func TestOpenGateIgnoresASiblingWorktreesManifest(t *testing.T) {
 	}
 
 	t.Setenv(repomap.DevmapHomeEnv, filepath.Join(sibling, ".devmap"))
-	d, stderr := decideFor(t, root, isoAlone, svcBilling)
-	if !d.Blocked() {
-		t.Errorf("the sibling's uncommitted import decided this worktree's gate: %s", d.Reason)
-	}
-	if !strings.Contains(stderr, "were not applied") {
-		t.Errorf("stderr does not say the sibling's manifest was left out:\n%s", stderr)
+	for _, target := range []string{svcLogin, svcBilling} {
+		d, stderr := decideFor(t, root, isoAlone, target)
+		if !d.Blocked() {
+			t.Errorf("the sibling's uncommitted import opened %s here: %s", target, d.Reason)
+		}
+		if !strings.Contains(stderr, "is not shown to be this checkout's own") {
+			t.Errorf("stderr does not say the sibling's map was left out:\n%s", stderr)
+		}
 	}
 }
 
@@ -574,9 +601,9 @@ const isoImportsLogin = "import { login } from \"../../svc/src/auth/login\";\nex
 
 // `dev map *` needs no lease and may be given any store to export from, so an
 // agent can have DevMap itself overwrite both files the gate reads with the map
-// of another tree. What it gains must stay what the code graph alone gave it: the
-// directory a forged import names, and not the subsystem around it.
-func TestAMapExportedFromAnotherStoreDeclaresNothing(t *testing.T) {
+// of another tree. It must gain nothing: neither the subsystem around the directory
+// a forged import names, nor that directory.
+func TestAMapExportedFromAnotherStoreOpensNothing(t *testing.T) {
 	const forged, store = "state/tree", "state/forged.sqlite"
 	for name, export := range map[string][]string{
 		"both files": {"manifest . --db " + store},
@@ -607,22 +634,37 @@ func TestAMapExportedFromAnotherStoreDeclaresNothing(t *testing.T) {
 				runAt(t, root, testsupport.Devmap(t), strings.Fields(args)...)
 			}
 
-			// Not closed, and written down in docs/repo-map-gate-security-impact.md:
-			// the forged code graph is believed about its own direct imports, as it
-			// was before the gate read a manifest. It also shows that the export
-			// did reach the files the gate reads.
-			if d, _ := decideFor(t, root, isoAlone, svcLogin); d.Blocked() {
-				t.Errorf("the forged import opened nothing (%s): the export missed, or the residue is closed and the security statement is out of date", d.Reason)
+			if !graphCouples(t, root, isoAlone, svcLogin) {
+				t.Fatal("control: the export did not reach the code graph the gate reads")
 			}
-			d, stderr := decideFor(t, root, isoAlone, svcBilling)
-			if !d.Blocked() {
-				t.Errorf("a forged map opened a declared subsystem: %s", d.Reason)
+			for _, target := range []string{svcLogin, svcBilling} {
+				d, stderr := decideFor(t, root, isoAlone, target)
+				if !d.Blocked() {
+					t.Errorf("a forged map opened %s: %s", target, d.Reason)
+				}
+				if !slices.Contains(d.Degraded, "repo_map.unavailable") || !strings.Contains(stderr, "is not shown to be this checkout's own") {
+					t.Errorf("degraded = %v, and stderr does not say the forged graph was left out:\n%s", d.Degraded, stderr)
+				}
 			}
-			if !strings.Contains(stderr, "were not applied") {
-				t.Errorf("stderr does not say the forged manifest was left out:\n%s", stderr)
+
+			runAt(t, root, testsupport.Devmap(t), "build", "--manifest")
+			if d, stderr := decideFor(t, root, webPage, svcLogin); d.Blocked() {
+				t.Errorf("after `devmap build --manifest` the graph is still left out: %s\n%s", d.Reason, stderr)
+			}
+			if d, _ := decideFor(t, root, isoAlone, svcLogin); !d.Blocked() {
+				t.Errorf("the forged import outlived `devmap build --manifest`: %s", d.Reason)
 			}
 		})
 	}
+}
+
+// graphCouples reports whether the code graph on disk, whoever wrote it, couples the
+// directories of two files.
+func graphCouples(t *testing.T, root, a, b string) bool {
+	t.Helper()
+	m, err := repomap.Load(repomap.CodeGraphPath(root))
+	mustDo(t, err)
+	return m.AreNeighbors(filepath.ToSlash(filepath.Dir(a)), filepath.ToSlash(filepath.Dir(b)))
 }
 
 // forgeIndex makes the index at db say that iso imports svc, which only the files of
@@ -681,22 +723,27 @@ func devMap(t *testing.T, args ...string) {
 	}
 }
 
-// checkForgedIndexDeclaresNothing holds the gate of a checkout whose index was
-// forged to what it allows without one, for the reason given in want. Then it has
-// the store claim that the index was made here, which must open the gate: if it does
-// not, something else refused and nothing was tested.
-func checkForgedIndexDeclaresNothing(t *testing.T, root, want string) {
+// checkForgedIndexOpensNothing holds the gate of a checkout whose index was forged to
+// what it allows without one, for the reason given in want: neither the directory the
+// false import names nor the subsystem around it. Then it has the store claim that the
+// index was made here, which must open both: if it does not, something else refused and
+// nothing was tested.
+func checkForgedIndexOpensNothing(t *testing.T, root, want string) {
 	t.Helper()
-	d, stderr := decideFor(t, root, isoAlone, svcBilling)
-	if !d.Blocked() {
-		t.Errorf("a forged index opened a declared subsystem: %s", d.Reason)
-	}
-	if !strings.Contains(stderr, want) || !strings.Contains(stderr, "`devmap build --full --manifest`") {
-		t.Errorf("stderr does not say %q and what to do:\n%s", want, stderr)
+	for _, target := range []string{svcLogin, svcBilling} {
+		d, stderr := decideFor(t, root, isoAlone, target)
+		if !d.Blocked() {
+			t.Errorf("a forged index opened %s: %s", target, d.Reason)
+		}
+		if !strings.Contains(stderr, want) || !strings.Contains(stderr, "`devmap build --full --manifest`") {
+			t.Errorf("stderr does not say %q and what to do:\n%s", want, stderr)
+		}
 	}
 	sqlite(t, repomap.StorePath(root), "UPDATE index_origin SET origin = 'built', donor = NULL")
-	if d, stderr := decideFor(t, root, isoAlone, svcBilling); d.Blocked() {
-		t.Fatalf("control: the same index was refused when it claims to be built here (%s)\n%s", d.Reason, stderr)
+	for _, target := range []string{svcLogin, svcBilling} {
+		if d, stderr := decideFor(t, root, isoAlone, target); d.Blocked() {
+			t.Fatalf("control: the same index did not open %s when it claims to be built here (%s)\n%s", target, d.Reason, stderr)
+		}
 	}
 }
 
@@ -704,7 +751,7 @@ func checkForgedIndexDeclaresNothing(t *testing.T, root, want string) {
 // stored in it. An agent can therefore pack an index of its own making and unpack it
 // here. The gate must see that it was not made here, and see it again after a build
 // that does not make it anew.
-func TestAnUnpackedIndexDeclaresNothing(t *testing.T) {
+func TestAnUnpackedIndexOpensNothing(t *testing.T) {
 	root := packagesRepo(t)
 	tree := forgedTree(t, root)
 	db, archive := filepath.Join(tree, "forged.sqlite"), filepath.Join(tree, "forged.tgz")
@@ -714,15 +761,51 @@ func TestAnUnpackedIndexDeclaresNothing(t *testing.T) {
 	t.Chdir(root)
 	devMap(t, "cache", "unpack", "--allow-plaintext", "--allow-foreign-repo", "--in", archive)
 	devMap(t, "manifest", ".")
-	checkForgedIndexDeclaresNothing(t, root, "the index was imported")
+	checkForgedIndexOpensNothing(t, root, "the index was imported")
 
 	devMap(t, "cache", "unpack", "--allow-plaintext", "--allow-foreign-repo", "--in", archive)
 	devMap(t, "build", "--manifest", "--full")
-	if d, _ := decideFor(t, root, isoAlone, svcBilling); !d.Blocked() {
-		t.Errorf("a full build kept the forged import: %s", d.Reason)
+	for _, target := range []string{svcLogin, svcBilling} {
+		if d, _ := decideFor(t, root, isoAlone, target); !d.Blocked() {
+			t.Errorf("a full build kept the forged import, which opened %s: %s", target, d.Reason)
+		}
 	}
 	if d, stderr := decideFor(t, root, webPage, svcBilling); d.Blocked() {
 		t.Errorf("after a full build the declared subsystems are still withheld: %s\n%s", d.Reason, stderr)
+	}
+}
+
+// A full build makes the store this checkout's own again, and need not rewrite the code
+// graph. The one an import left behind must not be taken for the new store's.
+func TestAFullBuildDoesNotVouchForTheGraphAnImportLeft(t *testing.T) {
+	for name, builds := range map[string][]string{
+		"no file is written":           {"build --full"},
+		"only the map is written":      {"build --full --repo-map"},
+		"the map is written after it":  {"build --full", "manifest . --repo-map-only"},
+		"a build after it writes none": {"build --full", "build"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := packagesRepo(t)
+			tree := forgedTree(t, root)
+			db, archive := filepath.Join(tree, "forged.sqlite"), filepath.Join(tree, "forged.tgz")
+			forgeIndex(t, root, tree, db)
+			runAt(t, tree, testsupport.Devmap(t), "cache", "pack", "--allow-plaintext", "--root", tree, "--db", db, "--out", archive)
+			t.Chdir(root)
+			devMap(t, "cache", "unpack", "--allow-plaintext", "--allow-foreign-repo", "--in", archive)
+			devMap(t, "manifest", ".")
+			for _, build := range builds {
+				devMap(t, strings.Fields(build)...)
+			}
+			if origin := sqlite(t, repomap.StorePath(root), "SELECT origin FROM index_origin"); origin != "built" {
+				t.Fatalf("control: the store says %q after a full build", origin)
+			}
+			if !graphCouples(t, root, isoAlone, svcLogin) {
+				t.Fatal("control: the build rewrote the code graph, so nothing was tested")
+			}
+			if d, _ := decideFor(t, root, isoAlone, svcLogin); !d.Blocked() {
+				t.Errorf("the graph the import left was believed: %s", d.Reason)
+			}
+		})
 	}
 }
 
@@ -751,7 +834,7 @@ func TestAnAgentWithoutATaskDoesNotChooseTheDevmap(t *testing.T) {
 
 // The index of another checkout is vouched for in the same way, and one may stand
 // where the agent can write it, such as the temp directory.
-func TestAnIndexSeededFromAnotherCheckoutDeclaresNothing(t *testing.T) {
+func TestAnIndexSeededFromAnotherCheckoutOpensNothing(t *testing.T) {
 	root := packagesRepo(t)
 	donor, lane := worktreeOf(t, root), worktreeOf(t, root)
 	writeIn(t, donor, isoAlone, isoImportsLogin)
@@ -761,7 +844,7 @@ func TestAnIndexSeededFromAnotherCheckoutDeclaresNothing(t *testing.T) {
 	t.Chdir(lane)
 	devMap(t, "seed", "--from", donor)
 	devMap(t, "manifest", ".")
-	checkForgedIndexDeclaresNothing(t, lane, "the index was imported")
+	checkForgedIndexOpensNothing(t, lane, "the index was imported")
 }
 
 // The session hook starts the index of a new worktree from its main checkout's. That
@@ -780,7 +863,7 @@ func TestAWorktreeSeededFromItsMainCheckoutKeepsItsSubsystems(t *testing.T) {
 }
 
 // Unless the agent this gate judges could have written the main checkout's store.
-func TestAWorktreeSeededFromAStoreTheAgentCouldWriteDeclaresNothing(t *testing.T) {
+func TestAWorktreeSeededFromAStoreTheAgentCouldWriteOpensNothing(t *testing.T) {
 	root := packagesRepo(t)
 	lane := worktreeOf(t, root)
 	t.Chdir(lane)
@@ -791,12 +874,14 @@ func TestAWorktreeSeededFromAStoreTheAgentCouldWriteDeclaresNothing(t *testing.T
 	if !agentMayWrite(lane, repomap.StorePath(root)) {
 		t.Skip("the test's worktree is in a temp directory that TMPDIR does not name")
 	}
-	d, stderr := decideFor(t, lane, webPage, svcBilling)
-	if !d.Blocked() {
-		t.Errorf("allowed on the word of a store the agent could write: %s", d.Reason)
-	}
-	if want := "could write the store this index was copied from"; !strings.Contains(stderr, want) {
-		t.Errorf("stderr does not say %q:\n%s", want, stderr)
+	for _, target := range []string{svcLogin, svcBilling} {
+		d, stderr := decideFor(t, lane, webPage, target)
+		if !d.Blocked() {
+			t.Errorf("a store the agent could write opened %s: %s", target, d.Reason)
+		}
+		if want := "could write the store this index was copied from"; !strings.Contains(stderr, want) {
+			t.Errorf("stderr does not say %q:\n%s", want, stderr)
+		}
 	}
 }
 
@@ -1003,20 +1088,19 @@ func TestAnAgentCannotEditTheFilesThatDecideItsScope(t *testing.T) {
 
 // DEVMAP_HOME can put the state directory at a path no rule protects, and a
 // symbolic link can do the same to .devmap. An agent could then plan
-// repo_map.json and declare the whole repository one subsystem, so a manifest
-// kept there is not applied however fresh it is.
-func TestOpenGateIgnoresAManifestTheAgentCouldEdit(t *testing.T) {
+// repo_map.json and declare the whole repository one subsystem, or the code graph and
+// couple all of it, so files kept there are not used however fresh they are.
+func TestOpenGateIgnoresAMapTheAgentCouldEdit(t *testing.T) {
 	check := func(t *testing.T, root string) {
 		t.Helper()
-		d, stderr := decideFor(t, root, webPage, svcBilling)
-		if !d.Blocked() {
-			t.Errorf("a manifest at an unprotected path widened the gate: %s", d.Reason)
-		}
-		if !strings.Contains(stderr, "is not a protected path") {
-			t.Errorf("stderr does not say the manifest was left out:\n%s", stderr)
-		}
-		if d, _ := decideFor(t, root, webPage, svcLogin); d.Blocked() {
-			t.Errorf("the graph's own neighbour was refused: %s (%s) degraded=%v", d.Rule, d.Reason, d.Degraded)
+		for _, target := range []string{svcLogin, svcBilling} {
+			d, stderr := decideFor(t, root, webPage, target)
+			if !d.Blocked() {
+				t.Errorf("a map at an unprotected path opened %s: %s", target, d.Reason)
+			}
+			if !strings.Contains(stderr, "is not a protected path") {
+				t.Errorf("stderr does not say the map was left out:\n%s", stderr)
+			}
 		}
 	}
 	t.Run("DEVMAP_HOME inside the repository", func(t *testing.T) {
@@ -1034,7 +1118,7 @@ func TestOpenGateIgnoresAManifestTheAgentCouldEdit(t *testing.T) {
 		check(t, root)
 	})
 	t.Run("the store's directory linked to one in the repository", func(t *testing.T) {
-		// The manifest is protected here and the record that vouches for it is not.
+		// Both files are protected here and the record that vouches for them is not.
 		root := packagesRepo(t)
 		mustDo(t, os.Rename(filepath.Join(root, ".devmap", "codeintel"), filepath.Join(root, "state")))
 		if err := os.Symlink(filepath.Join("..", "state"), filepath.Join(root, ".devmap", "codeintel")); err != nil {
