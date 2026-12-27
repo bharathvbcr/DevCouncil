@@ -147,9 +147,10 @@ these meet the rule their spelling with a blank meets, and no more than that:
 
 A `cmd /C` in a subshell is now read like one outside it. In `(cmd /C '...')` the first
 word is `(cmd`, so the files the string writes were not named: `(cmd /C 'echo x >
-AGENTS.md')`, or the same into a file the organisation or the task forbids, was admitted in
-yolo, and in strict and dev a refusal of the string carried the marker a host may soften
-on. Brackets change neither now (`TestCmdInASubshellIsJudgedAsItIsAlone`).
+AGENTS.md')`, or the same into a file the organisation forbids, was admitted in yolo, and
+in strict and dev a refusal of the string carried the marker a host may soften on. The
+brackets of a subshell change neither now (`TestCmdInASubshellIsJudgedAsItIsAlone`).
+Other shell forms still do ("Residual risk").
 
 ## Residual risk
 
@@ -175,6 +176,11 @@ on. Brackets change neither now (`TestCmdInASubshellIsJudgedAsItIsAlone`).
   repository meets the forbidden lists there is known from reading the code; its test
   (`TestCmdDrivePathIntoADriveRootMeetsItsTwinsRule`) runs only on Windows and has not
   run. That, and the line in the issue, need a Windows CI run.
+- **Some shell forms around a command still hide what it writes.** They are older than
+  this change and most hide the writes of `tee AGENTS.md` too: the body of a function or
+  a `for ((…))`, an arm of `case`, `$((…) )`, and a quote or bracket in a comment with a
+  command on the line after it. In yolo `cmd /C 'echo x > AGENTS.md'` is admitted in
+  each. The last two also hide a command from the rules of strict and dev.
 - **A directory is judged by its own name.** `grep -r x C:\d` is admitted in every
   posture, as it is for `/d`, whatever credential files lie beneath.
 - **Gaps older than this change stand.** Inside `cmd /C`: `xargs mytool` and
