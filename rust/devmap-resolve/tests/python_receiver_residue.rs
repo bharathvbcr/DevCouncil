@@ -869,3 +869,40 @@ fn an_annotated_self_field_types_its_receiver() {
         assert!(!bound(annotation), "`{annotation}` typed the receiver");
     }
 }
+
+/// `x = x.go()` asks for the type of `x` to find the type of `x`. The question
+/// has no answer, and asking it must end: it used to overflow the stack and
+/// abort the build.
+#[test]
+fn a_module_value_built_from_itself_has_no_type() {
+    let class = "class Kind:\n    def go(self) -> 'Kind':\n        return self\n\n\n";
+    let used = "\n\ndef use():\n    x.go()\n    y.go()\n";
+    for values in [
+        "x = x.go()\ny = 1\n",
+        "x = y.go()\ny = x.go()\n",
+        "import other\nx = other.x.go()\ny = 1\n",
+        "from other import x as z\nx = z.go()\ny = 1\n",
+    ] {
+        let res = resolve(&[
+            ("m.py", &format!("{class}{values}{used}")),
+            ("other.py", "import m\nx = m.x.go()\n"),
+        ]);
+        assert_eq!(calls_from(&res, "m.py::use"), [""; 0], "{values}");
+    }
+    let res = resolve(&[(
+        "m.py",
+        &format!("{class}x = Kind()\ny = x.go()\n\n\ndef use():\n    y.go()\n"),
+    )]);
+    assert_eq!(
+        calls_from(&res, "m.py::use"),
+        ["m.py::Kind.go"],
+        "a chain that ends is still followed"
+    );
+    let chain: String = (1..5000)
+        .map(|i| format!("v{i} = v{}.go()\n", i - 1))
+        .collect();
+    resolve(&[(
+        "m.py",
+        &format!("{class}v0 = Kind()\n{chain}\n\ndef use():\n    v4999.go()\n"),
+    )]);
+}
