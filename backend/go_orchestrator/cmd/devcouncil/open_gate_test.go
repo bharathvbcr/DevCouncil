@@ -726,6 +726,31 @@ func TestImportsIndex(t *testing.T) {
 	}
 }
 
+// A devmap daemon with a relay token pulls an index by itself, whichever command
+// started it.
+func TestDevMapThroughThisHostHandsNoDaemonTheRelayToken(t *testing.T) {
+	environ := []string{"PATH=/bin", "GITPULSE_RELAY_URL=http://r", "GITPULSE_RELAY_TOKEN=t", "DEVMAP_AUTOSPAWN=1"}
+	for line, token := range map[string]bool{
+		"serve": false, "--root /x serve": false, "status": false, "hook session-start": false, "mcp": false, "": false,
+		"search cache": false, "-vv cache push": false,
+		"cache push": true, "--json cache status": true, "-- cache status": true,
+	} {
+		env := devmapEnv(strings.Fields(line), environ)
+		if got := slices.Contains(env, "GITPULSE_RELAY_TOKEN=t"); got != token {
+			t.Errorf("`dev map %s` hands devmap the relay token: %v, want %v", line, got, token)
+		}
+		if token && env[len(env)-1] != "DEVMAP_AUTOSPAWN=0" {
+			t.Errorf("`dev map %s` can start a daemon with the relay token", line)
+		}
+		if !slices.Contains(env, "PATH=/bin") {
+			t.Errorf("`dev map %s` lost the rest of the environment", line)
+		}
+	}
+	if len(environ) != 4 || environ[2] != "GITPULSE_RELAY_TOKEN=t" {
+		t.Errorf("the caller's environment was changed: %v", environ)
+	}
+}
+
 // DevMap answers with the longest area over both of its tiers and lists at most
 // 64 of each. Every file's own row names its area whether or not the area made
 // the list, so neither a nested area nor one the cap dropped may be taken for

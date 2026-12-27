@@ -715,6 +715,20 @@ func importsIndex(args []string) bool {
 	return slices.Contains(tail, "unpack") || slices.Contains(tail, "pull") || slices.Contains(tail, "seed")
 }
 
+// devmapEnv is the environment devmap gets from this command. DevMap's daemon, which
+// `serve` is and other commands can start, pulls an index from the relay by itself
+// when it finds a relay token, so only `cache` (whose `pull` importsIndex refuses)
+// gets the token, and `cache` starts no daemon.
+func devmapEnv(args, environ []string) []string {
+	if _, tail, ok := peelDevmapGlobals(args); ok && len(tail) > 0 && tail[0] == "cache" {
+		return append(slices.Clip(environ), "DEVMAP_AUTOSPAWN=0")
+	}
+	return slices.DeleteFunc(slices.Clone(environ), func(entry string) bool {
+		name, _, _ := strings.Cut(entry, "=")
+		return strings.EqualFold(name, "GITPULSE_RELAY_TOKEN")
+	})
+}
+
 func runDevmap(args []string) int {
 	if importsIndex(args) {
 		console.Errorln("devcouncil: an index from an archive, a relay or another checkout is not imported through this command, because " +
@@ -733,6 +747,7 @@ func runDevmap(args []string) int {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
 	proc.ConfigureGroup(cmd)
+	cmd.Env = devmapEnv(args, os.Environ())
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
