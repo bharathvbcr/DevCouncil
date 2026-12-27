@@ -273,6 +273,9 @@ type ImplementerCache = HashMap<(TypeKey, Option<String>), (Option<Arc<Vec<TypeK
 
 type CachedGoImports = (BTreeMap<String, ImportTarget>, Vec<u64>);
 type CachedMethodNames = (Arc<BTreeSet<String>>, Vec<u64>);
+/// Method names per `(type, whether the caller is a test file)`: a test file sees
+/// the declarations of `_test.go` files and no other caller does.
+type MethodNameCache = HashMap<(TypeKey, bool), CachedMethodNames>;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct GoModel {
@@ -283,7 +286,7 @@ pub(super) struct GoModel {
     dot_importers: TrackedSet<String>,
     incomplete_dirs: TrackedSet<String>,
     #[serde(skip)]
-    type_method_names: Mutex<HashMap<TypeKey, CachedMethodNames>>,
+    type_method_names: Mutex<MethodNameCache>,
     #[serde(skip)]
     implementers: Mutex<ImplementerCache>,
 }
@@ -1042,12 +1045,13 @@ impl Resolver {
 
     /// Method names `ty` has, declared or promoted.
     fn go_method_names(&self, key: &TypeKey, from: &str) -> Arc<BTreeSet<String>> {
+        let cache_key = (key.clone(), from.ends_with("_test.go"));
         if let Some((cached, captured)) = self
             .go_model
             .type_method_names
             .lock()
             .ok()
-            .and_then(|cache| cache.get(key).cloned())
+            .and_then(|cache| cache.get(&cache_key).cloned())
         {
             deps::record_buckets(&captured);
             return cached;
@@ -1101,7 +1105,7 @@ impl Resolver {
         deps::record_buckets(&captured);
         let names = Arc::new(names);
         if let Ok(mut cache) = self.go_model.type_method_names.lock() {
-            cache.insert(key.clone(), (Arc::clone(&names), captured));
+            cache.insert(cache_key, (Arc::clone(&names), captured));
         }
         names
     }
@@ -1762,4 +1766,43 @@ enum IfaceLookup {
     External(String),
     Incomplete,
     Absent,
+}
+
+#[cfg(all(test, feature = "parse"))]
+mod tests {
+    use super::*;
+    use devmap_extract::extract_file;
+
+    /// Files are resolved in any order over one cache, so what a test file sees
+    /// must not be what the file resolved before it saw.
+    #[test]
+    fn method_names_are_cached_per_what_the_caller_can_see() {
+        let extractions = [
+            extract_file("p/a.go", "package p\n\ntype T struct{ Extra }\n"),
+            extract_file(
+                "p/extra.go",
+                "package p\n\ntype Extra struct{ Deep }\n\ntype Deep struct{}\n\nfunc (Deep) M() {}\n",
+            ),
+            // A second `Extra`, which only a test file sees: to it the name is two
+            // types, and what `T` promotes through it is unknown.
+            extract_file("p/a_test.go", "package p\n\ntype Extra struct{}\n"),
+        ];
+        let key = TypeKey {
+            pkg: ("p".to_string(), "p".to_string()),
+            name: "T".to_string(),
+        };
+        let mut callers = ["p/a.go", "p/a_test.go"];
+        for _ in 0..2 {
+            let mut resolver = Resolver::new();
+            resolver.index_extractions(&extractions);
+            for from in callers {
+                assert_eq!(
+                    resolver.go_method_names(&key, from).contains("M"),
+                    !from.ends_with("_test.go"),
+                    "as {from} sees it, asked in the order {callers:?}"
+                );
+            }
+            callers.reverse();
+        }
+    }
 }
