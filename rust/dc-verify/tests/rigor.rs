@@ -840,7 +840,7 @@ fn secret_scan_gates_double_brace_templates_by_file_extension() {
         assert_eq!(
             findings.len(),
             1,
-            "{path} should produce one secret_scan finding: {findings:?}"
+            "{path} should produce one secret_scan finding"
         );
         assert_eq!(findings[0].gate, "secret_scan");
         assert_eq!(findings[0].severity, Severity::Blocking);
@@ -856,9 +856,10 @@ fn secret_scan_gates_double_brace_templates_by_file_extension() {
         "views/client.hbs",
     ] {
         let findings = scan_secrets(&[diff_of(path, &[(4, template_expr)])]);
-        assert!(
-            findings.is_empty(),
-            "{path} should suppress closed double-brace template syntax: {findings:?}"
+        assert_eq!(
+            findings.len(),
+            0,
+            "{path} should suppress closed double-brace template syntax"
         );
         // Credentials outside `{{...}}` or hidden behind a comment `{{` are
         // still blocked even in template files.
@@ -870,7 +871,7 @@ fn secret_scan_gates_double_brace_templates_by_file_extension() {
         assert_eq!(
             findings.len(),
             1,
-            "{path} must still catch credentials outside real template blocks: {findings:?}"
+            "{path} must still catch credentials outside real template blocks"
         );
     }
 
@@ -882,9 +883,10 @@ fn secret_scan_gates_double_brace_templates_by_file_extension() {
         "docker-compose.yml",
     ] {
         let findings = scan_secrets(&[diff_of(path, &[(2, "api_key: ${API_KEY:?missing}")])]);
-        assert!(
-            findings.is_empty(),
-            "{path} flagged genuine parameter expansion: {findings:?}"
+        assert_eq!(
+            findings.len(),
+            0,
+            "{path} flagged genuine parameter expansion"
         );
     }
 }
