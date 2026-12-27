@@ -1409,10 +1409,24 @@ describe("pr-gate-post.yml progress and settle jobs", () => {
     assert.match(cond, /\(needs\.analysis\.result != 'cancelled' \|\| needs\.announce\.outputs\.status_pending != 'true'\)$/);
   });
 
+  it("skips the analysis, but not the status, when the pull request is superseded", () => {
+    const analysis = job("analysis");
+    assert.match(analysis, /^ {6}superseded: \$\{\{ steps\.pr\.outputs\.superseded \}\}$/m);
+    const steps = analysis.split(/^ {6}- name: /m).slice(1);
+    const resolve = steps.findIndex((s) => /^ {8}id: pr$/m.test(s));
+    assert.ok(resolve >= 0 && steps.length > resolve + 1);
+    for (const s of steps.slice(resolve + 1)) {
+      assert.match(s, /^ {8}if: .*steps\.pr\.outputs\.superseded != 'true'/m, s.split("\n", 1)[0]);
+    }
+    // `post` still runs, to put an `error` status on the commit.
+    assert.doesNotMatch(value(job("post"), "if"), /superseded/);
+    assert.match(job("post"), /^ {10}ANALYSIS_SUPERSEDED: \$\{\{ needs\.analysis\.outputs\.superseded \}\}$/m);
+  });
+
   it("settles on every path that has no result", () => {
     const settle = job("settle");
     assert.equal(value(settle, "needs"), "[announce, analysis, post]");
-    assert.equal(value(settle, "if"), "always() && needs.post.result != 'success' && needs.announce.outputs.pr_number != ''");
+    assert.equal(value(settle, "if"), "always() && (needs.post.result != 'success' || needs.analysis.outputs.superseded == 'true') && needs.announce.outputs.pr_number != ''");
   });
 
   it("lets a newer push cancel only an analysis of the same head branch", () => {

@@ -69,7 +69,10 @@ type PostConfig struct {
 	WorkflowRunHeadSHA    string
 	WorkflowRunHeadRepoID int64
 	AnalysisResult        string
-	Scrubber              *redact.Scrubber
+	// Superseded is set if the analysis found nothing left to review, and so made
+	// no artifacts. It can only lead to an `error` status.
+	Superseded bool
+	Scrubber   *redact.Scrubber
 }
 
 // ManviReviewArtifact is the bounded subset of `manvi review --json`
@@ -242,7 +245,8 @@ func ReadRegularFileBounded(path string, maxBytes int64) ([]byte, error) {
 //
 // On any missing, symlinked, oversized, malformed, mismatched, or stale
 // artifact, it fails closed by posting an `error` commit status on
-// cfg.WorkflowRunHeadSHA before returning an error.
+// cfg.WorkflowRunHeadSHA before returning an error. If the only problem is that
+// the pull request closed or has a newer head, that error is ErrPullRequestSuperseded.
 func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostConfig) error {
 	if client == nil {
 		return errors.New("devcouncil pr-gate: GitHub client is nil")
@@ -260,6 +264,19 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 			return fmt.Errorf("%s (also failed to post error status: %w)", desc, statusErr)
 		}
 		return errors.New(desc)
+	}
+
+	// The commit still gets its `error` status, which also replaces any earlier
+	// result. Only if that worked is this an ordinary end and not a failure.
+	superseded := func(why string) error {
+		const desc = "devcouncil pr-gate: superseded: pull request closed or updated; not a pass"
+		if err := client.CreateCommitStatus(ctx, cfg.Owner, cfg.Repo, cfg.WorkflowRunHeadSHA, "error", desc); err != nil {
+			return fmt.Errorf("%s (failed to post error status: %w)", desc, err)
+		}
+		return fmt.Errorf("%w: %s", ErrPullRequestSuperseded, why)
+	}
+	if cfg.Superseded {
+		return superseded("the analysis found nothing left to review")
 	}
 
 	metaPath := filepath.Join(cfg.ArtifactsDir, "pr-gate-meta.json")
@@ -362,11 +379,14 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 	if err != nil {
 		return failClosed("devcouncil pr-gate: failed to verify live pull request")
 	}
-	if !gitrev.IsSHA40(live.HeadSHA) || live.HeadSHA != meta.HeadSHA {
-		return failClosed("devcouncil pr-gate: artifact head_sha does not match live PR head SHA")
-	}
 	if live.HeadRepoID != meta.HeadRepoID {
 		return failClosed("devcouncil pr-gate: live PR head repo ID does not match metadata")
+	}
+	if !gitrev.IsSHA40(live.HeadSHA) {
+		return failClosed("devcouncil pr-gate: artifact head_sha does not match live PR head SHA")
+	}
+	if live.HeadSHA != meta.HeadSHA {
+		return superseded(fmt.Sprintf("PR #%d has a newer head commit", meta.PRNumber))
 	}
 
 	// Optional Manvi inline review artifact (pr-review.json). When present,

@@ -263,9 +263,9 @@ func TestBeginStyles(t *testing.T) {
 func TestBeginWritesNothingWhenTheHeadMoved(t *testing.T) {
 	g := newFakeGitHub(t)
 	g.liveHead = newer
-	code, _, outputs := g.exec("begin")
-	if code == 0 || len(g.writes) != 0 || outputs != "" {
-		t.Errorf("exit %d, writes %v, outputs %q", code, g.writes, outputs)
+	code, log, outputs := g.exec("begin")
+	if code != 0 || len(g.writes) != 0 || outputs != "" || !strings.Contains(log, "::notice::") {
+		t.Errorf("exit %d, writes %v, outputs %q, log %q", code, g.writes, outputs, log)
 	}
 }
 
