@@ -142,13 +142,6 @@ impl Resolver {
                 // package speak for it. The surface hash holds both still.
                 LangFamily::Go => continue,
                 LangFamily::Rust => {
-                    let opaque = self.rust_file_is_opaque(ext);
-                    self.rust_opaque_publishers.note_fingerprint(file, before);
-                    if opaque {
-                        self.rust_opaque_publishers.insert(file.to_string());
-                    } else {
-                        self.rust_opaque_publishers.remove(file);
-                    }
                     let key = self.rust_crate_key(file);
                     self.rust_crate_macros.note_fingerprint(&key, before);
                     if let Some(env) = self.rust_crate_macros.as_mut_untracked().get_mut(&key) {
@@ -172,5 +165,27 @@ impl Resolver {
             self.declaration_loss_scopes.remove(file);
         }
         crates
+    }
+
+    /// Say again which of the edited files may publish a name the index does not
+    /// hold. Asked once all of them are indexed, as a re-export names another.
+    pub(super) fn update_rust_opaque_publishers(
+        &mut self,
+        changed: &[Extraction],
+        before: &mut NotedEntries,
+    ) {
+        for ext in changed {
+            if LangFamily::from_lang(&ext.language) != LangFamily::Rust {
+                continue;
+            }
+            let file = ext.file_path.as_str();
+            let opaque = self.rust_file_is_opaque(ext);
+            self.rust_opaque_publishers.note_fingerprint(file, before);
+            if opaque {
+                self.rust_opaque_publishers.insert(file.to_string());
+            } else {
+                self.rust_opaque_publishers.remove(file);
+            }
+        }
     }
 }

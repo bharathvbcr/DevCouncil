@@ -785,6 +785,62 @@ fn a_stray_character_anywhere_equals_a_cold_index_or_is_refused() {
     }
 }
 
+/// Two files edited in one update, in either order: while the first is indexed
+/// again the second must not read as a file that is gone.
+#[test]
+fn any_two_files_edited_together_equal_a_cold_index() {
+    let files: &Files = &[
+        ("app/src/lib.rs", "mod a;\nmod b;\nmod c;\nmod d;\nuse dep::api::*;\nmacro_rules! noop { () => {}; }\npub fn top() {\n    noop!();\n    shared();\n    a::f();\n}\n"),
+        ("app/src/a.rs", "use crate::b::*;\nmacro_rules! noop { () => {}; }\npub fn g() {}\npub fn f() {\n    noop!();\n    g();\n    q();\n}\n"),
+        ("app/src/b.rs", "pub fn q() {}\n"),
+        ("app/src/c.rs", "pub use crate::b::*;\n"),
+        ("app/src/d.rs", "use super::c::*;\nmacro_rules! noop { () => {}; }\npub fn h() {\n    noop!();\n    q();\n}\n"),
+        ("dep/src/lib.rs", "pub mod api;\n"),
+        ("dep/src/api.rs", "pub fn shared() {}\n"),
+        ("p/a.go", "package p\n\ntype T struct{ n int }\n\nfunc (t T) Run() int { return t.n }\n"),
+        ("p/b.go", "package p\n\nfunc F() int {\n\tt := T{}\n\treturn t.Run()\n}\n"),
+        ("m.py", "import os\n\n\nclass M:\n    def run(self):\n        return os.getcwd()\n\n\ndef shared():\n    return M()\n"),
+        ("star.py", "from m import *\n\n\ndef g():\n    return shared().run()\n"),
+        ("sub.py", "from star import shared, M\n\n\nclass N(M):\n    pass\n\n\ndef h():\n    N().run()\n    return shared()\n"),
+        ("t.ts", "export class T { run() { return 1; } }\nexport function t() { return new T(); }\n"),
+        ("u.ts", "export * from './t';\nexport function u() { return 1; }\n"),
+        ("v.ts", "import { t, T } from './u';\nclass V extends T {}\nexport function v() { new V().run(); return t().run(); }\n"),
+    ];
+    let manifests = crates(&[("app", &["dep"]), ("dep", &[])]);
+    let mut corpus: Vec<Extraction> = files.iter().map(|(p, t)| extract_file(p, t)).collect();
+    corpus.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+    let whole = indexed(&corpus, &manifests);
+    // A new line above moves every site and publishes the same names.
+    let moved = |path: &str| {
+        let text = files.iter().find(|(file, _)| *file == path).unwrap().1;
+        extract_file(path, &format!("\n{text}"))
+    };
+    let mut wrong = Vec::new();
+    for first in 0..corpus.len() {
+        for second in (0..corpus.len()).filter(|second| *second != first) {
+            let prior = [corpus[first].clone(), corpus[second].clone()];
+            let next = [moved(&prior[0].file_path), moved(&prior[1].file_path)];
+            let what = format!("{} then {}", next[0].file_path, next[1].file_path);
+            let mut warm = indexed_like(&whole, &manifests);
+            let outcome = warm.update_extractions_delta(&next, &prior, &[]);
+            assert!(
+                matches!(outcome, DeltaIndexOutcome::Applied { .. }),
+                "{what}: {outcome:?}"
+            );
+            let mut after = corpus.clone();
+            [after[first], after[second]] = next;
+            let cold = indexed(&after, &manifests);
+            if warm.bucket_fingerprints_sorted() != cold.bucket_fingerprints_sorted() {
+                wrong.push(format!("{what}: index tables"));
+            }
+            if resolved(&warm, &after) != resolved(&cold, &after) {
+                wrong.push(format!("{what}: graph"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A copy of `resolver`, by way of its snapshot.
 fn indexed_like(resolver: &Resolver, manifests: &ProjectManifests) -> Resolver {
     let bytes = resolver.to_snapshot_bytes().unwrap();
