@@ -132,8 +132,9 @@ func ParseSandboxWithOSAndBin(requested, goos, seatbeltBin, bwrapBin string) (st
 	default:
 		return "", fmt.Errorf(
 			"sandbox %q is not implemented: verification commands run on the host "+
-				"(/bin/sh -c in the project root), so the only default sandbox is %q",
-			requested, SandboxLocal)
+				"(/bin/sh -c in the project root). Use %q, the default, or %q to keep "+
+				"them from writing to the repository",
+			requested, SandboxLocal, SandboxReadOnly)
 	}
 }
 
