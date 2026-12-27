@@ -858,6 +858,16 @@ func runPRGateResolvePR(args []string) int {
 		BaseRepoID:         baseRepoID,
 		WorkflowRunPRsJSON: wrPRsJSON,
 	})
+	if errors.Is(err, prgate.ErrPullRequestClosed) {
+		// Nothing left to review. The workflow reads this output, skips the rest
+		// of the analysis and posts no result, so it cannot pass for one.
+		if err := writeGitHubOutput(githubOutputPath, [][2]string{{"closed", "true"}}); err != nil {
+			emitWorkflowError(fmt.Sprintf("DevCouncil PR Gate: write GITHUB_OUTPUT: %v", err))
+			return prgate.ExitError
+		}
+		fmt.Fprintln(os.Stderr, gitrev.Annotate("notice", "DevCouncil PR Gate: "+err.Error()+"; not reviewed"))
+		return 0
+	}
 	if err != nil {
 		emitWorkflowError("DevCouncil PR Gate: " + err.Error())
 		return prgate.ExitError

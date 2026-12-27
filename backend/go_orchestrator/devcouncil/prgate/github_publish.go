@@ -688,6 +688,12 @@ func (c *GitHubClient) GetPullRequest(ctx context.Context, owner, repo string, p
 	}, nil
 }
 
+// ErrPullRequestClosed reports that the only pull request a workflow run can be
+// for has been merged or closed. A run can wait longer for a runner than its
+// pull request stays open, so callers may treat this as nothing to review. It is
+// never a pass: they must post no result.
+var ErrPullRequestClosed = errors.New("the pull request is closed")
+
 // ResolvePullRequest performs three-tier fail-closed pull request resolution for
 // a workflow_run event:
 //  1. Match workflow_run.pull_requests by head.sha, head.repo.id, base.repo.id.
@@ -695,7 +701,8 @@ func (c *GitHubClient) GetPullRequest(ctx context.Context, owner, repo string, p
 //  3. Full fallback: paginated GET /repos/{owner}/{repo}/pulls?state=open&per_page=100.
 //
 // Fails closed unless exactly one PR matches, then verifies authoritative live
-// PR state, head/base SHAs, and repository IDs via GetPullRequest.
+// PR state, head/base SHAs, and repository IDs via GetPullRequest. The error is
+// ErrPullRequestClosed if GitHub reports the matching pull request as closed.
 func (c *GitHubClient) ResolvePullRequest(ctx context.Context, req ResolvePRRequest) (*PullRequestInfo, error) {
 	if strings.TrimSpace(req.Owner) == "" || strings.TrimSpace(req.Repo) == "" {
 		return nil, errors.New("owner and repo are required")
@@ -715,6 +722,7 @@ func (c *GitHubClient) ResolvePullRequest(ctx context.Context, req ResolvePRRequ
 	}
 
 	var matches []apiPullRequest
+	closedNumber := 0
 
 	// Tier 1: workflow_run.pull_requests (populated for same-repo PRs).
 	if raw := strings.TrimSpace(req.WorkflowRunPRsJSON); raw != "" && raw != "null" {
@@ -733,6 +741,11 @@ func (c *GitHubClient) ResolvePullRequest(ctx context.Context, req ResolvePRRequ
 			var commitPRs []apiPullRequest
 			if json.Unmarshal(raw, &commitPRs) == nil {
 				matches = filterMatchingPRs(commitPRs, req.HeadSHA, req.HeadRepoID, req.BaseRepoID, true)
+				for _, pr := range filterMatchingPRs(commitPRs, req.HeadSHA, req.HeadRepoID, req.BaseRepoID, false) {
+					if pr.State == "closed" {
+						closedNumber = pr.Number
+					}
+				}
 			}
 		}
 	}
@@ -760,6 +773,9 @@ func (c *GitHubClient) ResolvePullRequest(ctx context.Context, req ResolvePRRequ
 		}
 	}
 
+	if len(matches) == 0 && closedNumber > 0 {
+		return nil, fmt.Errorf("PR #%d: %w", closedNumber, ErrPullRequestClosed)
+	}
 	if len(matches) != 1 {
 		return nil, fmt.Errorf("expected exactly 1 matching open PR for workflow_run head SHA and repo ID (found %d)", len(matches))
 	}
@@ -772,6 +788,9 @@ func (c *GitHubClient) ResolvePullRequest(ctx context.Context, req ResolvePRRequ
 	live, err := c.GetPullRequest(ctx, req.Owner, req.Repo, prNumber)
 	if err != nil {
 		return nil, err
+	}
+	if live.State == "closed" {
+		return nil, fmt.Errorf("PR #%d: %w", prNumber, ErrPullRequestClosed)
 	}
 	if live.State != "open" {
 		return nil, fmt.Errorf("matched PR #%d is not open", prNumber)

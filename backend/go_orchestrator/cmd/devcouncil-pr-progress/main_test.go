@@ -49,6 +49,7 @@ type fakeGitHub struct {
 	t        *testing.T
 	mu       sync.Mutex
 	liveHead string
+	closed   bool // the pull request was merged or closed
 	comments []*comment
 	statuses []status // newest first
 	writes   []string // "METHOD path", in order
@@ -97,8 +98,12 @@ func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reply := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 	pr := func() map[string]any {
 		repo := map[string]any{"id": 11}
+		state := "open"
+		if g.closed {
+			state = "closed"
+		}
 		return map[string]any{
-			"number": 7, "state": "open",
+			"number": 7, "state": state,
 			"title": "SECRET-TITLE @everyone",
 			"head":  map[string]any{"sha": g.liveHead, "ref": "SECRET-BRANCH", "repo": repo},
 			"base":  map[string]any{"sha": strings.Repeat("c", 40), "repo": map[string]any{"id": 22}},
@@ -269,6 +274,30 @@ func TestBeginWritesNothingWhenTheHeadMoved(t *testing.T) {
 	}
 }
 
+// A run can wait longer for a runner than the pull request stays open. There is
+// then nothing to announce, which is not a fault.
+func TestBeginOnAClosedPullRequestSucceedsAndWritesNothing(t *testing.T) {
+	for name, prs := range map[string]string{
+		"named by the event":  `[{"number":7,"head":{"sha":"` + head + `","repo":{"id":11}},"base":{"repo":{"id":22}}}]`,
+		"found by its commit": "[]",
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newFakeGitHub(t)
+			g.closed = true
+			code, log, outputs := g.exec("begin", "WR_PULL_REQUESTS_JSON="+prs)
+			if code != 0 || strings.Contains(log, "::error") {
+				t.Errorf("exit %d: %s", code, log)
+			}
+			if !strings.Contains(log, "::notice") || !strings.Contains(log, "closed") {
+				t.Errorf("the log does not say why nothing was posted: %s", log)
+			}
+			if len(g.writes) != 0 || outputs != "" {
+				t.Errorf("writes = %v, outputs = %q", g.writes, outputs)
+			}
+		})
+	}
+}
+
 func TestBeginPartsAreIndependent(t *testing.T) {
 	g := newFakeGitHub(t)
 	g.fail = func(method, path string) int {
@@ -347,6 +376,25 @@ func TestSettleSupersededRun(t *testing.T) {
 	}
 	if g.comments[0].Body != before {
 		t.Error("the comment belongs to the newer commit's run and was edited")
+	}
+}
+
+// The pull request closed after begin announced the run and before the analysis
+// looked. The pending status must still end, and never as a pass.
+func TestSettleAfterThePullRequestClosed(t *testing.T) {
+	g := newFakeGitHub(t)
+	if code, log, _ := g.exec("begin"); code != 0 {
+		t.Fatal(log)
+	}
+	g.closed = true
+	if code, log, _ := g.exec("settle"); code != 0 {
+		t.Fatal(log)
+	}
+	if s := g.statuses[0]; s.State != "error" || s.Description != descClosed {
+		t.Errorf("status = %+v", s)
+	}
+	if m := marker(t, g.comments[0].Body); m.Kind != prgate.ProgressIncomplete {
+		t.Errorf("marker = %+v", m)
 	}
 }
 

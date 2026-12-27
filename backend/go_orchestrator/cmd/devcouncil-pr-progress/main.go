@@ -45,6 +45,7 @@ const (
 
 	descIncomplete = "devcouncil pr-gate: the review did not finish; not a pass. Re-run it or push again"
 	descSuperseded = "devcouncil pr-gate: superseded by a newer commit; not a pass"
+	descClosed     = "devcouncil pr-gate: the pull request closed before its review; not a pass"
 )
 
 func main() {
@@ -161,6 +162,10 @@ func (j *job) begin(ctx context.Context) error {
 		BaseRepoID:         baseRepoID,
 		WorkflowRunPRsJSON: j.getenv("WR_PULL_REQUESTS_JSON"),
 	})
+	if errors.Is(err, prgate.ErrPullRequestClosed) {
+		annotate(j.log, "notice", err.Error()+"; nothing to announce")
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("resolve pull request: %w", err)
 	}
@@ -229,11 +234,16 @@ func (j *job) settleStatus(ctx context.Context, prNumber int) error {
 		return nil
 	}
 	// An old commit must not stay pending for ever, but being replaced by a
-	// newer push is not a fault either, so say which it was. If GitHub does not
-	// answer, "did not finish" is true in both cases.
+	// newer push or outlived by its pull request is not a fault either, so say
+	// which it was. If GitHub does not answer, "did not finish" is always true.
 	desc := descIncomplete
-	if live, err := j.headIsLive(ctx, j.client, prNumber); err == nil && !live {
-		desc = descSuperseded
+	if pr, err := j.client.GetPullRequest(ctx, j.owner, j.repo, prNumber); err == nil {
+		switch {
+		case pr.HeadSHA != j.headSHA:
+			desc = descSuperseded
+		case pr.State == "closed":
+			desc = descClosed
+		}
 	}
 	if err := j.client.CreateCommitStatusWithTarget(ctx, j.owner, j.repo, j.headSHA, "error", desc, j.runURL); err != nil {
 		return err

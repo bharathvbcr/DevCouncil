@@ -1404,9 +1404,25 @@ describe("pr-gate-post.yml progress and settle jobs", () => {
     const post = job("post");
     assert.equal(value(post, "needs"), "[announce, analysis]");
     const cond = value(post, "if");
-    assert.match(cond, /^always\(\) && !cancelled\(\) && needs\.analysis\.result != 'skipped' && /);
+    assert.match(
+      cond,
+      /^always\(\) && !cancelled\(\) && needs\.analysis\.result != 'skipped' && needs\.analysis\.outputs\.pr_closed != 'true' && /,
+    );
     assert.doesNotMatch(cond, /needs\.announce\.result/);
     assert.match(cond, /\(needs\.analysis\.result != 'cancelled' \|\| needs\.announce\.outputs\.status_pending != 'true'\)$/);
+  });
+
+  it("reviews nothing and posts nothing once the pull request has closed", () => {
+    const analysis = job("analysis");
+    assert.match(analysis, /^ {6}pr_closed: \$\{\{ steps\.pr\.outputs\.closed \}\}$/m);
+    const steps = analysis.slice(analysis.indexOf("\n    steps:\n")).split(/\n(?= {6}- )/).slice(1);
+    const resolve = steps.findIndex((step) => /^ {8}id: pr$/m.test(step));
+    assert.ok(resolve >= 0, "the step that resolves the pull request exists");
+    const later = steps.slice(resolve + 1);
+    assert.ok(later.length >= 5, String(later.length));
+    for (const step of later) {
+      assert.match(step, /^ {8}if: \$\{\{ (?:always\(\) && )?steps\.pr\.outputs\.closed != 'true' \}\}$/m, step.split("\n")[0]);
+    }
   });
 
   it("settles on every path that has no result", () => {

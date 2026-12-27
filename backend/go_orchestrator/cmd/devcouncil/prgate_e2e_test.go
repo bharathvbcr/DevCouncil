@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1673,6 +1674,60 @@ func TestPRGateE2EActionSubcommand(t *testing.T) {
 	}
 	if !strings.Contains(mustReadFile(t, deferOut), "exit_code=1\n") {
 		t.Fatalf("expected exit_code=1 in GITHUB_OUTPUT:\n%s", mustReadFile(t, deferOut))
+	}
+}
+
+// The workflow waits for a runner, sometimes for longer than the pull request
+// stays open. That is not a failed review, and must not look like a passed one.
+func TestPRGateResolvePROnAClosedPullRequest(t *testing.T) {
+	headSHA, baseSHA := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	for _, tc := range []struct {
+		state    string
+		wantCode int
+		wantOut  string
+	}{
+		{"closed", 0, "closed=true\n"},
+		{"", prgate.ExitError, ""},
+	} {
+		t.Run("state "+strconv.Quote(tc.state), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/repos/octo/repo/pulls/88" {
+					t.Errorf("unexpected GitHub request: %s %s", r.Method, r.URL)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"number": 88, "state": tc.state,
+					"head": map[string]any{"sha": headSHA, "repo": map[string]any{"id": 500}},
+					"base": map[string]any{"sha": baseSHA, "repo": map[string]any{"id": 100}},
+				})
+			}))
+			defer srv.Close()
+			t.Setenv("GITHUB_TOKEN", "ghs_test")
+			dir := t.TempDir()
+			meta, output := filepath.Join(dir, "meta.json"), filepath.Join(dir, "output")
+			if err := os.WriteFile(output, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, restoreOut := swapStdout(t)
+			stderr, restoreErr := swapStderr(t)
+			code := dispatch([]string{
+				"pr-gate", "resolve-pr",
+				"--github-repository", "octo/repo", "--base-repo-id", "100",
+				"--head-sha", headSHA, "--head-repo-id", "500",
+				"--workflow-run-prs-json", `[{"number":88,"head":{"sha":"` + headSHA + `","repo":{"id":500}},"base":{"repo":{"id":100}}}]`,
+				"--meta-out", meta, "--github-output", output, "--github-api-base", srv.URL,
+			})
+			restoreErr()
+			restoreOut()
+			if code != tc.wantCode {
+				t.Errorf("exit = %d, want %d: %s", code, tc.wantCode, stderr.String())
+			}
+			if got := mustReadFile(t, output); got != tc.wantOut {
+				t.Errorf("GITHUB_OUTPUT = %q, want %q", got, tc.wantOut)
+			}
+			if _, err := os.Stat(meta); !os.IsNotExist(err) {
+				t.Errorf("metadata was written for a pull request that is not reviewed: %v", err)
+			}
+		})
 	}
 }
 

@@ -3,6 +3,7 @@ package prgate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -291,6 +292,61 @@ func TestResolvePullRequestThreeTiersAndAmbiguity(t *testing.T) {
 			t.Fatalf("expected ambiguity error, got %v", err)
 		}
 	})
+}
+
+// Only a pull request GitHub itself reports as closed may be told apart from a
+// failure: callers skip the review on it, and everything else must stop them.
+func TestResolvePullRequestTellsClosedFromEveryOtherFailure(t *testing.T) {
+	headSHA, baseSHA := strings.Repeat("b", 40), strings.Repeat("c", 40)
+	pull := func(number int, state, sha string, headRepo int) map[string]any {
+		return map[string]any{
+			"number": number, "state": state,
+			"head": map[string]any{"sha": sha, "repo": map[string]any{"id": headRepo}},
+			"base": map[string]any{"sha": baseSHA, "repo": map[string]any{"id": 100}},
+		}
+	}
+	event := fmt.Sprintf(`[{"number":12,"head":{"sha":%q,"repo":{"id":100}},"base":{"repo":{"id":100}}}]`, headSHA)
+	for _, tc := range []struct {
+		name       string
+		event      string
+		byCommit   []map[string]any
+		live       map[string]any
+		wantClosed bool
+	}{
+		{name: "named by the event, closed since", event: event, live: pull(12, "closed", headSHA, 100), wantClosed: true},
+		{name: "found by its commit, already closed", event: "[]", byCommit: []map[string]any{pull(12, "closed", headSHA, 100)}, wantClosed: true},
+		{name: "no state", event: event, live: pull(12, "", headSHA, 100)},
+		{name: "unknown state", event: event, live: pull(12, "locked", headSHA, 100)},
+		{name: "open with another head", event: event, live: pull(12, "open", baseSHA, 100)},
+		{name: "nothing matches", event: "[]"},
+		{name: "a closed one for another commit", event: "[]", byCommit: []map[string]any{pull(12, "closed", baseSHA, 100)}},
+		{name: "a closed one from another repository", event: "[]", byCommit: []map[string]any{pull(12, "closed", headSHA, 999)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos/octo/repo/commits/" + headSHA + "/pulls":
+					_ = json.NewEncoder(w).Encode(tc.byCommit)
+				case "/repos/octo/repo/pulls":
+					_ = json.NewEncoder(w).Encode([]any{})
+				case "/repos/octo/repo/pulls/12":
+					_ = json.NewEncoder(w).Encode(tc.live)
+				default:
+					t.Errorf("unexpected path: %s", r.URL.Path)
+				}
+			}))
+			defer srv.Close()
+			pr, err := (&GitHubClient{APIBase: srv.URL, Token: "tok"}).ResolvePullRequest(context.Background(), ResolvePRRequest{
+				Owner: "octo", Repo: "repo", HeadSHA: headSHA, HeadRepoID: 100, BaseRepoID: 100, WorkflowRunPRsJSON: tc.event,
+			})
+			if err == nil || pr != nil {
+				t.Fatalf("pr = %+v, err = %v; want an error", pr, err)
+			}
+			if got := errors.Is(err, ErrPullRequestClosed); got != tc.wantClosed {
+				t.Errorf("closed = %v, want %v: %v", got, tc.wantClosed, err)
+			}
+		})
+	}
 }
 
 func TestCreatePullRequestReview(t *testing.T) {

@@ -35,6 +35,10 @@ name: DevCouncil PR Gate (post)
 #         (`persist-credentials: false`), verifies `HEAD == head_sha`, runs the
 #         trusted default-branch `action.yml`, and uploads `pr-gate-artifacts`.
 #       * Is cancelled when a newer push to the same PR branch starts its own.
+#       * Stops early, and succeeds, if the PR was merged or closed while this run
+#         waited for a runner. `post` is then skipped, so no result is posted: a
+#         PR that never got a review never shows one. Reopening it starts a new
+#         run.
 #   - `post` (`contents: read, pull-requests: write, statuses: write`), after
 #     `announce` and `analysis`, so a late announcement cannot replace a result:
 #       * Checks out NOTHING.
@@ -191,6 +195,7 @@ jobs:
     outputs:
       devcouncil_sha256: ${{ steps.build_devcouncil.outputs.devcouncil_sha256 }}
       dcredact_sha256: ${{ steps.build_devcouncil.outputs.dcredact_sha256 }}
+      pr_closed: ${{ steps.pr.outputs.closed }}
     steps:
       - name: Checkout trusted default-branch commit (workflow_run GITHUB_SHA) for gate build
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -266,7 +271,9 @@ jobs:
           "$RUNNER_TEMP/devcouncil-pr-gate-bin/devcouncil" pr-gate resolve-pr \
             --meta-out "$RUNNER_TEMP/devcouncil-pr-gate-out/pr-gate-meta.json" >/dev/null
 
+      # Every step from here on needs an open pull request.
       - name: Fetch PR base history into _pr_head as data only
+        if: ${{ steps.pr.outputs.closed != 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ steps.pr.outputs.base_sha }}
@@ -275,6 +282,7 @@ jobs:
           persist-credentials: false
 
       - name: Checkout untrusted PR HEAD into _pr_head as data only
+        if: ${{ steps.pr.outputs.closed != 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: refs/pull/${{ steps.pr.outputs.pr_number }}/head
@@ -283,6 +291,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify _pr_head contains base commit and matches verified head SHA
+        if: ${{ steps.pr.outputs.closed != 'true' }}
         env:
           BASE_SHA: ${{ steps.pr.outputs.base_sha }}
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
@@ -297,6 +306,7 @@ jobs:
 
       - name: Run DevCouncil PR Gate (from trusted default branch against _pr_head)
         id: gate
+        if: ${{ steps.pr.outputs.closed != 'true' }}
         uses: ./
         with:
           mode: enforce
@@ -311,7 +321,7 @@ jobs:
           post-status: "false"
 
       - name: Upload trusted PR Gate artifacts
-        if: ${{ always() }}
+        if: ${{ always() && steps.pr.outputs.closed != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pr-gate-artifacts
@@ -328,10 +338,12 @@ jobs:
     needs: [announce, analysis]
     # `always()` because a failed `announce` must not stop the result. A cancelled
     # analysis (superseded, or out of time) has none, and `settle` describes it
-    # better, unless `announce` left it no pending status to settle.
+    # better, unless `announce` left it no pending status to settle. A pull
+    # request that closed first was not analysed, so there is nothing to post.
     if: >-
       always() && !cancelled() &&
       needs.analysis.result != 'skipped' &&
+      needs.analysis.outputs.pr_closed != 'true' &&
       (needs.analysis.result != 'cancelled' || needs.announce.outputs.status_pending != 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
