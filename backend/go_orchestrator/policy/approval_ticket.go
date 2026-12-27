@@ -28,7 +28,7 @@ const DefaultClockSkew = 30 * time.Second
 // BulkPlanItem is one pinned PR mutation inside an approval ticket or BulkPlan.
 type BulkPlanItem struct {
 	Number       uint64 `json:"number"`
-	Action       string `json:"action"` // "merge" | "close"
+	Action       string `json:"action"` // "create" | "review" | "api_mutation" | "merge" | "close"
 	HeadOID      string `json:"head_oid"`
 	Method       string `json:"method,omitempty"` // "merge" | "squash" | "rebase" (for merge)
 	DeleteBranch bool   `json:"delete_branch,omitempty"`
@@ -74,15 +74,25 @@ func ComputePlanDigest(repo string, items []BulkPlanItem) (string, error) {
 	b.WriteString(repo)
 	b.WriteByte('\n')
 	for i, item := range items {
-		if item.Number == 0 {
-			return "", fmt.Errorf("approval plan item %d has invalid PR number 0", i)
-		}
 		action := strings.ToLower(strings.TrimSpace(item.Action))
-		if action != "merge" && action != "close" {
+		switch action {
+		case "create", "review", "api_mutation", "merge", "close":
+		default:
 			return "", fmt.Errorf("approval plan item %d has unsupported action %q", i, item.Action)
 		}
+		if action == "create" {
+			if item.Number != 0 {
+				return "", fmt.Errorf("approval plan item %d (create) must have PR number 0, got %d", i, item.Number)
+			}
+		} else if item.Number == 0 {
+			return "", fmt.Errorf("approval plan item %d has invalid PR number 0", i)
+		}
 		headOID := strings.ToLower(strings.TrimSpace(item.HeadOID))
-		if !isHexOID(headOID) {
+		if action == "merge" || action == "close" {
+			if !isHexOID(headOID) {
+				return "", fmt.Errorf("approval plan item %d (#%d) has invalid head_oid %q", i, item.Number, item.HeadOID)
+			}
+		} else if headOID != "" && !isHexOID(headOID) {
 			return "", fmt.Errorf("approval plan item %d (#%d) has invalid head_oid %q", i, item.Number, item.HeadOID)
 		}
 		method := strings.ToLower(strings.TrimSpace(item.Method))
@@ -366,18 +376,162 @@ func (v *TicketVerifier) VerifyTicket(ticket *ApprovalTicket) error {
 	return nil
 }
 
+// ParseApprovalTicketCommand parses a single-clause GitHub PR write command
+// eligible for signed human approval tickets. It recognizes all commands from
+// ParseRemotePrMutation (`gh pr merge`, `gh pr close`, mutating `gh api /pulls/...`)
+// as well as `gh pr create` and `gh pr review`. Multi-segment compound commands
+// are rejected so a single ticket can never authorize chained commands.
+func ParseApprovalTicketCommand(command string) (RemotePrMutation, bool) {
+	segments := commandSegments(command)
+	if len(segments) != 1 {
+		return RemotePrMutation{}, false
+	}
+	if mut, ok := ParseRemotePrMutation(command); ok {
+		return mut, true
+	}
+	words := shellWords(segments[0])
+	if mut, ok := parseGhPrCreateOrReview(words); ok {
+		return mut, true
+	}
+	if strings.Contains(command, `\`) {
+		normSegments := commandSegments(strings.ReplaceAll(command, `\`, "/"))
+		if len(normSegments) == 1 {
+			if mut, ok := parseGhPrCreateOrReview(shellWords(normSegments[0])); ok {
+				return mut, true
+			}
+		}
+	}
+	return RemotePrMutation{}, false
+}
+
+func parseGhPrCreateOrReview(words []shellWord) (RemotePrMutation, bool) {
+	idx := 0
+	for idx < len(words) {
+		w := words[idx]
+		if !w.quotedHead {
+			if targetNext, isRedirect := redirectionPrefix(w.text); isRedirect {
+				idx++
+				if targetNext && idx < len(words) {
+					idx++
+				}
+				continue
+			}
+		}
+		if isAssignmentWord(w.text) {
+			idx++
+			continue
+		}
+		break
+	}
+	if idx >= len(words) || words[idx].expands || words[idx].ansiC || !isGhBinary(words[idx].text) {
+		return RemotePrMutation{}, false
+	}
+	args := words[idx+1:]
+	for _, subIdx := range ghCommandWordCandidates(args) {
+		sub := args[subIdx]
+		if sub.expands || sub.ansiC {
+			return RemotePrMutation{}, false
+		}
+		if strings.ToLower(sub.text) != "pr" {
+			continue
+		}
+		prArgs := args[subIdx+1:]
+		for _, verbIdx := range ghCommandWordCandidates(prArgs) {
+			verbWord := prArgs[verbIdx]
+			if verbWord.expands || verbWord.ansiC {
+				return RemotePrMutation{}, false
+			}
+			verb := strings.ToLower(verbWord.text)
+			switch verb {
+			case "create":
+				return RemotePrMutation{
+					Action: "create",
+					Reason: "Pull-request creation (`gh pr create`) requires a valid, single-use signed approval ticket.",
+				}, true
+			case "review":
+				num, headOID := extractGhPrNumberAndHead("review", prArgs[verbIdx+1:])
+				return RemotePrMutation{
+					Action:  "review",
+					Number:  num,
+					HeadOID: headOID,
+					Reason:  "Pull-request review (`gh pr review`) requires a valid, single-use signed approval ticket.",
+				}, true
+			}
+		}
+	}
+	return RemotePrMutation{}, false
+}
+
+// extractGhCommandRepo extracts an explicit `owner/repo` slug from `-R`/`--repo`
+// flags or a `gh api repos/{owner}/{repo}/pulls/...` endpoint, returning "" when
+// the command does not explicitly name a repository.
+func extractGhCommandRepo(command string) string {
+	segments := commandSegments(command)
+	if len(segments) != 1 {
+		return ""
+	}
+	words := shellWords(segments[0])
+	for i := 0; i < len(words); i++ {
+		tok := words[i].text
+		switch {
+		case tok == "-R" || tok == "--repo":
+			if i+1 < len(words) {
+				return normalizeRepoSlug(words[i+1].text)
+			}
+		case strings.HasPrefix(tok, "--repo="):
+			return normalizeRepoSlug(strings.TrimPrefix(tok, "--repo="))
+		case strings.HasPrefix(tok, "-R") && len(tok) > 2:
+			return normalizeRepoSlug(strings.TrimPrefix(tok, "-R"))
+		}
+	}
+	// Check `gh api repos/{owner}/{repo}/pulls/...` endpoints.
+	for _, w := range words {
+		ep := normalizeGhApiEndpointPath(w.text)
+		parts := strings.Split(ep, "/")
+		for i := 0; i+2 < len(parts); i++ {
+			if strings.EqualFold(parts[i], "repos") && parts[i+1] != "" && parts[i+2] != "" &&
+				!strings.HasPrefix(parts[i+1], "{") && !strings.HasPrefix(parts[i+2], "{") {
+				return parts[i+1] + "/" + parts[i+2]
+			}
+		}
+	}
+	return ""
+}
+
+func normalizeRepoSlug(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	s = strings.Trim(s, "/")
+	parts := strings.Split(s, "/")
+	if len(parts) >= 2 {
+		// Handle optional host prefix (e.g. github.com/owner/repo -> owner/repo).
+		if len(parts) >= 3 && strings.Contains(parts[0], ".") {
+			return parts[1] + "/" + parts[2]
+		}
+		return parts[0] + "/" + parts[1]
+	}
+	return s
+}
+
 // VerifyAndConsumeForCommand verifies the ticket, confirms the remote PR
-// mutation command matches an item pinned in the signed plan (including PR
-// number, action, and head_oid), and atomically consumes the single-use nonce.
+// mutation command matches an item pinned in the signed plan (including repo,
+// PR number, action, and head_oid), and atomically consumes the single-use nonce.
 func (v *TicketVerifier) VerifyAndConsumeForCommand(ticket *ApprovalTicket, command string, headOIDHint string) error {
 	if err := v.VerifyTicket(ticket); err != nil {
 		return err
 	}
-	mut, ok := ParseRemotePrMutation(command)
+	mut, ok := ParseApprovalTicketCommand(command)
 	if !ok {
 		return errors.New("command is not a recognized remote PR mutation")
 	}
-	if mut.Number == 0 {
+	if cmdRepo := extractGhCommandRepo(command); cmdRepo != "" && !strings.EqualFold(cmdRepo, strings.TrimSpace(ticket.Repo)) {
+		return fmt.Errorf(
+			"repository mismatch: command targets %s, signed approval ticket authorizes %s",
+			cmdRepo, ticket.Repo,
+		)
+	}
+	if mut.Action != "create" && mut.Number == 0 {
 		return errors.New("remote PR mutation command does not name a concrete PR number")
 	}
 	effectiveHead := strings.ToLower(strings.TrimSpace(mut.HeadOID))
@@ -389,7 +543,10 @@ func (v *TicketVerifier) VerifyAndConsumeForCommand(ticket *ApprovalTicket, comm
 	}
 
 	matched := false
-	for _, item := range ticket.Items {
+	matchedIdx := 0
+	var matchedItem BulkPlanItem
+	var matchedAction string
+	for idx, item := range ticket.Items {
 		if item.Number != mut.Number {
 			continue
 		}
@@ -397,13 +554,16 @@ func (v *TicketVerifier) VerifyAndConsumeForCommand(ticket *ApprovalTicket, comm
 		if mut.Action != "api_mutation" && itemAction != mut.Action {
 			continue
 		}
-		if effectiveHead != "" && !strings.EqualFold(item.HeadOID, effectiveHead) {
+		if item.HeadOID != "" && effectiveHead != "" && !strings.EqualFold(item.HeadOID, effectiveHead) {
 			return fmt.Errorf(
 				"PR #%d head_oid mismatch: command targets %s, signed approval ticket pins %s",
 				mut.Number, effectiveHead, item.HeadOID,
 			)
 		}
 		matched = true
+		matchedIdx = idx
+		matchedItem = item
+		matchedAction = itemAction
 		break
 	}
 	if !matched {
@@ -413,5 +573,9 @@ func (v *TicketVerifier) VerifyAndConsumeForCommand(ticket *ApprovalTicket, comm
 		)
 	}
 
-	return v.ledger.Consume(ticket.Nonce, ticket.TicketID, ticket.PlanDigest, v.nowFn())
+	consumeKey := ticket.Nonce
+	if len(ticket.Items) > 1 {
+		consumeKey = fmt.Sprintf("%s:%d:%s:%d", ticket.Nonce, matchedIdx, matchedAction, matchedItem.Number)
+	}
+	return v.ledger.Consume(consumeKey, ticket.TicketID, ticket.PlanDigest, v.nowFn())
 }
