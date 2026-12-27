@@ -236,6 +236,50 @@ fn a_v47_store_migrates_to_the_store_a_fresh_build_writes() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A v43 to v47 reader selects the attribution buckets from a table that v48
+/// leaves empty, and takes an empty table for a store older than v43: it answers
+/// by name alone and drops the caveats the buckets carry, without an error. So
+/// the store has to tell such a reader to stay out, however it came to be v48.
+#[test]
+fn a_reader_that_would_miss_the_buckets_is_told_to_stay_out() {
+    let dir = scratch("floor");
+    let fresh = dir.join("fresh.sqlite");
+    commit(&Store::open(&fresh).unwrap(), &tree(6, 3, 4));
+
+    let migrated = dir.join("migrated.sqlite");
+    commit(&Store::open(&migrated).unwrap(), &tree(6, 3, 4));
+    reduce_to_v47(&migrated);
+    let old_rows = "SELECT COUNT(*) FROM generation_scoped_attribution_buckets";
+    assert!(
+        count(&Connection::open(&migrated).unwrap(), old_rows) > 0,
+        "a v47 store holds what its reader selects"
+    );
+    drop(Store::open(&migrated).unwrap());
+
+    // A v48 store from a build that still recorded the floor of v47.
+    let restamped = dir.join("restamped.sqlite");
+    commit(&Store::open(&restamped).unwrap(), &tree(6, 3, 4));
+    Connection::open(&restamped)
+        .unwrap()
+        .execute("UPDATE reader_compat SET min_reader_schema = 30", [])
+        .unwrap();
+    drop(Store::open(&restamped).unwrap());
+
+    for db in [&fresh, &migrated, &restamped] {
+        let conn = Connection::open(db).unwrap();
+        assert_eq!(version(db), CURRENT_SCHEMA_VERSION);
+        assert!(count(&conn, "SELECT COUNT(*) FROM attribution_chunks") > 0);
+        assert_eq!(count(&conn, old_rows), 0, "{}", db.display());
+        let floor = count(&conn, "SELECT min_reader_schema FROM reader_compat");
+        assert!(
+            floor >= 48,
+            "{}: floor {floor} admits a reader that finds no buckets",
+            db.display()
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// The relations keep one copy, whichever generation is asked, and a retained
 /// generation keeps it after the one that wrote it is gone.
 #[test]
