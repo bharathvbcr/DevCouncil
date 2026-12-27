@@ -1,4 +1,4 @@
-//go:build unix
+//go:build unix && cgo
 
 // Package gussetfn matches paths through dc-glob on the Gusset runtime.
 //
