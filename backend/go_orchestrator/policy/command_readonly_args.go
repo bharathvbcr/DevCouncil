@@ -400,7 +400,13 @@ func readOnlyOperandViolation(word, root string, limit *LineTime) string {
 	} else if SecretPathSpelling(word) {
 		return "it names a path that holds credentials, whose contents would enter the model's context."
 	}
-	for _, piece := range strings.Split(word, ":") {
+	split := strings.Split(word, ":")
+	for i, piece := range split {
+		if i > 0 && followsWebScheme(split[i-1], piece) {
+			// Outside by its text, which is what a lookup would say after
+			// asking the host it names.
+			return "it names a path outside the repository (git compares such a path as files on disk)."
+		}
 		piece = strings.TrimLeft(piece, "!^")
 		if strings.HasPrefix(piece, "(") {
 			if end := strings.IndexByte(piece, ')'); end >= 0 {
