@@ -3,8 +3,13 @@ name: mutation testing
 # cargo-mutants on the resolver and the analyzer, where a test that cannot fail
 # costs the most. Two modes:
 #
-#   pull request: only mutants in the lines the PR changed (--in-diff), bounded
-#                 by the job timeout. A timeout is a failure, never a pass.
+#   pull request: only mutants in the lines the PR changed (--in-diff), in
+#                 shards. Every mutant must be caught: a missed one, a timeout
+#                 and a shard that did not finish all fail `changed code`. A
+#                 change with more mutants than the shards hold is tested on an
+#                 even sample, under a warning that says how many were NOT
+#                 TESTED. A shard holds 25: a missed mutant costs a build and the
+#                 suite, about 2.5 minutes for devmap-resolve.
 #   weekly:       slices of each crate, in rotation. The whole of devmap-resolve
 #                 (about 11,000 mutants) or devmap-analyze (4,100) would take
 #                 days, so rust/mutants-baseline/slices.json cuts each crate into
@@ -60,6 +65,10 @@ on:
     paths:
       - "rust/devmap-resolve/**"
       - "rust/devmap-analyze/**"
+      - "rust/.cargo/mutants.toml"
+      - "rust/mutants-baseline/slices.json"
+      - "scripts/mutation-slices.mjs"
+      - ".github/workflows/mutants.yml"
   schedule:
     - cron: "41 4 * * 0"
   # By hand: one slice, or this week's slices if left empty.
@@ -82,32 +91,91 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
-  in-diff:
-    name: changed code
+  changed-plan:
+    name: choose the mutants in the changed lines
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
+    outputs:
+      mutants: ${{ steps.plan.outputs.mutants }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
+      # The merge commit and its parents: HEAD^1 is the base it was merged into.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
+          fetch-depth: 2
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
           workspaces: rust
+          shared-key: mutants-plan
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --version 27.1.0 --locked
+      - name: Choose the mutants
+        id: plan
+        working-directory: rust
+        # --relative: cargo-mutants looks for paths that start at the workspace,
+        # and takes a diff that matches none of them for one with no mutants.
+        run: |
+          set -euo pipefail
+          git diff --relative HEAD^1 HEAD -- devmap-resolve devmap-analyze > "$RUNNER_TEMP/pr.diff"
+          cargo mutants -p devmap-resolve -p devmap-analyze --in-diff "$RUNNER_TEMP/pr.diff" --list --no-shuffle > "$RUNNER_TEMP/changed.txt"
+          node ../scripts/mutation-slices.mjs changed --list "$RUNNER_TEMP/changed.txt" --diff "$RUNNER_TEMP/pr.diff"
+
+  changed-shard:
+    name: changed ${{ matrix.crate }}, shard ${{ matrix.shard }} of ${{ matrix.shards }}
+    needs: changed-plan
+    if: needs.changed-plan.outputs.mutants != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.changed-plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          workspaces: rust
+          shared-key: mutants-${{ matrix.crate }}
       - name: Install cargo-mutants
         run: cargo install cargo-mutants --version 27.1.0 --locked
       - name: Mutate the changed lines
         working-directory: rust
+        env:
+          CRATE: ${{ matrix.crate }}
+          SHARD: ${{ matrix.shard }}/${{ matrix.shards }}
+          TEST_TIMEOUT: ${{ matrix.timeout }}
         run: |
           set -euo pipefail
-          git diff "origin/${{ github.base_ref }}...HEAD" -- devmap-resolve devmap-analyze > "$RUNNER_TEMP/pr.diff"
-          if [ ! -s "$RUNNER_TEMP/pr.diff" ]; then
-            echo "NOT RUN: the pull request changes no mutable line in devmap-resolve or devmap-analyze"
-            exit 0
+          git diff --relative HEAD^1 HEAD -- "$CRATE" > "$RUNNER_TEMP/pr.diff"
+          ulimit -v 8388608
+          cargo mutants -p "$CRATE" --in-diff "$RUNNER_TEMP/pr.diff" --shard "$SHARD" --sharding round-robin --timeout "$TEST_TIMEOUT" --no-shuffle --in-place
+
+  changed:
+    name: changed code
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    needs: [changed-plan, changed-shard]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every mutant was caught
+        env:
+          PLAN: ${{ needs.changed-plan.result }}
+          SHARDS: ${{ needs.changed-shard.result }}
+          MUTANTS: ${{ needs.changed-plan.outputs.mutants }}
+        run: |
+          if [ "$PLAN" = success ] && [ "$MUTANTS" = 0 ]; then
+            echo "::notice::NOT RUN: the changed lines of devmap-resolve and devmap-analyze hold no mutants."
+          elif [ "$PLAN" != success ] || [ "$SHARDS" != success ]; then
+            echo "::error::mutation testing is NOT a pass: the plan concluded '$PLAN' and the shards '$SHARDS'. A failed shard lists the mutants its tests missed."
+            exit 1
           fi
-          cargo mutants -p devmap-resolve -p devmap-analyze --in-diff "$RUNNER_TEMP/pr.diff" --timeout 60 --in-place
 
   plan:
     name: choose the slices

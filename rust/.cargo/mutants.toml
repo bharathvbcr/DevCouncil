@@ -1,0 +1,4 @@
+# Test helpers kept in their own files. cargo-mutants skips a `#[cfg(test)]`
+# module, but not one behind `#[cfg(all(test, ...))]`, and a mutated helper says
+# nothing about whether the tests catch a mutated product.
+exclude_globs = ["**/*_tests.rs"]

@@ -2,6 +2,7 @@ package policy
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,7 +36,23 @@ import (
 // write are judged by the redirect rung (redirectScan.descendCmdStrings).
 // Paths in it are also read the Windows way (cmdWindowsPaths), and both
 // readings are judged. The line is admitted iff every command in the string
-// is, under both.
+// is, under both. A redirection written against a word ends it for cmd.exe and
+// not for shellWords, so the files written and the commands run are judged with
+// the two parted as well (cmdSpaceRedirections).
+//
+// A whole word X:\… or X:/… is a drive-absolute path, and there alone is \ a
+// separator (cmdSlashPaths). It is rewritten to / before any code that reads
+// sh's grammar sees the string, since sh would take it as an escape. The path
+// rules judge the word as an absolute path; on a host with no drives, where they
+// cannot place it, a write to one is refused (refusedDriveWrite). It is admitted
+// only where the model knows it for a file those rules judge: as the file of a
+// redirection, as type's operand, and as a file operand of a program in
+// cmdDriveFilePrograms.
+// Anywhere else it is refused (cmdDriveUnread), since the readers this model
+// shares with sh tell a path from a host, a revision or a word by a leading /,
+// which a drive path has not. `type <file>` is a read of that file.
+// docs/cmd-c-drive-paths-security-impact.md states what this admits and what
+// bounds it.
 //
 // Everything outside that subset is refused, because there the readings part
 // and a verdict about the gate's reading would be a verdict about a command
@@ -43,11 +60,15 @@ import (
 // where delayed expansion is on), parentheses, any double quote (the spawner
 // writes it as \", which cmd.exe and the program's C runtime read
 // differently), ', characters sh expands or splits on and cmd.exe passes
-// through ($, `, \, ;, #, ~, globs, braces, @, :), , and = (where a .cmd or
-// .bat script splits its parameters), control and non-ASCII characters, a
-// command word cmd.exe reads as one of its built-ins or splits differently
-// (cd.., echo., type, set, start, …), a word in another case or with an
-// extension (the gate knows cp, not cp.exe), any program outside the gate's
+// through ($, `, ;, #, ~, globs, braces, @), , and = (where a .cmd or .bat
+// script splits its parameters), control and non-ASCII characters, \ outside
+// a drive-absolute path or at the end of one, a drive-relative path (C:foo),
+// an alternate data stream (f:s), two separators together (a UNC or device
+// path), a Windows device name (nul as type's operand, or as the file a
+// redirection writes, excepted), a command word cmd.exe reads as one of its
+// built-ins or splits differently (cd.., echo., set, start, …), a word in
+// another case or with an extension (the gate knows cp, not cp.exe), a drive
+// path where it is not known for a file, any program outside the gate's
 // modelled allowlist (including Windows writers such as sort, expand, replace,
 // xcopy, robocopy, certutil, makecab, and unmodelled custom tools), and cmd
 // itself inside the string.
@@ -71,8 +92,8 @@ import (
 
 // cmdBuiltins are cmd.exe's internal commands. cmd.exe runs them itself, under
 // rules of its own that no table of this gate describes, so a name here is not
-// the program of that name the gate may know: `type` reads a file where sh's
-// type is inert, `set PATH=…` changes which program the next command runs.
+// the program of that name the gate may know: `set PATH=…` changes which
+// program the next command runs. cmdModelledBuiltins are the exceptions.
 var cmdBuiltins = map[string]bool{
 	"assoc": true, "break": true, "call": true, "cd": true, "chdir": true, "cls": true, "color": true,
 	"copy": true, "date": true, "del": true, "dir": true, "dpath": true, "echo": true, "endlocal": true,
@@ -83,9 +104,12 @@ var cmdBuiltins = map[string]bool{
 	"ver": true, "verify": true, "vol": true,
 }
 
-// cmdModelledBuiltins are the built-ins whose sh namesake the gate judges the
-// same way: echo prints its words and exit ends the shell.
-var cmdModelledBuiltins = map[string]bool{"echo": true, "exit": true}
+// cmdModelledBuiltins are the built-ins the gate judges as what they do: echo
+// prints its words and exit ends the shell, as in sh. type prints the file it
+// is handed, where sh's type is inert, and is admitted only as `type <file>`
+// (cmdTypeUnmodelled). It is not in nonReadingCommands, so the credential rung
+// judges that file as a read.
+var cmdModelledBuiltins = map[string]bool{"echo": true, "exit": true, "type": true}
 
 // cmdShellOnlyBuiltins are sh builtins the gate tables as inert or read-only
 // that are no builtin of cmd.exe, which looks them up as programs.
@@ -125,8 +149,8 @@ func cmdRunnableExt(ext string) bool {
 // cmdRefusedChars are the characters a command string may not hold anywhere:
 // cmd.exe's metacharacters, the double quote (see cmdStringUnfaithful), and
 // those sh reads and cmd.exe passes through. See the comment at the top of
-// this file.
-const cmdRefusedChars = "\"^%!()\\'$`;#~*?[]{}@:"
+// this file. \ and : are cmdSlashPaths's to judge.
+const cmdRefusedChars = "\"^%!()'$`;#~*?[]{}@"
 
 // cmdString is what reading one clause as a cmd.exe invocation found.
 type cmdString struct {
@@ -137,8 +161,12 @@ type cmdString struct {
 	// (cmdWindowsPaths). Set when the clause has the modelled shape and the
 	// string reads the same to cmd.exe as to this gate.
 	inner string
+	// slashed is the command string as written but for the separators of its
+	// drive paths (cmdSlashPaths): the other reading the gate judges.
+	slashed string
 	// written is the command string as written, which is what cmd.exe matches
-	// against a file name when it keeps the outer quotes (no /S).
+	// against a file name when it keeps the outer quotes (no /S). It may hold
+	// a \, so nothing that reads sh's grammar may be handed it.
 	written string
 	// stripsQuotes reports /S: cmd.exe strips the outer quotes whatever they
 	// hold.
@@ -150,6 +178,21 @@ type cmdString struct {
 	// read faithfully.
 	rule   RuleID
 	reason string
+}
+
+// readings are the texts whose writes are the line's: the Windows reading and
+// the one as written, each also with its redirections parted from the words
+// before them (cmdSpaceRedirections), where cmd.exe ends the name of a file.
+func (cs cmdString) readings() []string {
+	var out []string
+	for _, reading := range []string{cs.inner, cs.slashed} {
+		for _, s := range []string{reading, cmdSpaceRedirections(reading)} {
+			if !slices.Contains(out, s) {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
 }
 
 // readCmdString reads a clause as a cmd.exe invocation.
@@ -197,10 +240,11 @@ func readCmdString(clause string) cmdString {
 			"the gate does not model.", n)
 	}
 	written := words[i+1].text
-	if rule, reason := cmdStringUnfaithful(written); reason != "" {
+	slashed, rule, reason := cmdStringUnfaithful(written)
+	if reason != "" {
 		return cmdString{runs: true, rule: rule, reason: reason}
 	}
-	inner, reason := cmdWindowsPaths(written)
+	inner, reason := cmdWindowsPaths(slashed)
 	if reason != "" {
 		return cmdString{runs: true, rule: RuleCommandReparse, reason: reason}
 	}
@@ -257,9 +301,11 @@ func readCmdString(clause string) cmdString {
 			}
 		}
 	}
-	cs := cmdString{runs: true, inner: inner, written: written, stripsQuotes: stripsQuotes, programs: programs}
-	if reason := cmdWritesProgram(inner, programs); reason != "" {
-		return cmdString{runs: true, rule: RuleCommandOperandUnverifiable, reason: reason}
+	cs := cmdString{runs: true, inner: inner, slashed: slashed, written: written, stripsQuotes: stripsQuotes, programs: programs}
+	for _, reading := range cs.readings() {
+		if reason := cmdWritesProgram(reading, programs); reason != "" {
+			return cmdString{runs: true, rule: RuleCommandOperandUnverifiable, reason: reason}
+		}
 	}
 	return cs
 }
@@ -427,22 +473,220 @@ func isCmdProgram(word string) bool {
 	return s == "cmd" || s == "cmd.exe"
 }
 
+// cmdWordKind is what a word of a command string is to the command it is in.
+type cmdWordKind int
+
+const (
+	cmdCommandWord cmdWordKind = iota
+	cmdOperandWord
+	// cmdTargetWord is the file a redirection writes, cmdSourceWord the one it
+	// reads.
+	cmdTargetWord
+	cmdSourceWord
+	// cmdDescriptorWord is the N or the M of N>, N<, or N>&M.
+	cmdDescriptorWord
+)
+
+// cmdWord is one word of a command string, at s[start:end].
+type cmdWord struct {
+	text       string
+	start, end int
+	kind       cmdWordKind
+}
+
+// cmdWords splits a command string into words where cmd.exe does: at blanks and
+// at & | < >, so a word ends at an operator written against it, which
+// shellWords takes into the word (`.env>f`). Every other delimiter and every
+// quote and escape is refused by cmdStringUnfaithful.
+func cmdWords(s string) []cmdWord {
+	const operators = "&|<>"
+	var words []cmdWord
+	kind := cmdCommandWord
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case ' ', '\t':
+			i++
+			continue
+		case '&':
+			kind = cmdCommandWord
+			if i > 0 && s[i-1] == '>' {
+				kind = cmdDescriptorWord
+			}
+			i++
+			continue
+		case '|':
+			kind = cmdCommandWord
+			i++
+			continue
+		case '<', '>':
+			kind = cmdTargetWord
+			if s[i] == '<' {
+				kind = cmdSourceWord
+			}
+			i++
+			continue
+		}
+		end := i
+		for end < len(s) && strings.IndexByte(" \t"+operators, s[end]) < 0 {
+			end++
+		}
+		w := cmdWord{text: s[i:end], start: i, end: end, kind: kind}
+		if end-i == 1 && s[i] >= '0' && s[i] <= '9' && end < len(s) && (s[end] == '<' || s[end] == '>') {
+			w.kind = cmdDescriptorWord
+		} else {
+			kind = cmdOperandWord
+		}
+		words = append(words, w)
+		i = end
+	}
+	return words
+}
+
+// cmdDriveAbsolute reports whether a word begins as a drive-absolute path does,
+// with X:\ or X:/.
+func cmdDriveAbsolute(word string) bool {
+	return len(word) > 2 && isWindowsDriveComponent(word[:2]) && (word[2] == '/' || word[2] == '\\')
+}
+
+// cmdSlashPaths judges the path spelling of every word of a command string and
+// returns the string with the \ of its drive-absolute paths written /, or the
+// reason one of its words is no path the gate can read. It runs before any code
+// that reads sh's grammar, where \ is an escape and C:\Users\x is C:Usersx.
+func cmdSlashPaths(s string) (slashed, reason string) {
+	var b strings.Builder
+	done := 0
+	command := ""
+	for _, w := range cmdWords(s) {
+		if w.kind == cmdCommandWord {
+			command = w.text
+		}
+		if reason := cmdPathUnread(w.text); reason != "" {
+			return "", reason
+		}
+		// nul reads as an empty file, and `type nul > f` is how cmd.exe is told
+		// to write an empty one. `> nul` is how it is told to discard output,
+		// and is judged as a write of a file of that name. In no other place is
+		// it admitted.
+		typeNul := command == "type" && w.kind == cmdOperandWord && w.text == "nul"
+		toNul := w.kind == cmdTargetWord && strings.EqualFold(w.text, "nul")
+		if !typeNul && !toNul {
+			if name := cmdNamesDevice(w.text); name != "" {
+				return "", "names a Windows device (`" + name + "` in `" + w.text + "`)"
+			}
+		}
+		b.WriteString(s[done:w.start])
+		b.WriteString(strings.ReplaceAll(w.text, `\`, "/"))
+		done = w.end
+	}
+	b.WriteString(s[done:])
+	return b.String(), ""
+}
+
+// cmdSpaceRedirections puts a blank before every redirection written against a
+// word. cmd.exe ends the word there and shellWords does not, so the credential
+// rung takes `cat .env>f` for a read of a file named `.env>f`, and the write
+// rungs take `tee .env<f` for a write of one named `.env<f`. The result is a
+// reading beside the string as written, never in place of it: other rungs refuse
+// a word for what is written against it (`git status>f`), and `a2>f`, where the
+// blank would settle what the 2 is, is refused as written (cmdRedirection).
+func cmdSpaceRedirections(s string) string {
+	var b strings.Builder
+	done := 0
+	for _, w := range cmdWords(s) {
+		if w.kind != cmdDescriptorWord && w.end < len(s) && (s[w.end] == '<' || s[w.end] == '>') {
+			b.WriteString(s[done:w.end] + " ")
+			done = w.end
+		}
+	}
+	return b.String() + s[done:]
+}
+
+// cmdPathUnread reports why the :, \ and / of a word spell a path the gate does
+// not read, or "".
+func cmdPathUnread(word string) string {
+	for i := 1; i < len(word); i++ {
+		if (word[i] == '/' || word[i] == '\\') && (word[i-1] == '/' || word[i-1] == '\\') {
+			// Leading, or behind an option's letters (grep -f//server/x), they
+			// name a server or a device.
+			return "holds two separators together (`" + word + "`), which lead a UNC or device path"
+		}
+	}
+	drive := cmdDriveAbsolute(word)
+	if colon := strings.LastIndexByte(word, ':'); colon >= 0 && !(drive && colon == 1) {
+		if colon == 1 && isWindowsDriveComponent(word[:2]) {
+			return "names a path relative to a drive's current directory (`" + word + "`)"
+		}
+		return "holds a `:` that names an alternate data stream, or a drive inside a word (`" + word + "`)"
+	}
+	switch {
+	case !drive && strings.Contains(word, `\`):
+		return "holds `\\` outside a drive-absolute path (`" + word + "`)"
+	case strings.HasSuffix(word, `\`):
+		return "holds a path that ends in `\\` (`" + word + "`), which escapes what follows it for some readers"
+	}
+	return ""
+}
+
+// cmdNamesDevice returns the Windows device a segment of a word names, or "".
+// The value of a one-letter option may stand against it (`-fcon`), at no place
+// the gate knows, so the end of such a word counts wherever it begins.
+func cmdNamesDevice(word string) string {
+	segments := strings.FieldsFunc(word, func(r rune) bool { return r == '/' || r == '\\' })
+	if len(segments) > 0 && strings.HasPrefix(word, "-") && !strings.HasPrefix(word, "--") {
+		for i := 2; i < len(segments[0]); i++ {
+			segments = append(segments, segments[0][i:])
+		}
+	}
+	for _, segment := range segments {
+		if cmdDeviceName(segment) {
+			return segment
+		}
+	}
+	return ""
+}
+
+// cmdDeviceName reports whether Windows opens a device for a file name in any
+// directory: in any case, whatever its extension, and with trailing dots and
+// spaces dropped. The superscript digits number a port as 1 to 3 do.
+func cmdDeviceName(name string) bool {
+	stem, _, _ := strings.Cut(strings.ToLower(name), ".")
+	stem = strings.TrimRight(stem, " ")
+	switch stem {
+	case "con", "prn", "aux", "nul", "conin$", "conout$", "clock$":
+		return true
+	}
+	port, isCom := strings.CutPrefix(stem, "com")
+	if !isCom {
+		var isLpt bool
+		if port, isLpt = strings.CutPrefix(stem, "lpt"); !isLpt {
+			return false
+		}
+	}
+	return len(port) == 1 && port[0] >= '0' && port[0] <= '9' ||
+		port == "\u00b9" || port == "\u00b2" || port == "\u00b3"
+}
+
 // cmdStringUnfaithful reports why cmd.exe would read a command string other
-// than as this gate reads it, or "" when the two readings agree.
+// than as this gate reads it, or, when the two readings agree, returns the
+// string with its drive paths spelled for sh's grammar (cmdSlashPaths).
 //
 // A double quote is refused outright. cmd.exe toggles quoting at each one, but
 // the spawner that hands it the string (Rust std, libuv, Go) writes an inner "
 // as \", and the target program's C runtime reads that as a literal quote, so
 // a quoted span reaches the program split at its spaces: `cp "a -t ../x c" f`
 // hands cp a -t ../x.
-func cmdStringUnfaithful(s string) (RuleID, string) {
-	reparse := func(format string, args ...any) (RuleID, string) {
-		return RuleCommandReparse, "`cmd /C` re-parses its command string as cmd.exe code, and this one " +
+func cmdStringUnfaithful(written string) (slashed string, rule RuleID, reason string) {
+	reparse := func(format string, args ...any) (string, RuleID, string) {
+		return "", RuleCommandReparse, "`cmd /C` re-parses its command string as cmd.exe code, and this one " +
 			fmt.Sprintf(format, args...) + ", which the gate cannot read the way cmd.exe and the programs it " +
 			"runs do. Use a string of plain words joined by &, &&, | or ||, or run the commands without cmd /C."
 	}
-	if strings.TrimSpace(s) == "" {
+	if strings.TrimSpace(written) == "" {
 		return reparse("is empty")
+	}
+	s, reason := cmdSlashPaths(written)
+	if reason != "" {
+		return reparse("%s", reason)
 	}
 	var segments []string
 	start := 0
@@ -491,10 +735,13 @@ func cmdStringUnfaithful(s string) (RuleID, string) {
 	}
 	for _, segment := range segments {
 		if rule, reason := cmdCommandWordUnmodelled(segment); reason != "" {
-			return rule, reason
+			return "", rule, reason
+		}
+		if reason := cmdDriveUnread(segment); reason != "" {
+			return "", RuleCommandOperandUnverifiable, reason
 		}
 	}
-	return "", ""
+	return s, "", ""
 }
 
 // cmdWindowsPaths rewrites every word of a command string that passed
@@ -514,14 +761,15 @@ func cmdWindowsPaths(s string) (string, string) {
 			continue
 		}
 		if start >= 0 {
-			parts := strings.Split(s[start:i], "/")
+			word := s[start:i]
+			parts := strings.Split(word, "/")
 			for k, part := range parts {
 				if part != "" && strings.Trim(part, ".") == "" {
 					// A last segment of exactly "..." is a package pattern
 					// (`go build ./...`); Windows would resolve it to the
 					// directory it hangs from, which is what the path rules
 					// judge it as (protectedOperand).
-					if part == "..." && k == len(parts)-1 && k > 0 {
+					if part == "..." && k == len(parts)-1 && k > 0 && !cmdDriveAbsolute(word) {
 						continue
 					}
 					if len(part) > 2 {
@@ -547,8 +795,8 @@ func cmdWindowsPaths(s string) (string, string) {
 // or one named exactly like a command in the string. cmd.exe looks in the
 // current directory before PATH, so `echo … > git.cmd & git status` runs what
 // it wrote.
-func cmdWritesProgram(inner string, programs []string) string {
-	set, err := RedirectWrites(inner)
+func cmdWritesProgram(reading string, programs []string) string {
+	set, err := RedirectWrites(reading)
 	if err != nil || set.Opaque {
 		return "`cmd /C` writes files the gate cannot name, any of which cmd.exe could run in place of a program."
 	}
@@ -673,7 +921,9 @@ func cmdPlantedProgram(root string, cs cmdString) string {
 		}
 	}
 	if keepsQuotes {
-		trimmed := strings.TrimSpace(cs.written)
+		// A \ separates here too, and no file has a : in its name: `type C:\a`
+		// is a file in a directory `type C`, if it is one at all.
+		trimmed := strings.NewReplacer(`\`, "/", ":", "").Replace(strings.TrimSpace(cs.written))
 		if strings.Contains(trimmed, "/") {
 			if reason := cmdPlantedSubdir(root, entries, cs.written, trimmed); reason != "" {
 				return reason
@@ -841,7 +1091,9 @@ func cmdRedirection(s string, i int) (int, string) {
 	for k < len(s) && (s[k] == ' ' || s[k] == '\t') {
 		k++
 	}
-	if k >= len(s) || strings.IndexByte("&|<>", s[k]) >= 0 {
+	// A digit against the next operator is that operator's descriptor.
+	nextsDescriptor := k+1 < len(s) && isDigit(s[k]) && (s[k+1] == '<' || s[k+1] == '>')
+	if k >= len(s) || strings.IndexByte("&|<>", s[k]) >= 0 || nextsDescriptor {
 		return 0, "has a redirection that names no file"
 	}
 	return j, ""
@@ -879,6 +1131,11 @@ func cmdCommandWordUnmodelled(segment string) (RuleID, string) {
 			"gate knows what a program writes by its bare name (`cp`, not `cp.exe`), so name the program that way", name)
 	}
 	switch {
+	case name == "type":
+		if reason := cmdTypeUnmodelled(segment); reason != "" {
+			return unmodelled("%s", reason)
+		}
+		return "", ""
 	case cmdModelledBuiltins[name]:
 		return "", ""
 	case cmdShellOnlyBuiltins[name]:
@@ -896,6 +1153,248 @@ func cmdCommandWordUnmodelled(segment string) (RuleID, string) {
 		return unmodelled("`%s` is not a modelled program for cmd /C, so the gate cannot verify what files it "+
 			"writes; run `%s` directly without cmd /C", name, name)
 	}
+}
+
+// cmdDriveFileProgram is how one program reads its arguments, as far as a drive
+// path among them needs it read.
+type cmdDriveFileProgram struct {
+	// flags are its one-letter options that take no value in GNU's or BSD's
+	// program of the name, and values those whose value is no file. Beside a drive
+	// path any other option is refused, every long one included: what an unknown
+	// option makes of the next word, or of the operands, is not known.
+	flags, values string
+	// pattern reports that the first operand is no file unless -e gave it.
+	pattern bool
+	// writes reports that the program writes or removes its operands.
+	writes bool
+}
+
+// cmdDriveFilePrograms are the programs that may be handed a drive path. Every
+// operand of theirs that is not an option (grep's pattern aside) is a file read
+// or written, and the code this model shares with sh for them (commandWrites,
+// secretOperandViolation) was read to take an operand as a file whatever it
+// begins with. Add a program only with the same reading of its shared model.
+//
+// Left out for that reason: git (revisions, pathspecs, remotes), rsync, curl and
+// wget (hosts), install, ln and patch (options and patch bodies that name files),
+// find, xargs and every wrapper (they run programs), sed, dd, rg and jq (a script,
+// key=value words, --pre, an option of two words), and echo (it prints words).
+// mkdir is not here because cmd.exe runs its own mkdir, which has no model.
+//
+// A program that writes must also name in its operands every file it writes or
+// removes, since the gate judges the names on the line. cp and mv do not
+// (`cp C:\x\AGENTS.md src` writes src/AGENTS.md, and `mv C:\x src` whatever C:\x
+// holds), and neither does rm -r, so cp, mv and that option are left out.
+var cmdDriveFilePrograms = map[string]cmdDriveFileProgram{
+	"cat":   {flags: "AbeEnstTuv"},
+	"head":  {flags: "qvz0123456789", values: "nc"},
+	"tail":  {flags: "fFqrvz0123456789", values: "nc"},
+	"wc":    {flags: "clmLw"},
+	"grep":  {flags: "aEbcFGhHiIlLnoPqrRsvwxyzZ0123456789", values: "eABCm", pattern: true},
+	"rm":    {flags: "dfiIv", writes: true},
+	"touch": {flags: "acfm", writes: true},
+	"tee":   {flags: "aip", writes: true},
+}
+
+// cmdDriveUnread reports why one command holds a drive path somewhere the model
+// does not know it for a file the path rules judge, or "". It is the one place
+// that admits a drive path, and it admits by what it knows: the file of a
+// redirection, type's operand, and a file operand of cmdDriveFilePrograms. A
+// command that holds no drive path is not asked.
+func cmdDriveUnread(segment string) string {
+	unread := func(word string) string {
+		return "`cmd /C` runs `" + clipForReason(segment) + "`, where the gate does not know the drive path `" + word +
+			"` for a file its path rules judge. A drive path is read only as the file of a redirection, as the file " +
+			"`type` prints, or as a file operand of " + strings.Join(slices.Sorted(maps.Keys(cmdDriveFilePrograms)), ", ") +
+			" with plain one-letter options. Use a path relative to the repository, or run the step without cmd /C."
+	}
+	command, firstDrive := "", ""
+	var args []shellWord
+	var operands []string
+	drives, runs := false, false
+	for _, w := range cmdWords(segment) {
+		if cmdDriveAbsolute(w.text) {
+			if firstDrive == "" {
+				firstDrive = w.text
+			}
+			drives = drives || w.kind == cmdOperandWord
+		}
+		switch w.kind {
+		case cmdCommandWord:
+			command = w.text
+			runs = command == "find" || commandWrappers[command]
+		case cmdOperandWord:
+			runs = runs || cmdExecWords[w.text]
+			args = append(args, shellWord{text: w.text})
+			operands = append(operands, w.text)
+		}
+	}
+	switch {
+	case firstDrive == "" || command == "type":
+		return ""
+	case runs:
+		// It may run another program, whose own words may be anything.
+		return unread(firstDrive)
+	case !drives:
+		return ""
+	}
+	program, ok := cmdDriveFilePrograms[command]
+	if !ok {
+		return unread(firstDrive)
+	}
+	p := parseOptArgs(args, program.values)
+	for _, o := range p.seen {
+		if len(o.name) != 2 || strings.IndexByte(program.flags+program.values, o.name[1]) < 0 {
+			return unread(firstDrive)
+		}
+	}
+	files := p.operandAt
+	if program.pattern && !p.has("-e") && len(files) > 0 {
+		files = files[1:]
+	}
+	file := make([]bool, len(args))
+	for _, i := range files {
+		file[i] = true
+	}
+	for i, word := range operands {
+		if cmdDriveAbsolute(word) && !file[i] {
+			return unread(word)
+		}
+	}
+	// The write rungs judge the files the shared model names. One it does not
+	// name would be written unjudged, so it is refused here, on every host. Only
+	// the program's own words are asked: a redirection may name the same file.
+	if !program.writes {
+		return ""
+	}
+	writes := argumentWriteTargets(command + " " + strings.Join(operands, " "))
+	named := make(map[string]bool, len(writes.targets))
+	for _, target := range writes.targets {
+		named[target] = true
+	}
+	for _, i := range files {
+		if word := operands[i]; cmdDriveAbsolute(word) && (writes.opaque || writes.unjudged != "" || !named[word]) {
+			return unread(word)
+		}
+	}
+	return ""
+}
+
+// cmdMaxTypeSlashes bounds how many places cmdTypeCuts cuts one operand at.
+const cmdMaxTypeSlashes = 64
+
+// cmdTypeUnmodelled reports why a `type` command is not `type <file>`, or "".
+func cmdTypeUnmodelled(segment string) string {
+	var operands []string
+	for _, w := range cmdWords(segment) {
+		if w.kind == cmdOperandWord {
+			operands = append(operands, w.text)
+		}
+	}
+	if len(operands) != 1 {
+		return fmt.Sprintf("`type` is modelled with one file to print, and this one is handed %d", len(operands))
+	}
+	if operands[0][0] == '/' || operands[0][0] == '-' {
+		return "`type` is handed `" + operands[0] + "`, which cmd.exe or the gate reads as a switch, not as a file"
+	}
+	if n := strings.Count(operands[0], "/"); n > cmdMaxTypeSlashes {
+		return fmt.Sprintf("`type` is handed a path of %d separators, more than the %d the gate reads", n, cmdMaxTypeSlashes)
+	}
+	return ""
+}
+
+// cmdTypeCuts returns a command string as written with the operand of every
+// `type` replaced by what stands before each / in it, or "" when none holds one.
+// cmd.exe reads a / inside a built-in's operand as the start of a switch, so
+// `type .env/x` may print .env, and so may `type C:\x\.env/y`. Which / it stops
+// at is not settled here: each is judged. Only the text as written tells such a
+// / from the \ of a drive path, which is no switch. The / after a drive's colon
+// has no file before it.
+func cmdTypeCuts(written string) string {
+	var b strings.Builder
+	done := 0
+	command := ""
+	for _, w := range cmdWords(written) {
+		if w.kind == cmdCommandWord {
+			command = w.text
+		}
+		if command != "type" || w.kind != cmdOperandWord {
+			continue
+		}
+		var cuts []string
+		for i := 1; i < len(w.text); i++ {
+			if w.text[i] == '/' && !(i == 2 && cmdDriveAbsolute(w.text)) {
+				cuts = append(cuts, w.text[:i])
+			}
+		}
+		if len(cuts) > 0 {
+			b.WriteString(written[done:w.start] + strings.Join(cuts, " "))
+			done = w.end
+		}
+	}
+	if done == 0 {
+		return ""
+	}
+	return b.String() + written[done:]
+}
+
+// hostHasDrives reports whether this host's path functions know a drive path for
+// an absolute one, as Windows's do. A variable so that a test can run what the
+// model does on either kind of host; the path functions themselves stay the
+// host's own.
+var hostHasDrives = filepath.IsAbs("C:/")
+
+// cmdDriveWritten returns the first drive path one of the commands of a string
+// writes or removes, as the line spells it, or "". The places are those
+// cmdDriveUnread admits.
+func cmdDriveWritten(written string) string {
+	command := ""
+	for _, w := range cmdWords(written) {
+		if w.kind == cmdCommandWord {
+			command = w.text
+		}
+		if cmdDriveAbsolute(w.text) &&
+			(w.kind == cmdTargetWord || w.kind == cmdOperandWord && cmdDriveFilePrograms[command].writes) {
+			return w.text
+		}
+	}
+	return ""
+}
+
+// refusedDriveWrite judges the files written by a command string that names a
+// drive path. Only a hard refusal is reported: what a task may write is the write
+// gate's.
+//
+// On a host without drives the path rules would take C:/x for a file in a
+// directory named C: in the repository. Nothing there says what the path is: a
+// root spelled C:/repo may be what C:/repo/f lies in, and so may one the host
+// knows as /mnt/c/repo, and then the organisation's forbidden files, the task's
+// and its scope would be asked of the wrong name. The write is refused as one
+// outside the repository, with the hard rules off too.
+func (g CommandGate) refusedDriveWrite(written string, readings []string) (Decision, bool) {
+	if target := cmdDriveWritten(written); target != "" && !hostHasDrives {
+		return g.noteHardRules(deny(RuleOutsideRoot, "it writes `"+target+"`, and this host has no drives, so the gate "+
+			"cannot tell whether that path is in the repository or what rules name it. Use a path relative to the repository.", "", "")), true
+	}
+	files := FileGate{Root: g.Root, HardRules: g.HardRules, Matcher: g.Matcher, Time: g.Time}
+	for _, reading := range readings {
+		set, err := RedirectWritesInRoot(reading, g.Root)
+		if err != nil || set.Opaque {
+			return g.noteHardRules(deny(RuleCommandOperandUnverifiable,
+				"it names a drive path and writes files the gate cannot name.", "", "")), true
+		}
+		for _, target := range set.Targets {
+			if g.Root == "" {
+				return g.noteHardRules(deny(RuleOutsideRoot, "it writes `"+target+"`, and the gate was given no "+
+					"repository root that path could be inside.", "", "")), true
+			}
+			if d := files.EvaluateFileChange(target, nil, dc.OpWrite, false); d.Action == Deny && d.Severity == Hard {
+				d.Reason = "it writes a file the write gate refuses (" + target + "): " + d.Reason
+				return g.noteHardRules(d), true
+			}
+		}
+	}
+	return Decision{}, false
 }
 
 // cmdWordShape reports whether a command word is a bare lower-case program
@@ -941,14 +1440,12 @@ func (g CommandGate) judgeCmdString(f *clauseFindings, cs cmdString, normalized 
 		// the more important verdict stands: reading it the Windows way may
 		// only add refusals, never clear one the written form drew.
 		d := g.evaluate(cs.inner, task, depth+1)
-		if cs.written != cs.inner {
-			if both, refused := mostImportant([]Decision{d, g.evaluate(cs.written, task, depth+1)}); refused {
-				d = both
-			}
+		if both, refused := mostImportant(append([]Decision{d}, g.otherCmdReadings(cs, task, depth+1)...)); refused {
+			d = both
 		}
 		if d.Action == Deny {
 			d.Reason = fmt.Sprintf("`cmd /C` runs `%s`, which was denied: %s", clipForReason(cs.written), d.Reason)
-			d.Target = normalized
+			d.Target, d.TaskID = normalized, taskID
 		}
 		if hard, stop := f.noteInner(d); stop {
 			return hard
@@ -960,6 +1457,65 @@ func (g CommandGate) judgeCmdString(f *clauseFindings, cs cmdString, normalized 
 	return g.noteHardRules(allow("`cmd /C` allowed: every command in its string was admitted.", normalized, taskID))
 }
 
+// otherCmdReadings judges a command string under every reading but the Windows
+// one: as written, and, where they differ from these two, with its redirections
+// parted from the words before them and its `type` operands cut where cmd.exe
+// may see a switch. Those last are no text anyone wrote, so what an allowlist
+// says of them means nothing, and every other refusal counts. The files it
+// writes are judged beside them when it names a drive path (refusedDriveWrite).
+func (g CommandGate) otherCmdReadings(cs cmdString, task *dc.Task, depth int) []Decision {
+	var decisions []Decision
+	note := func(d Decision) {
+		if d.Action == Deny && d.Rule != RuleCommandNotAllowed {
+			decisions = append(decisions, d)
+		}
+	}
+	// One command at a time, so that what an allowlist says of one does not
+	// stand for what another does.
+	judge := func(reading string) {
+		for _, command := range SplitCommandChain(reading) {
+			if g.Time.Up(slowCommands) {
+				return
+			}
+			note(g.evaluate(command, task, depth))
+		}
+	}
+	readings := []string{cs.inner}
+	if cs.slashed != cs.inner {
+		readings = append(readings, cs.slashed)
+		decisions = append(decisions, g.evaluate(cs.slashed, task, depth))
+	}
+	if cut := cmdTypeCuts(cmdSpaceRedirections(cs.written)); cut != "" {
+		// Every \ left is a drive path's: cmdSlashPaths refused the others.
+		cut = strings.ReplaceAll(cut, `\`, "/")
+		judge(cut)
+		windows, reason := cmdWindowsPaths(cut)
+		if reason != "" {
+			note(g.noteHardRules(deny(RuleCommandReparse, reason, "", "")))
+		} else if windows != cut {
+			judge(windows)
+		}
+	}
+	drives := false
+	for _, w := range cmdWords(cs.slashed) {
+		drives = drives || cmdDriveAbsolute(w.text)
+	}
+	var parted []string
+	for _, reading := range readings {
+		spaced := cmdSpaceRedirections(reading)
+		if spaced != reading {
+			judge(spaced)
+		}
+		parted = append(parted, spaced)
+	}
+	if drives {
+		if d, refused := g.refusedDriveWrite(cs.written, parted); refused {
+			note(d)
+		}
+	}
+	return decisions
+}
+
 // descendCmdStrings reads the command string of every clause that hands one to
 // cmd.exe as the command line it is: its redirections and the files its
 // commands write are this line's writes (descend, as for a substitution span).
@@ -967,7 +1523,7 @@ func (g CommandGate) judgeCmdString(f *clauseFindings, cs cmdString, normalized 
 // opaque, with the reason the ladder gives for refusing it; so is one that
 // would run a program planted in the root, when the scan knows the root.
 func (s *redirectScan) descendCmdStrings(command string) error {
-	for _, clause := range SplitCommandChain(command) {
+	for _, clause := range clausesAndGrouped(command) {
 		cs := readCmdString(clause)
 		reason := cs.reason
 		if cs.runs && reason == "" && s.root != "" {
@@ -982,13 +1538,12 @@ func (s *redirectScan) descendCmdStrings(command string) error {
 					"writes were not judged: " + reason
 			}
 		default:
-			// Both readings' writes are the line's: the Windows one is the file
-			// that is opened, the written one what the gate refused before.
-			if err := s.descend(cs.inner); err != nil {
-				return err
-			}
-			if cs.written != cs.inner {
-				if err := s.descend(cs.written); err != nil {
+			// Every reading's writes are the line's: the Windows one, parted, is
+			// the file that is opened, and the others are what the gate refused
+			// before. A drive path is named as the line names it; on a host
+			// without drives the ladder refuses the line (refusedDriveWrite).
+			for _, reading := range cs.readings() {
+				if err := s.descend(reading); err != nil {
 					return err
 				}
 			}
@@ -997,13 +1552,21 @@ func (s *redirectScan) descendCmdStrings(command string) error {
 	return nil
 }
 
+// clausesAndGrouped is the commands of a line as it is written and, as the ladder
+// reads them (CommandGate.evaluate), those of its subshells without the brackets:
+// in `(cmd /C x)` the first word is `(cmd`. A command may be listed twice.
+func clausesAndGrouped(line string) []string {
+	grouped, _ := groupedCommands(line)
+	return append(SplitCommandChain(line), SplitCommandChain(grouped)...)
+}
+
 // NamesCmdProgram reports whether a command line runs the cmd program in any
 // clause: a word in command position, spelled any way Windows resolves to it
 // (see isCmdProgram). A host that attaches DegradedUnreadableOnly to a refusal
 // asks it of the full line.
 //
 // Command position is what cmdProgramAt reads: the first word of each clause
-// (after &&, ||, ;, |, & and newlines), the program a wrapper, launcher or find
+// (after &&, ||, ;, |, &, newlines and the bracket of a subshell), the program a wrapper, launcher or find
 // -exec runs past its options, and the same inside every live $( ) and
 // backtick span. An argument never counts, so `go vet ./cmd` does not name cmd
 // and keeps the marker. A wrapper whose options the gate cannot step over, or a
@@ -1022,7 +1585,7 @@ func namesCmdProgramAt(line string, depth int) bool {
 	if depth > maxSubstitutionDepth {
 		return true
 	}
-	for _, clause := range SplitCommandChain(line) {
+	for _, clause := range clausesAndGrouped(line) {
 		spans := scanShellWords(clause)
 		words := make([]shellWord, len(spans))
 		for i, sp := range spans {

@@ -63,7 +63,7 @@ python3 benchmarks/package_pr_corpus.py bundle \
   --source-repo /path/to/public-oss-repo \
   --base <base_sha> \
   --head <head_sha> \
-  --out benchmarks/pr_review_corpus/v2/bundles/<case-id>.bundle
+  --out benchmarks/pr_review_corpus/v2/bundles/<case-id>.gitbundle
 ```
 
 To score recorded public-fork competitor runs (must satisfy `file:line` citation and `evidence_snippet` checks):

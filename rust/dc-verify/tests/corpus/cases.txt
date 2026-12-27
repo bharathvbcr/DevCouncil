@@ -1477,3 +1477,430 @@ diff --git a/src/main/java/shop/Broken.java b/src/main/java/shop/Broken.java
 +    public int size() {
 +        throw new NotImplementedException();
 +    }
+
+### case: ast-python-docstring-only-body
+### secret_scan: clean
+### stub_detection: advisory
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: A docstring is documentation, not an implementation: with it stripped the body
+###   has no statement left, and returned before anything was reported.
+diff --git a/app/archive.py b/app/archive.py
+new file mode 100644
+--- /dev/null
++++ b/app/archive.py
+@@ -0,0 +1,2 @@
++async def archive(order):
++    """Move a closed order into cold storage."""
+
+### case: ast-python-ellipsis-body
+### secret_scan: clean
+### stub_detection: advisory
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: `...` is `pass` by another spelling, here after a docstring, and here repeated
+###   beside one.
+diff --git a/app/refund.py b/app/refund.py
+new file mode 100644
+--- /dev/null
++++ b/app/refund.py
+@@ -0,0 +1,6 @@
++def refund(order, amount):
++    """Return money to the buyer."""
++    ...
++
++
++def reverse(order): pass; ...
+
+### case: ast-python-ellipsis-body-marked-unfinished
+### secret_scan: clean
+### stub_detection: blocking
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: The comment sits above the first statement, where the grammar hangs it on the
+###   function rather than on its body. It still says the body is unfinished.
+diff --git a/app/capture.py b/app/capture.py
+new file mode 100644
+--- /dev/null
++++ b/app/capture.py
+@@ -0,0 +1,3 @@
++def capture(payment):
++    # TODO: call the gateway
++    ...
+
+### case: ast-python-docstring-only-marked-unfinished
+### secret_scan: clean
+### stub_detection: blocking
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: A docstring and a note that the work is still to do.
+diff --git a/app/settle.py b/app/settle.py
+new file mode 100644
+--- /dev/null
++++ b/app/settle.py
+@@ -0,0 +1,3 @@
++def settle(batch):
++    """Settle every payment in the batch."""
++    # FIXME: write to the ledger
+
+### case: ast-python-declarations-are-not-empty-bodies
+### secret_scan: clean
+### stub_detection: clean
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: substantive
+### note: Every `...`, `pass` and docstring-only body here declares a signature: a
+###   Protocol member under each spelling of the base, an overload, and an abstract
+###   method. The body is where the language says nothing goes.
+diff --git a/app/ports.py b/app/ports.py
+new file mode 100644
+--- /dev/null
++++ b/app/ports.py
+@@ -0,0 +1,30 @@
++import typing as t
++from abc import ABC, abstractmethod
++from typing import Protocol, overload
++
++
++class Clock(Protocol):
++    def now(self) -> float: ...
++
++    @property
++    def zone(self) -> str:
++        """The zone `now` is read in."""
++
++
++class Store(t.Protocol[t.TypeVar("K")]):
++    async def load(self, key): pass
++
++
++class Sink(ABC):
++    @abstractmethod
++    def write(self, row): ...
++
++
++@overload
++def parse(raw: str) -> str: ...
++@overload  # the second form
++def parse(raw: bytes) -> bytes: ...
++@t.overload
++def parse(raw: None) -> None: ...
++def parse(raw):
++    return raw
+
+### case: ast-python-stub-file-is-all-declarations
+### secret_scan: clean
+### stub_detection: clean
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: A .pyi file holds signatures only; `...` is the one body its functions may have.
+diff --git a/app/codec.pyi b/app/codec.pyi
+new file mode 100644
+--- /dev/null
++++ b/app/codec.pyi
+@@ -0,0 +1,6 @@
++class Codec:
++    def encode(self, value: object) -> bytes: ...
++    def decode(self, raw: bytes) -> object:
++        """Inverse of encode."""
++
++def default() -> Codec: ...
+
+### case: ast-typescript-empty-arrow-bound-to-a-name
+### secret_scan: clean
+### stub_detection: advisory
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: `function save() {}` was reported; the same function written as a const was not.
+diff --git a/web/save.ts b/web/save.ts
+new file mode 100644
+--- /dev/null
++++ b/web/save.ts
+@@ -0,0 +1 @@
++export const save = async (draft: Draft): Promise<void> => {};
+
+### case: ast-typescript-empty-arrow-marked-unfinished
+### secret_scan: clean
+### stub_detection: blocking
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: The declaration form of this body blocks. So must the arrow.
+diff --git a/web/publish.ts b/web/publish.ts
+new file mode 100644
+--- /dev/null
++++ b/web/publish.ts
+@@ -0,0 +1,3 @@
++export const publish = async (draft: Draft) => {
++  // TODO
++};
+
+### case: ast-typescript-empty-function-expression-marked-unfinished
+### secret_scan: clean
+### stub_detection: blocking
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: A function expression bound to a name, through the parentheses and the cast.
+diff --git a/web/revoke.ts b/web/revoke.ts
+new file mode 100644
+--- /dev/null
++++ b/web/revoke.ts
+@@ -0,0 +1,3 @@
++const revoke = (function (id: string) {
++  // FIXME: delete the grant
++}) as Revoke;
+
+### case: ast-typescript-inline-no-ops-are-clean
+### secret_scan: clean
+### stub_detection: clean
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: A no-op passed as a callback or given as a default is the whole of what it
+###   means to be. So is an arrow whose expression has no parts: `x => x` and `=> []`
+###   have nothing under them in the tree, and neither has an empty body.
+diff --git a/web/Panel.tsx b/web/Panel.tsx
+new file mode 100644
+--- /dev/null
++++ b/web/Panel.tsx
+@@ -0,0 +1,10 @@
++export const identity = (x: string) => x;
++export const none = () => [];
++export function Panel({ onClose = () => {} }: Props) {
++  useEffect(() => {}, []);
++  load().catch(() => {});
++  return <button onClick={() => {}} onBlur={function () {}} title={identity("x")} />;
++}
++export function run(done: () => void = () => {}) {
++  done();
++}
+
+### case: ast-typescript-signatures-have-no-body
+### secret_scan: clean
+### stub_detection: clean
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: Overload, abstract, ambient and interface signatures: no body to be empty.
+diff --git a/web/ports.ts b/web/ports.ts
+new file mode 100644
+--- /dev/null
++++ b/web/ports.ts
+@@ -0,0 +1,9 @@
++export declare function boot(): void;
++export declare const flush: () => void;
++export interface Port { send(row: Row): void; close: () => void }
++export abstract class Sink {
++  abstract write(row: Row): void;
++}
++export function parse(raw: string): string;
++export function parse(raw: number): number;
++export function parse(raw: unknown) { return raw; }
+
+### case: ast-go-empty-function
+### secret_scan: clean
+### stub_detection: advisory
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: Go's empty body, on a function and on a method.
+diff --git a/pkg/flush.go b/pkg/flush.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/flush.go
+@@ -0,0 +1,6 @@
++package pkg
++
++func Flush(rows []string) {}
++
++func (s *Store) Compact() {
++}
+
+### case: ast-go-empty-function-marked-unfinished
+### secret_scan: clean
+### stub_detection: blocking
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: The body holds nothing but the note that it is unfinished.
+diff --git a/pkg/evict.go b/pkg/evict.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/evict.go
+@@ -0,0 +1,5 @@
++package pkg
++
++func (s *Store) Evict(key string) {
++	// TODO: drop the entry and its index row
++}
+
+### case: ast-go-declarations-and-literals-are-clean
+### secret_scan: clean
+### stub_detection: clean
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: A function implemented in assembly has no body, an interface method has none
+###   either, and an empty literal passed as an argument is a callback.
+diff --git a/pkg/sum_amd64.go b/pkg/sum_amd64.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/sum_amd64.go
+@@ -0,0 +1,11 @@
++package pkg
++
++func sum(xs []float64) float64
++
++type Sink interface {
++	Write(row string) error
++}
++
++func Watch(ch chan string) {
++	subscribe(ch, func(string) {})
++}
+
+### case: ast-python-comment-on-the-signature-line
+### secret_scan: clean
+### stub_detection: advisory
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: The comment ends the line that names the function, and is about the name. The
+###   grammar hangs it where it hangs one written above the first statement.
+diff --git a/app/visit.py b/app/visit.py
+new file mode 100644
+--- /dev/null
++++ b/app/visit.py
+@@ -0,0 +1,2 @@
++def visit(self, node):  # TODO: rename to visit_name
++    pass
+
+### case: ast-rust-comment-on-the-signature
+### secret_scan: clean
+### stub_detection: advisory
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: A comment on a bound, outside the block. A no-op is a correct body here.
+diff --git a/src/hook.rs b/src/hook.rs
+new file mode 100644
+--- /dev/null
++++ b/src/hook.rs
+@@ -0,0 +1,5 @@
++pub fn on_event<T>(_event: T)
++where
++    T: Clone, // TODO: relax this bound
++{
++}
+
+### case: ast-python-docstring-names-a-marker
+### secret_scan: clean
+### stub_detection: advisory
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: Reported as an empty body, not blocked: a docstring describes the function, and
+###   the standard library's own finished no-ops are documented as """Stub.""".
+diff --git a/app/handlers.py b/app/handlers.py
+new file mode 100644
+--- /dev/null
++++ b/app/handlers.py
+@@ -0,0 +1,3 @@
++class NullHandler:
++    def handle(self, record):
++        """Stub."""
+
+### case: ast-python-type-checking-declarations-are-clean
+### secret_scan: clean
+### stub_detection: clean
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: The block never runs. What it holds are signatures, at any depth.
+diff --git a/app/typed.py b/app/typed.py
+new file mode 100644
+--- /dev/null
++++ b/app/typed.py
+@@ -0,0 +1,10 @@
++import typing
++from typing import TYPE_CHECKING
++
++
++class Marker:
++    if TYPE_CHECKING:
++        def __call__(self, reason: str) -> None: ...
++    if typing.TYPE_CHECKING:
++        class Inner:
++            def key(self) -> str: ...
+
+### case: ast-python-type-checking-else-runs
+### secret_scan: clean
+### stub_detection: advisory
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: The branch beside the declarations is the one that runs, and its body is empty.
+diff --git a/app/compat.py b/app/compat.py
+new file mode 100644
+--- /dev/null
++++ b/app/compat.py
+@@ -0,0 +1,6 @@
++from typing import TYPE_CHECKING
++
++if TYPE_CHECKING:
++    from fast import encode
++else:
++    def encode(row): ...
+
+### case: ast-typescript-assignable-no-op-is-a-default
+### secret_scan: clean
+### stub_detection: clean
+### stub_allowed: clean
+### assert_free_test: clean
+### skipped_test: clean
+### substance: unjudged
+### note: The empty function is what the binding holds until something is assigned to it.
+###   The word in the comment is the natural one for that, and does not make it a stub.
+diff --git a/web/latch.ts b/web/latch.ts
+new file mode 100644
+--- /dev/null
++++ b/web/latch.ts
+@@ -0,0 +1,12 @@
++let release: () => void = () => { /* placeholder: assigned below */ };
++export const gate = new Promise<void>((resolve) => { release = resolve; });
++export const open = () => release();
++
++export class Field {
++  private onTouched = () => {};
++  onChange: (value: string) => void = () => {};
++
++  registerOnChange(fn: (value: string) => void) {
++    this.onChange = fn;
++  }
++}
