@@ -3781,7 +3781,7 @@ impl StackedStore {
                 continue;
             }
             let hints = go_base_import_hints_for(path, ext, &self.overlay, &self.base)?;
-            let specs: BTreeSet<&str> = ext
+            let mut specs: BTreeSet<&str> = ext
                 .imports
                 .iter()
                 .map(|imp| go_import_spec(&imp.module_specifier))
@@ -3793,6 +3793,17 @@ impl StackedStore {
                         })
                 })
                 .collect();
+            if specs.is_empty() {
+                continue;
+            }
+            // A `go.mod` above the file settles its imports: nothing ties there.
+            // Only whether one covers it is asked, so no directory is claimed:
+            // a claimed one would settle every path through `vendor/`.
+            let modules = live_go_modules(&self.worktree_root, &HashSet::from([path.as_str()]));
+            specs.retain(|spec| {
+                devmap_resolve::resolver::go_import(&modules, path, spec, |_| false)
+                    == devmap_resolve::resolver::GoImport::Undeclared
+            });
             if !specs.is_empty() {
                 out.insert(path.as_str(), specs);
             }
@@ -7159,6 +7170,8 @@ fn is_importable_go_file(path: &str) -> bool {
 /// live directory map nor a base read is repeated per dirty file.
 #[derive(Default)]
 struct GoLaneImports {
+    /// The worktree's `go.mod` files, read once per merge.
+    modules: Vec<devmap_extract::GoModule>,
     /// Live importable Go files grouped by directory, built on first use.
     dirs: Option<BTreeMap<String, Vec<String>>>,
     /// Clean file -> the `package:` node its base `MemberOf` edge names.
@@ -7166,6 +7179,28 @@ struct GoLaneImports {
 }
 
 impl GoLaneImports {
+    fn new(modules: Vec<devmap_extract::GoModule>) -> Self {
+        Self {
+            modules,
+            ..Self::default()
+        }
+    }
+
+    /// What the worktree's `go.mod` files say `spec` names in `importer`, by
+    /// the rule a full build uses.
+    fn declared(
+        &mut self,
+        importer: &str,
+        spec: &str,
+        live_files: &HashSet<&str>,
+    ) -> devmap_resolve::resolver::GoImport {
+        self.dirs(live_files);
+        let dirs = self.dirs.as_ref();
+        devmap_resolve::resolver::go_import(&self.modules, importer, spec, |dir| {
+            dirs.is_some_and(|dirs| dirs.contains_key(go_dir_key(dir)))
+        })
+    }
+
     fn dirs(&mut self, live_files: &HashSet<&str>) -> &BTreeMap<String, Vec<String>> {
         self.dirs.get_or_insert_with(|| {
             let mut dirs: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -7200,6 +7235,71 @@ impl GoLaneImports {
             .insert(file.to_string(), node.clone());
         Ok(node)
     }
+}
+
+/// `dir` as [`GoLaneImports::dirs`] keys it: the root is `""`.
+fn go_dir_key(dir: &str) -> &str {
+    if dir == "." {
+        ""
+    } else {
+        dir
+    }
+}
+
+/// The `go.mod` files above any live Go file of the worktree. These are the
+/// ones that can cover an importer or hold a package it names.
+fn live_go_modules(root: &Path, live_files: &HashSet<&str>) -> Vec<devmap_extract::GoModule> {
+    let mut dirs: BTreeSet<&str> = BTreeSet::new();
+    for &path in live_files {
+        if !path.ends_with(".go") {
+            continue;
+        }
+        let mut dir = parent_dir_str(path);
+        while dirs.insert(dir) && !dir.is_empty() {
+            dir = parent_dir_str(dir);
+        }
+    }
+    devmap_extract::gomod::go_modules_in_dirs(root, dirs)
+}
+
+/// How many `go.mod` files of a lane are compared with the base's, one git
+/// process each. A lane that touches more is taken to have changed one.
+const MAX_COMPARED_GO_MODS: usize = 8;
+
+/// Whether one of the lane's `go.mod` files at `paths` says something else about
+/// imports than the base's: another module path or other replacements. A bumped
+/// dependency does not.
+///
+/// The base is the tree of its recorded commit. Git answers alike for a file
+/// that is not there and one it cannot read, so only two files that were both
+/// read and agree count as unchanged.
+fn go_modules_changed(
+    root: &Path,
+    base: &Store,
+    paths: &[&String],
+    cancel: &crate::cancel::Cancel,
+) -> Result<bool> {
+    let head = base.latest_generation_head_sha()?;
+    let Some(head) = head.filter(|head| is_commit_sha(head)) else {
+        return Ok(true);
+    };
+    if paths.len() > MAX_COMPARED_GO_MODS {
+        return Ok(true);
+    }
+    for path in paths {
+        cancel.check()?;
+        let before = run_git_checked(root, &["cat-file", "blob", &format!("{head}:{path}")])
+            .ok()
+            .and_then(|text| String::from_utf8(text).ok())
+            .and_then(|text| devmap_extract::parse_go_mod(path, &text));
+        let after = devmap_extract::gomod::go_modules_in_dirs(root, [parent_dir_str(path)])
+            .into_iter()
+            .next();
+        if before.is_none() || before != after {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The directory a Go `Imports` edge target stands for: the directory part of
@@ -7432,7 +7532,8 @@ fn go_base_import_hints_for(
     Ok(hints)
 }
 
-/// The live package directory a Go import names, or `None`.
+/// The live package directory a Go import names when no `go.mod` covers the
+/// importing file, or `None`.
 ///
 /// In a full build's order where the lane can follow it: the directory the
 /// base generation resolved this very import path to; the `vendor/` tree; the
@@ -7505,10 +7606,16 @@ fn resolve_go_import_targets(
     if spec.is_empty() || spec == "C" {
         return Ok(BTreeSet::new());
     }
-    let Some(dir) = resolve_go_import_dir(spec, go.dirs(live_files), hints) else {
-        return Ok(BTreeSet::new());
+    let dir = match go.declared(from_path, spec, live_files) {
+        devmap_resolve::resolver::GoImport::Package(dir) => go_dir_key(&dir).to_string(),
+        devmap_resolve::resolver::GoImport::Outside => return Ok(BTreeSet::new()),
+        devmap_resolve::resolver::GoImport::Undeclared => {
+            match resolve_go_import_dir(spec, go.dirs(live_files), hints) {
+                Some(dir) => dir.to_string(),
+                None => return Ok(BTreeSet::new()),
+            }
+        }
     };
-    let dir = dir.to_string();
     go_dir_targets(
         from_path,
         &dir,
@@ -7532,6 +7639,8 @@ fn go_dir_targets(
 ) -> Result<BTreeSet<String>> {
     let mut targets = BTreeSet::new();
     let files = go.dirs(live_files).get(dir).cloned().unwrap_or_default();
+    // A full build spells the root package's node `package:./<pkg>`.
+    let node_dir = if dir.is_empty() { "." } else { dir };
     for file in files {
         let dirty_ext = overlay
             .added_extractions
@@ -7540,7 +7649,7 @@ fn go_dir_targets(
         let package_node = match dirty_ext {
             Some(ext) => devmap_resolve::resolver::go_package_name_of(ext)
                 .filter(|pkg| pkg != "main")
-                .map(|pkg| format!("package:{dir}/{pkg}")),
+                .map(|pkg| format!("package:{node_dir}/{pkg}")),
             None => go.base_package_node(&file, base)?,
         };
         let target = package_node.unwrap_or(file);
@@ -7988,9 +8097,9 @@ fn live_definers_of(
 /// endpoints, not the inference behind it: a receiver typed through a call
 /// whose callee has a namesake outside the neighbourhood is not caught.
 ///
-/// Project manifests (`tsconfig.json` paths, `go.mod` module roots) are not
-/// indexed here, so uses reached only through a path alias or a module-mapped
-/// import abstain rather than resolve.
+/// `tsconfig.json` paths are not indexed here, so uses reached only through a
+/// path alias abstain rather than resolve. `go_modules` are, because without
+/// them a Go import is matched by directory suffix.
 #[allow(clippy::too_many_arguments)]
 fn resolve_neighborhood_edges(
     targets: &[(&str, &Extraction)],
@@ -8000,6 +8109,7 @@ fn resolve_neighborhood_edges(
     live_files: &HashSet<&str>,
     lookups: &mut BTreeMap<String, (Vec<StoredSymbol>, bool)>,
     neighborhood_cap: usize,
+    go_modules: &[devmap_extract::GoModule],
     cancel: &crate::cancel::Cancel,
 ) -> Result<NeighborhoodEdges> {
     cancel.check()?;
@@ -8220,6 +8330,7 @@ fn resolve_neighborhood_edges(
 
     cancel.check()?;
     let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_go_modules(go_modules);
     resolver.index_extractions(&corpus);
     cancel.check()?;
     // A tripped resolution budget abstains: these edges are additive, and the
@@ -8337,6 +8448,7 @@ fn resolve_delta_stored_edges(
         &live_files,
         lookups,
         DEFAULT_NEIGHBORHOOD_CAP,
+        &[],
         cancel,
     )?;
     resolve_delta_stored_edges_with_affected(
@@ -8382,11 +8494,33 @@ fn resolve_delta_stored_edges_with_affected(
         Path::new(rel_path),
     ));
     let aliases = import_alias_maps(ext);
+    // What each Go import names, where a `go.mod` settles it.
+    let mut go_declared: HashMap<&str, devmap_resolve::resolver::GoImport> = HashMap::new();
+    if ext.language == "go" {
+        for imp in &ext.imports {
+            let spec = go_import_spec(&imp.module_specifier);
+            let declared = go.declared(rel_path, spec, live_files);
+            if declared != devmap_resolve::resolver::GoImport::Undeclared {
+                go_declared.insert(spec, declared);
+            }
+        }
+    }
+    let import_reaches = |spec: &str, cand_file: &str| match go_declared.get(go_import_spec(spec)) {
+        Some(devmap_resolve::resolver::GoImport::Package(dir)) => {
+            is_importable_go_file(cand_file) && parent_dir_str(cand_file) == go_dir_key(dir)
+        }
+        Some(_) => false,
+        None => {
+            specifier_matches_path(spec, cand_file)
+                || (caller_family == LangFamily::Go && go_specifier_matches_file(spec, cand_file))
+        }
+    };
 
     // 1. Canonical intra-file resolution (`Contains`, `SameFile`, `ReceiverType`,
     //    Go/Rust type-literal `References`, local bindings, builtins) via the
     //    real `devmap_resolve::Resolver` over just this delta extraction.
     let mut local_resolver = devmap_resolve::Resolver::new();
+    local_resolver.index_go_modules(&go.modules);
     local_resolver.index_extractions(std::slice::from_ref(ext));
     cancel.check()?;
     let local_res = local_resolver.resolve_all(std::slice::from_ref(ext))?;
@@ -8533,6 +8667,29 @@ fn resolve_delta_stored_edges_with_affected(
             let raw_recv = call.receiver_expr.as_deref().map(str::trim).filter(|r| {
                 !r.is_empty() && !matches!(*r, "self" | "this" | "Self" | "super" | "cls")
             });
+
+            // `errors.New` through an import that leaves the repository calls
+            // nothing in it, however unique the callee's name is here.
+            if raw_recv.is_some_and(|recv| {
+                ext.imports.iter().any(|imp| {
+                    let spec = go_import_spec(&imp.module_specifier);
+                    go_declared.get(spec) == Some(&devmap_resolve::resolver::GoImport::Outside)
+                        && imp
+                            .alias
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|a| !a.is_empty())
+                            .map_or_else(
+                                || {
+                                    devmap_resolve::Resolver::go_import_trailing_package(spec)
+                                        == Some(recv)
+                                },
+                                |alias| alias == recv,
+                            )
+                })
+            }) {
+                continue;
+            }
 
             // Kotlin <-> Java qualified-member bridge (mirrors `Resolver::jvm_qualified_member`).
             if matches!(caller_family, LangFamily::Kotlin | LangFamily::Java) {
@@ -8732,16 +8889,13 @@ fn resolve_delta_stored_edges_with_affected(
                     // import, a path or a macro brings its items in.
                     (Path::new(cand_file).parent() == Path::new(rel_path).parent()
                         && !(ext.language == "rust" && recv.is_none()))
-                        || explicit_specs.iter().any(|spec| {
-                            specifier_matches_path(spec, cand_file)
-                                || (caller_family == LangFamily::Go
-                                    && go_specifier_matches_file(spec, cand_file))
-                        })
-                        || ext.imports.iter().any(|imp| {
-                            specifier_matches_path(&imp.module_specifier, cand_file)
-                                || (caller_family == LangFamily::Go
-                                    && go_specifier_matches_file(&imp.module_specifier, cand_file))
-                        })
+                        || explicit_specs
+                            .iter()
+                            .any(|spec| import_reaches(spec, cand_file))
+                        || ext
+                            .imports
+                            .iter()
+                            .any(|imp| import_reaches(&imp.module_specifier, cand_file))
                 })
                 .collect();
 
@@ -8887,7 +9041,13 @@ fn resolve_delta_stored_edges_with_affected(
         }
     }
 
-    if let Some(hints) = &go_hints {
+    // What the base reached stands in for a rule the lane cannot see. Where a
+    // `go.mod` settles every import, the lane has just applied the rule itself.
+    let go_settled = ext
+        .imports
+        .iter()
+        .all(|imp| go_declared.contains_key(go_import_spec(&imp.module_specifier)));
+    if let Some(hints) = go_hints.as_ref().filter(|_| !go_settled) {
         for dir in &hints.kept {
             for target in go_dir_targets(
                 rel_path,
@@ -9166,6 +9326,25 @@ fn merge_generation_edges_with_cap(
         }
     }
 
+    // A `go.mod` decides which directory an import names, or that it names none
+    // here, and an importer's own text says nothing of that. A lane that adds,
+    // changes or drops one asks for every Go file of the base again.
+    let go_mods: Vec<&String> = dirty_or_tombstoned_seeds
+        .iter()
+        .filter(|path| {
+            Path::new(path)
+                .file_name()
+                .is_some_and(|name| name == "go.mod")
+        })
+        .collect();
+    if !go_mods.is_empty() && go_modules_changed(root, base, &go_mods, cancel)? {
+        for path in base_scope_paths.iter().filter(|path| path.ends_with(".go")) {
+            if is_unmodified_base(path) && affected_base_files.insert(path.clone()) {
+                pending_decode.push(path.clone());
+            }
+        }
+    }
+
     // Requirement 2: collect symbol names newly added in `overlay.added_extractions`
     // and query the base unresolved ledger for unmodified base files calling them.
     let mut newly_added_names: BTreeSet<String> = BTreeSet::new();
@@ -9393,7 +9572,6 @@ fn merge_generation_edges_with_cap(
     }
 
     let mut lookups = BTreeMap::new();
-    let mut go_imports = GoLaneImports::default();
     let mut neighborhood_targets: Vec<(&str, &Extraction)> =
         Vec::with_capacity(dirty_keys.len() + affected_extractions.len());
     for rel_path in &dirty_keys {
@@ -9404,6 +9582,15 @@ fn merge_generation_edges_with_cap(
     for (rel_path, ext) in &affected_extractions {
         neighborhood_targets.push((rel_path.as_str(), ext));
     }
+    let go_modules = if neighborhood_targets
+        .iter()
+        .any(|(path, _)| path.ends_with(".go"))
+    {
+        live_go_modules(root, &live_files)
+    } else {
+        Vec::new()
+    };
+    let mut go_imports = GoLaneImports::new(go_modules);
     let neighborhood = resolve_neighborhood_edges(
         &neighborhood_targets,
         overlay,
@@ -9412,6 +9599,7 @@ fn merge_generation_edges_with_cap(
         &live_files,
         &mut lookups,
         neighborhood_cap,
+        &go_imports.modules,
         cancel,
     )?;
     for rel_path in dirty_keys {
@@ -18474,6 +18662,7 @@ mod tests {
             &live,
             &mut lookups,
             4,
+            &[],
             &aborted,
         )
         .is_err());
@@ -19961,6 +20150,309 @@ mod tests {
             "{text}"
         );
         let _ = remove_readonly_tree(&root);
+    }
+
+    /// A dependency whose path ends like an in-repo package directory leaves the
+    /// repository in a lane as it does in a full build: no import edge, no call
+    /// edge, no type reference. The module's own packages still bind, through
+    /// the `go.mod` on disk rather than through what the base had resolved.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn stacked_go_dependencies_do_not_bind_to_in_repo_namesakes() {
+        const GO_MOD: &str =
+            "module example.com/app\n\ngo 1.22\n\nreplace example.com/fork => ./third/fork\n";
+        let sources = [
+            ("go.mod", GO_MOD),
+            ("root.go", "package app\n\nfunc Root() int { return 1 }\n"),
+            (
+                "pkg/errors/errors.go",
+                "package errors\n\ntype Frame struct{}\n\nfunc New(m string) error { return nil }\n",
+            ),
+            ("pkg/log/log.go", "package log\n\nfunc Print() {}\n"),
+            ("third/fork/f.go", "package fork\n\nfunc Fork() {}\n"),
+            ("cmd/run.go", "package cmd\n\nfunc Run() {}\n"),
+        ];
+        let files: Vec<&str> = sources.iter().map(|(path, _)| *path).collect();
+        let go_modules = [devmap_extract::parse_go_mod("go.mod", GO_MOD).unwrap()];
+
+        let root = temp_repo_dir("arch-go-dependency");
+        let anchor = root.join("anchor");
+        for (path, source) in sources {
+            let at = anchor.join(path);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(at, source).unwrap();
+        }
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree_with_go_modules(&anchor, &files, &go_modules);
+        let lane = add_lane(&anchor, &root, "lane-go-dependency");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        let outbound = |lane: &Path| -> Vec<String> {
+            let mut stacked = StackedStore::open(lane).unwrap();
+            stacked.sync_worktree().unwrap();
+            let (_, edges) = stacked
+                .generation_edges_with_id(&crate::cancel::Cancel::new())
+                .unwrap()
+                .unwrap();
+            let mut out: Vec<String> = (0..edges.len() as u32)
+                .filter(|&i| {
+                    edges.source_file(i) == "cmd/run.go" && edges.target_file(i) != "cmd/run.go"
+                })
+                .filter(|&i| edges.kind(i) != EdgeKind::MemberOf)
+                .map(|i| format!("{:?} {}", edges.kind(i), edges.target_file(i)))
+                .collect();
+            out.sort();
+            out.dedup();
+            out
+        };
+
+        fs::write(
+            lane.join("cmd/run.go"),
+            "package cmd\n\nimport \"github.com/pkg/errors\"\n\nfunc Run(f errors.Frame) error { return errors.New(\"x\") }\n",
+        )
+        .unwrap();
+        assert_eq!(outbound(&lane), Vec::<String>::new());
+        assert_eq!(
+            full_build_go_package_edges(&lane, &files, &go_modules),
+            Vec::<String>::new()
+        );
+
+        fs::write(
+            lane.join("cmd/run.go"),
+            "package cmd\n\nimport (\n\t\"example.com/app\"\n\t\"example.com/app/pkg/errors\"\n\t\"example.com/fork\"\n\t\"github.com/other/pkg/log\"\n)\n\nfunc Run(f errors.Frame) error {\n\tapp.Root()\n\tfork.Fork()\n\tlog.Print()\n\treturn errors.New(\"x\")\n}\n",
+        )
+        .unwrap();
+        let live = outbound(&lane);
+        for target in [
+            "Imports package:./app",
+            "Imports package:pkg/errors/errors",
+            "Imports package:third/fork/fork",
+            "Calls pkg/errors/errors.go",
+        ] {
+            assert!(live.iter().any(|edge| edge == target), "{target}: {live:?}");
+        }
+        assert!(
+            !live.iter().any(|edge| edge.contains("pkg/log")),
+            "{live:?}"
+        );
+        assert_eq!(
+            live_go_package_edges(&lane),
+            full_build_go_package_edges(&lane, &files, &go_modules)
+        );
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// Once a `go.mod` covers a file it settles every import of it: paths that
+    /// tie are not reported as unresolved. An unedited importer follows the lane's
+    /// own `go.mod`, whether that is new, changed or gone, and is left alone when
+    /// only a dependency was bumped.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn stacked_go_mod_settles_ties_and_kept_imports() {
+        enum Lane {
+            EditsImporter,
+            Writes(&'static str),
+            Drops,
+        }
+        struct Case {
+            name: &'static str,
+            packages: &'static [&'static str],
+            api: &'static str,
+            base_mod: Option<&'static str>,
+            lane: Lane,
+            /// Files of another language, so that the Go files are too few for a
+            /// full pass.
+            crowded: bool,
+            base_dir: Option<&'static str>,
+            lane_dir: Option<&'static str>,
+            /// The importer is resolved again by itself, or in a full pass.
+            asked: bool,
+            full_pass: bool,
+        }
+        const TIED: &str =
+            "package api\n\nimport (\n\t_ \"example.com/app/util\"\n\t_ \"github.com/other/util\"\n)\n";
+        // Without a `go.mod` only a directory of two segments is linked.
+        const ALONE: &str = "package api\n\nimport _ \"example.com/app/internal/util\"\n";
+        const DEP: &str = "package api\n\nimport _ \"example.com/dep\"\n";
+        const APP: &str = "module example.com/app\n\ngo 1.22\n";
+        const RENAMED: &str = "module example.com/renamed\n\ngo 1.22\n";
+        const UTIL: &str = "internal/util";
+        let cases = [
+            Case {
+                name: "go-mod-tie",
+                packages: &["util"],
+                api: TIED,
+                base_mod: Some(APP),
+                lane: Lane::EditsImporter,
+                crowded: true,
+                base_dir: Some("util"),
+                lane_dir: Some("util"),
+                asked: false,
+                full_pass: false,
+            },
+            Case {
+                name: "go-mod-added",
+                packages: &[UTIL],
+                api: ALONE,
+                base_mod: None,
+                lane: Lane::Writes(RENAMED),
+                crowded: true,
+                base_dir: Some(UTIL),
+                lane_dir: None,
+                asked: true,
+                full_pass: false,
+            },
+            Case {
+                name: "go-mod-added-full",
+                packages: &[UTIL],
+                api: ALONE,
+                base_mod: None,
+                lane: Lane::Writes(RENAMED),
+                crowded: false,
+                base_dir: Some(UTIL),
+                lane_dir: None,
+                asked: false,
+                full_pass: true,
+            },
+            Case {
+                name: "go-mod-dropped",
+                packages: &[UTIL],
+                api: ALONE,
+                base_mod: Some(RENAMED),
+                lane: Lane::Drops,
+                crowded: true,
+                base_dir: None,
+                lane_dir: Some(UTIL),
+                asked: true,
+                full_pass: false,
+            },
+            Case {
+                name: "go-mod-replace",
+                packages: &[UTIL, "internal/other"],
+                api: DEP,
+                base_mod: Some(
+                    "module example.com/app\n\nreplace example.com/dep => ./internal/util\n",
+                ),
+                lane: Lane::Writes(
+                    "module example.com/app\n\nreplace example.com/dep => ./internal/other\n",
+                ),
+                crowded: true,
+                base_dir: Some(UTIL),
+                lane_dir: Some("internal/other"),
+                asked: true,
+                full_pass: false,
+            },
+            Case {
+                name: "go-mod-bumped",
+                packages: &[UTIL],
+                api: ALONE,
+                base_mod: Some(APP),
+                lane: Lane::Writes(
+                    "module example.com/app\n\ngo 1.23\n\nrequire example.com/x v1.2.0\n",
+                ),
+                crowded: true,
+                base_dir: Some(UTIL),
+                lane_dir: Some(UTIL),
+                asked: false,
+                full_pass: false,
+            },
+        ];
+        let edges = |dir: Option<&str>| -> Vec<String> {
+            dir.map(|dir| {
+                let package = dir.rsplit('/').next().unwrap();
+                format!("api/api.go -> package:{dir}/{package}")
+            })
+            .into_iter()
+            .collect()
+        };
+        for case in cases {
+            let name = case.name;
+            let root = temp_repo_dir(name);
+            let anchor = root.join("anchor");
+            let mut files = vec!["api/api.go".to_string()];
+            let write = |rel: &str, text: &str| {
+                let at = anchor.join(rel);
+                fs::create_dir_all(at.parent().unwrap()).unwrap();
+                fs::write(at, text).unwrap();
+            };
+            write("api/api.go", case.api);
+            for dir in case.packages {
+                let package = dir.rsplit('/').next().unwrap();
+                write(&format!("{dir}/p.go"), &format!("package {package}\n"));
+                files.push(format!("{dir}/p.go"));
+            }
+            for n in 0..if case.crowded { 9 } else { 0 } {
+                write(&format!("notes/n{n}.py"), "N = 1\n");
+                files.push(format!("notes/n{n}.py"));
+            }
+            let sources: Vec<&str> = files.iter().map(String::as_str).collect();
+            let mut indexed = sources.clone();
+            if let Some(text) = case.base_mod {
+                write("go.mod", text);
+                indexed.push("go.mod");
+            }
+            run_git_ok(&anchor, &["init", "-b", "main"]);
+            run_git_ok(&anchor, &["add", "."]);
+            run_git_ok(&anchor, &["commit", "-m", "init"]);
+            let modules = |text: Option<&str>| -> Vec<_> {
+                text.map(|text| devmap_extract::parse_go_mod("go.mod", text).unwrap())
+                    .into_iter()
+                    .collect()
+            };
+            index_tree_with_go_modules(&anchor, &indexed, &modules(case.base_mod));
+            assert_eq!(
+                full_build_go_package_edges(&anchor, &sources, &modules(case.base_mod)),
+                edges(case.base_dir),
+                "{name}: what the base holds"
+            );
+            let lane = add_lane(&anchor, &root, "lane");
+            provision_stacked_worktree(&anchor, &lane).unwrap();
+            let lane_mod = match case.lane {
+                Lane::EditsImporter => {
+                    let edited = format!("{}\nfunc Added() {{}}\n", case.api);
+                    fs::write(lane.join("api/api.go"), edited).unwrap();
+                    case.base_mod
+                }
+                Lane::Writes(text) => {
+                    fs::write(lane.join("go.mod"), text).unwrap();
+                    Some(text)
+                }
+                Lane::Drops => {
+                    fs::remove_file(lane.join("go.mod")).unwrap();
+                    None
+                }
+            };
+
+            let passes = STACKED_MERGE_FULL_FALLBACKS.with(|count| count.get());
+            STACKED_MERGE_AFFECTED_DECODES.with(|paths| paths.borrow_mut().clear());
+            let live = live_go_package_edges(&lane);
+            assert_eq!(live, edges(case.lane_dir), "{name}");
+            assert_eq!(
+                live,
+                full_build_go_package_edges(&lane, &sources, &modules(lane_mod)),
+                "{name}"
+            );
+            assert_eq!(
+                STACKED_MERGE_FULL_FALLBACKS.with(|count| count.get()) > passes,
+                case.full_pass,
+                "{name}: a full pass"
+            );
+            let asked = STACKED_MERGE_AFFECTED_DECODES
+                .with(|paths| paths.borrow().iter().any(|path| path == "api/api.go"));
+            assert_eq!(asked, case.asked, "{name}: the importer is asked again");
+            let said = StackedStore::open(&lane)
+                .unwrap()
+                .incompleteness_reason()
+                .unwrap()
+                .unwrap_or_default();
+            assert!(
+                !said.contains("Go imports are left unresolved"),
+                "{name}: {said}"
+            );
+            let _ = remove_readonly_tree(&root);
+        }
     }
 
     #[cfg(feature = "parse")]
