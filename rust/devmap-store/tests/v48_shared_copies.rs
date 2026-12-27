@@ -3,7 +3,8 @@
 //! Attribution buckets are compressed runs on validity ranges, a dead list is
 //! shared by the generations that have it, and only the newest analysis document
 //! carries its own copy of the list. `generation_dead_symbols` is a view now and
-//! `generation_scoped_attribution_buckets` stays, empty, for older readers.
+//! `generation_scoped_attribution_buckets` stays, empty; a reader that selects
+//! it is refused by the reader floor.
 
 #[path = "support/v45_shape.rs"]
 mod v45_shape;
@@ -438,9 +439,11 @@ fn each_edit_in_a_chain_reads_back_as_a_cold_build_of_its_tree() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// A reader back to the floor compares the text of each view it declares with
-/// the store's, and refuses the store on any difference. So no view schema 47
-/// declared may change, and `generation_dead_symbols` answers as the table did.
+/// A reader compares the text of each view it declares with the store's, and
+/// refuses the store on any difference. The floor keeps a v47 reader out of the
+/// stores this build writes, but a v48 store that an earlier build stamped with a
+/// floor of 30 admits it until a writer opens that store again. So no view schema
+/// 47 declared may change, and `generation_dead_symbols` answers as the table did.
 #[test]
 fn no_view_of_schema_47_changed_its_text() {
     let conn = Connection::open_in_memory().unwrap();

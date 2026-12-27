@@ -2,7 +2,7 @@
 //! numbered v31 on its branch, renumbered after v31 went to the `unresolved_rows`
 //! indexes):
 //! - v31 -> v32 migration backfills camelCase names, qualified names, and docstrings
-//! - `MIN_READER_SCHEMA_VERSION` stays at 30 so v30 read-only readers remain compatible
+//! - v32 kept the reader floor of v30 (`SCHEMA_READER_FLOORS`)
 //! - `strip_staged_literals` clears all docstring tokens from `ask_fts` (including raw bytes)
 //! - `ask_fts` damage triggers `full_text_damage` degraded open and `repair_fts` restores it
 //! - `MAX_ASK_FTS_DOCSTRING_TOKENS` bounds stored docstring tokens per symbol
@@ -19,7 +19,7 @@ use devmap_resolve::Resolver;
 use devmap_store::ask_fts::MAX_ASK_FTS_DOCSTRING_TOKENS;
 use devmap_store::{
     AskFtsOptions, GenerationWriteOpts, ReaderMemory, Store, CURRENT_SCHEMA_VERSION,
-    MIN_READER_SCHEMA_VERSION,
+    MIN_READER_SCHEMA_VERSION, SCHEMA_READER_FLOORS,
 };
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -54,7 +54,7 @@ fn write_sample_store(db: &Path, docstring: &str) {
 }
 
 #[test]
-fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
+fn v31_to_v32_migration_backfills_ask_fts_and_keeps_the_reader_floor() {
     let dir = temp_dir("migrate");
     let db = dir.join("devmap.sqlite");
     write_sample_store(&db, "evicts stale LLMCache entries after timeout");
@@ -74,7 +74,7 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
     // Re-opening as writer runs migrate_to_v32 (backfilling ask_fts) and every rung through migrate_to_v45.
     let store = Store::open(&db).unwrap();
     assert_eq!(CURRENT_SCHEMA_VERSION, 48);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+    assert!(SCHEMA_READER_FLOORS.contains(&(32, 30)));
 
     let conn = rusqlite::Connection::open(&db).unwrap();
     let version: i32 = conn
@@ -86,7 +86,10 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
         })
         .unwrap();
     assert_eq!(version, CURRENT_SCHEMA_VERSION);
-    assert_eq!(floor, 30, "v30 read-only readers must still be admitted");
+    assert_eq!(
+        floor, MIN_READER_SCHEMA_VERSION,
+        "the ladder's end records the floor of the schema it stamps"
+    );
 
     // Querying by camelCase-split docstring terms ("llm", "cache", "timeout")
     // and symbol name terms ("http", "response") must find parseHTTPResponse.

@@ -11,8 +11,8 @@ use devmap_extract::{extract_file, PackageBoundary, PackageDependency, PackageMa
 use devmap_resolve::{Resolver, UNATTRIBUTED_LABELS};
 use devmap_store::{
     AttributionScopeKind, DeltaStore, GenerationWriteOpts, ScopedAttributionBucket,
-    ScopedBucketKey, Store, CURRENT_SCHEMA_VERSION, GENERATION_RETENTION,
-    MIN_READER_SCHEMA_VERSION, SCHEMA_READER_FLOORS, SUMMARY_UNATTRIBUTED_SITES_PER_KEY,
+    ScopedBucketKey, Store, CURRENT_SCHEMA_VERSION, GENERATION_RETENTION, SCHEMA_READER_FLOORS,
+    SUMMARY_UNATTRIBUTED_SITES_PER_KEY,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -60,10 +60,11 @@ fn manifest(package_id: &str, root_dir: &str, declared_deps: &[&str]) -> Package
 }
 
 #[test]
-fn schema_version_and_reader_floor_stay_v30_compatible() {
+fn a_generation_with_no_unattributed_call_has_no_bucket_index() {
     assert_eq!(CURRENT_SCHEMA_VERSION, 48);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
-    assert_eq!(SCHEMA_READER_FLOORS.last(), Some(&(48, 30)));
+    assert!(SCHEMA_READER_FLOORS.contains(&(43, 30)));
+    // v48 moved the buckets, so it is the version that raised the floor.
+    assert_eq!(SCHEMA_READER_FLOORS.last(), Some(&(48, 48)));
 
     let dir = tmp_dir("compat");
     let db = dir.join("devmap.sqlite");
