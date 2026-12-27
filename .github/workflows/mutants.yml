@@ -3,8 +3,15 @@ name: mutation testing
 # cargo-mutants on the resolver and the analyzer, where a test that cannot fail
 # costs the most. Two modes:
 #
-#   pull request: only mutants in the lines the PR changed (--in-diff), bounded
-#                 by the job timeout. A timeout is a failure, never a pass.
+#   pull request: only mutants in the lines the PR changed (--in-diff), each
+#                 crate in its own job, bounded by the job timeout. A missed
+#                 mutant or a timeout is a failure, never a pass. A crate with
+#                 no mutant in the changed lines says NOT RUN. The diff must be
+#                 taken with --relative: cargo-mutants runs in rust/ and names
+#                 files from there, and a diff that names them from the
+#                 repository root matches none, which exits 0. A change of
+#                 more than about 200 mutants does not finish and fails; the
+#                 mutants run in random order, so what it did test is a sample.
 #   weekly:       slices of each crate, in rotation. The whole of devmap-resolve
 #                 (about 11,000 mutants) or devmap-analyze (4,100) would take
 #                 days, so rust/mutants-baseline/slices.json cuts each crate into
@@ -83,10 +90,18 @@ concurrency:
 
 jobs:
   in-diff:
-    name: changed code
+    name: changed code (${{ matrix.crate }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        # The timeouts of rust/mutants-baseline/slices.json, for the reason given
+        # above; scripts/mutation-slices.test.mjs holds them equal.
+        include:
+          - { crate: devmap-resolve, timeout: 420 }
+          - { crate: devmap-analyze, timeout: 180 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -99,15 +114,42 @@ jobs:
       - name: Install cargo-mutants
         run: cargo install cargo-mutants --version 27.1.0 --locked
       - name: Mutate the changed lines
+        id: mutate
+        # Below the job bound, for the same reason as the weekly step.
+        timeout-minutes: 330
         working-directory: rust
+        env:
+          BASE: origin/${{ github.base_ref }}
+          CRATE: ${{ matrix.crate }}
+          TEST_TIMEOUT: ${{ matrix.timeout }}
         run: |
           set -euo pipefail
-          git diff "origin/${{ github.base_ref }}...HEAD" -- devmap-resolve devmap-analyze > "$RUNNER_TEMP/pr.diff"
-          if [ ! -s "$RUNNER_TEMP/pr.diff" ]; then
-            echo "NOT RUN: the pull request changes no mutable line in devmap-resolve or devmap-analyze"
+          git -c core.quotePath=false diff --relative "$BASE...HEAD" -- "$CRATE" > "$RUNNER_TEMP/pr.diff"
+          touch "$RUNNER_TEMP/changed.txt"
+          if [ -s "$RUNNER_TEMP/pr.diff" ]; then
+            cargo mutants -p "$CRATE" --in-diff "$RUNNER_TEMP/pr.diff" --list > "$RUNNER_TEMP/changed.txt"
+          fi
+          if [ ! -s "$RUNNER_TEMP/changed.txt" ]; then
+            echo "::notice::NOT RUN: the pull request changes no line of $CRATE that has a mutant"
             exit 0
           fi
-          cargo mutants -p devmap-resolve -p devmap-analyze --in-diff "$RUNNER_TEMP/pr.diff" --timeout 60 --in-place
+          echo "$(wc -l < "$RUNNER_TEMP/changed.txt") mutants in the changed lines of $CRATE"
+          ulimit -v 8388608
+          cargo mutants -p "$CRATE" --in-diff "$RUNNER_TEMP/pr.diff" --timeout "$TEST_TIMEOUT" --shuffle --in-place
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ always() }}
+        with:
+          name: mutants-out-${{ matrix.crate }}
+          path: rust/mutants.out
+          if-no-files-found: ignore
+      - name: Say how much was tested
+        if: ${{ failure() && steps.mutate.outcome != 'success' }}
+        env:
+          CRATE: ${{ matrix.crate }}
+        run: |
+          total=$(wc -l < "$RUNNER_TEMP/changed.txt" || echo 0)
+          tested=$(cat rust/mutants.out/{caught,missed,timeout,unviable}.txt 2>/dev/null | wc -l)
+          echo "::error::$CRATE: $tested of $total mutants in the changed lines were tested. The missed ones are in the mutants-out-$CRATE artifact; mutants not tested are not a pass."
 
   plan:
     name: choose the slices

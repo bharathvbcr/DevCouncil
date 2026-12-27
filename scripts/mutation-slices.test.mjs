@@ -9,6 +9,24 @@ const committed = JSON.parse(readFileSync(new URL("slices.json", baselines), "ut
 const names = (n, line = 1) => Array.from({ length: n }, (_, i) => `a/src/lib.rs:${line + i}:5: replace f${i} -> bool with true`);
 const none = { caught: [], missed: [], timeout: [], unviable: [] };
 
+describe("the pull request run", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/mutants.yml", import.meta.url), "utf8");
+  const job = /^  in-diff:\n[^]*?(?=^  \S)/m.exec(workflow)[0];
+
+  it("names the changed files as cargo-mutants does, from rust/", () => {
+    assert.match(job, /^ {8}working-directory: rust$/m);
+    const diffs = job.match(/\bgit .*\bdiff\b.*/g);
+    assert.equal(diffs.length, 1);
+    assert.match(diffs[0], / diff --relative /);
+  });
+
+  it("gives a crate's unmutated suite the time the weekly run does", () => {
+    const rows = [...job.matchAll(/\{ crate: (\S+), timeout: (\d+) \}/g)];
+    assert.deepEqual(rows.map(([, crate]) => crate), ["devmap-resolve", "devmap-analyze"]);
+    for (const [, crate, timeout] of rows) assert.equal(Number(timeout), committed[crate].timeout, crate);
+  });
+});
+
 describe("mutation slices", () => {
   it("visits every slice of every crate in one turn", () => {
     checkConfig(committed);

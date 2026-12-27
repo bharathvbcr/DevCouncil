@@ -655,7 +655,8 @@ step_mutants() {
       echo "cargo-mutants is not installed; install it explicitly after dependency approval" >&2
       exit 2
     }
-    cargo mutants -p devmap-resolve -p devmap-analyze --timeout 60 || {
+    # The timeout bounds the unmutated suite too; mutants.yml says how long it is.
+    cargo mutants -p devmap-resolve -p devmap-analyze --timeout 420 || {
       echo "Missed mutants above = tests that cannot fail. See INTEGRITY.md §Vacuous tests."; exit 1; }
   else
     echo "NOT RUN: mutation testing (pass --mutants to run it; .github/workflows/mutants.yml runs it weekly)"
