@@ -132,3 +132,30 @@ fn a_qualified_var_type_from_outside_never_binds_an_in_repo_namesake() {
         "the qualifier says where it lives"
     );
 }
+
+/// A package variable whose initializer leads back to it does not compile, and
+/// is what a file holds half way through an edit. It used to overflow the stack
+/// and take the whole build down.
+#[test]
+fn a_package_variable_initialized_through_itself_is_unknown() {
+    for vars in [
+        "var a = a()\n",
+        "var a = b\nvar b = a\n",
+        "var a = b()\nvar b = a.c\n",
+    ] {
+        let source = format!("package p\n\n{vars}\nfunc g() {{ a.Run(); known.Run() }}\n\ntype K struct{{}}\n\nfunc (k K) Run() {{}}\n\nvar known = K{{}}\n");
+        let extractions = vec![extract_file("p/p.go", &source)];
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let result = resolver.resolve_all(&extractions).unwrap();
+        assert!(
+            result
+                .edges
+                .iter()
+                .any(|edge| edge.edge_kind == EdgeKind::Calls
+                    && edge.target_symbol.ends_with("K.Run")),
+            "{vars}: {:?}",
+            result.edges
+        );
+    }
+}
