@@ -447,8 +447,9 @@ func dcstoreClient(root, db string) *store.Client {
 // read from DevMap's resolved state directory (repomap.LoadForRoot).
 //
 // Every way the map can be less than whole is said on stderr and none of them
-// allows a write the whole map would refuse. No graph, or one that cannot be
-// read, leaves the map nil: the policy layer records `repo_map.unavailable` on
+// allows a write the whole map would refuse. No graph, one that cannot be read, or
+// one that DevMap does not say this checkout's own store wrote, leaves the map nil:
+// the policy layer records `repo_map.unavailable` on
 // each decision it would have consulted and falls back to same-directory, which
 // is narrower than the neighbour relation, never wider. A manifest that is
 // missing, unreadable or stale is left out, and the rung then judges by the
@@ -480,28 +481,18 @@ func openGate(root string) (*gate.Gate, error) {
 var gateMapTimeout = repomap.StatusTimeout
 
 // loadGateMap loads the map a gate at root judges by, or nil when there is no
-// usable code graph, and prints what is missing from it.
+// code graph that is shown to be this checkout's own, and prints what is missing.
 func loadGateMap(root string) *repomap.Map {
 	const noMap = "the write gate's subsystem-neighbour rung is unavailable and unplanned writes fall back to same-directory scope"
-	var m *repomap.Map
-	var err error
-	// The manifest, and the two files that say whether to believe it.
-	decides := []string{repomap.RepoMapPath(root), repomap.ArtifactStampPath(root), repomap.StorePath(root)}
-	if i := slices.IndexFunc(decides, func(p string) bool { return agentMayWrite(root, p) }); i >= 0 {
-		m, err = repomap.LoadIfPresent(repomap.CodeGraphPath(root))
-		if _, statErr := os.Lstat(decides[i]); statErr == nil || m != nil {
-			console.Errorf("devcouncil: %s is not a protected path, so the agent this gate judges could edit it to widen "+
-				"its own scope; no declared subsystem was applied. Keep DevMap's state in .devmap or .devcouncil, "+
-				"or outside the repository and the temp directories.\n", decides[i])
-		}
-	} else {
-		// console.Context ends on a signal wherever the command handles signals
-		// itself; the MCP host at startup does not, and a signal ends it outright.
-		ctx, cancel := context.WithTimeout(console.Context(), gateMapTimeout)
-		defer cancel()
-		m, err = repomap.LoadForRootContext(ctx, root, func(path string) bool { return agentMayWrite(root, path) })
-	}
+	// console.Context ends on a signal wherever the command handles signals
+	// itself; the MCP host at startup does not, and a signal ends it outright.
+	ctx, cancel := context.WithTimeout(console.Context(), gateMapTimeout)
+	defer cancel()
+	m, err := repomap.LoadForRootContext(ctx, root, func(path string) bool { return agentMayWrite(root, path) })
 	switch {
+	case errors.Is(err, repomap.ErrUnvouched):
+		console.Errorf("devcouncil: %v; %s.\n", err, noMap)
+		return nil
 	case errors.Is(err, repomap.ErrNotBuilt):
 		console.Errorf("devcouncil: %v; %s. Write both with `devmap build --manifest`.\n", err, noMap)
 		return nil

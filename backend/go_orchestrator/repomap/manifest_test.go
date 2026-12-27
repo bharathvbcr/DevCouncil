@@ -37,11 +37,13 @@ const (
 	}`
 )
 
+var unchecked = checks{manifest: func(pair) error { return nil }}
+
 // loadPair is LoadForRoot for a pair written by hand, which has no store DevMap
-// could be asked about: only the two files are judged. currentFor has tests of
-// its own, over a real build.
+// could be asked about: only the two files are judged. What DevMap is asked has tests
+// of its own, over a real build.
 func loadPair(root string) (*Map, error) {
-	return loadForRoot(root, MaxGraphBytes, func(string, pair) error { return nil })
+	return loadForRoot(root, MaxGraphBytes, unchecked)
 }
 
 // loadPatiently is LoadForRoot with room for a machine that is slow to start a
@@ -223,7 +225,7 @@ func TestLoadForRootBoundsTheManifest(t *testing.T) {
 	root := pairRoot(t)
 	max := int64(len(pairGraph))
 	writeText(t, RepoMapPath(root), pairManifest+strings.Repeat(" ", len(pairGraph)))
-	m, err := loadForRoot(root, max, func(string, pair) error { return nil })
+	m, err := loadForRoot(root, max, unchecked)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,6 +292,59 @@ func TestLoadForRootDoesNotBelieveAPairNoStoreVouchesFor(t *testing.T) {
 		t.Error("a hand-written pair was applied")
 	}
 	mentions(t, "the unvouched pair", m.Degraded(), "stale or unverified", "devmap status")
+}
+
+// A map that judges an agent is not built from a graph nothing vouches for, wherever
+// what is wrong with it shows: before DevMap is asked, or in what it says.
+func TestLoadForRootContextWantsAGraphThatIsVouchedFor(t *testing.T) {
+	never := func(string) bool { return false }
+	for _, tc := range []struct {
+		name     string
+		spoil    func(t *testing.T, graph string)
+		mayWrite func(string) bool
+		want     string
+		vouching bool
+	}{
+		{"no store", func(*testing.T, string) {}, never, "devmap status", true},
+		{"no manifest either", func(t *testing.T, graph string) {
+			if err := os.Remove(filepath.Join(filepath.Dir(filepath.Dir(graph)), "repo_map.json")); err != nil {
+				t.Fatal(err)
+			}
+		}, never, "devmap status", true},
+		{"the agent could write it", func(*testing.T, string) {},
+			func(path string) bool { return filepath.Base(path) == "code_graph.json" }, "code_graph.json is not a protected path", true},
+		{"the agent could write the record of it", func(*testing.T, string) {},
+			func(path string) bool { return strings.HasSuffix(path, ".artifacts.json") }, ".artifacts.json is not a protected path", true},
+		{"a second name", func(t *testing.T, graph string) {
+			if err := os.Link(graph, filepath.Join(t.TempDir(), "graph.json")); err != nil {
+				t.Skipf("hard links are not available here: %v", err)
+			}
+		}, never, "has 2 names", false},
+		{"a symbolic link", func(t *testing.T, graph string) {
+			outside := filepath.Join(t.TempDir(), "graph.json")
+			if err := os.Rename(graph, outside); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, graph); err != nil {
+				t.Skipf("symbolic links are not available here: %v", err)
+			}
+		}, never, "is a symbolic link", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := pairRoot(t)
+			t.Setenv("DEVMAP_BIN", testsupport.Devmap(t))
+			tc.spoil(t, CodeGraphPath(root))
+			if m, err := LoadForRoot(root); err != nil || m == nil {
+				t.Fatalf("control: for a label the graph is used whoever wrote it: map %v err %v", m, err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+			defer cancel()
+			m, err := LoadForRootContext(ctx, root, tc.mayWrite)
+			if m != nil || err == nil || !strings.Contains(err.Error(), tc.want) || errors.Is(err, ErrUnvouched) != tc.vouching {
+				t.Errorf("map %v err %v, want no map and an error that says %q", m, err, tc.want)
+			}
+		})
+	}
 }
 
 // A partial analysis is the producer's report about a graph this package uses

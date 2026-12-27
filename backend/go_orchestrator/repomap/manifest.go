@@ -1,6 +1,7 @@
 package repomap
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -165,7 +167,8 @@ type pair struct {
 }
 
 // currentFor returns nil when p is what the store of root's state directory last
-// wrote and that store describes root's files as they are now.
+// wrote and that store describes root's files as they are now. s is what DevMap says
+// of that store.
 //
 // Nothing inside the two files can show it. Both come from any store the caller
 // of `devmap manifest --db` names, with any digests its flags supply, and the
@@ -176,46 +179,61 @@ type pair struct {
 //     unchanged, that they are from its latest generation, and that the
 //     generation matches the tree. It reads the tree to answer, so an edit, a new
 //     file and a commit all count, and a commit that changes no file does not;
-//   - the stamp beside that store must say that the tree is root, because the
-//     first answer is about whichever tree the store was built from, and that the
-//     files it wrote are these two. An export from another store leaves its record
-//     beside that store, and one that sent the real store's output elsewhere names
-//     other files.
-//
-// Both answers rest on what the store says about itself, so the store must also say
-// that its index was made from root's files; see [indexOrigin.vouchedFor].
-//
-// The files are compared by identity after DevMap has answered, with what they
-// were before they were read: DevMap replaces a file and never writes into one,
-// so a pair swapped in between is not the pair that was checked.
-//
-// agentMayWrite (nil for no) says whether the agent that root's gate judges could
-// write a file. The devmap that is asked and a store the index was copied from may
-// not be such files.
-func currentFor(ctx context.Context, root string, p pair, agentMayWrite func(path string) bool) error {
-	status, err := devmapStatus(ctx, root, agentMayWrite)
-	if err != nil {
-		return err
-	}
+//   - the store must be root's own and have written these two files; see
+//     [indexStatus.wrote].
+func (s *indexStatus) currentFor(root string, p pair, agentMayWrite func(path string) bool) error {
 	switch {
-	case !status.IsFresh || !status.SourceFresh:
-		reason := status.DegradedReason
+	case !s.IsFresh || !s.SourceFresh:
+		reason := s.DegradedReason
 		if reason == "" {
 			reason = "no reason given"
 		}
 		return fmt.Errorf("devmap status does not call the index current: %s", reason)
-	case !status.Artifacts.Current || !status.Artifacts.Outputs.RepoMap || !status.Artifacts.Outputs.CodeGraph:
-		return fmt.Errorf("devmap status does not call the files current: %s", status.Artifacts.Reason)
-	case status.SpeaksSchema < minStatusSchema:
+	case !s.Artifacts.Current || !s.Artifacts.Outputs.RepoMap || !s.Artifacts.Outputs.CodeGraph:
+		return fmt.Errorf("devmap status does not call the files current: %s", s.Artifacts.Reason)
+	case s.SpeaksSchema < minStatusSchema:
 		return fmt.Errorf("the devmap that was asked speaks store schema %d, and one older than %d can call an index "+
-			"current after a file its couplings came from has changed; install a newer devmap", status.SpeaksSchema, minStatusSchema)
-	case status.GenerationID != p.generation:
-		return fmt.Errorf("the store is at generation %d and the files are from %d", status.GenerationID, p.generation)
+			"current after a file its couplings came from has changed; install a newer devmap", s.SpeaksSchema, minStatusSchema)
+	case s.GenerationID != p.generation:
+		return fmt.Errorf("the store is at generation %d and the files are from %d", s.GenerationID, p.generation)
 	}
-	if err := status.IndexOrigin.vouchedFor(root, agentMayWrite); err != nil {
+	return s.wrote(root, map[string]fs.FileInfo{"repo_map": p.manifest, "code_graph": p.graph}, agentMayWrite)
+}
+
+// vouchesForGraph returns nil when the code graph that was read is the one the store
+// of root's state directory wrote, unchanged since, and that store's index was made
+// from root's files.
+//
+// How old it is does not matter: the couplings of an earlier generation were real
+// ones, and a build that writes no files, a refresh of repo_map.json alone and every
+// edit leave the graph behind. Whose it is does, because `dev map *` needs no lease
+// and can put the graph of any store in this one's place, or any store in place of
+// this one.
+func (s *indexStatus) vouchesForGraph(root string, was fs.FileInfo, agentMayWrite func(path string) bool) error {
+	if !s.Artifacts.Outputs.CodeGraph {
+		return fmt.Errorf("the store of this checkout does not say that it wrote the file as it is now (%s)",
+			cmp.Or(s.Artifacts.Reason, "devmap status gives no reason"))
+	}
+	return s.wrote(root, map[string]fs.FileInfo{"code_graph": was}, agentMayWrite)
+}
+
+// wrote returns nil when the store's index was made from root's files (see
+// [indexOrigin.vouchedFor]) and the stamp beside the store records the given files,
+// named by role, as the ones it wrote.
+//
+// The stamp must also say that the tree is root, because `devmap status` answers
+// about whichever tree the store was built from. An export from another store leaves
+// its record beside that store, and one that sent the real store's output elsewhere
+// names other files.
+//
+// The files are compared after DevMap has answered with what they were before they
+// were read: DevMap replaces a file and never writes into one, so a file swapped in
+// between is not the one that was checked. Size and time are compared too, because a
+// file system may give the number of a file that is gone to the next one.
+func (s *indexStatus) wrote(root string, files map[string]fs.FileInfo, agentMayWrite func(path string) bool) error {
+	if err := s.IndexOrigin.vouchedFor(root, agentMayWrite); err != nil {
 		return err
 	}
-
 	stampPath := ArtifactStampPath(root)
 	raw, err := readUnaliased(stampPath, MaxStampBytes)
 	if err != nil {
@@ -232,17 +250,18 @@ func currentFor(ctx context.Context, root string, p pair, agentMayWrite func(pat
 	if of, _, issue := stringInput(stamp.Inputs, "repo_root"); issue != "" || !filepath.IsAbs(of) || !sameFile(of, root) {
 		return fmt.Errorf("%s is about the files of %q, not of %s", stampPath, of, root)
 	}
-	for role, was := range map[string]fs.FileInfo{"repo_map": p.manifest, "code_graph": p.graph} {
+	for role, was := range files {
 		i := slices.IndexFunc(stamp.Outputs, func(r ArtifactRecord) bool { return r.Role == role })
 		if i < 0 {
 			return fmt.Errorf("%s does not record a %s", stampPath, role)
 		}
-		written, err := os.Stat(stamp.Outputs[i].Path)
+		record := stamp.Outputs[i]
+		written, err := os.Stat(record.Path)
 		if err != nil {
 			return fmt.Errorf("the %s that %s records: %w", role, stampPath, err)
 		}
-		if !os.SameFile(written, was) {
-			return fmt.Errorf("%s records %s as the %s, which is not the file read", stampPath, stamp.Outputs[i].Path, role)
+		if was == nil || !os.SameFile(written, was) || uint64(was.Size()) != record.Len || was.ModTime().UnixNano() != record.MtimeNs {
+			return fmt.Errorf("%s records %s as the %s, which is not the file read", stampPath, record.Path, role)
 		}
 	}
 	return nil
@@ -288,8 +307,18 @@ type indexOrigin struct {
 	Donor    string `json:"donor"`
 }
 
-// errMadeElsewhere is what is wrong with an index only `devmap build --full` mends.
-var errMadeElsewhere = errors.New("only an index made from this checkout's own files is believed")
+// The kinds of reason not to believe a file that differ in what mends them; see remedyFor.
+var (
+	// errMadeElsewhere: only `devmap build --full` makes the index anew.
+	errMadeElsewhere = errors.New("only an index made from this checkout's own files is believed")
+	// errInReach: the state directory is where the judged agent could write.
+	errInReach = errors.New("only files out of its reach are believed")
+)
+
+// unanswered is a question DevMap did not answer. Building again does not mend it.
+type unanswered struct{ error }
+
+func (u unanswered) Unwrap() error { return u.error }
 
 // vouchedFor returns nil when the index was made from root's files, or began as a
 // copy of the main checkout's own index in a store agentMayWrite does not reach.
@@ -300,7 +329,7 @@ var errMadeElsewhere = errors.New("only an index made from this checkout's own f
 func (o indexOrigin) vouchedFor(root string, agentMayWrite func(path string) bool) error {
 	switch o.Kind {
 	case "":
-		return errors.New("the devmap that was asked does not say where the index was made; install a newer devmap")
+		return unanswered{errors.New("the devmap that was asked does not say where the index was made; install a newer devmap")}
 	case "built":
 	case "seeded":
 		if o.Donor == "" {
@@ -369,9 +398,63 @@ func devmapStatus(ctx context.Context, root string, agentMayWrite func(path stri
 	return &status, nil
 }
 
-// loadForRoot is LoadForRoot with the size bound and the currency check as
-// arguments.
-func loadForRoot(root string, max int64, current func(root string, p pair) error) (*Map, error) {
+// checks are the questions loadForRoot asks about the files it has read. Each gets
+// what the files were before that.
+type checks struct {
+	// graph, when set, must return nil for the code graph to be used at all.
+	graph func(p pair) error
+	// manifest must return nil for the declared subsystems to be applied.
+	manifest func(p pair) error
+}
+
+// checksFor asks the devmap this host finds about the store of root's state directory,
+// once however many questions there are. The code graph is asked about only when the
+// map is to judge an agent, which agentMayWrite being set says.
+func checksFor(ctx context.Context, root string, agentMayWrite func(path string) bool) checks {
+	status := sync.OnceValues(func() (*indexStatus, error) {
+		s, err := devmapStatus(ctx, root, agentMayWrite)
+		if err != nil {
+			return nil, unanswered{err}
+		}
+		return s, nil
+	})
+	// Nothing vouches for a file by a record the agent could have written with it.
+	reachable := func(paths ...string) error {
+		if agentMayWrite != nil {
+			if i := slices.IndexFunc(paths, agentMayWrite); i >= 0 {
+				return fmt.Errorf("%s is not a protected path, so the agent this gate judges could edit it to widen its own scope: %w",
+					paths[i], errInReach)
+			}
+		}
+		return nil
+	}
+	c := checks{manifest: func(p pair) error {
+		if err := reachable(RepoMapPath(root), ArtifactStampPath(root), StorePath(root)); err != nil {
+			return err
+		}
+		s, err := status()
+		if err != nil {
+			return err
+		}
+		return s.currentFor(root, p, agentMayWrite)
+	}}
+	if agentMayWrite != nil {
+		c.graph = func(p pair) error {
+			if err := reachable(CodeGraphPath(root), ArtifactStampPath(root), StorePath(root)); err != nil {
+				return err
+			}
+			s, err := status()
+			if err != nil {
+				return err
+			}
+			return s.vouchesForGraph(root, p.graph, agentMayWrite)
+		}
+	}
+	return c
+}
+
+// loadForRoot is LoadForRoot with the size bound and the checks as arguments.
+func loadForRoot(root string, max int64, ask checks) (*Map, error) {
 	graphPath, repoMapPath := CodeGraphPath(root), RepoMapPath(root)
 	files := pair{}
 	var err error
@@ -388,9 +471,22 @@ func loadForRoot(root string, max int64, current func(root string, p pair) error
 	// Not an error yet: what is wrong with the name is said by the read below.
 	files.manifest, _ = os.Lstat(repoMapPath)
 
-	g, err := readGraph(graphPath, max)
+	var g graph
+	if ask.graph == nil {
+		g, err = readGraph(graphPath, max)
+	} else {
+		var raw []byte
+		if raw, err = readUnaliased(graphPath, max); err == nil {
+			g, err = parseGraph(raw, graphPath)
+		}
+	}
 	if err != nil {
 		return nil, err
+	}
+	if ask.graph != nil {
+		if err := ask.graph(files); err != nil {
+			return nil, fmt.Errorf("%w: %s: %w — %s", ErrUnvouched, graphPath, err, remedyFor(err))
+		}
 	}
 	manifest, stamp, err := readRepoMapManifest(repoMapPath, max)
 	switch {
@@ -402,17 +498,27 @@ func loadForRoot(root string, max int64, current func(root string, p pair) error
 	reasons, remedy := manifestMismatch(manifest, stamp, g), rewriteBoth
 	if len(reasons) == 0 {
 		files.generation = stamp.Freshness.GenerationID
-		if err := current(root, files); err != nil {
-			reasons = append(reasons, err.Error())
-			if errors.Is(err, errMadeElsewhere) {
-				remedy = "`devmap build --full --manifest` makes the index and both files anew"
-			}
+		if err := ask.manifest(files); err != nil {
+			reasons, remedy = append(reasons, err.Error()), remedyFor(err)
 		}
 	}
 	if len(reasons) > 0 {
 		return withholdManifest(g, fmt.Sprintf("%s is stale or unverified: %s", repoMapPath, strings.Join(reasons, "; ")), remedy), nil
 	}
 	return overlayManifest(g, manifest, stamp), nil
+}
+
+// remedyFor is what to do about a file that was not believed because of err.
+func remedyFor(err error) string {
+	switch {
+	case errors.Is(err, errMadeElsewhere):
+		return "`devmap build --full --manifest` makes the index and both files anew"
+	case errors.Is(err, errInReach):
+		return "keep DevMap's state in .devmap or .devcouncil, or outside the repository and the temp directories"
+	case errors.As(err, new(unanswered)):
+		return "the question is asked again each time the map is loaded"
+	}
+	return rewriteBoth
 }
 
 // rewriteBoth is the remedy for a pair that is only out of date.

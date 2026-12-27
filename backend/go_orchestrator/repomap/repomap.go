@@ -440,7 +440,7 @@ func LoadWithManifest(graphPath, repoMapPath string) (*Map, error) {
 //
 // The third is why a bad manifest never widens the write gate. Whether the pair
 // is current is DevMap's to say, so this runs `devmap status` once (see
-// currentFor) when there is a manifest to ask about, and a DevMap that cannot be
+// indexStatus.currentFor) when there is a manifest to ask about, and a DevMap that cannot be
 // asked, or has not answered after StatusTimeout, leaves the manifest out. The map
 // is not checked again after it is loaded.
 func LoadForRoot(root string) (*Map, error) {
@@ -448,13 +448,19 @@ func LoadForRoot(root string) (*Map, error) {
 }
 
 // LoadForRootContext is LoadForRoot for a caller with a deadline, which then
-// replaces StatusTimeout, or that judges an agent by the map. agentMayWrite then
-// says whether that agent could write a file: a devmap it could write is not run,
-// an index copied from a store it could write is not believed, and either leaves
-// the manifest out like any other reason. A ctx that ends does the same: the code
-// graph is read whether or not DevMap can still be asked.
+// replaces StatusTimeout, or that judges an agent by the map.
+//
+// agentMayWrite, when it is not nil, says whether the judged agent could write a file.
+// Then the code graph too must be shown to be the one root's own store wrote, from an
+// index made of root's files. The agent can have DevMap replace the graph or the store
+// without a lease, and every coupling in the graph opens a directory to it. A graph that
+// is only out of date passes; any other gives no map and an error wrapping ErrUnvouched,
+// and so does a DevMap that cannot be asked, does not say, or has not answered when ctx
+// ends. A file, a store or a devmap that the agent could write vouches for nothing.
+//
+// With a nil agentMayWrite the graph is used whoever wrote it, for labels and reports.
 func LoadForRootContext(ctx context.Context, root string, agentMayWrite func(path string) bool) (*Map, error) {
-	return loadForRoot(root, MaxGraphBytes, func(root string, p pair) error { return currentFor(ctx, root, p, agentMayWrite) })
+	return loadForRoot(root, MaxGraphBytes, checksFor(ctx, root, agentMayWrite))
 }
 
 // loadBounded is Load with the bound as an argument, so a test can drive the
@@ -479,6 +485,12 @@ func readGraph(graphPath string, max int64) (graph, error) {
 	if err != nil {
 		return graph{}, fmt.Errorf("repomap: reading %s: %w", graphPath, err)
 	}
+	return parseGraph(raw, graphPath)
+}
+
+// parseGraph decodes the bytes of the code graph at graphPath, which must hold at
+// least one node.
+func parseGraph(raw []byte, graphPath string) (graph, error) {
 	g, err := decodeGraph(raw)
 	if err != nil {
 		// A layout this build cannot read is a different report from a file it
@@ -1245,6 +1257,10 @@ func (m *Map) DisagreementsWith(indexGeneration, indexNodes int) []string {
 
 // ErrNotBuilt reports that no artifact exists yet.
 var ErrNotBuilt = errors.New("repomap: no code graph artifact")
+
+// ErrUnvouched reports a code graph that nothing shows to be the one this checkout's own
+// DevMap store wrote. See LoadForRootContext.
+var ErrUnvouched = errors.New("repomap: the code graph is not shown to be this checkout's own, so it is not used")
 
 // LoadIfPresent returns a map, or nil with no error when the artifact is
 // absent.
