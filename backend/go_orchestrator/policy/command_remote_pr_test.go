@@ -43,6 +43,11 @@ func TestCommandGateDeniesRemotePrMutationsHard(t *testing.T) {
 	blocked := []string{
 		"gh pr merge 42 --squash --match-head-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		"gh pr close 42 --delete-branch",
+		"gh pr ready 42",
+		"gh pr ready 42 --undo",
+		"gh pr ready",
+		"gh -R acme/app pr ready 42",
+		"sh -c 'gh pr ready 42'",
 		"gh pr reopen 42",
 		"/usr/local/bin/gh pr merge 7",
 		"env -i gh pr close 99",
@@ -71,6 +76,8 @@ func TestCommandGateDeniesRemotePrMutationsHard(t *testing.T) {
 		"gh api repos/acme/app/pulls/42",
 		"gh api -X GET repos/acme/app/pulls/42",
 		`echo "gh pr merge 42"`,
+		`echo "gh pr ready 42"`,
+		"gh pr list --search ready",
 	}
 
 	for _, cmd := range allowed {
