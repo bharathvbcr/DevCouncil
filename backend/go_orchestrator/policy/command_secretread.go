@@ -398,7 +398,17 @@ func secretOperandReasonMode(operand, root string, expandGlobs bool, limit *Line
 		candidates = append(candidates, strings.Split(operand, ":")...)
 	}
 	unverifiableReason := ""
-	for _, candidate := range candidates {
+	for i, candidate := range candidates {
+		// candidates[0] is the whole operand, so a piece's neighbour is one only
+		// from the second piece on.
+		if i > 1 && followsWebScheme(candidates[i-1], candidate) {
+			if SecretPathSpelling(candidate) {
+				return fmt.Sprintf("a path that holds credentials (`%s`), whose contents would enter the "+
+					"model's context. Read access to credential files is refused for the shell as it is for "+
+					"devcouncil_read_file.", candidate), false
+			}
+			continue
+		}
 		candidate = strings.TrimLeft(candidate, "!^")
 		if candidate == "" {
 			continue
@@ -436,6 +446,28 @@ func secretOperandReasonMode(operand, root string, expandGlobs bool, limit *Line
 		return unverifiableReason, true
 	}
 	return "", false
+}
+
+// followsWebScheme reports whether piece is the rest of an http or https
+// address split at its first colon: before ends in the scheme, and piece is the
+// `//host/path` after it.
+//
+// Such a piece is judged by its text and never looked up. It names no file, and
+// on Windows it spells a network share, so a lookup connects to the host the
+// command names and waits for it. Only these two schemes count: `file://` does
+// name a file, and `rev:path` and `host:path` have readings that do.
+func followsWebScheme(before, piece string) bool {
+	if !strings.HasPrefix(piece, "//") {
+		return false
+	}
+	before = strings.ToLower(before)
+	// The scheme is what follows the last character a scheme cannot hold, so
+	// `--url=https` ends in one and `xhttps` does not.
+	start := strings.LastIndexFunc(before, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9') && !strings.ContainsRune("+-.", r)
+	})
+	scheme := before[start+1:]
+	return scheme == "http" || scheme == "https"
 }
 
 func isOutsideCredentialTarget(candPath string) bool {
