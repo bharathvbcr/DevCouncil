@@ -1252,8 +1252,8 @@ export function supplyChainFailures(files) {
     for (const body of runBodies(yaml)) {
       if (pipesCurlToShell(body)) failures.push(`${name}: run pipes curl output to a shell`);
       for (const line of body.split(/\r?\n/)) {
-        if (/\bchoco(?:\.exe)?\s+install\b/.test(line) && !/\s--version[=\s]\S/.test(line)) {
-          failures.push(`${name}: choco install without --version`);
+        if (/\bchoco(?:\.exe)?\s+install\b/.test(line)) {
+          failures.push(`${name}: choco install is not pinned by hash; download the file and check its sha256`);
         }
       }
       for (const spec of npmPackagesByName(body)) {

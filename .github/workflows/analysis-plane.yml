@@ -409,9 +409,15 @@ jobs:
       # tests exec them; the requirements suite also plants a row with sqlite3.
       - name: Install sqlite3
         shell: bash
-        # Pinned to the release the runner resolved on 2026-12-03 (run
-        # 47076479833, "SQLite v3.54.1"). choco verifies the package checksum.
-        run: choco install sqlite --version=3.54.1 --no-progress -y && sqlite3 --version
+        # From sqlite.org, checked against a hash held here. choco can pin a
+        # version but not the bytes it installs.
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 -fsSL -o sqlite-tools.zip https://sqlite.org/2026/sqlite-tools-win-x64-3540100.zip
+          echo "fb20997ade5583a5fbf1e36db7bc3c82c9416b3f314f16961e1572aa4e49487d  sqlite-tools.zip" | sha256sum -c -
+          unzip -q sqlite-tools.zip sqlite3.exe -d sqlite-bin
+          ./sqlite-bin/sqlite3.exe --version
+          echo "$RUNNER_TEMP/sqlite-bin" >> "$GITHUB_PATH"
       - name: Build devmap
         working-directory: rust
         run: cargo build --locked -p devmap-cli --bin devmap
