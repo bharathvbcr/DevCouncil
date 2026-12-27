@@ -2241,8 +2241,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
 /// 33 MiB was reason text of 25 shapes. The rows are integers now, over
 /// `symbol_texts` and `ledger_texts`.
 ///
-/// Compatibility views keep the old relation names, columns and ids, so the
-/// reader floor stays at 30. They are written for the planner as well as the
+/// Compatibility views keep the old relation names, columns and ids, so this
+/// bump kept the reader floor at 30. They are written for the planner as well as the
 /// result: a symbol is left-joined by its integer key, so `callee_name = ?`
 /// still drives from an index. A bare `COUNT(*)` does pay for the joins; no
 /// reader asks for one on a hot path.
