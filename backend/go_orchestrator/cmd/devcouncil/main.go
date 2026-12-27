@@ -499,13 +499,7 @@ func loadGateMap(root string) *repomap.Map {
 		// itself; the MCP host at startup does not, and a signal ends it outright.
 		ctx, cancel := context.WithTimeout(console.Context(), gateMapTimeout)
 		defer cancel()
-		m, err = repomap.LoadForRootContext(ctx, root, func(devmap string) error {
-			if agentMayWrite(root, devmap) {
-				return fmt.Errorf("the agent this gate judges could write the devmap that would be asked, %s; "+
-					"put one outside the repository and the temp directories first on PATH, or name it in DEVMAP_BIN", devmap)
-			}
-			return nil
-		})
+		m, err = repomap.LoadForRootContext(ctx, root, func(path string) bool { return agentMayWrite(root, path) })
 	}
 	switch {
 	case errors.Is(err, repomap.ErrNotBuilt):
@@ -688,41 +682,32 @@ func concat(head []string, extra ...string) []string {
 // a hang bound, not a performance budget.
 const devmapPassthroughTimeout = 10 * time.Minute
 
-// importsIndex reports whether a devmap command line puts an index made elsewhere
-// in the place of a repository's own, from an archive, a relay or another checkout,
-// or on the relay, from which a daemon that this host did not start pulls it.
+// publishesIndex reports whether a devmap command line puts this repository's index
+// on the relay, from which every checkout that shares it pulls. `dev map *` is
+// allowed to an agent with no lease (policy.NoTaskAllowedCommands), and what others
+// then read is not that agent's to decide.
 //
-// `dev map *` is allowed to an agent with no lease (policy.NoTaskAllowedCommands),
-// and the write gate decides by the index which unplanned files that agent may
-// write. DevMap vouches for an imported index by the hashes stored in it, so one
-// made elsewhere, with the hashes of these files and couplings of the maker's
-// choosing, would be believed.
-func importsIndex(args []string) bool {
-	for _, a := range args {
-		if a == "--seed-from" || strings.HasPrefix(a, "--seed-from=") {
-			return true
-		}
-	}
+// The commands that import an index are not refused. DevMap records on the store that
+// its index was made elsewhere, and the write gate does not believe such a one about
+// subsystems (see repomap.LoadForRoot).
+func publishesIndex(args []string) bool {
 	_, tail, ok := peelDevmapGlobals(args)
 	if !ok {
 		tail = args
 	} else if len(tail) == 0 {
 		return false
 	}
-	if ok && !isFlagToken(tail[0]) {
-		return tail[0] == "seed" || tail[0] == "cache" && slices.ContainsFunc(tail, movesArchive)
+	if ok && !isFlagToken(tail[0]) && tail[0] != "cache" {
+		return false
 	}
-	// What is left starts with something this host cannot read.
-	return slices.Contains(tail, "seed") || slices.ContainsFunc(tail, movesArchive)
+	// Otherwise it is `cache`, or starts with something this host cannot read.
+	return slices.Contains(tail, "push")
 }
 
-// movesArchive reports whether word is a `devmap cache` command importsIndex means.
-func movesArchive(word string) bool { return word == "unpack" || word == "pull" || word == "push" }
-
 // devmapEnv is the environment devmap gets from this command. DevMap's daemon, which
-// `serve` is and other commands can start, pulls an index from the relay by itself
-// when it finds a relay token, so only `cache` gets the token, whose `status` reports
-// on it, and `cache` starts no daemon.
+// `serve` is and other commands can start, pushes this index to the relay by itself
+// when it finds a relay token, so only `cache` gets the token, whose `pull` needs it,
+// and `cache` starts no daemon.
 func devmapEnv(args, environ []string) []string {
 	if _, tail, ok := peelDevmapGlobals(args); ok && len(tail) > 0 && tail[0] == "cache" {
 		return append(slices.Clip(environ), "DEVMAP_AUTOSPAWN=0")
@@ -734,10 +719,9 @@ func devmapEnv(args, environ []string) []string {
 }
 
 func runDevmap(args []string) int {
-	if importsIndex(args) {
-		console.Errorln("devcouncil: an index from an archive, a relay or another checkout is not imported through this command, nor one pushed to a relay, because " +
-			"agents may run it without a task and the write gate decides by the index what they may write; run `devmap cache unpack`, " +
-			"`devmap cache pull`, `devmap cache push`, `devmap seed` or `devmap build --seed-from` itself")
+	if publishesIndex(args) {
+		console.Errorln("devcouncil: an index is not published through this command, because agents may run it without a task " +
+			"and every checkout that shares the relay reads what is there; run `devmap cache push` itself")
 		return 2
 	}
 	bin, err := resolveDevmap(devmapRoot(args))

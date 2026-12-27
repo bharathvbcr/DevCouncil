@@ -448,12 +448,13 @@ func LoadForRoot(root string) (*Map, error) {
 }
 
 // LoadForRootContext is LoadForRoot for a caller with a deadline, which then
-// replaces StatusTimeout, or with something to say about which devmap is asked.
-// mayAsk is given the program before it is run, and an error from it leaves the
-// manifest out like any other reason. A ctx that ends does the same: the code
+// replaces StatusTimeout, or that judges an agent by the map. agentMayWrite then
+// says whether that agent could write a file: a devmap it could write is not run,
+// an index copied from a store it could write is not believed, and either leaves
+// the manifest out like any other reason. A ctx that ends does the same: the code
 // graph is read whether or not DevMap can still be asked.
-func LoadForRootContext(ctx context.Context, root string, mayAsk func(devmap string) error) (*Map, error) {
-	return loadForRoot(root, MaxGraphBytes, func(root string, p pair) error { return currentFor(ctx, root, p, mayAsk) })
+func LoadForRootContext(ctx context.Context, root string, agentMayWrite func(path string) bool) (*Map, error) {
+	return loadForRoot(root, MaxGraphBytes, func(root string, p pair) error { return currentFor(ctx, root, p, agentMayWrite) })
 }
 
 // loadBounded is Load with the bound as an argument, so a test can drive the

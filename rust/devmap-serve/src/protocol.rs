@@ -3432,6 +3432,7 @@ pub(crate) fn dispatch_with_stacked(
                 // when git could not say; `null` with no generation.
                 "head_sha": status.head_sha,
                 "search_index_damaged": search_index_damaged,
+                "index_origin": status.index_origin.to_json(),
                 "delta": status.source_delta.as_ref().map(source_delta_json),
                 "quarantined_count": status.quarantined_count,
                 "quarantined_paths": status.quarantined_paths,

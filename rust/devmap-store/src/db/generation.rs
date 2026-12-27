@@ -8,6 +8,7 @@ use super::{
 };
 use crate::coverage::{CoverageGapRow, CoverageGapSample, CoverageGaps, DiscoveryRefusal};
 use crate::edge_index::ResolutionSource;
+use crate::index_origin::IndexOrigin;
 use crate::schema::BUILD_HISTORY_RETENTION;
 use devmap_analyze::model::{AnalysisStatus, AnalysisSummary};
 use rusqlite::OptionalExtension;
@@ -3441,6 +3442,10 @@ generation {latest}; run `devmap status` to re-verify",
         let policy_stamp_current = policy_rule_set
             .as_deref()
             .map(|stamp| stamp == devmap_extract::PathPolicy::from_env().rule_set_stamp());
+        // A record that cannot be read vouches for nothing, and must not cost the
+        // reader the rest of the status.
+        let index_origin =
+            Self::index_origin_in(&snapshot).unwrap_or_else(|_| IndexOrigin::unreadable());
         let status = StoreStatus {
             db_path: db_path.to_string(),
             latest_generation: latest,
@@ -3467,6 +3472,7 @@ generation {latest}; run `devmap status` to re-verify",
             policy_rule_set,
             policy_stamp_current,
             search_index_damaged,
+            index_origin,
         };
         drop(snapshot);
         if fts_needs_watermark_refresh && !self.read_only {

@@ -10,6 +10,7 @@ pub mod db;
 pub mod delta;
 pub mod disk_space;
 pub mod edge_index;
+pub mod index_origin;
 pub mod index_state;
 // The extraction and resolution-reuse caches belong to the *build* path: they
 // need the parsing frontend to produce what they cache. A read-only consumer

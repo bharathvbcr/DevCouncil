@@ -26,7 +26,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::Subcommand;
 use devmap_extract::paths::{csr_path_for_store, state_dir};
 use devmap_resolve::resolver::{resolution_reuse_dir_name, RESOLUTION_REUSE_EPOCH};
-use devmap_store::seed::{self, SQLITE_SIDECARS};
+use devmap_store::seed::{self, CopiedFrom, SQLITE_SIDECARS};
 use devmap_store::{current_git_head, strip, Store, CURRENT_SCHEMA_VERSION};
 use sha2::{Digest, Sha256};
 
@@ -2316,7 +2316,7 @@ fn verify_and_install_staged_store(
             .ok_or_else(|| anyhow!("unpacked SQLite store could not be opened"))?;
         let _ = opened.status(&staged_db.display().to_string())?;
     }
-    seed::rebind_staged(&staged_db, root)
+    seed::rebind_staged(&staged_db, root, CopiedFrom::Elsewhere)
         .context("failed to rebind unpacked cache store to local repository root")?;
 
     let staged_csr = verified_payloads.remove(CSR_ENTRY_NAME);
@@ -2367,6 +2367,9 @@ fn verify_and_install_staged_store(
         let _ = std::fs::remove_file(&resolver_sidecar);
     }
 
+    if !seed::is_own_store(db_path, root) {
+        return Ok(manifest);
+    }
     // Place any legacy resolution-reuse-* cache files safely under state_dir(root).
     // Delta reuse state now lives inside `devmap.sqlite` (`delta_resolution_meta`
     // and `delta_file_state`), so also remove any stale external

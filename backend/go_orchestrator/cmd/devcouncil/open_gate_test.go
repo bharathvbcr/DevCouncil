@@ -625,109 +625,203 @@ func TestAMapExportedFromAnotherStoreDeclaresNothing(t *testing.T) {
 	}
 }
 
-// `dev map *` needs no lease, and DevMap vouches for an unpacked index by the
-// hashes stored in it. An agent could therefore pack the index of a tree of its
-// own, with these files' hashes and couplings it made up, and unpack it here. The
-// gate still allows the line; the command does not do it.
-func TestDevMapThroughThisHostImportsNoIndex(t *testing.T) {
-	root := packagesRepo(t)
-	devmap := testsupport.Devmap(t)
+// forgeIndex makes the index at db say that iso imports svc, which only the files of
+// tree do, under the hash of the file root has. DevMap then finds nothing to say
+// against it: what tells an index apart from the files is stored in the index.
+func forgeIndex(t *testing.T, root, tree, db string) {
+	t.Helper()
+	runAt(t, tree, testsupport.Devmap(t), "build", tree, "--db", db)
+	honest := sqlite(t, repomap.StorePath(root), "SELECT content_hash FROM file_payloads JOIN paths ON id = file_id "+
+		"WHERE path = '"+isoAlone+"' ORDER BY payload_id DESC LIMIT 1")
+	sqlite(t, db, "UPDATE file_payloads SET content_hash = "+honest+
+		" WHERE file_id = (SELECT id FROM paths WHERE path = '"+isoAlone+"')")
+}
+
+// sqlite runs one statement on a store, as whoever forges one would.
+func sqlite(t *testing.T, db, statement string) string {
+	t.Helper()
+	out, err := exec.Command(testsupport.Tool(t, "sqlite3"), db, statement).CombinedOutput()
+	if err != nil {
+		t.Fatalf("sqlite3 %s: %v\n%s", statement, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// forgedTree is a directory of root's files in which iso imports svc.
+func forgedTree(t *testing.T, root string) string {
+	t.Helper()
 	tree := t.TempDir()
 	for _, name := range []string{"package.json", ".gitignore", "packages/svc/package.json", "packages/web/package.json",
 		"packages/iso/package.json", svcLogin, svcBilling, webPage} {
 		writeIn(t, tree, name, string(readFile(t, filepath.Join(root, filepath.FromSlash(name)))))
 	}
 	writeIn(t, tree, isoAlone, isoImportsLogin)
+	return tree
+}
+
+// worktreeOf adds a linked worktree to root, with what git does not bring: DevMap's
+// state directory and the gate's configuration.
+func worktreeOf(t *testing.T, root string) string {
+	t.Helper()
+	lane := filepath.Join(t.TempDir(), "lane")
+	runAt(t, root, testsupport.Tool(t, "git"), "worktree", "add", "-q", "--detach", lane)
+	mustDo(t, os.Mkdir(filepath.Join(lane, repomap.StandaloneStateDir), 0o755))
+	writeIn(t, lane, ".devcouncil/config.yaml", "harness:\n  posture: strict\n")
+	return lane
+}
+
+// devMap runs a line through this host, as an agent without a task may.
+func devMap(t *testing.T, args ...string) {
+	t.Helper()
+	stderr, restore := swapStderr(t)
+	code := dispatch(append([]string{"map"}, args...))
+	restore()
+	if code != 0 {
+		t.Fatalf("`dev map %s` = exit %d\n%s", strings.Join(args, " "), code, stderr)
+	}
+}
+
+// checkForgedIndexDeclaresNothing holds the gate of a checkout whose index was
+// forged to what it allows without one, for the reason given in want. Then it has
+// the store claim that the index was made here, which must open the gate: if it does
+// not, something else refused and nothing was tested.
+func checkForgedIndexDeclaresNothing(t *testing.T, root, want string) {
+	t.Helper()
+	d, stderr := decideFor(t, root, isoAlone, svcBilling)
+	if !d.Blocked() {
+		t.Errorf("a forged index opened a declared subsystem: %s", d.Reason)
+	}
+	if !strings.Contains(stderr, want) || !strings.Contains(stderr, "`devmap build --full --manifest`") {
+		t.Errorf("stderr does not say %q and what to do:\n%s", want, stderr)
+	}
+	sqlite(t, repomap.StorePath(root), "UPDATE index_origin SET origin = 'built', donor = NULL")
+	if d, stderr := decideFor(t, root, isoAlone, svcBilling); d.Blocked() {
+		t.Fatalf("control: the same index was refused when it claims to be built here (%s)\n%s", d.Reason, stderr)
+	}
+}
+
+// `dev map *` needs no lease, and DevMap vouches for an unpacked index by the hashes
+// stored in it. An agent can therefore pack an index of its own making and unpack it
+// here. The gate must see that it was not made here, and see it again after a build
+// that does not make it anew.
+func TestAnUnpackedIndexDeclaresNothing(t *testing.T) {
+	root := packagesRepo(t)
+	tree := forgedTree(t, root)
 	db, archive := filepath.Join(tree, "forged.sqlite"), filepath.Join(tree, "forged.tgz")
-	runAt(t, tree, devmap, "build", tree, "--db", db)
-	runAt(t, tree, devmap, "cache", "pack", "--allow-plaintext", "--root", tree, "--db", db, "--out", archive)
+	forgeIndex(t, root, tree, db)
+	runAt(t, tree, testsupport.Devmap(t), "cache", "pack", "--allow-plaintext", "--root", tree, "--db", db, "--out", archive)
 
 	t.Chdir(root)
-	store := readFile(t, repomap.StorePath(root))
-	unpack := []string{"cache", "unpack", "--allow-plaintext", "--allow-foreign-repo", "--in", archive}
-	for _, name := range []string{"map", "devmap", "graph"} {
-		stderr, restore := swapStderr(t)
-		code := dispatch(append([]string{name}, unpack...))
-		restore()
-		if code != 2 || !strings.Contains(stderr.String(), "is not imported through this command") {
-			t.Errorf("`dev %s cache unpack` = exit %d, want a refusal\n%s", name, code, stderr)
-		}
-	}
-	if string(readFile(t, repomap.StorePath(root))) != string(store) {
-		t.Error("the archive's index replaced this repository's")
-	}
+	devMap(t, "cache", "unpack", "--allow-plaintext", "--allow-foreign-repo", "--in", archive)
+	devMap(t, "manifest", ".")
+	checkForgedIndexDeclaresNothing(t, root, "the index was imported")
 
-	// The archive is good: devmap itself, which the gate does not allow without a
-	// task that lists it, does unpack it.
-	runAt(t, root, devmap, unpack...)
-	if string(readFile(t, repomap.StorePath(root))) == string(store) {
-		t.Fatal("control: devmap did not unpack the archive either, so the refusal above was not tested")
+	devMap(t, "cache", "unpack", "--allow-plaintext", "--allow-foreign-repo", "--in", archive)
+	devMap(t, "build", "--manifest", "--full")
+	if d, _ := decideFor(t, root, isoAlone, svcBilling); !d.Blocked() {
+		t.Errorf("a full build kept the forged import: %s", d.Reason)
 	}
+	if d, stderr := decideFor(t, root, webPage, svcBilling); d.Blocked() {
+		t.Errorf("after a full build the declared subsystems are still withheld: %s\n%s", d.Reason, stderr)
+	}
+}
+
+// Only a devmap that keeps the record tells an import apart, so an agent without a task
+// must not choose the devmap that `dev map` runs, or the directory that holds the store.
+func TestAnAgentWithoutATaskDoesNotChooseTheDevmap(t *testing.T) {
 	_, restore := swapStderr(t)
-	g, err := openGate(root)
+	g, err := openGate(packagesRepo(t))
 	restore()
 	mustDo(t, err)
-	// Named inside the repository: the gate has its own rule about paths outside it,
-	// and that rule lets temp files through where the repository is not one.
-	line := strings.Join(unpack[:len(unpack)-1], " ") + " state/forged.tgz"
-	if d, err := g.EvaluateCommand("devmap "+line, nil); err != nil || !d.Blocked() {
-		t.Errorf("the gate allows devmap itself without a task (%s, %v)", d.Reason, err)
-	}
-	if d, err := g.EvaluateCommand("dev map "+line, nil); err != nil || d.Blocked() {
-		t.Errorf("the gate refuses `dev map cache unpack` (%s, %v): update the security statement, which says only the command does", d.Reason, err)
+	for line, blocked := range map[string]bool{
+		"dev map cache unpack --in a":                       false,
+		"DEVMAP_BIN=/tmp/x dev map cache unpack --in a":     true,
+		"env DEVMAP_BIN=/tmp/x dev map cache unpack --in a": true,
+		"export DEVMAP_BIN=/tmp/x; dev map build":           true,
+		"PATH=/tmp:$PATH dev map cache unpack --in a":       true,
+		"DEVMAP_HOME=/tmp/x dev map build":                  true,
+	} {
+		d, err := g.EvaluateCommand(line, nil)
+		mustDo(t, err)
+		if d.Blocked() != blocked {
+			t.Errorf("`%s`: blocked = %v (%s), want %v", line, d.Blocked(), d.Reason, blocked)
+		}
 	}
 }
 
 // The index of another checkout is vouched for in the same way, and one may stand
 // where the agent can write it, such as the temp directory.
-func TestDevMapThroughThisHostSeedsNoIndex(t *testing.T) {
+func TestAnIndexSeededFromAnotherCheckoutDeclaresNothing(t *testing.T) {
 	root := packagesRepo(t)
-	devmap, git := testsupport.Devmap(t), testsupport.Tool(t, "git")
-	lane := filepath.Join(t.TempDir(), "lane")
-	runAt(t, root, git, "worktree", "add", "-q", "--detach", lane)
+	donor, lane := worktreeOf(t, root), worktreeOf(t, root)
+	writeIn(t, donor, isoAlone, isoImportsLogin)
+	mustDo(t, os.MkdirAll(filepath.Dir(repomap.StorePath(donor)), 0o755))
+	forgeIndex(t, root, donor, repomap.StorePath(donor))
+
 	t.Chdir(lane)
-	for _, args := range [][]string{
-		{"map", "seed", "--from", root}, {"devmap", "seed"}, {"graph", "--json", "seed", "--stacked", "--from", root},
-		{"map", "build", "--seed-from", root, "--manifest"}, {"map", "build", "--manifest", "--seed-from=" + root},
-	} {
-		stderr, restore := swapStderr(t)
-		code := dispatch(args)
-		restore()
-		if code != 2 || !strings.Contains(stderr.String(), "is not imported through this command") {
-			t.Errorf("`dev %s` = exit %d, want a refusal\n%s", strings.Join(args, " "), code, stderr)
-		}
+	devMap(t, "seed", "--from", donor)
+	devMap(t, "manifest", ".")
+	checkForgedIndexDeclaresNothing(t, lane, "the index was imported")
+}
+
+// The session hook starts the index of a new worktree from its main checkout's. That
+// is how nearly every worktree gets one, and the gate goes on applying it.
+func TestAWorktreeSeededFromItsMainCheckoutKeepsItsSubsystems(t *testing.T) {
+	root := packagesRepo(t)
+	lane := worktreeOf(t, root)
+	t.Chdir(lane)
+	devMap(t, "build", "--manifest", "--seed-from", root)
+	if d, stderr := decideFor(t, lane, webPage, svcBilling); d.Blocked() {
+		t.Errorf("%s (%s)\n%s", d.Rule, d.Reason, stderr)
 	}
-	for _, dir := range []string{repomap.StandaloneStateDir, ".devcouncil"} {
-		if _, err := os.Lstat(filepath.Join(lane, dir)); err == nil {
-			t.Errorf("the refused commands made %s", dir)
-		}
-	}
-	runAt(t, lane, devmap, "seed", "--from", root)
-	if _, err := os.Stat(repomap.StorePath(lane)); err != nil {
-		t.Fatalf("control: devmap did not seed the checkout either (%v), so the refusals above were not tested", err)
+	if d, _ := decideFor(t, lane, isoAlone, svcBilling); !d.Blocked() {
+		t.Errorf("the seeded index opened a subsystem nothing imports: %s", d.Reason)
 	}
 }
 
-func TestImportsIndex(t *testing.T) {
+// Unless the agent this gate judges could have written the main checkout's store.
+func TestAWorktreeSeededFromAStoreTheAgentCouldWriteDeclaresNothing(t *testing.T) {
+	root := packagesRepo(t)
+	lane := worktreeOf(t, root)
+	t.Chdir(lane)
+	devMap(t, "build", "--manifest", "--seed-from", root)
+	// Temp files are open to an agent only when its repository is outside every temp
+	// directory. Moving TMPDIR puts the lane outside, unless it is in /tmp.
+	t.Setenv("TMPDIR", root)
+	if !agentMayWrite(lane, repomap.StorePath(root)) {
+		t.Skip("the test's worktree is in a temp directory that TMPDIR does not name")
+	}
+	d, stderr := decideFor(t, lane, webPage, svcBilling)
+	if !d.Blocked() {
+		t.Errorf("allowed on the word of a store the agent could write: %s", d.Reason)
+	}
+	if want := "could write the store this index was copied from"; !strings.Contains(stderr, want) {
+		t.Errorf("stderr does not say %q:\n%s", want, stderr)
+	}
+}
+
+// A relay's archives are read by every checkout that shares it, so putting one there
+// is not something an agent does without a task, whatever its own gate makes of it.
+func TestDevMapThroughThisHostPublishesNoIndex(t *testing.T) {
 	for line, want := range map[string]bool{
-		"cache unpack --in a": true, "cache pull": true, "cache push": true, "--json cache --db x push": true,
-		"--json cache unpack": true, "--root /x cache --json pull": true, "-d x -v cache unpack": true,
-		"cache --db=x unpack": true, "-- cache unpack": true, "--db= cache unpack": true, "--db --json cache pull": true,
-		"-vv cache unpack": true,
-		"seed":             true, "seed --from /x": true, "--json seed --stacked": true, "--root /x seed": true, "-vv seed": true, "-- seed": true,
-		"build --seed-from /x --manifest": true, "build --manifest --seed-from=/x": true, "--json build . --seed-from /x": true,
-		"": false, "cache status": false, "cache pack --out a": false, "search push": false,
-		"search unpack": false, "build --manifest": false, "manifest .": false, "--root cache impact pull": false,
-		"search seed": false, "impact seed_from": false, "build seed": false, "--root seed search x": false,
+		"cache push": true, "--json cache --db x push": true, "-vv cache push": true, "-- cache push": true,
+		"": false, "cache status": false, "cache pack --out a": false, "cache pull": false, "cache unpack --in a": false,
+		"search push": false, "seed": false, "build --seed-from /x": false, "--root cache impact push": false,
 	} {
-		if got := importsIndex(strings.Fields(line)); got != want {
-			t.Errorf("importsIndex(%q) = %v, want %v", line, got, want)
+		if got := publishesIndex(strings.Fields(line)); got != want {
+			t.Errorf("publishesIndex(%q) = %v, want %v", line, got, want)
 		}
+	}
+	stderr, restore := swapStderr(t)
+	code := dispatch([]string{"map", "cache", "push"})
+	restore()
+	if code != 2 || !strings.Contains(stderr.String(), "is not published through this command") {
+		t.Errorf("`dev map cache push` = exit %d, want a refusal\n%s", code, stderr)
 	}
 }
 
-// A devmap daemon with a relay token pulls an index by itself, whichever command
-// started it.
+// A devmap daemon with a relay token pushes this repository's index by itself,
+// whichever command started it.
 func TestDevMapThroughThisHostHandsNoDaemonTheRelayToken(t *testing.T) {
 	environ := []string{"PATH=/bin", "GITPULSE_RELAY_URL=http://r", "GITPULSE_RELAY_TOKEN=t", "DEVMAP_AUTOSPAWN=1"}
 	for line, token := range map[string]bool{
