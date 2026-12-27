@@ -1809,6 +1809,28 @@ func TestPRGateE2EResolvePRAndPostSubcommands(t *testing.T) {
 	if len(statusStates) != 2 || statusStates[1] != "error" {
 		t.Fatalf("expected fail-closed error status, got %v", statusStates)
 	}
+
+	// 4. A superseded run has no artifacts. It still puts an error status on the
+	// commit, and the command itself succeeds.
+	t.Setenv("ANALYSIS_SUPERSEDED", "true")
+	_, restoreOut4 := swapStdout(t)
+	stderr4, restoreErr4 := swapStderr(t)
+	code4 := dispatch([]string{
+		"pr-gate", "post",
+		"--artifacts-dir", artDir,
+		"--dcredact", dcredactBin,
+		"--github-repository", "octo/repo",
+		"--base-repo-id", "100",
+		"--workflow-run-head-sha", headSHA,
+		"--workflow-run-head-repo-id", "500",
+		"--analysis-result", "success",
+		"--github-api-base", ghSrv.URL,
+	})
+	restoreErr4()
+	restoreOut4()
+	if code4 != 0 || len(statusStates) != 3 || statusStates[2] != "error" || len(commentBodies) != 1 || !strings.Contains(stderr4.String(), "::notice::") {
+		t.Fatalf("superseded: exit %d, statuses %v, %d comments, log %s", code4, statusStates, len(commentBodies), stderr4.String())
+	}
 }
 
 func TestPRGateE2ETieredBlastPolicyAndFallbackFlags(t *testing.T) {
@@ -2312,5 +2334,50 @@ func TestPRGateActionFailsClosedWithoutDCRedactAndActionYMLRequiresIt(t *testing
 	}
 	if !strings.Contains(actionText, `required executable dcredact not found`) {
 		t.Fatal("action.yml must fail closed when dcredact is absent")
+	}
+}
+
+func TestPRGateE2EResolvePRSuperseded(t *testing.T) {
+	headSHA := strings.Repeat("a", 40)
+	headRepo := 500
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"number": 88, "state": "closed",
+			"head": map[string]any{"sha": headSHA, "repo": map[string]any{"id": headRepo}},
+			"base": map[string]any{"sha": strings.Repeat("b", 40), "repo": map[string]any{"id": 100}},
+		})
+	}))
+	defer ghSrv.Close()
+	t.Setenv("GITHUB_TOKEN", "ghs_test")
+
+	resolve := func() (code int, meta bool, output, log string) {
+		metaPath := filepath.Join(t.TempDir(), "meta.json")
+		ghOutput := filepath.Join(t.TempDir(), "output")
+		if err := os.WriteFile(ghOutput, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, restoreOut := swapStdout(t)
+		stderr, restoreErr := swapStderr(t)
+		code = dispatch([]string{
+			"pr-gate", "resolve-pr",
+			"--github-repository", "octo/repo", "--base-repo-id", "100",
+			"--head-sha", headSHA, "--head-repo-id", "500",
+			"--workflow-run-prs-json", `[{"number":88,"head":{"sha":"` + headSHA + `","repo":{"id":500}},"base":{"repo":{"id":100}}}]`,
+			"--meta-out", metaPath, "--github-output", ghOutput, "--github-api-base", ghSrv.URL,
+		})
+		restoreErr()
+		restoreOut()
+		_, err := os.Stat(metaPath)
+		return code, err == nil, mustReadFile(t, ghOutput), stderr.String()
+	}
+
+	code, meta, output, log := resolve()
+	if code != 0 || meta || output != "superseded=true\n" || !strings.Contains(log, "::notice::") {
+		t.Errorf("closed PR: exit %d, meta %v, output %q, log %q", code, meta, output, log)
+	}
+	headRepo = 666
+	code, meta, output, log = resolve()
+	if code == 0 || meta || output != "" || !strings.Contains(log, "::error::") {
+		t.Errorf("another repository's PR: exit %d, meta %v, output %q, log %q", code, meta, output, log)
 	}
 }

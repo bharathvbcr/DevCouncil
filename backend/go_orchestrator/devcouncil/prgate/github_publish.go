@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -142,6 +143,12 @@ func (p apiPullRequest) baseRepoID() int64 {
 
 // ErrCommentNotFound means the comment to edit no longer exists.
 var ErrCommentNotFound = errors.New("github comment not found")
+
+// ErrPullRequestSuperseded means that GitHub shows there is nothing left to
+// review: the pull request is no longer open, or it has a newer head commit. It
+// is not a pass, and the commit still gets an `error` status. Anything GitHub
+// does not show is an ordinary error instead.
+var ErrPullRequestSuperseded = errors.New("pull request superseded")
 
 type issueCommentPayload struct {
 	Body string `json:"body"`
@@ -695,7 +702,8 @@ func (c *GitHubClient) GetPullRequest(ctx context.Context, owner, repo string, p
 //  3. Full fallback: paginated GET /repos/{owner}/{repo}/pulls?state=open&per_page=100.
 //
 // Fails closed unless exactly one PR matches, then verifies authoritative live
-// PR state, head/base SHAs, and repository IDs via GetPullRequest.
+// PR state, head/base SHAs, and repository IDs via GetPullRequest. The error is
+// ErrPullRequestSuperseded if the PR has closed or moved on since the event.
 func (c *GitHubClient) ResolvePullRequest(ctx context.Context, req ResolvePRRequest) (*PullRequestInfo, error) {
 	if strings.TrimSpace(req.Owner) == "" || strings.TrimSpace(req.Repo) == "" {
 		return nil, errors.New("owner and repo are required")
@@ -739,6 +747,7 @@ func (c *GitHubClient) ResolvePullRequest(ctx context.Context, req ResolvePRRequ
 
 	// Tier 3: full fallback paginating open pull requests.
 	if len(matches) == 0 {
+		headIsOpen := false
 		nextURL := fmt.Sprintf("%s/repos/%s/%s/pulls?state=open&per_page=100", base, url.PathEscape(req.Owner), url.PathEscape(req.Repo))
 		for page := 0; nextURL != "" && page < maxPaginationPages; page++ {
 			raw, headers, status, err := c.doRequest(ctx, http.MethodGet, nextURL, nil)
@@ -753,10 +762,17 @@ func (c *GitHubClient) ResolvePullRequest(ctx context.Context, req ResolvePRRequ
 				return nil, fmt.Errorf("decode open pulls: %w", err)
 			}
 			matches = append(matches, filterMatchingPRs(openPRs, req.HeadSHA, req.HeadRepoID, req.BaseRepoID, true)...)
+			headIsOpen = headIsOpen || slices.ContainsFunc(openPRs, func(pr apiPullRequest) bool { return pr.Head.SHA == req.HeadSHA })
 			nextURL, err = parseNextLink(headers.Get("Link"), base)
 			if err != nil {
 				return nil, err
 			}
+		}
+		// The event came from a PR with this head. If the complete list of open
+		// PRs has none, not even from another repository, that PR has closed or
+		// moved on.
+		if !headIsOpen && nextURL == "" {
+			return nil, fmt.Errorf("%w: no open PR has this head commit", ErrPullRequestSuperseded)
 		}
 	}
 
@@ -773,6 +789,13 @@ func (c *GitHubClient) ResolvePullRequest(ctx context.Context, req ResolvePRRequ
 	if err != nil {
 		return nil, err
 	}
+	// Before the superseded check, so that only the PR of this event can pass it.
+	if live.HeadRepoID != req.HeadRepoID || live.BaseRepoID != req.BaseRepoID {
+		return nil, errors.New("live PR repository IDs do not match workflow_run")
+	}
+	if err := supersededError(live, req.HeadSHA); err != nil {
+		return nil, err
+	}
 	if live.State != "open" {
 		return nil, fmt.Errorf("matched PR #%d is not open", prNumber)
 	}
@@ -782,10 +805,19 @@ func (c *GitHubClient) ResolvePullRequest(ctx context.Context, req ResolvePRRequ
 	if !gitrev.IsSHA40(live.BaseSHA) {
 		return nil, errors.New("invalid live PR base SHA")
 	}
-	if live.HeadRepoID != req.HeadRepoID || live.BaseRepoID != req.BaseRepoID {
-		return nil, errors.New("live PR repository IDs do not match workflow_run")
-	}
 	return live, nil
+}
+
+// supersededError returns ErrPullRequestSuperseded if live is closed or has
+// another valid head than headSHA, and nil if it does not clearly say either.
+func supersededError(live *PullRequestInfo, headSHA string) error {
+	switch {
+	case live.State == "closed":
+		return fmt.Errorf("%w: PR #%d is closed", ErrPullRequestSuperseded, live.Number)
+	case live.State == "open" && gitrev.IsSHA40(live.HeadSHA) && live.HeadSHA != headSHA:
+		return fmt.Errorf("%w: PR #%d has a newer head commit", ErrPullRequestSuperseded, live.Number)
+	}
+	return nil
 }
 
 func filterMatchingPRs(prs []apiPullRequest, headSHA string, headRepoID, baseRepoID int64, requireOpen bool) []apiPullRequest {
