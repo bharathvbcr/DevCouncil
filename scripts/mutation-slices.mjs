@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * The weekly mutation run, in rotating slices (.github/workflows/mutants.yml).
+ * The weekly mutation run, in rotating slices, and the shards of a pull request's
+ * changed lines (.github/workflows/mutants.yml).
  *
  *   plan    [--crate C --slice N]             the matrix of this week's shards
  *   select  --crate C --slice N --list F --out F
@@ -8,6 +9,8 @@
  *   compare --crate C --slice N --list F --results DIR
  *                                             judge a finished slice against its baseline
  *   record  (as compare)                      write the slice into the baseline
+ *   changed --list F --diff F                 the matrix of a pull request's shards;
+ *                                             run it where the diff's paths start
  *
  * A mutant's slice comes from a hash of its name without line and column, so an
  * edit elsewhere in the file moves neither the mutant to another slice nor its
@@ -27,6 +30,9 @@ import { parseArgs } from "node:util";
 
 const BASELINES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../rust/mutants-baseline");
 const GROUP = 8;
+/** Mutants in one pull-request shard, and the most shards one crate gets. */
+const SHARD = 25;
+const MAX_SHARDS = 4;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
 const lines = (text) => text.split("\n").filter((l) => l.trim() !== "");
@@ -93,6 +99,37 @@ export function select(names, slice, slices) {
 
 export const exactRegex = (name) => `^${name.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")}$`;
 
+/**
+ * The shards for the mutants in a pull request's changed lines. cargo-mutants
+ * deals them out round-robin, so the shards that fit are an even sample of a
+ * change too large to test whole; `untested` is what they leave out.
+ */
+export function changed(names, config) {
+  const include = [];
+  let untested = 0;
+  for (const name of names) {
+    if (!Object.keys(config).some((crate) => name.startsWith(`${crate}/`))) throw new Error(`no crate in slices.json for ${name}`);
+  }
+  for (const [crate, c] of Object.entries(config)) {
+    const total = names.filter((name) => name.startsWith(`${crate}/`)).length;
+    const shards = Math.ceil(total / SHARD);
+    for (let shard = 0; shard < shards; shard++) {
+      if (shard < MAX_SHARDS) include.push({ crate, shard, shards, timeout: c.timeout });
+      else untested += Math.ceil((total - shard) / shards);
+    }
+  }
+  return { include, untested };
+}
+
+/**
+ * The Rust files a diff names that `exists` does not find. cargo-mutants matches a
+ * diff to its mutants by path and calls it success when none match, so a diff with
+ * paths from another directory would select nothing and pass.
+ */
+export function unknownPaths(diff, exists) {
+  return [...diff.matchAll(/^\+\+\+ b\/(.+\.rs)$/gm)].map((m) => m[1]).filter((file) => !exists(file));
+}
+
 const count = (keys) => keys.reduce((m, k) => m.set(k, (m.get(k) ?? 0) + 1), new Map());
 
 /** Keys of `a` as often as they occur more in it than in `b`. */
@@ -120,11 +157,27 @@ export function compare({ names, results, baseline, slice, slices }) {
 function main() {
   const { positionals, values } = parseArgs({
     allowPositionals: true,
-    options: Object.fromEntries(["crate", "slice", "list", "out", "results"].map((o) => [o, { type: "string" }])),
+    options: Object.fromEntries(["crate", "slice", "list", "out", "results", "diff"].map((o) => [o, { type: "string" }])),
   });
   const [command] = positionals;
   const configFile = path.join(BASELINES, "slices.json");
   const config = checkConfig(JSON.parse(readFileSync(configFile, "utf8")));
+
+  const emit = (name, value) => {
+    console.log(`${name}=${value}`);
+    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${value}\n`);
+  };
+
+  if (command === "changed") {
+    const unknown = unknownPaths(readFileSync(values.diff, "utf8"), existsSync);
+    if (unknown.length) throw new Error(`the diff names files that are not here, so it would select nothing: ${unknown.join(", ")}`);
+    const names = lines(readFileSync(values.list, "utf8"));
+    const { include, untested } = changed(names, config);
+    emit("mutants", names.length);
+    emit("matrix", JSON.stringify({ include }));
+    if (untested) console.log(`::warning::NOT TESTED: ${untested} of the ${names.length} mutants in the changed lines. The change is too large to test whole; an even sample of it runs.`);
+    return;
+  }
 
   const one = values.crate || values.slice;
   const crate = config[values.crate];
@@ -138,9 +191,7 @@ function main() {
     const include = one
       ? [{ crate: values.crate, slice, slices: crate.slices, timeout: crate.timeout }]
       : plan(config, Date.now());
-    const matrix = JSON.stringify({ include });
-    console.log(matrix);
-    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${matrix}\n`);
+    emit("matrix", JSON.stringify({ include }));
     return;
   }
 
@@ -151,7 +202,7 @@ function main() {
     console.log(`${values.crate}: slice ${slice} of ${crate.slices} holds ${picked.length} of ${names.length} mutants`);
     return;
   }
-  if (command !== "compare" && command !== "record") throw new Error("usage: plan | select | compare | record");
+  if (command !== "compare" && command !== "record") throw new Error("usage: plan | select | compare | record | changed");
 
   const results = Object.fromEntries(
     ["caught", "missed", "timeout", "unviable"].map((k) => [k, read(path.join(values.results, `${k}.txt`))]),

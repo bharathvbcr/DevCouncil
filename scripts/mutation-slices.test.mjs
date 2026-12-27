@@ -1,31 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
-import { checkConfig, compare, exactRegex, inSlice, keysOf, plan, select, sliceOf } from "./mutation-slices.mjs";
+import { changed, checkConfig, compare, exactRegex, inSlice, keysOf, plan, select, sliceOf, unknownPaths } from "./mutation-slices.mjs";
 
 const WEEK = 7 * 24 * 60 * 60 * 1000;
 const baselines = new URL("../rust/mutants-baseline/", import.meta.url);
 const committed = JSON.parse(readFileSync(new URL("slices.json", baselines), "utf8"));
 const names = (n, line = 1) => Array.from({ length: n }, (_, i) => `a/src/lib.rs:${line + i}:5: replace f${i} -> bool with true`);
 const none = { caught: [], missed: [], timeout: [], unviable: [] };
-
-describe("the pull request run", () => {
-  const workflow = readFileSync(new URL("../.github/workflows/mutants.yml", import.meta.url), "utf8");
-  const job = /^  in-diff:\n[^]*?(?=^  \S)/m.exec(workflow)[0];
-
-  it("names the changed files as cargo-mutants does, from rust/", () => {
-    assert.match(job, /^ {8}working-directory: rust$/m);
-    const diffs = job.match(/\bgit .*\bdiff\b.*/g);
-    assert.equal(diffs.length, 1);
-    assert.match(diffs[0], / diff --relative /);
-  });
-
-  it("gives a crate's unmutated suite the time the weekly run does", () => {
-    const rows = [...job.matchAll(/\{ crate: (\S+), timeout: (\d+) \}/g)];
-    assert.deepEqual(rows.map(([, crate]) => crate), ["devmap-resolve", "devmap-analyze"]);
-    for (const [, crate, timeout] of rows) assert.equal(Number(timeout), committed[crate].timeout, crate);
-  });
-});
 
 describe("mutation slices", () => {
   it("visits every slice of every crate in one turn", () => {
@@ -104,5 +86,25 @@ describe("mutation slices", () => {
         assert.ok(c.recorded.some((s) => inSlice(e, s, c.slices)), e);
       }
     }
+  });
+
+  it("shards a pull request by crate, and counts what a large one leaves out", () => {
+    const config = { a: { timeout: 5 }, b: { timeout: 9 } };
+    const of = (crate, n) => names(n).map((x) => x.replace(/^a/, crate));
+    assert.deepEqual(changed([], config), { include: [], untested: 0 });
+    assert.deepEqual(changed(of("b", 1), config).include, [{ crate: "b", shard: 0, shards: 1, timeout: 9 }]);
+    const { include, untested } = changed([...of("a", 1000), ...of("b", 1)], config);
+    const a = include.filter((s) => s.crate === "a");
+    // What cargo-mutants' round-robin sharding gives the shards that run.
+    const tested = of("a", 1000).filter((_, i) => i % a[0].shards < a.length).length;
+    assert.ok(untested > 0);
+    assert.equal(tested + untested, 1000);
+    assert.throws(() => changed(names(1), { b: config.b }), /no crate/);
+  });
+
+  it("notices a diff whose paths start somewhere else", () => {
+    const diff = "--- a/x.rs\n+++ b/rust/x.rs\n@@ -1 +1 @@\n-a\n+b\n--- a/y.rs\n+++ /dev/null\n+++ b/n.md\n";
+    assert.deepEqual(unknownPaths(diff, (f) => f === "x.rs"), ["rust/x.rs"]);
+    assert.deepEqual(unknownPaths(diff, (f) => f === "rust/x.rs"), []);
   });
 });
