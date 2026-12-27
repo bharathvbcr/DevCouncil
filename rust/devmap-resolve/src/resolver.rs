@@ -917,6 +917,10 @@ pub struct Resolver {
     /// package here gets no unexported-selector answers at all: one unseen file
     /// could declare the second method or the vetoing field.
     go_package_dirs_unvouched: TrackedSet<String>,
+    /// Those of `go_package_dirs_unvouched` the builder read off the disk. No
+    /// extraction says so, and no edit to one changes it, so an update in place
+    /// is right only while the disk still says the same.
+    go_dirs_incomplete_on_disk: BTreeSet<String>,
     /// Where a declaration may have been lost to the parse
     /// ([`ParseOutcome::may_have_lost_declarations`]): the path of every such
     /// file, and for a `.go` file also `go:<directory>`, since a Go package's
@@ -1345,6 +1349,7 @@ impl Resolver {
             go_package_methods: TrackedMap::new(TableId::GoPackageMethods),
             go_package_member_vetoes: TrackedSet::new(TableId::GoPackageMemberVetoes),
             go_package_dirs_unvouched: TrackedSet::new(TableId::GoPackageDirsUnvouched),
+            go_dirs_incomplete_on_disk: BTreeSet::new(),
             declaration_loss_scopes: TrackedSet::new(TableId::DeclarationLossScopes),
             go_constrained_files: TrackedSet::new(TableId::GoConstrainedFiles),
             go_model: GoModel::default(),

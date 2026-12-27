@@ -1061,7 +1061,25 @@ fn run_build(
                         &previous_changed_hashes,
                     )?;
                     let delta_outcome = progress.timed("resolver:index", || {
+                        // A `.go` file nobody indexes can come or go beside the
+                        // indexed ones, and no extraction shows it.
+                        let go_dirs_on_disk: std::collections::BTreeSet<String> =
+                            devmap_extract::go_dirs_with_unindexed_files(
+                                path,
+                                current_hashes.keys().map(String::as_str),
+                            )
+                            .into_iter()
+                            .collect();
                         Ok::<_, !>(match prior_changed_extractions.as_deref() {
+                            _ if go_dirs_on_disk
+                                != *delta_resolver.go_dirs_incomplete_on_disk() =>
+                            {
+                                DeltaIndexOutcome::FallbackRequired(
+                                    "a Go package directory gained or lost a file that is not \
+                                     indexed"
+                                        .to_string(),
+                                )
+                            }
                             Some(prior_extractions) => delta_resolver.update_extractions_delta(
                                 &changed_extractions,
                                 prior_extractions,

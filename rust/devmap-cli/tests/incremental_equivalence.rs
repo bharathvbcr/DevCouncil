@@ -4788,6 +4788,79 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Go compiles every `.go` file of a directory, so one the index does not hold (a
+/// gitignored generated file) makes the package's method set unknown and an
+/// answer that rests on it is withheld. That comes from the disk and not from any
+/// extraction, so an update in place must notice when it has changed.
+#[test]
+fn an_unindexed_go_file_that_comes_or_goes_beside_an_edit_matches_cold() {
+    const HANDLER: &str =
+        "package api\n\nfunc Handle(id string) {\n\tif job, ok := lookup(id); ok {\n\t\tjob.record(7)\n\t}\n}\n";
+    let edge = |root: &std::path::Path| {
+        graph(root)
+            .iter()
+            .any(|row| row.contains("handler.go::Handle") && row.contains("Job.record"))
+    };
+    for (label, starts_hidden, ends_hidden, edited, in_place) in [
+        ("none", false, false, "api/handler.go", true),
+        ("stays", true, true, "api/handler.go", true),
+        ("comes", false, true, "api/handler.go", false),
+        ("goes", true, false, "api/handler.go", false),
+        ("comes-elsewhere", false, true, "web/page.ts", false),
+    ] {
+        let root = scratch(&format!("go-unindexed-{label}"));
+        let write = |path: &str, source: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        };
+        let hidden = "package api\n\ntype Other struct{}\n\nfunc (Other) record(e int) {}\n";
+        // An ignore file counts only inside a repository.
+        std::fs::create_dir_all(&root).unwrap();
+        let git = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .expect("git init");
+        assert!(git.success());
+        write(".gitignore", "zz_*.go\n");
+        write("go.mod", "module example.com/x\n\ngo 1.27\n");
+        write("api/handler.go", HANDLER);
+        write(
+            "api/job.go",
+            "package api\n\ntype Job struct {\n\tbuf []int\n}\n\nfunc (j *Job) record(e int) {\n\tj.buf = append(j.buf, e)\n}\n",
+        );
+        write("web/page.ts", "export function page() { return 1; }\n");
+        if starts_hidden {
+            write("api/zz_gen.go", hidden);
+        }
+        build_json(&root);
+        assert_eq!(edge(&root), !starts_hidden, "{label}: the fixture's edge");
+
+        if ends_hidden {
+            write("api/zz_gen.go", hidden);
+        } else if starts_hidden {
+            std::fs::remove_file(root.join("api/zz_gen.go")).unwrap();
+        }
+        let source = std::fs::read_to_string(root.join(edited)).unwrap();
+        let added = if edited.ends_with(".go") {
+            "\nfunc more() {}\n"
+        } else {
+            "export function more() { return 2; }\n"
+        };
+        write(edited, &format!("{source}{added}"));
+        let out = build_json(&root);
+        assert_eq!(edge(&root), !ends_hidden, "{label}: {out}");
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(in_place),
+            "{label}: {out}"
+        );
+        assert_full_build_and_query_parity_with_cold(&root, &format!("go-unindexed-{label}"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// Standard (non-LSP) builds write zero legacy per-file `.json.zst` reuse
 /// blobs, cold or incremental; delta reuse state lives in the SQLite store.
 #[test]
