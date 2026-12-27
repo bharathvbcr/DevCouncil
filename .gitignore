@@ -520,11 +520,12 @@ blob-report/
 .devmap-preview.json
 *.devmap-preview.json
 
-# Git bundles (archive and wave backups; preserve tracked web assets & v2 PR corpus bundles)
+# Git bundles (archive and wave backups; preserve tracked web assets & PR corpus bundles).
+# Name committed ones .gitbundle: Scorecard reads .bundle as a macOS loadable binary.
 *.bundle
 !rust/devmap-query/assets/*.bundle
-!benchmarks/pr_review_corpus/v2/bundles/*.bundle
 *.gitbundle
+!benchmarks/pr_review_corpus/*/bundles/*.gitbundle
 
 # Launch plans and adoption-gap audits are local-only: untracked 2026-11-28;
 # tracked docs link to them by permalink at fa7d62420a.
