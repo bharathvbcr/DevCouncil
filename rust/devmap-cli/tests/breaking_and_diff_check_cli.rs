@@ -682,8 +682,16 @@ fn a_cached_route_verdict_is_checked_against_the_indexed_files_not_git() {
     fs::write(&ignored, "mine.ts\n").unwrap();
     let ignored_arg = ignored.to_str().unwrap();
     git(&repo.root, &["config", "core.excludesFile", ignored_arg]);
-    let others = ["nest/other.ts", "mine.ts", "new/other.ts"];
-    for other in others {
+    let mut others = vec!["nest/other.ts", "mine.ts", "new/other.ts"];
+    // Git does not name the target of this link, and neither does the index.
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(repo.root.join("gen")).unwrap();
+        write(&repo, "gen/.gitignore", "*\n");
+        std::os::unix::fs::symlink("gen/client.ts", repo.root.join("link.ts")).unwrap();
+        others.push("gen/client.ts");
+    }
+    for other in &others {
         write(&repo, other, &client("data.name"));
     }
     repo.build();
@@ -716,4 +724,27 @@ fn a_cached_route_verdict_is_checked_against_the_indexed_files_not_git() {
         .unwrap();
     assert_eq!(rows, 1);
     fs::remove_file(ignored).unwrap();
+}
+
+/// The files and the generation number stay the same when another version of
+/// devmap builds the index, but the calls it finds in them need not.
+#[test]
+fn a_cached_verdict_is_not_served_for_an_index_of_another_extractor() {
+    let repo = ScratchRepo::new("extractor");
+    write(&repo, "app.py", "def f():\n    return 1\n");
+    let base = repo.commit("base");
+    write(&repo, "app.py", "def f():\n    return 2\n");
+    repo.commit("head");
+    repo.build();
+    let cached = || {
+        let report = json_report(&repo, &["breaking-check", "--base", &base]);
+        assert_eq!(report["verdict"], "pass", "{report}");
+        report["cache_stats"]["range_cache_hit"] == true
+    };
+    assert_eq!([cached(), cached()], [false, true]);
+    let sql = "UPDATE file_payloads SET analyzer_version = '0.0.1:extract-v1'";
+    let store = rusqlite::Connection::open(&repo.db).unwrap();
+    assert_eq!(store.execute(sql, []).unwrap(), 1);
+    drop(store);
+    assert_eq!([cached(), cached()], [false, true]);
 }

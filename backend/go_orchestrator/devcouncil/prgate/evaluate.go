@@ -406,9 +406,6 @@ func Evaluate(in EvalInput) Report {
 	blockingBreaking := mode == "enforce"
 	previewSkippedRecorded := false
 	previewDegradedReason := ""
-	// Why a preview that ran is not the whole answer. The check it belongs to
-	// still failed when a preview found a break.
-	previewPartialReason := ""
 	previewsSorted := append([]PreviewCheckResult(nil), in.Previews...)
 	sort.Slice(previewsSorted, func(i, j int) bool {
 		pi := previewsSorted[i].Path
@@ -441,9 +438,7 @@ func Evaluate(in EvalInput) Report {
 			continue
 		}
 		if p.Err != nil || p.Report == nil {
-			if p.Report != nil {
-				previewPartialReason = "preview_unavailable"
-			} else if previewDegradedReason == "" {
+			if previewDegradedReason == "" {
 				previewDegradedReason = "preview_unavailable"
 			}
 			degraded = append(degraded, DegradedItem{
@@ -523,10 +518,6 @@ func Evaluate(in EvalInput) Report {
 			Code:    "preview_skipped_files",
 			Message: FixedDegradedMessage("preview_skipped_files"),
 		})
-	}
-
-	if previewDegradedReason == "" && previewFindingSeq == 0 {
-		previewDegradedReason = previewPartialReason
 	}
 
 	// Evaluate DevMap API shape-check mismatches and scan completeness.
@@ -1244,14 +1235,15 @@ func buildPRGateChecks(
 		add("devmap_blast", verify.CheckStatusNotRun, BlastErrUnavailable)
 	}
 
-	// 2. devmap_preview
+	// 2. devmap_preview. From here to 5 a check that found a break failed, even
+	// when it could not read everything.
 	switch {
 	case len(in.Previews) == 0 && in.PreviewSkippedCount == 0 && in.PreviewsErr == nil:
 		add("devmap_preview", verify.CheckStatusNotApplicable, "not_configured")
-	case previewDegradedReason != "":
-		add("devmap_preview", verify.CheckStatusNotRun, previewDegradedReason)
 	case previewFindingCount > 0:
 		add("devmap_preview", verify.CheckStatusFailed, "breaking_change_detected")
+	case previewDegradedReason != "":
+		add("devmap_preview", verify.CheckStatusNotRun, previewDegradedReason)
 	default:
 		add("devmap_preview", verify.CheckStatusPassed, "")
 	}
@@ -1262,16 +1254,15 @@ func buildPRGateChecks(
 		add("devmap_shape_check", verify.CheckStatusNotApplicable, "not_configured")
 	case in.ShapeCheckErr != nil:
 		add("devmap_shape_check", verify.CheckStatusNotRun, "shape_check_unavailable")
-	case !in.ShapeCheck.Scan.Complete:
-		add("devmap_shape_check", verify.CheckStatusNotRun, "shape_check_incomplete")
 	case shapeMismatchCount > 0:
 		add("devmap_shape_check", verify.CheckStatusFailed, "api_shape_mismatch")
+	case !in.ShapeCheck.Scan.Complete:
+		add("devmap_shape_check", verify.CheckStatusNotRun, "shape_check_incomplete")
 	default:
 		add("devmap_shape_check", verify.CheckStatusPassed, "")
 	}
 
-	// 4. devmap_diff_check. Here and in 5 a check that found a break failed,
-	// even when it could not read everything.
+	// 4. devmap_diff_check
 	switch {
 	case diffCheckQ == nil:
 		add("devmap_diff_check", verify.CheckStatusNotApplicable, "not_configured")

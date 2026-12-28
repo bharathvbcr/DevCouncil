@@ -1284,6 +1284,7 @@ func TestEvaluatePreviewsErrFailClosedAndRedacts(t *testing.T) {
 
 	// 2. Both per-file Previews and stage-level PreviewsErr: process per-file
 	//    entries and still record stage-level preview_unavailable deterministically.
+	//    The check failed: one of the entries is a break.
 	combined := Evaluate(EvalInput{
 		Mode:         "enforce",
 		BaseSHA:      testBase,
@@ -1315,8 +1316,8 @@ func TestEvaluatePreviewsErrFailClosedAndRedacts(t *testing.T) {
 		t.Fatalf("combined degraded = %+v, want preview_unavailable", combined.Degraded)
 	}
 	for _, c := range combined.Checks {
-		if c.Name == "devmap_preview" && (c.Status != verify.CheckStatusNotRun || c.Reason != "preview_unavailable") {
-			t.Fatalf("combined devmap_preview check = %+v, want not_run/preview_unavailable", c)
+		if c.Name == "devmap_preview" && (c.Status != verify.CheckStatusFailed || c.Reason != "breaking_change_detected") {
+			t.Fatalf("combined devmap_preview check = %+v, want failed/breaking_change_detected", c)
 		}
 	}
 

@@ -7,13 +7,13 @@ use devmap_query::overlay::WorktreeOverlay;
 use devmap_query::stat_memo::stat_key;
 use serde::{Deserialize, Serialize};
 
-use crate::extract::content_sha256;
+use crate::extract::{active_extractor, content_sha256};
 use crate::model::{BreakingCheckOptions, BreakingCheckReport, MAX_TRANSITIVE_DEPTH};
 
 /// Version of the rules that turn a range into a verdict. Bump it whenever the
 /// same range over the same index can be judged differently, or a verdict
 /// cached under the old rules keeps being served.
-const VERDICT_RULES: u32 = 1;
+const VERDICT_RULES: u32 = 2;
 
 /// A row of the range cache.
 #[derive(Serialize, Deserialize)]
@@ -34,11 +34,13 @@ pub(crate) struct CachedVerdict {
 /// shared cache serves many stores whose generation numbers each start at 1, and
 /// an index built from a dirty worktree carries the commit of a clean one. A
 /// stacked lane's delta is in it, by path and content, because the lane answers
-/// from it and its base alone does not.
+/// from it and its base alone does not. `built_by` is in it because another
+/// extractor or resolver finds other callers in the same files, and the running
+/// extractor because it reads the declarations of both commits.
 pub(crate) fn range_variant(
     indexed: &BTreeMap<String, u64>,
     delta: Option<&WorktreeOverlay>,
-    mode: &str,
+    built_by: &str,
     opts: &BreakingCheckOptions,
 ) -> String {
     let indexed: Vec<String> = indexed
@@ -47,7 +49,8 @@ pub(crate) fn range_variant(
         .collect();
     let delta = delta.map_or_else(|| "none".to_string(), delta_state);
     format!(
-        "{mode};rules={VERDICT_RULES};confidence={};depth={};routes={};index={};delta={delta}",
+        "{};rules={VERDICT_RULES};built_by={built_by};confidence={};depth={};routes={};index={};delta={delta}",
+        active_extractor(),
         opts.min_confidence,
         opts.max_transitive_depth.clamp(1, MAX_TRANSITIVE_DEPTH),
         opts.include_routes,
@@ -83,11 +86,23 @@ pub(crate) fn worktree_state(
         .map(Path::new)
         .chain(added.map(|path| path.as_path()))
         .map(|path| {
-            let stat = std::fs::symlink_metadata(root.join(path));
-            let state = stat.map_or_else(|err| err.kind().to_string(), |meta| stat_key(&meta));
+            let full = root.join(path);
+            let stat = std::fs::symlink_metadata(&full);
+            let is_link = stat.as_ref().is_ok_and(std::fs::Metadata::is_symlink);
+            let mut state = stat_state(stat);
+            if is_link {
+                // The scan reads through it, and the link does not change with its target.
+                let target = std::fs::canonicalize(&full).unwrap_or_default();
+                let followed = stat_state(std::fs::metadata(&full));
+                state = format!("{state} -> {followed} {}", target.display());
+            }
             format!("{state} {}", path.display())
         })
         .collect();
     files.sort();
     content_sha256(&files.join("\n"))
+}
+
+fn stat_state(stat: std::io::Result<std::fs::Metadata>) -> String {
+    stat.map_or_else(|err| err.kind().to_string(), |meta| stat_key(&meta))
 }

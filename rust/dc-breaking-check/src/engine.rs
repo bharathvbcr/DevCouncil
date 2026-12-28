@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use devmap_extract::secret::{is_secret_path, WITHHELD_SECRET_PATH};
 use devmap_query::overlay::WorktreeOverlay;
 use devmap_query::{Cancel, StackedStore};
-use devmap_store::Store;
+use devmap_store::{Store, RESOLUTION_REUSE_EPOCH};
 
 use crate::cache::{range_variant, worktree_state, CachedVerdict};
 use crate::callers::{
@@ -13,8 +14,8 @@ use crate::callers::{
 };
 use crate::extract::{active_extractor_mode, extract_file_decls, extract_file_decls_with_cache};
 use crate::git::{
-    changed_file_set, diff_changed_files, diff_changed_lines, normalize_path, resolve_commit_oid,
-    show_file_at_rev, FileStatus,
+    changed_file_set, diff_changed_files, diff_changed_lines, file_changed_lines, normalize_path,
+    resolve_commit_oid, show_file_at_rev, FileStatus,
 };
 use crate::model::{
     BreakingCheckOptions, BreakingCheckReport, BreakingFinding, BreakingFindingKind,
@@ -52,6 +53,24 @@ impl<'a> BreakingCheckSource<'a> {
         }
     }
 
+    /// The extractor and resolver whose output the check answers from. An edge of
+    /// a lane's delta is resolved by the running binary.
+    fn built_by(self) -> anyhow::Result<String> {
+        let base = self.primary_store().latest_generation_built_by()?;
+        let Self::Stacked(stacked) = self else {
+            return Ok(base);
+        };
+        let delta = stacked
+            .delta_store()
+            .map(|delta| delta.extraction_schema_version())
+            .transpose()?
+            .flatten();
+        Ok(format!(
+            "{base};delta=extract-v{},epoch={RESOLUTION_REUSE_EPOCH}",
+            delta.as_deref().unwrap_or("none")
+        ))
+    }
+
     fn evaluate_routes(
         self,
         repo_root: &Path,
@@ -72,7 +91,7 @@ impl<'a> BreakingCheckSource<'a> {
 /// Reuses generation-keyed SQLite caches in `devmap-store`:
 /// - Range verdict cache keyed by `(base_sha, head_sha, generation_id)` and what else
 ///   decides a verdict ([`range_variant`], [`CachedVerdict`])
-/// - Per-file declaration hash cache keyed by `(file_path, content_sha256, extractor_mode)`
+/// - Per-file declaration hash cache keyed by `(file_path, content_sha256, extractor)`
 pub fn check_range(
     repo_root: &Path,
     store: &Store,
@@ -242,8 +261,8 @@ fn check_range_source(
         )
     };
 
-    // 4. Range-level cache lookup. An index whose content cannot be named
-    //    cannot be told from another one, so nothing is cached for it.
+    // 4. Range-level cache lookup. An index whose content or makers cannot be
+    //    named cannot be told from another one, so nothing is cached for it.
     let indexed = opts
         .use_cache
         .then(|| store.latest_file_hashes().ok())
@@ -252,9 +271,10 @@ fn check_range_source(
         let indexed = indexed.as_ref()?;
         Some(worktree_state(repo_root, indexed, source.delta()))
     };
-    let variant = indexed
-        .as_ref()
-        .map(|indexed| range_variant(indexed, source.delta(), mode, opts));
+    let variant = indexed.as_ref().and_then(|indexed| {
+        let built_by = source.built_by().ok()?;
+        Some(range_variant(indexed, source.delta(), &built_by, opts))
+    });
     if let Some(variant) = variant.as_deref() {
         if let Some(gen_id) = generation_id {
             let cached_raw = cache_store
@@ -301,18 +321,18 @@ fn check_range_source(
     let mut degraded: Vec<DegradedReason> = Vec::new();
     // Without the hunks every caller in a changed file counts as updated, so
     // a break found stands and a caller left behind may be missed.
-    let changed_lines = diff_changed_lines(repo_root, &base_sha, &head_sha).unwrap_or_else(|err| {
+    let hunks = diff_changed_lines(repo_root, &base_sha, &head_sha).map_err(|err| {
         degraded.push(DegradedReason {
             code: "git_diff_failed".to_string(),
             path: None,
             message: format!("failed to read changed lines {base_sha}..{head_sha}: {err}"),
         });
-        Default::default()
     });
+    let hunks_read = hunks.is_ok();
 
     let mut diff_ctx = DiffUpdateContext {
         changed_files: changed_file_set(&changed_files),
-        changed_lines,
+        changed_lines: hunks.unwrap_or_default(),
         modified_symbols: BTreeSet::new(),
         post_symbol_spans: BTreeMap::new(),
     };
@@ -374,6 +394,29 @@ fn check_range_source(
             }
         };
 
+        let edited = matches!(cf.status, FileStatus::Modified | FileStatus::Renamed);
+        if hunks_read && edited && !diff_ctx.changed_lines.contains_key(&cf.path) {
+            let lines = if cf.content_changed {
+                file_changed_lines(repo_root, &base_sha, &head_sha, cf)
+            } else {
+                Some(Vec::new())
+            };
+            if let Some(lines) = lines {
+                diff_ctx.changed_lines.insert(cf.path.clone(), lines);
+            } else {
+                let path = if is_secret_path(&cf.path) {
+                    WITHHELD_SECRET_PATH
+                } else {
+                    &cf.path
+                };
+                degraded.push(DegradedReason {
+                    code: "git_diff_failed".to_string(),
+                    path: Some(path.to_string()),
+                    message: "failed to read the changed lines of a file".to_string(),
+                });
+            }
+        }
+
         let mut file_all_cached = true;
         let base_decls = match base_src.as_deref() {
             Some(src) => {
@@ -421,10 +464,14 @@ fn check_range_source(
         }
 
         let symbols = diff_declarations(&base_decls, &head_decls);
-        for delta in &symbols {
-            diff_ctx
-                .modified_symbols
-                .insert(delta.qualified_name.clone());
+        // A rename gives every symbol a new qualified name, so only the changed
+        // lines tell which of them were edited.
+        if cf.status != FileStatus::Renamed {
+            for delta in &symbols {
+                diff_ctx
+                    .modified_symbols
+                    .insert(delta.qualified_name.clone());
+            }
         }
 
         pending.push(PendingFileEval {

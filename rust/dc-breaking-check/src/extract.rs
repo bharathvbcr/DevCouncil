@@ -1,7 +1,8 @@
 //! Declaration snapshot extraction with SQLite caching.
 //!
 //! Computes deterministic per-file declaration hashes (`CachedSymbolDecl`)
-//! keyed by `(file_path, content_sha256, extractor_mode)` in `devmap-store`.
+//! keyed by `(file_path, content_sha256, extractor)` in `devmap-store`, where the
+//! extractor is its mode and version.
 //!
 //! - With `feature = "parse"` (DevCouncil CLI): extracts symbols via full
 //!   tree-sitter AST (`devmap_extract::extract_file`).
@@ -11,6 +12,7 @@
 //!   `devmap_extract::fallback::scan_declarations` with deterministic
 //!   declaration-header hashing.
 
+use devmap_extract::cache::{ANALYZER_VERSION, EXTRACTION_SCHEMA_VERSION};
 use devmap_extract::model::{LineIndex, SymbolKind};
 use devmap_store::Store;
 use sha2::{Digest, Sha256};
@@ -30,6 +32,16 @@ pub fn active_extractor_mode() -> &'static str {
     {
         MODE_FALLBACK
     }
+}
+
+/// The running extractor, by mode and version. Another version can read other
+/// declarations from the same content.
+pub(crate) fn active_extractor() -> String {
+    versioned(active_extractor_mode())
+}
+
+fn versioned(mode: &str) -> String {
+    format!("{mode};{ANALYZER_VERSION}:extract-v{EXTRACTION_SCHEMA_VERSION}")
 }
 
 /// Lowercase hex SHA-256 of `content`.
@@ -90,19 +102,21 @@ pub fn extract_file_decls_with_cache(
 ) -> (Vec<CachedSymbolDecl>, bool) {
     let sha = content_sha256(content);
     let mode = active_extractor_mode();
+    let extractor = active_extractor();
 
     if use_cache {
         let lookup = |s: &Store| -> Option<Vec<CachedSymbolDecl>> {
             // Prefer a cached treesitter entry when available (allows a grammar-free
             // embedder to reuse exact AST declarations cached by `devmap`).
             if mode != MODE_TREESITTER {
-                if let Ok(Some(raw)) = s.get_breaking_file_decls(file_path, &sha, MODE_TREESITTER) {
+                let treesitter = versioned(MODE_TREESITTER);
+                if let Ok(Some(raw)) = s.get_breaking_file_decls(file_path, &sha, &treesitter) {
                     if let Ok(parsed) = serde_json::from_str::<Vec<CachedSymbolDecl>>(&raw) {
                         return Some(parsed);
                     }
                 }
             }
-            if let Ok(Some(raw)) = s.get_breaking_file_decls(file_path, &sha, mode) {
+            if let Ok(Some(raw)) = s.get_breaking_file_decls(file_path, &sha, &extractor) {
                 if let Ok(parsed) = serde_json::from_str::<Vec<CachedSymbolDecl>>(&raw) {
                     return Some(parsed);
                 }
@@ -125,7 +139,7 @@ pub fn extract_file_decls_with_cache(
     if use_cache {
         if let Ok(serialized) = serde_json::to_string(&decls) {
             let target = cache_store.unwrap_or(primary_store);
-            let _ = target.put_breaking_file_decls(file_path, &sha, mode, &serialized);
+            let _ = target.put_breaking_file_decls(file_path, &sha, &extractor, &serialized);
         }
     }
 

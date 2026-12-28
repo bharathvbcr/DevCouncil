@@ -110,6 +110,45 @@ func TestPreviewOfACutBaseKeepsWhatItFound(t *testing.T) {
 	}
 }
 
+// One file that could not be previewed, or a scan that stopped, does not hide
+// the break that was found, and the reason stays in the report.
+func TestAPreviewOrShapeCheckThatFoundABreakFailedEvenWhenIncomplete(t *testing.T) {
+	gone := devmap.PreviewSymbol{QualifiedName: "pkg/a.go::gone", Change: devmap.PreviewChangeRemoved}
+	for code, other := range map[string]PreviewCheckResult{
+		"preview_unavailable":   {Path: "pkg/b.go", Err: errors.New("boom")},
+		"preview_skipped_files": {Path: "pkg/b.go", Skipped: true},
+		"preview_parse_failed":  {Path: "pkg/b.go", Report: &devmap.PreviewReport{FilePath: "pkg/b.go", ParseStatus: "Failed"}},
+	} {
+		in := minimalCleanEvalInput()
+		in.Previews = append(previewOf(gone), other)
+		rep := Evaluate(in)
+		if c := checkStatus(t, rep, "devmap_preview"); c.Status != verify.CheckStatusFailed || c.Reason != "breaking_change_detected" {
+			t.Errorf("%s with a finding: %+v", code, c)
+		}
+		if rep.ExitCode != ExitFail || len(rep.Findings) != 1 || len(rep.Degraded) != 1 || rep.Degraded[0].Code != code {
+			t.Errorf("%s with a finding: exit=%d %+v %+v", code, rep.ExitCode, rep.Findings, rep.Degraded)
+		}
+		in.Previews = append(previewOf(), other)
+		if c := checkStatus(t, Evaluate(in), "devmap_preview"); c.Status != verify.CheckStatusNotRun || c.Reason != code {
+			t.Errorf("%s without a finding: %+v", code, c)
+		}
+	}
+
+	in := minimalCleanEvalInput()
+	in.ShapeCheck = &devmap.ShapeCheckReport{Mismatches: []devmap.ShapeCheckItem{{Verb: "GET", Route: "/api/me", Mismatch: true}}}
+	rep := Evaluate(in)
+	if c := checkStatus(t, rep, "devmap_shape_check"); c.Status != verify.CheckStatusFailed || c.Reason != "api_shape_mismatch" {
+		t.Errorf("shape check with a finding: %+v", c)
+	}
+	if rep.ExitCode != ExitFail || len(rep.Findings) != 1 || len(rep.Degraded) != 1 || rep.Degraded[0].Code != "shape_check_incomplete" {
+		t.Errorf("shape check with a finding: exit=%d %+v %+v", rep.ExitCode, rep.Findings, rep.Degraded)
+	}
+	in.ShapeCheck.Mismatches = nil
+	if c := checkStatus(t, Evaluate(in), "devmap_shape_check"); c.Status != verify.CheckStatusNotRun || c.Reason != "shape_check_incomplete" {
+		t.Errorf("shape check without a finding: %+v", c)
+	}
+}
+
 func TestMergeResultsWithholdSecretPathsAndNameSiblings(t *testing.T) {
 	const secret = "deploy/.env.production"
 	in := minimalCleanEvalInput()

@@ -289,6 +289,9 @@ type StampRow = (
     Option<i64>,
 );
 
+/// The `(language, grammar, extractor)` a payload was stored under.
+type PayloadIdentity = (String, Option<String>, Option<String>);
+
 /// An epoch as an unsigned integer, only when it is plain digits (no sign, no
 /// padding) and short enough to be one; anything else is not orderable.
 fn unsigned_epoch(text: &str) -> Option<u64> {
@@ -1256,23 +1259,64 @@ impl Store {
         }
     }
 
+    /// The latest generation's resolver epoch from `generation_analysis_meta`,
+    /// when that row can be trusted.
+    fn trusted_meta_epoch(&self, conn: &rusqlite::Connection) -> Result<Option<String>> {
+        if !Self::relation_is_table(conn, "generation_analysis_meta")? {
+            return Ok(None);
+        }
+        let Some(generation) = Self::latest_generation_id_locked(conn)? else {
+            return Ok(None);
+        };
+        if !self.analysis_meta_trusted(conn, generation)? {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT resolver_epoch FROM generation_analysis_meta
+              WHERE generation_id = ?1",
+            params![generation],
+            |row| row.get(0),
+        )
+        .optional()
+    }
+
+    /// What the latest generation was built with, as the store records it: each
+    /// grammar and extractor its payloads name, and the resolver epoch of its
+    /// edges. For a cache key, so a value this binary does not know is kept.
+    pub fn latest_generation_built_by(&self) -> Result<String> {
+        let conn = lock_conn(&self.conn)?;
+        let epoch = match self.trusted_meta_epoch(&conn)? {
+            Some(epoch) => Some(epoch),
+            // A bounded prefix, as in `resolver_stamp_on`.
+            None => conn
+                .query_row(
+                    "SELECT CASE WHEN json_valid(analysis_json) THEN
+                            substr(json_extract(analysis_json, '$.resolver_epoch'), 1, 24) END
+                       FROM generations WHERE id = (SELECT max(id) FROM generations)",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten(),
+        };
+        let extractors: BTreeSet<String> = Self::payload_identities(&conn)?
+            .into_iter()
+            .map(|(_, grammar, analyzer)| {
+                let [grammar, analyzer] =
+                    [grammar, analyzer].map(|part| part.unwrap_or_else(|| "unrecorded".into()));
+                format!("{analyzer} {grammar}")
+            })
+            .collect();
+        Ok(format!(
+            "{},epoch={}",
+            Vec::from_iter(extractors).join(","),
+            epoch.as_deref().unwrap_or("unrecorded")
+        ))
+    }
+
     fn resolver_stamp_on(&self, conn: &rusqlite::Connection) -> Result<ResolverStamp> {
-        if Self::relation_is_table(conn, "generation_analysis_meta")? {
-            if let Some(generation) = Self::latest_generation_id_locked(conn)? {
-                if self.analysis_meta_trusted(conn, generation)? {
-                    let meta_epoch: Option<String> = conn
-                        .query_row(
-                            "SELECT resolver_epoch FROM generation_analysis_meta
-                              WHERE generation_id = ?1",
-                            params![generation],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    if let Some(stored) = meta_epoch {
-                        return Ok(Self::classify_resolver_epoch(&stored));
-                    }
-                }
-            }
+        if let Some(stored) = self.trusted_meta_epoch(conn)? {
+            return Ok(Self::classify_resolver_epoch(&stored));
         }
         // `json_each` lists a duplicated key once per occurrence, so the count
         // sees what `json_extract` would silently resolve. Only a bounded prefix
@@ -1356,10 +1400,8 @@ impl Store {
         Self::extraction_has_the_current_identity(conn, |analyzer| analyzer)
     }
 
-    fn extraction_has_the_current_identity(
-        conn: &rusqlite::Connection,
-        identity: fn(&str) -> &str,
-    ) -> Result<bool> {
+    /// The identities of the latest generation's payloads, once each.
+    fn payload_identities(conn: &rusqlite::Connection) -> Result<Vec<PayloadIdentity>> {
         let mut stmt = conn.prepare(
             // Three short columns of a row that also holds the file's document:
             // the index answers without reading one page per file.
@@ -1370,15 +1412,15 @@ impl Store {
               CROSS JOIN file_payloads f INDEXED BY idx_file_payloads_version
                  ON f.payload_id = r.payload_id",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (language, grammar, analyzer) = row?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect()
+    }
+
+    fn extraction_has_the_current_identity(
+        conn: &rusqlite::Connection,
+        identity: fn(&str) -> &str,
+    ) -> Result<bool> {
+        for (language, grammar, analyzer) in Self::payload_identities(conn)? {
             // Answers without the parsing frontend too, from the identities a
             // parsing build of this version stamps (`PAYLOAD_GRAMMAR_IDENTITIES`,
             // pinned to the compiled grammars by a test). A query-only reader
