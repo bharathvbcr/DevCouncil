@@ -80,7 +80,7 @@ func TestALineWithoutASubshellIsReadOnce(t *testing.T) {
 		// What these run is not known, which is another refusal than one for
 		// what a command does.
 		`g() { git -C $D "$@"; }`:                   RuleCommandOperandUnverifiable,
-		"x=$(git merge-tree $a $b | head -1)":       RuleCommandSubstitution,
+		"x=$(git merge-tree $a $b | head -1)":       RuleCommandGitReadArgument, // the substitution is judged whole
 		"case $x in a) git merge-tree $a $b;; esac": RuleCommandNoLease,
 	} {
 		if d := gate.EvaluateCommand(line, nil); d.Rule != rule {

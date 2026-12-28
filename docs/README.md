@@ -30,6 +30,7 @@ CLI. [Project overview](../README.md) · [Website](https://devcouncil.vbcr.dev/)
 - [Repository input and verification boundaries](SECURITY_BOUNDARIES.md): executable selection, filesystem handling and unavailable evidence.
 - [Repository hygiene](repository-hygiene.md): generated state, caches and cleanup ownership.
 - [Security overview](security.md): security documentation and disclosure context.
+- [Comments and subshells security impact](shell-comments-and-subshells-security-impact.md): the lines whose comment or `$((…) )` hid a command from the command gate, and what is still open.
 - [Verification sandbox security impact](verify-sandbox-security-impact.md): draft, awaiting approval, for Docker/Nix isolation of verification commands.
 - [Analysis reads security impact](git-analysis-security-impact.md): what a repository under analysis can no longer make DevCouncil run, and the owner decisions behind it (ft-ff2153d9).
 - [Repository map gate security impact](repo-map-gate-security-impact.md): which unplanned writes DevMap's declared subsystems now allow, what makes a map trusted, and the `devmap status` run that decides it (issue #16).
