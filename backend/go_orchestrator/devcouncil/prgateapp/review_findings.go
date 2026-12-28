@@ -185,6 +185,44 @@ type inlineReviewResult struct {
 	posted      int
 	alreadyOpen int
 	omitted     int
+	resolved    int
+}
+
+// lastReviewedMemory tracks the last successfully reviewed head SHA per pull
+// request, bounded to DefaultDeliveryMaxEntries.
+type lastReviewedMemory struct {
+	mu    sync.Mutex
+	shas  map[prKey]string
+	order []prKey
+}
+
+func newLastReviewedMemory() *lastReviewedMemory {
+	return &lastReviewedMemory{shas: make(map[prKey]string)}
+}
+
+func (m *lastReviewedMemory) get(key prKey) string {
+	if m == nil {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.shas[key]
+}
+
+func (m *lastReviewedMemory) set(key prKey, sha string) {
+	if m == nil || !gitrev.IsSHA40(sha) {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.shas[key]; !exists {
+		if len(m.order) >= DefaultDeliveryMaxEntries {
+			delete(m.shas, m.order[0])
+			m.order = m.order[1:]
+		}
+		m.order = append(m.order, key)
+	}
+	m.shas[key] = sha
 }
 
 // inlineReviewMemory holds what became of the inline comments of each result, by
@@ -257,12 +295,45 @@ func (l *recordingCommentLister) ListPullRequestReviewComments(ctx context.Conte
 	return existing, err
 }
 
-// postInlineReview posts the findings as comments on their lines. It returns
-// false if that is turned off, the commit is not known to be the pull request's
-// head, or GitHub refuses, which it does for the whole review if one line is not
-// part of the diff. The caller then shows them as annotations instead.
+type threadManagerAdapter struct {
+	mgr   OwnReviewThreadManager
+	token string
+}
+
+func (a threadManagerAdapter) ListPullRequestReviewThreads(ctx context.Context, owner, repo string, prNumber int) ([]prgate.ReviewThread, error) {
+	return a.mgr.ListOwnReviewThreads(ctx, a.token, owner, repo, prNumber)
+}
+
+func (a threadManagerAdapter) ResolveReviewThread(ctx context.Context, threadID string) error {
+	return a.mgr.ResolveReviewThread(ctx, a.token, threadID)
+}
+
+func (s *Server) resolveAddressedThreads(ctx context.Context, token string, payload ReviewCallbackPayload, activeComments []PullRequestReviewComment) int {
+	mgr, ok := s.cfg.GitHub.(OwnReviewThreadManager)
+	if !ok || payload.PullNumber <= 0 {
+		return 0
+	}
+	scope := prgate.ThreadReconciliationScope{
+		FullPR:        strings.TrimSpace(payload.IncrementalFromSHA) == "",
+		ReviewedFiles: payload.FilesReviewed,
+	}
+	adapter := threadManagerAdapter{mgr: mgr, token: token}
+	resolved, err := prgate.ResolveAddressedThreads(ctx, adapter, adapter, payload.Owner, payload.Repo, payload.PullNumber, activeComments, scope)
+	if err != nil {
+		s.logger().Warn("failed to resolve some addressed review threads",
+			"owner", payload.Owner, "repo", payload.Repo, "pull_number", payload.PullNumber, "resolved", resolved, "error", err)
+	}
+	return resolved
+}
+
+// postInlineReview posts the findings as comments on their lines and reconciles
+// addressed bot review threads via GitHub GraphQL (including when len(placed)==0
+// on a clean follow-up push). It returns false if inline reviews are turned off,
+// the commit is not known to be the pull request's head, there were no placed
+// findings to post, or GitHub refuses. The caller then shows placed findings as
+// annotations instead.
 func (s *Server) postInlineReview(ctx context.Context, token string, payload ReviewCallbackPayload, placed []PRReviewComment) (inlineReviewResult, bool) {
-	if !s.cfg.EnableInlineReviewComments || payload.PullNumber <= 0 || len(placed) == 0 {
+	if !s.cfg.EnableInlineReviewComments || payload.PullNumber <= 0 {
 		return inlineReviewResult{}, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, inlineReviewTimeout)
@@ -278,13 +349,20 @@ func (s *Server) postInlineReview(ctx context.Context, token string, payload Rev
 		return inlineReviewResult{}, false
 	}
 
+	// Clean follow-up push with zero placed findings: skip posting a noisy empty
+	// review, but still reconcile addressed bot threads in the reviewed scope.
+	if len(placed) == 0 {
+		resolved := s.resolveAddressedThreads(ctx, token, payload, nil)
+		return inlineReviewResult{resolved: resolved}, false
+	}
+
 	// The relay delivers a result again if it missed the reply. Fingerprints
 	// find the comments already posted, but a finding that quotes no code has
 	// none, so the review itself is remembered too.
 	key := reviewResultKey(payload)
 	if earlier, repeat := s.inlineReviews.claim(key, inlineReviewResult{alreadyOpen: len(placed)}); repeat {
 		// What was left out the first time still is, and has to be said again.
-		return inlineReviewResult{alreadyOpen: earlier.posted + earlier.alreadyOpen, omitted: earlier.omitted}, true
+		return inlineReviewResult{alreadyOpen: earlier.posted + earlier.alreadyOpen, omitted: earlier.omitted, resolved: earlier.resolved}, true
 	}
 	posted := false
 	defer func() {
@@ -334,6 +412,7 @@ func (s *Server) postInlineReview(ctx context.Context, token string, payload Rev
 	result.omitted = len(comments) - result.posted - result.alreadyOpen
 	if !ok || result.posted == 0 {
 		// Nothing new to say. A review with no comments would only be noise.
+		result.resolved = s.resolveAddressedThreads(ctx, token, payload, comments)
 		if posted = result.alreadyOpen > 0; posted {
 			s.inlineReviews.record(key, result)
 		}
@@ -343,6 +422,7 @@ func (s *Server) postInlineReview(ctx context.Context, token string, payload Rev
 		log.Warn("inline review not posted, using annotations", "error", err)
 		return inlineReviewResult{}, false
 	}
+	result.resolved = s.resolveAddressedThreads(ctx, token, payload, comments)
 	posted = true
 	s.inlineReviews.record(key, result)
 	return result, true

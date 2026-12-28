@@ -30,11 +30,21 @@ type OwnReviewCommentLister interface {
 	ListOwnReviewComments(ctx context.Context, token, owner, repo string, pullNumber int) ([]prgate.ExistingReviewComment, error)
 }
 
+// OwnReviewThreadManager is an optional GitHubClient capability for listing
+// pull request review threads (annotated with whether this App's bot authored
+// the root comment) and resolving addressed bot threads via GraphQL.
+type OwnReviewThreadManager interface {
+	ListOwnReviewThreads(ctx context.Context, token, owner, repo string, pullNumber int) ([]prgate.ReviewThread, error)
+	ResolveReviewThread(ctx context.Context, token, threadID string) error
+}
+
 var (
 	_ PullRequestHeadReader  = (*HTTPGitHubClient)(nil)
 	_ OwnReviewCommentLister = (*HTTPGitHubClient)(nil)
+	_ OwnReviewThreadManager = (*HTTPGitHubClient)(nil)
 	_ PullRequestHeadReader  = (*ScrubbingGitHubClient)(nil)
 	_ OwnReviewCommentLister = (*ScrubbingGitHubClient)(nil)
+	_ OwnReviewThreadManager = (*ScrubbingGitHubClient)(nil)
 )
 
 // githubRequest is one call to the GitHub API.
@@ -124,6 +134,162 @@ func (c *HTTPGitHubClient) ListOwnReviewComments(ctx context.Context, token, own
 	return c.prgateClient(token, login).ListPullRequestReviewComments(ctx, owner, repo, pullNumber)
 }
 
+const listOwnReviewThreadsQuery = `query($owner: String!, $repo: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          isResolved
+          isOutdated
+          path
+          comments(first: 1) {
+            nodes {
+              body
+              author {
+                __typename
+                login
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`
+
+const resolveOwnReviewThreadMutation = `mutation($threadId: ID!) {
+  resolveReviewThread(input: { threadId: $threadId }) {
+    thread {
+      id
+      isResolved
+    }
+  }
+}`
+
+// ListOwnReviewThreads queries GraphQL `pullRequest.reviewThreads` across pages
+// and marks threads whose root comment was authored by this App's bot login.
+func (c *HTTPGitHubClient) ListOwnReviewThreads(ctx context.Context, token, owner, repo string, pullNumber int) ([]prgate.ReviewThread, error) {
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if pullNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull request number: %d", pullNumber)
+	}
+	botLogin, err := c.appBotLogin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var (
+		out    []prgate.ReviewThread
+		cursor any
+	)
+	for page := 0; page < 100; page++ {
+		var data struct {
+			Repository *struct {
+				PullRequest *struct {
+					ReviewThreads *struct {
+						PageInfo struct {
+							HasNextPage bool   `json:"hasNextPage"`
+							EndCursor   string `json:"endCursor"`
+						} `json:"pageInfo"`
+						Nodes []*struct {
+							ID         string `json:"id"`
+							IsResolved bool   `json:"isResolved"`
+							IsOutdated bool   `json:"isOutdated"`
+							Path       string `json:"path"`
+							Comments   *struct {
+								Nodes []*struct {
+									Body   string `json:"body"`
+									Author *struct {
+										TypeName string `json:"__typename"`
+										Login    string `json:"login"`
+									} `json:"author"`
+								} `json:"nodes"`
+							} `json:"comments"`
+						} `json:"nodes"`
+					} `json:"reviewThreads"`
+				} `json:"pullRequest"`
+			} `json:"repository"`
+		}
+		vars := map[string]any{
+			"owner":  owner,
+			"repo":   repo,
+			"number": pullNumber,
+			"after":  cursor,
+		}
+		if err := c.DoGraphQL(ctx, token, listOwnReviewThreadsQuery, vars, &data); err != nil {
+			return nil, err
+		}
+		if data.Repository == nil || data.Repository.PullRequest == nil || data.Repository.PullRequest.ReviewThreads == nil {
+			break
+		}
+		rt := data.Repository.PullRequest.ReviewThreads
+		for _, node := range rt.Nodes {
+			if node == nil || strings.TrimSpace(node.ID) == "" {
+				continue
+			}
+			var (
+				authorType  string
+				authorLogin string
+				rootBody    string
+			)
+			if node.Comments != nil && len(node.Comments.Nodes) > 0 && node.Comments.Nodes[0] != nil {
+				root := node.Comments.Nodes[0]
+				rootBody = root.Body
+				if root.Author != nil {
+					authorType = root.Author.TypeName
+					authorLogin = root.Author.Login
+				}
+			}
+			out = append(out, prgate.ReviewThread{
+				ID:          strings.TrimSpace(node.ID),
+				IsResolved:  node.IsResolved,
+				IsOutdated:  node.IsOutdated,
+				Path:        strings.TrimSpace(node.Path),
+				BotAuthored: prgate.BotLoginMatches(authorType, authorLogin, botLogin),
+				AuthorLogin: authorLogin,
+				RootBody:    rootBody,
+			})
+		}
+		if !rt.PageInfo.HasNextPage || strings.TrimSpace(rt.PageInfo.EndCursor) == "" {
+			break
+		}
+		cursor = rt.PageInfo.EndCursor
+	}
+	return out, nil
+}
+
+// ResolveReviewThread resolves a GitHub pull request review thread via a
+// non-repeatable GraphQL `resolveReviewThread` mutation. Already-resolved
+// threads are treated as benign no-ops.
+func (c *HTTPGitHubClient) ResolveReviewThread(ctx context.Context, token, threadID string) error {
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return errors.New("thread ID is required")
+	}
+	var data struct {
+		ResolveReviewThread *struct {
+			Thread *struct {
+				ID         string `json:"id"`
+				IsResolved bool   `json:"isResolved"`
+			} `json:"thread"`
+		} `json:"resolveReviewThread"`
+	}
+	err := c.DoGraphQLMutation(ctx, token, resolveOwnReviewThreadMutation, map[string]any{"threadId": threadID}, &data)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "already resolved") {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
 // appBotLogin returns the login GitHub shows on what this App posts. It is
 // looked up once: the App's slug only changes when its owner renames it, and
 // then a restart picks it up.
@@ -181,4 +347,24 @@ func (c *ScrubbingGitHubClient) ListOwnReviewComments(ctx context.Context, token
 		}
 	}
 	return nil, errGitHubCapabilityUnsupported
+}
+
+// ListOwnReviewThreads delegates to Inner if it supports GraphQL thread listing.
+func (c *ScrubbingGitHubClient) ListOwnReviewThreads(ctx context.Context, token, owner, repo string, pullNumber int) ([]prgate.ReviewThread, error) {
+	if c != nil {
+		if inner, ok := c.Inner.(OwnReviewThreadManager); ok {
+			return inner.ListOwnReviewThreads(ctx, token, owner, repo, pullNumber)
+		}
+	}
+	return nil, errGitHubCapabilityUnsupported
+}
+
+// ResolveReviewThread delegates to Inner if it supports GraphQL thread resolution.
+func (c *ScrubbingGitHubClient) ResolveReviewThread(ctx context.Context, token, threadID string) error {
+	if c != nil {
+		if inner, ok := c.Inner.(OwnReviewThreadManager); ok {
+			return inner.ResolveReviewThread(ctx, token, threadID)
+		}
+	}
+	return errGitHubCapabilityUnsupported
 }

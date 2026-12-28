@@ -81,6 +81,7 @@ type prGateJob struct {
 	baseRef      string
 	baseSHA      string
 	headSHA      string
+	beforeSHA    string
 	pullNumber   int
 	repository   RepositoryBody
 	installation InstallationRef
@@ -122,6 +123,7 @@ type Server struct {
 	reviewed      *DeliveryCache // checks that show a verified review, by reviewCheckKey
 	annotated     *DeliveryCache // results whose annotations were sent, by reviewResultKey
 	inlineReviews *inlineReviewMemory
+	lastReviewed  *lastReviewedMemory
 	reviews       *reviewWatch
 	stopWatchdog  chan struct{} // closed when Shutdown begins
 
@@ -202,6 +204,7 @@ func NewServer(cfg ServerConfig) *Server {
 		reviewed:       NewDeliveryCache(DefaultDeliveryTTL, DefaultDeliveryMaxEntries),
 		annotated:      NewDeliveryCache(DefaultDeliveryTTL, DefaultDeliveryMaxEntries),
 		inlineReviews:  newInlineReviewMemory(),
+		lastReviewed:   newLastReviewedMemory(),
 		reviews:        newReviewWatch(),
 		stopWatchdog:   make(chan struct{}),
 		reviewDeadline: cfg.ReviewDeadline,
@@ -340,6 +343,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		baseRef         string
 		baseSHA         string
 		headSHA         string
+		beforeSHA       string
 		pullNumber      int
 		headRef         string
 		crossRepository bool
@@ -364,6 +368,11 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		baseRef = normalizeBranchRef(ev.PullRequest.Base.Ref)
 		baseSHA = ev.PullRequest.Base.SHA
 		headSHA = ev.PullRequest.Head.SHA
+		if ev.Action == "synchronize" {
+			if candidate := strings.TrimSpace(ev.Before); gitrev.IsSHA40(candidate) {
+				beforeSHA = candidate
+			}
+		}
 		pullNumber = ev.PullRequest.Number
 		if pullNumber == 0 {
 			pullNumber = ev.Number
@@ -448,6 +457,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		baseRef:         baseRef,
 		baseSHA:         baseSHA,
 		headSHA:         headSHA,
+		beforeSHA:       beforeSHA,
 		pullNumber:      pullNumber,
 		repository:      repository,
 		installation:    installation,
@@ -857,7 +867,14 @@ func (s *Server) processJob(job prGateJob) {
 	// explicitly sets EnableInlineReviewComments (which requests pull_requests: write).
 	if s.cfg.EnableInlineReviewComments && job.eventType == "pull_request" && job.pullNumber > 0 && (len(reviewComments) > 0 || strings.TrimSpace(reviewSummary) != "") {
 		if reviewReq, ok := buildPullRequestReviewRequest(job.headSHA, reviewSummary, reviewComments); ok {
-			_, _ = s.cfg.GitHub.CreatePullRequestReview(ctx, installToken, job.owner, job.repoName, job.pullNumber, reviewReq)
+			var lister prgate.ReviewCommentLister
+			if list, ok := s.cfg.GitHub.(OwnReviewCommentLister); ok {
+				lister = &recordingCommentLister{list: list, token: installToken}
+			}
+			prepared, shouldPost, prepErr := prgate.PreparePullRequestReview(ctx, lister, job.owner, job.repoName, job.pullNumber, reviewReq, s.cfg.Scrubber)
+			if prepErr == nil && shouldPost && len(prepared.Comments) > 0 {
+				_, _ = s.cfg.GitHub.CreatePullRequestReview(ctx, installToken, job.owner, job.repoName, job.pullNumber, prepared)
+			}
 		}
 	}
 
@@ -896,6 +913,27 @@ func (s *Server) updateCachedDedup(job prGateJob, commitKey VerdictCommitKey, de
 // reviewDispatchKey identifies one paid review: this change, on this pull request.
 func reviewDispatchKey(installationID int64, owner, repo string, pullNumber int, baseSHA, headSHA string) string {
 	return fmt.Sprintf("%d:%s/%s#%d:%s..%s", installationID, strings.ToLower(owner), strings.ToLower(repo), pullNumber, baseSHA, headSHA)
+}
+
+// resolveLastReviewedSHA returns the best incremental anchor commit for a pull
+// request: the last successfully reviewed head SHA tracked for this PR, or the
+// `before` SHA from a `synchronize` webhook. Returns "" when no valid distinct
+// commit is available.
+func (s *Server) resolveLastReviewedSHA(job prGateJob) string {
+	if job.pullNumber > 0 {
+		key := prKey{
+			installationID: job.installation.ID,
+			repo:           strings.ToLower(job.owner + "/" + job.repoName),
+			number:         job.pullNumber,
+		}
+		if recorded := s.lastReviewed.get(key); gitrev.IsSHA40(recorded) && recorded != job.headSHA && recorded != job.baseSHA {
+			return recorded
+		}
+	}
+	if gitrev.IsSHA40(job.beforeSHA) && job.beforeSHA != job.headSHA && job.beforeSHA != job.baseSHA {
+		return job.beforeSHA
+	}
+	return ""
 }
 
 func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken string, job prGateJob, privateEnt *EntitlementResult) {
@@ -949,17 +987,32 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 		ToolVersion:    job.toolVersion,
 	}
 
+	lastReviewedSHA := s.resolveLastReviewedSHA(job)
+
 	var devMapSlices []ReviewDispatchDevMapSlice
 	if sliceRunner, ok := s.cfg.Runner.(ReviewSliceRunner); ok {
 		budget := s.cfg.ReviewSliceBudget
 		if budget <= 0 {
 			budget = DefaultReviewSliceBudget
 		}
+		sliceSince := job.baseSHA
+		if lastReviewedSHA != "" {
+			sliceSince = lastReviewedSHA
+		}
 		sliceArtifact, err := sliceRunner.RunReviewSlice(ctx, runReq, devmap.SlicePROptions{
-			Since:           job.baseSHA,
+			Since:           sliceSince,
 			ExpectedHeadSHA: job.headSHA,
 			Budget:          budget,
 		})
+		if err != nil && sliceSince != job.baseSHA {
+			// Force-push or unreachable last_reviewed_sha: fall back cleanly to full base..head slice.
+			lastReviewedSHA = ""
+			sliceArtifact, err = sliceRunner.RunReviewSlice(ctx, runReq, devmap.SlicePROptions{
+				Since:           job.baseSHA,
+				ExpectedHeadSHA: job.headSHA,
+				Budget:          budget,
+			})
+		}
 		if err != nil {
 			// Fail closed on slice build error: skip dispatch so zero LLM spend occurs.
 			skip("The change could not be mapped for the reviewers.", err)
@@ -1022,6 +1075,7 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 		PullNumber:             job.pullNumber,
 		BaseSHA:                job.baseSHA,
 		HeadSHA:                job.headSHA,
+		LastReviewedSHA:        lastReviewedSHA,
 		HeadRef:                job.headRef,
 		IsCrossRepository:      job.crossRepository,
 		Title:                  job.prTitle,
@@ -1674,10 +1728,12 @@ func buildPullRequestReviewRequest(headSHA, summary string, comments []PRReviewC
 			continue
 		}
 		out = append(out, PullRequestReviewComment{
-			Path: c.Path,
-			Line: c.Line,
-			Side: "RIGHT",
-			Body: body,
+			Path:        c.Path,
+			Line:        c.Line,
+			Side:        "RIGHT",
+			Severity:    c.Severity,
+			Body:        body,
+			Fingerprint: prgate.FindingFingerprint(c.Path, c.Category, c.Quote),
 		})
 	}
 	if len(out) == 0 {

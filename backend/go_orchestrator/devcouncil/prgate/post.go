@@ -78,9 +78,11 @@ type PostConfig struct {
 // ManviReviewArtifact is the bounded subset of `manvi review --json`
 // (`serve.PRReviewResult`) consumed when publishing inline pull request reviews.
 type ManviReviewArtifact struct {
-	ReviewedHeadSHA string `json:"reviewed_head_sha,omitempty"`
-	Summary         string `json:"summary,omitempty"`
-	Comments        []struct {
+	ReviewedHeadSHA    string   `json:"reviewed_head_sha,omitempty"`
+	IncrementalFromSHA string   `json:"incremental_from_sha,omitempty"`
+	FilesReviewed      []string `json:"files_reviewed,omitempty"`
+	Summary            string   `json:"summary,omitempty"`
+	Comments           []struct {
 		Path       string `json:"path"`
 		Line       int    `json:"line"`
 		Side       string `json:"side,omitempty"`
@@ -146,17 +148,22 @@ func renderManviFinding(f InlineFinding) (string, error) {
 // rendered and sanitized. It must still go through ScrubPullRequestReviewRequest
 // before posting.
 func ParseManviReviewArtifact(raw []byte, commitID string) (PullRequestReviewRequest, string, error) {
+	req, headSHA, _, err := parseManviReviewArtifactWithScope(raw, commitID)
+	return req, headSHA, err
+}
+
+func parseManviReviewArtifactWithScope(raw []byte, commitID string) (PullRequestReviewRequest, string, ThreadReconciliationScope, error) {
 	if !isJSONObject(raw) {
-		return PullRequestReviewRequest{}, "", errors.New("malformed pr-review.json")
+		return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, errors.New("malformed pr-review.json")
 	}
 	var art ManviReviewArtifact
 	if err := json.Unmarshal(raw, &art); err != nil {
-		return PullRequestReviewRequest{}, "", fmt.Errorf("malformed pr-review.json: %w", err)
+		return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, fmt.Errorf("malformed pr-review.json: %w", err)
 	}
 	// Rendering sanitizes, so known patterns have to go first.
 	summary, err := UncoverReviewMarkdown(art.Summary, redact.ScrubFallback)
 	if err != nil {
-		return PullRequestReviewRequest{}, "", fmt.Errorf("redact pr-review.json: %w", err)
+		return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, fmt.Errorf("redact pr-review.json: %w", err)
 	}
 	comments := make([]PullRequestReviewComment, 0, len(art.Comments))
 	for _, c := range art.Comments {
@@ -166,7 +173,7 @@ func ParseManviReviewArtifact(raw []byte, commitID string) (PullRequestReviewReq
 			Confidence: c.Confidence, Quote: c.Quote, Body: c.Body,
 		})
 		if err != nil {
-			return PullRequestReviewRequest{}, "", err
+			return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, err
 		}
 		comments = append(comments, PullRequestReviewComment{
 			Path:        c.Path,
@@ -181,9 +188,13 @@ func ParseManviReviewArtifact(raw []byte, commitID string) (PullRequestReviewReq
 	for _, f := range art.unplacedFindings() {
 		body, err := renderManviFinding(InlineFinding{Severity: string(f.Severity), Body: f.Summary})
 		if err != nil {
-			return PullRequestReviewRequest{}, "", err
+			return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, err
 		}
 		unplaced = append(unplaced, PullRequestReviewComment{Path: findingPath(f.Location), Body: body, Severity: string(f.Severity)})
+	}
+	scope := ThreadReconciliationScope{
+		FullPR:        strings.TrimSpace(art.IncrementalFromSHA) == "",
+		ReviewedFiles: slices.Clone(art.FilesReviewed),
 	}
 	return PullRequestReviewRequest{
 		CommitID: commitID,
@@ -191,7 +202,7 @@ func ParseManviReviewArtifact(raw []byte, commitID string) (PullRequestReviewReq
 		Event:    "COMMENT",
 		Comments: comments,
 		Unplaced: unplaced,
-	}, strings.TrimSpace(art.ReviewedHeadSHA), nil
+	}, strings.TrimSpace(art.ReviewedHeadSHA), scope, nil
 }
 
 var (
@@ -393,8 +404,11 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 	// enforce symlink/size/JSON/SHA/scrubbing checks fail-closed before any
 	// GitHub write API call.
 	var (
-		hasReview   bool
-		scrubbedReq PullRequestReviewRequest
+		hasReview            bool
+		hasReviewArtifact    bool
+		scrubbedReq          PullRequestReviewRequest
+		activeReviewComments []PullRequestReviewComment
+		reconcileScope       ThreadReconciliationScope
 	)
 	reviewPath := filepath.Join(cfg.ArtifactsDir, "pr-review.json")
 	if _, statErr := os.Lstat(reviewPath); statErr == nil {
@@ -405,13 +419,16 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 			}
 			return failClosed("devcouncil pr-gate: invalid review artifact")
 		}
-		reviewReq, reviewedHeadSHA, err := ParseManviReviewArtifact(reviewBytes, meta.HeadSHA)
+		reviewReq, reviewedHeadSHA, scope, err := parseManviReviewArtifactWithScope(reviewBytes, meta.HeadSHA)
 		if err != nil {
 			return failClosed("devcouncil pr-gate: malformed pr-review.json")
 		}
 		if reviewedHeadSHA != "" && reviewedHeadSHA != meta.HeadSHA {
 			return failClosed("devcouncil pr-gate: review artifact head_sha does not match metadata head_sha")
 		}
+		hasReviewArtifact = true
+		activeReviewComments = slices.Clone(reviewReq.Comments)
+		reconcileScope = scope
 		// Optional, so a PostClient that cannot list comments only loses the
 		// check for repeats.
 		lister, _ := client.(ReviewCommentLister)
@@ -433,6 +450,17 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 	if hasReview {
 		if _, err := client.CreatePullRequestReview(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, scrubbedReq); err != nil {
 			return failClosed("devcouncil pr-gate: post pull request review failed")
+		}
+	}
+
+	// Reconcile addressed bot review threads after deduplicated review posting
+	// (including clean pushes with zero remaining findings) before posting the
+	// final commit status.
+	if hasReviewArtifact {
+		threadLister, canList := client.(ReviewThreadLister)
+		threadResolver, canResolve := client.(ReviewThreadResolver)
+		if canList && canResolve {
+			_, _ = ResolveAddressedThreads(ctx, threadLister, threadResolver, cfg.Owner, cfg.Repo, meta.PRNumber, activeReviewComments, reconcileScope)
 		}
 	}
 

@@ -188,6 +188,150 @@ type ReviewCommentLister interface {
 	ListPullRequestReviewComments(ctx context.Context, owner, repo string, prNumber int) ([]ExistingReviewComment, error)
 }
 
+// ReviewThread is a GitHub pull request review thread with its root comment.
+type ReviewThread struct {
+	ID          string
+	IsResolved  bool
+	IsOutdated  bool
+	Path        string
+	BotAuthored bool
+	AuthorLogin string
+	RootBody    string
+}
+
+// ReviewThreadLister lists pull request review threads (typically via GraphQL).
+type ReviewThreadLister interface {
+	ListPullRequestReviewThreads(ctx context.Context, owner, repo string, prNumber int) ([]ReviewThread, error)
+}
+
+// ReviewThreadResolver resolves a pull request review thread by its GraphQL node ID.
+type ReviewThreadResolver interface {
+	ResolveReviewThread(ctx context.Context, threadID string) error
+}
+
+// ThreadReconciliationScope describes which files were evaluated by a review so
+// thread reconciliation never closes open findings in skipped files.
+type ThreadReconciliationScope struct {
+	// FullPR is true when the review evaluated the entire pull request diff.
+	FullPR bool
+	// ReviewedFiles lists repository-relative file paths evaluated during an
+	// incremental review. Ignored when FullPR is true.
+	ReviewedFiles []string
+}
+
+// BotLoginMatches reports whether a GraphQL comment author matches expectedBotLogin.
+// In GitHub GraphQL, Bot actors have __typename=="Bot" and login without "[bot]".
+// Human accounts (__typename=="User") never match.
+func BotLoginMatches(authorType, authorLogin, expectedBotLogin string) bool {
+	authorType = strings.TrimSpace(authorType)
+	authorLogin = strings.TrimSpace(authorLogin)
+	expectedBotLogin = strings.TrimSpace(expectedBotLogin)
+	if authorLogin == "" || expectedBotLogin == "" {
+		return false
+	}
+	if authorType != "" {
+		if !strings.EqualFold(authorType, "Bot") {
+			return false
+		}
+		gotSlug := strings.TrimSuffix(strings.ToLower(authorLogin), "[bot]")
+		wantSlug := strings.TrimSuffix(strings.ToLower(expectedBotLogin), "[bot]")
+		return gotSlug != "" && gotSlug == wantSlug
+	}
+	return strings.HasSuffix(strings.ToLower(expectedBotLogin), "[bot]") &&
+		strings.EqualFold(authorLogin, expectedBotLogin)
+}
+
+// PlanResolvedThreads selects the GraphQL node IDs of unresolved, bot-authored
+// threads carrying a valid `<!-- devcouncil:finding v1 ... -->` marker whose
+// fingerprints are absent from activeFingerprints and whose file path is within
+// scope (either FullPR or listed in scope.ReviewedFiles).
+func PlanResolvedThreads(threads []ReviewThread, activeFingerprints map[string]bool, scope ThreadReconciliationScope) []string {
+	var reviewedSet map[string]bool
+	if !scope.FullPR {
+		if len(scope.ReviewedFiles) == 0 {
+			return nil
+		}
+		reviewedSet = make(map[string]bool, len(scope.ReviewedFiles))
+		for _, p := range scope.ReviewedFiles {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				reviewedSet[trimmed] = true
+			}
+		}
+		if len(reviewedSet) == 0 {
+			return nil
+		}
+	}
+
+	seen := make(map[string]bool, len(threads))
+	var toResolve []string
+	for _, th := range threads {
+		id := strings.TrimSpace(th.ID)
+		if id == "" || seen[id] || th.IsResolved || !th.BotAuthored {
+			continue
+		}
+		markers := ParseFindingMarkers(th.RootBody)
+		if len(markers) == 0 {
+			continue
+		}
+		if !scope.FullPR && !reviewedSet[strings.TrimSpace(th.Path)] {
+			continue
+		}
+		stillActive := false
+		for _, fp := range markers {
+			if activeFingerprints[fp] {
+				stillActive = true
+				break
+			}
+		}
+		if stillActive {
+			continue
+		}
+		seen[id] = true
+		toResolve = append(toResolve, id)
+	}
+	return toResolve
+}
+
+// ResolveAddressedThreads lists review threads on a pull request, selects
+// addressed bot-authored fingerprinted threads within scope via
+// PlanResolvedThreads, and resolves each via resolver.
+func ResolveAddressedThreads(
+	ctx context.Context,
+	lister ReviewThreadLister,
+	resolver ReviewThreadResolver,
+	owner, repo string,
+	prNumber int,
+	activeComments []PullRequestReviewComment,
+	scope ThreadReconciliationScope,
+) (int, error) {
+	if lister == nil || resolver == nil || prNumber <= 0 {
+		return 0, nil
+	}
+	listCtx, cancel := context.WithTimeout(ctx, reviewCommentListTimeout)
+	threads, err := lister.ListPullRequestReviewThreads(listCtx, owner, repo, prNumber)
+	cancel()
+	if err != nil {
+		return 0, err
+	}
+	active := make(map[string]bool, len(activeComments))
+	for _, c := range activeComments {
+		if c.Fingerprint != "" {
+			active[c.Fingerprint] = true
+		}
+	}
+	toResolve := PlanResolvedThreads(threads, active, scope)
+	resolved := 0
+	var errs []error
+	for _, id := range toResolve {
+		if err := resolver.ResolveReviewThread(ctx, id); err != nil {
+			errs = append(errs, fmt.Errorf("resolve thread %s: %w", id, err))
+			continue
+		}
+		resolved++
+	}
+	return resolved, errors.Join(errs...)
+}
+
 // postedSeverityRE is the first line RenderInlineFinding gives a comment.
 var postedSeverityRE = lazyRegexp(`^\S+ \*\*([A-Za-z0-9 _,\-]+)\*\*$`)
 

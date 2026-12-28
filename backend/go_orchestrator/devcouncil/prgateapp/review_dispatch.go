@@ -59,6 +59,7 @@ type ReviewDispatchRequest struct {
 	PullNumber             int                         `json:"pull_number"`
 	BaseSHA                string                      `json:"base_sha"`
 	HeadSHA                string                      `json:"head_sha"`
+	LastReviewedSHA        string                      `json:"last_reviewed_sha,omitempty"`
 	HeadRef                string                      `json:"head_ref,omitempty"`
 	IsCrossRepository      bool                        `json:"is_cross_repository"`
 	Title                  string                      `json:"title,omitempty"`

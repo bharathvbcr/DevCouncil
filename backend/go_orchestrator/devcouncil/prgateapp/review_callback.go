@@ -48,6 +48,8 @@ type ReviewCallbackPayload struct {
 	PullNumber            int             `json:"pull_number"`
 	BaseSHA               string          `json:"base_sha"`
 	HeadSHA               string          `json:"head_sha"`
+	IncrementalFromSHA    string          `json:"incremental_from_sha,omitempty"`
+	FilesReviewed         []string        `json:"files_reviewed,omitempty"`
 	ReviewRecord          dc.ReviewRecord `json:"review_record"`
 	Summary               string          `json:"summary,omitempty"`
 	VerdictRecommendation string          `json:"verdict_recommendation,omitempty"`
@@ -209,6 +211,13 @@ func (s *Server) handleReviewCallback(w http.ResponseWriter, r *http.Request) {
 	if completed {
 		if payload.CheckRunID > 0 {
 			s.reviewed.SeenOrRecord(reviewCheckKey(payload))
+		}
+		if payload.PullNumber > 0 && gitrev.IsSHA40(payload.HeadSHA) {
+			s.lastReviewed.set(prKey{
+				installationID: payload.InstallationID,
+				repo:           strings.ToLower(payload.Owner + "/" + payload.Repo),
+				number:         payload.PullNumber,
+			}, payload.HeadSHA)
 		}
 		// Also after a restart or a timeout, both of which forgot it.
 		s.dispatched.SeenOrRecord(dispatchKey)
