@@ -1855,13 +1855,21 @@ mod tests {
             })
         }
         type Nest = fn(Box<GoType>) -> GoType;
-        let nest: [(&str, Nest); 6] = [
+        let nest: [(&str, Nest); 8] = [
             ("pointer", GoType::Ptr),
             ("slice", GoType::Slice),
             ("array", GoType::Array),
             ("channel", GoType::Chan),
             ("map key", |inner| GoType::Map(inner, int())),
             ("map value", |inner| GoType::Map(int(), inner)),
+            ("parameter", |inner| GoType::Func {
+                params: vec![*inner],
+                results: Vec::new(),
+            }),
+            ("result", |inner| GoType::Func {
+                params: Vec::new(),
+                results: vec![*inner],
+            }),
         ];
         let resolver = Resolver::new();
         let cx = Cx::decl("p/a.go", Vec::new());
@@ -1879,6 +1887,9 @@ mod tests {
                     }
                     Ty::Map(key, _) if label == "map key" => *key,
                     Ty::Map(_, value) => *value,
+                    Ty::Func(mut params, mut results) => {
+                        params.pop().or_else(|| results.pop()).expect("one type")
+                    }
                     end => {
                         assert_eq!((levels, end), (MAX_EVAL_DEPTH + 1, Ty::Unknown), "{label}");
                         break;
@@ -1887,5 +1898,26 @@ mod tests {
                 levels += 1;
             }
         }
+    }
+
+    /// A name is the type it declares, and an alias the type it stands for.
+    #[test]
+    fn a_named_type_is_known_directly_and_through_an_alias() {
+        let file = extract_file("p/a.go", "package p\n\ntype T struct{}\n\ntype A = T\n");
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(std::slice::from_ref(&file));
+        let pkg: PkgKey = ("p".to_string(), "p".to_string());
+        let cx = Cx::decl("p/a.go", Vec::new());
+        let declared = Ty::Named {
+            key: TypeKey {
+                pkg: pkg.clone(),
+                name: "T".to_string(),
+            },
+            args: Vec::new(),
+        };
+        for name in ["T", "A"] {
+            assert_eq!(resolver.go_named(&cx, &pkg, name), declared, "{name}");
+        }
+        assert_eq!(resolver.go_named(&cx, &pkg, "Missing"), Ty::Unknown);
     }
 }
