@@ -134,7 +134,9 @@ func ResolveComponent(name, root string, override Override) (string, error) {
 // outer of the two; one above the nearest `.git` is not consulted, and
 // neither is any outer `.git`. Stopping there is deliberate: a home directory
 // that is itself a repository (a dotfiles checkout) must not make every
-// repository under it reach up and swallow ~/.local/bin.
+// repository under it reach up and swallow ~/.local/bin. For the same reason
+// the `.devcouncil` of the user's home, where the program is installed, makes
+// no project of the folders under it. It does make one of the home itself.
 //
 // A marker that cannot be examined is an error, never an answer of "absent":
 // answering "absent" would shrink the boundary.
@@ -150,7 +152,9 @@ func repositoryTop(dir string) (string, error) {
 			info, err := os.Stat(filepath.Join(current, ".devcouncil"))
 			switch {
 			case err == nil && info.IsDir():
-				devcouncil = current
+				if current == dir || !isHome(current) {
+					devcouncil = current
+				}
 			case err != nil && !errors.Is(err, fs.ErrNotExist):
 				return "", fmt.Errorf("finding the repository around %s: %w", dir, err)
 			}
@@ -165,6 +169,21 @@ func repositoryTop(dir string) (string, error) {
 		return devcouncil, nil
 	}
 	return dir, nil
+}
+
+// isHome reports whether dir is the user's home directory. One that cannot be
+// told is not, which leaves the boundary where it was.
+func isHome(dir string) bool {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	own, err := os.Stat(home)
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(dir)
+	return err == nil && os.SameFile(own, info)
 }
 
 // maxLinkHops bounds the symlink chain a search follows, matching the

@@ -637,9 +637,15 @@ pub fn read_live(db_path: &Path) -> std::io::Result<Ledger<Map<String, Value>>> 
 /// Load a log in the session directory by file name (`live.jsonl`, or a
 /// rotated `<stamp>.jsonl` a report has claimed). A missing file is empty.
 pub fn read_log(db_path: &Path, file_name: &str) -> std::io::Result<Ledger<Map<String, Value>>> {
-    use devmap_extract::safe_fs::{Access, Creation};
+    use devmap_extract::safe_fs::{through_a_racing_rename, Access, Creation};
     let path = sessions_dir(db_path).join(file_name);
-    let mut file = match SafeFile::open(&path, Access::Read, Creation::Never) {
+    // A report reads the log it has just claimed. On Windows a racer whose own
+    // rename of that file is still being refused holds it for an instant, under
+    // whatever name it now has, and the open is refused (os error 32). The log
+    // is already rotated by then, so failing here loses its report for good.
+    let mut file = match through_a_racing_rename(|| {
+        SafeFile::open(&path, Access::Read, Creation::Never)
+    }) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Ledger::default()),
         Err(error) => return Err(error),

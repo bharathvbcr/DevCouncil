@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -246,5 +247,21 @@ func TestUnplannedUnreadableBinaryFileDegradesVerdict(t *testing.T) {
 	joined := strings.Join(reasons, " | ")
 	if !strings.Contains(joined, "secret scan did not read 1 binary file(s)") || !strings.Contains(joined, "tests/test_missing.py") {
 		t.Fatalf("degraded reasons did not report skipped binary scan for tests/test_missing.py: %q", joined)
+	}
+}
+
+// A refused sandbox names every one that would have been accepted, so the
+// refusal does not read as "there is only the host".
+func TestARefusedSandboxNamesTheOnesThatExist(t *testing.T) {
+	for _, requested := range []string{"docker", "nix", "LOCAL"} {
+		got, err := verify.ParseSandbox(requested)
+		if err == nil {
+			t.Fatalf("ParseSandbox(%q) = %q, want a refusal", requested, got)
+		}
+		for _, name := range []string{verify.SandboxLocal, verify.SandboxReadOnly} {
+			if !strings.Contains(err.Error(), strconv.Quote(name)) {
+				t.Errorf("ParseSandbox(%q): %q does not name %q", requested, err, name)
+			}
+		}
 	}
 }

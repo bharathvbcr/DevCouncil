@@ -7,9 +7,12 @@
 //! avoids cold SQLite extraction deserialization, full resolver index rebuilds,
 //! and full-workspace graph analysis when only a small set of files changed.
 //!
-//! Memory usage is strictly bounded by [`WarmStateConfig::memory_cap_bytes`]
-//! (default 2 GiB, configurable via `DEVMAP_WARM_STATE_MAX_MB` or builder API)
-//! and entries are evicted automatically after [`WarmStateConfig::idle_timeout`]
+//! What is kept is bounded by [`WarmStateConfig::memory_cap_bytes`] (default
+//! 6 GiB, configurable via `DEVMAP_WARM_STATE_MAX_MB` or builder API), compared
+//! with the state's measured heap size. A workspace over the limit is not kept,
+//! and its next build reads the store. The limit is on what is kept between
+//! builds: a build needs memory of its own on top. Entries are evicted
+//! automatically after [`WarmStateConfig::idle_timeout`]
 //! (default 300 s, configurable via `DEVMAP_WARM_STATE_IDLE_SECS` or builder API).
 
 use std::collections::{BTreeMap, HashMap};
@@ -24,15 +27,21 @@ use devmap_resolve::resolver::{ResolutionBudgetUsage, ReusedFileResolution};
 use devmap_resolve::{ResolutionResult, Resolver};
 use devmap_store::architecture::StoredArchitecture;
 
-/// Default hard cap on warm workspace state memory (2 GiB).
-pub const DEFAULT_WARM_STATE_MEMORY_CAP_BYTES: usize = 2 * 1024 * 1024 * 1024;
+use crate::heap_size::{block, grown_block, heap_bytes};
+
+/// Default hard cap on warm workspace state memory (6 GiB).
+///
+/// Room for a repository of about 6,000 files, whose state measured 5.0 GiB. A
+/// build that starts from a kept state and one that reads the store each win on
+/// some edits; the kept state wins where no line moves.
+pub const DEFAULT_WARM_STATE_MEMORY_CAP_BYTES: usize = 6 * 1024 * 1024 * 1024;
 /// Default idle eviction timeout for retained warm workspace state (5 minutes).
 pub const DEFAULT_WARM_STATE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Configuration for [`WarmWorkspaceCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WarmStateConfig {
-    /// Hard upper bound on estimated retained heap bytes across all cached
+    /// Hard upper bound on the measured heap bytes retained across all cached
     /// workspaces. Setting this to `0` disables caching.
     pub memory_cap_bytes: usize,
     /// Evict cached workspace state after this much time without access.
@@ -104,63 +113,80 @@ pub struct WarmWorkspaceEntry {
     pub precomputed_intel: PrecomputedGraphIntel,
     /// Live symbol size records for incremental graph intel updates.
     pub symbol_sizes: Vec<SymbolSizeRecord>,
-    /// Conservative estimate of heap memory held by this entry.
+    /// Heap memory held by this entry, set by [`WarmWorkspaceCache::retain`].
     pub estimated_bytes: usize,
     /// Last time this entry was read or stored.
     pub last_accessed: Instant,
 }
 
 impl WarmWorkspaceEntry {
-    /// Estimate the heap memory footprint of this entry in bytes.
-    pub fn estimate_bytes(
-        extractions: &[Extraction],
-        resolution: &ResolutionResult,
-        reused_files: &BTreeMap<String, ReusedFileResolution>,
-        analysis: &AnalysisSummary,
-        symbol_sizes: &[SymbolSizeRecord],
-    ) -> usize {
-        let mut bytes: usize = std::mem::size_of::<Self>();
-
-        // Extractions + resolver index (~2x extraction footprint).
-        let mut ext_bytes = extractions
-            .len()
-            .saturating_mul(std::mem::size_of::<Extraction>());
-        for ext in extractions {
-            ext_bytes = ext_bytes
-                .saturating_add(ext.file_path.len())
-                .saturating_add(ext.symbols.len().saturating_mul(224))
-                .saturating_add(ext.imports.len().saturating_mul(160))
-                .saturating_add(ext.exports.len().saturating_mul(128))
-                .saturating_add(ext.calls.len().saturating_mul(160))
-                .saturating_add(ext.references.len().saturating_mul(96))
-                .saturating_add(ext.routes.len().saturating_mul(160));
-        }
-        bytes = bytes.saturating_add(ext_bytes.saturating_mul(2));
-
-        // Resolution edges + unresolved references.
-        bytes = bytes
-            .saturating_add(resolution.edges.len().saturating_mul(256))
-            .saturating_add(resolution.unresolved.len().saturating_mul(192))
-            .saturating_add(resolution.receiver_types.len().saturating_mul(96))
-            .saturating_add(resolution.reexport_chains.len().saturating_mul(128));
-
-        // Reused per-file resolution blobs.
-        let reused_edges: usize = reused_files
-            .values()
-            .map(|r| r.edges.len().saturating_add(r.unresolved.len()))
-            .sum();
-        bytes = bytes
-            .saturating_add(reused_files.len().saturating_mul(128))
-            .saturating_add(reused_edges.saturating_mul(224));
-
-        // Analysis + symbol sizes map.
-        bytes = bytes
-            .saturating_add(analysis.dead_symbols.len().saturating_mul(192))
-            .saturating_add(analysis.communities.len().saturating_mul(256))
-            .saturating_add(symbol_sizes.len().saturating_mul(96));
-
-        bytes
+    /// Heap bytes this entry holds.
+    ///
+    /// Every part is walked whole ([`crate::heap_size`]); no field is assumed
+    /// to be small. The pattern names each one, so a field added to the entry
+    /// does not compile until it is counted here or written off.
+    fn measure(&self) -> usize {
+        let Self {
+            key: _,
+            extractions,
+            // A few names per manifest, against rows per call and symbol.
+            project_manifests: _,
+            go_dirs_incomplete,
+            resolver,
+            resolution,
+            reused_files,
+            reuse_usage: _,
+            analysis,
+            architecture,
+            precomputed_intel,
+            symbol_sizes,
+            estimated_bytes: _,
+            last_accessed: _,
+        } = self;
+        let PrecomputedGraphIntel {
+            god_nodes,
+            circular_imports,
+            file_coupling,
+        } = precomputed_intel;
+        [
+            std::mem::size_of::<Self>(),
+            heap_bytes(extractions),
+            heap_bytes(go_dirs_incomplete),
+            heap_bytes(resolver),
+            heap_bytes(resolution),
+            heap_bytes(reused_files),
+            heap_bytes(analysis),
+            heap_bytes(architecture),
+            heap_bytes(god_nodes),
+            heap_bytes(circular_imports),
+            heap_bytes(file_coupling),
+            symbol_sizes_bytes(symbol_sizes),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
     }
+}
+
+/// [`SymbolSizeRecord`] is not `Serialize`; its text is counted by name.
+fn symbol_sizes_bytes(sizes: &[SymbolSizeRecord]) -> usize {
+    sizes.iter().fold(
+        grown_block(std::mem::size_of_val(sizes)),
+        |total, record| {
+            let SymbolSizeRecord {
+                file_path,
+                symbol_name,
+                qualified_name,
+                kind: _,
+                span_start: _,
+                span_end: _,
+                is_exported: _,
+                body_nodes: _,
+            } = record;
+            [file_path, symbol_name, qualified_name]
+                .into_iter()
+                .fold(total, |total, text| total.saturating_add(block(text.len())))
+        },
+    )
 }
 
 /// Build [`SymbolSizeRecord`]s from extractions for [`devmap_analyze::compute_precomputed_intel`].
@@ -332,8 +358,17 @@ impl WarmWorkspaceCache {
         }
     }
 
-    /// Store an updated warm workspace entry, enforcing the configured memory
-    /// cap by evicting least-recently-used entries (or refusing to retain an
+    /// Measure the state of a generation just committed and [`Self::put`] it.
+    /// With caching disabled nothing is measured.
+    pub fn retain(&self, mut entry: WarmWorkspaceEntry) -> bool {
+        if self.config.memory_cap_bytes != 0 {
+            entry.estimated_bytes = entry.measure();
+        }
+        self.put(entry)
+    }
+
+    /// Store a warm workspace entry under the size it carries, enforcing the
+    /// configured memory cap by evicting least-recently-used entries (or refusing to retain an
     /// entry that individually exceeds the cap).
     ///
     /// Returns `true` if the entry was retained, or `false` if it exceeded
@@ -490,6 +525,19 @@ mod tests {
             estimated_bytes,
             last_accessed: Instant::now(),
         }
+    }
+
+    /// The largest state measured when the default was chosen: a repository of
+    /// 6,105 files, after a few updates. The default has to keep it.
+    #[test]
+    fn the_default_limit_keeps_the_largest_state_measured() {
+        let measured = 5_152 * 1024 * 1024;
+        let cache = WarmWorkspaceCache::new(WarmStateConfig {
+            memory_cap_bytes: DEFAULT_WARM_STATE_MEMORY_CAP_BYTES,
+            idle_timeout: Duration::ZERO,
+        });
+        assert!(cache.put(dummy_entry("/large", 1, measured)));
+        assert_eq!(cache.stats().entries, 1);
     }
 
     /// Every edit here changes what the index holds for the file; the last one

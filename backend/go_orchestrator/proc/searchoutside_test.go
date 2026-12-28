@@ -52,7 +52,7 @@ func repositories(t *testing.T, base string) {
 	}
 	linkedCheckout(t, at("repo"), at("linked"), at("linked/.git"), "")
 	linkedCheckout(t, at("repo"), at("relative"), "../../../../relative/.git", "gitdir: ../repo/.git/worktrees/relative")
-	linkedCheckout(t, at("repo"), at("unrecorded"), "", "")
+	linkedCheckout(t, at("repo"), at("unrecorded"), at("moved/.git"), "")
 	linkedCheckout(t, at("repo"), at("disguised"), at("disguised/.git"), "gitdir: "+at("foreign/.git"))
 	mainCheckout(t, at("linked/sub/other"))
 	writeText(t, at("unreadable/.git"), "nothing git writes\n")
@@ -141,6 +141,7 @@ func TestSearchOutsideKnowsTheWorktreesOfABareRepository(t *testing.T) {
 		writeText(t, filepath.Join(at(name), ".git"), "gitdir: "+record+"\n")
 	}
 	writeText(t, at("bare.git/worktrees/recorded/gitdir"), at("recorded/.git")+"\n")
+	writeText(t, at("bare.git/worktrees/unrecorded/gitdir"), at("moved/.git")+"\n")
 	for _, dir := range []string{"bare.git/bin", "recorded/bin", "unrecorded/bin", "usr/bin"} {
 		writeExecutable(t, filepath.Join(at(dir), toolFile))
 	}
@@ -244,15 +245,293 @@ func TestSearchOutsideNeedsARoot(t *testing.T) {
 	}
 }
 
-func TestSearchOutsideWithoutAnAnswerAboutTheRootTrustsNoCheckout(t *testing.T) {
+// The root's own .git names no repository, so its worktrees are not known, and one
+// that lost its .git looks like the second folder here. Until now that one counted.
+func TestSearchOutsideWithoutAnAnswerAboutTheRootTrustsNoFolderOfTheUser(t *testing.T) {
 	base := t.TempDir()
 	repositories(t, base)
-	foreign, outside := filepath.Join(base, "foreign", "bin"), filepath.Join(base, "usr", "bin")
+	foreign, ordinary := filepath.Join(base, "foreign", "bin"), filepath.Join(base, "usr", "bin")
 	writeExecutable(t, filepath.Join(foreign, toolFile))
-	writeExecutable(t, filepath.Join(outside, toolFile))
-	searchPath(t, foreign, outside)
+	writeExecutable(t, filepath.Join(ordinary, toolFile))
+	searchPath(t, foreign, ordinary)
 	got, err := search(t, filepath.Join(base, "unreadable"))
-	wantFound(t, got, err, outside, outside)
+	wantUnread(t, got.Path, err, filepath.Join(base, "unreadable", ".git"))
+}
+
+func wantUnread(t *testing.T, got string, err error, record string) {
+	t.Helper()
+	var unread *WorktreesUnreadError
+	if !errors.As(err, &unread) || !errors.Is(err, ErrRepositoryLocal) || errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("found %q (%v), want a WorktreesUnreadError", got, err)
+	}
+	want, err := filepath.EvalSymlinks(filepath.Dir(record))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want = filepath.Join(want, filepath.Base(record)); unread.Record != want {
+		t.Errorf("the error is about %s, want one about %s", unread.Record, want)
+	}
+	// A plain repair skips a record that names no worktree, no repair brings back
+	// a commondir, and prune deletes the record.
+	mend := "`git worktree repair <path of that worktree>`, run by you in a terminal in the main checkout"
+	if filepath.Base(record) == "commondir" {
+		mend = "a file with the one line `../..`"
+	}
+	for _, advice := range []string{mend, "only if that worktree is really gone"} {
+		if !strings.Contains(unread.Error(), advice) {
+			t.Errorf("the error is %q, want one that says %q", unread, advice)
+		}
+	}
+}
+
+// A worktree whose record lost its commondir does not know its repository, so the
+// main checkout and the other worktrees are not known either.
+func TestSearchOutsideFromAWorktreeThatLostItsRepository(t *testing.T) {
+	for name, damage := range map[string]func(t *testing.T, lane, record string){
+		"commondir": func(*testing.T, string, string) {},
+		"commondir and gitdir": func(t *testing.T, _, record string) {
+			change(t, os.Remove(filepath.Join(record, "gitdir")))
+		},
+		"commondir, and .git is a link": func(t *testing.T, lane, record string) {
+			change(t, os.Remove(filepath.Join(lane, ".git")))
+			change(t, os.Symlink(record, filepath.Join(lane, ".git")))
+		},
+		"commondir and gitdir, and .git is a link": func(t *testing.T, lane, record string) {
+			change(t, os.Remove(filepath.Join(record, "gitdir")))
+			change(t, os.Remove(filepath.Join(lane, ".git")))
+			change(t, os.Symlink(record, filepath.Join(lane, ".git")))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo, lane, record := laneWithProgram(t, toolFile)
+			sibling := filepath.Join(filepath.Dir(repo), "sibling")
+			linkedCheckout(t, repo, sibling, filepath.Join(sibling, ".git"), "")
+			change(t, os.Remove(filepath.Join(sibling, ".git")))
+			for _, checkout := range []string{repo, sibling} {
+				writeExecutable(t, filepath.Join(checkout, "bin", toolFile))
+			}
+			change(t, os.Remove(filepath.Join(record, "commondir")))
+			damage(t, lane, record)
+			for _, checkout := range []string{repo, sibling} {
+				searchPath(t, filepath.Join(checkout, "bin"))
+				got, err := search(t, lane)
+				wantUnread(t, got.Path, err, filepath.Join(record, "commondir"))
+			}
+		})
+	}
+}
+
+// What the error advises is tried with git: it has to mend the record, and what
+// it says does not help must not.
+func TestTheAdviceForADamagedRecordMendsIt(t *testing.T) {
+	base := t.TempDir()
+	repo, lane, outside := filepath.Join(base, "repo"), filepath.Join(base, "lane"), filepath.Join(base, "outside")
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	change(t, os.Mkdir(repo, 0o755))
+	git("init", "-q")
+	git("commit", "-q", "--allow-empty", "-m", "first")
+	git("worktree", "add", "-q", "--detach", lane)
+	record := filepath.Join(repo, ".git", "worktrees", "lane")
+	writeExecutable(t, filepath.Join(outside, toolFile))
+
+	gitdir, commondir := filepath.Join(record, "gitdir"), filepath.Join(record, "commondir")
+	asks := func(root, unread string) {
+		t.Helper()
+		t.Setenv("PATH", outside)
+		got, err := search(t, root)
+		if unread != "" {
+			wantUnread(t, got.Path, err, unread)
+			return
+		}
+		wantFound(t, got, err, outside, outside)
+	}
+	path := os.Getenv("PATH")
+	repair := func(args ...string) {
+		t.Helper()
+		t.Setenv("PATH", path)
+		git(append([]string{"worktree", "repair"}, args...)...)
+	}
+	asks(repo, "")
+	change(t, os.WriteFile(gitdir, nil, 0o644))
+	asks(repo, gitdir)
+	repair()
+	asks(repo, gitdir)
+	repair(lane)
+	asks(repo, "")
+
+	asks(lane, "")
+	change(t, os.Remove(commondir))
+	asks(lane, commondir)
+	repair(lane)
+	asks(lane, commondir)
+	change(t, os.WriteFile(commondir, []byte("../..\n"), 0o644))
+	asks(lane, "")
+}
+
+// laneWithProgram is a repository with a worktree that has a program in bin.
+func laneWithProgram(t *testing.T, program string) (repo, lane, record string) {
+	t.Helper()
+	base := t.TempDir()
+	repo, lane = filepath.Join(base, "repo"), filepath.Join(base, "lane")
+	mainCheckout(t, repo)
+	linkedCheckout(t, repo, lane, filepath.Join(lane, ".git"), "")
+	writeExecutable(t, filepath.Join(lane, "bin", program))
+	return repo, lane, filepath.Join(repo, ".git", "worktrees", "lane")
+}
+
+func change(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Each of these alone, and all that can come together: the program of a worktree
+// is never taken, and the system's always is.
+func TestSearchOutsideTakesTheSystemsProgramWhenARecordCannotBeRead(t *testing.T) {
+	const program, system = "env", "/usr/bin"
+	if _, err := os.Stat(filepath.Join(system, program)); err != nil || !outOfReach(system) {
+		t.Skipf("no %s in %s that this user cannot change (%v)", program, system, err)
+	}
+	damages := map[string]func(t *testing.T, record string){
+		"whole": func(*testing.T, string) {},
+		"empty": func(t *testing.T, record string) {
+			change(t, os.WriteFile(filepath.Join(record, "gitdir"), nil, 0o644))
+		},
+		"missing": func(t *testing.T, record string) { change(t, os.Remove(filepath.Join(record, "gitdir"))) },
+		"not a file": func(t *testing.T, record string) {
+			change(t, os.Remove(filepath.Join(record, "gitdir")))
+			change(t, os.Mkdir(filepath.Join(record, "gitdir"), 0o755))
+		},
+		"list unreadable": func(t *testing.T, record string) {
+			change(t, os.RemoveAll(filepath.Dir(record)))
+			writeText(t, filepath.Dir(record), "")
+		},
+	}
+	for name, damage := range damages {
+		for _, lost := range []bool{false, true} {
+			for _, first := range []bool{true, false} {
+				repo, lane, record := laneWithProgram(t, program)
+				damage(t, record)
+				if lost {
+					change(t, os.Remove(filepath.Join(lane, ".git")))
+				}
+				dirs := []string{filepath.Join(lane, "bin"), system}
+				if !first {
+					dirs[0], dirs[1] = dirs[1], dirs[0]
+				}
+				got, err := SearchOutside(t.Context(), program, strings.Join(dirs, string(os.PathListSeparator)), repo)
+				if err != nil || got.Path != filepath.Join(system, program) || got.SearchPath != system {
+					t.Errorf("record %s, .git lost %t, worktree first %t: found %q with the path %q (%v)", name, lost, first, got.Path, got.SearchPath, err)
+				}
+			}
+		}
+	}
+}
+
+func TestSearchOutsideNamesTheRecordItCannotRead(t *testing.T) {
+	repo, lane, record := laneWithProgram(t, toolFile)
+	gitdir := filepath.Join(record, "gitdir")
+	change(t, os.WriteFile(gitdir, nil, 0o644))
+	change(t, os.Remove(filepath.Join(lane, ".git")))
+	searchPath(t, filepath.Join(lane, "bin"))
+	got, err := search(t, repo)
+	wantUnread(t, got.Path, err, gitdir)
+	found, err := LookPathOutside(searchedTool, repo)
+	wantUnread(t, found, err, gitdir)
+	found, err = ResolveComponent(searchedTool, repo, Override{})
+	wantUnread(t, found, err, gitdir)
+
+	explicit := filepath.Join(lane, "bin", toolFile)
+	if found, err = ResolveComponent(searchedTool, repo, Override{Path: explicit, Source: "--tool"}); err != nil || found != explicit {
+		t.Errorf("an explicit path: %q (%v)", found, err)
+	}
+}
+
+// A link in a folder of the user's is the user's choice, wherever it leads.
+func TestSearchOutsideTakesNoLinkOfTheUsersWhenARecordCannotBeRead(t *testing.T) {
+	const system = "/usr/bin/env"
+	if _, err := os.Stat(system); err != nil {
+		t.Skip(err)
+	}
+	repo, _, record := laneWithProgram(t, toolFile)
+	gitdir := filepath.Join(record, "gitdir")
+	links := filepath.Join(filepath.Dir(repo), "links")
+	change(t, os.Mkdir(links, 0o755))
+	change(t, os.Symlink(system, filepath.Join(links, "env")))
+	change(t, os.Symlink(filepath.Dir(system), filepath.Join(links, "bin")))
+	for _, dir := range []string{links, filepath.Join(links, "bin")} {
+		if got, err := SearchOutside(t.Context(), "env", dir, repo); err != nil {
+			t.Fatalf("with every record whole: %q (%v)", got.Path, err)
+		}
+	}
+	change(t, os.WriteFile(gitdir, nil, 0o644))
+	for _, dir := range []string{links, filepath.Join(links, "bin")} {
+		got, err := SearchOutside(t.Context(), "env", dir, repo)
+		wantUnread(t, got.Path, err, gitdir)
+	}
+}
+
+// What is no damage leaves the folders of the user in: a worktree that is gone, a
+// file among the records, and a record git was still writing or taking away.
+func TestSearchOutsideReadsARecordAgainBeforeItCountsAsUnreadable(t *testing.T) {
+	wait := waitForRecords
+	t.Cleanup(func() { waitForRecords = wait })
+	for name, test := range map[string]struct {
+		before, meanwhile func(t *testing.T, lane, record string)
+		waits             int
+	}{
+		"gone": {before: func(t *testing.T, lane, _ string) { change(t, os.RemoveAll(lane)) }},
+		"stray": {before: func(t *testing.T, _, record string) {
+			writeText(t, filepath.Join(filepath.Dir(record), ".DS_Store"), "")
+		}},
+		"added": {
+			before: func(t *testing.T, _, record string) { change(t, os.Remove(filepath.Join(record, "gitdir"))) },
+			meanwhile: func(t *testing.T, lane, record string) {
+				writeText(t, filepath.Join(record, "gitdir"), filepath.Join(lane, ".git")+"\n")
+			},
+			waits: 1,
+		},
+		"taken away": {
+			before:    func(t *testing.T, _, record string) { change(t, os.Remove(filepath.Join(record, "gitdir"))) },
+			meanwhile: func(t *testing.T, _, record string) { change(t, os.RemoveAll(record)) },
+			waits:     1,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo, lane, record := laneWithProgram(t, toolFile)
+			outside := filepath.Join(filepath.Dir(repo), "outside")
+			writeExecutable(t, filepath.Join(outside, toolFile))
+			test.before(t, lane, record)
+			waits := 0
+			waitForRecords = func(context.Context) error {
+				waits++
+				test.meanwhile(t, lane, record)
+				return nil
+			}
+			searchPath(t, filepath.Join(lane, "bin"), outside)
+			got, err := search(t, repo)
+			wantFound(t, got, err, outside, outside)
+			if waits != test.waits {
+				t.Errorf("waited %d times, want %d", waits, test.waits)
+			}
+		})
+	}
+	waitForRecords = wait
+	repo, _, record := laneWithProgram(t, toolFile)
+	change(t, os.Remove(filepath.Join(record, "gitdir")))
+	ctx, cancel := context.WithTimeout(t.Context(), 1)
+	defer cancel()
+	if _, err := SearchOutside(ctx, searchedTool, os.Getenv("PATH"), repo); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a search that is stopped while it waits: %v", err)
+	}
 }
 
 func TestSearchOutsideJudgesEveryLink(t *testing.T) {

@@ -26,10 +26,14 @@ and off modes, and agents not routed through the gate.
 | A revision beginning with `-` (`--ext-diff`, `--output=<file>`) | re-enabled `diff.external`, truncated files, answered clean | refused at the MCP boundary and in dc-regress; only object ids reach `diff`/`log`/`show`/`blame` | `devmap-serve` `check_since`, `dc_regress::history::commit_oid` |
 | Bare-name programs (`rm`, `ps`, language servers, `dcrelease`'s and the golden replay's `git`) | first match on `PATH`, including repository directories | absolute path, or resolved outside the repository | `hook.rs`, `installation.rs`, `lsp.rs`, `cmd/dcrelease`, `cmd/devcouncil-golden-replay` |
 | Resolution boundary | the root a command was handed (`repo/backend`) | the repository's top, found without running git | `proc.repositoryTop`, `dc_proc::repository_top` |
+| A `.devcouncil` in the user's home folder | every folder under the home with no `.git` or `.devcouncil` of its own took the home as its project | the home is a project for itself only | `proc.repositoryTop`, `dc_proc::repository_top` |
 
-Every change narrows what repository content or a caller's argument can make
-DevCouncil run. None widens access, touches authentication, authorization,
-secrets or quotas, or changes what a gate allows an agent to write.
+Every change but the home-folder rule narrows what repository content or a
+caller's argument can make DevCouncil run. That rule widens it: for a folder
+under the home that is not a git repository, programs installed elsewhere under
+the home, such as in `~/.local/bin`, are no longer refused as repository-local.
+None touches authentication, authorization, secrets or quotas, or changes what a
+gate allows an agent to write.
 
 ## Behaviour that changes for users
 

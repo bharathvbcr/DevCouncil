@@ -700,6 +700,44 @@ func TestResolveComponentBoundaryStopsAtTheNearestGit(t *testing.T) {
 	}
 }
 
+// Installing the program leaves a .devcouncil in the home directory. That is no
+// project around the folders below it, so ~/.local/bin is outside of them. It is
+// inside of the home itself, and of a project between the two.
+func TestAHomeWithAnInstallationIsNoProjectAroundItsFolders(t *testing.T) {
+	home, installed := homeWithDotfilesRepository(t)
+	if err := os.Remove(filepath.Join(home, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	project := filepath.Join(home, "Code", "project")
+	sub := filepath.Join(project, "backend")
+	for _, dir := range []string{filepath.Join(home, ".devcouncil"), sub} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := filepath.EvalSymlinks(installed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{project, sub} {
+		if got, err := ResolveComponent("tool-under-test", root, Override{}); err != nil || got != want {
+			t.Errorf("root %s: resolved %q (err %v), want %q", root, got, err, want)
+		}
+	}
+	if got, err := ResolveComponent("tool-under-test", home, Override{}); !errors.Is(err, ErrRepositoryLocal) {
+		t.Errorf("the home is its own project: resolved %q (err %v)", got, err)
+	}
+
+	if err := os.Mkdir(filepath.Join(project, ".devcouncil"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeExecutable(t, filepath.Join(project, "bin", toolFile))
+	t.Setenv("PATH", filepath.Join(project, "bin"))
+	if got, err := LookPathOutside("tool-under-test", sub); !errors.Is(err, ErrRepositoryLocal) {
+		t.Errorf("a project's own program from a folder in it: resolved %q (err %v)", got, err)
+	}
+}
+
 // An installation outside the repository still resolves when the root is a
 // subdirectory of it.
 func TestLookPathOutsideAcceptsInstallationOutsideFromASubdirectory(t *testing.T) {

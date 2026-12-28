@@ -17,7 +17,7 @@ Example:
     python3 benchmarks/package_pr_corpus.py bundle \\
         --source-repo /path/to/oss-repo \\
         --base <base_sha> --head <head_sha> \\
-        --out benchmarks/pr_review_corpus/v2/bundles/rust-historical-01.bundle
+        --out benchmarks/pr_review_corpus/v2/bundles/rust-historical-01.gitbundle
 """
 from __future__ import annotations
 
@@ -263,7 +263,7 @@ def build_manifest_from_spec(spec_path: Path, out_dir: Path, max_bundle_bytes: i
                 f"{cid}: synthetic 2-commit build_manifest_from_spec cannot claim is_public_oss=true; "
                 "use package_from_source_repo against a real pinned OSS repository"
             )
-        bundle_rel = f"bundles/{cid}.bundle"
+        bundle_rel = f"bundles/{cid}.gitbundle"
         bundle_abs = out_dir / bundle_rel
         base_sha, head_sha = _create_two_commit_bundle(
             base_files=case_spec["base_files"],
@@ -324,7 +324,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     b.add_argument("--source-repo", required=True, help="Local path or public OSS git URL")
     b.add_argument("--base", required=True, help="Base commit SHA or ref")
     b.add_argument("--head", required=True, help="Head commit SHA or ref")
-    b.add_argument("--out", type=Path, required=True, help="Output .bundle path")
+    b.add_argument("--out", type=Path, required=True, help="Output .gitbundle path")
     b.add_argument("--max-bundle-bytes", type=int, default=DEFAULT_MAX_BUNDLE_BYTES)
     b.add_argument("--snapshot", action="store_true", help="Force minimal 2-commit snapshot bundle")
     b.add_argument(

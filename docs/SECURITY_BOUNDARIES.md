@@ -32,9 +32,21 @@ inside the root a command was handed: run from `repo/backend`, a planted
 git — the nearest directory above the root holding a `.git` (directory or
 file), else the nearest holding a `.devcouncil` directory, else the root — and
 the walk stops at the nearest `.git`, so a home directory that is itself a
-repository does not swallow `~/.local/bin` for the checkouts beneath it. The host's git runners (`get_diff`, repository
-probing and verification's diff) resolve `git` through `proc.LookPathOutside`
-too.
+repository does not swallow `~/.local/bin` for the checkouts beneath it. For
+the same reason the `.devcouncil` an installation leaves in the user's home
+makes no project of the directories under it, only of the home itself; the Rust
+tools' `dc_proc::repository_top` is the same rule. The other checkouts of the
+repository, which its worktree records name, are inside as well. When a record
+cannot be read, even a moment later, the host takes only a program that the user
+can change neither itself nor through a directory or link on the way to it, or
+one named explicitly; the refusal names the record and how to mend it. On Windows
+the host does not ask who can change a program, and an account that can change
+every file, root's, has none it cannot: there one such record stops every search
+by name, git's included, until it is mended. The policy gate can refuse the
+repair to an agent for the same record, so the user runs it. The host's git
+runners (`get_diff`, repository probing and verification's diff) resolve `git`
+through `proc.SearchOutside`, which has the same boundary and goes on past what
+it refuses.
 
 Containment is decided by identity, not spelling: directories are compared by
 file identity, because a filesystem that folds case or Unicode normalization
@@ -43,10 +55,10 @@ program is checked, not only where the chain ends: a link the repository
 carries, such as `bin/git -> /usr/bin/true`, chooses the program even though
 the bytes live outside, and a `true` standing in for git reads as "nothing
 changed". A root that does not exist contains nothing, so the command run
-against it reports the missing root itself. The Rust kernels apply the same
-rule to every `git` they run, in `dc_proc::resolve_outside`, which also refuses
-a relative or empty PATH entry (Go's `os/exec` already does; Rust's standard
-library does not). What it returns is a `dc_proc::Resolved`: the file the link
+against it reports the missing root itself. For every `git` they run, the Rust
+kernels refuse what lies inside the repository's top, in
+`dc_proc::resolve_outside`, which also refuses a relative or empty PATH entry
+(Go's `os/exec` already does; Rust's standard library does not). What it returns is a `dc_proc::Resolved`: the file the link
 chain reached, which is the file the boundary check examined and the only
 file that runs, together with the name the program was asked for. The name is
 kept because a program can decide what it is from its `argv[0]` — rustup's

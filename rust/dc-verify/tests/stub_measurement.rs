@@ -158,26 +158,28 @@ fn the_substring_fallback_matrix_is_pinned() {
     assert_eq!(m, pinned, "{}", show("substring fallback", m, n));
 }
 
-/// Measured before this change (the substring fallback as it was, with only the
-/// exact no-argument spellings), stub_detection was tp 21 fp 4 fn 5 tn 40. The
-/// fallback has no reading of tests, so both test gates miss every case.
+/// On the first 70 cases, before the fallback read placeholders with arguments,
+/// stub_detection was tp 21 fp 4 fn 5 tn 40; after, tp 23 fp 4 fn 3 tn 40. The 20
+/// empty-body cases added since are ones a line cannot show: of the thirteen
+/// positives the fallback flags six, for a marker word in a comment, and misses
+/// the rest. It has no reading of tests, so both test gates miss every case.
 const PINNED: [Matrix; 3] = [
     Matrix {
-        tp: 23,
+        tp: 29,
         fp: 4,
-        fn_: 3,
-        tn: 40,
+        fn_: 10,
+        tn: 47,
     },
     Matrix {
         tp: 0,
         fp: 0,
         fn_: 2,
-        tn: 68,
+        tn: 88,
     },
     Matrix {
         tp: 0,
         fp: 0,
         fn_: 4,
-        tn: 66,
+        tn: 86,
     },
 ];

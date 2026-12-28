@@ -4722,7 +4722,7 @@ fn external_reuse_dir_tampering_triggers_full_validation_and_fallback() {
 /// Old `DMRSLV02` snapshots (from before `FileIndexMeta` was removed from
 /// `Resolver`) stored in `delta_resolution_meta.resolver_snapshot_blob` must
 /// trigger a clean fallback to full indexing without errors or corrupt graphs,
-/// and the subsequent `DMRSLV05` delta build must achieve exact query parity
+/// and the subsequent `DMRSLV06` delta build must achieve exact query parity
 /// with a cold `--full` build.
 #[test]
 fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
@@ -4756,7 +4756,7 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
         .unwrap();
     }
 
-    // Edit math.ts: must fall back cleanly from DMRSLV02 and write a fresh DMRSLV05 snapshot.
+    // Edit math.ts: must fall back cleanly from DMRSLV02 and write a fresh DMRSLV06 snapshot.
     std::fs::write(
         src.join("math.ts"),
         "export function compute(x: number): number { return x + 10; }\n",
@@ -4770,7 +4770,7 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
     );
     assert_full_build_and_query_parity_with_cold(&root, "dmrslv02-fallback");
 
-    // Subsequent edit must take the DMRSLV05 delta fast path (computing prior
+    // Subsequent edit must take the DMRSLV06 delta fast path (computing prior
     // shared-table keys on demand from SQLite) and match a cold build on every query.
     std::fs::write(
         src.join("math.ts"),
@@ -4781,11 +4781,87 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
     assert_eq!(
         delta_build["delta_index_used"].as_bool(),
         Some(true),
-        "DMRSLV05 delta fast path should activate after fallback rebuild: {delta_build}"
+        "DMRSLV06 delta fast path should activate after fallback rebuild: {delta_build}"
     );
     assert_full_build_and_query_parity_with_cold(&root, "dmrslv03-delta-parity");
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Go compiles every `.go` file of a directory, so one the index does not hold (a
+/// gitignored generated file) makes the package's method set unknown and an
+/// answer that rests on it is withheld. That comes from the disk and not from any
+/// extraction, so an update in place must notice when it has changed.
+#[test]
+fn an_unindexed_go_file_that_comes_or_goes_beside_an_edit_matches_cold() {
+    const HANDLER: &str =
+        "package api\n\nfunc Handle(id string) {\n\tif job, ok := lookup(id); ok {\n\t\tjob.record(7)\n\t}\n}\n";
+    let edge = |root: &std::path::Path| {
+        graph(root)
+            .iter()
+            .any(|row| row.contains("handler.go::Handle") && row.contains("Job.record"))
+    };
+    for (label, starts_hidden, ends_hidden, edited, in_place) in [
+        ("none", false, false, "api/handler.go", true),
+        ("stays", true, true, "api/handler.go", true),
+        ("comes", false, true, "api/handler.go", false),
+        ("goes", true, false, "api/handler.go", false),
+        ("comes-elsewhere", false, true, "web/page.ts", false),
+    ] {
+        let root = scratch(&format!("go-unindexed-{label}"));
+        let write = |path: &str, source: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        };
+        let hidden = "package api\n\ntype Other struct{}\n\nfunc (Other) record(e int) {}\n";
+        // An ignore file counts only inside a repository.
+        std::fs::create_dir_all(&root).unwrap();
+        let git = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .expect("git init");
+        assert!(git.success());
+        write(".gitignore", "zz_*.go\n");
+        write("go.mod", "module example.com/x\n\ngo 1.27\n");
+        write("api/handler.go", HANDLER);
+        write(
+            "api/job.go",
+            "package api\n\ntype Job struct {\n\tbuf []int\n}\n\nfunc (j *Job) record(e int) {\n\tj.buf = append(j.buf, e)\n}\n",
+        );
+        write("web/page.ts", "export function page() { return 1; }\n");
+        if starts_hidden {
+            write("api/zz_gen.go", hidden);
+        }
+        build_json(&root);
+        assert_eq!(edge(&root), !starts_hidden, "{label}: the fixture's edge");
+
+        if ends_hidden {
+            write("api/zz_gen.go", hidden);
+        } else if starts_hidden {
+            std::fs::remove_file(root.join("api/zz_gen.go")).unwrap();
+        }
+        // The edit stays inside a body: a new Go declaration changes what every
+        // file of the package sees, and indexes in full whatever the disk says.
+        let source = std::fs::read_to_string(root.join(edited)).unwrap();
+        let (from, to) = if edited.ends_with(".go") {
+            ("job.record(7)", "job.record(7)\n\t\tjob.record(8)")
+        } else {
+            ("return 1;", "return 2;")
+        };
+        assert!(source.contains(from), "{label}: {source}");
+        write(edited, &source.replace(from, to));
+        let out = build_json(&root);
+        assert_eq!(edge(&root), !ends_hidden, "{label}: {out}");
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(in_place),
+            "{label}: {out}"
+        );
+        assert_full_build_and_query_parity_with_cold(&root, &format!("go-unindexed-{label}"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 /// Standard (non-LSP) builds write zero legacy per-file `.json.zst` reuse

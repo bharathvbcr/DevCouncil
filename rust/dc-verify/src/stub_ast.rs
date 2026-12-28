@@ -45,6 +45,8 @@ pub enum Lang {
     Rust,
     Go,
     Python,
+    /// A `.pyi` file: Python's grammar, holding signatures only.
+    PythonStub,
     TypeScript,
     Tsx,
     JavaScript,
@@ -61,7 +63,8 @@ impl Lang {
         match ext {
             "rs" => Some(Lang::Rust),
             "go" => Some(Lang::Go),
-            "py" | "pyi" => Some(Lang::Python),
+            "py" => Some(Lang::Python),
+            "pyi" => Some(Lang::PythonStub),
             "ts" | "mts" | "cts" => Some(Lang::TypeScript),
             "tsx" => Some(Lang::Tsx),
             "js" | "mjs" | "cjs" => Some(Lang::JavaScript),
@@ -83,7 +86,7 @@ impl Lang {
         match self {
             Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
             Lang::Go => tree_sitter_go::LANGUAGE.into(),
-            Lang::Python => tree_sitter_python::LANGUAGE.into(),
+            Lang::Python | Lang::PythonStub => tree_sitter_python::LANGUAGE.into(),
             Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
             Lang::JavaScript | Lang::Jsx => tree_sitter_javascript::LANGUAGE.into(),
@@ -296,6 +299,9 @@ fn analyze_capped(
         imports: &imports,
         unresolved: false,
         token_tree: false,
+        protocol_members: HashSet::new(),
+        type_checking_blocks: HashSet::new(),
+        type_checking: 0..0,
         out: Vec::new(),
     };
     let mut stack = vec![root];
@@ -340,6 +346,12 @@ struct Walker<'a> {
     unresolved: bool,
     /// An added line calls such a macro from inside another macro's token tree.
     token_tree: bool,
+    /// Ids of the Python functions that are members of a Protocol class.
+    protocol_members: HashSet<usize>,
+    /// Ids of the Python `if TYPE_CHECKING:` blocks.
+    type_checking_blocks: HashSet<usize>,
+    /// Bytes of the outermost such block the walk is in, or was in last.
+    type_checking: std::ops::Range<usize>,
     out: Vec<AstFinding>,
 }
 
@@ -1250,16 +1262,18 @@ impl<'a> Walker<'a> {
     /// comment inside it says it is unfinished, which is the one reading of an
     /// empty body that is not ambiguous.
     ///
-    /// `func` is where the finding is reported: the declaration, or for Java
-    /// and C# its name, since their declaration node begins at the annotations
-    /// above it.
+    /// `func` is where the finding is reported: the declaration, or its name
+    /// where its node does not begin on the line that names it (Java and C#,
+    /// whose node begins at the annotations above it, and a TypeScript function
+    /// bound to a name).
     fn empty_body(&mut self, func: Node<'_>, body: Node<'_>, what: &str) {
         if !self.is_added(func) {
             return;
         }
         let unfinished = descendants(body)
             .into_iter()
-            .any(|n| is_comment(n) && contains_marker(self.text(n)));
+            .any(|n| is_comment(n) && contains_marker(self.text(n)))
+            || (self.lang == Lang::Python && self.python_marked_above(func, body));
         if unfinished {
             self.push(
                 "stub_detection",
@@ -1305,7 +1319,7 @@ impl<'a> Walker<'a> {
         match self.lang {
             Lang::Rust => self.visit_rust(node),
             Lang::Go => self.visit_go(node),
-            Lang::Python => self.visit_python(node),
+            Lang::Python | Lang::PythonStub => self.visit_python(node),
             Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Jsx => self.visit_ts(node),
             Lang::Java | Lang::CSharp => self.visit_c_family(node),
         }
@@ -1622,8 +1636,27 @@ impl<'a> Walker<'a> {
     // ---- Python ----
 
     fn visit_python(&mut self, node: Node<'_>) {
-        if node.kind() == "function_definition" {
-            self.python_function(node);
+        match node.kind() {
+            "function_definition" => self.python_function(node),
+            // Visited before the functions inside it.
+            "class_definition" if self.names_protocol_base(node) => {
+                self.note_protocol_members(node);
+            }
+            "if_statement" | "elif_clause" if self.asks_type_checking(node) => {
+                if let Some(block) = node.child_by_field_name("consequence") {
+                    self.type_checking_blocks.insert(block.id());
+                }
+            }
+            // The walk finishes a subtree before it leaves it, so one range,
+            // the outermost, is enough. It is set on entering the block and not
+            // the `if`, whose later branches the walk reads first.
+            "block"
+                if self.type_checking_blocks.contains(&node.id())
+                    && !self.type_checking.contains(&node.start_byte()) =>
+            {
+                self.type_checking = node.byte_range();
+            }
+            _ => {}
         }
     }
 
@@ -1669,32 +1702,125 @@ impl<'a> Walker<'a> {
         }
 
         let abstract_ = decorators.iter().any(|d| {
-            let t = self.text(*d);
+            // The decorator's expression: its own text also holds the `@` and
+            // any comment after it.
+            let t = d.named_child(0).map(|e| self.text(e)).unwrap_or("");
             t.contains("abstractmethod")
                 || t.contains("abstractproperty")
                 || last_segment(t) == "overload"
         });
-        if abstract_ || statements.len() != 1 {
+        if abstract_ {
             return;
         }
-        let only = statements[0];
-        match only.kind() {
-            "pass_statement" => self.empty_body(func, body, "`pass`"),
-            "raise_statement" => {
-                let raised = only.named_child(0);
-                let is_nie = raised.is_some_and(|r| {
-                    let target = if r.kind() == "call" {
-                        r.child_by_field_name("function")
-                    } else {
-                        Some(r)
-                    };
-                    target.is_some_and(|t| self.text(t) == "NotImplementedError")
-                });
-                if is_nie && self.is_added(only) {
-                    self.placeholder(only, "raise NotImplementedError");
+        if let Some(what) = python_empty_body(body, &statements) {
+            // A stub file, a Protocol and a block only a type checker reads
+            // hold signatures; the empty body is the only one the declaration
+            // has.
+            if self.lang != Lang::PythonStub
+                && !self.protocol_members.contains(&func.id())
+                && !self.type_checking.contains(&func.start_byte())
+            {
+                self.empty_body(func, body, what);
+            }
+            return;
+        }
+        let [only] = statements[..] else {
+            return;
+        };
+        if only.kind() != "raise_statement" {
+            return;
+        }
+        let is_nie = only.named_child(0).is_some_and(|r| {
+            let target = if r.kind() == "call" {
+                r.child_by_field_name("function")
+            } else {
+                Some(r)
+            };
+            target.is_some_and(|t| self.text(t) == "NotImplementedError")
+        });
+        if is_nie && self.is_added(only) {
+            self.placeholder(only, "raise NotImplementedError");
+        }
+    }
+
+    /// Whether a comment on its own line between a function's signature and its
+    /// first statement says the body is unfinished. It is written in the body,
+    /// but the grammar hangs it on the function. One that ends the signature's
+    /// line is about the signature.
+    ///
+    /// Read forwards from `func`: a node finds its previous sibling, like its
+    /// parent, by searching from the root, so stepping back from `body` through
+    /// a long run would cost its square.
+    fn python_marked_above(&self, func: Node<'_>, body: Node<'_>) -> bool {
+        let mut signature_ends = None;
+        let mut cursor = func.walk();
+        for child in func.children(&mut cursor) {
+            if child.id() == body.id() {
+                break;
+            }
+            let row = child.start_position().row;
+            match signature_ends {
+                None if child.kind() == ":" => signature_ends = Some(row),
+                Some(end)
+                    if row > end && is_comment(child) && contains_marker(self.text(child)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether an `if` or `elif` asks for `TYPE_CHECKING`, under any module
+    /// (`typing.TYPE_CHECKING`), and nothing else.
+    fn asks_type_checking(&self, branch: Node<'_>) -> bool {
+        let mut condition = branch.child_by_field_name("condition");
+        while let Some(c) = condition.filter(|c| c.kind() == "parenthesized_expression") {
+            condition = first_statement(c);
+        }
+        condition.is_some_and(|c| {
+            matches!(c.kind(), "identifier" | "attribute")
+                && last_segment(self.text(c)) == "TYPE_CHECKING"
+        })
+    }
+
+    /// Whether a class names `Protocol` as a base, under any module
+    /// (`typing.Protocol`) and any parameters (`Protocol[T]`). A class that
+    /// only inherits from such a class is an implementation, so its bases are
+    /// not followed.
+    fn names_protocol_base(&self, class: Node<'_>) -> bool {
+        let Some(bases) = class.child_by_field_name("superclasses") else {
+            return false;
+        };
+        let mut cursor = bases.walk();
+        bases.named_children(&mut cursor).any(|base| {
+            let name = if base.kind() == "subscript" {
+                base.child_by_field_name("value")
+            } else {
+                Some(base)
+            };
+            name.is_some_and(|n| {
+                matches!(n.kind(), "identifier" | "attribute")
+                    && last_segment(self.text(n)) == "Protocol"
+            })
+        })
+    }
+
+    /// Records the functions whose nearest enclosing scope is `class`.
+    fn note_protocol_members(&mut self, class: Node<'_>) {
+        let mut stack: Vec<Node<'_>> = class.child_by_field_name("body").into_iter().collect();
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                "function_definition" => {
+                    self.protocol_members.insert(node.id());
+                }
+                "class_definition" => {}
+                _ => {
+                    let mut cursor = node.walk();
+                    stack.extend(node.named_children(&mut cursor));
                 }
             }
-            _ => {}
         }
     }
 
@@ -1745,8 +1871,44 @@ impl<'a> Walker<'a> {
                     self.empty_body(node, body, "empty");
                 }
             }
+            // A function expression that is the whole value of a `const` or of
+            // the default export is a declaration by another spelling. One in
+            // something that can be assigned again (`let`, `var`, a class
+            // field) is mostly the value it holds until it is. One passed as an
+            // argument, set as a JSX prop or an object property, or given as a
+            // default is a callback. In those, doing nothing is an answer
+            // rather than a gap.
+            "lexical_declaration" => {
+                if node
+                    .child_by_field_name("kind")
+                    .is_some_and(|k| k.kind() == "const")
+                {
+                    let mut cursor = node.walk();
+                    for declarator in node.named_children(&mut cursor) {
+                        if let Some(name) = declarator.child_by_field_name("name") {
+                            self.ts_bound_function(name, declarator);
+                        }
+                    }
+                }
+            }
+            "export_statement" => self.ts_bound_function(node, node),
             "call_expression" => self.ts_test_call(node),
             _ => {}
+        }
+    }
+
+    /// Reports, at `anchor`, the function expression `binding` holds if its body
+    /// is empty.
+    fn ts_bound_function(&mut self, anchor: Node<'_>, binding: Node<'_>) {
+        // `body_is_empty` asks whether a block holds anything. An arrow's
+        // expression body (`x => x`, `() => []`) can have no children and still
+        // be the whole implementation.
+        if let Some(func) = ts_function_value(binding)
+            && let Some(body) = func.child_by_field_name("body")
+            && body.kind() == "statement_block"
+            && body_is_empty(body)
+        {
+            self.empty_body(anchor, body, "empty");
         }
     }
 
@@ -2289,9 +2451,62 @@ fn body_is_empty(body: Node<'_>) -> bool {
     body.named_children(&mut cursor).all(|c| is_comment(c))
 }
 
+/// The first named child of `body` that is not a comment.
 fn first_statement(body: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = body.walk();
     body.named_children(&mut cursor).find(|c| !is_comment(*c))
+}
+
+/// The function expression `binding` gives its name to, through any parentheses,
+/// casts and `!` around it. Read down from the binding rather than up from the
+/// function: finding a node's parent searches from the root, so climbing out of
+/// deep parentheses would cost the square of their depth.
+fn ts_function_value<'t>(binding: Node<'t>) -> Option<Node<'t>> {
+    let mut value = binding.child_by_field_name("value")?;
+    loop {
+        value = match value.kind() {
+            "arrow_function" | "function_expression" | "generator_function" => {
+                return Some(value);
+            }
+            "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression" => first_statement(value)?,
+            // `<Type>value`: the type comes first.
+            "type_assertion" => {
+                let mut cursor = value.walk();
+                value
+                    .named_children(&mut cursor)
+                    .filter(|c| !is_comment(*c))
+                    .last()?
+            }
+            _ => return None,
+        };
+    }
+}
+
+/// How a Python body that does nothing is written, or `None` for one that does
+/// something. `statements` is [`python_statements`] of `body`.
+fn python_empty_body(body: Node<'_>, statements: &[Node<'_>]) -> Option<&'static str> {
+    if body_is_empty(body) {
+        return Some("empty");
+    }
+    if statements.is_empty() {
+        return Some("only a docstring");
+    }
+    let is_pass = |s: &Node<'_>| s.kind() == "pass_statement";
+    let is_ellipsis = |s: &Node<'_>| {
+        s.kind() == "expression_statement"
+            && s.named_child_count() == 1
+            && s.named_child(0).is_some_and(|c| c.kind() == "ellipsis")
+    };
+    if statements.iter().all(is_ellipsis) {
+        Some("`...`")
+    } else if statements.iter().all(|s| is_pass(s) || is_ellipsis(s)) {
+        Some("`pass`")
+    } else {
+        None
+    }
 }
 
 /// A Python body's statements, without comments or a leading docstring.
@@ -2304,7 +2519,8 @@ fn python_statements<'t>(body: Node<'t>) -> Vec<Node<'t>> {
     let docstring = statements.first().is_some_and(|s| {
         s.kind() == "expression_statement"
             && s.named_child_count() == 1
-            && s.named_child(0).is_some_and(|c| c.kind() == "string")
+            && s.named_child(0)
+                .is_some_and(|c| matches!(c.kind(), "string" | "concatenated_string"))
     });
     if docstring {
         statements.remove(0);
@@ -2374,7 +2590,7 @@ pub fn analyze_runner_hijack(
     // `PARSE_BUDGET` without dropping any AST match.
     let may_contain_hijack = match lang {
         Lang::Go => source.contains("TestMain") || source.contains("Exit"),
-        Lang::Python => [
+        Lang::Python | Lang::PythonStub => [
             "_exit",
             "exitstatus",
             "pytest_cmdline_main",
@@ -2439,7 +2655,9 @@ pub fn analyze_runner_hijack(
     while let Some(node) = stack.pop() {
         match lang {
             Lang::Go => visit_go_hijack(node, src, added, &mut out),
-            Lang::Python => visit_python_hijack(node, root, path, src, added, &mut out),
+            Lang::Python | Lang::PythonStub => {
+                visit_python_hijack(node, root, path, src, added, &mut out)
+            }
             Lang::Rust => visit_rust_hijack(node, path, src, added, &mut out),
             Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Jsx => {
                 visit_ts_hijack(node, path, src, added, &mut out)
