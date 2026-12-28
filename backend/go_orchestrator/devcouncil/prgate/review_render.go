@@ -24,6 +24,9 @@ const (
 	// lengthen it about fourfold, so the comment stays under GitHub's 65,536.
 	maxInlineFindingBytes = 12_000
 
+	// maxInlineSuggestionBytes caps one finding's suggested_patch block.
+	maxInlineSuggestionBytes = 4_000
+
 	// maxFindingHeadlineBytes caps the line that names a finding in a list.
 	maxFindingHeadlineBytes = 160
 	maxFindingPathBytes     = 240
@@ -42,8 +45,9 @@ type InlineFinding struct {
 	Persona    string
 	Category   string
 	Confidence string
-	Quote      string // the code the finding is about; identifies it, not shown
-	Body       string
+	Quote          string // the code the finding is about; identifies it, not shown
+	Body           string
+	SuggestedPatch string
 }
 
 var (
@@ -98,7 +102,7 @@ func reviewLabel(s string) string {
 func RenderInlineFinding(f InlineFinding) string {
 	body := strings.TrimSpace(f.Body)
 	severity := reviewLabel(f.Severity)
-	if m := manviLabelRE().FindStringSubmatch(body); m != nil && strings.EqualFold(m[1], severity) {
+	if m := manviLabelRE().FindStringSubmatch(body); m != nil && (strings.EqualFold(m[1], severity) || (severity != "" && severityRank(m[1]) == severityRank(severity) && severityRank(severity) != 3)) {
 		body = body[len(m[0]):]
 	}
 	if len(body) > maxInlineFindingBytes {
@@ -112,6 +116,9 @@ func RenderInlineFinding(f InlineFinding) string {
 	}
 	if severity != "" {
 		body = fmt.Sprintf("%s **%s**\n\n%s", severityBadge(severity), strings.ToUpper(severity[:1])+severity[1:], body)
+	}
+	if block := renderSuggestionBlock(f.SuggestedPatch); block != "" {
+		body += "\n\n" + block
 	}
 	var footer []string
 	if persona := reviewLabel(f.Persona); persona != "" {
@@ -128,6 +135,20 @@ func RenderInlineFinding(f InlineFinding) string {
 		body += "\n\n_" + strings.Join(footer, " · ") + "_"
 	}
 	return body
+}
+
+// renderSuggestionBlock formats a validated code suggestion as a GitHub
+// ```suggestion fence, or returns "" when empty, oversized, or redacted.
+func renderSuggestionBlock(raw string) string {
+	patch := normalizeReviewText(raw)
+	if strings.TrimSpace(patch) == "" ||
+		len(patch) > maxInlineSuggestionBytes ||
+		containsReviewRedactionMarker(patch) ||
+		redact.ContainsFallbackSecret(patch) {
+		return ""
+	}
+	patch = strings.TrimRight(patch, "\n")
+	return renderFence("suggestion", patch, true)
 }
 
 // FindingFingerprint identifies a finding across runs by file, category and the

@@ -88,8 +88,9 @@ type ManviReviewArtifact struct {
 		Persona    string `json:"persona,omitempty"`
 		Category   string `json:"category,omitempty"`
 		Confidence string `json:"confidence,omitempty"`
-		Quote      string `json:"quote,omitempty"`
-		Body       string `json:"body"`
+		Quote          string `json:"quote,omitempty"`
+		Body           string `json:"body"`
+		SuggestedPatch string `json:"suggested_patch,omitempty"`
 	} `json:"comments,omitempty"`
 
 	// UnanchoredFindings are the IDs of the findings in ReviewRecord that could
@@ -138,6 +139,13 @@ func renderManviFinding(f InlineFinding) (string, error) {
 		return "", fmt.Errorf("redact pr-review.json: %w", err)
 	}
 	f.Body = body
+	if strings.TrimSpace(f.SuggestedPatch) != "" {
+		patch, err := UncoverReviewMarkdown(f.SuggestedPatch, redact.ScrubFallback)
+		if err != nil {
+			return "", fmt.Errorf("redact pr-review.json: %w", err)
+		}
+		f.SuggestedPatch = patch
+	}
 	return RenderInlineFinding(f), nil
 }
 
@@ -164,17 +172,19 @@ func ParseManviReviewArtifact(raw []byte, commitID string) (PullRequestReviewReq
 			Path: c.Path, Line: c.Line, Side: c.Side,
 			Severity: c.Severity, Persona: c.Persona, Category: c.Category,
 			Confidence: c.Confidence, Quote: c.Quote, Body: c.Body,
+			SuggestedPatch: c.SuggestedPatch,
 		})
 		if err != nil {
 			return PullRequestReviewRequest{}, "", err
 		}
 		comments = append(comments, PullRequestReviewComment{
-			Path:        c.Path,
-			Line:        c.Line,
-			Side:        c.Side,
-			Body:        body,
-			Severity:    c.Severity,
-			Fingerprint: FindingFingerprint(c.Path, c.Category, c.Quote),
+			Path:           c.Path,
+			Line:           c.Line,
+			Side:           c.Side,
+			Body:           body,
+			Severity:       c.Severity,
+			Fingerprint:    FindingFingerprint(c.Path, c.Category, c.Quote),
+			SuggestedPatch: c.SuggestedPatch,
 		})
 	}
 	var unplaced []PullRequestReviewComment

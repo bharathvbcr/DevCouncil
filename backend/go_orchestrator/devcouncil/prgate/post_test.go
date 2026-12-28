@@ -579,3 +579,119 @@ func TestValidateAndPostArtifactsReviewAPIErrorFailsClosed(t *testing.T) {
 		t.Fatalf("expected single fail-closed error status (never success), got %+v", client.statusCalls)
 	}
 }
+
+func TestParseManviReviewArtifactNoDoublePrefix(t *testing.T) {
+	headSHA := strings.Repeat("a", 40)
+	raw, err := json.Marshal(map[string]any{
+		"reviewed_head_sha": headSHA,
+		"summary":           "Review summary",
+		"comments": []map[string]any{
+			{
+				"path":       "pkg/auth.go",
+				"line":       42,
+				"side":       "RIGHT",
+				"severity":   "major",
+				"persona":    "security-auditor",
+				"category":   "security",
+				"confidence": "high",
+				"quote":      `if strings.HasPrefix(origin, allowed) {`,
+				"body":       "**[security-auditor · major]** Prefix check allows origin bypass.",
+			},
+			{
+				"path":       "pkg/auth.go",
+				"line":       48,
+				"side":       "RIGHT",
+				"severity":   "high",
+				"persona":    "security-auditor",
+				"category":   "security",
+				"confidence": "high",
+				"quote":      `if origin == "" { return true }`,
+				"body":       "**[security-auditor · major]** Empty origin allowed unconditionally.",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, sha, err := ParseManviReviewArtifact(raw, headSHA)
+	if err != nil {
+		t.Fatalf("ParseManviReviewArtifact: %v", err)
+	}
+	if sha != headSHA {
+		t.Fatalf("reviewed_head_sha = %q, want %q", sha, headSHA)
+	}
+	if len(req.Comments) != 2 {
+		t.Fatalf("comments = %d, want 2", len(req.Comments))
+	}
+	for i, c := range req.Comments {
+		if strings.Contains(c.Body, "**[security-auditor") {
+			t.Errorf("comment %d retained Manvi double prefix: %q", i, c.Body)
+		}
+		if strings.Contains(c.Body, "[major security-auditor]") || strings.Contains(c.Body, "[high security-auditor]") {
+			t.Errorf("comment %d contains legacy duplicate [severity persona] prefix: %q", i, c.Body)
+		}
+		if !strings.HasPrefix(c.Body, "🟠 **") {
+			t.Errorf("comment %d missing single clean severity header: %q", i, c.Body)
+		}
+		if again := SanitizeReviewMarkdown(c.Body); again != c.Body {
+			t.Errorf("comment %d not idempotent under SanitizeReviewMarkdown:\n%q\nvs\n%q", i, c.Body, again)
+		}
+	}
+}
+
+func TestParseManviReviewArtifactSuggestedPatch(t *testing.T) {
+	headSHA := strings.Repeat("b", 40)
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	raw, err := json.Marshal(map[string]any{
+		"reviewed_head_sha": headSHA,
+		"summary":           "Review summary",
+		"comments": []map[string]any{
+			{
+				"path":            "pkg/cors.go",
+				"line":            15,
+				"severity":        "blocker",
+				"persona":         "security-auditor",
+				"category":        "security",
+				"confidence":      "high",
+				"quote":           `if strings.HasPrefix(origin, allowed) {`,
+				"body":            "**[security-auditor · blocker]** Use exact origin comparison.",
+				"suggested_patch": "if origin == allowed {",
+			},
+			{
+				"path":            "pkg/secret.go",
+				"line":            20,
+				"severity":        "major",
+				"persona":         "security-auditor",
+				"body":            "**[security-auditor · major]** Do not hardcode key.",
+				"suggested_patch": `const key = "` + awsKey + `"`,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _, err := ParseManviReviewArtifact(raw, headSHA)
+	if err != nil {
+		t.Fatalf("ParseManviReviewArtifact: %v", err)
+	}
+	if len(req.Comments) != 2 {
+		t.Fatalf("comments = %d, want 2", len(req.Comments))
+	}
+	wantBlock := "```suggestion\nif origin == allowed {\n```"
+	if !strings.Contains(req.Comments[0].Body, wantBlock) {
+		t.Fatalf("comment 0 missing GitHub suggestion block:\n%s", req.Comments[0].Body)
+	}
+	scrubbed, err := ScrubPullRequestReviewRequest(context.Background(), req, nil)
+	if err != nil {
+		t.Fatalf("ScrubPullRequestReviewRequest: %v", err)
+	}
+	if !strings.Contains(scrubbed.Comments[0].Body, wantBlock) {
+		t.Fatalf("scrubbed comment 0 lost GitHub suggestion block:\n%s", scrubbed.Comments[0].Body)
+	}
+	if strings.Contains(req.Comments[1].Body, awsKey) {
+		t.Fatalf("comment 1 leaked secret in suggested_patch: %q", req.Comments[1].Body)
+	}
+	if strings.Contains(req.Comments[1].Body, "```suggestion") {
+		t.Fatalf("comment 1 should omit redacted suggestion block: %q", req.Comments[1].Body)
+	}
+}

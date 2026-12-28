@@ -70,6 +70,9 @@ type PullRequestReviewComment struct {
 	// Fingerprint, from FindingFingerprint, is added to the posted body as a
 	// hidden marker after scrubbing. Never sent as a field.
 	Fingerprint string `json:"-"`
+	// SuggestedPatch is an optional code replacement rendered as a GitHub
+	// suggestion block after scrubbing. Never sent as a field.
+	SuggestedPatch string `json:"-"`
 }
 
 // PullRequestReviewRequest is the payload for CreatePullRequestReview.
@@ -538,11 +541,25 @@ func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewReq
 		if scrubbedPath == "" || scrubbedPath != cm.Path || containsReviewRedactionMarker(scrubbedPath) || gitrev.CheckRepoPath(scrubbedPath) != nil {
 			continue
 		}
-		// Our marker is set aside so a second scrub neither reads it nor adds
-		// another, and goes back on last.
+		// Our marker and authorized suggestion block are set aside so scrubbing
+		// neither alters them nor doubles them, and go back on last.
 		plainBody := cm.Body
 		if marker := FindingMarker(cm.Fingerprint); marker != "" {
 			plainBody = strings.TrimSuffix(strings.TrimSpace(plainBody), marker)
+		}
+		var scrubbedSuggestion string
+		if strings.TrimSpace(cm.SuggestedPatch) != "" {
+			if existingBlock := renderSuggestionBlock(cm.SuggestedPatch); existingBlock != "" {
+				plainBody = strings.Replace(plainBody, "\n\n"+existingBlock, "", 1)
+				plainBody = strings.TrimSuffix(strings.TrimSpace(plainBody), existingBlock)
+			}
+			uncoveredPatch, err := UncoverReviewMarkdown(cm.SuggestedPatch, scrub)
+			if err != nil {
+				return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review comment suggested_patch: %w", err)
+			}
+			if uncoveredPatch == cm.SuggestedPatch {
+				scrubbedSuggestion = renderSuggestionBlock(uncoveredPatch)
+			}
 		}
 		scrubbedBody, err := CleanReviewMarkdown(plainBody, scrub)
 		if err != nil {
@@ -558,16 +575,20 @@ func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewReq
 		if side != "LEFT" && side != "RIGHT" {
 			side = "RIGHT"
 		}
+		if scrubbedSuggestion != "" {
+			scrubbedBody += "\n\n" + scrubbedSuggestion
+		}
 		if marker := FindingMarker(cm.Fingerprint); marker != "" {
 			scrubbedBody += "\n\n" + marker
 		}
 		scrubbedComments = append(scrubbedComments, PullRequestReviewComment{
-			Path:        scrubbedPath,
-			Line:        cm.Line,
-			Side:        side,
-			Body:        scrubbedBody,
-			Severity:    cm.Severity,
-			Fingerprint: cm.Fingerprint,
+			Path:           scrubbedPath,
+			Line:           cm.Line,
+			Side:           side,
+			Body:           scrubbedBody,
+			Severity:       cm.Severity,
+			Fingerprint:    cm.Fingerprint,
+			SuggestedPatch: cm.SuggestedPatch,
 		})
 	}
 
