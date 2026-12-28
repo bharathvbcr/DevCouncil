@@ -4842,13 +4842,16 @@ fn an_unindexed_go_file_that_comes_or_goes_beside_an_edit_matches_cold() {
         } else if starts_hidden {
             std::fs::remove_file(root.join("api/zz_gen.go")).unwrap();
         }
+        // The edit stays inside a body: a new Go declaration changes what every
+        // file of the package sees, and indexes in full whatever the disk says.
         let source = std::fs::read_to_string(root.join(edited)).unwrap();
-        let added = if edited.ends_with(".go") {
-            "\nfunc more() {}\n"
+        let (from, to) = if edited.ends_with(".go") {
+            ("job.record(7)", "job.record(7)\n\t\tjob.record(8)")
         } else {
-            "export function more() { return 2; }\n"
+            ("return 1;", "return 2;")
         };
-        write(edited, &format!("{source}{added}"));
+        assert!(source.contains(from), "{label}: {source}");
+        write(edited, &source.replace(from, to));
         let out = build_json(&root);
         assert_eq!(edge(&root), !ends_hidden, "{label}: {out}");
         assert_eq!(

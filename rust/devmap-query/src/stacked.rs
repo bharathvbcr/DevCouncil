@@ -7882,6 +7882,44 @@ fn follow_reexport_chain(
     out
 }
 
+/// Whether every declaration of `symbol` in `file` is a type, as the resolver
+/// asks before it calls a Go or Rust site a use of the type and not a call.
+fn declares_only_a_type(
+    file: &str,
+    symbol: &str,
+    overlay: &WorktreeOverlay,
+    base: &Store,
+    lookups: &mut BTreeMap<String, (Vec<StoredSymbol>, bool)>,
+) -> Result<bool> {
+    const TYPES: [SymbolKind; 4] = [
+        SymbolKind::Struct,
+        SymbolKind::Enum,
+        SymbolKind::Interface,
+        SymbolKind::Trait,
+    ];
+    let mut kinds: Vec<bool> = Vec::new();
+    if let Some(ext) = overlay.added_extractions.get(file) {
+        kinds.extend(
+            ext.symbols
+                .iter()
+                .filter(|s| s.qualified_name == symbol)
+                .map(|s| TYPES.contains(&s.kind)),
+        );
+    } else if let Some(name) = bare_tail(symbol) {
+        if !lookups.contains_key(name) {
+            lookups.insert(name.to_string(), base_symbols_for_callee(base, name)?);
+        }
+        kinds.extend(
+            lookups[name]
+                .0
+                .iter()
+                .filter(|s| s.path == file && s.qualified_name == symbol)
+                .map(|s| TYPES.iter().any(|kind| format!("{kind:?}") == s.kind)),
+        );
+    }
+    Ok(!kinds.is_empty() && kinds.into_iter().all(|is_type| is_type))
+}
+
 fn collect_candidates_for_name(
     callee: &str,
     rel_path: &str,
@@ -8622,6 +8660,7 @@ fn resolve_delta_stored_edges_with_affected(
         }
     }
 
+    let cross_file_calls = out.len();
     if caller_family.admits(caller_family)
         && ext
             .capabilities()
@@ -8947,6 +8986,28 @@ fn resolve_delta_stored_edges_with_affected(
         }
     }
 
+    // A composite literal or a conversion is written like a call and names a
+    // type, which nothing runs: a use, not a call, as in a build.
+    let mut type_uses: Vec<StoredEdge> = Vec::new();
+    if matches!(caller_family, LangFamily::Go | LangFamily::Rust) {
+        for edge in out.split_off(cross_file_calls) {
+            if declares_only_a_type(
+                &edge.target_file,
+                &edge.target_symbol,
+                overlay,
+                base,
+                lookups,
+            )? {
+                type_uses.push(StoredEdge {
+                    edge_kind: format!("{:?}", EdgeKind::References),
+                    ..edge
+                });
+            } else {
+                out.push(edge);
+            }
+        }
+    }
+
     // Built on the first Go import: what this file's base imports resolved to.
     let mut go_hints: Option<GoBaseImportHints> = None;
     let mut go_linked: BTreeSet<String> = BTreeSet::new();
@@ -9089,6 +9150,8 @@ fn resolve_delta_stored_edges_with_affected(
     if let Some(edges) = neighborhood.by_source.get(rel_path) {
         out.extend(edges.iter().cloned());
     }
+    // After them: where both name one use, the merge keeps the resolver's label.
+    out.extend(type_uses);
 
     Ok(out)
 }
@@ -20673,7 +20736,7 @@ mod tests {
         let (generation, edges) = stacked.base.generation_edges_with_id().unwrap().unwrap();
         assert!(!edges.is_empty(), "fixture");
 
-        let without_files = Store::open(&store_path(&empty)).unwrap();
+        let without_files = Store::open(store_path(&empty)).unwrap();
         let err = merge_generation_edges(
             &stacked.worktree_root,
             &edges,
@@ -20682,8 +20745,7 @@ mod tests {
             generation,
             &crate::cancel::Cancel::new(),
         )
-        .err()
-        .expect("must not answer");
+        .expect_err("must not answer");
         assert!(err.to_string().contains("changes go.mod"), "{err:#}");
         let _ = remove_readonly_tree(&root);
     }
@@ -20729,21 +20791,7 @@ mod tests {
         };
         let cold = calls(cold_all_edges(&lane, &files, APP));
         let live = calls(live_all_edges(&lane));
-        // Every call is compared but two that are known faults, older than this
-        // guard. A build binds `Real`'s `log.Print` to `Logger.Print`, because
-        // other functions of the file have a `log` of their own: the right
-        // answer is the lane's, no edge. A lane records a call from `Local` to
-        // the type `Logger` for `&Logger{}`: the right answer is the build's,
-        // which has no call there.
-        let compared = |edges: &BTreeSet<String>| -> BTreeSet<String> {
-            edges
-                .iter()
-                .filter(|edge| !(edge.contains("::Real ->") && edge.ends_with(".Print")))
-                .filter(|edge| !(edge.contains("::Local ->") && edge.ends_with("::Logger")))
-                .cloned()
-                .collect()
-        };
-        assert_eq!(compared(&live), compared(&cold));
+        assert_eq!(live, cold);
         for (caller, called) in [("Param", "Print"), ("Local", "Print"), ("Real", "Help")] {
             assert!(
                 live.iter()

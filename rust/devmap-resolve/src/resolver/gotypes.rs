@@ -1640,6 +1640,28 @@ impl Resolver {
         }
     }
 
+    /// Whether the receiver of `call` is a package this file imports, so not a
+    /// value: what another function of the file calls by that name does not type
+    /// it. Unknown, and so false, where the file's locals were not all kept.
+    pub(super) fn go_receiver_is_import(
+        &self,
+        file: &str,
+        index: &GoFileIndex,
+        call: &devmap_extract::model::ExtractedCall,
+    ) -> bool {
+        let pos = call.span.start_byte;
+        let Some(site) = index.sites.get(&(pos, call.span.end_byte)) else {
+            return false;
+        };
+        let GoExpr::Ident(name) = &site.recv else {
+            return false;
+        };
+        !index.facts.truncated
+            && index.local_at(name, pos).is_none()
+            && !index.local_type_at(name, pos)
+            && self.go_import_ref(file, name).is_some()
+    }
+
     /// What a non-call Go member reference (`recv.Field` or `recv.Method`)
     /// names, evaluated through `GoFacts::member_sites` and `GoModel`.
     pub(super) fn go_member_reference(

@@ -2460,7 +2460,11 @@ impl Resolver {
                 let is_type_qualifier_chain = receiver_chain.is_some_and(|chain| {
                     chain.kind == devmap_extract::model::ReceiverChainKind::TypeQualifier
                 });
+                let is_go_import = go_index
+                    .as_ref()
+                    .is_some_and(|index| self.go_receiver_is_import(&ext.file_path, index, call));
                 if let Some(class_type) = if is_type_qualifier_chain
+                    || is_go_import
                     || ts_member != TsChainMember::NotDecided
                     || resolution.is_some()
                 {
