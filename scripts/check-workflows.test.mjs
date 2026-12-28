@@ -1273,12 +1273,10 @@ describe("check:workflows adversarial pins", () => {
     }
   });
 
-  it("rejects a choco install without --version", () => {
-    const bare = supplyChainFailures({ "w.yml": wf("      - run: choco install sqlite --no-progress -y\n") });
-    assert.ok(bare.some((f) => f.includes("choco install without --version")));
-    for (const pinned of ["choco install sqlite --version=3.54.1 -y", "choco install sqlite --version 3.54.1 -y"]) {
-      const ok = supplyChainFailures({ "w.yml": wf("      - run: " + pinned + "\n") });
-      assert.ok(!ok.some((f) => f.includes("choco")), pinned);
+  it("rejects a choco install, which can pin a version but not a hash", () => {
+    for (const cmd of ["choco install sqlite -y", "choco install sqlite --version=3.54.1 --require-checksums -y"]) {
+      const bad = supplyChainFailures({ "w.yml": wf("      - run: " + cmd + "\n") });
+      assert.ok(bad.some((f) => f.includes("choco install is not pinned by hash")), cmd);
     }
   });
 

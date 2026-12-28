@@ -1,0 +1,23 @@
+# Receivers DevMap cannot type yet: the rows a receiver-inference change must turn green, with the
+# decoys it must not bind. Hand-written from the language's semantics before any resolver change.
+# Columns are those of a fixture's edges.tsv (see ../README.md, "The gates").
+#
+# The file is named edges.pending.tsv, not edges.tsv, so `common::fixture_dirs` does not collect it:
+# registering failing rows would grow known_failing.tsv, which the ratchet refuses. The change that
+# makes the rows pass renames it to edges.tsv.
+sx.F1	helper	Sources/Rx/Uses.swift::JobsChecks.helperMethod	Sources/Rx/Model.swift::JobsModel.refresh	edge	must		let m = model(1): the enclosing type's own method
+sx.F1.not	helper	Sources/Rx/Uses.swift::JobsChecks.helperMethod	Sources/Rx/Model.swift::PipelineModel.refresh	forbid	must		another type's helper of the same name
+sx.F2	helper	Sources/Rx/Uses.swift::PipelineChecks.helperMethod	Sources/Rx/Model.swift::PipelineModel.refresh	edge	must		the other type's helper
+sx.F2.not	helper	Sources/Rx/Uses.swift::PipelineChecks.helperMethod	Sources/Rx/Model.swift::JobsModel.refresh	forbid	must		not the first type's
+sx.F3	helper	Sources/Rx/Uses.swift::JobsChecks.helperField	Sources/Rx/Model.swift::JobsModel.jobs	edge	must		property read through the helper
+sx.F4	helper	Sources/Rx/Uses.swift::JobsChecks.nestedHelper	Sources/Rx/Model.swift::PipelineModel.refresh	edge	must		a nested func shadows the method
+sx.F4.not	helper	Sources/Rx/Uses.swift::JobsChecks.nestedHelper	Sources/Rx/Model.swift::JobsModel.refresh	forbid	must		the shadowed method is not the callee
+sx.O1	optional	Sources/Rx/Uses.swift::JobsChecks.helperOptionalField	Sources/Rx/Model.swift::Page.total	edge	must		guard let x = m.optionalProperty
+sx.O1.not	optional	Sources/Rx/Uses.swift::JobsChecks.helperOptionalField	Sources/Rx/Model.swift::Sheet.total	forbid	must		an unrelated namesake
+sx.T1	tuple	Sources/Rx/Uses.swift::JobsChecks.tupleHelper	Sources/Rx/Model.swift::JobsModel.refresh	edge	must		let (m, _) = try rig()
+sx.H1.not	head	Sources/Rx/Uses.swift::headExternal	Sources/Rx/Model.swift::Client.decode	forbid	must		Client.decoder is a Foundation JSONDecoder
+sx.H2	head	Sources/Rx/Uses.swift::headOther	Sources/Rx/Model.swift::Page.total	edge	must		Client.page is a Page
+sx.H2.not	head	Sources/Rx/Uses.swift::headOther	Sources/Rx/Model.swift::Client.total	forbid	must		the leading type of a chain is not its receiver
+sx.H3	head	Sources/Rx/Uses.swift::headShared	Sources/Rx/Model.swift::Session.close	edge	must		Client.shared = Session()
+sx.H3.not	head	Sources/Rx/Uses.swift::headShared	Sources/Rx/Model.swift::Client.close	forbid	must		a static let of another type
+sx.H4	head	Sources/Rx/Uses.swift::headOwn	Sources/Rx/Model.swift::Client.decode	edge	must		a direct static call keeps binding

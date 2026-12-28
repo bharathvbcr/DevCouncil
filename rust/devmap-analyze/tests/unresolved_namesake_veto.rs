@@ -445,3 +445,80 @@ fn the_veto_fires_on_what_the_real_resolver_produces() {
     );
     assert!(report.confidence <= 0.4, "{report:?}");
 }
+
+/// A declared name can hold a dot, so an edge to `a.gone` names it `gone` while
+/// its call is written `a.gone`. The two tie on path and enclosing symbol, and
+/// the caller calls another `gone` first. The site shown is the call of `a.gone`,
+/// whether the ledger is read row by row or from its summary.
+#[test]
+fn a_tie_between_two_spellings_of_a_name_shows_the_same_site_either_way() {
+    let source = "def main():\n    gone()\n    other.gone()\n";
+    let mut files = vec![
+        extract_file("lib.py", "def gone():\n    return 1\n"),
+        extract_file("caller.py", source),
+    ];
+    let declared = files[0]
+        .symbols
+        .iter_mut()
+        .find(|symbol| symbol.name == "gone")
+        .expect("the declaration");
+    declared.name = "a.gone".to_string();
+    declared.qualified_name = "lib.py::a.gone".to_string();
+    let call = files[1]
+        .calls
+        .iter_mut()
+        .filter(|call| call.callee_name == "gone")
+        .max_by_key(|call| call.span.start_byte)
+        .expect("the second call");
+    call.callee_name = "a.gone".to_string();
+    let written = u32::try_from(call.span.start_byte).unwrap();
+    let first = u32::try_from(source.find("gone()").unwrap()).unwrap();
+    assert!(first < written, "another `gone` is called before it");
+
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&files);
+    let mut resolution = resolver.resolve_all(&files).unwrap();
+    resolution.edges = vec![ResolvedEdge {
+        source_file: "caller.py".to_string(),
+        target_file: "lib.py".to_string(),
+        source_symbol: "caller.py::main".to_string(),
+        target_symbol: "lib.py::a.gone".to_string(),
+        edge_kind: EdgeKind::Calls,
+        confidence: Confidence(0.4),
+        resolution: Some(std::sync::Arc::new(Resolution::AmbiguousGlobal {
+            candidates: vec![
+                ("lib.py".to_string(), "lib.py::a.gone".to_string()),
+                ("old.py".to_string(), "old.py::a.gone".to_string()),
+            ]
+            .into(),
+            family: LangFamily::Python,
+        })),
+        evidence: None,
+        details: None,
+        access_mode: None,
+    }];
+    resolution.unresolved = vec![row(
+        "a.gone",
+        UnresolvedKind::Call,
+        UnresolvedClass::UninferredReceiver,
+    )];
+    let summary = UnresolvedAnalysisSummary::from_unresolved(&resolution.unresolved);
+
+    let by_row = analyze_liveness_with_coverage(&files, &resolution, DiscoveryCoverage::none());
+    let by_summary = liveness::analyze_liveness_with_coverage_streaming_view(
+        &files,
+        &resolution,
+        &summary,
+        None,
+        DiscoveryCoverage::none(),
+    );
+    for (way, outcome) in [("rows", by_row), ("summary", by_summary)] {
+        let evidence = finding(&outcome.reports, "a.gone")
+            .evidence
+            .as_ref()
+            .unwrap_or_else(|| panic!("{way}: no evidence"));
+        assert_eq!(evidence.sites, 2, "{way}");
+        assert_eq!(evidence.first_path.as_deref(), Some("caller.py"), "{way}");
+        assert_eq!(evidence.first_byte, Some(written), "{way}");
+    }
+}
