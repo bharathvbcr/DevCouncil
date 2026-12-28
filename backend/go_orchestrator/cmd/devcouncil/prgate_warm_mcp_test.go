@@ -144,7 +144,7 @@ func TestPRGateWarmWorkerHelperProcess(t *testing.T) {
 				sc = map[string]any{
 					"repository":               repoAttr,
 					"change":                   "base.." + headSHA,
-					"base_sha":                 "base",
+					"base_sha":                 arguments["since"],
 					"head_sha":                 headSHA,
 					"complete":                 true,
 					"cancelled":                false,

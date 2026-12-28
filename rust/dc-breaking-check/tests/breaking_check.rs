@@ -13,8 +13,10 @@ use std::path::Path;
 use std::process::Command;
 
 use dc_breaking_check::{
-    check_buffers, check_range, BreakingCheckOptions, BreakingVerdict, SCHEMA_VERSION,
+    check_buffers, check_range, check_range_cancellable, BreakingCheckOptions, BreakingVerdict,
+    SCHEMA_VERSION,
 };
+use devmap_query::Cancel;
 use devmap_store::Store;
 
 fn run_git(repo: &Path, args: &[&str]) -> String {
@@ -316,4 +318,186 @@ fn check_buffers_has_no_16_file_cap_and_fails_closed_on_schema_mismatch() {
     assert_eq!(degraded.degraded[0].code, "store_schema_mismatch");
 
     let _ = fs::remove_dir_all(&repo);
+}
+
+/// A signature change whose one caller sits in `caller_file`, seeded as an
+/// edge of the head.
+fn repo_with_one_caller(caller_file: &str) -> (std::path::PathBuf, Store, String) {
+    let repo = init_repo();
+    write_file(&repo, "src/core.rs", "pub fn compute(x: i32) {}\n");
+    write_file(
+        &repo,
+        "src/mid.rs",
+        "pub fn run_mid() {\n    compute(1)\n}\n",
+    );
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base"]);
+    let base_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+    write_file(&repo, "src/core.rs", "pub fn compute(x: i32, y: i32) {}\n");
+    if caller_file != "src/mid.rs" {
+        run_git(&repo, &["mv", "src/mid.rs", caller_file]);
+    }
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "head"]);
+    let head_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+    let store_path = repo.join(".devmap.sqlite");
+    seed_generation_with_edges(
+        &store_path,
+        &head_sha,
+        &[(
+            caller_file,
+            "src/core.rs",
+            &format!("{caller_file}::run_mid"),
+            "src/core.rs::compute",
+            1.0,
+        )],
+    );
+    let store = Store::open(&store_path).unwrap();
+    (repo, store, base_sha)
+}
+
+/// A verdict computed with narrower options holds fewer findings than a caller
+/// asking for the full check must be given.
+#[test]
+fn a_cached_verdict_answers_only_a_check_with_the_same_options() {
+    let (repo, store, base_sha) = repo_with_one_caller("src/mid.rs");
+    let narrow = BreakingCheckOptions {
+        include_routes: false,
+        min_confidence: 1.0,
+        max_transitive_depth: 1,
+        ..BreakingCheckOptions::default()
+    };
+    let run = |opts: &BreakingCheckOptions| check_range(&repo, &store, &base_sha, "HEAD", opts);
+    assert!(!run(&narrow).cache_stats.range_cache_hit);
+    assert!(run(&narrow).cache_stats.range_cache_hit);
+    for opts in [
+        BreakingCheckOptions {
+            include_routes: true,
+            ..narrow.clone()
+        },
+        BreakingCheckOptions {
+            min_confidence: 0.5,
+            ..narrow.clone()
+        },
+        BreakingCheckOptions {
+            max_transitive_depth: 2,
+            ..narrow.clone()
+        },
+    ] {
+        assert!(!run(&opts).cache_stats.range_cache_hit, "{opts:?}");
+    }
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn a_cancelled_check_is_degraded_and_never_cached() {
+    let (repo, store, base_sha) = repo_with_one_caller("src/mid.rs");
+    let opts = BreakingCheckOptions {
+        include_routes: false,
+        ..BreakingCheckOptions::default()
+    };
+    let cancel = Cancel::new();
+    cancel.cancel();
+    let run = |cancel: &Cancel| {
+        check_range_cancellable(&repo, &store, None, &base_sha, "HEAD", &opts, cancel)
+    };
+    let stopped = run(&cancel);
+    assert_eq!(stopped.verdict, BreakingVerdict::Degraded);
+    assert_eq!(stopped.degraded[0].code, "cancelled");
+
+    let finished = run(&Cancel::new());
+    // Neither of the two files was parsed by the stopped run.
+    assert_eq!(finished.cache_stats.file_cache_hits, 0, "{finished:?}");
+    assert!(!finished.cache_stats.range_cache_hit);
+    assert_eq!(finished.verdict, BreakingVerdict::Blocking);
+
+    // The caller walk and the route scan stop on their own account too: a flag
+    // can be tripped while either is running.
+    let walk = dc_breaking_check::callers::resolve_callers_transitive_from(
+        dc_breaking_check::callers::CallerSource::Plain(&store),
+        &["src/core.rs::compute".to_string()],
+        "src/core.rs",
+        0.5,
+        3,
+        &Default::default(),
+        &cancel,
+    );
+    assert!(walk.is_err());
+    let changed = std::collections::BTreeSet::from(["src/core.rs".to_string()]);
+    assert!(
+        dc_breaking_check::routes::evaluate_route_contracts(&repo, &store, &changed, &cancel)
+            .is_err()
+    );
+    let _ = fs::remove_dir_all(&repo);
+}
+
+/// The hunks tell an updated caller from one that only shares a changed file.
+/// Without them a blocking finding stays, and a range without one is no pass.
+#[test]
+fn findings_are_kept_when_the_changed_hunks_cannot_be_read() {
+    for (caller_edited, verdict, blocking) in [
+        (false, BreakingVerdict::Blocking, 1),
+        (true, BreakingVerdict::Degraded, 0),
+    ] {
+        let repo = init_repo();
+        let caller = "pub fn run_mid() {\n    compute(1)\n}\n";
+        write_file(&repo, "src/core.rs", "pub fn compute(x: i32) {}\n");
+        write_file(&repo, "src/mid.rs", caller);
+        write_file(&repo, "notes.txt", "old\n");
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "base"]);
+        let base_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+        let lost = run_git(&repo, &["rev-parse", "HEAD:notes.txt"]);
+        write_file(&repo, "src/core.rs", "pub fn compute(x: i32, y: i32) {}\n");
+        write_file(&repo, "notes.txt", "new\n");
+        if caller_edited {
+            // Not the caller itself, so with the hunks it would be a finding.
+            write_file(&repo, "src/mid.rs", &format!("{caller}\n// end\n"));
+        }
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "head"]);
+        let head_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+        let store_path = repo.join(".devmap.sqlite");
+        seed_generation_with_edges(
+            &store_path,
+            &head_sha,
+            &[(
+                "src/mid.rs",
+                "src/core.rs",
+                "src/mid.rs::run_mid",
+                "src/core.rs::compute",
+                1.0,
+            )],
+        );
+        let store = Store::open(&store_path).unwrap();
+        let run = |use_cache: bool| {
+            let opts = BreakingCheckOptions {
+                include_routes: false,
+                use_cache,
+                ..BreakingCheckOptions::default()
+            };
+            check_range(&repo, &store, &base_sha, "HEAD", &opts)
+        };
+        let whole = run(false);
+        assert_eq!(whole.blocking_count, 1, "{whole:?}");
+        assert!(whole.degraded.is_empty(), "{whole:?}");
+
+        // `git diff --name-status` needs no file content; the hunks do.
+        let object = repo.join(".git/objects").join(&lost[..2]).join(&lost[2..]);
+        let away = repo.join(".git/away");
+        fs::rename(&object, &away).unwrap();
+        let blind = run(true);
+        assert_eq!(blind.verdict, verdict, "{blind:?}");
+        assert_eq!(blind.blocking_count, blocking, "{blind:?}");
+        assert_eq!(blind.degraded.len(), 1, "{blind:?}");
+        assert_eq!(blind.degraded[0].code, "git_diff_failed");
+
+        // Once they can be read again, the partial answer is not served.
+        fs::rename(&away, &object).unwrap();
+        let again = run(true);
+        assert!(!again.cache_stats.range_cache_hit, "{again:?}");
+        assert!(again.degraded.is_empty(), "{again:?}");
+        assert!(run(true).cache_stats.range_cache_hit);
+        let _ = fs::remove_dir_all(&repo);
+    }
 }

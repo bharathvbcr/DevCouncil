@@ -2,6 +2,7 @@ package prgate
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -388,7 +389,7 @@ func Evaluate(in EvalInput) Report {
 
 	var diffCheckQ *DiffCheckQualification
 	if in.DiffCheck != nil || in.DiffCheckErr != nil {
-		dcQ, dcFindings, dcDegraded := QualifyDiffCheck(in.DiffCheck, in.DiffCheckErr, in.HeadSHA, mode)
+		dcQ, dcFindings, dcDegraded := QualifyDiffCheck(in.DiffCheck, in.DiffCheckErr, in.MergeBaseSHA, in.HeadSHA, mode)
 		diffCheckQ = &dcQ
 		for _, item := range dcFindings {
 			findings = append(findings, item)
@@ -405,6 +406,9 @@ func Evaluate(in EvalInput) Report {
 	blockingBreaking := mode == "enforce"
 	previewSkippedRecorded := false
 	previewDegradedReason := ""
+	// Why a preview that ran is not the whole answer. The check it belongs to
+	// still failed when a preview found a break.
+	previewPartialReason := ""
 	previewsSorted := append([]PreviewCheckResult(nil), in.Previews...)
 	sort.Slice(previewsSorted, func(i, j int) bool {
 		pi := previewsSorted[i].Path
@@ -437,7 +441,9 @@ func Evaluate(in EvalInput) Report {
 			continue
 		}
 		if p.Err != nil || p.Report == nil {
-			if previewDegradedReason == "" {
+			if p.Report != nil {
+				previewPartialReason = "preview_unavailable"
+			} else if previewDegradedReason == "" {
 				previewDegradedReason = "preview_unavailable"
 			}
 			degraded = append(degraded, DegradedItem{
@@ -445,7 +451,9 @@ func Evaluate(in EvalInput) Report {
 				Path:    redactedPath,
 				Message: FixedDegradedMessage("preview_unavailable"),
 			})
-			continue
+			if p.Report == nil {
+				continue
+			}
 		}
 		if !p.Report.DeltaAvailable || p.Report.ParseStatus == "Failed" || p.Report.ComparedAgainst == "unreadable" {
 			if previewDegradedReason == "" {
@@ -515,6 +523,10 @@ func Evaluate(in EvalInput) Report {
 			Code:    "preview_skipped_files",
 			Message: FixedDegradedMessage("preview_skipped_files"),
 		})
+	}
+
+	if previewDegradedReason == "" && previewFindingSeq == 0 {
+		previewDegradedReason = previewPartialReason
 	}
 
 	// Evaluate DevMap API shape-check mismatches and scan completeness.
@@ -785,12 +797,12 @@ func Evaluate(in EvalInput) Report {
 		FullSuiteFallback:       blastQ.FullSuiteFallback,
 		GatesRun:                gatesRun,
 		Coverage:                cov,
-		Blast:                   blastQ,
+		Blast:                   redactBlast(blastQ),
 		Breaking:                breakingQ,
 		DiffCheck:               diffCheckQ,
 		Structural:              structuralSummary,
-		MergeTree:               in.MergeTree,
-		MergeQueuePlan:          in.MergeQueuePlan,
+		MergeTree:               redactMergeTree(in.MergeTree),
+		MergeQueuePlan:          redactMergeQueuePlan(in.MergeQueuePlan),
 		MergeQueueLabels:        in.MergeQueueLabels,
 		MergeQueueExternalScope: in.MergeQueueExternalScope,
 		Findings:                findings,
@@ -1014,6 +1026,89 @@ func redactSecretPath(p string) string {
 	return p
 }
 
+// redactPathList is redactPaths in the producer's order, nil when empty.
+func redactPathList(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make([]string, len(paths))
+	for i, p := range paths {
+		out[i] = redactSecretPath(p)
+	}
+	return out
+}
+
+// redactSymbolIn withholds a symbol name declared in a secret-spelled file: a
+// qualified name spells its file.
+func redactSymbolIn(file, symbol string) string {
+	if policy.SecretPathSpelling(file) {
+		return policy.WithheldSecretPath
+	}
+	return symbol
+}
+
+// redactMergeTree copies the summary with secret-spelled paths withheld. The
+// caller's value is left as it was.
+func redactMergeTree(in *MergeTreeSummary) *MergeTreeSummary {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.Results = slices.Clone(in.Results)
+	for i := range out.Results {
+		out.Results[i].ConflictPaths = redactPathList(out.Results[i].ConflictPaths)
+	}
+	return &out
+}
+
+// redactBlast withholds them in the reasons a blast is incomplete, whose paths
+// are those of the changed files as git spells them. QualifyBlast built those
+// lists, so no caller's value changes.
+func redactBlast(q BlastQualification) BlastQualification {
+	for i := range q.Degraded {
+		q.Degraded[i].Path = redactSecretPath(q.Degraded[i].Path)
+	}
+	for i := range q.Notices {
+		q.Notices[i].Path = redactSecretPath(q.Notices[i].Path)
+	}
+	if env := q.CompletenessEnvelope; env != nil {
+		for i := range env.Unattributed {
+			env.Unattributed[i].Path = redactSecretPath(env.Unattributed[i].Path)
+		}
+	}
+	return q
+}
+
+// redactMergeQueuePlan is redactMergeTree for the merge-queue plan, whose
+// conflict matrix names files and the symbols in them.
+func redactMergeQueuePlan(in *devmap.MergeQueuePlanReport) *devmap.MergeQueuePlanReport {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.ConflictMatrix = slices.Clone(in.ConflictMatrix)
+	for i := range out.ConflictMatrix {
+		edge := &out.ConflictMatrix[i]
+		edge.AddedPathCollisions = redactPathList(edge.AddedPathCollisions)
+		edge.MergeTreePaths = redactPathList(edge.MergeTreePaths)
+		edge.DirectSymbols = slices.Clone(edge.DirectSymbols)
+		for j := range edge.DirectSymbols {
+			s := &edge.DirectSymbols[j]
+			s.QualifiedName = redactSymbolIn(s.FilePath, s.QualifiedName)
+			s.FilePath = redactSecretPath(s.FilePath)
+		}
+		edge.CallerCalleeEdges = slices.Clone(edge.CallerCalleeEdges)
+		for j := range edge.CallerCalleeEdges {
+			l := &edge.CallerCalleeEdges[j]
+			l.CallerSymbol = redactSymbolIn(l.CallerFile, l.CallerSymbol)
+			l.CalleeSymbol = redactSymbolIn(l.CalleeFile, l.CalleeSymbol)
+			l.CallerFile = redactSecretPath(l.CallerFile)
+			l.CalleeFile = redactSecretPath(l.CalleeFile)
+		}
+	}
+	return &out
+}
+
 func redactPaths(paths []string) []string {
 	if len(paths) == 0 {
 		return []string{}
@@ -1024,6 +1119,16 @@ func redactPaths(paths []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// safeRef is safeWord for a git ref, which also spells `/`, `-` and `.`. The
+// characters gitrev admits in a ref token can close neither a code span nor a
+// table cell.
+func safeRef(s string) string {
+	if !gitrev.IsRefToken(s) {
+		return "unknown"
+	}
+	return s
 }
 
 func safeWord(s string) string {
@@ -1165,16 +1270,17 @@ func buildPRGateChecks(
 		add("devmap_shape_check", verify.CheckStatusPassed, "")
 	}
 
-	// 4. devmap_diff_check
+	// 4. devmap_diff_check. Here and in 5 a check that found a break failed,
+	// even when it could not read everything.
 	switch {
 	case diffCheckQ == nil:
 		add("devmap_diff_check", verify.CheckStatusNotApplicable, "not_configured")
 	case diffCheckQ.Error:
 		add("devmap_diff_check", verify.CheckStatusNotRun, diffCheckQ.ErrorCode)
-	case !diffCheckQ.Complete:
-		add("devmap_diff_check", verify.CheckStatusNotRun, "diff_check_incomplete")
 	case diffCheckQ.FindingsCount > 0:
 		add("devmap_diff_check", verify.CheckStatusFailed, "breaking_change_detected")
+	case !diffCheckQ.Complete:
+		add("devmap_diff_check", verify.CheckStatusNotRun, "diff_check_incomplete")
 	default:
 		add("devmap_diff_check", verify.CheckStatusPassed, "")
 	}
@@ -1185,6 +1291,8 @@ func buildPRGateChecks(
 		add("breaking_check", verify.CheckStatusNotApplicable, "not_configured")
 	case breakingQ.Error:
 		add("breaking_check", verify.CheckStatusNotRun, breakingQ.ErrorCode)
+	case breakingQ.BlockingCount > 0:
+		add("breaking_check", verify.CheckStatusFailed, "breaking_change_detected")
 	case in.Breaking != nil && len(in.Breaking.Degraded) > 0:
 		code := safeWord(in.Breaking.Degraded[0].Code)
 		if code == "unknown" {
@@ -1193,7 +1301,7 @@ func buildPRGateChecks(
 		add("breaking_check", verify.CheckStatusNotRun, code)
 	case in.Breaking != nil && in.Breaking.Verdict == "degraded":
 		add("breaking_check", verify.CheckStatusNotRun, "breaking_check_unavailable")
-	case breakingQ.BlockingCount > 0 || (in.Breaking != nil && len(in.Breaking.Findings) > 0):
+	case in.Breaking != nil && len(in.Breaking.Findings) > 0:
 		add("breaking_check", verify.CheckStatusFailed, "breaking_change_detected")
 	default:
 		add("breaking_check", verify.CheckStatusPassed, "")

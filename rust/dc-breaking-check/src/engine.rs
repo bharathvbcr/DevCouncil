@@ -3,9 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use devmap_query::StackedStore;
+use devmap_query::overlay::WorktreeOverlay;
+use devmap_query::{Cancel, StackedStore};
 use devmap_store::Store;
 
+use crate::cache::{range_variant, worktree_state, CachedVerdict};
 use crate::callers::{
     resolve_callers_transitive, resolve_callers_transitive_from, CallerSource, DiffUpdateContext,
 };
@@ -42,15 +44,24 @@ impl<'a> BreakingCheckSource<'a> {
         }
     }
 
+    /// What a stacked lane lays over [`Self::primary_store`].
+    fn delta(self) -> Option<&'a WorktreeOverlay> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Stacked(stacked) => Some(stacked.overlay()),
+        }
+    }
+
     fn evaluate_routes(
         self,
         repo_root: &Path,
         changed_files: &BTreeSet<String>,
-    ) -> anyhow::Result<Vec<RouteContractFinding>> {
+        cancel: &Cancel,
+    ) -> anyhow::Result<Option<Vec<RouteContractFinding>>> {
         match self {
-            Self::Plain(store) => evaluate_route_contracts(repo_root, store, changed_files),
+            Self::Plain(store) => evaluate_route_contracts(repo_root, store, changed_files, cancel),
             Self::Stacked(stacked) => {
-                evaluate_route_contracts_stacked(repo_root, stacked, changed_files)
+                evaluate_route_contracts_stacked(repo_root, stacked, changed_files, cancel)
             }
         }
     }
@@ -59,7 +70,8 @@ impl<'a> BreakingCheckSource<'a> {
 /// Evaluate breaking changes across an arbitrary git commit range `base_rev..head_rev`.
 ///
 /// Reuses generation-keyed SQLite caches in `devmap-store`:
-/// - Range verdict cache keyed by `(base_sha, head_sha, generation_id, extractor_mode)`
+/// - Range verdict cache keyed by `(base_sha, head_sha, generation_id)` and what else
+///   decides a verdict ([`range_variant`], [`CachedVerdict`])
 /// - Per-file declaration hash cache keyed by `(file_path, content_sha256, extractor_mode)`
 pub fn check_range(
     repo_root: &Path,
@@ -82,13 +94,36 @@ pub fn check_range_with_cache(
     head_rev: &str,
     opts: &BreakingCheckOptions,
 ) -> BreakingCheckReport {
-    check_range_source(
+    check_range_cancellable(
         repo_root,
-        BreakingCheckSource::Plain(store),
+        store,
         cache_store,
         base_rev,
         head_rev,
         opts,
+        &Cancel::new(),
+    )
+}
+
+/// [`check_range_with_cache`], stopped when `cancel` is tripped. A stopped run
+/// carries a degraded row and caches no verdict; the per-file declarations it
+/// had finished stay cached for the next run.
+pub fn check_range_cancellable(
+    repo_root: &Path,
+    store: &Store,
+    cache_store: Option<&Store>,
+    base_rev: &str,
+    head_rev: &str,
+    opts: &BreakingCheckOptions,
+    cancel: &Cancel,
+) -> BreakingCheckReport {
+    check_range_source(
+        repo_root,
+        BreakingCheckSource::Plain(store),
+        cache_store,
+        (base_rev, head_rev),
+        opts,
+        cancel,
     )
 }
 
@@ -119,9 +154,9 @@ pub fn check_range_stacked_with_cache(
         repo_root,
         BreakingCheckSource::Stacked(stacked),
         cache_store,
-        base_rev,
-        head_rev,
+        (base_rev, head_rev),
         opts,
+        &Cancel::new(),
     )
 }
 
@@ -129,9 +164,9 @@ fn check_range_source(
     repo_root: &Path,
     source: BreakingCheckSource<'_>,
     cache_store: Option<&Store>,
-    base_rev: &str,
-    head_rev: &str,
+    (base_rev, head_rev): (&str, &str),
     opts: &BreakingCheckOptions,
+    cancel: &Cancel,
 ) -> BreakingCheckReport {
     let mode = active_extractor_mode();
     let store = source.primary_store();
@@ -193,27 +228,54 @@ fn check_range_source(
         }
     };
 
-    // 4. Range-level cache lookup keyed by (base_sha, head_sha, generation_id, extractor_mode).
-    if opts.use_cache {
+    let cancelled = || {
+        BreakingCheckReport::degraded(
+            &base_sha,
+            &head_sha,
+            generation_id,
+            DegradedReason {
+                code: "cancelled".to_string(),
+                path: None,
+                message: "breaking-check was cancelled before it finished".to_string(),
+            },
+            mode,
+        )
+    };
+
+    // 4. Range-level cache lookup. An index whose content cannot be named
+    //    cannot be told from another one, so nothing is cached for it.
+    let indexed = opts
+        .use_cache
+        .then(|| store.latest_file_hashes().ok())
+        .flatten();
+    let on_disk = || {
+        let indexed = indexed.as_ref()?;
+        Some(worktree_state(repo_root, indexed, source.delta()))
+    };
+    let variant = indexed
+        .as_ref()
+        .map(|indexed| range_variant(indexed, source.delta(), mode, opts));
+    if let Some(variant) = variant.as_deref() {
         if let Some(gen_id) = generation_id {
             let cached_raw = cache_store
                 .and_then(|cs| {
-                    cs.get_breaking_range_verdict(&base_sha, &head_sha, gen_id, mode)
+                    cs.get_breaking_range_verdict(&base_sha, &head_sha, gen_id, variant)
                         .ok()
                         .flatten()
                 })
                 .or_else(|| {
                     store
-                        .get_breaking_range_verdict(&base_sha, &head_sha, gen_id, mode)
+                        .get_breaking_range_verdict(&base_sha, &head_sha, gen_id, variant)
                         .ok()
                         .flatten()
                 });
             if let Some(cached_json) = cached_raw {
-                if let Ok(mut cached_report) =
-                    serde_json::from_str::<BreakingCheckReport>(&cached_json)
-                {
-                    cached_report.cache_stats.range_cache_hit = true;
-                    return cached_report;
+                if let Ok(cached) = serde_json::from_str::<CachedVerdict>(&cached_json) {
+                    if cached.scanned.is_none() || cached.scanned == on_disk() {
+                        let mut cached_report = cached.report;
+                        cached_report.cache_stats.range_cache_hit = true;
+                        return cached_report;
+                    }
                 }
             }
         }
@@ -236,7 +298,17 @@ fn check_range_source(
             );
         }
     };
-    let changed_lines = diff_changed_lines(repo_root, &base_sha, &head_sha).unwrap_or_default();
+    let mut degraded: Vec<DegradedReason> = Vec::new();
+    // Without the hunks every caller in a changed file counts as updated, so
+    // a break found stands and a caller left behind may be missed.
+    let changed_lines = diff_changed_lines(repo_root, &base_sha, &head_sha).unwrap_or_else(|err| {
+        degraded.push(DegradedReason {
+            code: "git_diff_failed".to_string(),
+            path: None,
+            message: format!("failed to read changed lines {base_sha}..{head_sha}: {err}"),
+        });
+        Default::default()
+    });
 
     let mut diff_ctx = DiffUpdateContext {
         changed_files: changed_file_set(&changed_files),
@@ -249,7 +321,6 @@ fn check_range_source(
         extractor_mode: mode.to_string(),
         ..CacheStats::default()
     };
-    let mut degraded: Vec<DegradedReason> = Vec::new();
 
     // First pass: extract base & head declarations for each eligible source file
     // so `diff_ctx` knows every symbol modified in the PR before caller walks.
@@ -264,6 +335,9 @@ fn check_range_source(
     let mut pending: Vec<PendingFileEval> = Vec::with_capacity(changed_files.len());
 
     for cf in &changed_files {
+        if cancel.is_cancelled() {
+            return cancelled();
+        }
         if !devmap_extract::is_indexable_source(&cf.path) {
             cache_stats.files_skipped_unchanged += 1;
             continue;
@@ -379,6 +453,7 @@ fn check_range_source(
             opts.min_confidence,
             opts.max_transitive_depth,
             &diff_ctx,
+            cancel,
         ) {
             Ok(res) => (res.callers, res.ambiguous_callers),
             Err(err) => {
@@ -403,9 +478,16 @@ fn check_range_source(
     }
 
     // Third pass: unified route contract & API impact checks.
+    let mut scanned = None;
     let route_contracts = if opts.include_routes && generation_id.is_some() {
-        match source.evaluate_routes(repo_root, &diff_ctx.changed_files) {
-            Ok(rc) => rc,
+        // Taken before the scan, so that an edit made during it is not missed.
+        let before = on_disk();
+        match source.evaluate_routes(repo_root, &diff_ctx.changed_files, cancel) {
+            Ok(Some(rc)) => {
+                scanned = before;
+                rc
+            }
+            Ok(None) => Vec::new(),
             Err(err) => {
                 degraded.push(DegradedReason {
                     code: "route_contract_check_failed".to_string(),
@@ -429,16 +511,20 @@ fn check_range_source(
         cache_stats,
     );
 
-    // Populate range verdict cache if clean/blocking and generation exists.
-    if opts.use_cache && report.verdict != BreakingVerdict::Degraded {
+    // Populate range verdict cache if nothing degraded and generation exists.
+    if let Some(variant) = variant.filter(|_| report.degraded.is_empty()) {
         if let Some(gen_id) = generation_id {
-            if let Ok(serialized) = serde_json::to_string(&report) {
+            let cached = CachedVerdict {
+                scanned,
+                report: report.clone(),
+            };
+            if let Ok(serialized) = serde_json::to_string(&cached) {
                 let target = cache_store.unwrap_or(store);
                 let _ = target.put_breaking_range_verdict(
                     &base_sha,
                     &head_sha,
                     gen_id,
-                    mode,
+                    &variant,
                     &serialized,
                 );
             }
@@ -846,10 +932,11 @@ fn assemble_report(
     let blocking_count = findings.iter().filter(|f| f.blocking).count();
     let advisory_count = findings.len().saturating_sub(blocking_count);
 
-    let verdict = if !degraded.is_empty() {
-        BreakingVerdict::Degraded
-    } else if blocking_count > 0 {
+    // A break that was found is one, whatever else could not be read.
+    let verdict = if blocking_count > 0 {
         BreakingVerdict::Blocking
+    } else if !degraded.is_empty() {
+        BreakingVerdict::Degraded
     } else {
         BreakingVerdict::Pass
     };

@@ -79,11 +79,13 @@ impl<'a> CallerSource<'a> {
         targets: &[String],
         exclude_file: &str,
         min_confidence: f32,
+        cancel: &Cancel,
     ) -> anyhow::Result<Option<CallersPage>> {
+        cancel.check()?;
         match self {
             Self::Plain(store) => Ok(store.callers_page(targets, exclude_file, min_confidence)?),
             Self::Stacked(stacked) => {
-                stacked.callers_page(targets, exclude_file, min_confidence, &Cancel::new())
+                stacked.callers_page(targets, exclude_file, min_confidence, cancel)
             }
         }
     }
@@ -105,11 +107,13 @@ pub fn resolve_callers_transitive(
         min_confidence,
         max_depth,
         ctx,
+        &Cancel::new(),
     )
 }
 
 /// Walk direct and transitive callers of `at_risk_symbols` declared in `source_file`
-/// over either a standalone [`Store`] or a [`StackedStore`].
+/// over either a standalone [`Store`] or a [`StackedStore`]. An `Err` once
+/// `cancel` is tripped: a walk that stopped early is not a caller list.
 pub fn resolve_callers_transitive_from(
     source: CallerSource<'_>,
     at_risk_symbols: &[String],
@@ -117,13 +121,14 @@ pub fn resolve_callers_transitive_from(
     min_confidence: f32,
     max_depth: usize,
     ctx: &DiffUpdateContext,
+    cancel: &Cancel,
 ) -> anyhow::Result<ResolvedCallers> {
     if at_risk_symbols.is_empty() {
         return Ok(ResolvedCallers::default());
     }
 
     let capped_depth = max_depth.clamp(1, MAX_TRANSITIVE_DEPTH);
-    let page = source.callers_page(at_risk_symbols, source_file, min_confidence)?;
+    let page = source.callers_page(at_risk_symbols, source_file, min_confidence, cancel)?;
     let Some(page) = page else {
         return Ok(ResolvedCallers::default());
     };
@@ -180,7 +185,7 @@ pub fn resolve_callers_transitive_from(
             .collect();
         let frontier: Vec<String> = batch.into_iter().map(|(_, sym)| sym).collect();
 
-        let next_page = source.callers_page(&frontier, "", min_confidence)?;
+        let next_page = source.callers_page(&frontier, "", min_confidence, cancel)?;
         let Some(next_page) = next_page else {
             continue;
         };

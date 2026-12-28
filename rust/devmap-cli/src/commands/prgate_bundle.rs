@@ -518,8 +518,18 @@ fn run_previews_stage(
         let spec = format!("{merge_base}:{p}");
 
         // Check whether the file existed at merge_base; newly added files have
-        // no prior symbols to remove or break.
-        match run_git_bounded(root, &["cat-file", "-e", &spec], deadline, 1024) {
+        // no prior symbols to remove or break. `ls-tree` lists nothing for an
+        // absent path and fails for an unreadable one; `cat-file` fails for both.
+        let list = [
+            "--literal-pathspecs",
+            "ls-tree",
+            "--full-tree",
+            "-z",
+            merge_base,
+            "--",
+            p,
+        ];
+        match run_git_bounded(root, &list, deadline, 64 * 1024) {
             GitOutcome::TimedOut => {
                 out.push(PreviewBundleItem {
                     path: p.to_string(),
@@ -529,8 +539,16 @@ fn run_previews_stage(
                 });
                 continue;
             }
-            GitOutcome::Failed(_) => {
-                // Absent at merge_base — skip silently, matching runPRGatePreviews.
+            GitOutcome::Failed(err) => {
+                out.push(PreviewBundleItem {
+                    path: p.to_string(),
+                    report: None,
+                    error: Some(err),
+                    skipped: false,
+                });
+                continue;
+            }
+            GitOutcome::Ok(entry) if entry.is_empty() || entry.starts_with(b"160000 ") => {
                 continue;
             }
             GitOutcome::Ok(_) => {}
