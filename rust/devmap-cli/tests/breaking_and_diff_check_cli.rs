@@ -682,15 +682,15 @@ fn a_cached_route_verdict_is_checked_against_the_indexed_files_not_git() {
     fs::write(&ignored, "mine.ts\n").unwrap();
     let ignored_arg = ignored.to_str().unwrap();
     git(&repo.root, &["config", "core.excludesFile", ignored_arg]);
-    let mut others = vec!["nest/other.ts", "mine.ts", "new/other.ts"];
+    let others = vec!["nest/other.ts", "mine.ts", "new/other.ts"];
     // Git does not name the target of this link, and neither does the index.
     #[cfg(unix)]
-    {
+    let others = {
         fs::create_dir_all(repo.root.join("gen")).unwrap();
         write(&repo, "gen/.gitignore", "*\n");
         std::os::unix::fs::symlink("gen/client.ts", repo.root.join("link.ts")).unwrap();
-        others.push("gen/client.ts");
-    }
+        [others, vec!["gen/client.ts"]].concat()
+    };
     for other in &others {
         write(&repo, other, &client("data.name"));
     }

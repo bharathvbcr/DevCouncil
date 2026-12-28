@@ -586,8 +586,10 @@ fn preview_of_an_unreadable_base_is_an_error_not_a_new_file() {
     fs::write(repo.root.join("old.py"), "def n():\n    return 2\n").unwrap();
     let base = repo.commit("base");
     fs::write(repo.root.join("a.py"), "def b():\n    return 1\n").unwrap();
-    // Read as a pathspec, `:a.py` is `a.py`, which the base has.
-    fs::rename(repo.root.join("old.py"), repo.root.join(":a.py")).unwrap();
+    // Read as a pathspec, `:a.py` is `a.py`, which the base has. Windows allows
+    // no colon in a name.
+    let new = if cfg!(windows) { "new.py" } else { ":a.py" };
+    fs::rename(repo.root.join("old.py"), repo.root.join(new)).unwrap();
     repo.commit("head");
     repo.build();
     // A submodule has no file to preview, and its commit is in another repository.
@@ -609,10 +611,11 @@ fn preview_of_an_unreadable_base_is_an_error_not_a_new_file() {
         .join(".git/objects")
         .join(&tree[..2])
         .join(&tree[2..]);
-    let whole = bundle(&repo, &base, &head, &["a.py", ":a.py"]);
+    let whole = bundle(&repo, &base, &head, &["a.py", new]);
     assert_eq!(whole["previews"].as_array().unwrap().len(), 1, "{whole}");
 
-    fs::remove_file(&object).unwrap();
+    // Git makes it read-only, which Windows may refuse to delete.
+    fs::rename(&object, repo.root.join(".git/gone")).unwrap();
     let broken = bundle(&repo, &base, &head, &["a.py"]);
     assert!(broken["previews"][0]["error"].is_string(), "{broken}");
 }

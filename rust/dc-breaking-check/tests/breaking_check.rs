@@ -687,7 +687,7 @@ fn an_ordinary_range_is_whole_and_a_pure_rename_updates_no_caller() {
             |repo| {
                 write_file(repo, "src/mid.rs", CALLER);
                 write_file(repo, "src/gone.rs", "pub fn gone() {}\n");
-                write_file(repo, "src/nul.rs", "// \0 a\n");
+                write_file(repo, "src/zero.rs", "// \0 a\n");
                 write_file(repo, "logo.png", "\0 a\n");
                 let commit = "1".repeat(40);
                 let link = format!("160000,{commit},sub.rs");
@@ -702,7 +702,7 @@ fn an_ordinary_range_is_whole_and_a_pure_rename_updates_no_caller() {
                     run_git(repo, &["config", "core.fileMode", "false"]);
                 }
                 fs::remove_file(repo.join("src/gone.rs")).unwrap();
-                write_file(repo, "src/nul.rs", "// \0 b\n");
+                write_file(repo, "src/zero.rs", "// \0 b\n");
                 write_file(repo, "logo.png", "\0 b\n");
                 write_file(repo, "src/empty.rs", "");
                 write_file(repo, "src/new.rs", "pub fn new() {}\n");
