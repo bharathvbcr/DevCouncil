@@ -451,8 +451,9 @@ fn findings_are_kept_when_the_changed_hunks_cannot_be_read() {
         write_file(&repo, "src/core.rs", "pub fn compute(x: i32, y: i32) {}\n");
         write_file(&repo, "notes.txt", "new\n");
         if caller_edited {
-            // Not the caller itself, so with the hunks it would be a finding.
-            write_file(&repo, "src/mid.rs", &format!("{caller}\n// end\n"));
+            // Not the caller itself, so with the hunks it would be a finding. Above
+            // it, because without a parser a symbol is taken to run to the end of the file.
+            write_file(&repo, "src/mid.rs", &format!("// start\n\n{caller}"));
         }
         run_git(&repo, &["add", "."]);
         run_git(&repo, &["commit", "-m", "head"]);
