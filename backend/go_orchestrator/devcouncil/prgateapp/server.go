@@ -914,15 +914,16 @@ func reviewDispatchKey(installationID int64, owner, repo string, pullNumber int,
 // because what the head took over from it is in the new range. The `before`
 // commit of a `synchronize` webhook is no substitute: it was pushed, but its
 // review may have failed, been skipped or still be running, and what it changed
-// would then never be reviewed.
-func (s *Server) resolveLastReviewedSHA(job prGateJob) string {
+// would then never be reviewed. review is the reviewDispatchKey of the review that
+// now starts.
+func (s *Server) resolveLastReviewedSHA(job prGateJob, review string) string {
 	if job.pullNumber > 0 {
 		key := prKey{
 			installationID: job.installation.ID,
 			repo:           strings.ToLower(job.owner + "/" + job.repoName),
 			number:         job.pullNumber,
 		}
-		if recorded := s.lastReviewed.get(key); gitrev.IsSHA40(recorded.sha) && recorded.baseRef == job.baseRef && recorded.sha != job.headSHA && recorded.sha != job.baseSHA {
+		if recorded := s.lastReviewed.begin(key, review); gitrev.IsSHA40(recorded.sha) && recorded.baseRef == job.baseRef && recorded.sha != job.headSHA && recorded.sha != job.baseSHA {
 			return recorded.sha
 		}
 	}
@@ -980,7 +981,7 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 		ToolVersion:    job.toolVersion,
 	}
 
-	lastReviewedSHA := s.resolveLastReviewedSHA(job)
+	lastReviewedSHA := s.resolveLastReviewedSHA(job, dispatchKey)
 
 	var (
 		devMapSlices []ReviewDispatchDevMapSlice

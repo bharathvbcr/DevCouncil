@@ -156,6 +156,40 @@ func TestAFailingPullRequestKeepsGettingFullReviews(t *testing.T) {
 			t.Errorf("last reviewed = %q after a blocker, want a full review", third.LastReviewedSHA)
 		}
 	})
+
+	// Reviews of older pushes are not stopped, so results can overlap. The second
+	// review was full, and what it finds can be in what the first one passed.
+	for name, order := range map[string][]string{
+		"the older one passes last":  {"second", "first"},
+		"the older one passes first": {"first", "second"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newIncrementalHarness(t)
+			first := h.push("opened", mainBase, head1)
+			second := h.push("synchronize", mainBase, head2)
+			for _, which := range order {
+				if which == "first" {
+					h.finish(first, dc.VerdictPassed, nil, nil)
+				} else {
+					h.finish(second, dc.VerdictFailed, []dc.ReviewFinding{blocker}, nil)
+				}
+			}
+			if third := h.push("synchronize", mainBase, head3); third.LastReviewedSHA != "" {
+				t.Errorf("last reviewed = %q after a blocker, want a full review", third.LastReviewedSHA)
+			}
+		})
+	}
+
+	t.Run("a push while an older review runs", func(t *testing.T) {
+		h := newIncrementalHarness(t)
+		first := h.push("opened", mainBase, head1)
+		second := h.push("synchronize", mainBase, head2)
+		h.finish(first, dc.VerdictPassed, nil, nil)
+		if third := h.push("synchronize", mainBase, head3); third.LastReviewedSHA != "" {
+			t.Errorf("last reviewed = %q while a full review runs, want a full review", third.LastReviewedSHA)
+		}
+		h.finish(second, dc.VerdictFailed, []dc.ReviewFinding{blocker}, nil)
+	})
 }
 
 func TestTheCheckSaysWhatTheReviewCovered(t *testing.T) {

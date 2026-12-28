@@ -240,7 +240,7 @@ func (s *Server) handleReviewCallback(w http.ResponseWriter, r *http.Request) {
 				s.lastReviewed.forget(key)
 			} else if scopeKnown && reviewIsWhole(payload) && len(payload.FilesReviewed) > 0 && containsAll(payload.FilesReviewed, pending.changedFiles) {
 				// The next review starts from here, so only when nothing was left out.
-				s.lastReviewed.set(key, reviewedHead{sha: payload.HeadSHA, baseRef: pending.baseRef})
+				s.lastReviewed.advance(key, pending.dispatchKey, reviewedHead{sha: payload.HeadSHA, baseRef: pending.baseRef})
 			}
 		}
 		// Also after a restart or a timeout, both of which forgot it.

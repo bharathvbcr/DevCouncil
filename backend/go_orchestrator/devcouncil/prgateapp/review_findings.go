@@ -193,50 +193,61 @@ type inlineReviewResult struct {
 type reviewedHead struct{ sha, baseRef string }
 
 // lastReviewedMemory tracks the last successfully reviewed head per pull request,
-// bounded to DefaultDeliveryMaxEntries.
+// and which review was started last. It keeps DefaultDeliveryMaxEntries.
 type lastReviewedMemory struct {
-	mu    sync.Mutex
-	heads map[prKey]reviewedHead
-	order []prKey
+	mu      sync.Mutex
+	entries map[prKey]lastReviewedEntry
+	order   []prKey
+}
+
+type lastReviewedEntry struct {
+	head   reviewedHead
+	newest string // reviewDispatchKey of the review that was started last
 }
 
 func newLastReviewedMemory() *lastReviewedMemory {
-	return &lastReviewedMemory{heads: make(map[prKey]reviewedHead)}
+	return &lastReviewedMemory{entries: make(map[prKey]lastReviewedEntry)}
 }
 
-func (m *lastReviewedMemory) get(key prKey) reviewedHead {
-	if m == nil {
-		return reviewedHead{}
-	}
+// begin notes that a review starts and returns the head it can start from.
+func (m *lastReviewedMemory) begin(key prKey, review string) reviewedHead {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.heads[key]
-}
-
-func (m *lastReviewedMemory) set(key prKey, head reviewedHead) {
-	if m == nil || !gitrev.IsSHA40(head.sha) {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if _, exists := m.heads[key]; !exists {
+	entry, exists := m.entries[key]
+	if !exists {
 		if len(m.order) >= DefaultDeliveryMaxEntries {
-			delete(m.heads, m.order[0])
+			delete(m.entries, m.order[0])
 			m.order = m.order[1:]
 		}
 		m.order = append(m.order, key)
 	}
-	m.heads[key] = head
+	entry.newest = review
+	m.entries[key] = entry
+	return entry.head
 }
 
-func (m *lastReviewedMemory) forget(key prKey) {
-	if m == nil {
+// advance records the head of a clean review, unless a newer one has started
+// since. The newer one did not start from this head, so it can still find a
+// blocker in what this one passed, and the next review must not skip that.
+func (m *lastReviewedMemory) advance(key prKey, review string, head reviewedHead) {
+	if !gitrev.IsSHA40(head.sha) {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.heads, key)
-	m.order = slices.DeleteFunc(m.order, func(k prKey) bool { return k == key })
+	if entry, ok := m.entries[key]; ok && entry.newest == review {
+		entry.head = head
+		m.entries[key] = entry
+	}
+}
+
+func (m *lastReviewedMemory) forget(key prKey) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if entry, ok := m.entries[key]; ok {
+		entry.head = reviewedHead{}
+		m.entries[key] = entry
+	}
 }
 
 // inlineReviewMemory holds what became of the inline comments of each result, by

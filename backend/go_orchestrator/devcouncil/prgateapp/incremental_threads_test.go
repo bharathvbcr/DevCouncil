@@ -248,21 +248,25 @@ func TestSynchronizeWebhookPropagatesLastReviewedSHAAndSliceSince(t *testing.T) 
 	if len(disp.reqs) != 2 || disp.reqs[1].LastReviewedSHA != "" || runner.sliceCalls[1].Since != baseSHA {
 		t.Fatalf("a push over an unreviewed commit must be reviewed in full: reqs=%+v slices=%+v", disp.reqs, runner.sliceCalls)
 	}
-	disp.reqs, runner.sliceCalls = disp.reqs[:1], runner.sliceCalls[:1]
 
-	// 2. Complete review callback for head1 so server tracks lastReviewed = head1.
+	// 2. Complete that newest review, so the server tracks lastReviewed = head1b.
+	record := makeSignedReviewRecord(t, keyID, priv, dc.VerdictPassed, nil)
+	record.SubjectHash, record.CriterionSHA256 = testReviewDigests(baseSHA, head1b)
+	if err := record.Sign(keyID, priv); err != nil {
+		t.Fatal(err)
+	}
 	cbPayload := ReviewCallbackPayload{
 		Schema:         ReviewCallbackSchema,
-		JobID:          "deliv-1",
+		JobID:          "deliv-1b",
 		InstallationID: 99,
-		CheckRunID:     disp.reqs[0].CheckRunID,
+		CheckRunID:     disp.reqs[1].CheckRunID,
 		Owner:          "acme",
 		Repo:           "widget",
 		PullNumber:     42,
 		BaseSHA:        baseSHA,
-		HeadSHA:        head1,
+		HeadSHA:        head1b,
 		FilesReviewed:  []string{"file01.go"},
-		ReviewRecord:   makeSignedReviewRecord(t, keyID, priv, dc.VerdictPassed, nil),
+		ReviewRecord:   record,
 		Redaction:      "dcredact",
 	}
 	cbBytes, _ := json.Marshal(cbPayload)
@@ -276,28 +280,28 @@ func TestSynchronizeWebhookPropagatesLastReviewedSHAAndSliceSince(t *testing.T) 
 		t.Fatalf("callback status=%d body=%s", cbRR.Code, cbRR.Body.String())
 	}
 
-	// 3. Synchronize push to head2: LastReviewedSHA and SlicePROptions.Since must be head1.
-	sendWebhook("deliv-2", "synchronize", head1, head2)
-	if len(disp.reqs) != 2 {
-		t.Fatalf("expected 2 dispatches, got %d", len(disp.reqs))
+	// 3. Synchronize push to head2: LastReviewedSHA and SlicePROptions.Since must be head1b.
+	sendWebhook("deliv-2", "synchronize", head1b, head2)
+	if len(disp.reqs) != 3 {
+		t.Fatalf("expected 3 dispatches, got %d", len(disp.reqs))
 	}
-	if disp.reqs[1].LastReviewedSHA != head1 {
-		t.Fatalf("expected LastReviewedSHA=%q on synchronize, got %q", head1, disp.reqs[1].LastReviewedSHA)
+	if disp.reqs[2].LastReviewedSHA != head1b {
+		t.Fatalf("expected LastReviewedSHA=%q on synchronize, got %q", head1b, disp.reqs[2].LastReviewedSHA)
 	}
-	if runner.sliceCalls[1].Since != head1 {
-		t.Fatalf("expected incremental SlicePROptions.Since=%q, got %q", head1, runner.sliceCalls[1].Since)
+	if runner.sliceCalls[2].Since != head1b {
+		t.Fatalf("expected incremental SlicePROptions.Since=%q, got %q", head1b, runner.sliceCalls[2].Since)
 	}
 
-	// 4. Force-push to head3 where incremental slice fails on head1 -> falls back to baseSHA and clears LastReviewedSHA.
+	// 4. Force-push to head3 where incremental slice fails on head1b -> falls back to baseSHA and clears LastReviewedSHA.
 	runner.mu.Lock()
-	runner.failIfSince = head1
+	runner.failIfSince = head1b
 	runner.mu.Unlock()
 	sendWebhook("deliv-3", "synchronize", head2, head3)
-	if len(disp.reqs) != 3 {
-		t.Fatalf("expected 3 dispatches after force-push fallback, got %d", len(disp.reqs))
+	if len(disp.reqs) != 4 {
+		t.Fatalf("expected 4 dispatches after force-push fallback, got %d", len(disp.reqs))
 	}
-	if disp.reqs[2].LastReviewedSHA != "" {
-		t.Fatalf("expected empty LastReviewedSHA after force-push slice fallback, got %q", disp.reqs[2].LastReviewedSHA)
+	if disp.reqs[3].LastReviewedSHA != "" {
+		t.Fatalf("expected empty LastReviewedSHA after force-push slice fallback, got %q", disp.reqs[3].LastReviewedSHA)
 	}
 	if got := runner.sliceCalls[len(runner.sliceCalls)-1].Since; got != baseSHA {
 		t.Fatalf("expected fallback SlicePROptions.Since=%q, got %q", baseSHA, got)
