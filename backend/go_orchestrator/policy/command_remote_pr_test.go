@@ -114,18 +114,18 @@ func TestApprovalTicketVerifyConsumeReplayAndTamper(t *testing.T) {
 	verifier := NewTicketVerifier([]ed25519.PublicKey{pub}, ledger).WithClock(func() time.Time { return now.Add(time.Minute) })
 
 	// Altered head_oid in command -> hard denial, nonce NOT consumed.
-	mergeWrongOID := "gh pr merge 42 --squash --match-head-commit " + otherOID
+	mergeWrongOID := "gh pr merge 42 --squash --repo acme/waylode --match-head-commit " + otherOID
 	if err := verifier.VerifyAndConsumeForCommand(ticket, mergeWrongOID, ""); err == nil || !strings.Contains(err.Error(), "head_oid mismatch") {
 		t.Fatalf("expected head_oid mismatch error, got: %v", err)
 	}
 
 	// Missing --match-head-commit on merge -> hard denial.
-	if err := verifier.VerifyAndConsumeForCommand(ticket, "gh pr merge 42 --squash", ""); err == nil {
+	if err := verifier.VerifyAndConsumeForCommand(ticket, "gh pr merge 42 --squash --repo acme/waylode", ""); err == nil || !strings.Contains(err.Error(), "--match-head-commit") {
 		t.Fatalf("expected error when --match-head-commit is omitted on merge")
 	}
 
 	// Valid command succeeds and consumes nonce.
-	mergeCmd := "gh pr merge 42 --squash --match-head-commit " + oid
+	mergeCmd := "gh pr merge 42 --squash --repo acme/waylode --match-head-commit " + oid
 	if err := verifier.VerifyAndConsumeForCommand(ticket, mergeCmd, ""); err != nil {
 		t.Fatalf("expected valid ticket to succeed, got: %v", err)
 	}

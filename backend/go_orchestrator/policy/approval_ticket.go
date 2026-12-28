@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -27,10 +28,13 @@ const DefaultClockSkew = 30 * time.Second
 
 // BulkPlanItem is one pinned PR mutation inside an approval ticket or BulkPlan.
 type BulkPlanItem struct {
-	Number       uint64 `json:"number"`
-	Action       string `json:"action"` // "merge" | "close"
-	HeadOID      string `json:"head_oid"`
-	Method       string `json:"method,omitempty"` // "merge" | "squash" | "rebase" (for merge)
+	Number  uint64 `json:"number"`
+	Action  string `json:"action"` // "create" | "review" | "ready" | "merge" | "close" | "reopen"
+	HeadOID string `json:"head_oid"`
+	// Method says how, and is signed: "merge" (the default), "squash" or "rebase"
+	// for merge; "approve", "comment" or "request-changes" for review; "undo" for
+	// a ready that turns the PR back into a draft. Other actions have none.
+	Method       string `json:"method,omitempty"`
 	DeleteBranch bool   `json:"delete_branch,omitempty"`
 	Comment      string `json:"comment,omitempty"`
 }
@@ -57,6 +61,39 @@ func KeyIDForPublicKey(pub ed25519.PublicKey) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+func normalizeAction(action string) string {
+	return strings.ToLower(strings.TrimSpace(action))
+}
+
+// planMethod returns the signed method of an item, or an error if its action is
+// unknown or its method does not belong to the action.
+func planMethod(item BulkPlanItem) (string, error) {
+	method := strings.ToLower(strings.TrimSpace(item.Method))
+	var allowed []string
+	switch normalizeAction(item.Action) {
+	case "merge":
+		if method == "" {
+			method = "merge"
+		}
+		allowed = []string{"merge", "squash", "rebase"}
+	case "review":
+		allowed = []string{"approve", "comment", "request-changes"}
+	case "ready":
+		allowed = []string{"", "undo"}
+	case "close":
+		// v1 has always ignored a method here, so a signed plan may carry one.
+		return "", nil
+	case "create", "reopen":
+		allowed = []string{""}
+	default:
+		return "", fmt.Errorf("unsupported action %q", item.Action)
+	}
+	if !slices.Contains(allowed, method) {
+		return "", fmt.Errorf("invalid %s method %q", normalizeAction(item.Action), item.Method)
+	}
+	return method, nil
+}
+
 // ComputePlanDigest computes the canonical SHA-256 hex digest over a repository
 // slug and ordered list of BulkPlanItem mutations. Both Go and Rust compute
 // the identical byte sequence.
@@ -74,27 +111,27 @@ func ComputePlanDigest(repo string, items []BulkPlanItem) (string, error) {
 	b.WriteString(repo)
 	b.WriteByte('\n')
 	for i, item := range items {
-		if item.Number == 0 {
-			return "", fmt.Errorf("approval plan item %d has invalid PR number 0", i)
-		}
-		action := strings.ToLower(strings.TrimSpace(item.Action))
-		if action != "merge" && action != "close" {
-			return "", fmt.Errorf("approval plan item %d has unsupported action %q", i, item.Action)
+		action := normalizeAction(item.Action)
+		method, err := planMethod(item)
+		if err != nil {
+			return "", fmt.Errorf("approval plan item %d (#%d): %w", i, item.Number, err)
 		}
 		headOID := strings.ToLower(strings.TrimSpace(item.HeadOID))
-		if !isHexOID(headOID) {
-			return "", fmt.Errorf("approval plan item %d (#%d) has invalid head_oid %q", i, item.Number, item.HeadOID)
-		}
-		method := strings.ToLower(strings.TrimSpace(item.Method))
-		if action == "merge" {
-			if method == "" {
-				method = "merge"
-			}
-			if method != "merge" && method != "squash" && method != "rebase" {
-				return "", fmt.Errorf("approval plan item %d (#%d) has invalid merge method %q", i, item.Number, item.Method)
+		if action == "create" {
+			// There is no pull request yet, so there is nothing to pin.
+			if item.Number != 0 || headOID != "" {
+				return "", fmt.Errorf("approval plan item %d (create) must have no PR number and no head_oid", i)
 			}
 		} else {
-			method = ""
+			if item.Number == 0 {
+				return "", fmt.Errorf("approval plan item %d has invalid PR number 0", i)
+			}
+			if !isHexOID(headOID) {
+				return "", fmt.Errorf("approval plan item %d (#%d) has invalid head_oid %q", i, item.Number, item.HeadOID)
+			}
+		}
+		if item.DeleteBranch && action != "merge" && action != "close" {
+			return "", fmt.Errorf("approval plan item %d (%s) cannot delete a branch", i, action)
 		}
 		delStr := "false"
 		if item.DeleteBranch {
@@ -366,52 +403,82 @@ func (v *TicketVerifier) VerifyTicket(ticket *ApprovalTicket) error {
 	return nil
 }
 
-// VerifyAndConsumeForCommand verifies the ticket, confirms the remote PR
-// mutation command matches an item pinned in the signed plan (including PR
-// number, action, and head_oid), and atomically consumes the single-use nonce.
+// VerifyAndConsumeForCommand verifies the ticket, confirms that the command does
+// exactly what one item of the signed plan says, and consumes that item. Each
+// item of a plan can be used once.
+//
+// The command must be one plain `gh pr` command that names its repository (see
+// parseApprovalCommand). A merge must pin the signed head with
+// --match-head-commit. gh has no such flag for the other actions, so for those
+// headOIDHint should be the pull request's current head; if it is empty, the
+// signed head is not compared.
 func (v *TicketVerifier) VerifyAndConsumeForCommand(ticket *ApprovalTicket, command string, headOIDHint string) error {
 	if err := v.VerifyTicket(ticket); err != nil {
 		return err
 	}
-	mut, ok := ParseRemotePrMutation(command)
-	if !ok {
-		return errors.New("command is not a recognized remote PR mutation")
+	cmd, err := parseApprovalCommand(command)
+	if err != nil {
+		return err
 	}
-	if mut.Number == 0 {
-		return errors.New("remote PR mutation command does not name a concrete PR number")
+	if !strings.EqualFold(cmd.repo, strings.TrimSpace(ticket.Repo)) {
+		return fmt.Errorf(
+			"repository mismatch: command targets %s, signed approval ticket authorizes %s",
+			cmd.repo, ticket.Repo,
+		)
 	}
-	effectiveHead := strings.ToLower(strings.TrimSpace(mut.HeadOID))
-	if effectiveHead == "" {
-		effectiveHead = strings.ToLower(strings.TrimSpace(headOIDHint))
-	}
-	if mut.Action == "merge" && effectiveHead == "" {
+	if cmd.action == "merge" && cmd.headOID == "" {
 		return errors.New("gh pr merge requires --match-head-commit matching the signed approval plan")
 	}
 
-	matched := false
-	for _, item := range ticket.Items {
-		if item.Number != mut.Number {
+	var mismatch error
+	for idx, item := range ticket.Items {
+		action := normalizeAction(item.Action)
+		if item.Number != cmd.number || action != cmd.action {
 			continue
 		}
-		itemAction := strings.ToLower(strings.TrimSpace(item.Action))
-		if mut.Action != "api_mutation" && itemAction != mut.Action {
+		if err := matchPlanItem(item, cmd, headOIDHint); err != nil {
+			mismatch = err
 			continue
 		}
-		if effectiveHead != "" && !strings.EqualFold(item.HeadOID, effectiveHead) {
+		consumeKey := ticket.Nonce
+		if len(ticket.Items) > 1 {
+			consumeKey = fmt.Sprintf("%s:%d:%s:%d", ticket.Nonce, idx, action, item.Number)
+		}
+		return v.ledger.Consume(consumeKey, ticket.TicketID, ticket.PlanDigest, v.nowFn())
+	}
+	if mismatch != nil {
+		return mismatch
+	}
+	return fmt.Errorf(
+		"PR #%d (%s) is not authorized by signed approval ticket %s",
+		cmd.number, cmd.action, ticket.TicketID,
+	)
+}
+
+// matchPlanItem compares what the command does with what was signed for the same
+// action on the same pull request.
+func matchPlanItem(item BulkPlanItem, cmd approvalCommand, headOIDHint string) error {
+	signedHead := strings.ToLower(strings.TrimSpace(item.HeadOID))
+	for _, head := range []string{cmd.headOID, strings.ToLower(strings.TrimSpace(headOIDHint))} {
+		if signedHead != "" && head != "" && head != signedHead {
 			return fmt.Errorf(
 				"PR #%d head_oid mismatch: command targets %s, signed approval ticket pins %s",
-				mut.Number, effectiveHead, item.HeadOID,
+				cmd.number, head, item.HeadOID,
 			)
 		}
-		matched = true
-		break
 	}
-	if !matched {
+	signedMethod, err := planMethod(item)
+	if err != nil {
+		return err
+	}
+	if cmd.method != signedMethod {
 		return fmt.Errorf(
-			"PR #%d (%s) is not authorized by signed approval ticket %s",
-			mut.Number, mut.Action, ticket.TicketID,
+			"PR #%d %s method mismatch: command uses %q, signed approval ticket says %q",
+			cmd.number, cmd.action, cmd.method, signedMethod,
 		)
 	}
-
-	return v.ledger.Consume(ticket.Nonce, ticket.TicketID, ticket.PlanDigest, v.nowFn())
+	if cmd.deleteBranch && !item.DeleteBranch {
+		return fmt.Errorf("PR #%d: the signed approval ticket does not allow deleting the branch", cmd.number)
+	}
+	return nil
 }
