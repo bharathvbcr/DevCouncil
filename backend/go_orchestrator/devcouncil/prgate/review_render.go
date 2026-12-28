@@ -217,6 +217,12 @@ type ThreadReconciliationScope struct {
 	// ReviewedFiles lists repository-relative file paths evaluated during an
 	// incremental review. Ignored when FullPR is true.
 	ReviewedFiles []string
+	// Incomplete is true when the review may have missed a finding that is still
+	// open. Nothing is resolved then.
+	Incomplete bool
+	// KeepFiles lists files with an open finding that has no fingerprint, so it
+	// cannot be told apart from the threads there. Those threads stay open.
+	KeepFiles []string
 }
 
 // BotLoginMatches reports whether a GraphQL comment author matches expectedBotLogin.
@@ -244,8 +250,12 @@ func BotLoginMatches(authorType, authorLogin, expectedBotLogin string) bool {
 // PlanResolvedThreads selects the GraphQL node IDs of unresolved, bot-authored
 // threads carrying a valid `<!-- devcouncil:finding v1 ... -->` marker whose
 // fingerprints are absent from activeFingerprints and whose file path is within
-// scope (either FullPR or listed in scope.ReviewedFiles).
+// scope (either FullPR or listed in scope.ReviewedFiles). An incomplete review
+// resolves nothing, and no thread in scope.KeepFiles is resolved.
 func PlanResolvedThreads(threads []ReviewThread, activeFingerprints map[string]bool, scope ThreadReconciliationScope) []string {
+	if scope.Incomplete {
+		return nil
+	}
 	var reviewedSet map[string]bool
 	if !scope.FullPR {
 		if len(scope.ReviewedFiles) == 0 {
@@ -276,6 +286,9 @@ func PlanResolvedThreads(threads []ReviewThread, activeFingerprints map[string]b
 		if !scope.FullPR && !reviewedSet[strings.TrimSpace(th.Path)] {
 			continue
 		}
+		if slices.Contains(scope.KeepFiles, strings.TrimSpace(th.Path)) {
+			continue
+		}
 		stillActive := false
 		for _, fp := range markers {
 			if activeFingerprints[fp] {
@@ -294,7 +307,9 @@ func PlanResolvedThreads(threads []ReviewThread, activeFingerprints map[string]b
 
 // ResolveAddressedThreads lists review threads on a pull request, selects
 // addressed bot-authored fingerprinted threads within scope via
-// PlanResolvedThreads, and resolves each via resolver.
+// PlanResolvedThreads, and resolves each via resolver. activeComments are all
+// open findings, those without a line included. One without a fingerprint keeps
+// every thread in its file open, and one that also names no file keeps them all.
 func ResolveAddressedThreads(
 	ctx context.Context,
 	lister ReviewThreadLister,
@@ -304,20 +319,28 @@ func ResolveAddressedThreads(
 	activeComments []PullRequestReviewComment,
 	scope ThreadReconciliationScope,
 ) (int, error) {
-	if lister == nil || resolver == nil || prNumber <= 0 {
+	if lister == nil || resolver == nil || prNumber <= 0 || scope.Incomplete {
 		return 0, nil
 	}
+	active := make(map[string]bool, len(activeComments))
+	keep := slices.Clone(scope.KeepFiles)
+	for _, c := range activeComments {
+		path := strings.TrimSpace(c.Path)
+		switch {
+		case c.Fingerprint != "":
+			active[c.Fingerprint] = true
+		case path == "":
+			return 0, nil
+		default:
+			keep = append(keep, path)
+		}
+	}
+	scope.KeepFiles = keep
 	listCtx, cancel := context.WithTimeout(ctx, reviewCommentListTimeout)
 	threads, err := lister.ListPullRequestReviewThreads(listCtx, owner, repo, prNumber)
 	cancel()
 	if err != nil {
 		return 0, err
-	}
-	active := make(map[string]bool, len(activeComments))
-	for _, c := range activeComments {
-		if c.Fingerprint != "" {
-			active[c.Fingerprint] = true
-		}
 	}
 	toResolve := PlanResolvedThreads(threads, active, scope)
 	resolved := 0

@@ -212,7 +212,8 @@ func (s *Server) handleReviewCallback(w http.ResponseWriter, r *http.Request) {
 		if payload.CheckRunID > 0 {
 			s.reviewed.SeenOrRecord(reviewCheckKey(payload))
 		}
-		if payload.PullNumber > 0 && gitrev.IsSHA40(payload.HeadSHA) {
+		// The next review starts from here, so only when nothing was left out.
+		if payload.PullNumber > 0 && reviewIsWhole(payload) {
 			s.lastReviewed.set(prKey{
 				installationID: payload.InstallationID,
 				repo:           strings.ToLower(payload.Owner + "/" + payload.Repo),
@@ -240,6 +241,12 @@ func (s *Server) handleReviewCallback(w http.ResponseWriter, r *http.Request) {
 		"check_run_id": outID,
 		"conclusion":   checkReq.Conclusion,
 	})
+}
+
+// reviewIsWhole reports whether every reviewer finished and the worker reported no
+// error. A signed record can say otherwise, and then findings may be missing.
+func reviewIsWhole(payload ReviewCallbackPayload) bool {
+	return strings.TrimSpace(payload.Error) == "" && prgate.ReviewersFinished(payload.ReviewRecord.Reviewers)
 }
 
 func (s *Server) verifyCallbackTimestamp(tsHeader string) bool {

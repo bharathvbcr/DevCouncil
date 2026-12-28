@@ -119,9 +119,38 @@ func (art ManviReviewArtifact) unplacedFindings() []dc.ReviewFinding {
 	return findings
 }
 
-// findingPath is the file in a finding's "path:line", or "" if it names none. The
+// incomplete reports whether the review may leave out a finding that is still
+// open: a reviewer did not finish, or an unanchored finding cannot be read. An
+// artifact with no review record is taken at its word.
+func (art ManviReviewArtifact) incomplete() bool {
+	var ids []string
+	var record struct {
+		Reviewers []dc.ReviewerRun   `json:"reviewers"`
+		Findings  []dc.ReviewFinding `json:"findings"`
+	}
+	if len(art.UnanchoredFindings) > 0 && json.Unmarshal(art.UnanchoredFindings, &ids) != nil {
+		return true
+	}
+	if len(art.ReviewRecord) > 0 && json.Unmarshal(art.ReviewRecord, &record) != nil {
+		return true
+	}
+	if slices.ContainsFunc(ids, func(id string) bool {
+		return !slices.ContainsFunc(record.Findings, func(f dc.ReviewFinding) bool { return f.ID == id })
+	}) {
+		return true
+	}
+	return !ReviewersFinished(record.Reviewers)
+}
+
+// ReviewersFinished reports whether every reviewer completed. The findings of
+// one that failed or was cancelled are missing from the review.
+func ReviewersFinished(runs []dc.ReviewerRun) bool {
+	return !slices.ContainsFunc(runs, func(run dc.ReviewerRun) bool { return run.Status != dc.ReviewerCompleted })
+}
+
+// FindingPath is the file in a finding's "path:line", or "" if it names none. The
 // line is dropped: the finding is unplaced because that line is not to be trusted.
-func findingPath(location string) string {
+func FindingPath(location string) string {
 	path := strings.TrimSpace(location)
 	if at := strings.LastIndexByte(path, ':'); at >= 0 && strings.Trim(path[at+1:], "0123456789") == "" {
 		path = path[:at]
@@ -190,11 +219,12 @@ func parseManviReviewArtifactWithScope(raw []byte, commitID string) (PullRequest
 		if err != nil {
 			return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, err
 		}
-		unplaced = append(unplaced, PullRequestReviewComment{Path: findingPath(f.Location), Body: body, Severity: string(f.Severity)})
+		unplaced = append(unplaced, PullRequestReviewComment{Path: FindingPath(f.Location), Body: body, Severity: string(f.Severity)})
 	}
 	scope := ThreadReconciliationScope{
 		FullPR:        strings.TrimSpace(art.IncrementalFromSHA) == "",
 		ReviewedFiles: slices.Clone(art.FilesReviewed),
+		Incomplete:    art.incomplete(),
 	}
 	return PullRequestReviewRequest{
 		CommitID: commitID,
@@ -427,7 +457,7 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 			return failClosed("devcouncil pr-gate: review artifact head_sha does not match metadata head_sha")
 		}
 		hasReviewArtifact = true
-		activeReviewComments = slices.Clone(reviewReq.Comments)
+		activeReviewComments = slices.Concat(reviewReq.Comments, reviewReq.Unplaced)
 		reconcileScope = scope
 		// Optional, so a PostClient that cannot list comments only loses the
 		// check for repeats.

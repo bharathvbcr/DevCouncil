@@ -81,7 +81,6 @@ type prGateJob struct {
 	baseRef      string
 	baseSHA      string
 	headSHA      string
-	beforeSHA    string
 	pullNumber   int
 	repository   RepositoryBody
 	installation InstallationRef
@@ -343,7 +342,6 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		baseRef         string
 		baseSHA         string
 		headSHA         string
-		beforeSHA       string
 		pullNumber      int
 		headRef         string
 		crossRepository bool
@@ -368,11 +366,6 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		baseRef = normalizeBranchRef(ev.PullRequest.Base.Ref)
 		baseSHA = ev.PullRequest.Base.SHA
 		headSHA = ev.PullRequest.Head.SHA
-		if ev.Action == "synchronize" {
-			if candidate := strings.TrimSpace(ev.Before); gitrev.IsSHA40(candidate) {
-				beforeSHA = candidate
-			}
-		}
 		pullNumber = ev.PullRequest.Number
 		if pullNumber == 0 {
 			pullNumber = ev.Number
@@ -457,7 +450,6 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		baseRef:         baseRef,
 		baseSHA:         baseSHA,
 		headSHA:         headSHA,
-		beforeSHA:       beforeSHA,
 		pullNumber:      pullNumber,
 		repository:      repository,
 		installation:    installation,
@@ -915,10 +907,11 @@ func reviewDispatchKey(installationID int64, owner, repo string, pullNumber int,
 	return fmt.Sprintf("%d:%s/%s#%d:%s..%s", installationID, strings.ToLower(owner), strings.ToLower(repo), pullNumber, baseSHA, headSHA)
 }
 
-// resolveLastReviewedSHA returns the best incremental anchor commit for a pull
-// request: the last successfully reviewed head SHA tracked for this PR, or the
-// `before` SHA from a `synchronize` webhook. Returns "" when no valid distinct
-// commit is available.
+// resolveLastReviewedSHA returns the last head of this pull request whose review
+// completed, or "" when none is known, which asks for a full review. The `before`
+// commit of a `synchronize` webhook is no substitute: it was pushed, but its
+// review may have failed, been skipped or still be running, and what it changed
+// would then never be reviewed.
 func (s *Server) resolveLastReviewedSHA(job prGateJob) string {
 	if job.pullNumber > 0 {
 		key := prKey{
@@ -929,9 +922,6 @@ func (s *Server) resolveLastReviewedSHA(job prGateJob) string {
 		if recorded := s.lastReviewed.get(key); gitrev.IsSHA40(recorded) && recorded != job.headSHA && recorded != job.baseSHA {
 			return recorded
 		}
-	}
-	if gitrev.IsSHA40(job.beforeSHA) && job.beforeSHA != job.headSHA && job.beforeSHA != job.baseSHA {
-		return job.beforeSHA
 	}
 	return ""
 }

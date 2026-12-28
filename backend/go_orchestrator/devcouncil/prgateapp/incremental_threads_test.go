@@ -201,7 +201,6 @@ func TestSynchronizeWebhookPropagatesLastReviewedSHAAndSliceSince(t *testing.T) 
 		ev := PullRequestEvent{
 			Action: action,
 			Number: 42,
-			Before: before,
 			PullRequest: PullRequestBody{
 				Number: 42,
 				State:  "open",
@@ -212,7 +211,11 @@ func TestSynchronizeWebhookPropagatesLastReviewedSHAAndSliceSince(t *testing.T) 
 			Repository:   RepositoryBody{ID: 1, Name: "widget", FullName: "acme/widget", Private: true, Owner: AccountOwner{Login: "acme"}},
 			Installation: InstallationRef{ID: 99},
 		}
-		raw, _ := json.Marshal(ev)
+		// GitHub sends `before`, and it must not count as reviewed.
+		raw, _ := json.Marshal(struct {
+			PullRequestEvent
+			Before string `json:"before,omitempty"`
+		}{ev, before})
 		req := httptest.NewRequest(http.MethodPost, "/webhooks/github", bytes.NewReader(raw))
 		req.Header.Set("X-GitHub-Event", "pull_request")
 		req.Header.Set("X-GitHub-Delivery", deliveryID)
@@ -238,6 +241,14 @@ func TestSynchronizeWebhookPropagatesLastReviewedSHAAndSliceSince(t *testing.T) 
 	if runner.sliceCalls[0].Since != baseSHA {
 		t.Fatalf("expected initial SlicePROptions.Since=%q, got %q", baseSHA, runner.sliceCalls[0].Since)
 	}
+
+	// 1b. A push while that review is unfinished: still a full review.
+	head1b := strings.Repeat("e", 40)
+	sendWebhook("deliv-1b", "synchronize", head1, head1b)
+	if len(disp.reqs) != 2 || disp.reqs[1].LastReviewedSHA != "" || runner.sliceCalls[1].Since != baseSHA {
+		t.Fatalf("a push over an unreviewed commit must be reviewed in full: reqs=%+v slices=%+v", disp.reqs, runner.sliceCalls)
+	}
+	disp.reqs, runner.sliceCalls = disp.reqs[:1], runner.sliceCalls[:1]
 
 	// 2. Complete review callback for head1 so server tracks lastReviewed = head1.
 	cbPayload := ReviewCallbackPayload{
@@ -503,5 +514,51 @@ func TestHTTPGitHubClientGraphQLReviewThreadsAndNonRepeatableMutation(t *testing
 	mu.Unlock()
 	if attempts != 1 {
 		t.Fatalf("expected non-repeatable GraphQL mutation to attempt once on 502, got %d", attempts)
+	}
+}
+
+// A review that leaves something out must neither close threads nor become the
+// commit the next review starts from.
+func TestThreadsStayOpenWhenAFindingCannotBeMatched(t *testing.T) {
+	headSHA := strings.Repeat("b", 40)
+	fp := prgate.FindingFingerprint("file01.go", "bug", "old quote")
+	other := prgate.FindingFingerprint("file02.go", "bug", "other quote")
+	finished := []dc.ReviewerRun{{ID: "r1", Status: dc.ReviewerCompleted}}
+	open := func(location string) []dc.ReviewFinding {
+		return []dc.ReviewFinding{{ID: "f1", Severity: dc.SeverityMajor, Resolution: dc.ResolutionOpen, Summary: "Still bad", Location: location}}
+	}
+	for name, tc := range map[string]struct {
+		record dc.ReviewRecord
+		err    string
+		whole  bool
+		want   []string
+	}{
+		"clean":                       {dc.ReviewRecord{Reviewers: finished}, "", true, []string{"one", "two"}},
+		"same file, no quote":         {dc.ReviewRecord{Reviewers: finished, Findings: open("file01.go:3")}, "", true, []string{"two"}},
+		"same file, no line":          {dc.ReviewRecord{Reviewers: finished, Findings: open("file01.go")}, "", true, []string{"two"}},
+		"no file":                     {dc.ReviewRecord{Reviewers: finished, Findings: open("")}, "", true, nil},
+		"a reviewer failed":           {dc.ReviewRecord{Reviewers: append(slices.Clone(finished), dc.ReviewerRun{ID: "r2", Status: dc.ReviewerFailed})}, "", false, nil},
+		"the worker reported a fault": {dc.ReviewRecord{Reviewers: finished}, "budget spent", false, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gh := &threadCapableMockGitHub{headSHA: headSHA, threads: []prgate.ReviewThread{
+				{ID: "one", Path: "file01.go", BotAuthored: true, RootBody: "Old\n\n" + prgate.FindingMarker(fp)},
+				{ID: "two", Path: "file02.go", BotAuthored: true, RootBody: "Old\n\n" + prgate.FindingMarker(other)},
+			}}
+			srv := NewServer(ServerConfig{WebhookSecret: "wh", GitHub: gh, EnableInlineReviewComments: true, WorkerCount: 1})
+			defer func() { _ = srv.Shutdown(context.Background()) }()
+			payload := ReviewCallbackPayload{
+				JobID: "job", InstallationID: 1, CheckRunID: 10, Owner: "acme", Repo: "widget", PullNumber: 42,
+				BaseSHA: strings.Repeat("a", 40), HeadSHA: headSHA, ReviewRecord: tc.record, Error: tc.err,
+			}
+			if got := reviewIsWhole(payload); got != tc.whole {
+				t.Errorf("reviewIsWhole = %v, want %v", got, tc.whole)
+			}
+			placed, _ := placeableFindings(payload.ReviewRecord)
+			srv.postInlineReview(context.Background(), "tok", payload, placed)
+			if !slices.Equal(gh.resolvedIDs, tc.want) {
+				t.Errorf("resolved %v, want %v", gh.resolvedIDs, tc.want)
+			}
+		})
 	}
 }

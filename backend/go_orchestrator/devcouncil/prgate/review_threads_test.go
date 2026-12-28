@@ -578,3 +578,41 @@ func TestThreadResolutionPrecisionRecallBenchmark5Runs(t *testing.T) {
 		t.Fatalf("expected 1.0 precision and recall with zero variance, got precisions=%v recalls=%v", precisions, recalls)
 	}
 }
+
+func TestPostKeepsThreadsOpenWhenAFindingCannotBeMatched(t *testing.T) {
+	headSHA := strings.Repeat("b", 40)
+	thread := func(id, path string) ReviewThread {
+		return ReviewThread{ID: id, Path: path, BotAuthored: true, RootBody: "Old\n\n" + FindingMarker(FindingFingerprint(path, "bug", "old quote"))}
+	}
+	threads := []ReviewThread{thread("one", "file01.go"), thread("two", "file02.go")}
+	record := func(status, location string) string {
+		return `"review_record":{"reviewers":[{"id":"r1","status":"` + status + `"}],"findings":[{"id":"f1","severity":"major","resolution":"open","summary":"Bad","location":"` + location + `"}]}`
+	}
+	for name, tc := range map[string]struct {
+		extra string
+		want  []string
+	}{
+		"clean":                        {`"comments":[]`, []string{"one", "two"}},
+		"comment without a quote":      {`"comments":[{"path":"file01.go","line":3,"body":"Still bad"}]`, []string{"two"}},
+		"unplaced in the same file":    {`"unanchored_findings":["f1"],` + record("completed", "file01.go:3"), []string{"two"}},
+		"unplaced with no file":        {`"unanchored_findings":["f1"],` + record("completed", ""), nil},
+		"unplaced and not in a record": {`"unanchored_findings":["f1"]`, nil},
+		"unreadable unplaced list":     {`"unanchored_findings":{"f1":true}`, nil},
+		"unreadable record":            {`"review_record":[1]`, nil},
+		"a reviewer failed":            {record("failed", "file01.go:3"), nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req, _, scope, err := parseManviReviewArtifactWithScope([]byte(`{"reviewed_head_sha":"`+headSHA+`",`+tc.extra+`}`), headSHA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &threadAwarePostClient{threads: threads}
+			if _, err := ResolveAddressedThreads(context.Background(), client, client, "acme", "widget", 42, slices.Concat(req.Comments, req.Unplaced), scope); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(client.resolvedIDs, tc.want) {
+				t.Errorf("resolved %v, want %v", client.resolvedIDs, tc.want)
+			}
+		})
+	}
+}

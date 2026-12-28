@@ -316,6 +316,14 @@ func (s *Server) resolveAddressedThreads(ctx context.Context, token string, payl
 	scope := prgate.ThreadReconciliationScope{
 		FullPR:        strings.TrimSpace(payload.IncrementalFromSHA) == "",
 		ReviewedFiles: payload.FilesReviewed,
+		Incomplete:    !reviewIsWhole(payload),
+	}
+	// Findings that name no line are open too, though they have no comment.
+	activeComments = slices.Clone(activeComments)
+	for _, f := range payload.ReviewRecord.Findings {
+		if _, _, ok := parseFindingLocation(f.Location); !ok && f.Resolution == dc.ResolutionOpen {
+			activeComments = append(activeComments, PullRequestReviewComment{Path: prgate.FindingPath(f.Location)})
+		}
 	}
 	adapter := threadManagerAdapter{mgr: mgr, token: token}
 	resolved, err := prgate.ResolveAddressedThreads(ctx, adapter, adapter, payload.Owner, payload.Repo, payload.PullNumber, activeComments, scope)
