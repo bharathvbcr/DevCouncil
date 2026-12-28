@@ -8,7 +8,7 @@
 //! and full-workspace graph analysis when only a small set of files changed.
 //!
 //! What is kept is bounded by [`WarmStateConfig::memory_cap_bytes`] (default
-//! 2 GiB, configurable via `DEVMAP_WARM_STATE_MAX_MB` or builder API), compared
+//! 6 GiB, configurable via `DEVMAP_WARM_STATE_MAX_MB` or builder API), compared
 //! with the state's measured heap size. A workspace over the limit is not kept,
 //! and its next build reads the store. The limit is on what is kept between
 //! builds: a build needs memory of its own on top. Entries are evicted
@@ -29,8 +29,12 @@ use devmap_store::architecture::StoredArchitecture;
 
 use crate::heap_size::{block, grown_block, heap_bytes};
 
-/// Default hard cap on warm workspace state memory (2 GiB).
-pub const DEFAULT_WARM_STATE_MEMORY_CAP_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// Default hard cap on warm workspace state memory (6 GiB).
+///
+/// Room for a repository of about 6,000 files, whose state measured 5.0 GiB. A
+/// build that starts from a kept state and one that reads the store each win on
+/// some edits; the kept state wins where no line moves.
+pub const DEFAULT_WARM_STATE_MEMORY_CAP_BYTES: usize = 6 * 1024 * 1024 * 1024;
 /// Default idle eviction timeout for retained warm workspace state (5 minutes).
 pub const DEFAULT_WARM_STATE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -521,6 +525,19 @@ mod tests {
             estimated_bytes,
             last_accessed: Instant::now(),
         }
+    }
+
+    /// The largest state measured when the default was chosen: a repository of
+    /// 6,105 files, after a few updates. The default has to keep it.
+    #[test]
+    fn the_default_limit_keeps_the_largest_state_measured() {
+        let measured = 5_152 * 1024 * 1024;
+        let cache = WarmWorkspaceCache::new(WarmStateConfig {
+            memory_cap_bytes: DEFAULT_WARM_STATE_MEMORY_CAP_BYTES,
+            idle_timeout: Duration::ZERO,
+        });
+        assert!(cache.put(dummy_entry("/large", 1, measured)));
+        assert_eq!(cache.stats().entries, 1);
     }
 
     /// Every edit here changes what the index holds for the file; the last one
