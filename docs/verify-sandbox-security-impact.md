@@ -5,7 +5,9 @@ scrub.** The container rows below are an approved design, not scheduled.
 Reopen condition for Docker/Nix: a CI job with docker runs the real container
 test. This statement is the first acceptance criterion of task
 `dc-verify-isolated-sandbox` (ft-7121a94ba987a761beace32a7675461e).
-`verify.ParseSandbox` keeps refusing every value except `local`.
+`verify.ParseSandbox` accepts `local` and the read-only sandboxes (`readonly`,
+`seatbelt-ro`, `bwrap-ro`), and refuses every other value, `docker` and `nix`
+included.
 [Security boundaries](security.md) · [Documentation index](README.md)
 
 ## Implemented: local environment scrub

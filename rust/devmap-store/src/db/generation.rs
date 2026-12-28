@@ -1,3 +1,4 @@
+use super::integrity::StoredSummary;
 use super::{
     checked_span, fts_damage_reason, fts_match_query, lock_conn, refusal, sqlite_limit,
     stored_symbol_from_row, validate_head_sha, BuildHistoryRow, CachedSourceFreshness,
@@ -40,6 +41,10 @@ thread_local! {
     /// pins how many one `status` takes.
     #[cfg(test)]
     static STATUS_SNAPSHOTS: Cell<usize> = const { Cell::new(0) };
+    /// Whole-generation counts of the full-text index on this thread, for the
+    /// tests that pin when one is repeated.
+    #[cfg(test)]
+    pub(super) static FTS_REACHABLE_COUNTS: Cell<usize> = const { Cell::new(0) };
     #[cfg(test)]
     static FRESHNESS_INTERLEAVE: Cell<Option<fn(&Store)>> = const { Cell::new(None) };
     #[cfg(test)]
@@ -1853,19 +1858,27 @@ impl Store {
     /// - **Readable**, on every call: one MATCH for one of the generation's own
     ///   symbols, which has to walk the index structure and its postings. A
     ///   corrupt read is the unreadable case; ~0.1 ms.
-    /// - **Whole**, once per generation (see `fts_reachable`): how many of the
+    /// - **Whole**, once per state of the store (the watermark on disk answers
+    ///   for an unchanged one, or `fts_reachable` does): how many of the
     ///   generation's symbols the map and the index together still reach,
     ///   against how many it has. Fewer is the partial loss
     ///   `require_searchable_index` documents it cannot see.
     ///
     /// A MATCH that finds nothing for a symbol whose row is still reachable is
     /// reported too: the rows survived and the postings that find them did not.
-    /// Explicit FTS5 health probe tier separating hot-path readiness checks
-    /// from deep shadow-table and `fts5vocab` integrity scans.
+    /// `tier` separates hot-path readiness checks from deep shadow-table and
+    /// `fts5vocab` integrity scans. `stamp` is the [`ConnectionStamp`] read
+    /// before `snapshot` was taken.
+    ///
+    /// The second value is whether the caller may stamp the index verified. It is
+    /// true only when this call itself read everything the stamp claims, and only
+    /// for the store as it was at `stamp`: the caller hands `stamp.data_version`
+    /// on, and [`Self::record_fts_watermark`] refuses if it has moved.
     pub(super) fn fts_health_locked(
         &self,
         snapshot: &rusqlite::Transaction<'_>,
         generation: u32,
+        stamp: ConnectionStamp,
         node_count: usize,
         tier: FtsProbeTier,
     ) -> Result<(Option<String>, bool)> {
@@ -2009,16 +2022,21 @@ impl Store {
                 _ => Ok((None, can_refresh_watermark)),
             };
         }
-        let memo = self
-            .fts_reachable
-            .lock()
-            .ok()
-            .and_then(|cache| *cache)
-            .filter(|(cached, _)| *cached == generation)
-            .map(|(_, reachable)| reachable);
+        // A stamp vouches for a count made now, so a handle that can write one
+        // makes it. The held count is for the handles that cannot.
+        let memo = if can_refresh_watermark {
+            None
+        } else {
+            self.fts_reachable
+                .lock()
+                .ok()
+                .and_then(|held| Keyed::holds(&held, generation, stamp).copied())
+        };
         let reachable = match memo {
             Some(reachable) => reachable,
             None => {
+                #[cfg(test)]
+                FTS_REACHABLE_COUNTS.with(|counts| counts.set(counts.get() + 1));
                 let counted = snapshot.query_row(
                     "SELECT COUNT(*)
                        FROM generations g
@@ -2034,8 +2052,10 @@ impl Store {
                     Ok(count) => usize::try_from(count).unwrap_or(0),
                     Err(error) => return unreadable(error),
                 };
-                if let Ok(mut cache) = self.fts_reachable.lock() {
-                    *cache = Some((generation, reachable));
+                if !can_refresh_watermark {
+                    if let Ok(mut held) = self.fts_reachable.lock() {
+                        *held = Some(Keyed::new(generation, stamp, reachable));
+                    }
                 }
                 reachable
             }
@@ -2167,7 +2187,13 @@ impl Store {
                 params![generation],
                 |row| row.get::<_, i64>(0).map(|found| found as usize),
             )?;
-            match self.fts_health_locked(&snapshot, generation, has_nodes, FtsProbeTier::Fast) {
+            match self.fts_health_locked(
+                &snapshot,
+                generation,
+                stamp,
+                has_nodes,
+                FtsProbeTier::Fast,
+            ) {
                 Ok((reason, _needs_refresh)) => reason,
                 Err(error) => Some(fts_damage_reason(&format!(
                     "the full-text index (`nodes_fts`) could not be read: {error}"
@@ -2266,6 +2292,7 @@ impl Store {
     fn search_index_damage_at(&self, tier: FtsProbeTier) -> Result<Option<String>> {
         let whole = matches!(tier, FtsProbeTier::Deep { whole: true, .. });
         let conn = lock_conn(&self.conn)?;
+        let stamp = Self::connection_stamp(&conn)?;
         let (generation, result, needs_refresh) = {
             let snapshot = conn.unchecked_transaction()?;
             let Some(generation) = Self::latest_generation_id_locked(&snapshot)? else {
@@ -2284,21 +2311,24 @@ impl Store {
                 )?
             };
             let (result, needs_refresh) =
-                self.fts_health_locked(&snapshot, generation, node_count, tier)?;
+                self.fts_health_locked(&snapshot, generation, stamp, node_count, tier)?;
             (generation, result, needs_refresh)
         };
         if needs_refresh && !self.read_only {
-            if Self::relation_is_table(&conn, "generation_analysis_meta").unwrap_or(false) {
-                let _ = conn.execute(
-                    "DELETE FROM generation_analysis_meta WHERE generation_id = ?1",
-                    params![generation],
-                );
-            }
+            #[cfg(test)]
+            super::integrity::fire_stamp_interleave(super::integrity::StampStep::Checked);
             if whole {
-                let _ = self.vouch_for_fts(&conn, generation);
-            } else {
                 let _ =
-                    Self::record_fts_watermark(&conn, self.db_path.as_deref(), generation, false);
+                    self.vouch_for_fts(&conn, generation, stamp.data_version, StoredSummary::Drop);
+            } else {
+                let _ = Self::record_fts_watermark(
+                    &conn,
+                    self.db_path.as_deref(),
+                    generation,
+                    false,
+                    stamp.data_version,
+                    StoredSummary::Drop,
+                );
             }
         }
         Ok(result)
@@ -2331,6 +2361,7 @@ impl Store {
     /// so neither can drift from the writer.
     pub fn latest_analysis_status(&self) -> Result<Option<AnalysisStatus>> {
         let conn = lock_conn(&self.conn)?;
+        let stamp = Self::connection_stamp(&conn)?;
         // One snapshot for the generation id and the row it names, for the same
         // reason `status` takes one: resolving the newest generation and then
         // reading its analysis in two separate reads lets a prune between them
@@ -2339,11 +2370,9 @@ impl Store {
         let Some(generation) = Self::latest_generation_id_locked(&snapshot)? else {
             return Ok(None);
         };
-        if let Ok(cache) = self.generation_analysis_status.lock() {
-            if let Some((cached, status)) = cache.as_ref() {
-                if *cached == generation {
-                    return Ok(Some(status.clone()));
-                }
+        if let Ok(held) = self.generation_analysis_status.lock() {
+            if let Some(status) = Keyed::holds(&held, generation, stamp.data_version) {
+                return Ok(Some(status.clone()));
             }
         }
         let meta_json: Option<String> =
@@ -2381,8 +2410,8 @@ impl Store {
                 "stored generation analysis status is invalid: {error}"
             ))
         })?;
-        if let Ok(mut cache) = self.generation_analysis_status.lock() {
-            *cache = Some((generation, status.clone()));
+        if let Ok(mut held) = self.generation_analysis_status.lock() {
+            *held = Some(Keyed::new(generation, stamp.data_version, status.clone()));
         }
         Ok(Some(status))
     }
@@ -3323,6 +3352,7 @@ generation {latest}; run `devmap status` to re-verify",
             Some(generation) => self.fts_health_locked(
                 &snapshot,
                 generation,
+                stamp,
                 node_count,
                 FtsProbeTier::Deep {
                     whole: true,
@@ -3441,14 +3471,16 @@ generation {latest}; run `devmap status` to re-verify",
         drop(snapshot);
         if fts_needs_watermark_refresh && !self.read_only {
             if let Some(generation) = latest {
-                if Self::relation_is_table(&conn, "generation_analysis_meta").unwrap_or(false) {
-                    let _ = conn.execute(
-                        "DELETE FROM generation_analysis_meta WHERE generation_id = ?1",
-                        params![generation],
-                    );
-                }
-                let _ =
-                    Self::record_fts_watermark(&conn, self.db_path.as_deref(), generation, true);
+                #[cfg(test)]
+                super::integrity::fire_stamp_interleave(super::integrity::StampStep::Checked);
+                let _ = Self::record_fts_watermark(
+                    &conn,
+                    self.db_path.as_deref(),
+                    generation,
+                    true,
+                    stamp.data_version,
+                    StoredSummary::Drop,
+                );
             }
         }
         Ok(status)
@@ -3548,8 +3580,8 @@ generation {latest}; run `devmap status` to re-verify",
             if let Some((status_json, resolver_epoch, rate_json)) = meta_row {
                 let analysis_status = serde_json::from_str::<AnalysisStatus>(&status_json).ok();
                 if let Some(status) = &analysis_status {
-                    if let Ok(mut cache) = self.generation_analysis_status.lock() {
-                        *cache = Some((generation, status.clone()));
+                    if let Ok(mut held) = self.generation_analysis_status.lock() {
+                        *held = Some(Keyed::new(generation, stamp.data_version, status.clone()));
                     }
                 }
                 let rate = match rate_json {
@@ -3581,8 +3613,8 @@ generation {latest}; run `devmap status` to re-verify",
         };
         let parsed = parse_analysis_status_fields(&raw);
         if let Some(status) = &parsed.analysis_status {
-            if let Ok(mut cache) = self.generation_analysis_status.lock() {
-                *cache = Some((generation, status.clone()));
+            if let Ok(mut held) = self.generation_analysis_status.lock() {
+                *held = Some(Keyed::new(generation, stamp.data_version, status.clone()));
             }
         }
         if let Some(rate) = parsed.resolution_rate {

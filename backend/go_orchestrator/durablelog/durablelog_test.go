@@ -260,7 +260,7 @@ func TestRedactShapes(t *testing.T) {
 		"export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123":                 "ghp_abcdefghijklmnopqrstuvwxyz0123",
 		"jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk":       "eyJzdWIi",
 		"-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----": "MIIabc",
-		"AKIAABCDEFGHIJKLMNOP in env":                                            "AKIAABCDEFGHIJKLMNOP",
+		"AKIA" + "ABCDEFGHIJKLMNOP in env":                                       "AKIA" + "ABCDEFGHIJKLMNOP",
 		"client_secret='a b c d'":                                                "a b c d",
 	} {
 		out := Redact(in)
@@ -281,7 +281,7 @@ func TestRedactShapes(t *testing.T) {
 // repository's fail-closed token scrubber.
 func TestRedactCoversEveryFallbackScrubberShape(t *testing.T) {
 	for _, s := range []string{
-		"AKIAABCDEFGHIJKLMNOP", "github_pat_abcdefghijklmnopqrstuvwxyz", "ghp_abcdefghijklmnopqrstuvwxyz",
+		"AKIA" + "ABCDEFGHIJKLMNOP", "github_pat_abcdefghijklmnopqrstuvwxyz", "ghp_abcdefghijklmnopqrstuvwxyz",
 		"sk-ant-abcdefghijklmnopqrst", "sk-proj-abcdefghijklmnopqrst", "sk-or-v1-abcdefghijklmnopqrstuvwxyz", "sk-abcdefghijklmnopqrstuvwx",
 		"sk_live_abcdefghijkl", "whsec_abcdefghijklmnopqrstu", "AIzaabcdefghijklmnopqrstuvwxyz0123456", "GOCSPX-abcdefghijklmnopqrstuv",
 		"glpat-abcdefghijklmnopqrstuv", "xoxb-abcdefghijklmnopqrstuvw", "npm_abcdefghijklmnopqrstuvwxyz0123456", "hf_abcdefghijklmnopqrstuvwxyz",
