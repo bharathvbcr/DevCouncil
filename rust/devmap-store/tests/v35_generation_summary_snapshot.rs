@@ -9,8 +9,8 @@ use devmap_analyze::analyze;
 use devmap_extract::extract_file;
 use devmap_resolve::Resolver;
 use devmap_store::{
-    GenerationWriteOpts, Store, CURRENT_SCHEMA_VERSION, GENERATION_RETENTION,
-    MIN_READER_SCHEMA_VERSION, SUMMARY_SNAPSHOT_FORMAT_VERSION, SUMMARY_UNATTRIBUTED_SITES_PER_KEY,
+    GenerationWriteOpts, Store, CURRENT_SCHEMA_VERSION, GENERATION_RETENTION, SCHEMA_READER_FLOORS,
+    SUMMARY_SNAPSHOT_FORMAT_VERSION, SUMMARY_UNATTRIBUTED_SITES_PER_KEY,
 };
 use rusqlite::Connection;
 use std::fs;
@@ -90,7 +90,7 @@ fn run_pipeline(
 #[test]
 fn summary_snapshot_persists_and_matches_live_sqlite_ledger() {
     assert_eq!(CURRENT_SCHEMA_VERSION, 48);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+    assert!(SCHEMA_READER_FLOORS.contains(&(35, 30)));
 
     let dir = tmp_dir("parity");
     let db = dir.join("devmap.sqlite");

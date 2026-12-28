@@ -41,7 +41,10 @@ use devmap_analyze::analyze;
 use devmap_extract::extract_file;
 use devmap_extract::model::Extraction;
 use devmap_resolve::Resolver;
-use devmap_store::{GenerationWriteOpts, Store, CURRENT_SCHEMA_VERSION, MIN_READER_SCHEMA_VERSION};
+use devmap_store::{
+    GenerationWriteOpts, Store, CURRENT_SCHEMA_VERSION, MIN_READER_SCHEMA_VERSION,
+    SCHEMA_READER_FLOORS,
+};
 use rusqlite::{params, Connection};
 
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
@@ -236,7 +239,7 @@ fn reduce_to_v28(db: &Path) {
 fn a_new_store_holds_every_extraction_as_a_frame_with_its_entry_wiring() {
     let (dir, db) = written_store("frames");
     assert_eq!(CURRENT_SCHEMA_VERSION, 48);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+    assert!(SCHEMA_READER_FLOORS.contains(&(29, 29)));
     assert_eq!(
         one::<i64>(&db, "PRAGMA user_version"),
         i64::from(CURRENT_SCHEMA_VERSION)

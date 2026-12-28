@@ -1308,7 +1308,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
         "expected payload_nodes(name) lookup to use idx_payload_nodes_name, got: {nodes_by_name_plan}"
     );
 
-    // Confirm a v31+ store maintains the v30 reader compatibility floor.
+    // The store records the schema it stamps and the floor of that schema.
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
@@ -1325,9 +1325,10 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
     // route sites), v41 (#417, generation summary snapshots), v42 (#522,
     // dead-symbol test reachability), v43 (scoped attribution buckets), v44
     // (precomputed graph-intelligence summary tables), and v45 (body-token
-    // FTS) each raised the store schema; the reader floor stays at v30.
+    // FTS) each raised the store schema and kept the reader floor of v30. v48
+    // moved the attribution buckets and raised it.
     assert_eq!(version, 48);
-    assert_eq!(floor, 30);
+    assert_eq!(floor, 48);
 
     let _ = fs::remove_dir_all(&dir);
 }
