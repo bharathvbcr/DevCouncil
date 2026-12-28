@@ -92,6 +92,7 @@ type prGateJob struct {
 	crossRepository bool
 	prTitle         string
 	prBody          string
+	draft           bool
 	// run lets a newer push stop this job. Nil for a merge group.
 	run *prRun
 	// toolVersion is read once, when the job starts, and keys every verdict the
@@ -119,6 +120,7 @@ type Server struct {
 
 	runs          *prRegistry
 	dispatched    *DeliveryCache // reviews paid for, by reviewDispatchKey
+	drafts        draftReviews   // the draft checks those reviews replace, by the same key
 	reviewed      *DeliveryCache // checks that show a verified review, by reviewCheckKey
 	annotated     *DeliveryCache // results whose annotations were sent, by reviewResultKey
 	inlineReviews *inlineReviewMemory
@@ -345,6 +347,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		crossRepository bool
 		prTitle         string
 		prBody          string
+		draft           bool
 		updatedAt       string
 		repository      RepositoryBody
 		installation    InstallationRef
@@ -372,6 +375,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		crossRepository = ev.IsCrossRepository()
 		prTitle = ev.PullRequest.Title
 		prBody = ev.PullRequest.Body
+		draft = ev.PullRequest.Draft
 		updatedAt = ev.PullRequest.UpdatedAt
 		repository = ev.Repository
 		installation = ev.Installation
@@ -457,6 +461,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		crossRepository: crossRepository,
 		prTitle:         prTitle,
 		prBody:          prBody,
+		draft:           draft,
 	}
 	job.run = newPRRun(s.baseCtx, job, updatedAt)
 	if !s.runs.admit(job.run, func() bool { return s.enqueue(job) }) {
@@ -873,8 +878,16 @@ func (s *Server) processJob(job prGateJob) {
 	//   - Only for pull_request events that pass Stage 1 deduplication.
 	//   - Fail closed on missing entitlement, missing/non-positive budget_envelope,
 	//     or missing/invalid egress_consent (zero LLM spend, never fails deterministic checks).
-	if !shortCircuited && job.eventType == "pull_request" && s.cfg.ReviewDispatcher != nil {
-		s.maybeDispatchManviReview(ctx, installToken, job, privateEnt)
+	if job.eventType == "pull_request" && s.cfg.ReviewDispatcher != nil {
+		switch {
+		case job.draft && !shortCircuited:
+			s.postDraftReviewCheck(ctx, installToken, job, privateEnt)
+		case job.draft:
+		case shortCircuited:
+			s.replaceDraftReviewCheck(installToken, job, s.drafts.markReady(job.reviewKey()), "The change duplicates or conflicts with another open pull request.")
+		default:
+			s.maybeDispatchManviReview(ctx, installToken, job, privateEnt)
+		}
 	}
 }
 
@@ -898,16 +911,22 @@ func reviewDispatchKey(installationID int64, owner, repo string, pullNumber int,
 	return fmt.Sprintf("%d:%s/%s#%d:%s..%s", installationID, strings.ToLower(owner), strings.ToLower(repo), pullNumber, baseSHA, headSHA)
 }
 
+func (j prGateJob) reviewKey() string {
+	return reviewDispatchKey(j.installation.ID, j.owner, j.repoName, j.pullNumber, j.baseSHA, j.headSHA)
+}
+
 func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken string, job prGateJob, privateEnt *EntitlementResult) {
+	draftCheck := s.drafts.markReady(job.reviewKey())
 	reviewEnt := s.resolveReviewEntitlement(ctx, job, privateEnt)
 	if !reviewEnt.IsAuthorized() {
+		s.replaceDraftReviewCheck(installToken, job, draftCheck, "Paid reviews are not available to this repository now.")
 		return
 	}
 
 	// One change is paid for once: reopening a pull request, or a redelivery,
 	// finds the review already running or done. Anything that keeps the review
 	// from producing a result clears the record, so it can be tried again.
-	dispatchKey := reviewDispatchKey(job.installation.ID, job.owner, job.repoName, job.pullNumber, job.baseSHA, job.headSHA)
+	dispatchKey := job.reviewKey()
 	if s.dispatched.SeenOrRecord(dispatchKey) {
 		return
 	}

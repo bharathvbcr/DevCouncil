@@ -7,11 +7,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1001,5 +1003,238 @@ func TestDispatchManviReviewAttachesCheckoutLeaseAndFailsClosed(t *testing.T) {
 	mu.Unlock()
 	if afterErrCount != 1 {
 		t.Fatalf("expected fail-closed skip when repo-cache fails, got %d dispatches", afterErrCount)
+	}
+}
+
+// A draft is not paid for, however often it is pushed to; marking it ready pays
+// once, and turning it back into a draft does not replace the review it had.
+func TestDraftPullRequestIsReviewedOnceItIsReady(t *testing.T) {
+	const webhookSecret = "whsec_draft_test"
+	base, first, second := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	var dispatched []string
+	runner := &fakeReviewSliceRunner{suiteResult: SuiteResult{
+		PRGate: prgate.Evaluate(prgate.EvalInput{Mode: "enforce", BaseSHA: base, HeadSHA: first}),
+		Verify: VerifyReport{BaseSHA: base, HeadSHA: first},
+	}}
+	gh := &recordingGitHubClient{}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: webhookSecret,
+		GitHub:        gh,
+		Entitlements: staticEntitlementChecker{res: EntitlementResult{Allowed: true, Review: &ReviewEntitlement{
+			Allowed:        true,
+			BudgetEnvelope: BudgetEnvelope{MaxSpendNanoUSD: 500000, EnvelopeToken: "tok"},
+			EgressConsent:  EgressConsent{Approved: true, Provider: EgressProviderAWSBedrock},
+		}}},
+		Runner: runner,
+		ReviewDispatcher: reviewDispatchFunc(func(_ context.Context, req ReviewDispatchRequest) error {
+			dispatched = append(dispatched, req.HeadSHA)
+			return nil
+		}),
+		ReviewCallbackSecret: "cb",
+		ReviewCallbackURL:    "https://app.devcouncil.example/callbacks/manvi-review",
+	})
+	defer srv.Shutdown(context.Background())
+
+	deliver := func(id, action, head string, draft bool) (reviewChecks []CheckRunRequest) {
+		t.Helper()
+		gh.mu.Lock()
+		seen := len(gh.createdChecks)
+		gh.mu.Unlock()
+		raw, _ := json.Marshal(PullRequestEvent{
+			Action: action,
+			Number: 42,
+			PullRequest: PullRequestBody{
+				Number: 42,
+				Draft:  draft,
+				Base:   GitCommitRef{Ref: "main", SHA: base},
+				Head:   GitCommitRef{Ref: "feat/x", SHA: head, Repo: &RepositoryBody{ID: 1, FullName: "o/r"}},
+			},
+			Repository: RepositoryBody{
+				ID: 1, Name: "r", FullName: "o/r", Private: true, Visibility: "private",
+				Owner: AccountOwner{ID: 2, Login: "o"},
+			},
+			Installation: InstallationRef{ID: 3},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/github", bytes.NewReader(raw))
+		req.Header.Set("X-GitHub-Event", "pull_request")
+		req.Header.Set("X-GitHub-Delivery", id)
+		req.Header.Set("X-Hub-Signature-256", ComputeWebhookSignature(webhookSecret, raw))
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("%s: got %d %s", action, rec.Code, rec.Body)
+		}
+		if err := srv.WaitIdle(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		gh.mu.Lock()
+		defer gh.mu.Unlock()
+		for _, c := range gh.createdChecks[seen:] {
+			if c.Name == ManviReviewCheckRunName {
+				reviewChecks = append(reviewChecks, c)
+			}
+		}
+		return reviewChecks
+	}
+
+	for i, step := range []struct{ action, head string }{{"opened", first}, {"synchronize", second}} {
+		checks := deliver(fmt.Sprintf("draft-%d", i), step.action, step.head, true)
+		if len(dispatched) != 0 || runner.SliceCalls() != 0 {
+			t.Fatalf("%s: a draft started a review: %v, %d slice run(s)", step.action, dispatched, runner.SliceCalls())
+		}
+		if len(checks) != 1 || checks[0].Conclusion != "action_required" || !strings.Contains(checks[0].Output.Summary, "Mark it ready") {
+			t.Fatalf("%s: review checks = %+v, want one that waits and does not pass", step.action, checks)
+		}
+	}
+	deliver("ready", "ready_for_review", second, false)
+	if !slices.Equal(dispatched, []string{second}) {
+		t.Fatalf("dispatched %v, want one review of the head that was marked ready", dispatched)
+	}
+	if checks := deliver("back", "reopened", second, true); len(dispatched) != 1 || len(checks) != 0 {
+		t.Fatalf("a reviewed head made a draft again: %d dispatch(es), checks %+v; want its review left as it is", len(dispatched), checks)
+	}
+}
+
+// draftGitHub holds the draft's review check open while it is being posted.
+type draftGitHub struct {
+	recordingGitHubClient
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (g *draftGitHub) CreateCheckRun(ctx context.Context, token, owner, repo string, req CheckRunRequest) (*CheckRunResponse, error) {
+	if g.release != nil && req.Name == ManviReviewCheckRunName && req.Conclusion == "action_required" {
+		g.once.Do(func() { close(g.entered); <-g.release })
+	}
+	return g.recordingGitHubClient.CreateCheckRun(ctx, token, owner, repo, req)
+}
+
+// switchEntitlement is an entitlement that can be withdrawn between two jobs.
+type switchEntitlement struct {
+	mu  sync.Mutex
+	res EntitlementResult
+}
+
+func (e *switchEntitlement) CheckPrivateRepo(context.Context, EntitlementRequest) (EntitlementResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.res, nil
+}
+
+// A pull request marked ready is reviewed even while its draft's check is still
+// being posted, and that check never outlasts the draft: where no review can
+// start, it says why instead of asking for something already done.
+func TestReadyPullRequestIsNotLeftWithItsDraftCheck(t *testing.T) {
+	base, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	suite := SuiteResult{
+		PRGate: prgate.Evaluate(prgate.EvalInput{Mode: "enforce", BaseSHA: base, HeadSHA: head}),
+		Verify: VerifyReport{BaseSHA: base, HeadSHA: head},
+	}
+	for _, tc := range []struct {
+		name       string
+		during     bool // ready arrives while the draft's check is being posted
+		change     func(*fakeReviewSliceRunner, *switchEntitlement)
+		dispatches int
+		replaced   string
+	}{
+		{name: "ready after the draft", dispatches: 1},
+		{name: "ready while the draft check is posted", during: true, dispatches: 1},
+		{name: "no longer entitled", replaced: "not available", change: func(_ *fakeReviewSliceRunner, e *switchEntitlement) {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			e.res.Review = nil
+		}},
+		{name: "now a duplicate", replaced: "duplicates or conflicts", change: func(r *fakeReviewSliceRunner, _ *switchEntitlement) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.suiteResult = SuiteResult{ShortCircuitedByDedup: true}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gh := &draftGitHub{}
+			if tc.during {
+				gh.entered, gh.release = make(chan struct{}), make(chan struct{})
+			}
+			runner := &fakeReviewSliceRunner{suiteResult: suite}
+			runner.suiteResult.Verify.Degraded = []string{"not cached"}
+			ent := &switchEntitlement{res: EntitlementResult{Allowed: true, Review: &ReviewEntitlement{
+				Allowed:        true,
+				BudgetEnvelope: BudgetEnvelope{MaxSpendNanoUSD: 1, EnvelopeToken: "t"},
+				EgressConsent:  EgressConsent{Approved: true, Provider: EgressProviderAWSBedrock},
+			}}}
+			var mu sync.Mutex
+			dispatches := 0
+			srv := NewServer(ServerConfig{
+				WebhookSecret: "s", GitHub: gh, Entitlements: ent, Runner: runner,
+				ReviewDispatcher: reviewDispatchFunc(func(context.Context, ReviewDispatchRequest) error {
+					mu.Lock()
+					defer mu.Unlock()
+					dispatches++
+					return nil
+				}),
+				ReviewCallbackSecret: "cb", ReviewCallbackURL: "https://app.devcouncil.example/callbacks/manvi-review",
+			})
+			defer srv.Shutdown(context.Background())
+			send := func(id, action string, draft bool) {
+				t.Helper()
+				raw, _ := json.Marshal(PullRequestEvent{
+					Action: action, Number: 42,
+					PullRequest: PullRequestBody{
+						Number: 42, Draft: draft,
+						Base: GitCommitRef{Ref: "main", SHA: base},
+						Head: GitCommitRef{Ref: "f", SHA: head, Repo: &RepositoryBody{ID: 1, FullName: "o/r"}},
+					},
+					Repository:   RepositoryBody{ID: 1, Name: "r", FullName: "o/r", Private: true, Visibility: "private", Owner: AccountOwner{ID: 2, Login: "o"}},
+					Installation: InstallationRef{ID: 3},
+				})
+				req := httptest.NewRequest(http.MethodPost, "/webhooks/github", bytes.NewReader(raw))
+				req.Header.Set("X-GitHub-Event", "pull_request")
+				req.Header.Set("X-GitHub-Delivery", id)
+				req.Header.Set("X-Hub-Signature-256", ComputeWebhookSignature("s", raw))
+				rec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rec, req)
+				if rec.Code != http.StatusAccepted {
+					t.Fatalf("%s: got %d %s", action, rec.Code, rec.Body)
+				}
+			}
+
+			send("1", "opened", true)
+			if tc.during {
+				<-gh.entered
+			} else if err := srv.WaitIdle(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if tc.change != nil {
+				tc.change(runner, ent)
+			}
+			send("2", "ready_for_review", false)
+			if tc.during {
+				time.Sleep(50 * time.Millisecond) // let the ready job reach the draft's check
+				close(gh.release)
+			}
+			if err := srv.WaitIdle(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+
+			if dispatches != tc.dispatches {
+				t.Fatalf("%d review(s) dispatched, want %d", dispatches, tc.dispatches)
+			}
+			gh.mu.Lock()
+			defer gh.mu.Unlock()
+			var last CheckRunRequest
+			for _, c := range gh.createdChecks {
+				if c.Name == ManviReviewCheckRunName {
+					last = c
+				}
+			}
+			for _, u := range gh.updatedChecks {
+				if u.Req.Name == ManviReviewCheckRunName {
+					last = u.Req
+				}
+			}
+			if last.Conclusion == "action_required" || !strings.Contains(last.Output.Summary, tc.replaced) {
+				t.Fatalf("the ready pull request's review check is %+v", last)
+			}
+		})
 	}
 }

@@ -281,6 +281,23 @@ func buildSkippedManviReviewCheckRun(headSHA, reason string) CheckRunRequest {
 	}
 }
 
+// buildDraftManviReviewCheckRun says that the paid review waits for the draft
+// to be marked ready. It does not pass: a required check that did would let the
+// pull request merge unreviewed if the event that marks it ready never came.
+func buildDraftManviReviewCheckRun(headSHA string) CheckRunRequest {
+	return CheckRunRequest{
+		Name:       ManviReviewCheckRunName,
+		HeadSHA:    headSHA,
+		Status:     "completed",
+		Conclusion: "action_required",
+		Output: CheckRunOutput{
+			Title: "DevCouncil Manvi Review: waiting for this draft to be ready",
+			Summary: "### DevCouncil Manvi PR Review\n\n- **Outcome:** `action_required`\n- **Detail:** This pull request is a draft." +
+				" No reviewer ran and no review budget was spent. Mark it ready for review to start the review.",
+		},
+	}
+}
+
 func buildFailedManviReviewCheckRun(clean *reviewCleaner, headSHA, errMsg string) CheckRunRequest {
 	detail := clean.line(errMsg, 240)
 	if detail == "" {
