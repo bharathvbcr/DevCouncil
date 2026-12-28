@@ -58,6 +58,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -351,8 +352,8 @@ func Devmap(t testing.TB) string {
 // Executing it holds it open, and Windows will not let cargo replace a running
 // image, so a test that runs it makes every concurrent `cargo build` in another
 // package fail its uplift (see upliftBlockedByRunningImage). The copy lives in
-// the OS temp directory, named after its own hash, and is not removed: another
-// test process may be about to run it.
+// the OS temp directory, named after its own hash, and is kept until nothing has
+// asked for it for copyRetention: another test process may be about to run it.
 //
 // It is not under a testBinDir directory. That name marks cargoBin's hashed
 // builds, and devmap refuses to register an MCP command at any path that
@@ -398,9 +399,10 @@ func StableCopy(t testing.TB, path string) string {
 // it by rename means nobody can exec it half-written.
 //
 // These copies live under target/, so `cargo clean` removes them with
-// everything else. They are not pruned during a run: a copy another test
-// process is about to exec is indistinguishable from a leftover, and deleting
-// the wrong one would reintroduce exactly the failure this exists to prevent.
+// everything else. A copy another test process is about to exec looks the same
+// as a leftover, and deleting the wrong one would reintroduce exactly the
+// failure this exists to prevent, so only age tells them apart: see
+// copyRetention.
 //
 // Every wait in here ends before the calling test's deadline: the lock, the
 // build, and another caller's build in this process. `go test` arms an alarm
@@ -654,6 +656,24 @@ const buildLockName = ".devcouncil-testbin.lock"
 // them.
 const testBinDir = "devcouncil-testbin"
 
+// copyRetention is how long a stable copy is kept after a test process last
+// asked for it. Every distinct build leaves one, 265 MB for a debug devmap, and
+// when nothing removed them one worktree collected 34 in a day. A process asks
+// once and may run the copy until it exits, so this has to outlast the longest
+// test run: the longest -timeout in use is an hour.
+const copyRetention = 3 * time.Hour
+
+// publishLockName guards a directory of stable copies, so that one process
+// cannot remove a copy between another finding it there and marking it used.
+// publishLockBound is far longer than writing or removing a few copies takes.
+const (
+	publishLockName  = ".publish.lock"
+	publishLockBound = 2 * time.Minute
+)
+
+// copyDirName matches the directories publishInto creates and nothing else.
+var copyDirName = regexp.MustCompile(`^[A-Za-z0-9_.-]+-[0-9a-f]{16}$`)
+
 const (
 	artifactAttempts   = 50
 	artifactRetryDelay = 20 * time.Millisecond
@@ -716,20 +736,50 @@ func publishArtifact(target, binary string, data []byte) (string, error) {
 	return publishInto(filepath.Join(target, testBinDir), binary, data)
 }
 
-// publishInto is publishArtifact under parent itself, with no testBinDir.
+// publishInto is publishArtifact under parent itself, with no testBinDir. It
+// also removes the copies there that nothing has asked for lately.
 func publishInto(parent, binary string, data []byte) (string, error) {
 	sum := sha256.Sum256(data)
 	dir := filepath.Join(parent, binary+"-"+hex.EncodeToString(sum[:])[:16])
 	path := filepath.Join(dir, ExecutableName(binary))
-	if info, err := os.Stat(path); err == nil && info.Size() == int64(len(data)) {
-		return path, nil
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return "", err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), publishLockBound)
+	defer cancel()
+	unlock, err := lockBuildOutputs(ctx, filepath.Join(parent, publishLockName))
+	if err != nil {
+		return "", fmt.Errorf("locking the stable copies: %w", err)
+	}
+	defer unlock()
+
+	if info, err := os.Stat(path); err != nil || info.Size() != int64(len(data)) {
+		if err := writeCopy(dir, path, binary, data); err != nil {
+			return "", err
+		}
+	}
+	// The directory's time is when the copy was last asked for. The file's own
+	// time cannot say so: a copy that is already there is not written again.
+	now := time.Now()
+	if err := os.Chtimes(dir, now, now); err != nil {
+		return "", err
+	}
+	if err := removeUnusedCopies(parent, now.Add(-copyRetention)); err != nil {
+		// The copy asked for is in place, so a leftover that would not go is
+		// worth saying and not worth failing the test over.
+		fmt.Fprintf(os.Stderr, "testsupport: removing unused stable copies: %v\n", err)
+	}
+	return path, nil
+}
+
+// writeCopy creates dir and, inside it, path by rename.
+func writeCopy(dir, path, binary string, data []byte) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
 	}
 	tmp, err := os.CreateTemp(dir, binary+".partial-*")
 	if err != nil {
-		return "", err
+		return err
 	}
 	// Best-effort: the success path renames this away, so a failure here means
 	// the rename already took it. Named rather than dropped so the next reader
@@ -737,24 +787,49 @@ func publishInto(parent, binary string, data []byte) (string, error) {
 	defer func() { _ = os.Remove(tmp.Name()) }()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return "", err
+		return err
 	}
 	if err := tmp.Close(); err != nil {
-		return "", err
+		return err
 	}
 	if err := os.Chmod(tmp.Name(), 0o755); err != nil {
-		return "", err
+		return err
 	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		// Where a running executable cannot be replaced (Windows), losing the
 		// race to a concurrent publisher of the same bytes is a success: the
 		// name is the content's hash, so what is there is what was written.
 		if info, statErr := os.Stat(path); statErr == nil && info.Size() == int64(len(data)) {
-			return path, nil
+			return nil
 		}
-		return "", err
+		return err
 	}
-	return path, nil
+	return nil
+}
+
+// removeUnusedCopies removes the stable copies in parent that were last asked
+// for before cutoff. Anything there that publishInto did not create is left
+// alone, a symbolic link included.
+func removeUnusedCopies(parent string, cutoff time.Time) error {
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return err
+	}
+	var failed []error
+	for _, entry := range entries {
+		if !entry.IsDir() || !copyDirName.MatchString(entry.Name()) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			failed = append(failed, err)
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			failed = append(failed, os.RemoveAll(filepath.Join(parent, entry.Name())))
+		}
+	}
+	return errors.Join(failed...)
 }
 
 // ExecutableName is the file name a program has on this platform: the bare

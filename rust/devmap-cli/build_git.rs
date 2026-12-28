@@ -3,7 +3,8 @@
 //! This file is shared: `build.rs` declares it as a module and
 //! `tests/the_build_script_bounds_its_git_reads.rs` includes it by path, so the
 //! build script's behaviour under a git that never answers is tested on the code
-//! the build script runs, not on a copy.
+//! the build script runs, not on a copy. The tests in
+//! `tests/the_build_script_watches_files_that_exist.rs` reach it through there.
 //!
 //! Why it exists: this repository sets `core.fsmonitor=true`. When a worktree's
 //! builtin fsmonitor daemon stops answering, `git status` blocks forever in
@@ -14,7 +15,7 @@
 
 use std::ffi::OsStr;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -106,4 +107,73 @@ pub fn build_id(hash: Option<&str>, dirty: Option<bool>) -> String {
         (Some(hash), Some(false)) => hash.to_string(),
         (Some(hash), None) => format!("{hash}-dirty-unknown"),
     }
+}
+
+/// The git files whose change means the embedded build id must be read again.
+///
+/// Git is asked where they are. In a linked worktree `.git` is a file, so
+/// `<repo>/.git/HEAD` does not exist there, and cargo re-runs a build script on
+/// every build while a watched path is missing: each build of `devmap` in a
+/// worktree relinked it, with different bytes every time.
+///
+/// `HEAD` alone names a branch and does not change when the branch moves. The
+/// index changes on most commits and the `HEAD` log on every one, including
+/// `commit --amend` and `reset --soft`. A repository may keep no log, so that
+/// one is watched only where it exists.
+///
+/// When git cannot answer, the paths of an ordinary checkout are returned. They
+/// are right in one, and anywhere else they are missing, so the next build
+/// tries again rather than keeping an id nobody could read.
+pub fn watched_git_files(program: &OsStr, repo: &Path, bound: Duration) -> Vec<PathBuf> {
+    let args = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "HEAD",
+        "--git-path",
+        "index",
+        "--git-path",
+        "logs/HEAD",
+    ];
+    let answer = bounded_git(program, repo, &args, bound).unwrap_or_default();
+    let paths: Vec<PathBuf> = answer.lines().map(PathBuf::from).collect();
+    // A git too old for `--path-format` prints the option back as a line.
+    match paths.as_slice() {
+        [head, index, log] if paths.iter().all(|path| path.is_absolute()) => {
+            let mut watched = vec![head.clone(), index.clone()];
+            if log.is_file() {
+                watched.push(log.clone());
+            }
+            watched
+        }
+        _ => vec![repo.join(".git/HEAD"), repo.join(".git/index")],
+    }
+}
+
+/// The sources whose edit can turn a clean build id into a dirty one.
+///
+/// Watching any path turns off cargo's default of re-running the script when
+/// the package changes, and that default never covered the other crates linked
+/// into `devmap`. Without these, a build after an uncommitted edit would still
+/// carry the clean id of the commit before it.
+///
+/// Only paths that exist are returned, and never `target/`, which every build
+/// writes to.
+pub fn watched_sources(workspace: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut candidates = vec![
+        workspace.join("Cargo.toml"),
+        workspace.join("Cargo.lock"),
+        workspace.join("vendor"),
+    ];
+    for entry in std::fs::read_dir(workspace)? {
+        let member = entry?.path();
+        if member.join("Cargo.toml").is_file() {
+            for name in ["Cargo.toml", "build.rs", "src", "assets", "skills"] {
+                candidates.push(member.join(name));
+            }
+        }
+    }
+    candidates.retain(|path| path.exists());
+    candidates.sort();
+    Ok(candidates)
 }

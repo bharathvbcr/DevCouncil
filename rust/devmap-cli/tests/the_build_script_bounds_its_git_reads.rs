@@ -6,7 +6,7 @@
 // `GIT_BOUND` is the build script's constant; the tests pass their own bounds.
 #[allow(dead_code)]
 #[path = "../build_git.rs"]
-mod build_git;
+pub(crate) mod build_git;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
