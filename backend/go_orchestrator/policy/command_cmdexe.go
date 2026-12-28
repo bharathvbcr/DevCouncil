@@ -1575,7 +1575,13 @@ func NamesCmdProgram(line string) bool { return namesCmdProgram(line) }
 
 // namesCmdProgram is NamesCmdProgram.
 func namesCmdProgram(line string) bool {
-	return namesCmdProgramAt(line, 0) || namesCmdProgramAt(withProgramsNamed(line), 0)
+	if namesCmdProgramAt(line, 0) || namesCmdProgramAt(withProgramsNamed(line), 0) {
+		return true
+	}
+	others, complete := commentReadings(line)
+	return !complete || slices.ContainsFunc(others, func(other string) bool {
+		return namesCmdProgramAt(other, 0) || namesCmdProgramAt(withProgramsNamed(other), 0)
+	})
 }
 
 // namesCmdProgramAt is namesCmdProgram at a substitution nesting depth. A span
