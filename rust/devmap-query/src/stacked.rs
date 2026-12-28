@@ -8670,6 +8670,17 @@ fn resolve_delta_stored_edges_with_affected(
 
             // `errors.New` through an import that leaves the repository calls
             // nothing in it, however unique the callee's name is here.
+            // A parameter or a local of that name hides the import where it is in
+            // scope. Without stored Go facts there is no local to find.
+            let hidden = |recv: &str| {
+                ext.go_facts.as_ref().is_some_and(|facts| {
+                    facts.locals.iter().any(|local| {
+                        local.name == recv
+                            && local.from <= call.span.start_byte
+                            && call.span.start_byte < local.to
+                    })
+                })
+            };
             if raw_recv.is_some_and(|recv| {
                 ext.imports.iter().any(|imp| {
                     let spec = go_import_spec(&imp.module_specifier);
@@ -8686,7 +8697,7 @@ fn resolve_delta_stored_edges_with_affected(
                                 },
                                 |alias| alias == recv,
                             )
-                })
+                }) && !hidden(recv)
             }) {
                 continue;
             }
@@ -9118,6 +9129,28 @@ fn mark_unvouched_go_dirs(
     ));
 }
 
+/// A full merge loads every extraction of the base and can take gigabytes.
+/// Queries on one [`StackedStore`] already wait for each other on its cache, but
+/// a process can hold several for one lane, so a full merge also takes its turn
+/// in the process. A cancelled caller stops waiting.
+static FULL_MERGE_GATE: Mutex<()> = Mutex::new(());
+
+fn one_full_merge_at_a_time(
+    cancel: &crate::cancel::Cancel,
+) -> Result<std::sync::MutexGuard<'static, ()>> {
+    loop {
+        cancel.check()?;
+        match FULL_MERGE_GATE.try_lock() {
+            Ok(guard) => return Ok(guard),
+            // It guards no data: a merge that panicked left nothing behind.
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
 /// Full merged resolution fallback via `devmap_resolve::Resolver`, used when the
 /// affected file set reaches half of the corpus (matching `affected_closure` in
 /// `devmap-cli`).
@@ -9132,7 +9165,7 @@ fn resolve_full_merged_edges(
     #[cfg(test)]
     STACKED_MERGE_FULL_FALLBACKS.with(|c| c.set(c.get() + 1));
 
-    cancel.check()?;
+    let _one = one_full_merge_at_a_time(cancel)?;
     let Some(base_extractions) = base.latest_extractions_until(&mut || cancel.is_cancelled())?
     else {
         cancel.check()?;
@@ -9328,7 +9361,9 @@ fn merge_generation_edges_with_cap(
 
     // A `go.mod` decides which directory an import names, or that it names none
     // here, and an importer's own text says nothing of that. A lane that adds,
-    // changes or drops one asks for every Go file of the base again.
+    // changes or drops one resolves the whole merged tree again: the bounded
+    // neighbourhood resolver cannot type a receiver, so asking it for each Go
+    // file of the base lost the typed calls between them.
     let go_mods: Vec<&String> = dirty_or_tombstoned_seeds
         .iter()
         .filter(|path| {
@@ -9338,10 +9373,16 @@ fn merge_generation_edges_with_cap(
         })
         .collect();
     if !go_mods.is_empty() && go_modules_changed(root, base, &go_mods, cancel)? {
-        for path in base_scope_paths.iter().filter(|path| path.ends_with(".go")) {
-            if is_unmodified_base(path) && affected_base_files.insert(path.clone()) {
-                pending_decode.push(path.clone());
-            }
+        if can_full_fallback {
+            return resolve_full_merged_edges(root, base_index, overlay, base, generation, cancel);
+        }
+        // Edges but no list of the files they came from: they cannot be resolved
+        // again, and answering with them would be answering with the old modules.
+        if !base_index.is_empty() {
+            bail!(
+                "this lane changes go.mod and its base records no files to resolve again, \
+                 so its edges cannot be answered; run `devmap build --manifest`"
+            );
         }
     }
 
@@ -20263,7 +20304,7 @@ mod tests {
             base_mod: Option<&'static str>,
             lane: Lane,
             /// Files of another language, so that the Go files are too few for a
-            /// full pass.
+            /// full pass on their number alone.
             crowded: bool,
             base_dir: Option<&'static str>,
             lane_dir: Option<&'static str>,
@@ -20301,8 +20342,8 @@ mod tests {
                 crowded: true,
                 base_dir: Some(UTIL),
                 lane_dir: None,
-                asked: true,
-                full_pass: false,
+                asked: false,
+                full_pass: true,
             },
             Case {
                 name: "go-mod-added-full",
@@ -20325,8 +20366,8 @@ mod tests {
                 crowded: true,
                 base_dir: None,
                 lane_dir: Some(UTIL),
-                asked: true,
-                full_pass: false,
+                asked: false,
+                full_pass: true,
             },
             Case {
                 name: "go-mod-replace",
@@ -20341,8 +20382,8 @@ mod tests {
                 crowded: true,
                 base_dir: Some(UTIL),
                 lane_dir: Some("internal/other"),
-                asked: true,
-                full_pass: false,
+                asked: false,
+                full_pass: true,
             },
             Case {
                 name: "go-mod-bumped",
@@ -20453,6 +20494,267 @@ mod tests {
             );
             let _ = remove_readonly_tree(&root);
         }
+    }
+
+    /// Every edge of a resolution from nothing, against every edge of the lane.
+    #[cfg(feature = "parse")]
+    fn all_edges<'a>(
+        edges: impl Iterator<Item = (String, &'a str, &'a str, &'a str, &'a str)>,
+    ) -> BTreeSet<String> {
+        edges
+            .map(|(kind, from, to, source, target)| {
+                format!("{kind} {from} {source} -> {to} {target}")
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "parse")]
+    fn live_all_edges(lane: &Path) -> BTreeSet<String> {
+        let mut stacked = StackedStore::open(lane).unwrap();
+        stacked.sync_worktree().unwrap();
+        let (_, edges) = stacked
+            .generation_edges_with_id(&crate::cancel::Cancel::new())
+            .unwrap()
+            .unwrap();
+        all_edges((0..edges.len() as u32).map(|i| {
+            (
+                format!("{:?}", edges.kind(i)),
+                edges.source_file(i),
+                edges.target_file(i),
+                edges.source_symbol(i),
+                edges.target_symbol(i),
+            )
+        }))
+    }
+
+    #[cfg(feature = "parse")]
+    fn cold_all_edges(root: &Path, rel_paths: &[&str], go_mod: &str) -> BTreeSet<String> {
+        let extractions: Vec<Extraction> = rel_paths
+            .iter()
+            .map(|rel| {
+                devmap_extract::extract_file(rel, &fs::read_to_string(root.join(rel)).unwrap())
+            })
+            .collect();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_go_modules(&[devmap_extract::parse_go_mod("go.mod", go_mod).unwrap()]);
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        all_edges(resolution.edges.iter().map(|edge| {
+            (
+                format!("{:?}", edge.edge_kind),
+                &*edge.source_file,
+                &*edge.target_file,
+                &*edge.source_symbol,
+                &*edge.target_symbol,
+            )
+        }))
+    }
+
+    /// Two types with one method name: only a typed receiver tells the calls
+    /// apart, so a lane that changes `go.mod` has to resolve as a build would.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_lane_that_changes_go_mod_answers_every_edge_as_a_build_does() {
+        const APP: &str = "module example.com/app\n\ngo 1.22\n";
+        const REPLACED: &str =
+            "module example.com/app\n\ngo 1.22\n\nreplace example.com/dep => ./svc\n";
+        const RENAMED: &str = "module example.com/renamed\n\ngo 1.22\n";
+        const BUMPED: &str = "module example.com/app\n\ngo 1.23\n\nrequire example.com/x v1.2.0\n";
+        let sources = [
+            (
+                "svc/types.go",
+                "package svc\n\ntype A struct{}\n\nfunc (A) Run() {}\n\ntype B struct{}\n\nfunc (B) Run() {}\n",
+            ),
+            (
+                "cmd/main.go",
+                "package cmd\n\nimport \"example.com/app/svc\"\n\nfunc Main(a svc.A, b svc.B) {\n\ta.Run()\n\tb.Run()\n}\n",
+            ),
+            (
+                "web/page.ts",
+                "export function helper() { return 1; }\nexport function page() { return helper(); }\n",
+            ),
+        ];
+        for (name, lane_mod, full_pass) in [
+            ("replaced", REPLACED, true),
+            ("renamed", RENAMED, true),
+            ("bumped", BUMPED, false),
+        ] {
+            let root = temp_repo_dir(&format!("go-mod-edges-{name}"));
+            let anchor = root.join("anchor");
+            let write = |rel: &str, text: &str| {
+                let at = anchor.join(rel);
+                fs::create_dir_all(at.parent().unwrap()).unwrap();
+                fs::write(at, text).unwrap();
+            };
+            let mut files = vec!["go.mod"];
+            write("go.mod", APP);
+            for (rel, text) in sources {
+                write(rel, text);
+                files.push(rel);
+            }
+            run_git_ok(&anchor, &["init", "-b", "main"]);
+            run_git_ok(&anchor, &["add", "."]);
+            run_git_ok(&anchor, &["commit", "-m", "init"]);
+            let modules = [devmap_extract::parse_go_mod("go.mod", APP).unwrap()];
+            index_tree_with_go_modules(&anchor, &files, &modules);
+            let lane = add_lane(&anchor, &root, "lane");
+            provision_stacked_worktree(&anchor, &lane).unwrap();
+            fs::write(lane.join("go.mod"), lane_mod).unwrap();
+
+            let passes = STACKED_MERGE_FULL_FALLBACKS.with(|count| count.get());
+            let live = live_all_edges(&lane);
+            assert_eq!(
+                STACKED_MERGE_FULL_FALLBACKS.with(|count| count.get()) > passes,
+                full_pass,
+                "{name}: a full pass"
+            );
+            let cold = cold_all_edges(&lane, &files, lane_mod);
+            let typed = cold
+                .iter()
+                .filter(|edge| edge.starts_with("Calls cmd/main.go") && edge.ends_with(".Run"))
+                .count();
+            assert_eq!(
+                typed,
+                if name == "renamed" { 0 } else { 2 },
+                "{name}: {cold:?}"
+            );
+            if full_pass {
+                assert_eq!(live, cold, "{name}");
+            } else {
+                for edge in cold.iter().filter(|edge| edge.starts_with("Calls ")) {
+                    assert!(live.contains(edge), "{name}: {edge} missing from {live:?}");
+                }
+            }
+            let _ = remove_readonly_tree(&root);
+        }
+    }
+
+    /// A base with edges and no list of its files cannot be resolved again, so a
+    /// lane that changes `go.mod` over it refuses to answer.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_changed_go_mod_over_a_base_without_a_file_list_is_refused() {
+        let root = temp_repo_dir("go-mod-no-file-list");
+        let anchor = root.join("anchor");
+        let empty = root.join("empty");
+        fs::create_dir_all(&anchor).unwrap();
+        fs::create_dir_all(&empty).unwrap();
+        fs::write(anchor.join("go.mod"), "module example.com/app\n\ngo 1.22\n").unwrap();
+        fs::write(
+            anchor.join("main.go"),
+            "package main\n\nfunc work() {}\n\nfunc main() { work() }\n",
+        )
+        .unwrap();
+        for dir in [&anchor, &empty] {
+            run_git_ok(dir, &["init", "-b", "main"]);
+            run_git_ok(dir, &["add", "-A"]);
+            run_git_ok(dir, &["commit", "--allow-empty", "-m", "init"]);
+        }
+        index_tree_with_go_modules(&anchor, &["main.go"], &[]);
+        index_tree_with_go_modules(&empty, &[], &[]);
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+        fs::write(
+            lane.join("go.mod"),
+            "module example.com/renamed\n\ngo 1.22\n",
+        )
+        .unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+        let (generation, edges) = stacked.base.generation_edges_with_id().unwrap().unwrap();
+        assert!(!edges.is_empty(), "fixture");
+
+        let without_files = Store::open(&store_path(&empty)).unwrap();
+        let err = merge_generation_edges(
+            &stacked.worktree_root,
+            &edges,
+            &stacked.overlay,
+            &without_files,
+            generation,
+            &crate::cancel::Cancel::new(),
+        )
+        .err()
+        .expect("must not answer");
+        assert!(err.to_string().contains("changes go.mod"), "{err:#}");
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A parameter or a local that hides an import is not the import.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_lane_keeps_the_calls_on_a_name_that_hides_an_import() {
+        const APP: &str = "module example.com/app\n\ngo 1.22\n";
+        let sources = [
+            (
+                "svc/logger.go",
+                "package svc\n\ntype Logger struct{}\n\nfunc (*Logger) Print(m string) {}\n",
+            ),
+            ("util/util.go", "package util\n\nfunc Help() {}\n"),
+            ("svc/run.go", "package svc\n"),
+        ];
+        let root = temp_repo_dir("go-hidden-import");
+        let anchor = root.join("anchor");
+        for (rel, text) in [("go.mod", APP)].into_iter().chain(sources) {
+            let at = anchor.join(rel);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(at, text).unwrap();
+        }
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        let files = ["go.mod", "svc/logger.go", "util/util.go", "svc/run.go"];
+        let modules = [devmap_extract::parse_go_mod("go.mod", APP).unwrap()];
+        index_tree_with_go_modules(&anchor, &files, &modules);
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+        fs::write(
+            lane.join("svc/run.go"),
+            "package svc\n\nimport (\n\t\"log\"\n\t\"example.com/app/util\"\n)\n\nfunc Param(log *Logger) {\n\tlog.Print(\"a\")\n}\n\nfunc Local() {\n\tlog := &Logger{}\n\tlog.Print(\"b\")\n}\n\nfunc Real() {\n\tlog.Print(\"c\")\n\tutil.Help()\n}\n",
+        )
+        .unwrap();
+        let calls = |edges: BTreeSet<String>| -> BTreeSet<String> {
+            edges
+                .into_iter()
+                .filter(|edge| edge.starts_with("Calls svc/run.go"))
+                .collect()
+        };
+        let cold = calls(cold_all_edges(&lane, &files, APP));
+        let live = calls(live_all_edges(&lane));
+        assert_eq!(live, cold);
+        for (caller, called) in [("Param", "Print"), ("Local", "Print"), ("Real", "Help")] {
+            assert!(
+                live.iter()
+                    .any(|edge| edge.contains(&format!("::{caller} ->")) && edge.ends_with(called)),
+                "{caller}: {live:?}"
+            );
+        }
+        assert!(
+            !live
+                .iter()
+                .any(|edge| edge.contains("::Real ->") && edge.ends_with("Print")),
+            "{live:?}"
+        );
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A second full merge in one process waits for the first, and gives up when
+    /// its caller does.
+    #[test]
+    fn a_waiting_full_merge_can_be_cancelled() {
+        let held = one_full_merge_at_a_time(&crate::cancel::Cancel::new()).unwrap();
+        let cancel = crate::cancel::Cancel::new();
+        let waiter = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || one_full_merge_at_a_time(&cancel).map(drop))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!waiter.is_finished(), "it takes its turn");
+        cancel.cancel();
+        let err = waiter.join().unwrap().expect_err("cancelled while waiting");
+        assert!(err
+            .downcast_ref::<crate::cancel::QueryCancelled>()
+            .is_some());
+        drop(held);
     }
 
     #[cfg(feature = "parse")]
