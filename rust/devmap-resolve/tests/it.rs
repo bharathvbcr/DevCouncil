@@ -94,6 +94,8 @@ mod go_external_chains;
 #[cfg(feature = "parse")]
 mod go_field_references;
 #[cfg(feature = "parse")]
+mod go_import_is_not_another_functions_local;
+#[cfg(feature = "parse")]
 mod go_own_package_receiver;
 #[cfg(feature = "parse")]
 mod go_package_scope;
