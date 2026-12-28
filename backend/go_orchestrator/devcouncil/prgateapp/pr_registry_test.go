@@ -255,13 +255,13 @@ func (g headGitHub) PullRequestHeadSHA(context.Context, string, string, string, 
 
 func dispatchJob(headSHA string) (prGateJob, *EntitlementResult) {
 	return prGateJob{
-			deliveryID: "delivery-dispatch", eventType: "pull_request", baseSHA: testBaseSHA, headSHA: headSHA, pullNumber: 42,
-			owner: "acme", repoName: "widget", installation: InstallationRef{ID: 777}, repository: RepositoryBody{FullName: "acme/widget"},
-		}, &EntitlementResult{Allowed: true, Review: &ReviewEntitlement{
-			Allowed:        true,
-			BudgetEnvelope: BudgetEnvelope{MaxSpendNanoUSD: 1, EnvelopeToken: "gpbe_signed"},
-			EgressConsent:  EgressConsent{Approved: true, Provider: EgressProviderAWSBedrock},
-		}}
+		deliveryID: "delivery-dispatch", eventType: "pull_request", baseSHA: testBaseSHA, headSHA: headSHA, pullNumber: 42,
+		owner: "acme", repoName: "widget", installation: InstallationRef{ID: 777}, repository: RepositoryBody{FullName: "acme/widget"},
+	}, &EntitlementResult{Allowed: true, Review: &ReviewEntitlement{
+		Allowed:        true,
+		BudgetEnvelope: BudgetEnvelope{MaxSpendNanoUSD: 1, EnvelopeToken: "gpbe_signed"},
+		EgressConsent:  EgressConsent{Approved: true, Provider: EgressProviderAWSBedrock},
+	}}
 }
 
 func (f *fakeGitHub) manviChecks() []CheckRunRequest {
