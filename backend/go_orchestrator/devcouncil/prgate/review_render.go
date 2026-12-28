@@ -48,6 +48,7 @@ type InlineFinding struct {
 	Quote          string // the code the finding is about; identifies it, not shown
 	Body           string
 	SuggestedPatch string
+	SourceLine     string // the commented line in the head commit; "" if not known
 }
 
 var (
@@ -139,38 +140,44 @@ func RenderInlineFinding(f InlineFinding) string {
 
 // suggestionApplies reports whether GitHub's "Commit suggestion" button would do
 // what the finding means. The button replaces the commented line, whole, with the
-// block's text. A finding names one line and never says how many its patch
-// replaces, so that is only sure when it quotes one line and the patch is one
-// line. It is wrong for a removed line, and for a patch written as a diff.
+// block's text. That is only sure when the finding quotes all of that line, which
+// takes the source to know, and the patch is one line that keeps its indentation.
+// It is wrong for a removed line, and for a patch written as a diff.
 func suggestionApplies(f InlineFinding) bool {
-	patch := strings.TrimRight(normalizeReviewText(f.SuggestedPatch), "\n")
-	quote := strings.TrimSpace(normalizeReviewText(f.Quote))
-	if quote == "" || strings.Contains(quote, "\n") || strings.Contains(patch, "\n") ||
+	patch, line := patchCode(f.SuggestedPatch), strings.TrimSpace(f.SourceLine)
+	if line == "" || strings.TrimSpace(f.Quote) != line || strings.Contains(patch, "\n") ||
+		strings.Contains(f.SourceLine, "\r") || // the block cannot say which line end to write
 		strings.EqualFold(strings.TrimSpace(f.Side), "LEFT") {
+		return false
+	}
+	if indentation(patch) != indentation(f.SourceLine) {
 		return false
 	}
 	// Code can start with a sign too, as a YAML list item does, but then the
 	// line it replaces does as well.
 	if strings.HasPrefix(patch, "+") || strings.HasPrefix(patch, "-") {
-		return patch[0] == quote[0]
+		return patch[0] == line[0]
 	}
 	return !strings.HasPrefix(patch, "@@ ")
 }
 
-// renderSuggestionBlock formats a validated code suggestion, or returns "" when
-// empty, oversized, or redacted. It is a GitHub ```suggestion fence if applies,
-// and otherwise a plain one to read, which has no button.
+func indentation(line string) string {
+	return line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+}
+
+// renderSuggestionBlock formats a suggested patch that cleanSuggestedPatch let
+// through, or returns "" if there is none to show. It is a GitHub ```suggestion
+// fence if applies, and otherwise a plain one to read, which has no button.
 func renderSuggestionBlock(raw string, applies bool) string {
-	patch := normalizeReviewText(raw)
-	if strings.TrimSpace(patch) == "" ||
-		len(patch) > maxInlineSuggestionBytes ||
-		containsReviewRedactionMarker(patch) ||
-		redact.ContainsFallbackSecret(patch) {
+	patch := patchCode(raw)
+	if patch == "" || patchProblem(patch) != "" {
 		return ""
 	}
-	patch = strings.TrimRight(patch, "\n")
 	// A fence breaks up "<!--", and committing that would change the code.
-	if applies && breakCommentOpeners(patch) == patch {
+	if breakCommentOpeners(patch) != patch {
+		return "Suggested change, to apply by hand (with no space in `<! --`):\n\n" + renderFence("", patch, true)
+	}
+	if applies {
 		return renderFence("suggestion", patch, true)
 	}
 	return "Suggested change, to apply by hand:\n\n" + renderFence("", patch, true)

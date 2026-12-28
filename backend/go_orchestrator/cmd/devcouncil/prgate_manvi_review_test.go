@@ -1265,3 +1265,55 @@ func TestRunPRGateActionManviReviewUnexpectedExitAndDCRedactFailureFailClosed(t 
 		}
 	})
 }
+
+// The commit button needs the reviewed line itself, read from the head commit and
+// not from the working tree.
+func TestRunManviReviewActionOffersCommitButtonFromHeadSource(t *testing.T) {
+	testsupport.RequireShellFakes(t)
+	repo := t.TempDir()
+	runGitMQTest(t, repo, "init", "-b", "main")
+	source := filepath.Join(repo, "a.py")
+	if err := os.WriteFile(source, []byte("def f(a, b):\n    if a == b:\n        return 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitMQTest(t, repo, "add", "a.py")
+	runGitMQTest(t, repo, "commit", "-m", "head")
+	headSHA := runGitMQTest(t, repo, "rev-parse", "HEAD")
+	if err := os.WriteFile(source, []byte("changed after the commit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeManvi := filepath.Join(t.TempDir(), "manvi")
+	script := oldManviCLI + `cat <<'JSON'
+{"comments":[
+{"path":"a.py","line":2,"quote":"if a == b:","body":"whole","suggested_patch":"    if same(a, b):\n"},
+{"path":"a.py","line":2,"quote":"    if a == b:","body":"de-indented","suggested_patch":"if same(a, b):"},
+{"path":"a.py","line":2,"quote":"a == b","body":"partial","suggested_patch":"same(a, b)"},
+{"path":"a.py","line":99,"quote":"if a == b:","body":"past the end","suggested_patch":"    if same(a, b):"},
+{"path":"../a.py","line":2,"quote":"if a == b:","body":"outside","suggested_patch":"    if same(a, b):"},
+{"path":"none.py","line":2,"quote":"if a == b:","body":"no such file","suggested_patch":"    if same(a, b):"}
+]}
+JSON
+`
+	if err := os.WriteFile(fakeManvi, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	req, _, _, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
+		ManviBin: fakeManvi, RepoRoot: repo, BaseSHA: headSHA, HeadSHA: headSHA, Timeout: 15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(req.Comments) != 6 {
+		t.Fatalf("comments = %d, want 6", len(req.Comments))
+	}
+	for i, c := range req.Comments {
+		want := "to apply by hand:\n\n```\n"
+		if i == 0 {
+			want = "```suggestion\n    if same(a, b):\n```"
+		}
+		if !strings.Contains(c.Body, want) || strings.Contains(c.Body, "```suggestion") != (i == 0) {
+			t.Errorf("comment %d: want %q in:\n%s", i, want, c.Body)
+		}
+	}
+}

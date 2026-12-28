@@ -139,24 +139,22 @@ func renderManviFinding(f InlineFinding) (string, error) {
 		return "", fmt.Errorf("redact pr-review.json: %w", err)
 	}
 	f.Body = body
-	if strings.TrimSpace(f.SuggestedPatch) != "" {
-		patch, err := UncoverReviewMarkdown(f.SuggestedPatch, redact.ScrubFallback)
-		if err != nil {
-			return "", fmt.Errorf("redact pr-review.json: %w", err)
-		}
-		if patch != f.SuggestedPatch {
-			patch = "" // no longer the code that was suggested
-		}
-		f.SuggestedPatch = patch
-	}
 	return RenderInlineFinding(f), nil
 }
 
 // ParseManviReviewArtifact parses a `manvi review --json` artifact and constructs
 // a PullRequestReviewRequest anchored to commitID. The model's text comes back
 // rendered and sanitized. It must still go through ScrubPullRequestReviewRequest
-// before posting.
+// before posting. The artifact does not hold the reviewed source, so no
+// suggested patch gets a commit button; see ParseManviReviewArtifactWithSource.
 func ParseManviReviewArtifact(raw []byte, commitID string) (PullRequestReviewRequest, string, error) {
+	return ParseManviReviewArtifactWithSource(raw, commitID, nil)
+}
+
+// ParseManviReviewArtifactWithSource is ParseManviReviewArtifact for a caller
+// that has the reviewed files. sourceLine returns a line of the head commit
+// without its "\n", or "" if it is not known.
+func ParseManviReviewArtifactWithSource(raw []byte, commitID string, sourceLine func(path string, line int) string) (PullRequestReviewRequest, string, error) {
 	if !isJSONObject(raw) {
 		return PullRequestReviewRequest{}, "", errors.New("malformed pr-review.json")
 	}
@@ -171,11 +169,21 @@ func ParseManviReviewArtifact(raw []byte, commitID string) (PullRequestReviewReq
 	}
 	comments := make([]PullRequestReviewComment, 0, len(art.Comments))
 	for _, c := range art.Comments {
+		patch, dropped, err := cleanSuggestedPatch(c.SuggestedPatch, redact.ScrubFallback)
+		if err != nil {
+			return PullRequestReviewRequest{}, "", fmt.Errorf("redact pr-review.json: %w", err)
+		}
+		if dropped != "" {
+			logDroppedPatch(c.Path, c.Line, dropped)
+		}
 		finding := InlineFinding{
 			Path: c.Path, Line: c.Line, Side: c.Side,
 			Severity: c.Severity, Persona: c.Persona, Category: c.Category,
 			Confidence: c.Confidence, Quote: c.Quote, Body: c.Body,
-			SuggestedPatch: c.SuggestedPatch,
+			SuggestedPatch: patch,
+		}
+		if patch != "" && sourceLine != nil {
+			finding.SourceLine = sourceLine(c.Path, c.Line)
 		}
 		body, err := renderManviFinding(finding)
 		if err != nil {
@@ -188,7 +196,7 @@ func ParseManviReviewArtifact(raw []byte, commitID string) (PullRequestReviewReq
 			Body:              body,
 			Severity:          c.Severity,
 			Fingerprint:       FindingFingerprint(c.Path, c.Category, c.Quote),
-			SuggestedPatch:    c.SuggestedPatch,
+			SuggestedPatch:    patch,
 			SuggestionApplies: suggestionApplies(finding),
 		})
 	}

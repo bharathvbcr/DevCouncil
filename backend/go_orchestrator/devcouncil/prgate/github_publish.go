@@ -550,19 +550,16 @@ func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewReq
 		if marker := FindingMarker(cm.Fingerprint); marker != "" {
 			plainBody = strings.TrimSuffix(strings.TrimSpace(plainBody), marker)
 		}
-		var scrubbedSuggestion string
-		if strings.TrimSpace(cm.SuggestedPatch) != "" {
-			if existingBlock := renderSuggestionBlock(cm.SuggestedPatch, cm.SuggestionApplies); existingBlock != "" {
-				plainBody = strings.Replace(plainBody, "\n\n"+existingBlock, "", 1)
-				plainBody = strings.TrimSuffix(strings.TrimSpace(plainBody), existingBlock)
-			}
-			uncoveredPatch, err := UncoverReviewMarkdown(cm.SuggestedPatch, scrub)
-			if err != nil {
-				return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review comment suggested_patch: %w", err)
-			}
-			if uncoveredPatch == cm.SuggestedPatch {
-				scrubbedSuggestion = renderSuggestionBlock(uncoveredPatch, cm.SuggestionApplies)
-			}
+		if existingBlock := renderSuggestionBlock(cm.SuggestedPatch, cm.SuggestionApplies); existingBlock != "" {
+			plainBody = strings.Replace(plainBody, "\n\n"+existingBlock, "", 1)
+			plainBody = strings.TrimSuffix(strings.TrimSpace(plainBody), existingBlock)
+		}
+		patch, dropped, err := cleanSuggestedPatch(cm.SuggestedPatch, scrub)
+		if err != nil {
+			return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review comment suggested_patch: %w", err)
+		}
+		if dropped != "" {
+			logDroppedPatch(scrubbedPath, cm.Line, dropped)
 		}
 		scrubbedBody, err := CleanReviewMarkdown(plainBody, scrub)
 		if err != nil {
@@ -578,8 +575,8 @@ func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewReq
 		if side != "LEFT" && side != "RIGHT" {
 			side = "RIGHT"
 		}
-		if scrubbedSuggestion != "" {
-			scrubbedBody += "\n\n" + scrubbedSuggestion
+		if block := renderSuggestionBlock(patch, cm.SuggestionApplies); block != "" {
+			scrubbedBody += "\n\n" + block
 		}
 		if marker := FindingMarker(cm.Fingerprint); marker != "" {
 			scrubbedBody += "\n\n" + marker
@@ -591,7 +588,7 @@ func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewReq
 			Body:              scrubbedBody,
 			Severity:          cm.Severity,
 			Fingerprint:       cm.Fingerprint,
-			SuggestedPatch:    cm.SuggestedPatch,
+			SuggestedPatch:    patch,
 			SuggestionApplies: cm.SuggestionApplies,
 		})
 	}
