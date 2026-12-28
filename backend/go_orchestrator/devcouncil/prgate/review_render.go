@@ -38,13 +38,13 @@ const (
 
 // InlineFinding is one review finding to post on a changed line.
 type InlineFinding struct {
-	Path       string
-	Line       int
-	Side       string
-	Severity   string
-	Persona    string
-	Category   string
-	Confidence string
+	Path           string
+	Line           int
+	Side           string
+	Severity       string
+	Persona        string
+	Category       string
+	Confidence     string
 	Quote          string // the code the finding is about; identifies it, not shown
 	Body           string
 	SuggestedPatch string

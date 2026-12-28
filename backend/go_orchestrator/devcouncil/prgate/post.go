@@ -81,13 +81,13 @@ type ManviReviewArtifact struct {
 	ReviewedHeadSHA string `json:"reviewed_head_sha,omitempty"`
 	Summary         string `json:"summary,omitempty"`
 	Comments        []struct {
-		Path       string `json:"path"`
-		Line       int    `json:"line"`
-		Side       string `json:"side,omitempty"`
-		Severity   string `json:"severity,omitempty"`
-		Persona    string `json:"persona,omitempty"`
-		Category   string `json:"category,omitempty"`
-		Confidence string `json:"confidence,omitempty"`
+		Path           string `json:"path"`
+		Line           int    `json:"line"`
+		Side           string `json:"side,omitempty"`
+		Severity       string `json:"severity,omitempty"`
+		Persona        string `json:"persona,omitempty"`
+		Category       string `json:"category,omitempty"`
+		Confidence     string `json:"confidence,omitempty"`
 		Quote          string `json:"quote,omitempty"`
 		Body           string `json:"body"`
 		SuggestedPatch string `json:"suggested_patch,omitempty"`
