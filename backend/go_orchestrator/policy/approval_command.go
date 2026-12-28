@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // approvalCommand is everything a pull-request command does that a signed plan
@@ -72,8 +73,12 @@ var (
 		},
 	}
 
-	repoSlugPattern = regexp.MustCompile(`^(?:github\.com/)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$`)
-	prURLPattern    = regexp.MustCompile(`^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([0-9]+)$`)
+	repoSlugPattern = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`^(?:github\.com/)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$`)
+	})
+	prURLPattern = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([0-9]+)$`)
+	})
 )
 
 // parseApprovalCommand reads the one command a ticket may authorize.
@@ -137,7 +142,7 @@ func parseApprovalCommand(command string) (approvalCommand, error) {
 		switch {
 		case isRepo:
 			key = "repo"
-			m := repoSlugPattern.FindStringSubmatch(value)
+			m := repoSlugPattern().FindStringSubmatch(value)
 			if m == nil {
 				return approvalCommand{}, fmt.Errorf("%q is not an owner/repo on github.com", value)
 			}
@@ -179,7 +184,7 @@ func parseApprovalCommand(command string) (approvalCommand, error) {
 // names the repository.
 func (c *approvalCommand) setTarget(target string) error {
 	number := target
-	if m := prURLPattern.FindStringSubmatch(target); m != nil {
+	if m := prURLPattern().FindStringSubmatch(target); m != nil {
 		if c.repo != "" && !strings.EqualFold(c.repo, m[1]) {
 			return fmt.Errorf("the command names two repositories, %s and %s", c.repo, m[1])
 		}
