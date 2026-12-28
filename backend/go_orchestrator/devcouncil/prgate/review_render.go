@@ -24,6 +24,9 @@ const (
 	// lengthen it about fourfold, so the comment stays under GitHub's 65,536.
 	maxInlineFindingBytes = 12_000
 
+	// maxInlineSuggestionBytes caps one finding's suggested_patch block.
+	maxInlineSuggestionBytes = 4_000
+
 	// maxFindingHeadlineBytes caps the line that names a finding in a list.
 	maxFindingHeadlineBytes = 160
 	maxFindingPathBytes     = 240
@@ -35,15 +38,17 @@ const (
 
 // InlineFinding is one review finding to post on a changed line.
 type InlineFinding struct {
-	Path       string
-	Line       int
-	Side       string
-	Severity   string
-	Persona    string
-	Category   string
-	Confidence string
-	Quote      string // the code the finding is about; identifies it, not shown
-	Body       string
+	Path           string
+	Line           int
+	Side           string
+	Severity       string
+	Persona        string
+	Category       string
+	Confidence     string
+	Quote          string // the code the finding is about; identifies it, not shown
+	Body           string
+	SuggestedPatch string
+	SourceLine     string // the commented line in the head commit; "" if not known
 }
 
 var (
@@ -98,7 +103,7 @@ func reviewLabel(s string) string {
 func RenderInlineFinding(f InlineFinding) string {
 	body := strings.TrimSpace(f.Body)
 	severity := reviewLabel(f.Severity)
-	if m := manviLabelRE().FindStringSubmatch(body); m != nil && strings.EqualFold(m[1], severity) {
+	if m := manviLabelRE().FindStringSubmatch(body); m != nil && (strings.EqualFold(m[1], severity) || (severity != "" && severityRank(m[1]) == severityRank(severity) && severityRank(severity) != 3)) {
 		body = body[len(m[0]):]
 	}
 	if len(body) > maxInlineFindingBytes {
@@ -112,6 +117,9 @@ func RenderInlineFinding(f InlineFinding) string {
 	}
 	if severity != "" {
 		body = fmt.Sprintf("%s **%s**\n\n%s", severityBadge(severity), strings.ToUpper(severity[:1])+severity[1:], body)
+	}
+	if block := renderSuggestionBlock(f.SuggestedPatch, suggestionApplies(f)); block != "" {
+		body += "\n\n" + block
 	}
 	var footer []string
 	if persona := reviewLabel(f.Persona); persona != "" {
@@ -128,6 +136,51 @@ func RenderInlineFinding(f InlineFinding) string {
 		body += "\n\n_" + strings.Join(footer, " · ") + "_"
 	}
 	return body
+}
+
+// suggestionApplies reports whether GitHub's "Commit suggestion" button would do
+// what the finding means. The button replaces the commented line, whole, with the
+// block's text. That is only sure when the finding quotes all of that line, which
+// takes the source to know, and the patch is one line that keeps its indentation.
+// It is wrong for a removed line, and for a patch written as a diff.
+func suggestionApplies(f InlineFinding) bool {
+	patch, line := patchCode(f.SuggestedPatch), strings.TrimSpace(f.SourceLine)
+	if line == "" || strings.TrimSpace(f.Quote) != line || strings.Contains(patch, "\n") ||
+		strings.Contains(f.SourceLine, "\r") || // the block cannot say which line end to write
+		strings.EqualFold(strings.TrimSpace(f.Side), "LEFT") {
+		return false
+	}
+	if indentation(patch) != indentation(f.SourceLine) {
+		return false
+	}
+	// Code can start with a sign too, as a YAML list item does, but then the
+	// line it replaces does as well.
+	if strings.HasPrefix(patch, "+") || strings.HasPrefix(patch, "-") {
+		return patch[0] == line[0]
+	}
+	return !strings.HasPrefix(patch, "@@ ")
+}
+
+func indentation(line string) string {
+	return line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+}
+
+// renderSuggestionBlock formats a suggested patch that cleanSuggestedPatch let
+// through, or returns "" if there is none to show. It is a GitHub ```suggestion
+// fence if applies, and otherwise a plain one to read, which has no button.
+func renderSuggestionBlock(raw string, applies bool) string {
+	patch := patchCode(raw)
+	if patch == "" || patchProblem(patch) != "" {
+		return ""
+	}
+	// A fence breaks up "<!--", and committing that would change the code.
+	if breakCommentOpeners(patch) != patch {
+		return "Suggested change, to apply by hand (with no space in `<! --`):\n\n" + renderFence("", patch, true)
+	}
+	if applies {
+		return renderFence("suggestion", patch, true)
+	}
+	return "Suggested change, to apply by hand:\n\n" + renderFence("", patch, true)
 }
 
 // FindingFingerprint identifies a finding across runs by file, category and the
@@ -176,16 +229,195 @@ func ParseFindingMarkers(body string) []string {
 
 // ExistingReviewComment is an inline comment our bot has already posted.
 type ExistingReviewComment struct {
-	ID   int64
-	Path string
-	Line int // 0 when the line is no longer part of the diff
-	Body string
+	ID     int64
+	NodeID string // the same comment's ID in GraphQL
+	Path   string
+	Line   int // 0 when the line is no longer part of the diff
+	Body   string
 }
 
 // ReviewCommentLister lists the inline comments our own bot has posted on a pull
 // request, and no one else's.
 type ReviewCommentLister interface {
 	ListPullRequestReviewComments(ctx context.Context, owner, repo string, prNumber int) ([]ExistingReviewComment, error)
+}
+
+// ReviewThread is a GitHub pull request review thread with its root comment.
+type ReviewThread struct {
+	ID          string
+	IsResolved  bool
+	IsOutdated  bool
+	Path        string
+	BotAuthored bool
+	AuthorLogin string
+	RootBody    string
+	RootNodeID  string // the root comment's GraphQL ID
+	// HasReplies says that there is more than the root comment. The bot never
+	// replies, so somebody else takes part.
+	HasReplies bool
+}
+
+// ReviewThreadLister lists pull request review threads (typically via GraphQL).
+type ReviewThreadLister interface {
+	ListPullRequestReviewThreads(ctx context.Context, owner, repo string, prNumber int) ([]ReviewThread, error)
+}
+
+// ReviewThreadResolver resolves a pull request review thread by its GraphQL node ID.
+type ReviewThreadResolver interface {
+	ResolveReviewThread(ctx context.Context, threadID string) error
+}
+
+// ThreadReconciliationScope describes which files were evaluated by a review so
+// thread reconciliation never closes open findings in skipped files.
+type ThreadReconciliationScope struct {
+	// FullPR is true when the review evaluated the entire pull request diff.
+	FullPR bool
+	// ReviewedFiles lists the repository-relative file paths that were read.
+	// Threads in other files stay open. Only a full review may leave it nil,
+	// which means that it does not say.
+	ReviewedFiles []string
+	// Incomplete is true when the review may have missed a finding that is still
+	// open, or when it is not known what it covered. Nothing is resolved then.
+	Incomplete bool
+	// KeepFiles lists files with an open finding that has no fingerprint, so it
+	// cannot be told apart from the threads there. Those threads stay open.
+	KeepFiles []string
+}
+
+// BotLoginMatches reports whether a GraphQL comment author matches expectedBotLogin.
+// In GitHub GraphQL, Bot actors have __typename=="Bot" and login without "[bot]".
+// Human accounts (__typename=="User") never match.
+func BotLoginMatches(authorType, authorLogin, expectedBotLogin string) bool {
+	authorType = strings.TrimSpace(authorType)
+	authorLogin = strings.TrimSpace(authorLogin)
+	expectedBotLogin = strings.TrimSpace(expectedBotLogin)
+	if authorLogin == "" || expectedBotLogin == "" {
+		return false
+	}
+	if authorType != "" {
+		if !strings.EqualFold(authorType, "Bot") {
+			return false
+		}
+		gotSlug := strings.TrimSuffix(strings.ToLower(authorLogin), "[bot]")
+		wantSlug := strings.TrimSuffix(strings.ToLower(expectedBotLogin), "[bot]")
+		return gotSlug != "" && gotSlug == wantSlug
+	}
+	return strings.HasSuffix(strings.ToLower(expectedBotLogin), "[bot]") &&
+		strings.EqualFold(authorLogin, expectedBotLogin)
+}
+
+// PlanResolvedThreads selects the GraphQL node IDs of unresolved, bot-authored
+// threads carrying a valid `<!-- devcouncil:finding v1 ... -->` marker whose
+// fingerprints are absent from activeFingerprints and whose file was reviewed. An
+// incomplete review resolves nothing. Threads in scope.KeepFiles and those that
+// somebody replied in stay open. An incremental review reads only the changed
+// parts of a file, so there the thread's own lines must have changed too.
+func PlanResolvedThreads(threads []ReviewThread, activeFingerprints map[string]bool, scope ThreadReconciliationScope) []string {
+	if scope.Incomplete {
+		return nil
+	}
+	var reviewedSet map[string]bool
+	if !scope.FullPR || scope.ReviewedFiles != nil {
+		reviewedSet = make(map[string]bool, len(scope.ReviewedFiles))
+		for _, p := range scope.ReviewedFiles {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				reviewedSet[trimmed] = true
+			}
+		}
+		if len(reviewedSet) == 0 {
+			return nil
+		}
+	}
+
+	seen := make(map[string]bool, len(threads))
+	var toResolve []string
+	for _, th := range threads {
+		id := strings.TrimSpace(th.ID)
+		if id == "" || seen[id] || th.IsResolved || !th.BotAuthored || th.HasReplies {
+			continue
+		}
+		markers := ParseFindingMarkers(th.RootBody)
+		if len(markers) == 0 {
+			continue
+		}
+		if reviewedSet != nil && !reviewedSet[strings.TrimSpace(th.Path)] {
+			continue
+		}
+		if !scope.FullPR && !th.IsOutdated {
+			continue
+		}
+		if slices.Contains(scope.KeepFiles, strings.TrimSpace(th.Path)) {
+			continue
+		}
+		stillActive := false
+		for _, fp := range markers {
+			if activeFingerprints[fp] {
+				stillActive = true
+				break
+			}
+		}
+		if stillActive {
+			continue
+		}
+		seen[id] = true
+		toResolve = append(toResolve, id)
+	}
+	return toResolve
+}
+
+// ResolveAddressedThreads lists review threads on a pull request, selects
+// addressed bot-authored fingerprinted threads within scope via
+// PlanResolvedThreads, and resolves each via resolver. activeComments are all
+// open findings, those without a line included. One without a fingerprint keeps
+// every thread in its file open, and one that also names no file keeps them all.
+// It stops at the first refusal of the token, which would refuse the rest as well.
+func ResolveAddressedThreads(
+	ctx context.Context,
+	lister ReviewThreadLister,
+	resolver ReviewThreadResolver,
+	owner, repo string,
+	prNumber int,
+	activeComments []PullRequestReviewComment,
+	scope ThreadReconciliationScope,
+) (int, error) {
+	if lister == nil || resolver == nil || prNumber <= 0 || scope.Incomplete {
+		return 0, nil
+	}
+	active := make(map[string]bool, len(activeComments))
+	keep := slices.Clone(scope.KeepFiles)
+	for _, c := range activeComments {
+		path := strings.TrimSpace(c.Path)
+		switch {
+		case c.Fingerprint != "":
+			active[c.Fingerprint] = true
+		case path == "":
+			return 0, nil
+		default:
+			keep = append(keep, path)
+		}
+	}
+	scope.KeepFiles = keep
+	listCtx, cancel := context.WithTimeout(ctx, reviewCommentListTimeout)
+	threads, err := lister.ListPullRequestReviewThreads(listCtx, owner, repo, prNumber)
+	cancel()
+	if err != nil {
+		return 0, err
+	}
+	toResolve := PlanResolvedThreads(threads, active, scope)
+	resolved := 0
+	var errs []error
+	for i, id := range toResolve {
+		if err := resolver.ResolveReviewThread(ctx, id); err != nil {
+			errs = append(errs, fmt.Errorf("resolve thread %s: %w", id, err))
+			if errors.Is(err, ErrPermissionRefused) {
+				errs = append(errs, fmt.Errorf("%d more thread(s) not tried", len(toResolve)-i-1))
+				break
+			}
+			continue
+		}
+		resolved++
+	}
+	return resolved, errors.Join(errs...)
 }
 
 // postedSeverityRE is the first line RenderInlineFinding gives a comment.
@@ -199,6 +431,18 @@ func postedSeverity(body string) string {
 		return m[1]
 	}
 	return ""
+}
+
+// WithoutResolved drops the comments whose thread is resolved. A finding that
+// comes back must be posted again: nobody sees it in a resolved thread.
+func WithoutResolved(existing []ExistingReviewComment, threads []ReviewThread) []ExistingReviewComment {
+	resolved := map[string]bool{}
+	for _, th := range threads {
+		if th.IsResolved && th.RootNodeID != "" {
+			resolved[th.RootNodeID] = true
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(existing), func(c ExistingReviewComment) bool { return resolved[c.NodeID] })
 }
 
 // SelectNewFindings drops the comments that are already on the pull request and
@@ -352,8 +596,10 @@ func BoundPullRequestReview(req PullRequestReviewRequest) (PullRequestReviewRequ
 // be able to see one that was wrongly taken for a repeat.
 //
 // Earlier comments are listed only if some comment has a fingerprint. If the
-// listing fails everything is posted: a repeat beats a lost finding. A nil
-// lister does no lookup. The only error is a failed scrub, after which nothing
+// listing fails everything is posted: a repeat beats a lost finding. Comments in
+// resolved threads do not count, if lister can also list threads. If that fails
+// they do count, and the finding is still listed in the body. A nil lister does no
+// lookup. The only error is a failed scrub, after which nothing
 // may be posted; false means there is nothing to post.
 func PreparePullRequestReview(ctx context.Context, lister ReviewCommentLister, owner, repo string, prNumber int, req PullRequestReviewRequest, scrubber *redact.Scrubber) (PullRequestReviewRequest, bool, error) {
 	var repeated []PullRequestReviewComment
@@ -361,6 +607,11 @@ func PreparePullRequestReview(ctx context.Context, lister ReviewCommentLister, o
 	if lister != nil && hasFingerprint {
 		listCtx, cancel := context.WithTimeout(ctx, reviewCommentListTimeout)
 		existing, err := lister.ListPullRequestReviewComments(listCtx, owner, repo, prNumber)
+		if threadLister, ok := lister.(ReviewThreadLister); ok && len(existing) > 0 {
+			if threads, err := threadLister.ListPullRequestReviewThreads(listCtx, owner, repo, prNumber); err == nil {
+				existing = WithoutResolved(existing, threads)
+			}
+		}
 		cancel()
 		if err == nil {
 			req.Comments, repeated = splitRepeatedFindings(existing, req.Comments)

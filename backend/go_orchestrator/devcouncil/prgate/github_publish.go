@@ -70,6 +70,12 @@ type PullRequestReviewComment struct {
 	// Fingerprint, from FindingFingerprint, is added to the posted body as a
 	// hidden marker after scrubbing. Never sent as a field.
 	Fingerprint string `json:"-"`
+	// SuggestedPatch is an optional code replacement rendered as a GitHub
+	// suggestion block after scrubbing. Never sent as a field.
+	SuggestedPatch string `json:"-"`
+	// SuggestionApplies says that SuggestedPatch replaces exactly the commented
+	// line, so it can be offered with a commit button. Never sent as a field.
+	SuggestionApplies bool `json:"-"`
 }
 
 // PullRequestReviewRequest is the payload for CreatePullRequestReview.
@@ -538,11 +544,22 @@ func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewReq
 		if scrubbedPath == "" || scrubbedPath != cm.Path || containsReviewRedactionMarker(scrubbedPath) || gitrev.CheckRepoPath(scrubbedPath) != nil {
 			continue
 		}
-		// Our marker is set aside so a second scrub neither reads it nor adds
-		// another, and goes back on last.
+		// Our marker and authorized suggestion block are set aside so scrubbing
+		// neither alters them nor doubles them, and go back on last.
 		plainBody := cm.Body
 		if marker := FindingMarker(cm.Fingerprint); marker != "" {
 			plainBody = strings.TrimSuffix(strings.TrimSpace(plainBody), marker)
+		}
+		if existingBlock := renderSuggestionBlock(cm.SuggestedPatch, cm.SuggestionApplies); existingBlock != "" {
+			plainBody = strings.Replace(plainBody, "\n\n"+existingBlock, "", 1)
+			plainBody = strings.TrimSuffix(strings.TrimSpace(plainBody), existingBlock)
+		}
+		patch, dropped, err := cleanSuggestedPatch(cm.SuggestedPatch, scrub)
+		if err != nil {
+			return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review comment suggested_patch: %w", err)
+		}
+		if dropped != "" {
+			logDroppedPatch(scrubbedPath, cm.Line, dropped)
 		}
 		scrubbedBody, err := CleanReviewMarkdown(plainBody, scrub)
 		if err != nil {
@@ -558,16 +575,21 @@ func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewReq
 		if side != "LEFT" && side != "RIGHT" {
 			side = "RIGHT"
 		}
+		if block := renderSuggestionBlock(patch, cm.SuggestionApplies); block != "" {
+			scrubbedBody += "\n\n" + block
+		}
 		if marker := FindingMarker(cm.Fingerprint); marker != "" {
 			scrubbedBody += "\n\n" + marker
 		}
 		scrubbedComments = append(scrubbedComments, PullRequestReviewComment{
-			Path:        scrubbedPath,
-			Line:        cm.Line,
-			Side:        side,
-			Body:        scrubbedBody,
-			Severity:    cm.Severity,
-			Fingerprint: cm.Fingerprint,
+			Path:              scrubbedPath,
+			Line:              cm.Line,
+			Side:              side,
+			Body:              scrubbedBody,
+			Severity:          cm.Severity,
+			Fingerprint:       cm.Fingerprint,
+			SuggestedPatch:    patch,
+			SuggestionApplies: cm.SuggestionApplies,
 		})
 	}
 
@@ -638,15 +660,16 @@ func (c *GitHubClient) ListPullRequestReviewComments(ctx context.Context, owner,
 		}
 		var comments []struct {
 			apiIssueComment
-			Path string `json:"path"`
-			Line int    `json:"line"` // null, so 0, once the comment is outdated
+			NodeID string `json:"node_id"`
+			Path   string `json:"path"`
+			Line   int    `json:"line"` // null, so 0, once the comment is outdated
 		}
 		if err := json.Unmarshal(raw, &comments); err != nil {
 			return nil, fmt.Errorf("decode pull request review comments: %w", err)
 		}
 		for _, cm := range comments {
 			if cm.User.Type == "Bot" && cm.User.Login == botLogin {
-				out = append(out, ExistingReviewComment{ID: cm.ID, Path: cm.Path, Line: cm.Line, Body: cm.Body})
+				out = append(out, ExistingReviewComment{ID: cm.ID, NodeID: cm.NodeID, Path: cm.Path, Line: cm.Line, Body: cm.Body})
 			}
 		}
 		nextURL, err = parseNextLink(headers.Get("Link"), base)
@@ -655,6 +678,232 @@ func (c *GitHubClient) ListPullRequestReviewComments(ctx context.Context, owner,
 		}
 	}
 	return out, nil
+}
+
+const listReviewThreadsGraphQLQuery = `query($owner: String!, $repo: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          isResolved
+          isOutdated
+          path
+          comments(first: 1) {
+            totalCount
+            nodes {
+              id
+              body
+              author {
+                __typename
+                login
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`
+
+const resolveReviewThreadGraphQLMutation = `mutation($threadId: ID!) {
+  resolveReviewThread(input: { threadId: $threadId }) {
+    thread {
+      id
+      isResolved
+    }
+  }
+}`
+
+type graphQLErrorItem struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+}
+
+func (c *GitHubClient) graphqlEndpoint() (string, error) {
+	base, err := c.baseURL()
+	if err != nil {
+		return "", err
+	}
+	if strings.HasSuffix(base, "/api/v3") {
+		return strings.TrimSuffix(base, "/v3") + "/graphql", nil
+	}
+	return base + "/graphql", nil
+}
+
+func (c *GitHubClient) doGraphQL(ctx context.Context, query string, variables map[string]any, repeatable bool, dst any) error {
+	endpoint, err := c.graphqlEndpoint()
+	if err != nil {
+		return err
+	}
+	payload := map[string]any{
+		"query":     query,
+		"variables": variables,
+	}
+	raw, _, status, err := c.Retry(ctx, repeatable, func() ([]byte, http.Header, int, error) {
+		return c.doRequestOnce(ctx, http.MethodPost, endpoint, payload)
+	})
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return c.apiError("POST graphql", status, raw)
+	}
+	var envelope struct {
+		Data   json.RawMessage    `json:"data"`
+		Errors []graphQLErrorItem `json:"errors,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return fmt.Errorf("decode github graphql envelope: %w", err)
+	}
+	if len(envelope.Errors) > 0 {
+		msgs := make([]string, 0, len(envelope.Errors))
+		refused := false
+		for _, e := range envelope.Errors {
+			refused = refused || GraphQLPermissionRefused(e.Type, e.Message)
+			if m := strings.TrimSpace(e.Message); m != "" {
+				msgs = append(msgs, m)
+			}
+		}
+		if refused {
+			return fmt.Errorf("github graphql error: %w: %s", ErrPermissionRefused, strings.Join(msgs, "; "))
+		}
+		return fmt.Errorf("github graphql error: %s", strings.Join(msgs, "; "))
+	}
+	if dst != nil && len(envelope.Data) > 0 {
+		if err := json.Unmarshal(envelope.Data, dst); err != nil {
+			return fmt.Errorf("decode github graphql data: %w", err)
+		}
+	}
+	return nil
+}
+
+// ListPullRequestReviewThreads queries GraphQL `pullRequest.reviewThreads`
+// across all pages and returns threads with root comment metadata. BotAuthored
+// is true only when the root comment was authored by this client's bot login.
+func (c *GitHubClient) ListPullRequestReviewThreads(ctx context.Context, owner, repo string, prNumber int) ([]ReviewThread, error) {
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if prNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull request number: %d", prNumber)
+	}
+	botLogin := c.botLogin()
+	var (
+		out    []ReviewThread
+		cursor any
+	)
+	for page := 0; page < maxPaginationPages; page++ {
+		var data struct {
+			Repository *struct {
+				PullRequest *struct {
+					ReviewThreads *struct {
+						PageInfo struct {
+							HasNextPage bool   `json:"hasNextPage"`
+							EndCursor   string `json:"endCursor"`
+						} `json:"pageInfo"`
+						Nodes []*struct {
+							ID         string `json:"id"`
+							IsResolved bool   `json:"isResolved"`
+							IsOutdated bool   `json:"isOutdated"`
+							Path       string `json:"path"`
+							Comments   *struct {
+								TotalCount int `json:"totalCount"`
+								Nodes      []*struct {
+									ID     string `json:"id"`
+									Body   string `json:"body"`
+									Author *struct {
+										TypeName string `json:"__typename"`
+										Login    string `json:"login"`
+									} `json:"author"`
+								} `json:"nodes"`
+							} `json:"comments"`
+						} `json:"nodes"`
+					} `json:"reviewThreads"`
+				} `json:"pullRequest"`
+			} `json:"repository"`
+		}
+		vars := map[string]any{
+			"owner":  owner,
+			"repo":   repo,
+			"number": prNumber,
+			"after":  cursor,
+		}
+		if err := c.doGraphQL(ctx, listReviewThreadsGraphQLQuery, vars, true, &data); err != nil {
+			return nil, err
+		}
+		if data.Repository == nil || data.Repository.PullRequest == nil || data.Repository.PullRequest.ReviewThreads == nil {
+			break
+		}
+		rt := data.Repository.PullRequest.ReviewThreads
+		for _, node := range rt.Nodes {
+			if node == nil || strings.TrimSpace(node.ID) == "" {
+				continue
+			}
+			var (
+				authorType  string
+				authorLogin string
+				rootBody    string
+				rootID      string
+				hasReplies  bool
+			)
+			if node.Comments != nil && len(node.Comments.Nodes) > 0 && node.Comments.Nodes[0] != nil {
+				root := node.Comments.Nodes[0]
+				rootBody, rootID = root.Body, root.ID
+				hasReplies = node.Comments.TotalCount > 1
+				if root.Author != nil {
+					authorType = root.Author.TypeName
+					authorLogin = root.Author.Login
+				}
+			}
+			out = append(out, ReviewThread{
+				ID:          strings.TrimSpace(node.ID),
+				IsResolved:  node.IsResolved,
+				IsOutdated:  node.IsOutdated,
+				Path:        strings.TrimSpace(node.Path),
+				BotAuthored: BotLoginMatches(authorType, authorLogin, botLogin),
+				AuthorLogin: authorLogin,
+				RootBody:    rootBody,
+				RootNodeID:  rootID,
+				HasReplies:  hasReplies,
+			})
+		}
+		if !rt.PageInfo.HasNextPage || strings.TrimSpace(rt.PageInfo.EndCursor) == "" {
+			break
+		}
+		cursor = rt.PageInfo.EndCursor
+	}
+	return out, nil
+}
+
+// ResolveReviewThread resolves a GitHub pull request review thread via a
+// non-repeatable GraphQL `resolveReviewThread` mutation. Already-resolved
+// threads are treated as benign no-ops.
+func (c *GitHubClient) ResolveReviewThread(ctx context.Context, threadID string) error {
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return errors.New("thread ID is required")
+	}
+	var data struct {
+		ResolveReviewThread *struct {
+			Thread *struct {
+				ID         string `json:"id"`
+				IsResolved bool   `json:"isResolved"`
+			} `json:"thread"`
+		} `json:"resolveReviewThread"`
+	}
+	err := c.doGraphQL(ctx, resolveReviewThreadGraphQLMutation, map[string]any{"threadId": threadID}, false, &data)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "already resolved") {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // GetPullRequest fetches authoritative pull request metadata from GitHub.

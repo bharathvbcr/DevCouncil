@@ -73,23 +73,28 @@ type PostConfig struct {
 	// no artifacts. It can only lead to an `error` status.
 	Superseded bool
 	Scrubber   *redact.Scrubber
+	// Warn reports a problem that does not change the result. It may be nil.
+	Warn func(msg string)
 }
 
 // ManviReviewArtifact is the bounded subset of `manvi review --json`
 // (`serve.PRReviewResult`) consumed when publishing inline pull request reviews.
 type ManviReviewArtifact struct {
-	ReviewedHeadSHA string `json:"reviewed_head_sha,omitempty"`
-	Summary         string `json:"summary,omitempty"`
-	Comments        []struct {
-		Path       string `json:"path"`
-		Line       int    `json:"line"`
-		Side       string `json:"side,omitempty"`
-		Severity   string `json:"severity,omitempty"`
-		Persona    string `json:"persona,omitempty"`
-		Category   string `json:"category,omitempty"`
-		Confidence string `json:"confidence,omitempty"`
-		Quote      string `json:"quote,omitempty"`
-		Body       string `json:"body"`
+	ReviewedHeadSHA    string   `json:"reviewed_head_sha,omitempty"`
+	IncrementalFromSHA string   `json:"incremental_from_sha,omitempty"`
+	FilesReviewed      []string `json:"files_reviewed,omitempty"`
+	Summary            string   `json:"summary,omitempty"`
+	Comments           []struct {
+		Path           string `json:"path"`
+		Line           int    `json:"line"`
+		Side           string `json:"side,omitempty"`
+		Severity       string `json:"severity,omitempty"`
+		Persona        string `json:"persona,omitempty"`
+		Category       string `json:"category,omitempty"`
+		Confidence     string `json:"confidence,omitempty"`
+		Quote          string `json:"quote,omitempty"`
+		Body           string `json:"body"`
+		SuggestedPatch string `json:"suggested_patch,omitempty"`
 	} `json:"comments,omitempty"`
 
 	// UnanchoredFindings are the IDs of the findings in ReviewRecord that could
@@ -97,6 +102,22 @@ type ManviReviewArtifact struct {
 	// and decoded leniently: they add a list, and must not cost the review.
 	UnanchoredFindings json.RawMessage `json:"unanchored_findings,omitempty"`
 	ReviewRecord       json.RawMessage `json:"review_record,omitempty"`
+
+	// What the review left out. Only whether there is anything counts.
+	FilesOmitted    json.RawMessage `json:"files_omitted,omitempty"`
+	FilesSkipped    json.RawMessage `json:"files_skipped,omitempty"`
+	FindingsOverCap json.RawMessage `json:"findings_over_cap,omitempty"`
+	ReviewersAtCap  json.RawMessage `json:"reviewers_at_cap,omitempty"`
+	Degraded        json.RawMessage `json:"degraded,omitempty"`
+}
+
+// leftOut reports whether a list or a count in the artifact has anything in it.
+func leftOut(raw json.RawMessage) bool {
+	switch strings.TrimSpace(string(raw)) {
+	case "", "null", "[]", "0":
+		return false
+	}
+	return true
 }
 
 // unplacedFindings returns the open findings that have no comment, worst first.
@@ -117,9 +138,47 @@ func (art ManviReviewArtifact) unplacedFindings() []dc.ReviewFinding {
 	return findings
 }
 
-// findingPath is the file in a finding's "path:line", or "" if it names none. The
+// incomplete reports whether the review may leave out a finding that is still
+// open: files or findings were left out, no reviewer ran or one did not finish, or
+// an unanchored finding cannot be read. An artifact with no review record does not
+// show that a reviewer ran.
+func (art ManviReviewArtifact) incomplete() bool {
+	var ids []string
+	var record struct {
+		Reviewers []dc.ReviewerRun   `json:"reviewers"`
+		Findings  []dc.ReviewFinding `json:"findings"`
+	}
+	if slices.ContainsFunc([]json.RawMessage{art.FilesOmitted, art.FilesSkipped, art.FindingsOverCap, art.ReviewersAtCap, art.Degraded}, leftOut) {
+		return true
+	}
+	if len(art.UnanchoredFindings) > 0 && json.Unmarshal(art.UnanchoredFindings, &ids) != nil {
+		return true
+	}
+	if len(art.ReviewRecord) > 0 && json.Unmarshal(art.ReviewRecord, &record) != nil {
+		return true
+	}
+	if slices.ContainsFunc(ids, func(id string) bool {
+		return !slices.ContainsFunc(record.Findings, func(f dc.ReviewFinding) bool { return f.ID == id })
+	}) {
+		return true
+	}
+	return !ReviewersFinished(record.Reviewers)
+}
+
+// ManviTriagePersona is the entry Manvi puts in its list of reviewers for the
+// triage model that can decide a change needs none. It is not a reviewer.
+const ManviTriagePersona = "lappi-pr-triage"
+
+// ReviewersFinished reports whether a reviewer ran and every one completed. The
+// findings of one that failed or was cancelled are missing from the review.
+func ReviewersFinished(runs []dc.ReviewerRun) bool {
+	return slices.ContainsFunc(runs, func(run dc.ReviewerRun) bool { return run.Persona != ManviTriagePersona }) &&
+		!slices.ContainsFunc(runs, func(run dc.ReviewerRun) bool { return run.Status != dc.ReviewerCompleted })
+}
+
+// FindingPath is the file in a finding's "path:line", or "" if it names none. The
 // line is dropped: the finding is unplaced because that line is not to be trusted.
-func findingPath(location string) string {
+func FindingPath(location string) string {
 	path := strings.TrimSpace(location)
 	if at := strings.LastIndexByte(path, ':'); at >= 0 && strings.Trim(path[at+1:], "0123456789") == "" {
 		path = path[:at]
@@ -144,46 +203,79 @@ func renderManviFinding(f InlineFinding) (string, error) {
 // ParseManviReviewArtifact parses a `manvi review --json` artifact and constructs
 // a PullRequestReviewRequest anchored to commitID. The model's text comes back
 // rendered and sanitized. It must still go through ScrubPullRequestReviewRequest
-// before posting.
+// before posting. The artifact does not hold the reviewed source, so no
+// suggested patch gets a commit button; see ParseManviReviewArtifactWithSource.
 func ParseManviReviewArtifact(raw []byte, commitID string) (PullRequestReviewRequest, string, error) {
+	req, headSHA, _, err := parseManviReviewArtifactWithScope(raw, commitID, nil)
+	return req, headSHA, err
+}
+
+// ParseManviReviewArtifactWithSource is ParseManviReviewArtifact for a caller
+// that has the reviewed files. sourceLine returns a line of the head commit
+// without its "\n", or "" if it is not known.
+func ParseManviReviewArtifactWithSource(raw []byte, commitID string, sourceLine func(path string, line int) string) (PullRequestReviewRequest, string, error) {
+	req, headSHA, _, err := parseManviReviewArtifactWithScope(raw, commitID, sourceLine)
+	return req, headSHA, err
+}
+
+func parseManviReviewArtifactWithScope(raw []byte, commitID string, sourceLine func(path string, line int) string) (PullRequestReviewRequest, string, ThreadReconciliationScope, error) {
 	if !isJSONObject(raw) {
-		return PullRequestReviewRequest{}, "", errors.New("malformed pr-review.json")
+		return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, errors.New("malformed pr-review.json")
 	}
 	var art ManviReviewArtifact
 	if err := json.Unmarshal(raw, &art); err != nil {
-		return PullRequestReviewRequest{}, "", fmt.Errorf("malformed pr-review.json: %w", err)
+		return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, fmt.Errorf("malformed pr-review.json: %w", err)
 	}
 	// Rendering sanitizes, so known patterns have to go first.
 	summary, err := UncoverReviewMarkdown(art.Summary, redact.ScrubFallback)
 	if err != nil {
-		return PullRequestReviewRequest{}, "", fmt.Errorf("redact pr-review.json: %w", err)
+		return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, fmt.Errorf("redact pr-review.json: %w", err)
 	}
 	comments := make([]PullRequestReviewComment, 0, len(art.Comments))
 	for _, c := range art.Comments {
-		body, err := renderManviFinding(InlineFinding{
+		patch, dropped, err := cleanSuggestedPatch(c.SuggestedPatch, redact.ScrubFallback)
+		if err != nil {
+			return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, fmt.Errorf("redact pr-review.json: %w", err)
+		}
+		if dropped != "" {
+			logDroppedPatch(c.Path, c.Line, dropped)
+		}
+		finding := InlineFinding{
 			Path: c.Path, Line: c.Line, Side: c.Side,
 			Severity: c.Severity, Persona: c.Persona, Category: c.Category,
 			Confidence: c.Confidence, Quote: c.Quote, Body: c.Body,
-		})
+			SuggestedPatch: patch,
+		}
+		if patch != "" && sourceLine != nil {
+			finding.SourceLine = sourceLine(c.Path, c.Line)
+		}
+		body, err := renderManviFinding(finding)
 		if err != nil {
-			return PullRequestReviewRequest{}, "", err
+			return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, err
 		}
 		comments = append(comments, PullRequestReviewComment{
-			Path:        c.Path,
-			Line:        c.Line,
-			Side:        c.Side,
-			Body:        body,
-			Severity:    c.Severity,
-			Fingerprint: FindingFingerprint(c.Path, c.Category, c.Quote),
+			Path:              c.Path,
+			Line:              c.Line,
+			Side:              c.Side,
+			Body:              body,
+			Severity:          c.Severity,
+			Fingerprint:       FindingFingerprint(c.Path, c.Category, c.Quote),
+			SuggestedPatch:    patch,
+			SuggestionApplies: suggestionApplies(finding),
 		})
 	}
 	var unplaced []PullRequestReviewComment
 	for _, f := range art.unplacedFindings() {
 		body, err := renderManviFinding(InlineFinding{Severity: string(f.Severity), Body: f.Summary})
 		if err != nil {
-			return PullRequestReviewRequest{}, "", err
+			return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, err
 		}
-		unplaced = append(unplaced, PullRequestReviewComment{Path: findingPath(f.Location), Body: body, Severity: string(f.Severity)})
+		unplaced = append(unplaced, PullRequestReviewComment{Path: FindingPath(f.Location), Body: body, Severity: string(f.Severity)})
+	}
+	scope := ThreadReconciliationScope{
+		FullPR:        strings.TrimSpace(art.IncrementalFromSHA) == "",
+		ReviewedFiles: slices.Clone(art.FilesReviewed),
+		Incomplete:    art.incomplete(),
 	}
 	return PullRequestReviewRequest{
 		CommitID: commitID,
@@ -191,7 +283,7 @@ func ParseManviReviewArtifact(raw []byte, commitID string) (PullRequestReviewReq
 		Event:    "COMMENT",
 		Comments: comments,
 		Unplaced: unplaced,
-	}, strings.TrimSpace(art.ReviewedHeadSHA), nil
+	}, strings.TrimSpace(art.ReviewedHeadSHA), scope, nil
 }
 
 var (
@@ -393,8 +485,11 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 	// enforce symlink/size/JSON/SHA/scrubbing checks fail-closed before any
 	// GitHub write API call.
 	var (
-		hasReview   bool
-		scrubbedReq PullRequestReviewRequest
+		hasReview            bool
+		hasReviewArtifact    bool
+		scrubbedReq          PullRequestReviewRequest
+		activeReviewComments []PullRequestReviewComment
+		reconcileScope       ThreadReconciliationScope
 	)
 	reviewPath := filepath.Join(cfg.ArtifactsDir, "pr-review.json")
 	if _, statErr := os.Lstat(reviewPath); statErr == nil {
@@ -405,13 +500,16 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 			}
 			return failClosed("devcouncil pr-gate: invalid review artifact")
 		}
-		reviewReq, reviewedHeadSHA, err := ParseManviReviewArtifact(reviewBytes, meta.HeadSHA)
+		reviewReq, reviewedHeadSHA, scope, err := parseManviReviewArtifactWithScope(reviewBytes, meta.HeadSHA, nil)
 		if err != nil {
 			return failClosed("devcouncil pr-gate: malformed pr-review.json")
 		}
 		if reviewedHeadSHA != "" && reviewedHeadSHA != meta.HeadSHA {
 			return failClosed("devcouncil pr-gate: review artifact head_sha does not match metadata head_sha")
 		}
+		hasReviewArtifact = true
+		activeReviewComments = slices.Concat(reviewReq.Comments, reviewReq.Unplaced)
+		reconcileScope = scope
 		// Optional, so a PostClient that cannot list comments only loses the
 		// check for repeats.
 		lister, _ := client.(ReviewCommentLister)
@@ -433,6 +531,21 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 	if hasReview {
 		if _, err := client.CreatePullRequestReview(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, scrubbedReq); err != nil {
 			return failClosed("devcouncil pr-gate: post pull request review failed")
+		}
+	}
+
+	// Reconcile addressed bot review threads after deduplicated review posting
+	// (including clean pushes with zero remaining findings) before posting the
+	// final commit status.
+	if hasReviewArtifact {
+		threadLister, canList := client.(ReviewThreadLister)
+		threadResolver, canResolve := client.(ReviewThreadResolver)
+		if canList && canResolve {
+			// The review is posted, so an open thread is no reason to fail.
+			resolved, err := ResolveAddressedThreads(ctx, threadLister, threadResolver, cfg.Owner, cfg.Repo, meta.PRNumber, activeReviewComments, reconcileScope)
+			if err != nil && cfg.Warn != nil {
+				cfg.Warn(fmt.Sprintf("devcouncil pr-gate: some addressed review threads stay open (%d resolved): %v", resolved, err))
+			}
 		}
 	}
 

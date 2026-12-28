@@ -1000,6 +1000,7 @@ func runPRGatePost(args []string) int {
 		AnalysisResult:        analysisResult,
 		Superseded:            superseded,
 		Scrubber:              scrubber,
+		Warn:                  emitWorkflowWarning,
 	}); errors.Is(err, prgate.ErrPullRequestSuperseded) {
 		emitWorkflowNotice("DevCouncil PR Gate: result not posted; not a pass: " + err.Error())
 		return 0
@@ -1012,6 +1013,10 @@ func runPRGatePost(args []string) int {
 
 func emitWorkflowError(msg string) {
 	fmt.Fprintln(os.Stderr, gitrev.Annotate("error", msg))
+}
+
+func emitWorkflowWarning(msg string) {
+	fmt.Fprintln(os.Stderr, gitrev.Annotate("warning", msg))
 }
 
 func emitWorkflowNotice(msg string) {
@@ -1415,7 +1420,8 @@ func runManviReviewAction(ctx context.Context, opts manviReviewActionOptions) (*
 	if scrubErr != nil {
 		return nil, nil, 0, scrubErr
 	}
-	req, scrubbedHeadSHA, parseErr := prgate.ParseManviReviewArtifact(scrubbedRaw, opts.HeadSHA)
+	req, scrubbedHeadSHA, parseErr := prgate.ParseManviReviewArtifactWithSource(scrubbedRaw, opts.HeadSHA,
+		headSourceLine(reviewCtx, opts.RepoRoot, opts.HeadSHA))
 	if parseErr != nil {
 		return nil, nil, 0, parseErr
 	}
@@ -1423,6 +1429,32 @@ func runManviReviewAction(ctx context.Context, opts manviReviewActionOptions) (*
 		return nil, nil, 0, fmt.Errorf("pr-review.json reviewed_head_sha %q does not match head %q", scrubbedHeadSHA, opts.HeadSHA)
 	}
 	return &req, scrubbedRaw, manviExitCode, nil
+}
+
+// headSourceLine returns a lookup of lines in headSHA. It reads the commit, not
+// the working tree, which the review may have changed. A line that cannot be read
+// is "", which only costs a suggested patch its commit button.
+func headSourceLine(ctx context.Context, repoRoot, headSHA string) func(path string, line int) string {
+	const maxSourceBytes = 2 << 20
+	git, sessionErr := proc.NewGitSession(repoRoot)
+	files := map[string][]string{}
+	return func(path string, line int) string {
+		if sessionErr != nil || !gitrev.IsSHA40(headSHA) || gitrev.CheckRepoPath(path) != nil {
+			return ""
+		}
+		lines, seen := files[path]
+		if !seen && len(files) < prgate.MaxPullRequestReviewComments {
+			out, err := gitrev.SessionRunner{Session: git, Limit: maxSourceBytes}.Output(ctx, repoRoot, "git", "cat-file", "blob", headSHA+":"+path)
+			if err == nil {
+				lines = strings.Split(string(out), "\n")
+			}
+			files[path] = lines
+		}
+		if line < 1 || line > len(lines) {
+			return ""
+		}
+		return lines[line-1]
+	}
 }
 
 func scrubManviReviewArtifact(ctx context.Context, scrubber *redact.Scrubber, raw []byte) ([]byte, error) {

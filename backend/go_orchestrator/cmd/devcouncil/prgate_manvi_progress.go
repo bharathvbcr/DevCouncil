@@ -44,10 +44,6 @@ const (
 	manviHelpTimeout  = 5 * time.Second
 	maxManviHelpBytes = 64 << 10
 
-	// manviTriagePersona is the entry Manvi puts in its list of reviewers for the
-	// triage model that can decide a change needs none. It is not a reviewer.
-	manviTriagePersona = "lappi-pr-triage"
-
 	manviProgressFileEnv      = "MANVI_REVIEW_PROGRESS_FILE"
 	manviProgressSchema       = "manvi.review_progress/v1"
 	maxManviProgressLineBytes = 512
@@ -296,7 +292,7 @@ func countManviReviewers(s *prgate.AgentReviewSummary, reviewers json.RawMessage
 		}
 		finished := json.Unmarshal(raw, &run) == nil && run.Status == dc.ReviewerCompleted
 		s.Degraded = s.Degraded || !finished
-		if run.Persona == manviTriagePersona {
+		if run.Persona == prgate.ManviTriagePersona {
 			continue
 		}
 		s.ReviewersTotal++

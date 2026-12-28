@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -558,6 +559,13 @@ func (e graphQLErrors) Error() string {
 	return "github graphql error: " + strings.Join(msgs, "; ")
 }
 
+// Is makes a refusal of the token match prgate.ErrPermissionRefused.
+func (e graphQLErrors) Is(target error) bool {
+	return target == prgate.ErrPermissionRefused && slices.ContainsFunc(e, func(item graphQLError) bool {
+		return prgate.GraphQLPermissionRefused(item.Type, item.Message)
+	})
+}
+
 func isMergeQueueSchemaUnsupported(err error) bool {
 	var gqlErrs graphQLErrors
 	if !errors.As(err, &gqlErrs) || len(gqlErrs) == 0 {
@@ -588,20 +596,30 @@ func (c *HTTPGitHubClient) graphqlURL() string {
 	return base + "/graphql"
 }
 
-// DoGraphQL executes a GitHub GraphQL query (`POST /graphql`) authenticated with
-// the installation access token and decodes `data` into dst.
+// DoGraphQL executes a read-only GitHub GraphQL query (`POST /graphql`)
+// authenticated with the installation access token and decodes `data` into dst.
 func (c *HTTPGitHubClient) DoGraphQL(ctx context.Context, token, query string, variables map[string]any, dst any) error {
+	return c.doGraphQL(ctx, token, query, variables, true, dst)
+}
+
+// DoGraphQLMutation executes a non-repeatable GitHub GraphQL mutation
+// (`POST /graphql`) authenticated with the installation access token and
+// decodes `data` into dst. Mutations are never marked repeatable.
+func (c *HTTPGitHubClient) DoGraphQLMutation(ctx context.Context, token, query string, variables map[string]any, dst any) error {
+	return c.doGraphQL(ctx, token, query, variables, false, dst)
+}
+
+func (c *HTTPGitHubClient) doGraphQL(ctx context.Context, token, query string, variables map[string]any, repeatable bool, dst any) error {
 	if strings.TrimSpace(token) == "" {
 		return errors.New("installation token is empty")
 	}
-	// Every query here only reads, so it can be repeated although it is a POST.
 	body, err := c.send(ctx, githubRequest{
 		op:         "graphql",
 		method:     http.MethodPost,
 		endpoint:   c.graphqlURL(),
 		token:      token,
 		body:       map[string]any{"query": query, "variables": variables},
-		repeatable: true,
+		repeatable: repeatable,
 	})
 	if err != nil {
 		return err

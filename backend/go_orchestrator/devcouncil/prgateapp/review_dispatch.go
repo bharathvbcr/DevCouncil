@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 )
@@ -59,6 +61,7 @@ type ReviewDispatchRequest struct {
 	PullNumber             int                         `json:"pull_number"`
 	BaseSHA                string                      `json:"base_sha"`
 	HeadSHA                string                      `json:"head_sha"`
+	LastReviewedSHA        string                      `json:"last_reviewed_sha,omitempty"`
 	HeadRef                string                      `json:"head_ref,omitempty"`
 	IsCrossRepository      bool                        `json:"is_cross_repository"`
 	Title                  string                      `json:"title,omitempty"`
@@ -187,6 +190,32 @@ func BuildReviewDispatchSlices(slice InternalReviewSlice) []ReviewDispatchDevMap
 		out = append(out, *entry)
 	}
 	return out
+}
+
+// sliceIsReadable reports whether DevMap could read the change at all. If one of
+// the commits is not there, as after a force-push, it answers without an error.
+func sliceIsReadable(slice InternalReviewSlice) bool {
+	return slice.Slice != nil && slice.Slice.Resolution != "unavailable" &&
+		!slices.ContainsFunc(slice.Slice.Unavailable, func(u devmap.BlastUnavailable) bool { return u.Kind == "change_unreadable" })
+}
+
+// sliceChangedFiles lists the changed files that a slice names. The budget can
+// leave some out.
+func sliceChangedFiles(slice InternalReviewSlice) []string {
+	if slice.Slice == nil {
+		return nil
+	}
+	var paths []string
+	for _, hunk := range slice.Slice.Hunks {
+		paths = append(paths, hunk.FilePath)
+	}
+	for _, sym := range slice.Slice.Symbols {
+		paths = append(paths, sym.FilePath)
+	}
+	for _, u := range slice.Slice.Unattributed {
+		paths = append(paths, u.Path)
+	}
+	return dedupAndSortStrings(paths)
 }
 
 // ScrubbingReviewDispatcher wraps a ReviewDispatcher at the relay egress
