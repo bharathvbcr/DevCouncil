@@ -34,13 +34,28 @@ func asAnotherUser(t *testing.T, f func()) {
 // directory, and a read-only target. Asking for a copy that was there already
 // failed on the lock file, or on marking the copy as used.
 func TestACopyThatIsAlreadyThereNeedsNoWriteAccess(t *testing.T) {
-	parent := filepath.Join(t.TempDir(), "devcouncil-stable")
+	dir := t.TempDir()
 	// Another user must be able to reach the copies.
-	for _, dir := range []string{filepath.Dir(parent), filepath.Dir(filepath.Dir(parent))} {
-		if err := os.Chmod(dir, 0o755); err != nil {
+	for _, d := range []string{dir, filepath.Dir(dir)} {
+		if err := os.Chmod(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if os.Geteuid() == 0 {
+		var err error
+		asAnotherUser(t, func() { _, err = os.Stat(dir) })
+		if err != nil {
+			// TMPDIR is inside a private directory. /tmp is open to every user.
+			if dir, err = os.MkdirTemp("/tmp", "devcouncil-otheruser-"); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			if err := os.Chmod(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	parent := filepath.Join(dir, "devcouncil-stable")
 	data := []byte("a build both users have")
 	want, err := publishInto(parent, "devmap", data)
 	if err != nil {
