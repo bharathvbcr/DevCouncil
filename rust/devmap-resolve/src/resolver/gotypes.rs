@@ -1920,4 +1920,31 @@ mod tests {
         }
         assert_eq!(resolver.go_named(&cx, &pkg, "Missing"), Ty::Unknown);
     }
+
+    /// A dot-import leaves a file's calls to the lookup by receiver name. That
+    /// still types a parameter that hides an import and a variable of the
+    /// package, but not the import itself.
+    #[test]
+    fn only_a_receiver_that_names_an_import_is_left_untyped() {
+        let files = [
+            extract_file(
+                "p/logger.go",
+                "package p\n\ntype Logger struct{}\n\nfunc (*Logger) Print(m string) {}\n",
+            ),
+            extract_file(
+                "p/run.go",
+                "package p\n\nimport (\n\t\"log\"\n\t. \"strings\"\n)\n\nvar out = &Logger{}\n\nfunc Param(log *Logger) {\n\tlog.Print(ToUpper(\"a\"))\n}\n\nfunc Global() {\n\tout.Print(\"b\")\n}\n\nfunc Real() {\n\tlog.Print(\"c\")\n}\n",
+            ),
+        ];
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&files);
+        let edges = resolver.resolve_all(&files).unwrap().edges;
+        let mut callers: Vec<&str> = edges
+            .iter()
+            .filter(|edge| edge.target_symbol.ends_with("Logger.Print"))
+            .filter_map(|edge| edge.source_symbol.strip_prefix("p/run.go::"))
+            .collect();
+        callers.sort_unstable();
+        assert_eq!(callers, ["Global", "Param"]);
+    }
 }
