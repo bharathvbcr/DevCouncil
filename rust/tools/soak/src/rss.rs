@@ -277,27 +277,47 @@ mod tests {
         assert_eq!(parse_peak("  x  maximum resident set size\n"), None);
     }
 
-    /// The wall time of a command that exits at once is the cost of starting
-    /// it, a few milliseconds. A 20 ms poll rounds every reading up to 20 ms
-    /// or more, against a 120 ms p95 target, so no run of the old poll loop
-    /// can come in under it. Min-of-N, because one run can land on a loaded
-    /// scheduler slice.
+    /// A 20 ms poll adds up to 20 ms to a reading, against a 120 ms p95 target.
+    /// What it adds depends on where in the interval the command ends, so the
+    /// commands here end 5 ms apart across one interval: a poll adds at least
+    /// 0 + 5 + 10 + 15 ms over the four, whatever the machine. Each is compared
+    /// with the same command timed by a plain blocking wait, because starting a
+    /// process alone can take over 15 ms on a loaded CI machine. Min-of-N,
+    /// because one run can land on a loaded scheduler slice.
     #[cfg(unix)]
     #[test]
     fn wall_time_is_not_rounded_up_to_the_poll_interval() {
         let flag = time_flag().expect("/usr/bin/time with -l or -v is required by the soak");
         let log = std::env::temp_dir().join(format!("soak-rss-wall-{}.log", std::process::id()));
-        let walls: Vec<Duration> = (0..15)
-            .map(|_| {
-                measure_timed(flag, &log, Path::new("/bin/sh"), &["-c", ":"])
-                    .expect("measured")
-                    .wall
+        let sleep = Path::new("/bin/sleep");
+        let added: Vec<Duration> = ["0.005", "0.010", "0.015", "0.020"]
+            .iter()
+            .map(|seconds| {
+                let mut measured = Duration::MAX;
+                let mut plain = Duration::MAX;
+                for _ in 0..15 {
+                    let run = measure_timed(flag, &log, sleep, &[seconds]).expect("measured");
+                    measured = measured.min(run.wall);
+                    let started = Instant::now();
+                    let status = Command::new(TIME)
+                        .arg(flag)
+                        .arg(sleep)
+                        .arg(seconds)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(File::create(&log).expect("log"))
+                        .status()
+                        .expect("ran");
+                    plain = plain.min(started.elapsed());
+                    assert!(status.success());
+                }
+                measured.saturating_sub(plain)
             })
             .collect();
-        let fastest = walls.iter().min().copied().expect("15 readings");
+        let total: Duration = added.iter().sum();
         assert!(
-            fastest < Duration::from_millis(15),
-            "fastest of 15 instant commands took {fastest:?}: {walls:?}"
+            total < Duration::from_millis(20),
+            "measuring added {total:?} over four commands: {added:?}"
         );
         let _ = std::fs::remove_file(&log);
     }
