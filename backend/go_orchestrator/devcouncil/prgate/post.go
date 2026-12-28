@@ -144,6 +144,9 @@ func renderManviFinding(f InlineFinding) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("redact pr-review.json: %w", err)
 		}
+		if patch != f.SuggestedPatch {
+			patch = "" // no longer the code that was suggested
+		}
 		f.SuggestedPatch = patch
 	}
 	return RenderInlineFinding(f), nil
@@ -168,23 +171,25 @@ func ParseManviReviewArtifact(raw []byte, commitID string) (PullRequestReviewReq
 	}
 	comments := make([]PullRequestReviewComment, 0, len(art.Comments))
 	for _, c := range art.Comments {
-		body, err := renderManviFinding(InlineFinding{
+		finding := InlineFinding{
 			Path: c.Path, Line: c.Line, Side: c.Side,
 			Severity: c.Severity, Persona: c.Persona, Category: c.Category,
 			Confidence: c.Confidence, Quote: c.Quote, Body: c.Body,
 			SuggestedPatch: c.SuggestedPatch,
-		})
+		}
+		body, err := renderManviFinding(finding)
 		if err != nil {
 			return PullRequestReviewRequest{}, "", err
 		}
 		comments = append(comments, PullRequestReviewComment{
-			Path:           c.Path,
-			Line:           c.Line,
-			Side:           c.Side,
-			Body:           body,
-			Severity:       c.Severity,
-			Fingerprint:    FindingFingerprint(c.Path, c.Category, c.Quote),
-			SuggestedPatch: c.SuggestedPatch,
+			Path:              c.Path,
+			Line:              c.Line,
+			Side:              c.Side,
+			Body:              body,
+			Severity:          c.Severity,
+			Fingerprint:       FindingFingerprint(c.Path, c.Category, c.Quote),
+			SuggestedPatch:    c.SuggestedPatch,
+			SuggestionApplies: suggestionApplies(finding),
 		})
 	}
 	var unplaced []PullRequestReviewComment

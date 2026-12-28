@@ -695,3 +695,57 @@ func TestParseManviReviewArtifactSuggestedPatch(t *testing.T) {
 		t.Fatalf("comment 1 should omit redacted suggestion block: %q", req.Comments[1].Body)
 	}
 }
+
+// GitHub's commit button replaces only the commented line, so a patch gets one
+// only when it is sure to replace exactly that line.
+func TestSuggestedPatchIsCommittableOnlyForOneLine(t *testing.T) {
+	headSHA := strings.Repeat("c", 40)
+	for name, tc := range map[string]struct {
+		quote, patch, side string
+		button, shown      bool
+	}{
+		"one line for one":       {"if a {", "if b {", "RIGHT", true, true},
+		"side not given":         {"if a {", "if b {", "", true, true},
+		"list item for another":  {"- name: a", "- name: b", "RIGHT", true, true},
+		"several lines quoted":   {"if a {\n\treturn", "if b {", "RIGHT", false, true},
+		"several lines in patch": {"if a {", "if b {\n\treturn\n}", "RIGHT", false, true},
+		"nothing quoted":         {"", "if b {", "RIGHT", false, true},
+		"a removed line":         {"if a {", "if b {", "left", false, true},
+		"one line of a diff":     {"if a {", "+if b {", "RIGHT", false, true},
+		"a whole diff":           {"if a {", "@@ -1 +1 @@\n-if a {\n+if b {", "RIGHT", false, true},
+		"changed by cleaning":    {"<p>", "<p><!-- x --></p>", "RIGHT", false, false},
+		"blank":                  {"if a {", " \n", "RIGHT", false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]any{"reviewed_head_sha": headSHA, "comments": []map[string]any{{
+				"path": "a.go", "line": 3, "side": tc.side, "quote": tc.quote, "body": "Wrong check.", "suggested_patch": tc.patch,
+			}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, _, err := ParseManviReviewArtifact(raw, headSHA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			once, err := ScrubPullRequestReviewRequest(context.Background(), req, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			twice, err := ScrubPullRequestReviewRequest(context.Background(), once, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if once.Comments[0].Body != twice.Comments[0].Body {
+				t.Errorf("a second scrub changed it:\n%s\n---\n%s", once.Comments[0].Body, twice.Comments[0].Body)
+			}
+			for stage, body := range map[string]string{"parsed": req.Comments[0].Body, "scrubbed": once.Comments[0].Body} {
+				if got := strings.Contains(body, "```suggestion"); got != tc.button {
+					t.Errorf("%s: commit button = %v, want %v:\n%s", stage, got, tc.button, body)
+				}
+				if got := strings.Count(body, "```\n"+tc.patch+"\n```") + strings.Count(body, "```suggestion\n"+tc.patch+"\n```"); (got == 1) != tc.shown {
+					t.Errorf("%s: patch shown %d times, want shown = %v:\n%s", stage, got, tc.shown, body)
+				}
+			}
+		})
+	}
+}

@@ -73,6 +73,9 @@ type PullRequestReviewComment struct {
 	// SuggestedPatch is an optional code replacement rendered as a GitHub
 	// suggestion block after scrubbing. Never sent as a field.
 	SuggestedPatch string `json:"-"`
+	// SuggestionApplies says that SuggestedPatch replaces exactly the commented
+	// line, so it can be offered with a commit button. Never sent as a field.
+	SuggestionApplies bool `json:"-"`
 }
 
 // PullRequestReviewRequest is the payload for CreatePullRequestReview.
@@ -549,7 +552,7 @@ func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewReq
 		}
 		var scrubbedSuggestion string
 		if strings.TrimSpace(cm.SuggestedPatch) != "" {
-			if existingBlock := renderSuggestionBlock(cm.SuggestedPatch); existingBlock != "" {
+			if existingBlock := renderSuggestionBlock(cm.SuggestedPatch, cm.SuggestionApplies); existingBlock != "" {
 				plainBody = strings.Replace(plainBody, "\n\n"+existingBlock, "", 1)
 				plainBody = strings.TrimSuffix(strings.TrimSpace(plainBody), existingBlock)
 			}
@@ -558,7 +561,7 @@ func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewReq
 				return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review comment suggested_patch: %w", err)
 			}
 			if uncoveredPatch == cm.SuggestedPatch {
-				scrubbedSuggestion = renderSuggestionBlock(uncoveredPatch)
+				scrubbedSuggestion = renderSuggestionBlock(uncoveredPatch, cm.SuggestionApplies)
 			}
 		}
 		scrubbedBody, err := CleanReviewMarkdown(plainBody, scrub)
@@ -582,13 +585,14 @@ func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewReq
 			scrubbedBody += "\n\n" + marker
 		}
 		scrubbedComments = append(scrubbedComments, PullRequestReviewComment{
-			Path:           scrubbedPath,
-			Line:           cm.Line,
-			Side:           side,
-			Body:           scrubbedBody,
-			Severity:       cm.Severity,
-			Fingerprint:    cm.Fingerprint,
-			SuggestedPatch: cm.SuggestedPatch,
+			Path:              scrubbedPath,
+			Line:              cm.Line,
+			Side:              side,
+			Body:              scrubbedBody,
+			Severity:          cm.Severity,
+			Fingerprint:       cm.Fingerprint,
+			SuggestedPatch:    cm.SuggestedPatch,
+			SuggestionApplies: cm.SuggestionApplies,
 		})
 	}
 

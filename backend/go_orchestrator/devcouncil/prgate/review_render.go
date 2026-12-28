@@ -117,7 +117,7 @@ func RenderInlineFinding(f InlineFinding) string {
 	if severity != "" {
 		body = fmt.Sprintf("%s **%s**\n\n%s", severityBadge(severity), strings.ToUpper(severity[:1])+severity[1:], body)
 	}
-	if block := renderSuggestionBlock(f.SuggestedPatch); block != "" {
+	if block := renderSuggestionBlock(f.SuggestedPatch, suggestionApplies(f)); block != "" {
 		body += "\n\n" + block
 	}
 	var footer []string
@@ -137,9 +137,30 @@ func RenderInlineFinding(f InlineFinding) string {
 	return body
 }
 
-// renderSuggestionBlock formats a validated code suggestion as a GitHub
-// ```suggestion fence, or returns "" when empty, oversized, or redacted.
-func renderSuggestionBlock(raw string) string {
+// suggestionApplies reports whether GitHub's "Commit suggestion" button would do
+// what the finding means. The button replaces the commented line, whole, with the
+// block's text. A finding names one line and never says how many its patch
+// replaces, so that is only sure when it quotes one line and the patch is one
+// line. It is wrong for a removed line, and for a patch written as a diff.
+func suggestionApplies(f InlineFinding) bool {
+	patch := strings.TrimRight(normalizeReviewText(f.SuggestedPatch), "\n")
+	quote := strings.TrimSpace(normalizeReviewText(f.Quote))
+	if quote == "" || strings.Contains(quote, "\n") || strings.Contains(patch, "\n") ||
+		strings.EqualFold(strings.TrimSpace(f.Side), "LEFT") {
+		return false
+	}
+	// Code can start with a sign too, as a YAML list item does, but then the
+	// line it replaces does as well.
+	if strings.HasPrefix(patch, "+") || strings.HasPrefix(patch, "-") {
+		return patch[0] == quote[0]
+	}
+	return !strings.HasPrefix(patch, "@@ ")
+}
+
+// renderSuggestionBlock formats a validated code suggestion, or returns "" when
+// empty, oversized, or redacted. It is a GitHub ```suggestion fence if applies,
+// and otherwise a plain one to read, which has no button.
+func renderSuggestionBlock(raw string, applies bool) string {
 	patch := normalizeReviewText(raw)
 	if strings.TrimSpace(patch) == "" ||
 		len(patch) > maxInlineSuggestionBytes ||
@@ -148,7 +169,11 @@ func renderSuggestionBlock(raw string) string {
 		return ""
 	}
 	patch = strings.TrimRight(patch, "\n")
-	return renderFence("suggestion", patch, true)
+	// A fence breaks up "<!--", and committing that would change the code.
+	if applies && breakCommentOpeners(patch) == patch {
+		return renderFence("suggestion", patch, true)
+	}
+	return "Suggested change, to apply by hand:\n\n" + renderFence("", patch, true)
 }
 
 // FindingFingerprint identifies a finding across runs by file, category and the
