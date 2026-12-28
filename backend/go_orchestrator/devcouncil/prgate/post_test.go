@@ -188,6 +188,7 @@ func TestValidateAndPostArtifactsFailClosedCases(t *testing.T) {
 		setup          func(t *testing.T, dir string, client *fakePostClient)
 		analysisResult string
 		wantErrSub     string
+		wantSuperseded bool
 	}{
 		{
 			name: "missing artifact",
@@ -251,7 +252,32 @@ func TestValidateAndPostArtifactsFailClosedCases(t *testing.T) {
 				client.livePR.HeadSHA = otherSHA
 			},
 			analysisResult: "success",
+			wantErrSub:     "PR #99 has a newer head commit",
+			wantSuperseded: true,
+		},
+		{
+			name: "invalid live PR head SHA",
+			setup: func(t *testing.T, _ string, client *fakePostClient) {
+				client.livePR.HeadSHA = "main"
+			},
+			analysisResult: "success",
 			wantErrSub:     "does not match live PR head SHA",
+		},
+		{
+			name: "stale live PR head SHA of another repository",
+			setup: func(t *testing.T, _ string, client *fakePostClient) {
+				client.livePR.HeadSHA, client.livePR.HeadRepoID = otherSHA, 777
+			},
+			analysisResult: "success",
+			wantErrSub:     "live PR head repo ID does not match",
+		},
+		{
+			name: "superseded but the error status could not be posted",
+			setup: func(t *testing.T, _ string, client *fakePostClient) {
+				client.livePR.HeadSHA, client.createStatusErr = otherSHA, errors.New("boom")
+			},
+			analysisResult: "success",
+			wantErrSub:     "failed to post error status",
 		},
 		{
 			name: "live PR head repo ID mismatch",
@@ -290,6 +316,9 @@ func TestValidateAndPostArtifactsFailClosedCases(t *testing.T) {
 			})
 			if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
 				t.Fatalf("err = %v, want substring %q", err, tc.wantErrSub)
+			}
+			if got := errors.Is(err, ErrPullRequestSuperseded); got != tc.wantSuperseded {
+				t.Fatalf("superseded = %v, want %v (%v)", got, tc.wantSuperseded, err)
 			}
 			if len(client.statusCalls) != 1 || client.statusCalls[0].state != "error" || client.statusCalls[0].sha != headSHA {
 				t.Fatalf("expected fail-closed error status on workflow_run.head_sha, got %+v", client.statusCalls)

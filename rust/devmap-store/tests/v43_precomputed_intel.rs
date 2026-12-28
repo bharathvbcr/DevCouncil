@@ -1,5 +1,5 @@
 //! Integration tests for schema v43 precomputed graph-intelligence tables:
-//! - Additive v42->v43 migration preserving `MIN_READER_SCHEMA_VERSION == 30`
+//! - Additive migration that kept the reader floor of v30 (`SCHEMA_READER_FLOORS`)
 //! - Full and incremental build population of `generation_intel_meta`,
 //!   `generation_god_nodes`, `generation_import_cycles`, and
 //!   `generation_file_coupling`
@@ -13,7 +13,7 @@ use devmap_extract::extract_file;
 use devmap_resolve::Resolver;
 use devmap_store::{
     GenerationWriteOpts, Store, CURRENT_SCHEMA_VERSION, GENERATION_RETENTION,
-    MIN_READER_SCHEMA_VERSION,
+    MIN_READER_SCHEMA_VERSION, SCHEMA_READER_FLOORS,
 };
 use rusqlite::Connection;
 use std::collections::BTreeSet;
@@ -69,7 +69,7 @@ fn run_pipeline(
 #[test]
 fn v43_schema_populates_precomputed_intel_tables_and_preserves_v30_floor() {
     assert_eq!(CURRENT_SCHEMA_VERSION, 48);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+    assert!(SCHEMA_READER_FLOORS.contains(&(44, 30)));
 
     let dir = tmp_dir("populate");
     let db = dir.join("devmap.sqlite");
@@ -101,7 +101,7 @@ fn v43_schema_populates_precomputed_intel_tables_and_preserves_v30_floor() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(reader_floor, 30);
+    assert_eq!(reader_floor, MIN_READER_SCHEMA_VERSION);
 
     let (god_total, cycle_total, coupling_total): (i64, i64, i64) = conn
         .query_row(

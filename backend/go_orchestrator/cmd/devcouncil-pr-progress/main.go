@@ -161,6 +161,10 @@ func (j *job) begin(ctx context.Context) error {
 		BaseRepoID:         baseRepoID,
 		WorkflowRunPRsJSON: j.getenv("WR_PULL_REQUESTS_JSON"),
 	})
+	if errors.Is(err, prgate.ErrPullRequestSuperseded) {
+		annotate(j.log, "notice", "nothing to announce: "+err.Error())
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("resolve pull request: %w", err)
 	}

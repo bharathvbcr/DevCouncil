@@ -858,6 +858,16 @@ func runPRGateResolvePR(args []string) int {
 		BaseRepoID:         baseRepoID,
 		WorkflowRunPRsJSON: wrPRsJSON,
 	})
+	if errors.Is(err, prgate.ErrPullRequestSuperseded) {
+		// On this output the workflow skips the analysis, and `pr-gate post`
+		// writes an `error` status instead of a result.
+		if err := writeGitHubOutput(githubOutputPath, [][2]string{{"superseded", "true"}}); err != nil {
+			emitWorkflowError(fmt.Sprintf("DevCouncil PR Gate: write GITHUB_OUTPUT: %v", err))
+			return prgate.ExitError
+		}
+		emitWorkflowNotice("DevCouncil PR Gate: nothing to review; not a pass: " + err.Error())
+		return 0
+	}
 	if err != nil {
 		emitWorkflowError("DevCouncil PR Gate: " + err.Error())
 		return prgate.ExitError
@@ -908,6 +918,7 @@ func runPRGatePost(args []string) int {
 		workflowRunHeadSHA   string
 		workflowRunHeadIDStr string
 		analysisResult       string
+		superseded           bool
 		githubAPIBase        string
 	)
 	fs.StringVar(&artifactsDir, "artifacts-dir", os.Getenv("ART_DIR"), "directory containing downloaded pr-gate-meta.json, pr-gate.json, and pr-gate.md")
@@ -916,6 +927,7 @@ func runPRGatePost(args []string) int {
 	fs.StringVar(&baseRepoIDFlag, "base-repo-id", os.Getenv("GITHUB_REPO_ID"), "numeric base repository ID")
 	fs.StringVar(&workflowRunHeadSHA, "workflow-run-head-sha", os.Getenv("WORKFLOW_RUN_HEAD_SHA"), "40-hex workflow_run.head_sha")
 	fs.StringVar(&workflowRunHeadIDStr, "workflow-run-head-repo-id", os.Getenv("WORKFLOW_RUN_HEAD_REPO_ID"), "numeric workflow_run.head_repository.id")
+	fs.BoolVar(&superseded, "superseded", os.Getenv("ANALYSIS_SUPERSEDED") == "true", "the analysis found the pull request closed or updated; post an error status only")
 	fs.StringVar(&analysisResult, "analysis-result", os.Getenv("ANALYSIS_RESULT"), "result of the analysis job (e.g. success, failure)")
 	fs.StringVar(&githubAPIBase, "github-api-base", os.Getenv("GITHUB_API_URL"), "GitHub REST API base URL")
 
@@ -986,8 +998,12 @@ func runPRGatePost(args []string) int {
 		WorkflowRunHeadSHA:    workflowRunHeadSHA,
 		WorkflowRunHeadRepoID: wrHeadRepoID,
 		AnalysisResult:        analysisResult,
+		Superseded:            superseded,
 		Scrubber:              scrubber,
-	}); err != nil {
+	}); errors.Is(err, prgate.ErrPullRequestSuperseded) {
+		emitWorkflowNotice("DevCouncil PR Gate: result not posted; not a pass: " + err.Error())
+		return 0
+	} else if err != nil {
 		emitWorkflowError(err.Error())
 		return prgate.ExitError
 	}
@@ -996,6 +1012,10 @@ func runPRGatePost(args []string) int {
 
 func emitWorkflowError(msg string) {
 	fmt.Fprintln(os.Stderr, gitrev.Annotate("error", msg))
+}
+
+func emitWorkflowNotice(msg string) {
+	fmt.Fprintln(os.Stderr, gitrev.Annotate("notice", msg))
 }
 
 func githubTokenFromEnv() string {

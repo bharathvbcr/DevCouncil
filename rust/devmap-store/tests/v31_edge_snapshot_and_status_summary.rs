@@ -18,7 +18,7 @@ use devmap_resolve::model::ResolutionKind;
 use devmap_resolve::Resolver;
 use devmap_store::{
     GenerationWriteOpts, ResolverStamp, Store, CURRENT_SCHEMA_VERSION, GENERATION_RETENTION,
-    MIN_READER_SCHEMA_VERSION,
+    MIN_READER_SCHEMA_VERSION, SCHEMA_READER_FLOORS,
 };
 use rusqlite::{params, Connection};
 
@@ -311,13 +311,12 @@ fn retention_pruning_removes_superseded_snapshots_and_summaries() {
 #[test]
 fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
     assert_eq!(CURRENT_SCHEMA_VERSION, 48);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+    assert!(SCHEMA_READER_FLOORS.contains(&(33, 30)));
     assert!(Store::schema_is_migratable(30));
     assert!(Store::schema_is_migratable(32));
 
     let (dir, _repo, db) = build_fixture("v32-compat");
-    // A fresh v33 store stamps min_reader_schema = 30 so v30 read-only readers
-    // (such as embedding readers) can still open it without re-vendoring.
+    // v33 left the floor at v30. The store this build writes records its own.
     {
         let conn = Connection::open(&db).unwrap();
         let floor: i32 = conn
@@ -325,7 +324,7 @@ fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(floor, 30);
+        assert_eq!(floor, MIN_READER_SCHEMA_VERSION);
 
         conn.execute_batch(v45_shape::REDUCE_TO_V45).unwrap();
         conn.execute_batch(

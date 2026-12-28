@@ -258,6 +258,28 @@ jobs:
         working-directory: backend/go_orchestrator
         run: go vet ./...
 
+      # A consumer ships the host as one static binary: no cgo, and no gusset
+      # checkout for go.mod's replace. The steps around this one have both, so it
+      # builds a copy of the sources that has no gusset beside it. Only
+      # gusset-check is missing from such a host, and it must say so.
+      - name: Build the host without cgo or a gusset checkout
+        run: |
+          alone="$RUNNER_TEMP/alone"
+          mkdir "$alone"
+          git archive HEAD backend | tar -x -C "$alone"
+          cd "$alone/backend/go_orchestrator"
+          if [ -e ../../../gusset ]; then
+            echo "::error::a gusset checkout is beside the copy; this would prove nothing"; exit 1
+          fi
+          for goos in linux darwin; do
+            CGO_ENABLED=0 GOOS="$goos" go build -o "$RUNNER_TEMP/devcouncil-$goos" ./cmd/devcouncil
+          done
+          status=0
+          "$RUNNER_TEMP/devcouncil-$(go env GOHOSTOS)" gusset-check || status="$?"
+          if [ "$status" -ne 2 ]; then
+            echo "::error::gusset-check exited $status without an engine, want 2"; exit 1
+          fi
+
       - name: Test
         working-directory: backend/go_orchestrator
         run: go test ./... -count=1

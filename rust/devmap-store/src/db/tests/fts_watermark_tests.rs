@@ -1,6 +1,5 @@
 use super::integrity::{StampStep, StoredSummary, STAMP_INTERLEAVE};
 use super::*;
-use crate::schema::MIN_READER_SCHEMA_VERSION;
 use devmap_analyze::analyze;
 use devmap_extract::extract_file;
 use devmap_resolve::Resolver;
@@ -63,8 +62,8 @@ fn build_sample_store(dir: &Path) -> (PathBuf, PathBuf, u32) {
 }
 
 #[test]
-fn min_reader_schema_version_stays_at_30() {
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+fn the_watermark_table_did_not_move_the_reader_floor_of_v45() {
+    assert!(crate::schema::SCHEMA_READER_FLOORS.contains(&(45, 30)));
 }
 
 #[test]
