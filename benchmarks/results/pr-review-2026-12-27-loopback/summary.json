@@ -1,0 +1,183 @@
+{
+  "schema_version": 3,
+  "generated_at": "2026-12-28T01:13:35.926732+00:00",
+  "corpus_version": "3.0.0",
+  "corpus_cases": 15,
+  "languages": [
+    "go",
+    "python",
+    "rust",
+    "swift",
+    "typescript"
+  ],
+  "repeats": 3,
+  "seed": 20261215,
+  "n_boot": 2000,
+  "execution_mode": "live",
+  "arms": {
+    "manvi_work_review_pr": {
+      "arm": "manvi_work_review_pr",
+      "status": "verified",
+      "execution_modes": [
+        "live"
+      ],
+      "requested_repeats": 3,
+      "completed_repeats": 3,
+      "total_records": 45,
+      "usable_runs": 45,
+      "rejected_findings_total": 0,
+      "degraded_runs": {
+        "count": 0,
+        "shallow_bundle_degraded_runs": 0,
+        "checks": [],
+        "cases": []
+      },
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "latency_p50_s": 0.319486,
+      "latency_p95_s": 0.429381,
+      "latency_iqr_s": 0.030569,
+      "metrics": {
+        "precision": {
+          "median": 1.0,
+          "iqr": 0.0,
+          "p50": 1.0,
+          "p95": 1.0,
+          "mean": 1.0,
+          "ci_95_low": 1.0,
+          "ci_95_high": 1.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 1): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "recall": {
+          "median": 0.4,
+          "iqr": 0.0,
+          "p50": 0.4,
+          "p95": 0.4,
+          "mean": 0.4,
+          "ci_95_low": 0.4,
+          "ci_95_high": 0.4,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0.4): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "fp_per_pr": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "severity_accuracy": {
+          "median": 1.0,
+          "iqr": 0.0,
+          "p50": 1.0,
+          "p95": 1.0,
+          "mean": 1.0,
+          "ci_95_low": 1.0,
+          "ci_95_high": 1.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 1): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "wall_clock_latency_s": {
+          "median": 0.328056,
+          "iqr": 0.001545,
+          "p50": 0.328056,
+          "p95": 0.330004,
+          "mean": 0.32847,
+          "ci_95_low": 0.327132,
+          "ci_95_high": 0.330221,
+          "n_repeats": 3,
+          "degeneracy_warning": null
+        },
+        "cost_usd_per_review": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "first_pass_escalation_rate": {
+          "median": null,
+          "iqr": null,
+          "p50": null,
+          "p95": null,
+          "mean": null,
+          "ci_95_low": null,
+          "ci_95_high": null,
+          "n_repeats": 0,
+          "degeneracy_warning": "no repeats: there is no interval"
+        },
+        "first_pass_miss_rate": {
+          "median": null,
+          "iqr": null,
+          "p50": null,
+          "p95": null,
+          "mean": null,
+          "ci_95_low": null,
+          "ci_95_high": null,
+          "n_repeats": 0,
+          "degeneracy_warning": "no repeats: there is no interval"
+        }
+      },
+      "per_repeat": {
+        "0": {
+          "usable_prs": 15,
+          "tp": 4,
+          "fp": 0,
+          "fn": 6,
+          "rejected_findings": 0,
+          "precision": 1.0,
+          "recall": 0.4,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 1.0,
+          "wall_clock_latency_s": 0.330221,
+          "cost_usd_per_review": 0.0
+        },
+        "1": {
+          "usable_prs": 15,
+          "tp": 4,
+          "fp": 0,
+          "fn": 6,
+          "rejected_findings": 0,
+          "precision": 1.0,
+          "recall": 0.4,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 1.0,
+          "wall_clock_latency_s": 0.327132,
+          "cost_usd_per_review": 0.0
+        },
+        "2": {
+          "usable_prs": 15,
+          "tp": 4,
+          "fp": 0,
+          "fn": 6,
+          "rejected_findings": 0,
+          "precision": 1.0,
+          "recall": 0.4,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 1.0,
+          "wall_clock_latency_s": 0.328056,
+          "cost_usd_per_review": 0.0
+        }
+      }
+    }
+  },
+  "ablation_lifts": {},
+  "paired_deltas_vs_baseline": {}
+}

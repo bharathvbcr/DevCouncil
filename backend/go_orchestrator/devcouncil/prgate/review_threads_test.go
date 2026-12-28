@@ -611,7 +611,7 @@ func TestPostKeepsThreadsOpenWhenAFindingCannotBeMatched(t *testing.T) {
 		"a reviewer failed":            {record("failed", "file01.go:3"), nil},
 	} {
 		t.Run(name, func(t *testing.T) {
-			req, _, scope, err := parseManviReviewArtifactWithScope([]byte(`{"reviewed_head_sha":"`+headSHA+`",`+tc.extra+`}`), headSHA)
+			req, _, scope, err := parseManviReviewArtifactWithScope([]byte(`{"reviewed_head_sha":"`+headSHA+`",`+tc.extra+`}`), headSHA, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -672,7 +672,7 @@ func TestReviewWithAGapResolvesNothing(t *testing.T) {
 		"no reviewer":          {`"review_kind":"deterministic","review_record":{"reviewers":[]}`, true},
 		"only the triage step": {`"review_record":{"reviewers":[{"id":"t","persona":"lappi-pr-triage","status":"completed"}]}`, true},
 	} {
-		_, _, scope, err := parseManviReviewArtifactWithScope([]byte(`{`+tc.extra+`}`), strings.Repeat("b", 40))
+		_, _, scope, err := parseManviReviewArtifactWithScope([]byte(`{`+tc.extra+`}`), strings.Repeat("b", 40), nil)
 		if err != nil || scope.Incomplete != tc.want {
 			t.Errorf("%s: incomplete = %v, want %v (%v)", name, scope.Incomplete, tc.want, err)
 		}

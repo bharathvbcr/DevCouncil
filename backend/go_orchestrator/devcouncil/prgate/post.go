@@ -85,15 +85,16 @@ type ManviReviewArtifact struct {
 	FilesReviewed      []string `json:"files_reviewed,omitempty"`
 	Summary            string   `json:"summary,omitempty"`
 	Comments           []struct {
-		Path       string `json:"path"`
-		Line       int    `json:"line"`
-		Side       string `json:"side,omitempty"`
-		Severity   string `json:"severity,omitempty"`
-		Persona    string `json:"persona,omitempty"`
-		Category   string `json:"category,omitempty"`
-		Confidence string `json:"confidence,omitempty"`
-		Quote      string `json:"quote,omitempty"`
-		Body       string `json:"body"`
+		Path           string `json:"path"`
+		Line           int    `json:"line"`
+		Side           string `json:"side,omitempty"`
+		Severity       string `json:"severity,omitempty"`
+		Persona        string `json:"persona,omitempty"`
+		Category       string `json:"category,omitempty"`
+		Confidence     string `json:"confidence,omitempty"`
+		Quote          string `json:"quote,omitempty"`
+		Body           string `json:"body"`
+		SuggestedPatch string `json:"suggested_patch,omitempty"`
 	} `json:"comments,omitempty"`
 
 	// UnanchoredFindings are the IDs of the findings in ReviewRecord that could
@@ -202,13 +203,22 @@ func renderManviFinding(f InlineFinding) (string, error) {
 // ParseManviReviewArtifact parses a `manvi review --json` artifact and constructs
 // a PullRequestReviewRequest anchored to commitID. The model's text comes back
 // rendered and sanitized. It must still go through ScrubPullRequestReviewRequest
-// before posting.
+// before posting. The artifact does not hold the reviewed source, so no
+// suggested patch gets a commit button; see ParseManviReviewArtifactWithSource.
 func ParseManviReviewArtifact(raw []byte, commitID string) (PullRequestReviewRequest, string, error) {
-	req, headSHA, _, err := parseManviReviewArtifactWithScope(raw, commitID)
+	req, headSHA, _, err := parseManviReviewArtifactWithScope(raw, commitID, nil)
 	return req, headSHA, err
 }
 
-func parseManviReviewArtifactWithScope(raw []byte, commitID string) (PullRequestReviewRequest, string, ThreadReconciliationScope, error) {
+// ParseManviReviewArtifactWithSource is ParseManviReviewArtifact for a caller
+// that has the reviewed files. sourceLine returns a line of the head commit
+// without its "\n", or "" if it is not known.
+func ParseManviReviewArtifactWithSource(raw []byte, commitID string, sourceLine func(path string, line int) string) (PullRequestReviewRequest, string, error) {
+	req, headSHA, _, err := parseManviReviewArtifactWithScope(raw, commitID, sourceLine)
+	return req, headSHA, err
+}
+
+func parseManviReviewArtifactWithScope(raw []byte, commitID string, sourceLine func(path string, line int) string) (PullRequestReviewRequest, string, ThreadReconciliationScope, error) {
 	if !isJSONObject(raw) {
 		return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, errors.New("malformed pr-review.json")
 	}
@@ -223,21 +233,35 @@ func parseManviReviewArtifactWithScope(raw []byte, commitID string) (PullRequest
 	}
 	comments := make([]PullRequestReviewComment, 0, len(art.Comments))
 	for _, c := range art.Comments {
-		body, err := renderManviFinding(InlineFinding{
+		patch, dropped, err := cleanSuggestedPatch(c.SuggestedPatch, redact.ScrubFallback)
+		if err != nil {
+			return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, fmt.Errorf("redact pr-review.json: %w", err)
+		}
+		if dropped != "" {
+			logDroppedPatch(c.Path, c.Line, dropped)
+		}
+		finding := InlineFinding{
 			Path: c.Path, Line: c.Line, Side: c.Side,
 			Severity: c.Severity, Persona: c.Persona, Category: c.Category,
 			Confidence: c.Confidence, Quote: c.Quote, Body: c.Body,
-		})
+			SuggestedPatch: patch,
+		}
+		if patch != "" && sourceLine != nil {
+			finding.SourceLine = sourceLine(c.Path, c.Line)
+		}
+		body, err := renderManviFinding(finding)
 		if err != nil {
 			return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, err
 		}
 		comments = append(comments, PullRequestReviewComment{
-			Path:        c.Path,
-			Line:        c.Line,
-			Side:        c.Side,
-			Body:        body,
-			Severity:    c.Severity,
-			Fingerprint: FindingFingerprint(c.Path, c.Category, c.Quote),
+			Path:              c.Path,
+			Line:              c.Line,
+			Side:              c.Side,
+			Body:              body,
+			Severity:          c.Severity,
+			Fingerprint:       FindingFingerprint(c.Path, c.Category, c.Quote),
+			SuggestedPatch:    patch,
+			SuggestionApplies: suggestionApplies(finding),
 		})
 	}
 	var unplaced []PullRequestReviewComment
@@ -476,7 +500,7 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 			}
 			return failClosed("devcouncil pr-gate: invalid review artifact")
 		}
-		reviewReq, reviewedHeadSHA, scope, err := parseManviReviewArtifactWithScope(reviewBytes, meta.HeadSHA)
+		reviewReq, reviewedHeadSHA, scope, err := parseManviReviewArtifactWithScope(reviewBytes, meta.HeadSHA, nil)
 		if err != nil {
 			return failClosed("devcouncil pr-gate: malformed pr-review.json")
 		}

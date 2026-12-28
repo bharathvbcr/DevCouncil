@@ -1,6 +1,12 @@
 package prgate
 
-import "strings"
+import (
+	"log/slog"
+	"strings"
+	"unicode"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
+)
 
 const (
 	// maxReviewCleanRounds bounds how often text is looked at again after a
@@ -61,4 +67,80 @@ func CleanReviewMarkdown(text string, scrub func(string) (string, error)) (strin
 		}
 	}
 	return WithheldReviewText, nil
+}
+
+// patchCode is a suggested patch with \n line ends and none at the end. It is
+// code, not Markdown, so everything else stays, indentation above all.
+func patchCode(raw string) string {
+	code := strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n")
+	return strings.TrimRight(code, "\n")
+}
+
+// patchProblem says why a patch cannot be shown, or returns "".
+func patchProblem(patch string) string {
+	switch {
+	case strings.TrimSpace(patch) == "":
+		return "it is blank"
+	case len(patch) > maxInlineSuggestionBytes:
+		return "it is too long"
+	case strings.ContainsFunc(patch, isHiddenRune):
+		return "it has invisible characters"
+	case containsReviewRedactionMarker(patch), redact.ContainsFallbackSecret(patch):
+		return "it has a secret or a redaction"
+	}
+	return ""
+}
+
+// isHiddenRune reports whether r can make code read differently from what it is.
+func isHiddenRune(r rune) bool {
+	return r != '\n' && r != '\t' && unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp,
+		unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
+}
+
+// cleanSuggestedPatch returns the patch as it can be shown, or "" and why it was
+// dropped. A patch is never changed to make it safe, because then it is no longer
+// the code that was suggested.
+func cleanSuggestedPatch(raw string, scrub func(string) (string, error)) (patch, dropped string, err error) {
+	if raw == "" {
+		return "", "", nil
+	}
+	patch = patchCode(raw)
+	if problem := patchProblem(patch); problem != "" {
+		return "", problem, nil
+	}
+	found := false
+	watch := func(text string) (string, error) {
+		out, err := scrub(text)
+		found = found || out != text
+		return out, err
+	}
+	if _, err := watch(patch); err != nil {
+		return "", "", err
+	}
+	// Then look for a token covered by Markdown or by a comment, which inside a
+	// fence only the second form takes out. These forms are not what is shown, so
+	// it does not matter that they differ from the patch.
+	forms := []string{patch}
+	if strings.Contains(patch, "<!--") {
+		forms = append(forms, removeHTMLComments(patch, false))
+	}
+	for _, form := range forms {
+		open, err := UncoverReviewMarkdown(form, watch)
+		if err != nil {
+			return "", "", err
+		}
+		if found || open == WithheldReviewText {
+			return "", "it has a secret, or text that did not settle", nil
+		}
+	}
+	return patch, "", nil
+}
+
+// logDroppedPatch leaves a trace of a patch that is missing from its comment. It
+// must not repeat any of the patch.
+func logDroppedPatch(path string, line int, why string) {
+	if redact.ContainsFallbackSecret(path) {
+		path = "(withheld)"
+	}
+	slog.Warn("devcouncil pr-gate: suggested patch dropped", "path", path, "line", line, "reason", why)
 }

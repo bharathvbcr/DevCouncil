@@ -24,6 +24,9 @@ const (
 	// lengthen it about fourfold, so the comment stays under GitHub's 65,536.
 	maxInlineFindingBytes = 12_000
 
+	// maxInlineSuggestionBytes caps one finding's suggested_patch block.
+	maxInlineSuggestionBytes = 4_000
+
 	// maxFindingHeadlineBytes caps the line that names a finding in a list.
 	maxFindingHeadlineBytes = 160
 	maxFindingPathBytes     = 240
@@ -35,15 +38,17 @@ const (
 
 // InlineFinding is one review finding to post on a changed line.
 type InlineFinding struct {
-	Path       string
-	Line       int
-	Side       string
-	Severity   string
-	Persona    string
-	Category   string
-	Confidence string
-	Quote      string // the code the finding is about; identifies it, not shown
-	Body       string
+	Path           string
+	Line           int
+	Side           string
+	Severity       string
+	Persona        string
+	Category       string
+	Confidence     string
+	Quote          string // the code the finding is about; identifies it, not shown
+	Body           string
+	SuggestedPatch string
+	SourceLine     string // the commented line in the head commit; "" if not known
 }
 
 var (
@@ -98,7 +103,7 @@ func reviewLabel(s string) string {
 func RenderInlineFinding(f InlineFinding) string {
 	body := strings.TrimSpace(f.Body)
 	severity := reviewLabel(f.Severity)
-	if m := manviLabelRE().FindStringSubmatch(body); m != nil && strings.EqualFold(m[1], severity) {
+	if m := manviLabelRE().FindStringSubmatch(body); m != nil && (strings.EqualFold(m[1], severity) || (severity != "" && severityRank(m[1]) == severityRank(severity) && severityRank(severity) != 3)) {
 		body = body[len(m[0]):]
 	}
 	if len(body) > maxInlineFindingBytes {
@@ -112,6 +117,9 @@ func RenderInlineFinding(f InlineFinding) string {
 	}
 	if severity != "" {
 		body = fmt.Sprintf("%s **%s**\n\n%s", severityBadge(severity), strings.ToUpper(severity[:1])+severity[1:], body)
+	}
+	if block := renderSuggestionBlock(f.SuggestedPatch, suggestionApplies(f)); block != "" {
+		body += "\n\n" + block
 	}
 	var footer []string
 	if persona := reviewLabel(f.Persona); persona != "" {
@@ -128,6 +136,51 @@ func RenderInlineFinding(f InlineFinding) string {
 		body += "\n\n_" + strings.Join(footer, " · ") + "_"
 	}
 	return body
+}
+
+// suggestionApplies reports whether GitHub's "Commit suggestion" button would do
+// what the finding means. The button replaces the commented line, whole, with the
+// block's text. That is only sure when the finding quotes all of that line, which
+// takes the source to know, and the patch is one line that keeps its indentation.
+// It is wrong for a removed line, and for a patch written as a diff.
+func suggestionApplies(f InlineFinding) bool {
+	patch, line := patchCode(f.SuggestedPatch), strings.TrimSpace(f.SourceLine)
+	if line == "" || strings.TrimSpace(f.Quote) != line || strings.Contains(patch, "\n") ||
+		strings.Contains(f.SourceLine, "\r") || // the block cannot say which line end to write
+		strings.EqualFold(strings.TrimSpace(f.Side), "LEFT") {
+		return false
+	}
+	if indentation(patch) != indentation(f.SourceLine) {
+		return false
+	}
+	// Code can start with a sign too, as a YAML list item does, but then the
+	// line it replaces does as well.
+	if strings.HasPrefix(patch, "+") || strings.HasPrefix(patch, "-") {
+		return patch[0] == line[0]
+	}
+	return !strings.HasPrefix(patch, "@@ ")
+}
+
+func indentation(line string) string {
+	return line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+}
+
+// renderSuggestionBlock formats a suggested patch that cleanSuggestedPatch let
+// through, or returns "" if there is none to show. It is a GitHub ```suggestion
+// fence if applies, and otherwise a plain one to read, which has no button.
+func renderSuggestionBlock(raw string, applies bool) string {
+	patch := patchCode(raw)
+	if patch == "" || patchProblem(patch) != "" {
+		return ""
+	}
+	// A fence breaks up "<!--", and committing that would change the code.
+	if breakCommentOpeners(patch) != patch {
+		return "Suggested change, to apply by hand (with no space in `<! --`):\n\n" + renderFence("", patch, true)
+	}
+	if applies {
+		return renderFence("suggestion", patch, true)
+	}
+	return "Suggested change, to apply by hand:\n\n" + renderFence("", patch, true)
 }
 
 // FindingFingerprint identifies a finding across runs by file, category and the

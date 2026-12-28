@@ -70,6 +70,12 @@ type PullRequestReviewComment struct {
 	// Fingerprint, from FindingFingerprint, is added to the posted body as a
 	// hidden marker after scrubbing. Never sent as a field.
 	Fingerprint string `json:"-"`
+	// SuggestedPatch is an optional code replacement rendered as a GitHub
+	// suggestion block after scrubbing. Never sent as a field.
+	SuggestedPatch string `json:"-"`
+	// SuggestionApplies says that SuggestedPatch replaces exactly the commented
+	// line, so it can be offered with a commit button. Never sent as a field.
+	SuggestionApplies bool `json:"-"`
 }
 
 // PullRequestReviewRequest is the payload for CreatePullRequestReview.
@@ -538,11 +544,22 @@ func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewReq
 		if scrubbedPath == "" || scrubbedPath != cm.Path || containsReviewRedactionMarker(scrubbedPath) || gitrev.CheckRepoPath(scrubbedPath) != nil {
 			continue
 		}
-		// Our marker is set aside so a second scrub neither reads it nor adds
-		// another, and goes back on last.
+		// Our marker and authorized suggestion block are set aside so scrubbing
+		// neither alters them nor doubles them, and go back on last.
 		plainBody := cm.Body
 		if marker := FindingMarker(cm.Fingerprint); marker != "" {
 			plainBody = strings.TrimSuffix(strings.TrimSpace(plainBody), marker)
+		}
+		if existingBlock := renderSuggestionBlock(cm.SuggestedPatch, cm.SuggestionApplies); existingBlock != "" {
+			plainBody = strings.Replace(plainBody, "\n\n"+existingBlock, "", 1)
+			plainBody = strings.TrimSuffix(strings.TrimSpace(plainBody), existingBlock)
+		}
+		patch, dropped, err := cleanSuggestedPatch(cm.SuggestedPatch, scrub)
+		if err != nil {
+			return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review comment suggested_patch: %w", err)
+		}
+		if dropped != "" {
+			logDroppedPatch(scrubbedPath, cm.Line, dropped)
 		}
 		scrubbedBody, err := CleanReviewMarkdown(plainBody, scrub)
 		if err != nil {
@@ -558,16 +575,21 @@ func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewReq
 		if side != "LEFT" && side != "RIGHT" {
 			side = "RIGHT"
 		}
+		if block := renderSuggestionBlock(patch, cm.SuggestionApplies); block != "" {
+			scrubbedBody += "\n\n" + block
+		}
 		if marker := FindingMarker(cm.Fingerprint); marker != "" {
 			scrubbedBody += "\n\n" + marker
 		}
 		scrubbedComments = append(scrubbedComments, PullRequestReviewComment{
-			Path:        scrubbedPath,
-			Line:        cm.Line,
-			Side:        side,
-			Body:        scrubbedBody,
-			Severity:    cm.Severity,
-			Fingerprint: cm.Fingerprint,
+			Path:              scrubbedPath,
+			Line:              cm.Line,
+			Side:              side,
+			Body:              scrubbedBody,
+			Severity:          cm.Severity,
+			Fingerprint:       cm.Fingerprint,
+			SuggestedPatch:    patch,
+			SuggestionApplies: cm.SuggestionApplies,
 		})
 	}
 

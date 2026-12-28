@@ -1,9 +1,11 @@
 package prgate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 type fakePostClient struct {
@@ -577,5 +580,277 @@ func TestValidateAndPostArtifactsReviewAPIErrorFailsClosed(t *testing.T) {
 	}
 	if len(client.statusCalls) != 1 || client.statusCalls[0].state != "error" || client.statusCalls[0].sha != headSHA {
 		t.Fatalf("expected single fail-closed error status (never success), got %+v", client.statusCalls)
+	}
+}
+
+func TestParseManviReviewArtifactNoDoublePrefix(t *testing.T) {
+	headSHA := strings.Repeat("a", 40)
+	raw, err := json.Marshal(map[string]any{
+		"reviewed_head_sha": headSHA,
+		"summary":           "Review summary",
+		"comments": []map[string]any{
+			{
+				"path":       "pkg/auth.go",
+				"line":       42,
+				"side":       "RIGHT",
+				"severity":   "major",
+				"persona":    "security-auditor",
+				"category":   "security",
+				"confidence": "high",
+				"quote":      `if strings.HasPrefix(origin, allowed) {`,
+				"body":       "**[security-auditor · major]** Prefix check allows origin bypass.",
+			},
+			{
+				"path":       "pkg/auth.go",
+				"line":       48,
+				"side":       "RIGHT",
+				"severity":   "high",
+				"persona":    "security-auditor",
+				"category":   "security",
+				"confidence": "high",
+				"quote":      `if origin == "" { return true }`,
+				"body":       "**[security-auditor · major]** Empty origin allowed unconditionally.",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, sha, err := ParseManviReviewArtifact(raw, headSHA)
+	if err != nil {
+		t.Fatalf("ParseManviReviewArtifact: %v", err)
+	}
+	if sha != headSHA {
+		t.Fatalf("reviewed_head_sha = %q, want %q", sha, headSHA)
+	}
+	if len(req.Comments) != 2 {
+		t.Fatalf("comments = %d, want 2", len(req.Comments))
+	}
+	for i, c := range req.Comments {
+		if strings.Contains(c.Body, "**[security-auditor") {
+			t.Errorf("comment %d retained Manvi double prefix: %q", i, c.Body)
+		}
+		if strings.Contains(c.Body, "[major security-auditor]") || strings.Contains(c.Body, "[high security-auditor]") {
+			t.Errorf("comment %d contains legacy duplicate [severity persona] prefix: %q", i, c.Body)
+		}
+		if !strings.HasPrefix(c.Body, "🟠 **") {
+			t.Errorf("comment %d missing single clean severity header: %q", i, c.Body)
+		}
+		if again := SanitizeReviewMarkdown(c.Body); again != c.Body {
+			t.Errorf("comment %d not idempotent under SanitizeReviewMarkdown:\n%q\nvs\n%q", i, c.Body, again)
+		}
+	}
+}
+
+func TestParseManviReviewArtifactSuggestedPatch(t *testing.T) {
+	headSHA := strings.Repeat("b", 40)
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	raw, err := json.Marshal(map[string]any{
+		"reviewed_head_sha": headSHA,
+		"summary":           "Review summary",
+		"comments": []map[string]any{
+			{
+				"path":            "pkg/cors.go",
+				"line":            15,
+				"severity":        "blocker",
+				"persona":         "security-auditor",
+				"category":        "security",
+				"confidence":      "high",
+				"quote":           `if strings.HasPrefix(origin, allowed) {`,
+				"body":            "**[security-auditor · blocker]** Use exact origin comparison.",
+				"suggested_patch": "\tif origin == allowed {",
+			},
+			{
+				"path":            "pkg/secret.go",
+				"line":            20,
+				"severity":        "major",
+				"persona":         "security-auditor",
+				"body":            "**[security-auditor · major]** Do not hardcode key.",
+				"suggested_patch": `const key = "` + awsKey + `"`,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _, err := ParseManviReviewArtifactWithSource(raw, headSHA, func(path string, line int) string {
+		if path != "pkg/cors.go" || line != 15 {
+			t.Errorf("looked up %s:%d", path, line)
+		}
+		return "\tif strings.HasPrefix(origin, allowed) {"
+	})
+	if err != nil {
+		t.Fatalf("ParseManviReviewArtifactWithSource: %v", err)
+	}
+	if len(req.Comments) != 2 {
+		t.Fatalf("comments = %d, want 2", len(req.Comments))
+	}
+	wantBlock := "```suggestion\n\tif origin == allowed {\n```"
+	if !strings.Contains(req.Comments[0].Body, wantBlock) {
+		t.Fatalf("comment 0 missing GitHub suggestion block:\n%s", req.Comments[0].Body)
+	}
+	scrubbed, err := ScrubPullRequestReviewRequest(context.Background(), req, nil)
+	if err != nil {
+		t.Fatalf("ScrubPullRequestReviewRequest: %v", err)
+	}
+	if !strings.Contains(scrubbed.Comments[0].Body, wantBlock) {
+		t.Fatalf("scrubbed comment 0 lost GitHub suggestion block:\n%s", scrubbed.Comments[0].Body)
+	}
+	if strings.Contains(req.Comments[1].Body, awsKey) {
+		t.Fatalf("comment 1 leaked secret in suggested_patch: %q", req.Comments[1].Body)
+	}
+	if strings.Contains(req.Comments[1].Body, "```suggestion") {
+		t.Fatalf("comment 1 should omit redacted suggestion block: %q", req.Comments[1].Body)
+	}
+}
+
+// GitHub's commit button replaces only the commented line, whole, so a patch gets
+// one only when the source shows that it replaces exactly that line. A patch
+// without a button must still be shown as it was suggested.
+func TestSuggestedPatchBlocks(t *testing.T) {
+	headSHA := strings.Repeat("c", 40)
+	key := "AKIA" + "IOSFODNN7EXAMPLE"
+	button := func(code string) string { return "```suggestion\n" + code + "\n```" }
+	plain := func(code string) string { return "by hand:\n\n```\n" + code + "\n```" }
+	for name, tc := range map[string]struct {
+		source, quote, patch, side string
+		want                       string // "" if the patch must be dropped
+	}{
+		"one line for one":        {"if a {", "if a {", "if b {", "RIGHT", button("if b {")},
+		"side not given":          {"if a {", "if a {", "if b {", "", button("if b {")},
+		"list item for another":   {"- name: a", "- name: a", "- name: b", "RIGHT", button("- name: b")},
+		"indented":                {"    if a == b:", "    if a == b:", "    if same(a, b):", "RIGHT", button("    if same(a, b):")},
+		"indented, trimmed quote": {"    if a == b:", "if a == b:", "    if same(a, b):", "RIGHT", button("    if same(a, b):")},
+		"tab":                     {"\tif a {", "if a {", "\tif b {", "RIGHT", button("\tif b {")},
+		"trailing newline":        {"\tif a {", "\tif a {\n", "\tif b {\n", "RIGHT", button("\tif b {")},
+		"CRLF patch":              {"\tif a {", "\tif a {", "\tif b {\r\n", "RIGHT", button("\tif b {")},
+		"trailing spaces":         {"a", "a", "b  ", "RIGHT", button("b  ")},
+		"CRLF source":             {"if a {\r", "if a {", "if b {", "RIGHT", plain("if b {")},
+		"de-indented":             {"    if a == b:", "    if a == b:", "if same(a, b):", "RIGHT", plain("if same(a, b):")},
+		"spaces for a tab":        {"\tif a {", "if a {", "    if b {", "RIGHT", plain("    if b {")},
+		"part of the line":        {"if strings.HasPrefix(a, b) {", "HasPrefix(a, b)", "a == b", "RIGHT", plain("a == b")},
+		"another line":            {"return nil", "if a {", "if b {", "RIGHT", plain("if b {")},
+		"source not known":        {"", "\tif a {", "\tif b {", "RIGHT", plain("\tif b {")},
+		"several lines quoted":    {"if a {", "if a {\n\treturn", "if b {", "RIGHT", plain("if b {")},
+		"several lines in patch":  {"\tif a {", "\tif a {", "\tif b {\n\t\treturn\n\t}", "RIGHT", plain("\tif b {\n\t\treturn\n\t}")},
+		"several CRLF lines":      {"\tif a {", "\tif a {", "\tif b {\r\n\t}\r\n", "RIGHT", plain("\tif b {\n\t}")},
+		"nothing quoted":          {"if a {", "", "if b {", "RIGHT", plain("if b {")},
+		"a removed line":          {"if a {", "if a {", "if b {", "left", plain("if b {")},
+		"one line of a diff":      {"if a {", "if a {", "+if b {", "RIGHT", plain("+if b {")},
+		"a whole diff":            {"if a {", "if a {", "@@ -1 +1 @@\n-if a {\n+if b {", "RIGHT", plain("@@ -1 +1 @@\n-if a {\n+if b {")},
+		"HTML and a mention":      {"<p>", "<p>", "<b>@name &#64; #1</b>", "RIGHT", button("<b>@name &#64; #1</b>")},
+		"an HTML comment":         {"<p>", "<p>", "<p><!-- x --></p>", "RIGHT", "by hand (with no space in `<! --`):\n\n```\n<p><! -- x --></p>\n```"},
+		"a fence":                 {"a", "a", "```suggestion\nb\n```\n@name", "RIGHT", "by hand:\n\n````\n```suggestion\nb\n```\n@name\n````"},
+		"an unclosed fence":       {"````go", "````go", "````sh", "RIGHT", "`````suggestion\n````sh\n`````"},
+		"a tilde fence":           {"a", "a", "~~~\nb", "RIGHT", plain("~~~\nb")},
+		"blank":                   {"if a {", "if a {", " \n", "RIGHT", ""},
+		"a secret":                {"\tk := v", "\tk := v", "\tk := `" + key + "`", "RIGHT", ""},
+		"a covered secret":        {"\tk := v", "\tk := v", "\tk := " + key[:9] + "<!-- x -->" + key[9:], "RIGHT", ""},
+		"a secret in a fence":     {"a", "a", "```\n" + key[:9] + "<!-- x -->" + key[9:] + "\n```", "RIGHT", ""},
+		"a secret with entities":  {"a", "a", "\tk := &#65;" + key[1:], "RIGHT", ""},
+		"a secret, split":         {"a", "a", "\tk := " + key[:9] + "\u200b" + key[9:], "RIGHT", ""},
+		"bidi":                    {"a", "a", "b \u202e c", "RIGHT", ""},
+		"a control character":     {"a", "a", "b \x1b[8m c", "RIGHT", ""},
+		"too long":                {"a", "a", strings.Repeat("b", maxInlineSuggestionBytes+1), "RIGHT", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logged bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+			defer slog.SetDefault(previous)
+
+			raw, err := json.Marshal(map[string]any{"reviewed_head_sha": headSHA, "comments": []map[string]any{{
+				"path": "a.go", "line": 3, "side": tc.side, "quote": tc.quote, "body": "Wrong check.", "suggested_patch": tc.patch,
+			}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, _, err := ParseManviReviewArtifactWithSource(raw, headSHA, func(string, int) string { return tc.source })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(logged.String(), "suggested patch dropped"); got != (tc.want == "") {
+				t.Errorf("logged a dropped patch = %v:\n%s", got, logged.String())
+			}
+			once, err := ScrubPullRequestReviewRequest(context.Background(), req, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			twice, err := ScrubPullRequestReviewRequest(context.Background(), once, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if once.Comments[0].Body != twice.Comments[0].Body {
+				t.Errorf("a second scrub changed it:\n%s\n---\n%s", once.Comments[0].Body, twice.Comments[0].Body)
+			}
+			// The final scrub must not count on the parser having cleaned the patch.
+			logged.Reset()
+			direct, err := ScrubPullRequestReviewRequest(context.Background(), PullRequestReviewRequest{
+				CommitID: headSHA,
+				Comments: []PullRequestReviewComment{{
+					Path: "a.go", Line: 3, Body: "Wrong check.",
+					SuggestedPatch: tc.patch, SuggestionApplies: req.Comments[0].SuggestionApplies,
+				}},
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(logged.String(), "suggested patch dropped"); got != (tc.want == "") {
+				t.Errorf("the final scrub logged a dropped patch = %v:\n%s", got, logged.String())
+			}
+			if strings.Contains(logged.String(), key[9:]) {
+				t.Errorf("the log repeats the secret:\n%s", logged.String())
+			}
+			for stage, body := range map[string]string{
+				"parsed": req.Comments[0].Body, "scrubbed": once.Comments[0].Body, "only scrubbed": direct.Comments[0].Body,
+			} {
+				if tc.want == "" {
+					if strings.Contains(body, "```") || strings.Contains(body, "by hand") || strings.Contains(body, key[9:]) {
+						t.Errorf("%s: the patch was not dropped:\n%s", stage, body)
+					}
+				} else if strings.Count(body, tc.want) != 1 {
+					t.Errorf("%s: want one\n%s\nin:\n%s", stage, tc.want, body)
+				}
+			}
+		})
+	}
+}
+
+// The final scrubber knows more secrets than the parser's built-in patterns, and
+// then has to take the patch back out of a comment that already shows it.
+func TestFinalScrubDropsRenderedPatch(t *testing.T) {
+	testsupport.RequireShellFakes(t)
+	headSHA := strings.Repeat("c", 40)
+	// Stands in for dcredact: it masks one word, and leaves the length alone.
+	bin := filepath.Join(t.TempDir(), "dcredact")
+	script := `#!/bin/sh
+text=$(sed -e 's/^{"text"://' -e 's/}$//' -e 's/hunter/xxxxxx/g')
+bare=${text#?}
+size=$(printf '%b' "${bare%?}" | wc -c)
+printf '{"ok":true,"id":"dcredact","component":"dc-redact","schema_version":1,"redaction_ran":true,"input_bytes":%d,"output_bytes":%d,"text":%s}' "$size" "$size" "$text"
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scrubber := &redact.Scrubber{Client: redact.New(bin), RequireBinary: true}
+	for word, shown := range map[string]bool{"hunter": false, "public": true} {
+		raw := []byte(`{"comments":[{"path":"a.go","line":3,"quote":"x","body":"Wrong.","persona":"p","suggested_patch":"\tuse ` + word + `\n"}]}`)
+		req, _, err := ParseManviReviewArtifact(raw, headSHA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		block := "```\n\tuse " + word + "\n```"
+		if !strings.Contains(req.Comments[0].Body, block) {
+			t.Fatalf("patch not rendered:\n%s", req.Comments[0].Body)
+		}
+		scrubbed, err := ScrubPullRequestReviewRequest(context.Background(), req, scrubber)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := scrubbed.Comments[0]
+		if !strings.Contains(c.Body, "Wrong.") || strings.Contains(c.Body, block) != shown ||
+			strings.Contains(c.Body, "by hand") != shown || (c.SuggestedPatch != "") != shown {
+			t.Errorf("%s: patch %q shown, want %v:\n%s", word, c.SuggestedPatch, shown, c.Body)
+		}
 	}
 }
