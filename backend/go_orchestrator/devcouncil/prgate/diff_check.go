@@ -14,6 +14,7 @@ const (
 	DiffCheckErrHeadMismatch = "diff_check_head_mismatch"
 	DiffCheckErrInvalidPath  = "diff_check_invalid_path"
 
+	DiffCheckDegBaseMismatch        = "diff_check_base_mismatch"
 	DiffCheckDegFileTooLarge        = "diff_check_file_too_large"
 	DiffCheckDegParseFailed         = "diff_check_parse_failed"
 	DiffCheckDegFileNotIndexed      = "diff_check_file_not_indexed"
@@ -65,8 +66,9 @@ func mapDiffCheckDegradedCode(raw string) string {
 
 // QualifyDiffCheck validates a DevMap diff-check result against headSHA and
 // translates breaking changes and degraded diagnostics into privacy-safe
-// prgate items.
-func QualifyDiffCheck(dc *devmap.DiffCheck, dcErr error, headSHA, mode string) (DiffCheckQualification, []FindingItem, []DegradedItem) {
+// prgate items. A result for another base than mergeBaseSHA is degraded, and
+// keeps its rows: a break found from another base is still not a pass.
+func QualifyDiffCheck(dc *devmap.DiffCheck, dcErr error, mergeBaseSHA, headSHA, mode string) (DiffCheckQualification, []FindingItem, []DegradedItem) {
 	q := DiffCheckQualification{}
 	if dcErr != nil || dc == nil {
 		q.Error = true
@@ -175,10 +177,18 @@ func QualifyDiffCheck(dc *devmap.DiffCheck, dcErr error, headSHA, mode string) (
 			Message: FixedDiffCheckDegradedMessage(d.Code),
 		})
 	}
-	if !dc.Complete && len(degraded) == 0 {
+	if !q.Complete && len(degraded) == 0 {
 		degraded = append(degraded, DegradedItem{
 			Code:    DiffCheckDegIncomplete,
 			Message: FixedDiffCheckDegradedMessage(DiffCheckDegIncomplete),
+		})
+	}
+
+	if mergeBaseSHA != "" && dc.BaseSHA != mergeBaseSHA {
+		q.Complete = false
+		degraded = append(degraded, DegradedItem{
+			Code:    DiffCheckDegBaseMismatch,
+			Message: "DevMap breaking-change check base SHA disagrees with the merge base of the PR.",
 		})
 	}
 

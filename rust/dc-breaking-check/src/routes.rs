@@ -1,33 +1,33 @@
 //! Unified API route impact and response-shape contract checks.
 //!
-//! Wraps `devmap_query::api_routes::{shape_check, api_impact}` and scopes
+//! Wraps `devmap_query::api_routes::{shape_check_over, api_impact_over}` and scopes
 //! findings to routes whose handler or consumer files were touched by the diff.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use devmap_query::api_routes::{api_impact, shape_check, ScanBudget};
-use devmap_query::StackedStore;
+use devmap_query::api_routes::{
+    api_impact_over, graph_has_routes, route_map, shape_check_over, ScanBudget,
+};
+use devmap_query::{Cancel, StackedStore};
 use devmap_store::Store;
 
 use crate::model::RouteContractFinding;
 
 /// Evaluate route response-shape mismatches and API impact for routes
-/// associated with `changed_files`.
+/// associated with `changed_files`. `None` when there was nothing to ask, and so
+/// no file of the worktree was read.
 pub fn evaluate_route_contracts(
     repo_root: &Path,
     store: &Store,
     changed_files: &BTreeSet<String>,
-) -> anyhow::Result<Vec<RouteContractFinding>> {
+    cancel: &Cancel,
+) -> anyhow::Result<Option<Vec<RouteContractFinding>>> {
     if changed_files.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    let graph = devmap_query::graph_core_for_store(store)?;
-    Ok(evaluate_route_contracts_over_graph(
-        repo_root,
-        &graph,
-        changed_files,
-    ))
+    let graph = devmap_query::graph_core_for_store_cancellable(store, cancel)?;
+    evaluate_route_contracts_over_graph(repo_root, &graph, changed_files, cancel)
 }
 
 /// Evaluate route response-shape mismatches and API impact over a [`StackedStore`].
@@ -35,25 +35,36 @@ pub fn evaluate_route_contracts_stacked(
     repo_root: &Path,
     stacked: &StackedStore,
     changed_files: &BTreeSet<String>,
-) -> anyhow::Result<Vec<RouteContractFinding>> {
+    cancel: &Cancel,
+) -> anyhow::Result<Option<Vec<RouteContractFinding>>> {
     if changed_files.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    let graph = devmap_query::graph_core_for_stacked(stacked)?;
-    Ok(evaluate_route_contracts_over_graph(
-        repo_root,
-        &graph,
-        changed_files,
-    ))
+    let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
+    evaluate_route_contracts_over_graph(repo_root, &graph, changed_files, cancel)
 }
 
 fn evaluate_route_contracts_over_graph(
     repo_root: &Path,
     graph: &serde_json::Value,
     changed_files: &BTreeSet<String>,
-) -> Vec<RouteContractFinding> {
-    let budget = ScanBudget::default();
-    let checked = shape_check(repo_root, graph, &budget, None);
+    cancel: &Cancel,
+) -> anyhow::Result<Option<Vec<RouteContractFinding>>> {
+    // The scan reads the whole tree, and without a route it answers nothing.
+    if !graph_has_routes(graph) {
+        return Ok(None);
+    }
+    let budget = ScanBudget {
+        cancel: cancel.clone(),
+        ..ScanBudget::default()
+    };
+    // One tree scan answers for every route.
+    let mapped = route_map(repo_root, graph, &budget);
+    // A cancelled scan holds the consumers it reached, not all of them.
+    if mapped["scan"]["cancelled"] == true {
+        anyhow::bail!("the route scan was cancelled");
+    }
+    let checked = shape_check_over(&mapped, None);
 
     let mut findings = Vec::new();
     let checks = checked
@@ -89,7 +100,7 @@ fn evaluate_route_contracts_over_graph(
             .unwrap_or(false);
 
         let route_id = format!("{verb} {route}");
-        let impact = api_impact(repo_root, graph, &budget, &route_id);
+        let impact = api_impact_over(&mapped, &route_id, None);
         let consumers = impact
             .get("consumers")
             .and_then(|v| v.as_array())
@@ -139,5 +150,44 @@ fn evaluate_route_contracts_over_graph(
 
     findings
         .sort_by(|a, b| (!a.blocking, &a.route, &a.verb).cmp(&(!b.blocking, &b.route, &b.verb)));
-    findings
+    Ok(Some(findings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The scan looks at the flag before it opens a file and nothing else here
+    /// does, so with the flag tripped an error means that the scan was entered.
+    #[test]
+    fn the_tree_is_scanned_only_for_a_route_and_a_stopped_scan_is_no_answer() {
+        let root = std::env::temp_dir().join(format!("dc_routes_test_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("s.py"), "def me():\n    return {\"name\": 1}\n").unwrap();
+        let client = "const res = await fetch('/api/me');\nconst d = await res.json();\nd.age;\n";
+        std::fs::write(root.join("c.ts"), client).unwrap();
+        let mut graph = json!({
+            "nodes": [
+                {"id": "s.py::me", "name": "me", "path": "s.py", "line": 1, "end_line": 2, "kind": "function"},
+                {"id": "c.ts", "name": "c", "path": "c.ts", "line": 0, "kind": "file"},
+            ],
+            "edges": [{"kind": "routes_to", "source": "GET /api/me", "target": "s.py::me"}],
+        });
+        let changed = BTreeSet::from(["c.ts".to_string()]);
+        let stopped = Cancel::new();
+        stopped.cancel();
+
+        let run = |graph: &serde_json::Value, cancel: &Cancel| {
+            evaluate_route_contracts_over_graph(&root, graph, &changed, cancel)
+        };
+        let found = run(&graph, &Cancel::new()).unwrap().unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].missing_in_handler, ["age"]);
+        assert!(run(&graph, &stopped).is_err());
+
+        graph["edges"] = json!([]);
+        assert!(run(&graph, &stopped).unwrap().is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
 }

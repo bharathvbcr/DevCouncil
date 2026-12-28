@@ -280,7 +280,7 @@ func RenderMarkdown(r Report) string {
 					}
 					pathCell = strings.Join(escaped, ", ")
 				}
-				fmt.Fprintf(&b, "| `%s` | %s | %s |\n", safeWord(res.Ref), status, pathCell)
+				fmt.Fprintf(&b, "| `%s` | %s | %s |\n", safeRef(res.Ref), status, pathCell)
 			}
 		}
 		if r.MergeTree.Scope == "target_vs_siblings" {
@@ -296,12 +296,12 @@ func RenderMarkdown(r Report) string {
 		} else {
 			formatTarget := func(t string) string {
 				if label, ok := r.MergeQueueLabels[t]; ok && strings.TrimSpace(label) != "" {
-					return safeWord(label)
+					return safeRef(label)
 				}
 				if s := shortSHA(t); s != "" {
 					return s
 				}
-				return safeWord(t)
+				return safeRef(t)
 			}
 			if len(r.MergeQueuePlan.Targets) > 0 {
 				b.WriteString("\n**Recommended Merge Order**\n\n")

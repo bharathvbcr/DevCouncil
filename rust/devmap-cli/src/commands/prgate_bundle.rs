@@ -344,8 +344,8 @@ pub(crate) fn open_breaking_cache_store(
         std::fs::create_dir_all(&cache_dir).ok()?;
         let cache_path = cache_dir.join("breaking-cache.sqlite");
         let cache = devmap_store::Store::open(&cache_path).ok()?;
-        // No build ever visits this file, and its rows are not keyed by the
-        // extractor that made them: the clean-up empties it after a change.
+        // No build ever visits this file, and a row of an older extractor stays
+        // in it unread: the clean-up empties it when more text is withheld.
         if cache.may_hold_older_text().ok()? && cache.take_out_older_text().ok()?.is_some() {
             return None;
         }
@@ -518,8 +518,18 @@ fn run_previews_stage(
         let spec = format!("{merge_base}:{p}");
 
         // Check whether the file existed at merge_base; newly added files have
-        // no prior symbols to remove or break.
-        match run_git_bounded(root, &["cat-file", "-e", &spec], deadline, 1024) {
+        // no prior symbols to remove or break. `ls-tree` lists nothing for an
+        // absent path and fails for an unreadable one; `cat-file` fails for both.
+        let list = [
+            "--literal-pathspecs",
+            "ls-tree",
+            "--full-tree",
+            "-z",
+            merge_base,
+            "--",
+            p,
+        ];
+        match run_git_bounded(root, &list, deadline, 64 * 1024) {
             GitOutcome::TimedOut => {
                 out.push(PreviewBundleItem {
                     path: p.to_string(),
@@ -529,8 +539,16 @@ fn run_previews_stage(
                 });
                 continue;
             }
-            GitOutcome::Failed(_) => {
-                // Absent at merge_base — skip silently, matching runPRGatePreviews.
+            GitOutcome::Failed(err) => {
+                out.push(PreviewBundleItem {
+                    path: p.to_string(),
+                    report: None,
+                    error: Some(err),
+                    skipped: false,
+                });
+                continue;
+            }
+            GitOutcome::Ok(entry) if entry.is_empty() || entry.starts_with(b"160000 ") => {
                 continue;
             }
             GitOutcome::Ok(_) => {}

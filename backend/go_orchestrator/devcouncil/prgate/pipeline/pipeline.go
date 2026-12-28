@@ -578,13 +578,15 @@ func RunPreviews(
 				fileCtx, cancel := context.WithTimeout(ctx, perFileTimeout)
 				// Check whether the file existed at mergeBaseSHA; newly added files
 				// have no prior symbols to remove or break.
-				existsRes, existsErr := git.Run(fileCtx, 1024, "cat-file", "-e", mergeBaseSHA+":"+p)
-				if existsErr != nil || existsRes.ExitCode != 0 {
-					cancel()
-					if ctx.Err() != nil {
+				absent, absentErr := absentAt(fileCtx, git, mergeBaseSHA, p)
+				if absent || absentErr != nil {
+					if fileCtx.Err() != nil {
 						results[idx] = prgate.PreviewCheckResult{Path: p, Skipped: true}
-						hasResult[idx] = true
+					} else {
+						results[idx] = prgate.PreviewCheckResult{Path: p, Err: absentErr}
 					}
+					cancel()
+					hasResult[idx] = !absent
 					continue
 				}
 				baseRes, baseErr := git.Run(fileCtx, PreviewMaxFileBytes, "show", mergeBaseSHA+":"+p)
@@ -614,6 +616,11 @@ func RunPreviews(
 				}
 				NormalizePreviewDirection(rep)
 				results[idx] = prgate.PreviewCheckResult{Path: p, Report: rep}
+				if baseRes.Truncated {
+					// What was declared past the cut was not compared, so the
+					// report counts and is still not the whole answer.
+					results[idx].Err = fmt.Errorf("%s at %s exceeds %d bytes", p, mergeBaseSHA, PreviewMaxFileBytes)
+				}
 				hasResult[idx] = true
 			}
 		}()
@@ -627,6 +634,14 @@ func RunPreviews(
 		}
 	}
 	return out
+}
+
+// absentAt reports whether git says that rev has no file p, or a submodule
+// there. `ls-tree` lists nothing for an absent path and fails for an unreadable
+// one; `cat-file` fails for both.
+func absentAt(ctx context.Context, git *proc.GitSession, rev, p string) (bool, error) {
+	res, err := git.Run(ctx, 64<<10, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", rev, "--", p)
+	return err == nil && (len(res.Stdout) == 0 || strings.HasPrefix(string(res.Stdout), "160000 ")), err
 }
 
 // NormalizePreviewDirection converts a `devmap preview` report computed with

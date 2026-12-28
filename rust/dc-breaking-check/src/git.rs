@@ -22,6 +22,9 @@ pub struct ChangedFile {
     pub path: String,
     pub status: FileStatus,
     pub old_path: Option<String>,
+    /// Whether both sides are files with different content, so that lines
+    /// changed. Not so for a pure rename, a mode change or a submodule.
+    pub content_changed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +53,8 @@ pub type ChangedLineMap = BTreeMap<String, Vec<(u32, u32)>>;
 fn run_git_bytes(root: &Path, args: &[&str], stdout_cap: usize) -> Result<Vec<u8>> {
     let mut cmd = git_with_program(OsStr::new("git"), root, args)
         .map_err(|e| anyhow::anyhow!("git setup failed: {e}"))?;
+    // It outranks `-U0`, and a context line is not a changed one.
+    cmd.env_remove("GIT_DIFF_OPTS");
     let captured = run_bounded(
         &mut cmd,
         Bounds {
@@ -88,64 +93,73 @@ pub fn resolve_commit_oid(root: &Path, rev: &str) -> Result<String> {
     Ok(oid)
 }
 
+/// What every diff here is read with, so that no git configuration decides which
+/// lines or files it names. `guarded_args` turns off external diff and textconv
+/// programs. The rename limit is git's own default: with a lower one a moved
+/// file reads as new, and every caller in it as updated.
+const DIFF: [&str; 8] = [
+    "-c",
+    "core.quotePath=false",
+    "-c",
+    "diff.relative=false",
+    "-c",
+    "diff.renameLimit=1000",
+    "diff",
+    "-M",
+];
+
+/// Changed lines only, under the names `a/<old>` and `b/<new>`.
+const HUNKS: [&str; 5] = [
+    "-U0",
+    "--inter-hunk-context=0",
+    "--submodule=short",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+const SUBMODULE_MODE: &str = "160000";
+
 /// List changed files between `base_sha` and `head_sha` using NUL-delimited
-/// `--name-status -z`.
+/// `--raw -z`.
 pub fn diff_changed_files(root: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<ChangedFile>> {
-    let raw = run_git_bytes(
-        root,
-        &["diff", "--name-status", "-z", "-M", base_sha, head_sha],
-        MAX_DIFF_STDOUT,
-    )?;
+    let mut args = DIFF.to_vec();
+    args.extend(["--raw", "-z", "--no-abbrev", base_sha, head_sha]);
+    let raw = run_git_bytes(root, &args, MAX_DIFF_STDOUT)?;
     let mut tokens = raw.split(|&b| b == 0).filter(|t| !t.is_empty());
     let mut out = Vec::new();
-    while let Some(status_bytes) = tokens.next() {
-        let status_str = String::from_utf8_lossy(status_bytes);
-        let code = status_str.as_bytes().first().copied().unwrap_or(b'?');
-        match code {
-            b'R' | b'C' => {
-                let Some(old_b) = tokens.next() else { break };
-                let Some(new_b) = tokens.next() else { break };
-                let old_path = normalize_path(&String::from_utf8_lossy(old_b));
-                let new_path = normalize_path(&String::from_utf8_lossy(new_b));
-                out.push(ChangedFile {
-                    path: new_path,
-                    status: if code == b'R' {
-                        FileStatus::Renamed
-                    } else {
-                        FileStatus::Added
-                    },
-                    old_path: Some(old_path),
-                });
+    while let Some(entry) = tokens.next() {
+        // `:<old mode> <new mode> <old id> <new id> <status>`
+        let entry = String::from_utf8_lossy(entry);
+        let fields: Vec<&str> = entry.trim_start_matches(':').split(' ').collect();
+        let [old_mode, new_mode, old_id, new_id, status] = fields[..] else {
+            bail!("unreadable git diff entry {entry:?}");
+        };
+        let Some(first) = tokens.next() else { break };
+        let first = normalize_path(&String::from_utf8_lossy(first));
+        let (status, path, old_path) = match status.as_bytes().first() {
+            Some(code @ (b'R' | b'C')) => {
+                let Some(new) = tokens.next() else { break };
+                let status = if *code == b'R' {
+                    FileStatus::Renamed
+                } else {
+                    FileStatus::Added
+                };
+                let new = normalize_path(&String::from_utf8_lossy(new));
+                (status, new, Some(first))
             }
-            b'A' => {
-                let Some(p_b) = tokens.next() else { break };
-                out.push(ChangedFile {
-                    path: normalize_path(&String::from_utf8_lossy(p_b)),
-                    status: FileStatus::Added,
-                    old_path: None,
-                });
-            }
-            b'D' => {
-                let Some(p_b) = tokens.next() else { break };
-                out.push(ChangedFile {
-                    path: normalize_path(&String::from_utf8_lossy(p_b)),
-                    status: FileStatus::Deleted,
-                    old_path: None,
-                });
-            }
-            b'M' | b'T' => {
-                let Some(p_b) = tokens.next() else { break };
-                out.push(ChangedFile {
-                    path: normalize_path(&String::from_utf8_lossy(p_b)),
-                    status: FileStatus::Modified,
-                    old_path: None,
-                });
-            }
-            _ => {
-                // Skip unknown status token's path if present.
-                let _ = tokens.next();
-            }
-        }
+            Some(b'A') => (FileStatus::Added, first, None),
+            Some(b'D') => (FileStatus::Deleted, first, None),
+            Some(b'M' | b'T') => (FileStatus::Modified, first, None),
+            _ => continue,
+        };
+        out.push(ChangedFile {
+            path,
+            status,
+            old_path,
+            content_changed: old_id != new_id
+                && old_mode != SUBMODULE_MODE
+                && new_mode != SUBMODULE_MODE,
+        });
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
@@ -181,42 +195,63 @@ pub fn show_file_at_rev(root: &Path, rev: &str, path: &str) -> Result<Option<Str
     }
 }
 
-/// Parse post-image changed line ranges per file from `git diff -U0`.
+/// Parse post-image changed line ranges per file from `git diff -U0`. A file
+/// git shows no hunks for, or whose name it quotes, is not in the map: ask
+/// [`file_changed_lines`] for it.
 pub fn diff_changed_lines(root: &Path, base_sha: &str, head_sha: &str) -> Result<ChangedLineMap> {
-    let raw = run_git_bytes(
-        root,
-        &[
-            "diff",
-            "-U0",
-            "--no-color",
-            "--no-ext-diff",
-            base_sha,
-            head_sha,
-        ],
-        MAX_DIFF_STDOUT,
-    )?;
-    let text = String::from_utf8_lossy(&raw);
+    let mut args = DIFF.to_vec();
+    args.extend(HUNKS);
+    args.extend([base_sha, head_sha]);
+    let raw = run_git_bytes(root, &args, MAX_DIFF_STDOUT)?;
     let mut map: ChangedLineMap = BTreeMap::new();
     let mut current_file: Option<String> = None;
+    // An added line that reads `++ b/x` looks like a header, but is after a hunk's.
+    let mut in_hunks = false;
 
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("+++ b/") {
-            current_file = Some(normalize_path(rest));
-            continue;
-        }
-        if line.starts_with("+++ /dev/null") {
+    for line in raw.split(|&b| b == b'\n') {
+        if line.starts_with(b"diff --git ") {
             current_file = None;
-            continue;
-        }
-        if line.starts_with("@@ ") {
-            if let Some(ref file) = current_file {
-                if let Some((start, end)) = parse_hunk_new_range(line) {
-                    map.entry(file.clone()).or_default().push((start, end));
-                }
+            in_hunks = false;
+        } else if line.starts_with(b"@@ ") {
+            in_hunks = true;
+            if let (Some(file), Some(range)) = (
+                current_file.as_ref(),
+                parse_hunk_new_range(&String::from_utf8_lossy(line)),
+            ) {
+                map.entry(file.clone()).or_default().push(range);
             }
+        } else if let Some(name) = line.strip_prefix(b"+++ b/").filter(|_| !in_hunks) {
+            // Git ends a name that holds a space with a tab.
+            let name = name.strip_suffix(b"\t").unwrap_or(name);
+            current_file = Some(normalize_path(&String::from_utf8_lossy(name)));
         }
     }
     Ok(map)
+}
+
+/// The changed lines of one file, read as text even where git calls it binary
+/// (a `-diff` attribute, a NUL byte). `None` when they cannot be determined.
+pub fn file_changed_lines(
+    root: &Path,
+    base_sha: &str,
+    head_sha: &str,
+    file: &ChangedFile,
+) -> Option<Vec<(u32, u32)>> {
+    let old = file.old_path.as_deref().unwrap_or(&file.path);
+    let (old, new) = (
+        format!("{base_sha}:{old}"),
+        format!("{head_sha}:{}", file.path),
+    );
+    let mut args = DIFF.to_vec();
+    args.extend(HUNKS);
+    args.extend(["--text", &old, &new]);
+    let raw = run_git_bytes(root, &args, MAX_DIFF_STDOUT).ok()?;
+    let hunks: Option<Vec<_>> = raw
+        .split(|&b| b == b'\n')
+        .filter(|line| line.starts_with(b"@@ "))
+        .map(|line| parse_hunk_new_range(&String::from_utf8_lossy(line)))
+        .collect();
+    hunks.filter(|hunks| !hunks.is_empty())
 }
 
 fn parse_hunk_new_range(header: &str) -> Option<(u32, u32)> {
