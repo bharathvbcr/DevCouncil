@@ -95,12 +95,15 @@ pub fn resolve_commit_oid(root: &Path, rev: &str) -> Result<String> {
 
 /// What every diff here is read with, so that no git configuration decides which
 /// lines or files it names. `guarded_args` turns off external diff and textconv
-/// programs.
-const DIFF: [&str; 6] = [
+/// programs. The rename limit is git's own default: with a lower one a moved
+/// file reads as new, and every caller in it as updated.
+const DIFF: [&str; 8] = [
     "-c",
     "core.quotePath=false",
     "-c",
     "diff.relative=false",
+    "-c",
+    "diff.renameLimit=1000",
     "diff",
     "-M",
 ];

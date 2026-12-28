@@ -25,7 +25,8 @@ pub struct DiffUpdateContext {
     /// Qualified symbol names that were modified/added in each changed file.
     pub modified_symbols: BTreeSet<String>,
     /// Symbol line spans `(start_line, end_line)` in changed files (post-image).
-    pub post_symbol_spans: BTreeMap<String, (u32, u32)>,
+    /// One name can be declared more than once, as a property and its setter are.
+    pub post_symbol_spans: BTreeMap<String, Vec<(u32, u32)>>,
 }
 
 impl DiffUpdateContext {
@@ -40,13 +41,15 @@ impl DiffUpdateContext {
         }
         // 2. If we have both the caller's post-image span and diff hunks for its
         //    file, check whether any diff hunk overlaps the caller symbol's span.
-        if let (Some(&(sym_start, sym_end)), Some(hunks)) = (
+        if let (Some(spans), Some(hunks)) = (
             self.post_symbol_spans.get(caller_symbol),
             self.changed_lines.get(caller_file),
         ) {
-            return hunks
-                .iter()
-                .any(|&(h_start, h_end)| h_start <= sym_end && h_end >= sym_start);
+            return hunks.iter().any(|&(h_start, h_end)| {
+                spans
+                    .iter()
+                    .any(|&(sym_start, sym_end)| h_start <= sym_end && h_end >= sym_start)
+            });
         }
         // 3. Fallback when caller_file was modified in the diff and no finer
         //    span info exists for the caller symbol: treat as updated if the

@@ -460,7 +460,9 @@ fn check_range_source(
         for sym in &head_decls {
             diff_ctx
                 .post_symbol_spans
-                .insert(sym.qualified_name.clone(), (sym.start_line, sym.end_line));
+                .entry(sym.qualified_name.clone())
+                .or_default()
+                .push((sym.start_line, sym.end_line));
         }
 
         let symbols = diff_declarations(&base_decls, &head_decls);
@@ -683,7 +685,9 @@ pub fn check_buffers(
         for sym in &head_decls {
             diff_ctx
                 .post_symbol_spans
-                .insert(sym.qualified_name.clone(), (sym.start_line, sym.end_line));
+                .entry(sym.qualified_name.clone())
+                .or_default()
+                .push((sym.start_line, sym.end_line));
         }
         let symbols = diff_declarations(&base_decls, &head_decls);
         for delta in &symbols {

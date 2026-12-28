@@ -609,6 +609,69 @@ fn changed_lines_are_attributed_whatever_the_git_configuration() {
     }
 }
 
+/// Two files moved and edited, more than the configured rename limit, are still
+/// renames, and hunks the configuration would join do not cover what is between.
+#[test]
+fn a_rename_limit_or_joined_hunks_do_not_make_a_caller_updated() {
+    let pad = |what: &str| -> String { (0..20).map(|i| format!("// {what} {i}\n")).collect() };
+    let report = check_one_caller(
+        "src/new/mid2.rs",
+        |repo| {
+            run_git(repo, &["config", "diff.renameLimit", "1"]);
+            run_git(repo, &["config", "diff.interHunkContext", "99"]);
+            for name in ["mid", "other"] {
+                let body = if name == "mid" { CALLER } else { "" };
+                write_file(
+                    repo,
+                    &format!("src/{name}.rs"),
+                    &format!("{}{body}fn end() {{}}\n{}", pad(name), pad("end")),
+                );
+            }
+        },
+        |repo| {
+            for name in ["mid", "other"] {
+                let old = repo.join(format!("src/{name}.rs"));
+                let text = fs::read_to_string(&old).unwrap();
+                fs::remove_file(old).unwrap();
+                write_file(
+                    repo,
+                    &format!("src/new/{name}2.rs"),
+                    &format!("// first\n{text}// last\n"),
+                );
+            }
+        },
+    );
+    assert!(report.degraded.is_empty(), "{report:?}");
+    assert_eq!(report.updated_callers_count, 0, "{report:?}");
+    assert_eq!(report.blocking_count, 1, "{report:?}");
+}
+
+/// A name declared twice is updated when either declaration was edited.
+#[test]
+fn a_caller_declared_twice_is_updated_by_an_edit_to_either_declaration() {
+    let getter = "@property\ndef run_mid():\n    return compute(1)\n\n\n".to_string();
+    let setter = "@run_mid.setter\ndef run_mid(v):\n    other(v)\n";
+    let rest: String = (0..20).map(|i| format!("# {i}\n")).collect();
+    for before in ["src/mid.py", "src/before.py"] {
+        for (head, updated) in [(getter.clone(), 0), (getter.replace("(1)", "(1, 2)"), 1)] {
+            let report = check_one_caller(
+                "src/mid.py",
+                |repo| write_file(repo, before, &format!("{rest}{getter}{setter}")),
+                |repo| {
+                    fs::remove_file(repo.join(before)).unwrap();
+                    write_file(
+                        repo,
+                        "src/mid.py",
+                        &format!("# start\n{rest}{head}{setter}"),
+                    );
+                },
+            );
+            assert_eq!(report.updated_callers_count, updated, "{before} {report:?}");
+            assert_eq!(report.blocking_count, 1 - updated, "{before} {report:?}");
+        }
+    }
+}
+
 /// A file that was only moved, or only made executable, has no changed line,
 /// and neither it nor the other files of an ordinary range degrade the check.
 #[test]
