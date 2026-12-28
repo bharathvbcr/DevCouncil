@@ -203,7 +203,8 @@ registry `devcouncil mcp` builds and calls the named tool once, in this process:
 the same argument checks (an undeclared argument is refused), the same per-tool
 time budget (`DEVCOUNCIL_MCP_CALL_TIMEOUT_MS` overrides both), and stdout is
 byte-for-byte the text an MCP client receives — one renderer serves both. The
-write gate is built only for `devcouncil_policy_check_write`. `--args -` reads
+write gate is built only for `devcouncil_policy_check_write` and
+`devcouncil_policy_check_command`. `--args -` reads
 the object from stdin (at most 4 MiB, the server's frame cap). `tool list --json`
 is the server's `tools/list` result.
 

@@ -177,9 +177,21 @@ config layer a host reads from outside the repository and labels
 the repository rule. Every safety flag away from its safest value is still
 listed by `Weakened()` with the layer that set it.
 
-Not yet covered: the DevCouncil MCP host builds the flag registry once at
-startup, so a corrected `config.yaml` takes effect on the next start, and it
-does not yet print the `Weakened()` list at startup.
+The DevCouncil MCP host rebuilds the write gate whenever
+`.devcouncil/config.yaml` changes (`gatescfg.ConfigKey` via `reg.OpenGate` ->
+`openAnnouncedGate` in `backend/go_orchestrator/cmd/devcouncil/main.go`), so a
+corrected `config.yaml` recovers without a restart, a broken or weakening edit
+fails closed (`not_initialized`), and every build/reload prints `WeakenedFlags`
+to stderr.
+
+### Ed25519 PR-write approval tickets (`policy/approval_ticket.go`)
+
+Remote PR mutations (`create`, `review`, `ready`, `merge`, `close`, `reopen`)
+are gated by v1 Ed25519-signed, single-use `ApprovalTicket` records bound to a
+specific `repo`, `plan_digest` SHA-256, `head_oid`, and optional `method`,
+`delete_branch`, and `comment` fields (`DefaultMaxTicketTTL = 1h`,
+`DefaultClockSkew = 30s`). Ticket verification binds only the exact signed
+fields and rejects tampered, expired, or mismatched mutations.
 
 ## Filesystem operations
 
