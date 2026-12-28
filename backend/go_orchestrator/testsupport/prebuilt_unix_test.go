@@ -5,6 +5,7 @@ package testsupport
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -398,6 +399,72 @@ func TestGitMetadataEntriesAreNotSources(t *testing.T) {
 	t.Setenv("DEVCOUNCIL_TEST_NO_CARGO", "1")
 	if rec := probe(t, func(tb testing.TB) { Devmap(tb) }); !rec.returned {
 		t.Fatalf("a .git rerun trigger refused the binary: %q", rec.fatals)
+	}
+}
+
+// In a worktree of a bare repository the files build.rs watches have no .git
+// component, so each git operation made the binary look stale. The repository can
+// also hold the worktree, and the sources in it must stay checked.
+func TestGitFilesOfABareRepositoryAreNotSources(t *testing.T) {
+	workspace, _ := prebuiltSetup(t)
+	root, err := filepath.EvalSymlinks(filepath.Dir(workspace))
+	if err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.invalid",
+			"-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"}, args...)...)
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %q: %v\n%s", args, err, out)
+		}
+	}
+	bare := filepath.Join(root, "bare")
+	tree := filepath.Join(bare, "tree")
+	git("init", "-q", "seed")
+	git("-C", "seed", "commit", "-q", "--allow-empty", "-m", "one")
+	git("clone", "-q", "--bare", "seed", bare)
+	git("--git-dir="+bare, "worktree", "add", "-q", "-b", "side", tree)
+
+	workspace = filepath.Join(tree, "rust")
+	for _, rel := range []string{"Cargo.toml", "devmap-cli/Cargo.toml"} {
+		plantSource(t, workspace, rel, 3*time.Hour)
+	}
+	source := plantSource(t, workspace, "devmap-cli/src/main.rs", 3*time.Hour)
+	admin := filepath.Join(bare, "worktrees", "tree")
+	plantBinary(t, debugBin(workspace, "devmap"), time.Hour, source,
+		filepath.Join(admin, "HEAD"), filepath.Join(admin, "index"), filepath.Join(admin, "logs", "HEAD"),
+		filepath.Join(bare, "packed-refs"), filepath.Join(bare, "refs", "heads"))
+	t.Setenv("DEVCOUNCIL_TEST_NO_CARGO", "1")
+	t.Chdir(tree)
+
+	if rec := probe(t, func(tb testing.TB) { Devmap(tb) }); !rec.returned {
+		t.Fatalf("the files git keeps for this worktree refused the binary: %q", rec.fatals)
+	}
+
+	// Another binary, so that the verdict above is not reused.
+	chtimes(t, debugBin(workspace, "devmap"), time.Now().Add(-30*time.Minute))
+	chtimes(t, source, time.Now().Add(-time.Minute))
+	if msg := refused(t, "an edited source inside the bare repository", Devmap); !strings.Contains(msg, source) {
+		t.Errorf("the refusal does not name the source:\n%s", msg)
+	}
+}
+
+// A process that slept while another one cleaned up must not be handed the path
+// of a copy that has gone.
+func TestAPrebuiltCopyThatHasGoneIsPublishedAgain(t *testing.T) {
+	workspace, _ := prebuiltSetup(t)
+	source := plantSource(t, workspace, "dc-store/src/lib.rs", 2*time.Hour)
+	plantBinary(t, debugBin(workspace, "dcstore"), time.Hour, source)
+	t.Setenv("DEVCOUNCIL_TEST_NO_CARGO", "1")
+
+	path := DCStore(t)
+	if err := os.RemoveAll(filepath.Dir(path)); err != nil {
+		t.Fatal(err)
+	}
+	if again := DCStore(t); !exists(t, again) {
+		t.Fatalf("handed %s, which has been removed", again)
 	}
 }
 

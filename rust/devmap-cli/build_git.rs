@@ -109,6 +109,52 @@ pub fn build_id(hash: Option<&str>, dirty: Option<bool>) -> String {
     }
 }
 
+/// Ask git where it keeps `names` for `repo`. `None` when it did not say.
+fn git_paths(
+    program: &OsStr,
+    repo: &Path,
+    names: &[&str],
+    bound: Duration,
+) -> Option<Vec<PathBuf>> {
+    let mut args = vec!["rev-parse", "--path-format=absolute"];
+    for name in names {
+        args.extend(["--git-path", name]);
+    }
+    let answer = bounded_git(program, repo, &args, bound)?;
+    // A git older than 2.31 does not know `--path-format` and prints it back as
+    // a line. The paths after it are absolute in a linked worktree.
+    let paths: Vec<PathBuf> = answer
+        .lines()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .collect();
+    (paths.len() == names.len()).then_some(paths)
+}
+
+/// The files that change when the current commit moves, for a repository that
+/// keeps no `HEAD` log. `None` when they cannot be named: git did not answer, or
+/// the refs are not files (reftable).
+fn watched_tip(program: &OsStr, repo: &Path, head: &Path, bound: Duration) -> Option<Vec<PathBuf>> {
+    let Some(branch) = bounded_git(program, repo, &["symbolic-ref", "-q", "HEAD"], bound) else {
+        // A detached `HEAD` holds the commit itself, and is watched already.
+        let held = std::fs::read_to_string(head).ok()?;
+        let held = held.trim();
+        let detached = !held.is_empty() && held.bytes().all(|b| b.is_ascii_hexdigit());
+        return detached.then(Vec::new);
+    };
+    let paths = git_paths(program, repo, &[&branch, "packed-refs"], bound)?;
+    let [loose, packed] = paths.as_slice() else {
+        return None;
+    };
+    if loose.is_file() {
+        return Some(vec![loose.clone()]);
+    }
+    // The tip is packed. The next commit leaves that file alone and creates the
+    // loose one, which changes the closest directory that is there.
+    let parent = loose.ancestors().skip(1).find(|path| path.exists())?;
+    (packed.is_file() && parent.is_dir()).then(|| vec![packed.clone(), parent.to_path_buf()])
+}
+
 /// The git files whose change means the embedded build id must be read again.
 ///
 /// Git is asked where they are. In a linked worktree `.git` is a file, so
@@ -118,37 +164,35 @@ pub fn build_id(hash: Option<&str>, dirty: Option<bool>) -> String {
 ///
 /// `HEAD` alone names a branch and does not change when the branch moves. The
 /// index changes on most commits and the `HEAD` log on every one, including
-/// `commit --amend` and `reset --soft`. A repository may keep no log, so that
-/// one is watched only where it exists.
+/// `commit --amend` and `reset --soft`. A repository may keep no log. There the
+/// branch tip is watched, and if that cannot be found, the missing log is: a
+/// script that runs on every build is better than a stale id.
 ///
 /// When git cannot answer, the paths of an ordinary checkout are returned. They
 /// are right in one, and anywhere else they are missing, so the next build
 /// tries again rather than keeping an id nobody could read.
 pub fn watched_git_files(program: &OsStr, repo: &Path, bound: Duration) -> Vec<PathBuf> {
-    let args = [
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "HEAD",
-        "--git-path",
-        "index",
-        "--git-path",
-        "logs/HEAD",
-    ];
-    let answer = bounded_git(program, repo, &args, bound).unwrap_or_default();
-    let paths: Vec<PathBuf> = answer.lines().map(PathBuf::from).collect();
-    // A git too old for `--path-format` prints the option back as a line.
-    match paths.as_slice() {
-        [head, index, log] if paths.iter().all(|path| path.is_absolute()) => {
-            let mut watched = vec![head.clone(), index.clone()];
-            if log.is_file() {
-                watched.push(log.clone());
-            }
-            watched
-        }
-        _ => vec![repo.join(".git/HEAD"), repo.join(".git/index")],
+    let paths = git_paths(program, repo, &["HEAD", "index", "logs/HEAD"], bound);
+    let Some([head, index, log]) = paths.as_deref() else {
+        return vec![repo.join(".git/HEAD"), repo.join(".git/index")];
+    };
+    let mut watched = vec![head.clone(), index.clone()];
+    if log.is_file() {
+        watched.push(log.clone());
+    } else {
+        let tip = watched_tip(program, repo, head, bound);
+        watched.extend(tip.unwrap_or_else(|| vec![log.clone()]));
     }
+    watched
 }
+
+/// Files outside the Rust workspace, relative to the repository, that the crates
+/// linked into `devmap` embed with `include_str!`. A test finds any that is
+/// missing here.
+const EMBEDDED_FROM_OUTSIDE: [&str; 2] = [
+    "antigravity/sidecars/devmap/sidecar.json",
+    "protocols/devmap/tools.v1.json",
+];
 
 /// The sources whose edit can turn a clean build id into a dirty one.
 ///
@@ -165,6 +209,7 @@ pub fn watched_sources(workspace: &Path) -> std::io::Result<Vec<PathBuf>> {
         workspace.join("Cargo.lock"),
         workspace.join("vendor"),
     ];
+    candidates.extend(EMBEDDED_FROM_OUTSIDE.map(|path| workspace.join("..").join(path)));
     for entry in std::fs::read_dir(workspace)? {
         let member = entry?.path();
         if member.join("Cargo.toml").is_file() {

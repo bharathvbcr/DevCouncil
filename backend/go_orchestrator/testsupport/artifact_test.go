@@ -320,6 +320,24 @@ func TestReusingACopyCountsAsUsingIt(t *testing.T) {
 	}
 }
 
+// TestACopyIsKeptForAtLeastADay covers a laptop that sleeps during a run: the
+// wall clock moves on while the test's own deadline does not, and a copy that is
+// still being run was removed by the next process to publish.
+func TestACopyIsKeptForAtLeastADay(t *testing.T) {
+	target := t.TempDir()
+	path, err := publishArtifact(target, "dcstore", []byte("a build in use"))
+	if err != nil {
+		t.Fatalf("publishArtifact: %v", err)
+	}
+	age(t, path, 23*time.Hour)
+	if _, err := publishArtifact(target, "devmap", []byte("another build")); err != nil {
+		t.Fatalf("publishArtifact: %v", err)
+	}
+	if !exists(t, path) {
+		t.Fatalf("%s was used 23 hours ago and has been removed", path)
+	}
+}
+
 // There is deliberately no test here for publishArtifact's deferred
 // os.Remove of its staging file. One was written and then removed: on the
 // success path os.Rename moves that file to its final name, so nothing is left

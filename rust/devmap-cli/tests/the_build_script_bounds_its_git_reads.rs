@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-fn fake_git(tag: &str, body: &str) -> (PathBuf, PathBuf) {
+pub(crate) fn fake_git(tag: &str, body: &str) -> (PathBuf, PathBuf) {
     let dir = std::env::temp_dir().join(format!(
         "devmap-build-git-{tag}-{}-{}",
         std::process::id(),

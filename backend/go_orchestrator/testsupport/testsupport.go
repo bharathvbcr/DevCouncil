@@ -62,6 +62,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -436,7 +437,17 @@ func cargoBin(t testing.TB, crate, binary string) string {
 	// for want of time to wait on something it need not wait for.
 	select {
 	case <-b.done:
-		return b.outcome(t, binary)
+		if b.err != nil || reuseCopy(b.path) {
+			return b.outcome(t, binary)
+		}
+		// The copy has gone, so the build is as good as not made. The next
+		// caller to get here, this one included, makes it again.
+		buildsMu.Lock()
+		if builds[binary] == b {
+			delete(builds, binary)
+		}
+		buildsMu.Unlock()
+		return cargoBin(t, crate, binary)
 	default:
 	}
 
@@ -658,10 +669,15 @@ const testBinDir = "devcouncil-testbin"
 
 // copyRetention is how long a stable copy is kept after a test process last
 // asked for it. Every distinct build leaves one, 265 MB for a debug devmap, and
-// when nothing removed them one worktree collected 34 in a day. A process asks
-// once and may run the copy until it exits, so this has to outlast the longest
-// test run: the longest -timeout in use is an hour.
-const copyRetention = 3 * time.Hour
+// when nothing removed them one worktree collected 34 in a day. Most of those
+// were relinks of the same sources, which devmap-cli's build.rs no longer
+// causes, so a day of real builds is affordable.
+//
+// It has to outlast the time between two uses in one process, by the wall clock:
+// a laptop that sleeps in the middle of a run stops the test's own deadline and
+// not this. No length covers every sleep, so a process that asks again for a
+// copy that has gone gets a new one (see reuseCopy).
+const copyRetention = 24 * time.Hour
 
 // publishLockName guards a directory of stable copies, so that one process
 // cannot remove a copy between another finding it there and marking it used.
@@ -738,38 +754,82 @@ func publishArtifact(target, binary string, data []byte) (string, error) {
 
 // publishInto is publishArtifact under parent itself, with no testBinDir. It
 // also removes the copies there that nothing has asked for lately.
+//
+// A copy that is already there is handed out even where this user may not write:
+// the temp directory is shared on Linux, and a target directory may be mounted
+// read-only. Nothing is marked or removed then.
 func publishInto(parent, binary string, data []byte) (string, error) {
 	sum := sha256.Sum256(data)
 	dir := filepath.Join(parent, binary+"-"+hex.EncodeToString(sum[:])[:16])
 	path := filepath.Join(dir, ExecutableName(binary))
-	if err := os.MkdirAll(parent, 0o755); err != nil {
+	err := publishAt(parent, dir, path, binary, data)
+	if err != nil && !(mayNotWrite(err) && isWhole(path, data)) {
 		return "", err
+	}
+	return path, nil
+}
+
+// mayNotWrite reports whether err says this user cannot write there.
+func mayNotWrite(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)
+}
+
+// isWhole reports whether the copy at path has the size of data. Its name is
+// already the hash of its content.
+func isWhole(path string, data []byte) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Size() == int64(len(data))
+}
+
+// reuseCopy marks a copy this process was handed earlier as used now, and
+// reports whether it is still there. Another process can have removed it if this
+// one was asleep for longer than copyRetention.
+func reuseCopy(path string) bool {
+	dir := filepath.Dir(path)
+	// Under the lock, so the copy is not being removed as it is marked. Without
+	// it, and where the mark cannot be written, the copy is as good as it looks.
+	ctx, cancel := context.WithTimeout(context.Background(), publishGrace)
+	defer cancel()
+	if unlock, err := lockBuildOutputs(ctx, filepath.Join(filepath.Dir(dir), publishLockName)); err == nil {
+		defer unlock()
+	}
+	now := time.Now()
+	_ = os.Chtimes(dir, now, now)
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// publishAt puts data at path, which is in dir under parent, marks it as used
+// and cleans up parent.
+func publishAt(parent, dir, path, binary string, data []byte) error {
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), publishLockBound)
 	defer cancel()
 	unlock, err := lockBuildOutputs(ctx, filepath.Join(parent, publishLockName))
 	if err != nil {
-		return "", fmt.Errorf("locking the stable copies: %w", err)
+		return fmt.Errorf("locking the stable copies: %w", err)
 	}
 	defer unlock()
 
-	if info, err := os.Stat(path); err != nil || info.Size() != int64(len(data)) {
+	if !isWhole(path, data) {
 		if err := writeCopy(dir, path, binary, data); err != nil {
-			return "", err
+			return err
 		}
 	}
 	// The directory's time is when the copy was last asked for. The file's own
 	// time cannot say so: a copy that is already there is not written again.
 	now := time.Now()
 	if err := os.Chtimes(dir, now, now); err != nil {
-		return "", err
+		return err
 	}
 	if err := removeUnusedCopies(parent, now.Add(-copyRetention)); err != nil {
 		// The copy asked for is in place, so a leftover that would not go is
 		// worth saying and not worth failing the test over.
 		fmt.Fprintf(os.Stderr, "testsupport: removing unused stable copies: %v\n", err)
 	}
-	return path, nil
+	return nil
 }
 
 // writeCopy creates dir and, inside it, path by rename.
@@ -799,7 +859,7 @@ func writeCopy(dir, path, binary string, data []byte) error {
 		// Where a running executable cannot be replaced (Windows), losing the
 		// race to a concurrent publisher of the same bytes is a success: the
 		// name is the content's hash, so what is there is what was written.
-		if info, statErr := os.Stat(path); statErr == nil && info.Size() == int64(len(data)) {
+		if isWhole(path, data) {
 			return nil
 		}
 		return err

@@ -278,6 +278,50 @@ func TestAFinishedBuildIsHandedOutWithNoTimeLeft(t *testing.T) {
 	}
 }
 
+// TestAProcessThatWasAsleepGetsItsBinaryAgain: a process keeps the path of its
+// build for as long as it runs. After a long sleep another process finds the copy
+// old and removes it, and every later caller here was handed a path with nothing
+// behind it. A caller that finds the copy there must keep it from ageing.
+func TestAProcessThatWasAsleepGetsItsBinaryAgain(t *testing.T) {
+	workspace, _, _ := fakeWorkspace(t)
+	setAllowSkip(t, "", false)
+	if err := os.WriteFile(succeedFrom(workspace), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	get := func() string {
+		t.Helper()
+		rec, tb := withDeadline(testDeadlineMargin + 10*time.Second)
+		var got string
+		if !probeWithin(probeLimit, rec, func() { got = cargoBin(tb, "fake-crate", "fake-asleep") }) || !rec.returned {
+			t.Fatalf("cargoBin did not hand out the build: fatals %q skips %q", rec.fatals, rec.skips)
+		}
+		return got
+	}
+	publishAnother := func(content string) {
+		t.Helper()
+		if _, err := publishArtifact(filepath.Join(workspace, "target"), "other", []byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	path := get()
+	age(t, path, 1000*time.Hour)
+	get()
+	publishAnother("one")
+	if !exists(t, path) {
+		t.Fatalf("%s was handed out a moment ago and has been removed", path)
+	}
+
+	age(t, path, 1000*time.Hour)
+	publishAnother("two")
+	if exists(t, path) {
+		t.Fatalf("%s was not removed, so this test shows nothing", path)
+	}
+	if data, err := os.ReadFile(get()); err != nil || string(data) != "built" {
+		t.Fatalf("after its copy was removed the process was handed %q, %v", data, err)
+	}
+}
+
 // TestCargoBinReadsTheBuildFromCargoTargetDir: a lane exports CARGO_TARGET_DIR
 // (one target directory per lane), and cargo writes its output there. The
 // helper read <workspace>/target/debug regardless, so in a lane every test that
