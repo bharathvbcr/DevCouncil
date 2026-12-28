@@ -1000,6 +1000,7 @@ func runPRGatePost(args []string) int {
 		AnalysisResult:        analysisResult,
 		Superseded:            superseded,
 		Scrubber:              scrubber,
+		Warn:                  emitWorkflowWarning,
 	}); errors.Is(err, prgate.ErrPullRequestSuperseded) {
 		emitWorkflowNotice("DevCouncil PR Gate: result not posted; not a pass: " + err.Error())
 		return 0
@@ -1012,6 +1013,10 @@ func runPRGatePost(args []string) int {
 
 func emitWorkflowError(msg string) {
 	fmt.Fprintln(os.Stderr, gitrev.Annotate("error", msg))
+}
+
+func emitWorkflowWarning(msg string) {
+	fmt.Fprintln(os.Stderr, gitrev.Annotate("warning", msg))
 }
 
 func emitWorkflowNotice(msg string) {

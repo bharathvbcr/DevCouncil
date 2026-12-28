@@ -122,6 +122,7 @@ type Server struct {
 	reviewed      *DeliveryCache // checks that show a verified review, by reviewCheckKey
 	annotated     *DeliveryCache // results whose annotations were sent, by reviewResultKey
 	inlineReviews *inlineReviewMemory
+	lastReviewed  *lastReviewedMemory
 	reviews       *reviewWatch
 	stopWatchdog  chan struct{} // closed when Shutdown begins
 
@@ -202,6 +203,7 @@ func NewServer(cfg ServerConfig) *Server {
 		reviewed:       NewDeliveryCache(DefaultDeliveryTTL, DefaultDeliveryMaxEntries),
 		annotated:      NewDeliveryCache(DefaultDeliveryTTL, DefaultDeliveryMaxEntries),
 		inlineReviews:  newInlineReviewMemory(),
+		lastReviewed:   newLastReviewedMemory(),
 		reviews:        newReviewWatch(),
 		stopWatchdog:   make(chan struct{}),
 		reviewDeadline: cfg.ReviewDeadline,
@@ -857,7 +859,14 @@ func (s *Server) processJob(job prGateJob) {
 	// explicitly sets EnableInlineReviewComments (which requests pull_requests: write).
 	if s.cfg.EnableInlineReviewComments && job.eventType == "pull_request" && job.pullNumber > 0 && (len(reviewComments) > 0 || strings.TrimSpace(reviewSummary) != "") {
 		if reviewReq, ok := buildPullRequestReviewRequest(job.headSHA, reviewSummary, reviewComments); ok {
-			_, _ = s.cfg.GitHub.CreatePullRequestReview(ctx, installToken, job.owner, job.repoName, job.pullNumber, reviewReq)
+			var lister prgate.ReviewCommentLister
+			if list, ok := s.cfg.GitHub.(OwnReviewCommentLister); ok {
+				lister = &recordingCommentLister{list: list, token: installToken}
+			}
+			prepared, shouldPost, prepErr := prgate.PreparePullRequestReview(ctx, lister, job.owner, job.repoName, job.pullNumber, reviewReq, s.cfg.Scrubber)
+			if prepErr == nil && shouldPost && len(prepared.Comments) > 0 {
+				_, _ = s.cfg.GitHub.CreatePullRequestReview(ctx, installToken, job.owner, job.repoName, job.pullNumber, prepared)
+			}
 		}
 	}
 
@@ -896,6 +905,29 @@ func (s *Server) updateCachedDedup(job prGateJob, commitKey VerdictCommitKey, de
 // reviewDispatchKey identifies one paid review: this change, on this pull request.
 func reviewDispatchKey(installationID int64, owner, repo string, pullNumber int, baseSHA, headSHA string) string {
 	return fmt.Sprintf("%d:%s/%s#%d:%s..%s", installationID, strings.ToLower(owner), strings.ToLower(repo), pullNumber, baseSHA, headSHA)
+}
+
+// resolveLastReviewedSHA returns the last head of this pull request whose review
+// passed, or "" when none is known, which asks for a full review. A head reviewed
+// against another base branch does not count: files that only the new base brings
+// in were not part of that review. If the same branch only moved on, it does,
+// because what the head took over from it is in the new range. The `before`
+// commit of a `synchronize` webhook is no substitute: it was pushed, but its
+// review may have failed, been skipped or still be running, and what it changed
+// would then never be reviewed. review is the reviewDispatchKey of the review that
+// now starts.
+func (s *Server) resolveLastReviewedSHA(job prGateJob, review string) string {
+	if job.pullNumber > 0 {
+		key := prKey{
+			installationID: job.installation.ID,
+			repo:           strings.ToLower(job.owner + "/" + job.repoName),
+			number:         job.pullNumber,
+		}
+		if recorded := s.lastReviewed.begin(key, review); gitrev.IsSHA40(recorded.sha) && recorded.baseRef == job.baseRef && recorded.sha != job.headSHA && recorded.sha != job.baseSHA {
+			return recorded.sha
+		}
+	}
+	return ""
 }
 
 func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken string, job prGateJob, privateEnt *EntitlementResult) {
@@ -949,23 +981,42 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 		ToolVersion:    job.toolVersion,
 	}
 
-	var devMapSlices []ReviewDispatchDevMapSlice
+	lastReviewedSHA := s.resolveLastReviewedSHA(job, dispatchKey)
+
+	var (
+		devMapSlices []ReviewDispatchDevMapSlice
+		changedFiles []string
+	)
 	if sliceRunner, ok := s.cfg.Runner.(ReviewSliceRunner); ok {
 		budget := s.cfg.ReviewSliceBudget
 		if budget <= 0 {
 			budget = DefaultReviewSliceBudget
 		}
+		sliceSince := job.baseSHA
+		if lastReviewedSHA != "" {
+			sliceSince = lastReviewedSHA
+		}
 		sliceArtifact, err := sliceRunner.RunReviewSlice(ctx, runReq, devmap.SlicePROptions{
-			Since:           job.baseSHA,
+			Since:           sliceSince,
 			ExpectedHeadSHA: job.headSHA,
 			Budget:          budget,
 		})
+		if sliceSince != job.baseSHA && (err != nil || !sliceIsReadable(sliceArtifact)) {
+			// Force-push or unreachable last_reviewed_sha: fall back cleanly to full base..head slice.
+			lastReviewedSHA = ""
+			sliceArtifact, err = sliceRunner.RunReviewSlice(ctx, runReq, devmap.SlicePROptions{
+				Since:           job.baseSHA,
+				ExpectedHeadSHA: job.headSHA,
+				Budget:          budget,
+			})
+		}
 		if err != nil {
 			// Fail closed on slice build error: skip dispatch so zero LLM spend occurs.
 			skip("The change could not be mapped for the reviewers.", err)
 			return
 		}
 		devMapSlices = BuildReviewDispatchSlices(sliceArtifact)
+		changedFiles = sliceChangedFiles(sliceArtifact)
 	}
 
 	var (
@@ -1022,6 +1073,7 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 		PullNumber:             job.pullNumber,
 		BaseSHA:                job.baseSHA,
 		HeadSHA:                job.headSHA,
+		LastReviewedSHA:        lastReviewedSHA,
 		HeadRef:                job.headRef,
 		IsCrossRepository:      job.crossRepository,
 		Title:                  job.prTitle,
@@ -1037,13 +1089,16 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 
 	// Before sending, because the result can arrive before DispatchReview returns.
 	pending := &pendingReview{
-		installationID: job.installation.ID,
-		owner:          job.owner,
-		repo:           job.repoName,
-		headSHA:        job.headSHA,
-		checkRunID:     reviewCheckResp.ID,
-		dispatchKey:    dispatchKey,
-		due:            s.now().Add(s.reviewDeadline),
+		installationID:  job.installation.ID,
+		owner:           job.owner,
+		repo:            job.repoName,
+		headSHA:         job.headSHA,
+		checkRunID:      reviewCheckResp.ID,
+		dispatchKey:     dispatchKey,
+		lastReviewedSHA: lastReviewedSHA,
+		baseRef:         job.baseRef,
+		changedFiles:    changedFiles,
+		due:             s.now().Add(s.reviewDeadline),
 	}
 	s.reviews.add(pending)
 
@@ -1674,10 +1729,12 @@ func buildPullRequestReviewRequest(headSHA, summary string, comments []PRReviewC
 			continue
 		}
 		out = append(out, PullRequestReviewComment{
-			Path: c.Path,
-			Line: c.Line,
-			Side: "RIGHT",
-			Body: body,
+			Path:        c.Path,
+			Line:        c.Line,
+			Side:        "RIGHT",
+			Severity:    c.Severity,
+			Body:        body,
+			Fingerprint: prgate.FindingFingerprint(c.Path, c.Category, c.Quote),
 		})
 	}
 	if len(out) == 0 {

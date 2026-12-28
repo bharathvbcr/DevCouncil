@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -48,11 +49,23 @@ type ReviewCallbackPayload struct {
 	PullNumber            int             `json:"pull_number"`
 	BaseSHA               string          `json:"base_sha"`
 	HeadSHA               string          `json:"head_sha"`
+	IncrementalFromSHA    string          `json:"incremental_from_sha,omitempty"`
+	FilesReviewed         []string        `json:"files_reviewed,omitempty"`
+	FilesOmitted          []OmittedFile   `json:"files_omitted,omitempty"`
+	FilesSkipped          []string        `json:"files_skipped,omitempty"`
+	FindingsOverCap       int             `json:"findings_over_cap,omitempty"`
+	ReviewersAtCap        int             `json:"reviewers_at_cap,omitempty"`
 	ReviewRecord          dc.ReviewRecord `json:"review_record"`
 	Summary               string          `json:"summary,omitempty"`
 	VerdictRecommendation string          `json:"verdict_recommendation,omitempty"`
 	Redaction             string          `json:"redaction,omitempty"`
 	Error                 string          `json:"error,omitempty"`
+}
+
+// OmittedFile is a changed file that the reviewers did not see, or only in part.
+type OmittedFile struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
 }
 
 func (s *Server) handleReviewCallback(w http.ResponseWriter, r *http.Request) {
@@ -148,6 +161,11 @@ func (s *Server) handleReviewCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A worker that does not know last_reviewed_sha may still have read only the
+	// slices since that commit. And if this server does not know what was asked
+	// for, as after a restart, it cannot tell either.
+	scopeKnown := pending != nil && strings.TrimSpace(payload.IncrementalFromSHA) == pending.lastReviewedSHA
+
 	// Retries can outlast the server's usual write timeout. The error is for
 	// writers that have no deadline, as in tests. Twice the bound, because the
 	// watchdog may be writing to the same check first.
@@ -175,8 +193,8 @@ func (s *Server) handleReviewCallback(w http.ResponseWriter, r *http.Request) {
 
 	if completed {
 		placed, unplaced := placeableFindings(payload.ReviewRecord)
-		inline, inlined := s.postInlineReview(ctx, installToken, payload, placed)
-		checkReq = buildCompletedManviReviewCheckRun(s.newReviewCleaner(ctx), payload, placed, unplaced, inline, inlined)
+		inline, inlined := s.postInlineReview(ctx, installToken, payload, scopeKnown, placed)
+		checkReq = buildCompletedManviReviewCheckRun(s.newReviewCleaner(ctx), payload, reviewScopeLine(payload, pending), placed, unplaced, inline, inlined)
 	} else {
 		checkReq = buildFailedManviReviewCheckRun(s.newReviewCleaner(ctx), payload.HeadSHA, payload.Error)
 	}
@@ -210,6 +228,21 @@ func (s *Server) handleReviewCallback(w http.ResponseWriter, r *http.Request) {
 		if payload.CheckRunID > 0 {
 			s.reviewed.SeenOrRecord(reviewCheckKey(payload))
 		}
+		if payload.PullNumber > 0 {
+			key := prKey{
+				installationID: payload.InstallationID,
+				repo:           strings.ToLower(payload.Owner + "/" + payload.Repo),
+				number:         payload.PullNumber,
+			}
+			if !reviewIsClean(payload.ReviewRecord) {
+				// A review that starts from here would not see the open findings
+				// and pass, so the next one is a full review.
+				s.lastReviewed.forget(key)
+			} else if scopeKnown && reviewIsWhole(payload) && len(payload.FilesReviewed) > 0 && containsAll(payload.FilesReviewed, pending.changedFiles) {
+				// The next review starts from here, so only when nothing was left out.
+				s.lastReviewed.advance(key, pending.dispatchKey, reviewedHead{sha: payload.HeadSHA, baseRef: pending.baseRef})
+			}
+		}
 		// Also after a restart or a timeout, both of which forgot it.
 		s.dispatched.SeenOrRecord(dispatchKey)
 	} else {
@@ -231,6 +264,61 @@ func (s *Server) handleReviewCallback(w http.ResponseWriter, r *http.Request) {
 		"check_run_id": outID,
 		"conclusion":   checkReq.Conclusion,
 	})
+}
+
+// reviewIsWhole reports whether every reviewer finished, the worker reported no
+// error and nothing was left out. Otherwise findings may be missing, although the
+// record is signed.
+func reviewIsWhole(payload ReviewCallbackPayload) bool {
+	return strings.TrimSpace(payload.Error) == "" && prgate.ReviewersFinished(payload.ReviewRecord.Reviewers) &&
+		len(payload.FilesOmitted) == 0 && len(payload.FilesSkipped) == 0 &&
+		payload.FindingsOverCap == 0 && payload.ReviewersAtCap == 0
+}
+
+// reviewIsClean reports whether a review passed with no open blocker or major
+// finding.
+func reviewIsClean(rec dc.ReviewRecord) bool {
+	blockers, majors := openBlockersAndMajors(rec)
+	return rec.Verdict == dc.VerdictPassed && blockers == 0 && majors == 0
+}
+
+func openBlockersAndMajors(rec dc.ReviewRecord) (blockers, majors int) {
+	for _, f := range rec.Findings {
+		if f.Resolution != dc.ResolutionOpen {
+			continue
+		}
+		switch f.Severity {
+		case dc.SeverityBlocker:
+			blockers++
+		case dc.SeverityMajor:
+			majors++
+		}
+	}
+	return blockers, majors
+}
+
+func containsAll(have, want []string) bool {
+	return !slices.ContainsFunc(want, func(s string) bool { return !slices.Contains(have, s) })
+}
+
+// reviewScopeLine says in the check that a review was incremental and from which
+// commit, or that its result does not cover what was asked for. It is empty for a
+// full review.
+func reviewScopeLine(payload ReviewCallbackPayload, pending *pendingReview) string {
+	describe := func(from string) string {
+		if from == "" {
+			return "the whole pull request"
+		}
+		return "incremental, only the changes since `" + sanitizeCode(from) + "`"
+	}
+	reported := strings.TrimSpace(payload.IncrementalFromSHA)
+	if pending != nil && pending.lastReviewedSHA != reported {
+		return "- **Scope:** uncertain. Asked for: " + describe(pending.lastReviewedSHA) + ". Reported: " + describe(reported) + ".\n"
+	}
+	if reported == "" {
+		return ""
+	}
+	return "- **Scope:** " + describe(reported) + "\n"
 }
 
 func (s *Server) verifyCallbackTimestamp(tsHeader string) bool {
@@ -298,24 +386,13 @@ func buildFailedManviReviewCheckRun(clean *reviewCleaner, headSHA, errMsg string
 	}
 }
 
-// buildCompletedManviReviewCheckRun renders a verified review. placed and
-// unplaced come from placeableFindings. The placed findings become annotations
-// unless inlined says they are on the pull request as review comments.
-func buildCompletedManviReviewCheckRun(clean *reviewCleaner, payload ReviewCallbackPayload, placed []PRReviewComment, unplaced int, inline inlineReviewResult, inlined bool) CheckRunRequest {
+// buildCompletedManviReviewCheckRun renders a verified review. scope comes from
+// reviewScopeLine, placed and unplaced from placeableFindings. The placed findings
+// become annotations unless inlined says they are on the pull request as review
+// comments.
+func buildCompletedManviReviewCheckRun(clean *reviewCleaner, payload ReviewCallbackPayload, scope string, placed []PRReviewComment, unplaced int, inline inlineReviewResult, inlined bool) CheckRunRequest {
 	rec := payload.ReviewRecord
-	openBlockers := 0
-	openMajors := 0
-	for _, f := range rec.Findings {
-		if f.Resolution != dc.ResolutionOpen {
-			continue
-		}
-		switch f.Severity {
-		case dc.SeverityBlocker:
-			openBlockers++
-		case dc.SeverityMajor:
-			openMajors++
-		}
-	}
+	openBlockers, openMajors := openBlockersAndMajors(rec)
 
 	conclusion := "failure"
 	if rec.Verdict == dc.VerdictPassed && openBlockers == 0 && strings.TrimSpace(payload.Error) == "" {
@@ -335,6 +412,7 @@ func buildCompletedManviReviewCheckRun(clean *reviewCleaner, payload ReviewCallb
 	if recStr := sanitizeCode(payload.VerdictRecommendation); recStr != "" {
 		fmt.Fprintf(&b, "- **Recommendation:** `%s`\n", recStr)
 	}
+	b.WriteString(scope)
 	fmt.Fprintf(&b, "- **Reviewers:** %d\n", len(rec.Reviewers))
 	fmt.Fprintf(&b, "- **Findings:** %d total (%d open blocker, %d open major)\n", len(rec.Findings), openBlockers, openMajors)
 	fmt.Fprintf(&b, "- **Attestation key:** `%s` (verified)\n", sanitizeCode(rec.KeyID))
