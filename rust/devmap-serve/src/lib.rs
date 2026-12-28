@@ -8,6 +8,7 @@ mod blast_cancel_tests;
 pub mod cache_sync;
 pub mod daemon;
 pub mod diag;
+mod heap_size;
 pub mod mcp;
 mod mcp_answer;
 pub mod mcp_http;
