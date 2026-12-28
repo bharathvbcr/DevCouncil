@@ -223,11 +223,16 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 			// transcripts and the TUI.
 			fmt.Sprintf("<%d-byte command>", len(command)), taskID))
 	}
+	g.judged = map[judgedCommand]Decision{}
+	return g.addParsed(command, task, taskID, g.evaluateLine(command, task, taskID))
+}
+
+// evaluateLine judges a line by what the scanners of this package read in it.
+func (g CommandGate) evaluateLine(command string, task *dc.Task, taskID string) Decision {
 	// Each reading of the line (lineReadings) is judged in full, and the most
 	// important refusal among them is the answer, ranked exactly as evaluate
 	// ranks clauses.
 	readings, asPrograms, truncated := lineReadings(command, g.Time)
-	g.judged = map[judgedCommand]Decision{}
 	judge := func(decisions []Decision) []Decision {
 		for i, reading := range readings {
 			if i > 0 && g.Time.Up(slowValues) {
@@ -261,12 +266,19 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 				fmt.Sprint(maxBindingValues)+" values per name and "+fmt.Sprint(maxBindingVariants)+
 				" combinations), or it nests more brackets than the gate reads, so some of what it would run was not examined. Split it into smaller loops or name the files.",
 			command, taskID))
+		truncation.secondReading = true // it may be a comment that hid them
 		d, _ := mostImportant(judge([]Decision{truncation}))
 		return d
 	}
 	decisions := judge(nil)
 	if len(decisions) == 1 {
 		return decisions[0]
+	}
+	// What the line is refused for softly, by whichever reading, unless the first one
+	// is refused hard.
+	first := decisions[0]
+	if at := slices.IndexFunc(decisions, func(d Decision) bool { return d.Action == Deny }); at > 0 && decisions[at].Severity != Hard {
+		first = decisions[at]
 	}
 	d, refused := mostImportant(decisions)
 	if !refused {
@@ -277,11 +289,11 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 		// substitution goes first: no host softens that one (WithUnreadableOnly).
 		for _, other := range decisions {
 			if other.Action == Deny && IsUnreadableRule(other.Rule) && namesCmdProgram(other.Target) {
-				return other
+				return refusedTwice(first, other)
 			}
 		}
 	}
-	return d
+	return refusedTwice(first, d)
 }
 
 // maxCommandBytes bounds the command line the ladder will read.

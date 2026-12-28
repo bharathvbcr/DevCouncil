@@ -178,11 +178,10 @@ could soften loses the marker.
   repository meets the forbidden lists there is known from reading the code; its test
   (`TestCmdDrivePathIntoADriveRootMeetsItsTwinsRule`) runs only on Windows and has not
   run. That, and the line in the issue, need a Windows CI run.
-- **Some shell forms around a command still hide what it writes.** They are older than
-  this change and most hide the writes of `tee AGENTS.md` too: the body of a function or
-  a `for ((…))`, an arm of `case`, `$((…) )`, and a quote or bracket in a comment with a
-  command on the line after it. In yolo `cmd /C 'echo x > AGENTS.md'` is admitted in
-  each. The last two also hide a command from the rules of strict and dev.
+- **Some shell forms around a command still hide what it writes.** The ones this note
+  named first (the body of a function or a `for ((…))`, an arm of `case`, `$((…) )`, and a
+  quote or bracket in a comment) are closed since. What is open is listed in
+  [shell-parser-security-impact.md](shell-parser-security-impact.md).
 - **A directory is judged by its own name.** `grep -r x C:\d` is admitted in every
   posture, as it is for `/d`, whatever credential files lie beneath.
 - **Gaps older than this change stand.** Inside `cmd /C`: `xargs mytool` and
@@ -190,8 +189,7 @@ could soften loses the marker.
   name the directory and not the files that land in it, so that dev and yolo admit
   them and strict asks the task's scope of `src` alone; AutoRun; a program planted in a
   `PATH` directory; and what a batch script does with its arguments. Outside it: the
-  same copies and moves, and `cat .env>f`, where the shared shell-word reader takes the
-  redirection into the word.
+  same copies and moves.
 
 ## Who must act
 
