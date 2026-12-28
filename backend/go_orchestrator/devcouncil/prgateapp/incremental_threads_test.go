@@ -261,6 +261,7 @@ func TestSynchronizeWebhookPropagatesLastReviewedSHAAndSliceSince(t *testing.T) 
 		PullNumber:     42,
 		BaseSHA:        baseSHA,
 		HeadSHA:        head1,
+		FilesReviewed:  []string{"file01.go"},
 		ReviewRecord:   makeSignedReviewRecord(t, keyID, priv, dc.VerdictPassed, nil),
 		Redaction:      "dcredact",
 	}
@@ -312,16 +313,16 @@ func TestPostInlineReviewResolvesAddressedThreadsOnIncrementalAndCleanPush(t *te
 	fpFixed := prgate.FindingFingerprint("file02.go", "bug", "fixed bad")
 
 	threads := []prgate.ReviewThread{
-		{ID: "PRRT_active", Path: "file01.go", BotAuthored: true, RootBody: "Active\n\n" + prgate.FindingMarker(fpActive)},
-		{ID: "PRRT_fixed", Path: "file02.go", BotAuthored: true, RootBody: "Fixed\n\n" + prgate.FindingMarker(fpFixed)},
-		{ID: "PRRT_human", Path: "file02.go", BotAuthored: false, RootBody: "Human\n\n" + prgate.FindingMarker(fpFixed)},
+		{ID: "PRRT_active", Path: "file01.go", BotAuthored: true, IsOutdated: true, RootBody: "Active\n\n" + prgate.FindingMarker(fpActive)},
+		{ID: "PRRT_fixed", Path: "file02.go", BotAuthored: true, IsOutdated: true, RootBody: "Fixed\n\n" + prgate.FindingMarker(fpFixed)},
+		{ID: "PRRT_human", Path: "file02.go", BotAuthored: false, IsOutdated: true, RootBody: "Human\n\n" + prgate.FindingMarker(fpFixed)},
 	}
 	// 8 open bot threads on untouched files file03.go..file10.go must remain open on incremental review.
 	for i := 3; i <= 10; i++ {
 		p := fmt.Sprintf("file%02d.go", i)
 		fp := prgate.FindingFingerprint(p, "bug", fmt.Sprintf("untouched_%d", i))
 		threads = append(threads, prgate.ReviewThread{
-			ID: fmt.Sprintf("PRRT_untouched_%d", i), Path: p, BotAuthored: true,
+			ID: fmt.Sprintf("PRRT_untouched_%d", i), Path: p, BotAuthored: true, IsOutdated: true,
 			RootBody: "Untouched\n\n" + prgate.FindingMarker(fp),
 		})
 	}
@@ -351,12 +352,13 @@ func TestPostInlineReviewResolvesAddressedThreadsOnIncrementalAndCleanPush(t *te
 		HeadSHA:            headSHA,
 		IncrementalFromSHA: lastSHA,
 		FilesReviewed:      []string{"file01.go", "file02.go"},
+		ReviewRecord:       dc.ReviewRecord{Reviewers: []dc.ReviewerRun{{ID: "r1", Status: dc.ReviewerCompleted}}},
 	}
 	placed := []PRReviewComment{{
 		Path: "file01.go", Line: 12, Side: "RIGHT", Severity: "major",
 		Category: "bug", Quote: "still bad", Body: "Still bad",
 	}}
-	res, inlined := srv.postInlineReview(context.Background(), "tok", incPayload, placed)
+	res, inlined := srv.postInlineReview(context.Background(), "tok", incPayload, true, placed)
 	if !inlined || res.posted != 1 || res.resolved != 1 {
 		t.Fatalf("unexpected incremental postInlineReview result: res=%+v inlined=%v", res, inlined)
 	}
@@ -374,7 +376,7 @@ func TestPostInlineReviewResolvesAddressedThreadsOnIncrementalAndCleanPush(t *te
 	cleanPayload := incPayload
 	cleanPayload.JobID = "job-clean-2"
 	cleanPayload.FilesReviewed = []string{"file01.go"}
-	resClean, inlinedClean := srv.postInlineReview(context.Background(), "tok", cleanPayload, nil)
+	resClean, inlinedClean := srv.postInlineReview(context.Background(), "tok", cleanPayload, true, nil)
 	if inlinedClean {
 		t.Fatalf("expected inlined=false when zero findings placed")
 	}
@@ -555,7 +557,7 @@ func TestThreadsStayOpenWhenAFindingCannotBeMatched(t *testing.T) {
 				t.Errorf("reviewIsWhole = %v, want %v", got, tc.whole)
 			}
 			placed, _ := placeableFindings(payload.ReviewRecord)
-			srv.postInlineReview(context.Background(), "tok", payload, placed)
+			srv.postInlineReview(context.Background(), "tok", payload, true, placed)
 			if !slices.Equal(gh.resolvedIDs, tc.want) {
 				t.Errorf("resolved %v, want %v", gh.resolvedIDs, tc.want)
 			}

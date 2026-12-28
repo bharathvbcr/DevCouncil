@@ -73,6 +73,8 @@ type PostConfig struct {
 	// no artifacts. It can only lead to an `error` status.
 	Superseded bool
 	Scrubber   *redact.Scrubber
+	// Warn reports a problem that does not change the result. It may be nil.
+	Warn func(msg string)
 }
 
 // ManviReviewArtifact is the bounded subset of `manvi review --json`
@@ -99,6 +101,22 @@ type ManviReviewArtifact struct {
 	// and decoded leniently: they add a list, and must not cost the review.
 	UnanchoredFindings json.RawMessage `json:"unanchored_findings,omitempty"`
 	ReviewRecord       json.RawMessage `json:"review_record,omitempty"`
+
+	// What the review left out. Only whether there is anything counts.
+	FilesOmitted    json.RawMessage `json:"files_omitted,omitempty"`
+	FilesSkipped    json.RawMessage `json:"files_skipped,omitempty"`
+	FindingsOverCap json.RawMessage `json:"findings_over_cap,omitempty"`
+	ReviewersAtCap  json.RawMessage `json:"reviewers_at_cap,omitempty"`
+	Degraded        json.RawMessage `json:"degraded,omitempty"`
+}
+
+// leftOut reports whether a list or a count in the artifact has anything in it.
+func leftOut(raw json.RawMessage) bool {
+	switch strings.TrimSpace(string(raw)) {
+	case "", "null", "[]", "0":
+		return false
+	}
+	return true
 }
 
 // unplacedFindings returns the open findings that have no comment, worst first.
@@ -120,13 +138,17 @@ func (art ManviReviewArtifact) unplacedFindings() []dc.ReviewFinding {
 }
 
 // incomplete reports whether the review may leave out a finding that is still
-// open: a reviewer did not finish, or an unanchored finding cannot be read. An
-// artifact with no review record is taken at its word.
+// open: files or findings were left out, no reviewer ran or one did not finish, or
+// an unanchored finding cannot be read. An artifact with no review record does not
+// show that a reviewer ran.
 func (art ManviReviewArtifact) incomplete() bool {
 	var ids []string
 	var record struct {
 		Reviewers []dc.ReviewerRun   `json:"reviewers"`
 		Findings  []dc.ReviewFinding `json:"findings"`
+	}
+	if slices.ContainsFunc([]json.RawMessage{art.FilesOmitted, art.FilesSkipped, art.FindingsOverCap, art.ReviewersAtCap, art.Degraded}, leftOut) {
+		return true
 	}
 	if len(art.UnanchoredFindings) > 0 && json.Unmarshal(art.UnanchoredFindings, &ids) != nil {
 		return true
@@ -142,10 +164,15 @@ func (art ManviReviewArtifact) incomplete() bool {
 	return !ReviewersFinished(record.Reviewers)
 }
 
-// ReviewersFinished reports whether every reviewer completed. The findings of
-// one that failed or was cancelled are missing from the review.
+// ManviTriagePersona is the entry Manvi puts in its list of reviewers for the
+// triage model that can decide a change needs none. It is not a reviewer.
+const ManviTriagePersona = "lappi-pr-triage"
+
+// ReviewersFinished reports whether a reviewer ran and every one completed. The
+// findings of one that failed or was cancelled are missing from the review.
 func ReviewersFinished(runs []dc.ReviewerRun) bool {
-	return !slices.ContainsFunc(runs, func(run dc.ReviewerRun) bool { return run.Status != dc.ReviewerCompleted })
+	return slices.ContainsFunc(runs, func(run dc.ReviewerRun) bool { return run.Persona != ManviTriagePersona }) &&
+		!slices.ContainsFunc(runs, func(run dc.ReviewerRun) bool { return run.Status != dc.ReviewerCompleted })
 }
 
 // FindingPath is the file in a finding's "path:line", or "" if it names none. The
@@ -490,7 +517,11 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 		threadLister, canList := client.(ReviewThreadLister)
 		threadResolver, canResolve := client.(ReviewThreadResolver)
 		if canList && canResolve {
-			_, _ = ResolveAddressedThreads(ctx, threadLister, threadResolver, cfg.Owner, cfg.Repo, meta.PRNumber, activeReviewComments, reconcileScope)
+			// The review is posted, so an open thread is no reason to fail.
+			resolved, err := ResolveAddressedThreads(ctx, threadLister, threadResolver, cfg.Owner, cfg.Repo, meta.PRNumber, activeReviewComments, reconcileScope)
+			if err != nil && cfg.Warn != nil {
+				cfg.Warn(fmt.Sprintf("devcouncil pr-gate: some addressed review threads stay open (%d resolved): %v", resolved, err))
+			}
 		}
 	}
 

@@ -908,7 +908,10 @@ func reviewDispatchKey(installationID int64, owner, repo string, pullNumber int,
 }
 
 // resolveLastReviewedSHA returns the last head of this pull request whose review
-// completed, or "" when none is known, which asks for a full review. The `before`
+// passed, or "" when none is known, which asks for a full review. A head reviewed
+// against another base branch does not count: files that only the new base brings
+// in were not part of that review. If the same branch only moved on, it does,
+// because what the head took over from it is in the new range. The `before`
 // commit of a `synchronize` webhook is no substitute: it was pushed, but its
 // review may have failed, been skipped or still be running, and what it changed
 // would then never be reviewed.
@@ -919,8 +922,8 @@ func (s *Server) resolveLastReviewedSHA(job prGateJob) string {
 			repo:           strings.ToLower(job.owner + "/" + job.repoName),
 			number:         job.pullNumber,
 		}
-		if recorded := s.lastReviewed.get(key); gitrev.IsSHA40(recorded) && recorded != job.headSHA && recorded != job.baseSHA {
-			return recorded
+		if recorded := s.lastReviewed.get(key); gitrev.IsSHA40(recorded.sha) && recorded.baseRef == job.baseRef && recorded.sha != job.headSHA && recorded.sha != job.baseSHA {
+			return recorded.sha
 		}
 	}
 	return ""
@@ -979,7 +982,10 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 
 	lastReviewedSHA := s.resolveLastReviewedSHA(job)
 
-	var devMapSlices []ReviewDispatchDevMapSlice
+	var (
+		devMapSlices []ReviewDispatchDevMapSlice
+		changedFiles []string
+	)
 	if sliceRunner, ok := s.cfg.Runner.(ReviewSliceRunner); ok {
 		budget := s.cfg.ReviewSliceBudget
 		if budget <= 0 {
@@ -994,7 +1000,7 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 			ExpectedHeadSHA: job.headSHA,
 			Budget:          budget,
 		})
-		if err != nil && sliceSince != job.baseSHA {
+		if sliceSince != job.baseSHA && (err != nil || !sliceIsReadable(sliceArtifact)) {
 			// Force-push or unreachable last_reviewed_sha: fall back cleanly to full base..head slice.
 			lastReviewedSHA = ""
 			sliceArtifact, err = sliceRunner.RunReviewSlice(ctx, runReq, devmap.SlicePROptions{
@@ -1009,6 +1015,7 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 			return
 		}
 		devMapSlices = BuildReviewDispatchSlices(sliceArtifact)
+		changedFiles = sliceChangedFiles(sliceArtifact)
 	}
 
 	var (
@@ -1081,13 +1088,16 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 
 	// Before sending, because the result can arrive before DispatchReview returns.
 	pending := &pendingReview{
-		installationID: job.installation.ID,
-		owner:          job.owner,
-		repo:           job.repoName,
-		headSHA:        job.headSHA,
-		checkRunID:     reviewCheckResp.ID,
-		dispatchKey:    dispatchKey,
-		due:            s.now().Add(s.reviewDeadline),
+		installationID:  job.installation.ID,
+		owner:           job.owner,
+		repo:            job.repoName,
+		headSHA:         job.headSHA,
+		checkRunID:      reviewCheckResp.ID,
+		dispatchKey:     dispatchKey,
+		lastReviewedSHA: lastReviewedSHA,
+		baseRef:         job.baseRef,
+		changedFiles:    changedFiles,
+		due:             s.now().Add(s.reviewDeadline),
 	}
 	s.reviews.add(pending)
 

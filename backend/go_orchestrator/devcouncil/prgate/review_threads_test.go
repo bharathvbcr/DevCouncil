@@ -48,36 +48,42 @@ func TestPlanResolvedThreadsScopeAndOwnershipSafety(t *testing.T) {
 	threads := []ReviewThread{
 		{
 			ID:          "PRRT_fixed_in_scope",
+			IsOutdated:  true,
 			Path:        "file02.go",
 			BotAuthored: true,
 			RootBody:    "🟠 **Major**\n\nDivide by zero.\n\n" + FindingMarker(fpFixed),
 		},
 		{
 			ID:          "PRRT_active_in_scope",
+			IsOutdated:  true,
 			Path:        "file01.go",
 			BotAuthored: true,
 			RootBody:    "🔴 **Blocker**\n\nNil deref.\n\n" + FindingMarker(fpActive),
 		},
 		{
 			ID:          "PRRT_untouched_file",
+			IsOutdated:  true,
 			Path:        "file05.go",
 			BotAuthored: true,
 			RootBody:    "🔴 **Blocker**\n\nCommand injection.\n\n" + FindingMarker(fpUntouched),
 		},
 		{
 			ID:          "PRRT_human_with_marker",
+			IsOutdated:  true,
 			Path:        "file02.go",
 			BotAuthored: false,
 			RootBody:    "Human note quoting marker\n\n" + FindingMarker(fpFixed),
 		},
 		{
 			ID:          "PRRT_bot_without_marker",
+			IsOutdated:  true,
 			Path:        "file02.go",
 			BotAuthored: true,
 			RootBody:    "Bot note with no trailing marker",
 		},
 		{
 			ID:          "PRRT_already_resolved",
+			IsOutdated:  true,
 			IsResolved:  true,
 			Path:        "file02.go",
 			BotAuthored: true,
@@ -358,6 +364,7 @@ func TestValidateAndPostArtifactsResolvesAddressedThreads(t *testing.T) {
 			"reviewed_head_sha": %q,
 			"incremental_from_sha": %q,
 			"files_reviewed": ["file01.go", "file02.go"],
+			"review_record": {"reviewers": [{"id": "r1", "status": "completed"}]},
 			"summary": "Incremental review",
 			"comments": [{
 				"path": "file01.go", "line": 10, "side": "RIGHT",
@@ -371,10 +378,10 @@ func TestValidateAndPostArtifactsResolvesAddressedThreads(t *testing.T) {
 			headRepoID: 1001,
 			baseRepoID: 1001,
 			threads: []ReviewThread{
-				{ID: "PRRT_fixed", Path: "file02.go", BotAuthored: true, RootBody: "Fixed\n\n" + FindingMarker(fpFixed)},
-				{ID: "PRRT_active", Path: "file01.go", BotAuthored: true, RootBody: "Active\n\n" + FindingMarker(fpActive)},
-				{ID: "PRRT_untouched", Path: "file03.go", BotAuthored: true, RootBody: "Untouched\n\n" + FindingMarker(fpUntouched)},
-				{ID: "PRRT_human", Path: "file02.go", BotAuthored: false, RootBody: "Human\n\n" + FindingMarker(fpFixed)},
+				{ID: "PRRT_fixed", Path: "file02.go", BotAuthored: true, IsOutdated: true, RootBody: "Fixed\n\n" + FindingMarker(fpFixed)},
+				{ID: "PRRT_active", Path: "file01.go", BotAuthored: true, IsOutdated: true, RootBody: "Active\n\n" + FindingMarker(fpActive)},
+				{ID: "PRRT_untouched", Path: "file03.go", BotAuthored: true, IsOutdated: true, RootBody: "Untouched\n\n" + FindingMarker(fpUntouched)},
+				{ID: "PRRT_human", Path: "file02.go", BotAuthored: false, IsOutdated: true, RootBody: "Human\n\n" + FindingMarker(fpFixed)},
 			},
 		}
 
@@ -401,6 +408,7 @@ func TestValidateAndPostArtifactsResolvesAddressedThreads(t *testing.T) {
 	t.Run("clean_push_zero_findings_resolves_addressed_threads_without_empty_review", func(t *testing.T) {
 		reviewJSON := fmt.Sprintf(`{
 			"reviewed_head_sha": %q,
+			"review_record": {"reviewers": [{"id": "r1", "status": "completed"}]},
 			"summary": "",
 			"comments": []
 		}`, headSHA)
@@ -518,7 +526,7 @@ func TestThreadResolutionPrecisionRecallBenchmark5Runs(t *testing.T) {
 					authorType, authorLogin = "Bot", "github-actions"
 				}
 				nodes = append(nodes, map[string]any{
-					"id": th.ID, "isResolved": th.IsResolved, "path": th.Path,
+					"id": th.ID, "isResolved": th.IsResolved, "isOutdated": true, "path": th.Path,
 					"comments": map[string]any{
 						"nodes": []map[string]any{{
 							"body":   th.RootBody,
@@ -588,16 +596,17 @@ func TestPostKeepsThreadsOpenWhenAFindingCannotBeMatched(t *testing.T) {
 	record := func(status, location string) string {
 		return `"review_record":{"reviewers":[{"id":"r1","status":"` + status + `"}],"findings":[{"id":"f1","severity":"major","resolution":"open","summary":"Bad","location":"` + location + `"}]}`
 	}
+	const reviewer = `"review_record":{"reviewers":[{"id":"r1","status":"completed"}]},`
 	for name, tc := range map[string]struct {
 		extra string
 		want  []string
 	}{
-		"clean":                        {`"comments":[]`, []string{"one", "two"}},
-		"comment without a quote":      {`"comments":[{"path":"file01.go","line":3,"body":"Still bad"}]`, []string{"two"}},
+		"clean":                        {reviewer + `"comments":[]`, []string{"one", "two"}},
+		"comment without a quote":      {reviewer + `"comments":[{"path":"file01.go","line":3,"body":"Still bad"}]`, []string{"two"}},
 		"unplaced in the same file":    {`"unanchored_findings":["f1"],` + record("completed", "file01.go:3"), []string{"two"}},
 		"unplaced with no file":        {`"unanchored_findings":["f1"],` + record("completed", ""), nil},
-		"unplaced and not in a record": {`"unanchored_findings":["f1"]`, nil},
-		"unreadable unplaced list":     {`"unanchored_findings":{"f1":true}`, nil},
+		"unplaced and not in a record": {reviewer + `"unanchored_findings":["f1"]`, nil},
+		"unreadable unplaced list":     {reviewer + `"unanchored_findings":{"f1":true}`, nil},
 		"unreadable record":            {`"review_record":[1]`, nil},
 		"a reviewer failed":            {record("failed", "file01.go:3"), nil},
 	} {
@@ -614,5 +623,161 @@ func TestPostKeepsThreadsOpenWhenAFindingCannotBeMatched(t *testing.T) {
 				t.Errorf("resolved %v, want %v", client.resolvedIDs, tc.want)
 			}
 		})
+	}
+}
+
+func TestPlanResolvedThreadsNeedsEvidence(t *testing.T) {
+	thread := func(change func(*ReviewThread)) []ReviewThread {
+		th := ReviewThread{ID: "T", Path: "big.go", BotAuthored: true, IsOutdated: true, RootBody: "Old\n\n" + FindingMarker(FindingFingerprint("big.go", "bug", "q"))}
+		change(&th)
+		return []ReviewThread{th}
+	}
+	as := func(*ReviewThread) {}
+	current := func(th *ReviewThread) { th.IsOutdated = false }
+	full := ThreadReconciliationScope{FullPR: true}
+	inBig := []string{"big.go"}
+	for name, tc := range map[string]struct {
+		threads []ReviewThread
+		scope   ThreadReconciliationScope
+		want    bool
+	}{
+		"full, no list of files":            {thread(current), full, true},
+		"full, file in the list":            {thread(current), ThreadReconciliationScope{FullPR: true, ReviewedFiles: inBig}, true},
+		"full, file not in the list":        {thread(as), ThreadReconciliationScope{FullPR: true, ReviewedFiles: []string{"a.go"}}, false},
+		"full, empty list":                  {thread(as), ThreadReconciliationScope{FullPR: true, ReviewedFiles: []string{}}, false},
+		"incremental, lines changed":        {thread(as), ThreadReconciliationScope{ReviewedFiles: inBig}, true},
+		"incremental, lines did not change": {thread(current), ThreadReconciliationScope{ReviewedFiles: inBig}, false},
+		"somebody replied":                  {thread(func(th *ReviewThread) { th.HasReplies = true }), full, false},
+	} {
+		if got := len(PlanResolvedThreads(tc.threads, nil, tc.scope)) == 1; got != tc.want {
+			t.Errorf("%s: resolved = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestReviewWithAGapResolvesNothing(t *testing.T) {
+	const reviewer = `"review_record":{"reviewers":[{"id":"r1","persona":"security","status":"completed"}]}`
+	for name, tc := range map[string]struct {
+		extra string
+		want  bool // the review is incomplete
+	}{
+		"whole":                {reviewer, false},
+		"whole, all fields":    {reviewer + `,"files_omitted":[],"files_skipped":null,"findings_over_cap":0,"reviewers_at_cap":0,"degraded":[]`, false},
+		"files omitted":        {reviewer + `,"files_omitted":[{"path":"big.go","reason":"budget"}]`, true},
+		"files skipped":        {reviewer + `,"files_skipped":["big.go"]`, true},
+		"findings over cap":    {reviewer + `,"findings_over_cap":32`, true},
+		"reviewers at cap":     {reviewer + `,"reviewers_at_cap":1`, true},
+		"degraded":             {reviewer + `,"degraded":[{"code":"response_format_dropped"}]`, true},
+		"no record":            {`"summary":"ok"`, true},
+		"no reviewer":          {`"review_kind":"deterministic","review_record":{"reviewers":[]}`, true},
+		"only the triage step": {`"review_record":{"reviewers":[{"id":"t","persona":"lappi-pr-triage","status":"completed"}]}`, true},
+	} {
+		_, _, scope, err := parseManviReviewArtifactWithScope([]byte(`{`+tc.extra+`}`), strings.Repeat("b", 40))
+		if err != nil || scope.Incomplete != tc.want {
+			t.Errorf("%s: incomplete = %v, want %v (%v)", name, scope.Incomplete, tc.want, err)
+		}
+	}
+}
+
+// The token of the post job may not be allowed to resolve threads at all.
+func TestRefusedThreadResolutionIsReportedOnce(t *testing.T) {
+	const query = `{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[%s]}}}}}`
+	node := func(id string, total int) string {
+		return fmt.Sprintf(`{"id":%q,"path":"a.go","comments":{"totalCount":%d,"nodes":[{"id":"C-%[1]s","body":%[3]q,"author":{"__typename":"Bot","login":"github-actions"}}]}}`,
+			id, total, "Old\n\n"+FindingMarker(FindingFingerprint("a.go", "bug", id)))
+	}
+	head, base := strings.Repeat("1", 40), strings.Repeat("2", 40)
+	for name, refuse := range map[string]func(http.ResponseWriter){
+		"in the reply": func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte(`{"errors":[{"type":"FORBIDDEN","message":"Resource not accessible by integration"}]}`))
+		},
+		"by status": func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"Resource not accessible by integration"}`))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mutations := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ Query string }
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				if strings.HasPrefix(req.Query, "mutation") {
+					mutations++
+					refuse(w)
+					return
+				}
+				_, _ = fmt.Fprintf(w, query, node("replied", 2)+","+node("one", 1)+","+node("two", 1))
+			}))
+			defer srv.Close()
+			client := struct {
+				*fakePostClient
+				*threadGraphQL
+			}{&fakePostClient{livePR: &PullRequestInfo{HeadSHA: head, HeadRepoID: 500, BaseRepoID: 100}}, &threadGraphQL{&GitHubClient{APIBase: srv.URL, Token: "test-token"}}}
+			dir := t.TempDir()
+			writeValidArtifacts(t, dir, head, base, 99, 500, 100)
+			review := `{"review_record":{"reviewers":[{"id":"r1","status":"completed"}]}}`
+			if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), []byte(review), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var warnings []string
+			err := ValidateAndPostArtifacts(t.Context(), client, PostConfig{
+				ArtifactsDir: dir, Owner: "o", Repo: "r", BaseRepoID: 100, WorkflowRunHeadSHA: head, WorkflowRunHeadRepoID: 500,
+				AnalysisResult: "success", Warn: func(msg string) { warnings = append(warnings, msg) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mutations != 1 || len(warnings) != 1 || !strings.Contains(warnings[0], "thread one:") || !strings.Contains(warnings[0], "not accessible by integration") {
+				t.Errorf("%d mutations, warnings %q", mutations, warnings)
+			}
+		})
+	}
+}
+
+// threadGraphQL is only the thread calls of a client.
+type threadGraphQL struct{ c *GitHubClient }
+
+func (g *threadGraphQL) ListPullRequestReviewThreads(ctx context.Context, owner, repo string, n int) ([]ReviewThread, error) {
+	return g.c.ListPullRequestReviewThreads(ctx, owner, repo, n)
+}
+
+func (g *threadGraphQL) ResolveReviewThread(ctx context.Context, id string) error {
+	return g.c.ResolveReviewThread(ctx, id)
+}
+
+// threadedLister lists comments and the threads they are in.
+type threadedLister struct {
+	fakeLister
+	threads   []ReviewThread
+	threadErr error
+}
+
+func (l *threadedLister) ListPullRequestReviewThreads(context.Context, string, string, int) ([]ReviewThread, error) {
+	return l.threads, l.threadErr
+}
+
+func TestFindingInAResolvedThreadIsPostedAgain(t *testing.T) {
+	fp := FindingFingerprint("a.go", "bug", "q")
+	body := RenderInlineFinding(InlineFinding{Severity: "major", Body: "Bad"}) + "\n\n" + FindingMarker(fp)
+	comment := func(id string) ExistingReviewComment {
+		return ExistingReviewComment{NodeID: id, Path: "a.go", Line: 3, Body: body}
+	}
+	thread := func(id string, resolved bool) ReviewThread { return ReviewThread{RootNodeID: id, IsResolved: resolved} }
+	for name, tc := range map[string]struct {
+		lister *threadedLister
+		want   int
+	}{
+		"resolved":                 {&threadedLister{fakeLister: fakeLister{existing: []ExistingReviewComment{comment("A")}}, threads: []ReviewThread{thread("A", true)}}, 1},
+		"open":                     {&threadedLister{fakeLister: fakeLister{existing: []ExistingReviewComment{comment("A")}}, threads: []ReviewThread{thread("A", false)}}, 0},
+		"resolved and open again":  {&threadedLister{fakeLister: fakeLister{existing: []ExistingReviewComment{comment("A"), comment("B")}}, threads: []ReviewThread{thread("A", true), thread("B", false)}}, 0},
+		"threads cannot be listed": {&threadedLister{fakeLister: fakeLister{existing: []ExistingReviewComment{comment("A")}}, threadErr: fmt.Errorf("github 500")}, 0},
+	} {
+		got, _, err := PreparePullRequestReview(t.Context(), tc.lister, "o", "r", 1, PullRequestReviewRequest{
+			CommitID: strings.Repeat("1", 40),
+			Comments: []PullRequestReviewComment{{Path: "a.go", Line: 3, Severity: "major", Body: "Bad", Fingerprint: fp}},
+		}, nil)
+		if err != nil || len(got.Comments) != tc.want {
+			t.Errorf("%s: %d comments, want %d (%v)", name, len(got.Comments), tc.want, err)
+		}
 	}
 }

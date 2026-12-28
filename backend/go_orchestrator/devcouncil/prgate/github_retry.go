@@ -38,6 +38,22 @@ func (e *GitHubAPIError) Error() string {
 	return msg
 }
 
+// ErrPermissionRefused matches, with errors.Is, an error in which GitHub says that
+// the token may not do this. Trying again with the same token does not help.
+var ErrPermissionRefused = errors.New("permission refused")
+
+// Is makes a refusal of the token match ErrPermissionRefused.
+func (e *GitHubAPIError) Is(target error) bool {
+	return target == ErrPermissionRefused && (e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden)
+}
+
+// GraphQLPermissionRefused reports whether an entry of a GraphQL reply's errors
+// refuses the token. The reply itself is an HTTP 200.
+func GraphQLPermissionRefused(errType, message string) bool {
+	return errType == "FORBIDDEN" || errType == "INSUFFICIENT_SCOPES" ||
+		strings.Contains(strings.ToLower(message), "resource not accessible by")
+}
+
 // transportError is a request that got no complete reply: GitHub may or may not
 // have acted on it.
 type transportError struct{ err error }

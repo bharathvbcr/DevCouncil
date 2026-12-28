@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -556,6 +557,13 @@ func (e graphQLErrors) Error() string {
 		return "github graphql error"
 	}
 	return "github graphql error: " + strings.Join(msgs, "; ")
+}
+
+// Is makes a refusal of the token match prgate.ErrPermissionRefused.
+func (e graphQLErrors) Is(target error) bool {
+	return target == prgate.ErrPermissionRefused && slices.ContainsFunc(e, func(item graphQLError) bool {
+		return prgate.GraphQLPermissionRefused(item.Type, item.Message)
+	})
 }
 
 func isMergeQueueSchemaUnsupported(err error) bool {

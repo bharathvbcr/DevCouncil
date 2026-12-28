@@ -176,10 +176,11 @@ func ParseFindingMarkers(body string) []string {
 
 // ExistingReviewComment is an inline comment our bot has already posted.
 type ExistingReviewComment struct {
-	ID   int64
-	Path string
-	Line int // 0 when the line is no longer part of the diff
-	Body string
+	ID     int64
+	NodeID string // the same comment's ID in GraphQL
+	Path   string
+	Line   int // 0 when the line is no longer part of the diff
+	Body   string
 }
 
 // ReviewCommentLister lists the inline comments our own bot has posted on a pull
@@ -197,6 +198,10 @@ type ReviewThread struct {
 	BotAuthored bool
 	AuthorLogin string
 	RootBody    string
+	RootNodeID  string // the root comment's GraphQL ID
+	// HasReplies says that there is more than the root comment. The bot never
+	// replies, so somebody else takes part.
+	HasReplies bool
 }
 
 // ReviewThreadLister lists pull request review threads (typically via GraphQL).
@@ -214,11 +219,12 @@ type ReviewThreadResolver interface {
 type ThreadReconciliationScope struct {
 	// FullPR is true when the review evaluated the entire pull request diff.
 	FullPR bool
-	// ReviewedFiles lists repository-relative file paths evaluated during an
-	// incremental review. Ignored when FullPR is true.
+	// ReviewedFiles lists the repository-relative file paths that were read.
+	// Threads in other files stay open. Only a full review may leave it nil,
+	// which means that it does not say.
 	ReviewedFiles []string
 	// Incomplete is true when the review may have missed a finding that is still
-	// open. Nothing is resolved then.
+	// open, or when it is not known what it covered. Nothing is resolved then.
 	Incomplete bool
 	// KeepFiles lists files with an open finding that has no fingerprint, so it
 	// cannot be told apart from the threads there. Those threads stay open.
@@ -249,18 +255,16 @@ func BotLoginMatches(authorType, authorLogin, expectedBotLogin string) bool {
 
 // PlanResolvedThreads selects the GraphQL node IDs of unresolved, bot-authored
 // threads carrying a valid `<!-- devcouncil:finding v1 ... -->` marker whose
-// fingerprints are absent from activeFingerprints and whose file path is within
-// scope (either FullPR or listed in scope.ReviewedFiles). An incomplete review
-// resolves nothing, and no thread in scope.KeepFiles is resolved.
+// fingerprints are absent from activeFingerprints and whose file was reviewed. An
+// incomplete review resolves nothing. Threads in scope.KeepFiles and those that
+// somebody replied in stay open. An incremental review reads only the changed
+// parts of a file, so there the thread's own lines must have changed too.
 func PlanResolvedThreads(threads []ReviewThread, activeFingerprints map[string]bool, scope ThreadReconciliationScope) []string {
 	if scope.Incomplete {
 		return nil
 	}
 	var reviewedSet map[string]bool
-	if !scope.FullPR {
-		if len(scope.ReviewedFiles) == 0 {
-			return nil
-		}
+	if !scope.FullPR || scope.ReviewedFiles != nil {
 		reviewedSet = make(map[string]bool, len(scope.ReviewedFiles))
 		for _, p := range scope.ReviewedFiles {
 			if trimmed := strings.TrimSpace(p); trimmed != "" {
@@ -276,14 +280,17 @@ func PlanResolvedThreads(threads []ReviewThread, activeFingerprints map[string]b
 	var toResolve []string
 	for _, th := range threads {
 		id := strings.TrimSpace(th.ID)
-		if id == "" || seen[id] || th.IsResolved || !th.BotAuthored {
+		if id == "" || seen[id] || th.IsResolved || !th.BotAuthored || th.HasReplies {
 			continue
 		}
 		markers := ParseFindingMarkers(th.RootBody)
 		if len(markers) == 0 {
 			continue
 		}
-		if !scope.FullPR && !reviewedSet[strings.TrimSpace(th.Path)] {
+		if reviewedSet != nil && !reviewedSet[strings.TrimSpace(th.Path)] {
+			continue
+		}
+		if !scope.FullPR && !th.IsOutdated {
 			continue
 		}
 		if slices.Contains(scope.KeepFiles, strings.TrimSpace(th.Path)) {
@@ -310,6 +317,7 @@ func PlanResolvedThreads(threads []ReviewThread, activeFingerprints map[string]b
 // PlanResolvedThreads, and resolves each via resolver. activeComments are all
 // open findings, those without a line included. One without a fingerprint keeps
 // every thread in its file open, and one that also names no file keeps them all.
+// It stops at the first refusal of the token, which would refuse the rest as well.
 func ResolveAddressedThreads(
 	ctx context.Context,
 	lister ReviewThreadLister,
@@ -345,9 +353,13 @@ func ResolveAddressedThreads(
 	toResolve := PlanResolvedThreads(threads, active, scope)
 	resolved := 0
 	var errs []error
-	for _, id := range toResolve {
+	for i, id := range toResolve {
 		if err := resolver.ResolveReviewThread(ctx, id); err != nil {
 			errs = append(errs, fmt.Errorf("resolve thread %s: %w", id, err))
+			if errors.Is(err, ErrPermissionRefused) {
+				errs = append(errs, fmt.Errorf("%d more thread(s) not tried", len(toResolve)-i-1))
+				break
+			}
 			continue
 		}
 		resolved++
@@ -366,6 +378,18 @@ func postedSeverity(body string) string {
 		return m[1]
 	}
 	return ""
+}
+
+// WithoutResolved drops the comments whose thread is resolved. A finding that
+// comes back must be posted again: nobody sees it in a resolved thread.
+func WithoutResolved(existing []ExistingReviewComment, threads []ReviewThread) []ExistingReviewComment {
+	resolved := map[string]bool{}
+	for _, th := range threads {
+		if th.IsResolved && th.RootNodeID != "" {
+			resolved[th.RootNodeID] = true
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(existing), func(c ExistingReviewComment) bool { return resolved[c.NodeID] })
 }
 
 // SelectNewFindings drops the comments that are already on the pull request and
@@ -519,8 +543,10 @@ func BoundPullRequestReview(req PullRequestReviewRequest) (PullRequestReviewRequ
 // be able to see one that was wrongly taken for a repeat.
 //
 // Earlier comments are listed only if some comment has a fingerprint. If the
-// listing fails everything is posted: a repeat beats a lost finding. A nil
-// lister does no lookup. The only error is a failed scrub, after which nothing
+// listing fails everything is posted: a repeat beats a lost finding. Comments in
+// resolved threads do not count, if lister can also list threads. If that fails
+// they do count, and the finding is still listed in the body. A nil lister does no
+// lookup. The only error is a failed scrub, after which nothing
 // may be posted; false means there is nothing to post.
 func PreparePullRequestReview(ctx context.Context, lister ReviewCommentLister, owner, repo string, prNumber int, req PullRequestReviewRequest, scrubber *redact.Scrubber) (PullRequestReviewRequest, bool, error) {
 	var repeated []PullRequestReviewComment
@@ -528,6 +554,11 @@ func PreparePullRequestReview(ctx context.Context, lister ReviewCommentLister, o
 	if lister != nil && hasFingerprint {
 		listCtx, cancel := context.WithTimeout(ctx, reviewCommentListTimeout)
 		existing, err := lister.ListPullRequestReviewComments(listCtx, owner, repo, prNumber)
+		if threadLister, ok := lister.(ReviewThreadLister); ok && len(existing) > 0 {
+			if threads, err := threadLister.ListPullRequestReviewThreads(listCtx, owner, repo, prNumber); err == nil {
+				existing = WithoutResolved(existing, threads)
+			}
+		}
 		cancel()
 		if err == nil {
 			req.Comments, repeated = splitRepeatedFindings(existing, req.Comments)

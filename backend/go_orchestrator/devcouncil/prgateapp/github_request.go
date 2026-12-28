@@ -148,7 +148,9 @@ const listOwnReviewThreadsQuery = `query($owner: String!, $repo: String!, $numbe
           isOutdated
           path
           comments(first: 1) {
+            totalCount
             nodes {
+              id
               body
               author {
                 __typename
@@ -203,7 +205,9 @@ func (c *HTTPGitHubClient) ListOwnReviewThreads(ctx context.Context, token, owne
 							IsOutdated bool   `json:"isOutdated"`
 							Path       string `json:"path"`
 							Comments   *struct {
-								Nodes []*struct {
+								TotalCount int `json:"totalCount"`
+								Nodes      []*struct {
+									ID     string `json:"id"`
 									Body   string `json:"body"`
 									Author *struct {
 										TypeName string `json:"__typename"`
@@ -237,10 +241,13 @@ func (c *HTTPGitHubClient) ListOwnReviewThreads(ctx context.Context, token, owne
 				authorType  string
 				authorLogin string
 				rootBody    string
+				rootID      string
+				hasReplies  bool
 			)
 			if node.Comments != nil && len(node.Comments.Nodes) > 0 && node.Comments.Nodes[0] != nil {
 				root := node.Comments.Nodes[0]
-				rootBody = root.Body
+				rootBody, rootID = root.Body, root.ID
+				hasReplies = node.Comments.TotalCount > 1
 				if root.Author != nil {
 					authorType = root.Author.TypeName
 					authorLogin = root.Author.Login
@@ -254,6 +261,8 @@ func (c *HTTPGitHubClient) ListOwnReviewThreads(ctx context.Context, token, owne
 				BotAuthored: prgate.BotLoginMatches(authorType, authorLogin, botLogin),
 				AuthorLogin: authorLogin,
 				RootBody:    rootBody,
+				RootNodeID:  rootID,
+				HasReplies:  hasReplies,
 			})
 		}
 		if !rt.PageInfo.HasNextPage || strings.TrimSpace(rt.PageInfo.EndCursor) == "" {

@@ -34,6 +34,11 @@ type pendingReview struct {
 	checkRunID     int64
 	dispatchKey    string
 
+	// What the review was asked for, to compare its result with.
+	lastReviewedSHA string // it starts from here; empty for a full review
+	baseRef         string
+	changedFiles    []string // the changed files that are known, maybe not all
+
 	due      time.Time // guarded by reviewWatch.mu
 	attempts int       // guarded by reviewWatch.mu
 }

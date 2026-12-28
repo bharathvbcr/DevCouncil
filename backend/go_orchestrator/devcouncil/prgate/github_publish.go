@@ -638,15 +638,16 @@ func (c *GitHubClient) ListPullRequestReviewComments(ctx context.Context, owner,
 		}
 		var comments []struct {
 			apiIssueComment
-			Path string `json:"path"`
-			Line int    `json:"line"` // null, so 0, once the comment is outdated
+			NodeID string `json:"node_id"`
+			Path   string `json:"path"`
+			Line   int    `json:"line"` // null, so 0, once the comment is outdated
 		}
 		if err := json.Unmarshal(raw, &comments); err != nil {
 			return nil, fmt.Errorf("decode pull request review comments: %w", err)
 		}
 		for _, cm := range comments {
 			if cm.User.Type == "Bot" && cm.User.Login == botLogin {
-				out = append(out, ExistingReviewComment{ID: cm.ID, Path: cm.Path, Line: cm.Line, Body: cm.Body})
+				out = append(out, ExistingReviewComment{ID: cm.ID, NodeID: cm.NodeID, Path: cm.Path, Line: cm.Line, Body: cm.Body})
 			}
 		}
 		nextURL, err = parseNextLink(headers.Get("Link"), base)
@@ -671,7 +672,9 @@ const listReviewThreadsGraphQLQuery = `query($owner: String!, $repo: String!, $n
           isOutdated
           path
           comments(first: 1) {
+            totalCount
             nodes {
+              id
               body
               author {
                 __typename
@@ -695,6 +698,7 @@ const resolveReviewThreadGraphQLMutation = `mutation($threadId: ID!) {
 }`
 
 type graphQLErrorItem struct {
+	Type    string `json:"type"`
 	Message string `json:"message"`
 }
 
@@ -736,10 +740,15 @@ func (c *GitHubClient) doGraphQL(ctx context.Context, query string, variables ma
 	}
 	if len(envelope.Errors) > 0 {
 		msgs := make([]string, 0, len(envelope.Errors))
+		refused := false
 		for _, e := range envelope.Errors {
+			refused = refused || GraphQLPermissionRefused(e.Type, e.Message)
 			if m := strings.TrimSpace(e.Message); m != "" {
 				msgs = append(msgs, m)
 			}
+		}
+		if refused {
+			return fmt.Errorf("github graphql error: %w: %s", ErrPermissionRefused, strings.Join(msgs, "; "))
 		}
 		return fmt.Errorf("github graphql error: %s", strings.Join(msgs, "; "))
 	}
@@ -781,7 +790,9 @@ func (c *GitHubClient) ListPullRequestReviewThreads(ctx context.Context, owner, 
 							IsOutdated bool   `json:"isOutdated"`
 							Path       string `json:"path"`
 							Comments   *struct {
-								Nodes []*struct {
+								TotalCount int `json:"totalCount"`
+								Nodes      []*struct {
+									ID     string `json:"id"`
 									Body   string `json:"body"`
 									Author *struct {
 										TypeName string `json:"__typename"`
@@ -815,10 +826,13 @@ func (c *GitHubClient) ListPullRequestReviewThreads(ctx context.Context, owner, 
 				authorType  string
 				authorLogin string
 				rootBody    string
+				rootID      string
+				hasReplies  bool
 			)
 			if node.Comments != nil && len(node.Comments.Nodes) > 0 && node.Comments.Nodes[0] != nil {
 				root := node.Comments.Nodes[0]
-				rootBody = root.Body
+				rootBody, rootID = root.Body, root.ID
+				hasReplies = node.Comments.TotalCount > 1
 				if root.Author != nil {
 					authorType = root.Author.TypeName
 					authorLogin = root.Author.Login
@@ -832,6 +846,8 @@ func (c *GitHubClient) ListPullRequestReviewThreads(ctx context.Context, owner, 
 				BotAuthored: BotLoginMatches(authorType, authorLogin, botLogin),
 				AuthorLogin: authorLogin,
 				RootBody:    rootBody,
+				RootNodeID:  rootID,
+				HasReplies:  hasReplies,
 			})
 		}
 		if !rt.PageInfo.HasNextPage || strings.TrimSpace(rt.PageInfo.EndCursor) == "" {

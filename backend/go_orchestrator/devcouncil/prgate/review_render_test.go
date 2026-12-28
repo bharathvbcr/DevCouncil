@@ -504,7 +504,7 @@ func TestListPullRequestReviewComments(t *testing.T) {
 	marker := FindingMarker("0123456789abcdef")
 	comment := func(id int, userType, login string, line any) map[string]any {
 		return map[string]any{
-			"id": id, "path": "a.go", "line": line, "original_line": 5, "body": "x\n" + marker,
+			"id": id, "node_id": fmt.Sprint("PRRC_", id), "path": "a.go", "line": line, "original_line": 5, "body": "x\n" + marker,
 			"user": map[string]string{"type": userType, "login": login},
 		}
 	}
@@ -532,8 +532,8 @@ func TestListPullRequestReviewComments(t *testing.T) {
 	c := &GitHubClient{APIBase: srv.URL, Token: "t"}
 	got, err := c.ListPullRequestReviewComments(t.Context(), "o", "r", 4)
 	want := []ExistingReviewComment{
-		{ID: 3, Path: "a.go", Line: 5, Body: "x\n" + marker},
-		{ID: 4, Path: "a.go", Line: 0, Body: "x\n" + marker},
+		{ID: 3, NodeID: "PRRC_3", Path: "a.go", Line: 5, Body: "x\n" + marker},
+		{ID: 4, NodeID: "PRRC_4", Path: "a.go", Line: 0, Body: "x\n" + marker},
 	}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("err = %v\n got %+v\nwant %+v", err, got, want)
