@@ -406,11 +406,12 @@ impl ResolutionBudgetUsage {
     }
 }
 
-/// Limits and charges of the last full resolve, stored beside the per-file blobs.
+/// Limits and the whole tree's charges, stored beside the per-file blobs.
 ///
-/// A reuse pass does not charge the files it skipped. The next build adds this
-/// receipt's charges to the files it does resolve and, when the sum can exceed
-/// a limit, resolves every file instead.
+/// A reuse pass does not charge the files it skipped, so it records the charges
+/// of the pass before it plus its own: never less than a full resolve would. The
+/// next build adds the files it does resolve and, when the sum can exceed a
+/// limit, resolves every file instead.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReuseBudgetReceipt {

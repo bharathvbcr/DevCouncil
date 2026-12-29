@@ -1992,7 +1992,11 @@ fn run_build(
 
         let files_resolved = summary.files_resolved;
         let full_resolve = !reused_any;
-        let usage = summary.budget;
+        // Of the whole tree: this pass did not charge the files it reused.
+        let usage = match saved_usage {
+            Some(saved) if reused_any => saved.plus(summary.budget),
+            _ => summary.budget,
+        };
         let total_edges_streamed = summary.total_edges_streamed;
         let total_unresolved_streamed = summary.total_unresolved_streamed;
         let can_persist_delta =
@@ -2638,7 +2642,6 @@ fn run_build(
                 &prior_reuse_digests,
                 &streamed_reuse_meta.written_digests,
                 streamed_reuse_meta.reuse_blob_error.as_deref(),
-                full_resolve,
                 &limits,
                 usage,
             )?;

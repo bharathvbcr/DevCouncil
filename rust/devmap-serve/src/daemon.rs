@@ -2401,7 +2401,6 @@ impl Daemon {
             )?;
         }
         let produced = outcome.produced;
-        let full_resolve = !reused_any;
         // Of the whole tree: this pass did not charge the files it reused.
         let usage = match saved_usage {
             Some(saved) if reused_any => saved.plus(outcome.budget),
@@ -2630,7 +2629,6 @@ impl Daemon {
             generation_id,
             &extractions,
             &produced,
-            full_resolve,
             &limits,
             usage,
         ) {
@@ -3012,7 +3010,6 @@ impl Daemon {
         let retained_reused_files = std::collections::BTreeMap::new();
         let produced = outcome.produced;
         let files_resolved = produced.len();
-        let full_resolve = !reused_any;
         // Of the whole tree: this pass did not charge the files it reused.
         let usage = match saved_usage {
             Some(saved) if reused_any => saved.plus(outcome.budget),
@@ -3190,7 +3187,6 @@ impl Daemon {
                 generation_id,
                 &extractions,
                 &produced,
-                full_resolve,
                 &limits,
                 usage,
             );

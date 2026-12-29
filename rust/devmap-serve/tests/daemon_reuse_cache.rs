@@ -651,6 +651,54 @@ fn a_warm_entry_keeps_what_the_whole_tree_was_charged() {
     }
 }
 
+/// A process that starts cold has only the receipt beside the blobs to say what
+/// the tree was charged, so a build that reused files writes it as well.
+#[test]
+fn the_receipt_on_disk_counts_every_build_since_the_full_one() {
+    for through_build in [false, true] {
+        let fixture = Fixture::new("receipt");
+        for (path, text) in charging_files() {
+            fs::write(fixture.root.join(path), text).unwrap();
+        }
+        fixture
+            .daemon()
+            .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+            .unwrap();
+        let visits = || -> u64 {
+            let bytes = fs::read(reuse_dir(&fixture.root).join("budget.json")).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["usage"]["visits"]
+                .as_u64()
+                .unwrap()
+        };
+        let whole = visits();
+        assert!(whole >= 40, "fixture: {whole}");
+
+        for round in 1..4 {
+            let added = format!("added{round}.py");
+            fs::write(
+                fixture.root.join(&added),
+                format!("def run{round}():\n    leaf()\n"),
+            )
+            .unwrap();
+            // Another process each time, so nothing is carried in memory.
+            let daemon = fixture.daemon();
+            if through_build {
+                daemon
+                    .run_incremental_build(devmap_serve::DaemonBuildRequest { full: false })
+                    .unwrap();
+            } else {
+                fixture.enqueue(&added);
+                assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+            }
+            let now = visits();
+            assert!(
+                now >= whole + 40 * round,
+                "round {round}, through_build={through_build}: {now} after {whole}"
+            );
+        }
+    }
+}
+
 /// A warm daemon keeps its index only while a cold one would build the same. A
 /// Go file nobody indexes, appearing beside an edit, changes what a call in its
 /// package may bind to though no indexed file's symbols or imports change.
