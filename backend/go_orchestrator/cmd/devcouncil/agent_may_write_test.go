@@ -1,7 +1,6 @@
 package main
 
 import (
-	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -32,7 +31,13 @@ func TestAPathTheLadderCannotReadIsNotOutOfReach(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		return
 	}
-	if stored := `\\?\` + filepath.Join(os.TempDir(), "main", "devmap.sqlite"); !agentMayWrite(root, stored) {
+	// Temp files are open to an agent only when its repository is outside the temp directory.
+	temp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMP", temp)
+	if stored := `\\?\` + filepath.Join(temp, "main", "devmap.sqlite"); !agentMayWrite(root, stored) {
 		t.Errorf("%s is in the temp directory and counts as out of the agent's reach", stored)
 	}
 	if stored := `\\?\C:\Users\someone\main\.devmap\devmap.sqlite`; agentMayWrite(root, stored) {

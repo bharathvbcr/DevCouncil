@@ -210,6 +210,9 @@ func builtRepo(t *testing.T, stateDir string, files map[string]string) string {
 	writeIn(t, root, ".devcouncil/config.yaml", "harness:\n  posture: strict\n")
 	mustDo(t, os.MkdirAll(filepath.Join(root, stateDir), 0o755))
 	runAt(t, root, git, "init", "-q")
+	// Git for Windows checks a worktree out with other line ends, and its files are then
+	// not the ones the forged hashes are of.
+	runAt(t, root, git, "config", "core.autocrlf", "false")
 	runAt(t, root, git, "add", "-A")
 	commitIn(t, root, "init")
 	runAt(t, root, devmap, "build", "--manifest")
@@ -869,10 +872,12 @@ func TestAWorktreeSeededFromAStoreTheAgentCouldWriteOpensNothing(t *testing.T) {
 	t.Chdir(lane)
 	devMap(t, "build", "--manifest", "--seed-from", root)
 	// Temp files are open to an agent only when its repository is outside every temp
-	// directory. Moving TMPDIR puts the lane outside, unless it is in /tmp.
+	// directory. Moving TMPDIR, or TMP on Windows, puts the lane outside, unless it is
+	// in /tmp.
 	t.Setenv("TMPDIR", root)
+	t.Setenv("TMP", root)
 	if !agentMayWrite(lane, repomap.StorePath(root)) {
-		t.Skip("the test's worktree is in a temp directory that TMPDIR does not name")
+		t.Skip("the test's worktree is in a temp directory that neither TMPDIR nor TMP names")
 	}
 	for _, target := range []string{svcLogin, svcBilling} {
 		d, stderr := decideFor(t, lane, webPage, target)

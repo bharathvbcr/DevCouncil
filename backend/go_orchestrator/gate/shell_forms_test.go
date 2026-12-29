@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -260,10 +261,18 @@ func TestOrdinaryLinesWithCommentsAndArithmeticStayAllowed(t *testing.T) {
 			t.Errorf("%q = %+v, %v; want it allowed", line, d, err)
 		}
 	}
-	// Strict takes the `>` of a process substitution for a file.
+	// Strict takes the `>` of a process substitution for a file. So does dev, and refuses it
+	// on Windows, where no file can have that name.
 	g = newGate(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
 	for _, line := range []string{"go test ./... 2> >(grep -v warn >&2)", "{ ls; } > >(cat)"} {
-		if d, err := g.EvaluateCommand(line, task); err != nil || d.Blocked() {
+		d, err := g.EvaluateCommand(line, task)
+		if runtime.GOOS == "windows" {
+			if err != nil || !d.Blocked() || d.Severity != policy.Hard || d.Rule != policy.RuleOutsideRoot {
+				t.Errorf("dev: %q = %+v, %v; want hard %s", line, d, err, policy.RuleOutsideRoot)
+			}
+			continue
+		}
+		if err != nil || d.Blocked() {
 			t.Errorf("dev: %q = %+v, %v; want it allowed", line, d, err)
 		}
 	}

@@ -164,7 +164,8 @@ func TestCmdDrivePathsMeetTheRulesOfAnAbsolutePath(t *testing.T) {
 }
 
 // `> nul` is judged as it was before drive paths were read: a write of a file of
-// that name, which a task's scope refuses softly and nothing else does.
+// that name, which a task's scope refuses softly and nothing else does. Windows says
+// that the name is a device and no file in the repository, so there it is refused hard.
 func TestCmdRedirectionToNulIsJudgedAsAFileOfThatName(t *testing.T) {
 	for _, posture := range cmdDrivePostures {
 		g := newGate(t, map[string]string{flags.HarnessPosture: posture})
@@ -175,6 +176,13 @@ func TestCmdRedirectionToNulIsJudgedAsAFileOfThatName(t *testing.T) {
 			d, err := g.EvaluateCommand(command, task)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if runtime.GOOS == "windows" {
+				hard := posture != flags.PostureYolo
+				if d.Blocked() != hard || hard && (d.Severity != policy.Hard || d.Rule != policy.RuleOutsideRoot) {
+					t.Errorf("posture %s: %q = %+v; want hard %s, and in yolo no refusal", posture, command, d, policy.RuleOutsideRoot)
+				}
+				continue
 			}
 			if strict := posture == flags.PostureStrict; d.Blocked() != strict || strict && (d.Severity == policy.Hard || d.Rule != policy.RuleUnplannedScope) {
 				t.Errorf("posture %s: %q = %+v; want a soft %s in strict and no refusal elsewhere", posture, command, d, policy.RuleUnplannedScope)
@@ -256,7 +264,11 @@ func TestCmdDrivePathIntoADriveRootMeetsItsTwinsRule(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if d.Blocked() != twin.Blocked() || twin.Blocked() && (d.Rule != twin.Rule || d.Severity != twin.Severity) {
+				// The gate takes the `<` for part of the name, which Windows allows in none. By
+				// its drive path the file is first known for a prompt input.
+				named := d.Rule == twin.Rule || strings.Contains(form, "@<") && file == "AGENTS.md" &&
+					d.Rule == policy.RuleRestrictedPath && twin.Rule == policy.RuleOutsideRoot
+				if d.Blocked() != twin.Blocked() || twin.Blocked() && (!named || d.Severity != twin.Severity) {
 					t.Errorf("posture %s: %q = %+v; its relative twin = %+v", posture, command, d, twin)
 				}
 			}
@@ -338,6 +350,14 @@ func TestCmdInASubshellIsJudgedAsItIsAlone(t *testing.T) {
 			// Yolo runs without the protected-path rule, for `echo x > f` as for cmd.
 			if posture == flags.PostureYolo && strings.Contains(alone, ".claude/") {
 				if d, err := g.EvaluateCommand("echo x > .claude/settings.json", task); err != nil || d.Blocked() || want.Blocked() {
+					t.Fatalf("posture %s: %q = %+v and without cmd %+v, %v; want both allowed", posture, alone, want, d, err)
+				}
+				continue
+			}
+			// On a host with drives Q:\x\f is a path like any other outside the repository,
+			// which yolo does not refuse.
+			if posture == flags.PostureYolo && runtime.GOOS == "windows" && strings.Contains(alone, `Q:\`) {
+				if d, err := g.EvaluateCommand("echo x > Q:/x/f", task); err != nil || d.Blocked() || want.Blocked() {
 					t.Fatalf("posture %s: %q = %+v and without cmd %+v, %v; want both allowed", posture, alone, want, d, err)
 				}
 				continue

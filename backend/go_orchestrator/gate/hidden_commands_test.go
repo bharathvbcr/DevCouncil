@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -232,6 +233,10 @@ func TestAnEscapedRedirectionIsStillReadAsOne(t *testing.T) {
 		"tee \\>& AGENTS.md":           "path.restricted",
 		"git push origin \\>& --force": "command.force_push",
 	} {
+		// `\>` is a path from the root of the drive on Windows, and refused before the file.
+		if runtime.GOOS == "windows" && rule == policy.RuleRestrictedPath {
+			rule = policy.RuleOutsideRoot
+		}
 		for _, posture := range []string{flags.PostureStrict, flags.PostureDev} {
 			d, err := hiddenGate(t, posture).EvaluateCommand(line, nil)
 			if err != nil || !d.Blocked() || d.Severity != policy.Hard || d.Rule != rule {

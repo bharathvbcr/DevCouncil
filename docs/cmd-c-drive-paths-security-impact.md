@@ -114,7 +114,8 @@ not every spelling of it. A host is not given the marker it may soften a refusal
   superscript-digit ports, `conin$`, `conout$`, `clock$`. `nul` has two exceptions:
   the operand of `type`, above, and the whole file an output redirection names, in
   any case. `echo x > nul` is judged exactly as before this change, as a write of a
-  file named `nul`.
+  file named `nul`. On Windows that name is a device outside the repository, so strict
+  and dev refuse it hard there, as before.
 - `\` outside a drive path, or as its last character, which is where a
   metacharacter or a quote would follow it.
 - `~` (8.3 short names), `^`, `%`, `!`, quotes, globs, `,`, `=`, and runs of three
