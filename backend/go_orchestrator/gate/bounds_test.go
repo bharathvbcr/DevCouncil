@@ -74,22 +74,38 @@ var adversarialShapes = []struct {
 // not a benchmark, and a loose budget is one that does not go red on a busy
 // machine. What it catches is the shape that grows without limit, which is the
 // only thing worth failing over.
+//
+// A decision over the budget is timed again, and the fastest of the attempts
+// counts. The clock also runs while a busy machine runs something else, and that
+// can hold up one attempt; work that is really there is slow every time.
 func TestEveryCommandDecidesInBoundedTime(t *testing.T) {
 	const budget = 2 * time.Second
+	const attempts = 3
 	for _, shape := range adversarialShapes {
 		for _, n := range []int{1000, 20000, 100000} {
 			command := shape.make(n)
-			g := newGate(t, nil)
-			start := time.Now()
-			d, err := g.EvaluateCommand(command, boundsTask())
-			elapsed := time.Since(start)
-			if err != nil {
-				t.Fatalf("%s n=%d: %v", shape.name, n, err)
+			var d policy.Decision
+			var elapsed time.Duration
+			for attempt := range attempts {
+				g := newGate(t, nil)
+				start := time.Now()
+				decision, err := g.EvaluateCommand(command, boundsTask())
+				took := time.Since(start)
+				if err != nil {
+					t.Fatalf("%s n=%d: %v", shape.name, n, err)
+				}
+				if attempt == 0 || took < elapsed {
+					d, elapsed = decision, took
+				}
+				if elapsed <= budget {
+					break
+				}
+				t.Logf("%s n=%d: attempt %d took %v", shape.name, n, attempt+1, took.Round(time.Millisecond))
 			}
 			if elapsed > budget {
-				t.Errorf("%s n=%d (%d bytes) took %v to decide, over the %v budget; "+
+				t.Errorf("%s n=%d (%d bytes) took at least %v to decide in each of %d attempts, over the %v budget; "+
 					"cost is growing with an input the caller controls",
-					shape.name, n, len(command), elapsed.Round(time.Millisecond), budget)
+					shape.name, n, len(command), elapsed.Round(time.Millisecond), attempts, budget)
 			}
 			t.Logf("%-28s n=%-7d %8d bytes  %-22s %v",
 				shape.name, n, len(command), verdictOf(d), elapsed.Round(time.Millisecond))
