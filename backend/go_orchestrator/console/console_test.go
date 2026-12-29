@@ -24,6 +24,15 @@ func (w *stalledWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// releaseAndWait lets the worker drain its queue and end. Left running, its
+// allocations count in the next test's testing.AllocsPerRun, which sees the
+// whole process.
+func (w *stalledWriter) releaseAndWait(s *Session) {
+	close(w.release)
+	s.Finish(1)
+	<-s.done
+}
+
 type shortWriter struct{}
 
 func (shortWriter) Write(p []byte) (int, error) { return 0, nil }
@@ -32,7 +41,7 @@ func TestBlockedDiagnosticsAreBoundedAndReported(t *testing.T) {
 	var out bytes.Buffer
 	stalled := &stalledWriter{entered: make(chan struct{}), release: make(chan struct{})}
 	s := New(&out, stalled, Policy{JSON: true, Progress: "always", Activity: "Working"}, context.Background())
-	defer close(stalled.release)
+	defer stalled.releaseAndWait(s)
 	select {
 	case <-stalled.entered:
 	case <-time.After(time.Second):
@@ -72,7 +81,7 @@ func TestADroppedDiagnosticBuildsNoText(t *testing.T) {
 	var out bytes.Buffer
 	stalled := &stalledWriter{entered: make(chan struct{}), release: make(chan struct{})}
 	s := New(&out, stalled, Policy{JSON: true, Progress: "always", Activity: "Working"}, context.Background())
-	defer close(stalled.release)
+	defer stalled.releaseAndWait(s)
 	select {
 	case <-stalled.entered:
 	case <-time.After(time.Second):
