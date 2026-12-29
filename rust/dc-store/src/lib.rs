@@ -32,6 +32,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 pub mod commit_wire;
+#[cfg(test)]
+mod create_tables_tests;
 pub mod json;
 pub mod records;
 pub mod schema;
@@ -543,7 +545,7 @@ impl Store {
         // profile keeps its mode until someone runs a full VACUUM on it.
         conn.pragma_update(None, "auto_vacuum", 2)?;
         ensure_wal(&conn)?;
-        conn.execute_batch(schema::SCHEMA)?;
+        create_tables(&conn)?;
         // Applying the DDL is not evidence that it took: every statement in it
         // is `IF NOT EXISTS`, and for the exclusion index that match is on the
         // name alone. Reading back what the file actually holds is what turns
@@ -1702,6 +1704,24 @@ pub(crate) fn write_transaction<T>(
     let out = body(&tx)?;
     tx.commit()?;
     Ok(out)
+}
+
+/// Applies the schema. In an empty database it is one transaction: on its own,
+/// each statement that creates something is a commit and a flush to disk, and
+/// some thirty of them can outlast a caller's deadline on a slow disk. A
+/// database that holds tables gets the statements alone: they create nothing
+/// there, and an ordinary open must not wait for the write lock.
+fn create_tables(conn: &Connection) -> Result<()> {
+    let empty: bool =
+        conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM sqlite_master)", [], |r| {
+            r.get(0)
+        })?;
+    if empty {
+        // A second process creating the same store waits here, then finds
+        // every table present.
+        return write_transaction(conn, |conn| Ok(conn.execute_batch(schema::SCHEMA)?));
+    }
+    Ok(conn.execute_batch(schema::SCHEMA)?)
 }
 
 /// Puts the connection in WAL mode, tolerating another process converting the
