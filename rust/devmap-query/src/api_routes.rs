@@ -432,13 +432,16 @@ fn graph_files(graph: &Value) -> Vec<String> {
 const SOURCE_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
 const HANDLER_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
 
-fn scan_sites(
-    root: &Path,
-    graph: &Value,
-    budget: &ScanBudget,
-) -> (Vec<Site>, ScanReport, BTreeMap<String, String>) {
-    let files = graph_files(graph);
-    scan_sites_for_files(root, &files, budget, None)
+/// What a live scan found, and the files it did not search.
+struct SiteScan {
+    sites: Vec<Site>,
+    report: ScanReport,
+    sources: BTreeMap<String, String>,
+    /// Never opened, because the file or byte budget was spent.
+    skipped: BTreeSet<String>,
+    /// Opened and refused: over the size limit, or unreadable. A file that is
+    /// no longer there is not one of them, because it calls nothing.
+    refused: BTreeSet<String>,
 }
 
 fn scan_sites_for_files(
@@ -446,13 +449,15 @@ fn scan_sites_for_files(
     files: &[String],
     budget: &ScanBudget,
     retain_sources: Option<&BTreeSet<&str>>,
-) -> (Vec<Site>, ScanReport, BTreeMap<String, String>) {
+) -> SiteScan {
     let mut report = ScanReport {
         files_eligible: files.len(),
         ..Default::default()
     };
     let mut sites: Vec<Site> = Vec::new();
     let mut sources = BTreeMap::new();
+    let mut skipped = BTreeSet::new();
+    let mut refused = BTreeSet::new();
 
     for (position, rel) in files.iter().enumerate() {
         if budget.cancel.check().is_err() {
@@ -464,6 +469,7 @@ fn scan_sites_for_files(
             || report.source_bytes_read >= SOURCE_BYTES_LIMIT
         {
             report.files_skipped_budget += 1;
+            skipped.insert(rel.clone());
             continue;
         }
         report.files_attempted += 1;
@@ -478,13 +484,18 @@ fn scan_sites_for_files(
             Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
                 if remaining < file_limit {
                     report.files_skipped_budget += 1;
+                    skipped.insert(rel.clone());
                 } else {
                     report.files_over_size += 1;
+                    refused.insert(rel.clone());
                 }
                 continue;
             }
-            Err(_) => {
+            Err(error) => {
                 report.files_unreadable += 1;
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    refused.insert(rel.clone());
+                }
                 continue;
             }
         };
@@ -523,7 +534,52 @@ fn scan_sites_for_files(
             sources.insert(rel.clone(), text);
         }
     }
-    (sites, report, sources)
+    SiteScan {
+        sites,
+        report,
+        sources,
+        skipped,
+        refused,
+    }
+}
+
+/// Adds the call sites the index holds to `sites`, counted as a live scan
+/// counts them.
+fn add_indexed_sites(
+    rows: impl Iterator<Item = devmap_store::StoredRouteSite>,
+    max_sites: usize,
+    sites: &mut Vec<Site>,
+    report: &mut ScanReport,
+) {
+    for row in rows {
+        if row.unreadable_count > 0 && row.url.is_empty() {
+            report.sites_unreadable_shape += row.unreadable_count;
+            if report.unreadable_shape_examples.len() < UNREADABLE_EXAMPLES {
+                report
+                    .unreadable_shape_examples
+                    .push(format!("{}:{}", row.path, row.line));
+            }
+            continue;
+        }
+        report.sites_found += 1;
+        // A withheld URL matches no route, so any route may have this caller.
+        if devmap_extract::route_sites::site_url_is_withheld(&row.url) {
+            report.sites_unreadable_shape += 1;
+        }
+        if sites.len() >= max_sites.min(2_000) {
+            report.sites_dropped_budget += 1;
+            continue;
+        }
+        let accessed_keys: Vec<String> = serde_json::from_str(&row.keys_json).unwrap_or_default();
+        sites.push(Site {
+            path: row.path,
+            line: row.line,
+            url: row.url,
+            verb: row.verb,
+            response_var: row.response_var,
+            accessed_keys,
+        });
+    }
 }
 
 fn read_handler_sources(
@@ -875,14 +931,7 @@ fn handler_span(line_count: usize, handler: &Value) -> Option<(usize, usize)> {
 /// the same way: its keys are read from the source by pattern, which also
 /// matches inside a string.
 fn handler_return_keys(text: &str, handler: &Value) -> Option<Vec<String>> {
-    let path = handler["path"].as_str().unwrap_or("");
-    if devmap_extract::secret::is_secret_path(path) {
-        return None;
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    let (start, end) = handler_span(lines.len(), handler)?;
-    let chunk = lines[start..end].join("\n");
-
+    let chunk = handler_text(text, handler)?;
     let pat = patterns();
     let mut keys: BTreeSet<String> = BTreeSet::new();
     for caps in pat.ts_return.captures_iter(&chunk) {
@@ -893,10 +942,98 @@ fn handler_return_keys(text: &str, handler: &Value) -> Option<Vec<String>> {
     Some(keys.into_iter().collect())
 }
 
+/// The lines of `handler`, a node with its `path`, `line` and `end_line`, out of
+/// the source `text` of its file. `None` when its span is unknown, and for a
+/// handler in a secret file.
+pub fn handler_text(text: &str, handler: &Value) -> Option<String> {
+    let path = handler["path"].as_str().unwrap_or("");
+    if devmap_extract::secret::is_secret_path(path) {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let (start, end) = handler_span(lines.len(), handler)?;
+    Some(lines[start..end].join("\n"))
+}
+
 /// Routes, their handlers and the clients that call them.
 pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
+    let scan = scan_sites_for_files(root, &graph_files(graph), budget, None);
+    route_map_over_scan(graph, scan)
+}
+
+/// [`route_map`] for a check of a change, and the files whose client calls are
+/// in it from neither the disk nor the index.
+///
+/// The files in `live` are read first: the changed files, and on a lane the
+/// files it edited, which `indexed` does not hold as they are now. A budget that
+/// runs out therefore cuts other files, and for those the call sites that
+/// `indexed` holds are used. A file in `live` is never answered from there.
+pub fn route_map_for_change(
+    root: &Path,
+    graph: &Value,
+    budget: &ScanBudget,
+    live: &BTreeSet<String>,
+    indexed: &devmap_store::Store,
+) -> anyhow::Result<(Value, BTreeSet<String>)> {
+    let (mut files, rest): (Vec<String>, Vec<String>) = graph_files(graph)
+        .into_iter()
+        .partition(|file| live.contains(file));
+    files.extend(rest);
+    let mut scan = scan_sites_for_files(root, &files, budget, None);
+    if scan.skipped.iter().any(|file| !live.contains(file)) {
+        let stored = indexed.latest_route_sites_until(&mut || budget.cancel.check().is_err())?;
+        budget.cancel.check()?;
+        if let Some(stored) = stored {
+            let held: BTreeSet<String> = indexed.latest_indexed_file_paths()?.into_iter().collect();
+            let (from_index, skipped): (BTreeSet<String>, _) = std::mem::take(&mut scan.skipped)
+                .into_iter()
+                .partition(|file| held.contains(file) && !live.contains(file));
+            scan.skipped = skipped;
+            let rows = stored.rows.into_iter();
+            add_indexed_sites(
+                rows.filter(|row| from_index.contains(&row.path)),
+                budget.max_sites,
+                &mut scan.sites,
+                &mut scan.report,
+            );
+            scan.report.files_skipped_budget -= from_index.len();
+            let handlers = handler_files(graph);
+            let unread: BTreeSet<&str> = handlers
+                .intersection(&from_index)
+                .map(String::as_str)
+                .collect();
+            let sources = read_handler_sources(root, &unread, budget, &mut scan.report);
+            scan.sources.extend(sources);
+        }
+    }
+    // The order the files were read in decides what a budget cuts, not the
+    // order in which clients are listed.
+    scan.sites.sort_by(|a, b| a.path.cmp(&b.path));
+    let unsearched = scan.skipped.union(&scan.refused).cloned().collect();
+    Ok((route_map_over_scan(graph, scan), unsearched))
+}
+
+/// The files that hold a route's handler.
+fn handler_files(graph: &Value) -> BTreeSet<String> {
     let (by_id, by_name) = node_index(graph);
-    let (sites, mut report, sources) = scan_sites(root, graph, budget);
+    let (rows, _) = routes_from_graph(graph);
+    rows.iter()
+        .flat_map(|row| &row.handlers)
+        .filter_map(|handler| {
+            let node = resolve_handler(handler, &by_id, &by_name);
+            node["path"].as_str().map(str::to_string)
+        })
+        .collect()
+}
+
+fn route_map_over_scan(graph: &Value, scan: SiteScan) -> Value {
+    let SiteScan {
+        sites,
+        mut report,
+        sources,
+        ..
+    } = scan;
+    let (by_id, by_name) = node_index(graph);
     let mut handler_bytes_remaining = HANDLER_BYTES_LIMIT;
     let mut handler_cache = BTreeMap::new();
     let (rows, provenance) = routes_from_graph(graph);
@@ -1922,36 +2059,12 @@ fn route_map_with_analysis_from_store(
                 ..Default::default()
             };
             let mut sites = Vec::new();
-            for row in indexed.rows {
-                if row.unreadable_count > 0 && row.url.is_empty() {
-                    report.sites_unreadable_shape += row.unreadable_count;
-                    if report.unreadable_shape_examples.len() < UNREADABLE_EXAMPLES {
-                        report
-                            .unreadable_shape_examples
-                            .push(format!("{}:{}", row.path, row.line));
-                    }
-                    continue;
-                }
-                report.sites_found += 1;
-                // A withheld URL matches no route, so any route may have this caller.
-                if devmap_extract::route_sites::site_url_is_withheld(&row.url) {
-                    report.sites_unreadable_shape += 1;
-                }
-                if sites.len() >= budget.max_sites.min(2_000) {
-                    report.sites_dropped_budget += 1;
-                    continue;
-                }
-                let accessed_keys: Vec<String> =
-                    serde_json::from_str(&row.keys_json).unwrap_or_default();
-                sites.push(Site {
-                    path: row.path,
-                    line: row.line,
-                    url: row.url,
-                    verb: row.verb,
-                    response_var: row.response_var,
-                    accessed_keys,
-                });
-            }
+            add_indexed_sites(
+                indexed.rows.into_iter(),
+                budget.max_sites,
+                &mut sites,
+                &mut report,
+            );
             let sources = read_handler_sources(root, &handler_paths, budget, &mut report);
             (sites, report, sources)
         }
@@ -1961,7 +2074,8 @@ fn route_map_with_analysis_from_store(
         }
         None => {
             let indexed_files = store.latest_indexed_file_paths()?;
-            scan_sites_for_files(root, &indexed_files, budget, Some(&handler_paths))
+            let scan = scan_sites_for_files(root, &indexed_files, budget, Some(&handler_paths));
+            (scan.sites, scan.report, scan.sources)
         }
     };
 

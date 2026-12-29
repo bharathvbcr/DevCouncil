@@ -22,7 +22,10 @@ use crate::model::{
     BreakingSeverity, BreakingVerdict, CacheStats, CachedSymbolDecl, DegradedReason,
     FileBreakingDelta, RouteContractFinding, SymbolDelta, SymbolDeltaKind, SCHEMA_VERSION,
 };
-use crate::routes::{evaluate_route_contracts, evaluate_route_contracts_stacked};
+use crate::routes::{
+    evaluate_route_contracts, evaluate_route_contracts_stacked, ChangedFiles, FileBefore,
+    RouteCheck,
+};
 
 #[derive(Clone, Copy)]
 enum BreakingCheckSource<'a> {
@@ -74,13 +77,13 @@ impl<'a> BreakingCheckSource<'a> {
     fn evaluate_routes(
         self,
         repo_root: &Path,
-        changed_files: &BTreeSet<String>,
+        changed: ChangedFiles<'_>,
         cancel: &Cancel,
-    ) -> anyhow::Result<Option<Vec<RouteContractFinding>>> {
+    ) -> anyhow::Result<Option<RouteCheck>> {
         match self {
-            Self::Plain(store) => evaluate_route_contracts(repo_root, store, changed_files, cancel),
+            Self::Plain(store) => evaluate_route_contracts(repo_root, store, changed, cancel),
             Self::Stacked(stacked) => {
-                evaluate_route_contracts_stacked(repo_root, stacked, changed_files, cancel)
+                evaluate_route_contracts_stacked(repo_root, stacked, changed, cancel)
             }
         }
     }
@@ -530,11 +533,36 @@ fn check_range_source(
     let mut scanned = None;
     let route_contracts = if opts.include_routes && generation_id.is_some() {
         // Taken before the scan, so that an edit made during it is not missed.
-        let before = on_disk();
-        match source.evaluate_routes(repo_root, &diff_ctx.changed_files, cancel) {
-            Ok(Some(rc)) => {
-                scanned = before;
-                rc
+        let on_disk_before = on_disk();
+        let before = |path: &str| {
+            let Some(cf) = changed_files.iter().find(|cf| cf.path == path) else {
+                return Ok(None);
+            };
+            if cf.status == FileStatus::Added {
+                return Ok(None);
+            }
+            let path = cf.old_path.as_deref().unwrap_or(&cf.path);
+            let Some(source) = show_file_at_rev(repo_root, &base_sha, path)? else {
+                return Ok(None);
+            };
+            let (decls, _) =
+                extract_file_decls_with_cache(store, cache_store, path, &source, opts.use_cache);
+            Ok(Some(FileBefore {
+                path: path.to_string(),
+                source,
+                decls,
+            }))
+        };
+        let changed = ChangedFiles {
+            paths: &diff_ctx.changed_files,
+            before: &before,
+        };
+        match source.evaluate_routes(repo_root, changed, cancel) {
+            Ok(Some(check)) => {
+                scanned = on_disk_before;
+                // What was found stands; "nothing found" would not.
+                degraded.extend(check.degraded);
+                check.findings
             }
             Ok(None) => Vec::new(),
             Err(err) => {

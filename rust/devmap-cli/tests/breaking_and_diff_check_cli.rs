@@ -657,6 +657,112 @@ fn breaking_check_reads_the_clients_of_a_route_and_never_a_stale_verdict() {
     assert_eq!(route["missing_in_handler"], serde_json::json!(["age"]));
 }
 
+fn flask_app(body: &str) -> String {
+    format!(
+        "from flask import Flask\napp = Flask(__name__)\n\
+         @app.route('/api/me')\ndef me():\n    return {body}\n"
+    )
+}
+
+/// Reads one key of `/api/me`, and calls a URL that is not written out, as most
+/// projects do somewhere.
+fn web_client(key: &str) -> String {
+    format!(
+        "async function load(url) {{\n  const res = await fetch('/api/me');\n  \
+         const data = await res.json();\n  await fetch(url);\n  return data.{key};\n}}\n"
+    )
+}
+
+/// A handler that stops returning a key breaks the clients that read it, and in
+/// the change that does it only the handler is edited.
+#[test]
+fn a_change_of_only_the_handler_is_checked_against_its_clients() {
+    let repo = ScratchRepo::new("handler-only");
+    let verdict = |base: &str| {
+        let report = json_report(&repo, &["breaking-check", "--base", base]);
+        let codes = report["degraded"].as_array().unwrap().iter();
+        let codes: Vec<String> = codes.map(|d| d["code"].as_str().unwrap().into()).collect();
+        (report["verdict"].as_str().unwrap().to_string(), codes)
+    };
+    let pass = ("pass".to_string(), vec![]);
+    let unproven = ("degraded".to_string(), vec!["route_shape_unproven".into()]);
+    write(
+        &repo,
+        "app.py",
+        &flask_app("{'name': 1, 'age': 2, 'note': 3}"),
+    );
+    write(&repo, "web.ts", &web_client("age"));
+    write(&repo, "other.ts", "export const n = 1;\n");
+    repo.commit("base");
+    write(&repo, "app.py", &flask_app("{'name': 1, 'age': 2}"));
+    repo.commit("no client reads the note");
+    repo.build();
+    assert_eq!(verdict("HEAD~1"), pass);
+
+    write(&repo, "app.py", &flask_app("{'name': 1}"));
+    repo.commit("a client reads the age");
+    // The index still holds the handler as it was, and then as it is.
+    assert_eq!(verdict("HEAD~1").0, "degraded");
+    repo.build();
+    assert_eq!(verdict("HEAD~1"), unproven);
+    assert_eq!(verdict("HEAD~1"), unproven);
+
+    write(
+        &repo,
+        "app.py",
+        &format!("# a note\n{}", flask_app("{'name': 1}")),
+    );
+    repo.commit("an edit that takes nothing away");
+    repo.build();
+    assert_eq!(verdict("HEAD~1"), pass);
+
+    write(&repo, "app.py", &flask_app("{'name': 1, 'years': 2}"));
+    write(&repo, "web.ts", &web_client("years"));
+    repo.commit("the key and its client are renamed together");
+    repo.build();
+    assert_eq!(verdict("HEAD~2"), pass);
+
+    // An indexed file that is now too large to search may hold a client. That
+    // matters to a handler that lost something, and to no other change.
+    let large = format!("//{}\n", " ".repeat(1 << 20));
+    write(&repo, "app.py", &flask_app("{'name': 1}"));
+    write(&repo, "web.ts", &web_client("name"));
+    repo.commit("the handler loses a key that no client reads");
+    repo.build();
+    assert_eq!(verdict("HEAD~1"), pass);
+    write(&repo, "other.ts", &large);
+    let cut = ("degraded".to_string(), vec!["route_scan_incomplete".into()]);
+    assert_eq!([verdict("HEAD~1"), verdict("HEAD~1")], [cut.clone(), cut]);
+}
+
+/// The scan reads 5,000 files at most, in the order of their names. The client
+/// and an unchanged handler come after them, and the index holds the call.
+#[test]
+fn a_client_or_handler_past_the_file_limit_is_still_compared() {
+    let repo = ScratchRepo::new("many-files");
+    for n in 0..5_000 {
+        write(&repo, &format!("b/{n:04}.py"), "");
+    }
+    write(&repo, "service.py", &flask_app("{'name': 1, 'age': 2}"));
+    write(&repo, "web.ts", &web_client("age"));
+    repo.commit("base");
+    write(&repo, "service.py", &flask_app("{'name': 1}"));
+    repo.commit("a client reads the age");
+    repo.build();
+    let check = || json_report(&repo, &["breaking-check", "--base", "HEAD~1"]);
+    let report = check();
+    let reasons = report["degraded"].as_array().unwrap();
+    assert_eq!(reasons.len(), 1, "{report}");
+    assert_eq!(reasons[0]["code"], "route_shape_unproven", "{report}");
+    write(&repo, "web.ts", &web_client("size"));
+    repo.commit("the client reads a key that was never there");
+    repo.build();
+    let report = check();
+    assert_eq!(report["verdict"], "blocking", "{report}");
+    assert_eq!(report["degraded"], serde_json::json!([]), "{report}");
+    assert_eq!(report["route_contracts"][0]["handler_file"], "service.py");
+}
+
 /// Git names neither a file edited in a nested repository nor an ignored one,
 /// and names a large asset only after reading it. The files the index holds are
 /// compared instead, and an edited tree replaces the verdict of the last one.
