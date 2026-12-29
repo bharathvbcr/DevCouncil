@@ -132,6 +132,7 @@ has these compatibility fields:
 | `source_freshness_verified` | Status only, optional: the v1 boolean, kept as a compatibility alias during the deprecation window. |
 | `analyzer_freshness` | Stored parser/analyzer identity matches this binary; `null` for a reader unable to compare it. |
 | `degraded_reason` | Coverage, freshness, or compatibility problem; `null` only when none is known. |
+| `index_origin` | Where the store's index was made: `{kind, repo_root, donor}`. `kind` is `built` (from this checkout's files), `seeded` (copied from the main checkout's own index, the store `donor` names), `imported` (from anywhere else) or `unrecorded` (the store predates the record). It says nothing about freshness and does not affect `query_ready`. |
 | `capabilities` | Operations and flags derived from the executable's command parser. |
 | `content_bearing_keys` | Additive v1 array of JSON keys (`devmap_query::model::CONTENT_BEARING_KEYS`) whose string values carry repository file text. |
 | `path_keys` | Additive v1 array of JSON keys (`devmap_query::model::PATH_KEYS`) under which content-bearing objects name their repository-relative file path locally. |

@@ -28,7 +28,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use crate::artifacts::{
-    file_area, refuse_foreign_artifact, string_at, write_atomic, write_consumer_artifact,
+    file_area, publish_atomic, refuse_foreign_artifact, string_at, write_consumer_artifact,
+    Published,
 };
 use crate::engine::byte_span_to_line_range_in;
 use crate::manifest::{entry_root_paths, CONSUMER_MAP_ENGINE, UNWIRED_CANDIDATE_CAP};
@@ -1940,6 +1941,15 @@ pub fn decode_compact(compact: &Value) -> anyhow::Result<Value> {
 /// `force` is set. Identity is `meta.map_engine == "devmap-rust"`; missing that
 /// key is the live Python schema, which writes no engine marker at all.
 pub fn write_code_graph_atomically(path: &Path, json: &str, force: bool) -> anyhow::Result<bool> {
+    publish_code_graph(path, json, force).map(|published| published.changed)
+}
+
+/// [`write_code_graph_atomically`] for a caller that records what it wrote.
+pub(crate) fn publish_code_graph(
+    path: &Path,
+    json: &str,
+    force: bool,
+) -> anyhow::Result<Published> {
     write_consumer_artifact(
         path,
         json.as_bytes(),
@@ -1954,7 +1964,7 @@ pub fn write_code_graph_atomically(path: &Path, json: &str, force: bool) -> anyh
 ///
 /// The bytes written parse to the same value as `json`; they differ only by
 /// whitespace between top-level elements (see [`crate::block_layout`]). Written
-/// over a clone of the previous file by [`write_atomic`], an unchanged segment
+/// over a clone of the previous file by [`crate::write_atomic`], an unchanged segment
 /// stays on the disk blocks it shared with the file this one was cloned from.
 /// The interned encoding does not use this: its string table renumbers on any
 /// insertion, so there is no unchanged region to keep.
@@ -1963,11 +1973,20 @@ pub fn write_verbose_code_graph_atomically(
     json: &str,
     force: bool,
 ) -> anyhow::Result<bool> {
+    publish_verbose_code_graph(path, json, force).map(|published| published.changed)
+}
+
+/// [`write_verbose_code_graph_atomically`] for a caller that records what it wrote.
+pub(crate) fn publish_verbose_code_graph(
+    path: &Path,
+    json: &str,
+    force: bool,
+) -> anyhow::Result<Published> {
     refuse_foreign_artifact(path, force, "/meta/map_engine", "code graph")?;
     let previous = read_previous_layout(path);
     let laid_out =
         crate::block_layout::lay_out(json, previous.as_deref(), CODE_GRAPH_EXPORT_MAX_BYTES);
-    Ok(write_atomic(path, &laid_out)?)
+    Ok(publish_atomic(path, &laid_out)?)
 }
 
 /// The bytes of the file about to be replaced, as a layout hint. Absent, not a

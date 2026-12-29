@@ -251,7 +251,7 @@ func TestHasDevMapIndexDetectsSQLiteStoreAndLegacyFallbacks(t *testing.T) {
 		relPath string
 	}{
 		{name: "legacy_code_graph_json", relPath: filepath.Join(".devmap", "graph", "code_graph.json")},
-		{name: "legacy_repo_map_json", relPath: filepath.Join(".devmap", "graph", "repo_map.json")},
+		{name: "legacy_repo_map_json", relPath: filepath.Join(".devmap", "repo_map.json")},
 		{name: "legacy_codeintel_db", relPath: filepath.Join(".devmap", "codeintel.db")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

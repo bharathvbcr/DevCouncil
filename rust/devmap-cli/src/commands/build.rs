@@ -395,7 +395,10 @@ fn run_build(
         && seed_from.is_none()
         && affected_flag.is_none()
         && deleted.is_none()
-        && *resolve_limits == crate::cli::ResolveLimitFlags::default();
+        && *resolve_limits == crate::cli::ResolveLimitFlags::default()
+        // The daemon builds into the store it has open, and this one has to be
+        // written anew.
+        && (!*full || crate::commands::seed::is_built_here(&cli.db()));
     if daemon_build_eligible {
         match crate::daemon_client::try_build(cli, *full) {
             crate::daemon_client::DaemonQueryOutcome::Answered(result) => {
@@ -520,6 +523,26 @@ fn run_build(
             cli.db().display()
         );
     }
+    let mut fresh_store = None;
+    let store = if *full
+        && staged_seed.is_none()
+        && store.index_origin()?.kind != devmap_store::index_origin::OriginKind::Built
+    {
+        progress.note(format_args!(
+            "the index at {} is not recorded as built from this checkout's files, so it is \
+             replaced by a new store: generations count from 1 again and `devmap history` \
+             starts over",
+            cli.db().display()
+        ));
+        let fresh = crate::commands::seed::FreshStore::beside(cli.db(), &store)?;
+        drop(store);
+        let store = Store::open(fresh.staged_path())?;
+        store.bind_repo_root(path)?;
+        fresh_store = Some(fresh);
+        store
+    } else {
+        store
+    };
     // Capture the durable queue boundary before discovery.
     //
     // A build that walks the whole tree answers every request queued at
@@ -2798,6 +2821,10 @@ fn run_build(
         store.write_latest_csr_sidecar_strict()?;
         drop(store);
         staged.commit(progress, false)?
+    } else if let Some(fresh) = fresh_store.take() {
+        store.write_latest_csr_sidecar_strict()?;
+        drop(store);
+        fresh.commit()?
     } else {
         store
     };

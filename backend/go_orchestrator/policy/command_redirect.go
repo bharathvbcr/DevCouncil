@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"path"
@@ -120,25 +121,29 @@ func RedirectWritesInRoot(command, root string) (RedirectSet, error) {
 			set.Opaque = true
 			set.OpaqueReason = "A loop or variable in this command takes more values than the gate judges (at most " +
 				fmt.Sprint(maxBindingValues) + " values per name and " + fmt.Sprint(maxBindingVariants) +
-				" combinations), so the files it writes were not all examined. Split it into smaller loops or name the files."
+				" combinations), or it nests more brackets than the gate reads, so the files it writes were not all examined. Split it into smaller loops or name the files."
 			return set
 		}
 	}
-	for i, reading := range readings {
+	// A reading that cannot be scanned to its end does not hide the files the
+	// others name: the caller judges those, and the line is opaque beside them.
+	// It is an error when there is no other.
+	var unread error
+	scanned := 0
+	for _, reading := range readings {
 		one, err := redirectTargetsMemo(reading, root, 0, memo)
 		if err != nil {
-			return RedirectSet{}, err
-		}
-		if i == 0 {
-			found = one
+			unread = cmp.Or(unread, err)
 			continue
 		}
 		found.mergeFrom(one)
+		scanned++
 	}
 	for _, reading := range asPrograms {
 		one, err := redirectTargetsMemo(reading, root, 0, memo)
 		if err != nil {
-			return RedirectSet{}, err
+			unread = cmp.Or(unread, err)
+			continue
 		}
 		// Only what such a reading cannot read is new in it: the program is
 		// unknown there, so every file it names is named above.
@@ -148,18 +153,19 @@ func RedirectWritesInRoot(command, root string) (RedirectSet, error) {
 			unjudged:     strings.ReplaceAll(one.unjudged, unpeeledMark, ""),
 		})
 	}
-	distinct, deletes, overflow := dedupeWriteTargets(found.targets, found.deleted, maxRedirectTargets)
-	if overflow {
-		return finish(RedirectSet{Targets: distinct, Deletes: deletes, Opaque: true, Unjudged: found.unjudged}), nil
+	if unread != nil && scanned == 0 {
+		return RedirectSet{}, unread
 	}
-	total := len(distinct)
+	found.opaque = found.opaque || unread != nil
+	distinct, deletes, overflow := dedupeWriteTargets(found.targets, found.deleted, maxRedirectTargets)
+	// What another worktree is told to write is judged there, whether or not
+	// the files named here were too many to list.
+	room := maxRedirectTargets
 	var siblingWrites []SiblingWrite
 	for _, sib := range found.siblings {
-		sibDistinct, sibDeletes, sibOverflow := dedupeWriteTargets(sib.targets, sib.deleted, maxRedirectTargets-total)
-		total += len(sibDistinct)
-		if sibOverflow {
-			return finish(RedirectSet{Targets: distinct, Deletes: deletes, SiblingWrites: siblingWrites, Opaque: true, Unjudged: found.unjudged}), nil
-		}
+		sibDistinct, sibDeletes, sibOverflow := dedupeWriteTargets(sib.targets, sib.deleted, room)
+		room -= len(sibDistinct)
+		overflow = overflow || sibOverflow
 		if len(sibDistinct) > 0 || sib.unjudged != "" {
 			siblingWrites = append(siblingWrites, SiblingWrite{
 				Root:     sib.root,
@@ -172,11 +178,11 @@ func RedirectWritesInRoot(command, root string) (RedirectSet, error) {
 	set := RedirectSet{
 		Targets:       distinct,
 		Deletes:       deletes,
-		Opaque:        found.opaque,
+		Opaque:        found.opaque || overflow,
 		Unjudged:      found.unjudged,
 		SiblingWrites: siblingWrites,
 	}
-	if found.opaque {
+	if found.opaque && !overflow {
 		set.OpaqueReason = found.opaqueReason
 	}
 	return finish(set), nil
@@ -472,11 +478,9 @@ func (s *redirectScan) scanOperators() error {
 		)
 		switch {
 		case r == '`':
-			next, err = s.backtickSubstitution(i)
-		case r == '$' && i+2 < n && runes[i+1] == '(' && runes[i+2] == '(':
-			next, err = s.arithmeticExpansion(i)
+			next, err = s.backtickSubstitution(i, quote != 0)
 		case r == '$' && i+1 < n && runes[i+1] == '(':
-			next, err = s.commandSubstitution(i)
+			next, err = s.dollarParen(i)
 		case quote == 0 && (r == '<' || r == '>') && i+1 < n && runes[i+1] == '(':
 			next, err = s.processSubstitution(i)
 		case quote != 0:
@@ -530,7 +534,7 @@ func (s *redirectScan) descend(inner string) error {
 }
 
 // backtickSubstitution handles a legacy `…` substitution opening at i.
-func (s *redirectScan) backtickSubstitution(i int) (int, error) {
+func (s *redirectScan) backtickSubstitution(i int, inDouble bool) (int, error) {
 	text, next, err := scanBacktickSpan(s.runes, i)
 	if err != nil {
 		return 0, err
@@ -538,15 +542,25 @@ func (s *redirectScan) backtickSubstitution(i int) (int, error) {
 	if err := s.descend(text); err != nil {
 		return 0, err
 	}
+	if line := unescapeBacktick(text, inDouble); line != text && s.descend(line) != nil {
+		s.opaque = true // beside the files found in the text as it is written
+	}
 	s.masked.WriteString(substitutionPlaceholder)
 	return next, nil
 }
 
-// arithmeticExpansion handles a $(( … )) opening at i.
-func (s *redirectScan) arithmeticExpansion(i int) (int, error) {
-	inner, next, ok := scanArithmetic(s.runes, i)
-	if !ok {
-		return 0, fmt.Errorf("unterminated arithmetic expansion")
+// dollarParen handles a $( … ) or $(( … )) opening at i.
+func (s *redirectScan) dollarParen(i int) (int, error) {
+	opened, err := scanDollarParen(s.runes, i)
+	if err != nil {
+		return 0, err
+	}
+	if !opened.arithmetic {
+		if s.descend(opened.inner) != nil {
+			s.opaque = true // beside the files the rest of the line names
+		}
+		s.masked.WriteString(substitutionPlaceholder)
+		return opened.next, nil
 	}
 	// The inner text is NOT scanned as a redirect context. Inside
 	// arithmetic `>` and `<` are comparison operators: `echo $((3 > 2))`
@@ -555,11 +569,11 @@ func (s *redirectScan) arithmeticExpansion(i int) (int, error) {
 	// substitution — an ordinary command, whose redirections write
 	// ordinary files — so those are extracted and descended into, and
 	// nothing else is.
-	nested, err := liveSubstitutions(inner)
+	nested, err := liveSubstitutions(opened.inner)
 	if errors.Is(err, errNestedTooDeep) {
 		s.opaque = true
 		s.masked.WriteString(substitutionPlaceholder)
-		return next, nil
+		return opened.next, nil
 	}
 	if err != nil {
 		return 0, err
@@ -570,20 +584,7 @@ func (s *redirectScan) arithmeticExpansion(i int) (int, error) {
 		}
 	}
 	s.masked.WriteString(substitutionPlaceholder)
-	return next, nil
-}
-
-// commandSubstitution handles a $( … ) opening at i.
-func (s *redirectScan) commandSubstitution(i int) (int, error) {
-	text, next, err := scanParenSpan(s.runes, i+1)
-	if err != nil {
-		return 0, err
-	}
-	if err := s.descend(text); err != nil {
-		return 0, err
-	}
-	s.masked.WriteString(substitutionPlaceholder)
-	return next, nil
+	return opened.next, nil
 }
 
 // processSubstitution handles an unquoted <( … ) or >( … ) opening at i.

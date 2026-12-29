@@ -80,11 +80,18 @@ func TestALineWithoutASubshellIsReadOnce(t *testing.T) {
 		// What these run is not known, which is another refusal than one for
 		// what a command does.
 		`g() { git -C $D "$@"; }`:                   RuleCommandOperandUnverifiable,
-		"x=$(git merge-tree $a $b | head -1)":       RuleCommandSubstitution,
+		"x=$(git merge-tree $a $b | head -1)":       RuleCommandGitReadArgument, // the substitution is judged whole
 		"case $x in a) git merge-tree $a $b;; esac": RuleCommandNoLease,
 	} {
-		if d := gate.EvaluateCommand(line, nil); d.Rule != rule {
+		if d := gate.evaluateLine(line, nil, ""); d.Rule != rule {
 			t.Errorf("%q: %+v, want %q", line, d, rule)
+		}
+		// The parser does know, and then the line is refused as the command alone is.
+		if strings.Contains(line, " $") && strings.Contains(line, "git ") {
+			rule = RuleCommandGitReadArgument
+		}
+		if d := gate.EvaluateCommand(line, nil); d.Rule != rule {
+			t.Errorf("with the parser, %q: %+v, want %q", line, d, rule)
 		}
 	}
 	for line, want := range map[string]string{

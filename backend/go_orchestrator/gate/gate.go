@@ -8,6 +8,7 @@ package gate
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -435,6 +436,9 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 			ScopeBound:     task != nil,
 			OrgPolicyBound: orgPolicy.HasForbiddenChanges(),
 			Time:           limit,
+			Preview: func(target string, op dc.Operation) (policy.Decision, error) {
+				return g.fileGate(g.Root, false, false, hardRules, orgPolicy, limit).EvaluateFileChange(target, task, op, false), nil
+			},
 		},
 		func(target string, op dc.Operation) (policy.Decision, error) {
 			// Through EvaluateWrite, not the bare ladder: a redirect target must be
@@ -461,7 +465,7 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 	if err != nil {
 		return policy.Decision{}, err
 	}
-	if refusal.Refused && refusal.Unjudgeable && decision.Blocked() && decision.Severity == policy.Hard {
+	if refusal.Refused && refusal.Unjudgeable && decision.Blocked() && decision.Severity == policy.Hard && !decision.AddedBySecondReading() {
 		// The operand rung already named why it cannot judge this command
 		// (command.operand.unverifiable), and keeps its rule and reason. It is
 		// returned from here without the unreadable-only marker the fall-through
@@ -702,6 +706,11 @@ type RedirectOptions struct {
 	// Time is the allowance the command line was judged under. Nil gives its
 	// writes one of their own.
 	Time *policy.LineTime
+	// Preview answers as evalWrite does, and spends no grant and records nothing.
+	// With it, a line that is refused softly for one file is not judged for another
+	// that would not be refused hard, so that it uses up no grant for a line that
+	// does not run.
+	Preview OperationEvaluator
 }
 
 func EvaluateRedirectsOpsInRoot(command, root, taskID string, scopeBound bool, evalWrite OperationEvaluator, evalSibling SiblingOperationEvaluator) (RedirectRefusal, error) {
@@ -715,10 +724,50 @@ func EvaluateRedirectsOpsInRootWithOptions(command, root, taskID string, opts Re
 		opts.Time = policy.NewLineTime(nil, lineAllowance)
 	}
 	set, err := policy.RedirectWritesInRoot(command, root)
-	targets, opaque := set.Targets, set.Opaque
 	if err != nil {
 		return RedirectRefusal{}, err
 	}
+	refusal, err := judgeRedirectSet(set, command, taskID, opts, evalWrite, evalSibling)
+	if err != nil || forWhatItWrites(refusal) {
+		return refusal, err
+	}
+	// The files only a shell parser sees written (policy.ParsedWrites) are judged by
+	// themselves, so that they cannot change the answer for the others. They refuse
+	// a line that was not, and otherwise count when the refusal is a hard one for a
+	// file, or a hard one over a soft one.
+	parsed := policy.ParsedWrites(command, root, set, opts.Time)
+	if refusal.Refused && opts.Preview != nil {
+		parsed.Targets = slices.DeleteFunc(parsed.Targets, func(target string) bool {
+			op := dc.OpWrite
+			if slices.Contains(parsed.Deletes, target) {
+				op = dc.OpDelete
+			}
+			d, err := opts.Preview(target, op)
+			return err == nil && !(d.Blocked() && d.Severity == policy.Hard)
+		})
+	}
+	more, err := judgeRedirectSet(parsed, command, taskID, opts, evalWrite, evalSibling)
+	if err != nil {
+		if refusal.Refused {
+			return refusal, nil
+		}
+		return RedirectRefusal{}, err
+	}
+	if !refusal.Refused || forWhatItWrites(more) || more.Refused && more.Decision.Severity == policy.Hard && refusal.Decision.Severity != policy.Hard {
+		return more, nil
+	}
+	return refusal, nil
+}
+
+// forWhatItWrites reports whether a refusal is a hard one for a file the line
+// writes, and not for what the gate could not read.
+func forWhatItWrites(r RedirectRefusal) bool {
+	return r.Refused && r.Decision.Severity == policy.Hard && !policy.IsUnreadableRule(r.Decision.Rule)
+}
+
+// judgeRedirectSet judges the writes of set, which command makes.
+func judgeRedirectSet(set policy.RedirectSet, command, taskID string, opts RedirectOptions, evalWrite OperationEvaluator, evalSibling SiblingOperationEvaluator) (RedirectRefusal, error) {
+	targets, opaque := set.Targets, set.Opaque
 	// An opaque line is refused, but only after the files it does name are
 	// judged: a refusal for a write the gate could not read must not hide the
 	// one for a write it could (a credential target is path.secret, not this).
@@ -845,15 +894,11 @@ func EvaluateRedirectsOpsInRootWithOptions(command, root, taskID string, opts Re
 		late.Target, late.TaskID = command, taskID
 		return RedirectRefusal{Decision: late, Refused: true}, nil
 	}
-	if refused {
-		hardChosen := chosen.Severity == policy.Hard && !policy.IsUnreadableRule(chosen.Rule)
-		if unjudgeableRefusal.Refused && !hardChosen {
-			return unjudgeableRefusal, nil
-		}
-		if opaque && !hardChosen {
-			return opaqueRefusal, nil
-		}
-		return RedirectRefusal{Decision: chosen, Refused: true, FromTarget: true}, nil
+	// A hard refusal for a file comes first and a soft one last: a posture may let that
+	// pass, and an agent may lift it, so it must not hide one for what is not known.
+	forFile := RedirectRefusal{Decision: chosen, Refused: true, FromTarget: true}
+	if refused && chosen.Severity == policy.Hard && !policy.IsUnreadableRule(chosen.Rule) {
+		return forFile, nil
 	}
 	if unjudgeableRefusal.Refused {
 		return unjudgeableRefusal, nil
@@ -904,6 +949,9 @@ func EvaluateRedirectsOpsInRootWithOptions(command, root, taskID string, opts Re
 	}
 	if opaque {
 		return opaqueRefusal, nil
+	}
+	if refused {
+		return forFile, nil
 	}
 	return RedirectRefusal{}, nil
 }
