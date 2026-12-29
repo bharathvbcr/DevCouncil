@@ -113,9 +113,14 @@ explicit database path must obtain it from `paths::store_path(root)` through
 its Rust adapter or configuration; it must not reconstruct the state directory
 name itself.
 
-`host_contract_version` is `2`. Version 2 replaced version 1 when status
-`source_freshness` became the same object query envelopes carry. A v2 status
-has these compatibility fields:
+`host_contract_version` is `4` (`rust/devmap-query/src/contract.rs`). Version 2
+replaced version 1 when status `source_freshness` became the same object query
+envelopes carry; version 3 (`protocols/devmap/stdio.v3.json`) retyped
+`walk_incomplete` on `access_result` and `writers_result` from a boolean to a
+nullable string; version 4 (`protocols/devmap/stdio.v4.json`) added
+`repo_map_result` and `lean_tcb_result` and unified `walk_incomplete` to
+`["string", "null"]` across all `devmap --json` structs and
+`DevMapCompletenessEnvelope` v2. A v4 status retains these compatibility fields:
 
 | Field | Meaning |
 |---|---|
@@ -138,7 +143,7 @@ has these compatibility fields:
 | `path_keys` | Additive v1 array of JSON keys (`devmap_query::model::PATH_KEYS`) under which content-bearing objects name their repository-relative file path locally. |
 | `snapshot_files` | Additive v1 array of flat file names (`devmap_store::snapshot_files`) a cache must copy together to restore a warm store: the store, its SQLite and store sidecars, and the resolver snapshot. A listed file may be absent. |
 
-Proceed only when `host_contract_version == 2`, `reader_ready == true`, the
+Proceed only when `host_contract_version == 4`, `reader_ready == true`, the
 required capability is `true`, and `query_ready == true` for a query. Treat an
 unknown contract version, missing field, `null`, and `false` as unavailable.
 When `query_ready` is true, also require a positive integer `generation_id` and
