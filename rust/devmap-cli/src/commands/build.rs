@@ -1013,7 +1013,6 @@ fn run_build(
         extractions: Vec<devmap_extract::Extraction>,
         prev_extractions: Vec<devmap_extract::Extraction>,
         extraction_snapshot: devmap_extract::progress::FileSnapshot,
-        parse_failed_files: serde_json::Value,
         resolution: devmap_resolve::ResolutionResult,
         prev_resolution: devmap_resolve::ResolutionResult,
         files_resolved: usize,
@@ -1300,10 +1299,6 @@ fn run_build(
                                                             });
                                                             let extraction_snapshot =
                                                                 delta_extract_progress.snapshot();
-                                                            let parse_failed_files =
-                                                                parse_failed_files_json(
-                                                                    &scoped_extractions,
-                                                                );
                                                             let narrowed_paths: Vec<String> =
                                                                 narrowed_paths_set
                                                                     .into_iter()
@@ -1313,7 +1308,6 @@ fn run_build(
                                                                     extractions: scoped_extractions,
                                                                     prev_extractions,
                                                                     extraction_snapshot,
-                                                                    parse_failed_files,
                                                                     resolution,
                                                                     prev_resolution,
                                                                     files_resolved: target_count,
@@ -1380,7 +1374,7 @@ fn run_build(
         staging_db,
         extraction_snapshot,
         parse_budget,
-        mut parse_failed_files,
+        parse_failed_files,
         mut resolution,
         mut prev_resolution_for_incremental,
         files_resolved,
@@ -1437,7 +1431,8 @@ fn run_build(
             None,
             delta.extraction_snapshot,
             parse_budget,
-            delta.parse_failed_files,
+            // The slice cannot say which files of the tree failed to parse.
+            None,
             BuildResolution::Owned(delta.resolution),
             Some(delta.prev_resolution),
             delta.files_resolved,
@@ -1784,7 +1779,7 @@ fn run_build(
             Some(staging_db),
             extraction_snapshot,
             parse_budget,
-            parse_failed_files,
+            Some(parse_failed_files),
             BuildResolution::Interned(interned_resolution),
             None,
             files_resolved,
@@ -2167,7 +2162,7 @@ fn run_build(
             None,
             extraction_snapshot,
             parse_budget,
-            parse_failed_files,
+            Some(parse_failed_files),
             BuildResolution::Owned(resolution),
             None,
             files_resolved,
@@ -2229,7 +2224,6 @@ fn run_build(
     let mut scoped_resolution_slice = delta_index_used;
     let materialize_full_corpus = |extractions: &mut Vec<devmap_extract::Extraction>,
                                    resolution: &mut BuildResolution,
-                                   parse_failed_files: &mut serde_json::Value,
                                    scoped_resolution_slice: &mut bool,
                                    affected_paths: &[String]|
      -> anyhow::Result<()> {
@@ -2282,7 +2276,6 @@ fn run_build(
             full_extractions.extend(updated_by_path.into_values());
         }
         *extractions = full_extractions;
-        *parse_failed_files = parse_failed_files_json(extractions);
         *scoped_resolution_slice = false;
         Ok(())
     };
@@ -2309,8 +2302,8 @@ fn run_build(
                 explicit_deleted.iter().cloned().collect();
             // A scoped write compares only the re-resolved files, so it is
             // refused where every row must be compared. Settled here, while the
-            // full corpus can still be loaded. `parse_failed_files` lists the
-            // whole corpus's failures, which the slice does not hold.
+            // full corpus can still be loaded. A tree whose previous analysis
+            // counted a failed parse is left on the full load.
             let scope_is_writable = explicit_affected.is_empty()
                 && !*verify_rows
                 && all_blobs_match_binding
@@ -2378,7 +2371,6 @@ fn run_build(
                     materialize_full_corpus(
                         &mut extractions,
                         &mut resolution,
-                        &mut parse_failed_files,
                         &mut scoped_resolution_slice,
                         &narrowed_affected,
                     )
@@ -2429,7 +2421,6 @@ fn run_build(
             materialize_full_corpus(
                 &mut extractions,
                 &mut resolution,
-                &mut parse_failed_files,
                 &mut scoped_resolution_slice,
                 &narrowed_affected,
             )?;
@@ -2454,7 +2445,6 @@ fn run_build(
         materialize_full_corpus(
             &mut extractions,
             &mut resolution,
-            &mut parse_failed_files,
             &mut scoped_resolution_slice,
             &narrowed_affected,
         )?;
@@ -2854,6 +2844,14 @@ fn run_build(
     if !emit_output {
         return Ok(());
     }
+    // A full build holds every extraction and hands its list down. A delta build
+    // read part of the tree, so its list is the generation's own coverage rows,
+    // the ones `devmap status` reports.
+    let parse_failed_files = match parse_failed_files {
+        Some(listed) => listed,
+        None => stored_parse_failed_json(&store, gen_id)?,
+    };
+    let parse_failed_count = parse_failed_files.as_array().map_or(0, Vec::len);
     if cli.json {
         let mut result = serde_json::json!({
                 "generation_id": gen_id,
@@ -2930,8 +2928,10 @@ fn run_build(
         // 0` means the generation is committed but incomplete. Absent on the
         // `unchanged` early return, which extracts nothing.
         result["parse_budget"] = parse_budget_json(&parse_budget);
-        // Every file counted in `file_progress.extraction.failed`, in
-        // extraction order. An empty array when the count is zero, so a
+        // Every file of the tree that failed to parse, in path order. A full
+        // build read them all, so there they are the ones
+        // `file_progress.extraction.failed` counts; a delta build also lists
+        // those it did not read again. An empty array when there is none, so a
         // reader can tell "none failed" from "this build did not say".
         // Absent on the unchanged early return, which extracts nothing.
         result["parse_failed_files"] = parse_failed_files;
@@ -2988,10 +2988,9 @@ fn run_build(
                 progress::count(analysis.total_files, "file")
             ),
         ];
-        if extraction_snapshot.failed > 0 {
+        if parse_failed_count > 0 {
             summary.push(format!(
-                "  Parse failed: {} file(s), each named with its outcome",
-                extraction_snapshot.failed
+                "  Parse failed: {parse_failed_count} file(s), each named with its outcome"
             ));
         }
         if refused_count > 0 {
@@ -3142,11 +3141,38 @@ fn parse_budget_diagnostic(counts: &devmap_extract::progress::BudgetRetryCounts)
     })
 }
 
+/// One `parse_failed_files` entry. The outcome is always `"failed"`: partial,
+/// fallback, and skipped parses are not in the list.
+fn parse_failed_row(path: &str, reason: &str) -> serde_json::Value {
+    serde_json::json!({
+        "path": path,
+        "outcome": "failed",
+        "reason": reason,
+    })
+}
+
+/// The same list for a build that holds only part of the tree, read from the
+/// rows generation `generation` stored for every file of it.
+fn stored_parse_failed_json(store: &Store, generation: u32) -> anyhow::Result<serde_json::Value> {
+    let label = devmap_analyze::ExtractionGap::ParseFailed.label();
+    // Unbounded: the list is complete or the build says why it is not.
+    let (rows, _) = store
+        .coverage_gap_rows_in(generation, &[label], usize::MAX)?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "generation {generation} is gone from the store; its parse failures cannot be listed"
+            )
+        })?;
+    Ok(rows
+        .iter()
+        .map(|(_, path, reason)| parse_failed_row(path, reason))
+        .collect())
+}
+
 /// The top-level `parse_budget` key of a build's JSON result: the counts of
 /// `file_progress.extraction.budget_retry`, unchanged.
 /// One object per extraction that [`devmap_extract::Extraction::is_parse_failure`]
-/// counts, in extraction order. The outcome is always `"failed"`: partial,
-/// fallback, and skipped parses are not in this list.
+/// counts, in extraction order.
 fn parse_failed_files_json(extractions: &[devmap_extract::Extraction]) -> serde_json::Value {
     let rows = extractions
         .iter()
@@ -3157,11 +3183,7 @@ fn parse_failed_files_json(extractions: &[devmap_extract::Extraction]) -> serde_
             let devmap_extract::ParseOutcome::Failed { reason } = &ext.parse_outcome else {
                 return None;
             };
-            Some(serde_json::json!({
-                "path": ext.file_path,
-                "outcome": "failed",
-                "reason": reason,
-            }))
+            Some(parse_failed_row(&ext.file_path, reason))
         })
         .collect();
     serde_json::Value::Array(rows)
