@@ -298,7 +298,11 @@ use super::*;
 /// longer binds to a directory its path ends with (`github.com/pkg/errors` to
 /// the module's own `pkg/errors`), so stored Go edges and unresolved classes
 /// are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "51";
+///
+/// 52: a Go import written in the standard library's own source (a module called
+/// `std`) finds the packages of that source, `cmd` below it included, so
+/// stored Go edges and unresolved classes of a tree that holds it are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "52";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

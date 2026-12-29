@@ -143,7 +143,7 @@ flowchart TD
    (`MAX_FILE_SYMBOLS`, `MAX_FILE_CALLS`, `MAX_FILE_REFERENCES`). Handles Java records, compact
    constructors, enum constants, Kotlin expression-recovery, Svelte template text
    `&`/`>` repair, and CommonJS exports. Parsing and discovery gaps remain visible.
-2. `devmap-resolve` resolves symbols and relationships (`RESOLUTION_REUSE_EPOCH = "51"`,
+2. `devmap-resolve` resolves symbols and relationships (`RESOLUTION_REUSE_EPOCH = "52"`,
    `zst2` per-file reuse cache), preserving ambiguity and
    unresolved sites rather than upgrading a name match into certainty. Supports
    Java record constructor collapse, implicit `java.lang.*` resolution, TypeScript
