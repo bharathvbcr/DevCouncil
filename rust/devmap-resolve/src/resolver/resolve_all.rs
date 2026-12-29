@@ -302,6 +302,11 @@ use super::*;
 /// 52: a Go import written in the standard library's own source (a module called
 /// `std`) finds the packages of that source, `cmd` below it included, so
 /// stored Go edges and unresolved classes of a tree that holds it are stale.
+/// Under the same number: a Python `@many()` is read from `calls`, so a file
+/// taken from the extraction cache no longer believes the written return type of
+/// the function below it, and in Rust `a::b::foo(a::b)` no longer hides the
+/// argument's unresolved row in one. Stored Python edges and Rust unresolved rows
+/// of such files are stale.
 pub const RESOLUTION_REUSE_EPOCH: &str = "52";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
@@ -350,17 +355,55 @@ pub struct ReusedFileResolution {
     pub index_deps: Vec<(u64, u64)>,
 }
 
-/// What the global candidate cache charged during one pass.
+/// What the global candidate cache charged, during one pass or for a whole tree.
 ///
-/// A reuse pass does not charge files it returned from the cache. The caller
-/// adds this to the last full resolve's usage and resolves every file when the
-/// sum can exceed the budget a cold resolve would have charged.
+/// A pass that takes some files from an earlier one does not charge them, so the
+/// tree's charge is [`Self::plus`] of the two, and every file is resolved again
+/// when that can exceed the budget a cold resolve would have charged. The sum is
+/// what the next pass is measured against.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResolutionBudgetUsage {
     pub visits: u64,
     pub retained_bytes: u64,
     pub evidence_bytes: u64,
+}
+
+impl ResolutionBudgetUsage {
+    /// The charge for the files of both. An upper bound where a file was
+    /// resolved in both; only a full resolve brings it down.
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            visits: self.visits.saturating_add(other.visits),
+            retained_bytes: self.retained_bytes.saturating_add(other.retained_bytes),
+            evidence_bytes: self.evidence_bytes.saturating_add(other.evidence_bytes),
+        }
+    }
+
+    fn within(self, limits: &ResolutionLimits) -> Result<Self, ResolutionLimitError> {
+        for (resource, limit, attempted) in [
+            ("candidate_visits", limits.candidate_visits, self.visits),
+            (
+                "retained_candidate_bytes",
+                limits.retained_candidate_bytes,
+                self.retained_bytes,
+            ),
+            (
+                "ambiguity_evidence_bytes",
+                limits.ambiguity_evidence_bytes,
+                self.evidence_bytes,
+            ),
+        ] {
+            if attempted > limit {
+                return Err(ResolutionLimitError {
+                    resource,
+                    limit,
+                    attempted,
+                });
+            }
+        }
+        Ok(self)
+    }
 }
 
 /// Limits and charges of the last full resolve, stored beside the per-file blobs.
@@ -406,7 +449,8 @@ pub struct ResolutionStateSnapshot {
     pub file_index_deps: BTreeMap<String, Vec<u64>>,
     /// Compact per-file seam facts for incremental cross-language seam resolution.
     pub seam_state: super::seams::SeamIndexState,
-    /// Budget usage recorded by the last full resolve.
+    /// What the whole tree has been charged: by the last full resolve and by
+    /// every pass that kept some of it since.
     pub usage: ResolutionBudgetUsage,
 }
 
@@ -505,6 +549,7 @@ pub struct DeltaResolutionPatch {
     pub new_unresolved: Vec<UnresolvedReference>,
     pub receiver_types: BTreeMap<String, String>,
     pub reexport_chains: BTreeMap<String, String>,
+    /// What the whole tree has been charged, the files of this patch included.
     pub usage: ResolutionBudgetUsage,
 }
 
@@ -1565,36 +1610,7 @@ impl Resolver {
             }
         };
 
-        let total_visits = meta.usage.visits.saturating_add(delta_budget.visits);
-        if total_visits > limits.candidate_visits {
-            return Err(ResolutionLimitError {
-                resource: "candidate_visits",
-                limit: limits.candidate_visits,
-                attempted: total_visits,
-            });
-        }
-        let total_retained = meta
-            .usage
-            .retained_bytes
-            .saturating_add(delta_budget.retained_bytes);
-        if total_retained > limits.retained_candidate_bytes {
-            return Err(ResolutionLimitError {
-                resource: "retained_candidate_bytes",
-                limit: limits.retained_candidate_bytes,
-                attempted: total_retained,
-            });
-        }
-        let total_evidence = meta
-            .usage
-            .evidence_bytes
-            .saturating_add(delta_budget.evidence_bytes);
-        if total_evidence > limits.ambiguity_evidence_bytes {
-            return Err(ResolutionLimitError {
-                resource: "ambiguity_evidence_bytes",
-                limit: limits.ambiguity_evidence_bytes,
-                attempted: total_evidence,
-            });
-        }
+        meta.usage = meta.usage.plus(delta_budget).within(&limits)?;
 
         let mut removed_or_target: BTreeSet<String> = BTreeSet::new();
         for path in deleted_paths {
@@ -1671,12 +1687,13 @@ impl Resolver {
             new_unresolved,
             receiver_types: self.receiver_types.as_untracked().clone(),
             reexport_chains: self.reexport_chains.as_untracked().clone(),
-            usage: delta_budget,
+            usage: meta.usage,
         })
     }
 
     /// Incrementally resolve only `changed_extractions` and `invalidated_extractions`,
     /// apply all post-passes incrementally, and linear-merge into `prior_state` in place.
+    /// Returns what the whole tree has been charged.
     ///
     /// Returns `Err` if resolution budgets could be exceeded so the caller falls
     /// back cleanly to a full `resolve_all_with_limits` pass.
@@ -1712,38 +1729,9 @@ impl Resolver {
             }
         };
 
-        // Conservative budget check matching `ReuseBudgetReceipt`: if prior +
-        // delta usage could exceed any limit, signal fallback to full resolve.
-        let total_visits = prior_state.usage.visits.saturating_add(delta_budget.visits);
-        if total_visits > limits.candidate_visits {
-            return Err(ResolutionLimitError {
-                resource: "candidate_visits",
-                limit: limits.candidate_visits,
-                attempted: total_visits,
-            });
-        }
-        let total_retained = prior_state
-            .usage
-            .retained_bytes
-            .saturating_add(delta_budget.retained_bytes);
-        if total_retained > limits.retained_candidate_bytes {
-            return Err(ResolutionLimitError {
-                resource: "retained_candidate_bytes",
-                limit: limits.retained_candidate_bytes,
-                attempted: total_retained,
-            });
-        }
-        let total_evidence = prior_state
-            .usage
-            .evidence_bytes
-            .saturating_add(delta_budget.evidence_bytes);
-        if total_evidence > limits.ambiguity_evidence_bytes {
-            return Err(ResolutionLimitError {
-                resource: "ambiguity_evidence_bytes",
-                limit: limits.ambiguity_evidence_bytes,
-                attempted: total_evidence,
-            });
-        }
+        // Conservative, as for `ReuseBudgetReceipt`: a sum that can exceed a
+        // limit sends the caller to a full resolve.
+        prior_state.usage = prior_state.usage.plus(delta_budget).within(&limits)?;
 
         let mut removed_or_target: BTreeSet<&str> = BTreeSet::new();
         for path in deleted_paths {
@@ -1842,7 +1830,7 @@ impl Resolver {
             "an edge targets a spelling that is no indexed symbol: {:?}",
             self.dangling_swift_targets(&prior_state.edges)
         );
-        Ok(delta_budget)
+        Ok(prior_state.usage)
     }
 
     fn resolve_single_file(
@@ -4683,20 +4671,16 @@ impl Resolver {
                 if recv.is_empty() {
                     continue;
                 }
-                // Tighten the call's prefix end to the callee's own
-                // `ReferenceKind::Call` span when present so argument
-                // expressions inside `(...)` (e.g. `a::b::foo(a::b)`)
-                // stay outside the prefix span.
-                let call_fn_end = ext
-                    .references
-                    .iter()
-                    .find(|r| {
-                        r.kind == ReferenceKind::Call
-                            && r.name == call.callee_name
-                            && r.span.start_byte == call.span.start_byte
-                            && r.span.end_byte <= call.span.end_byte
-                    })
-                    .map_or(call.span.end_byte, |r| r.span.end_byte);
+                // The prefix ends with the callee's name, so that argument
+                // expressions inside `(...)` (e.g. `a::b::foo(a::b)`) stay
+                // outside it. A turbofish makes the written path longer than
+                // this; the segments before it still end inside. Read from
+                // `calls`: the stored form drops the callee's own reference.
+                let written = recv.len() + "::".len() + call.callee_name.len();
+                let call_fn_end = call
+                    .span
+                    .end_byte
+                    .min(call.span.start_byte.saturating_add(written));
                 rust_path_prefix_targets.push(RustPathPrefixTarget {
                     prefix_start: call.span.start_byte,
                     prefix_end: call_fn_end,
