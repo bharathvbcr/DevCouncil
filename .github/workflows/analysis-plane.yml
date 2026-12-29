@@ -432,12 +432,14 @@ jobs:
       - name: Install sqlite3
         shell: bash
         # From sqlite.org, checked against a hash held here. choco can pin a
-        # version but not the bytes it installs.
+        # version but not the bytes it installs. The runner image has no unzip.
+        # Windows' own tar reads zip files; the tar on Git Bash's PATH does not.
         run: |
           cd "$RUNNER_TEMP"
           curl --proto '=https' --tlsv1.2 -fsSL -o sqlite-tools.zip https://sqlite.org/2026/sqlite-tools-win-x64-3540100.zip
           echo "fb20997ade5583a5fbf1e36db7bc3c82c9416b3f314f16961e1572aa4e49487d  sqlite-tools.zip" | sha256sum -c -
-          unzip -q sqlite-tools.zip sqlite3.exe -d sqlite-bin
+          mkdir -p sqlite-bin
+          /c/Windows/System32/tar.exe -xf sqlite-tools.zip -C sqlite-bin sqlite3.exe
           ./sqlite-bin/sqlite3.exe --version
           echo "$RUNNER_TEMP/sqlite-bin" >> "$GITHUB_PATH"
       - name: Build devmap
