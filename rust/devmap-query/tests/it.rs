@@ -53,6 +53,8 @@ mod affected_counts_inline_tests;
 #[cfg(feature = "parse")]
 mod ambiguous_impact_seeds;
 #[cfg(feature = "parse")]
+mod an_export_records_only_what_it_wrote;
+#[cfg(feature = "parse")]
 mod an_import_must_reach_the_defining_package;
 #[cfg(feature = "parse")]
 mod answers_agree_with_each_other;

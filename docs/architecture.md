@@ -9,12 +9,15 @@ checks. A consumer can use a single binary or selected library crates.
 
 | Component | Source owner | Responsibility |
 |---|---|---|
-| `devc` / `devcouncil` / `dev` | `backend/go_orchestrator/cmd/devcouncil/` | Host CLI, task MCP, 7-layer specification lifecycle (`spec`), resumable DAG workflow engine (`workflow`), unified search router (`search`), load-aware FIFO job scheduler (`devcouncil/scheduler`), secondary judge model verification (`devcouncil/verify`), integration, skills, verification orchestration and DevMap forwarding |
-| `devc-map` / `dc-map` / `devmap` | `rust/devmap-cli/` and `rust/devmap-*` | Unified code intelligence and graph engine: Extraction, 11-tier symbol resolution ladder (`rung`), Blake3 content-addressed AST storage (`cas`), per-worktree delta overlays (`overlay`), zero-copy `mmap` Compressed Sparse Row (CSR) graph storage (`devmap-store::csr`: `CsrGraphReader`, `CsrGraphWriter`, `AtomicGraphHandle`, `FastBitSet`, `sqlite_v30`), analysis, queries, watching and navigation MCP |
-| `devc-store` / `dc-store` / `dcstore` | `rust/dc-store/` | SQLite task and workbench state, ratified constitution gates (`constitution_gates`), active leases (`ux_task_leases_active`), verification records and gaps |
-| `devc-verify` / `dc-verify` / `dcverify` | `rust/dc-verify/` | Structured diff analysis, scope classification, stub/secret checks and diff–coverage intersection |
+| `devc` / `devcouncil` / `dev` | `backend/go_orchestrator/cmd/devcouncil/` | Host CLI, task MCP (9 tools), 7-layer specification lifecycle (`spec`), resumable DAG workflow engine (`workflow`), unified search router (`search`), PR Gate CLI/app (`devcouncil/prgate`, `devcouncil/prgateapp`, `devcouncil/prslice`), load-aware FIFO job scheduler (`devcouncil/scheduler`), secondary judge model verification (`devcouncil/verify`), integration, skills, verification orchestration and DevMap forwarding |
+| `devc-map` / `dc-map` / `devmap` | `rust/devmap-cli/` and `rust/devmap-*` | Unified code intelligence and graph engine: Extraction (`devmap-extract`), 11-tier symbol resolution ladder (`devmap-resolve`, `rung`), Blake3 content-addressed AST storage (`cas`), per-worktree delta overlays (`overlay`), zero-copy `mmap` Compressed Sparse Row (CSR) graph storage (`devmap-store::csr`: `CsrGraphReader`, `CsrGraphWriter`, `AtomicGraphHandle`, `FastBitSet`, `DC_GRAPH_VERSION` 2), analysis (`devmap-analyze`), wire-contract queries (`devmap-query`, `HOST_CONTRACT_VERSION` 4), wire budgeting (`devmap-wire-budget`), watching/warm-state daemon and navigation MCP (`devmap-serve`) |
+| `devc-store` / `dc-store` / `dcstore` | `rust/dc-store/` | SQLite task and workbench state, ratified constitution gates (`constitution_gates`), active leases (`ux_task_leases_active`), verification records, independent review records (`reviews`) and gaps |
+| `devc-verify` / `dc-verify` / `dcverify` | `rust/dc-verify/` | Structured diff analysis, scope classification, stub/secret checks, parse repair (`dc-parse-repair`), acceptance evidence evaluation (`dc-evidence`), and diff–coverage intersection |
 | `devc-grep` / `dc-grep` / `dcgrep` | `rust/dc-grep/` | Ignore-aware text search with optional trigram indexing and BM25 rank scoring (decoupled ceilings, 64 MiB lexical budget, completeness contract) |
-| `dc-proc` | `rust/dc-proc/` and `backend/go_orchestrator/proc/` | Subprocess isolation invariants: 5 s default deadline, `/dev/null` stdin, process-group `SIGTERM`/`SIGKILL` escalation and daemon reaping |
+| `dcredact` / `dc-redact` | `rust/dc-redact/`, `rust/dc-redact-cli/` | Zero-dependency credential redaction library and JSON-on-stdio CLI (`StrictEgress` profile) |
+| Policy & safety libraries | `backend/go_orchestrator/{policy,gate,grants,flags,fnmatch,safefile,secretredact}/` | Deterministic write/command policy ladder, Windows `cmd /C` grammar evaluation, `secret_read` operand analysis, Ed25519 PR-write approval tickets (`policy/approval_ticket.go`), and prompt-input protection |
+| Supporting Rust crates | `rust/{dc-glob,dc-lappi,dc-compat,dc-parity,dc-regress,dc-regress-store,dc-breaking-check,mcp-negotiation,gusset-engine}/` | Shared secret-path/glob matching (`dc-glob`), advisory Lappi client (`dc-lappi`), compatibility/parity checks (`dc-compat`, `dc-parity`), git-graph regression analysis (`dc-regress`, `dc-regress-store`), breaking-change checks (`dc-breaking-check`), MCP protocol negotiation (`mcp-negotiation`), and umbrella Gusset staticlib (`gusset-engine`) |
+| `dc-proc` | `rust/dc-proc/` and `backend/go_orchestrator/proc/` | Subprocess isolation invariants: 5 s default deadline, `/dev/null` stdin, process-group `SIGTERM`/`SIGKILL` escalation, outside-repo executable resolution, guarded git sessions, and daemon reaping |
 
 ```mermaid
 flowchart TD
@@ -116,7 +119,7 @@ flowchart TD
     end
 
     subgraph DevCouncilMCP["devcouncil mcp (Task & Policy)"]
-        DC_Tools["8 Registry Tools:<br/>- devcouncil_next_task<br/>- devcouncil_checkout_task<br/>- devcouncil_renew_lease<br/>- devcouncil_policy_check_write<br/>- devcouncil_get_diff<br/>- devcouncil_verify_task<br/>- devcouncil_get_gaps<br/>- devcouncil_release_task"]
+        DC_Tools["9 Registry Tools:<br/>- devcouncil_next_task<br/>- devcouncil_checkout_task<br/>- devcouncil_renew_lease<br/>- devcouncil_policy_check_write<br/>- devcouncil_policy_check_command<br/>- devcouncil_get_diff<br/>- devcouncil_verify_task<br/>- devcouncil_get_gaps<br/>- devcouncil_release_task"]
         DC_Scope["Project-Root Bound:<br/>Task scope enforcement<br/>Lease mutual exclusion"]
     end
 
@@ -132,7 +135,7 @@ flowchart TD
 ## Code graph pipeline
 
 1. `devmap-extract` discovers files and extracts definitions, imports, calls and
-   language-specific evidence (extraction schema 123; a file's `content_hash` is FNV-1a 64
+   language-specific evidence (extraction schema 159; a file's `content_hash` is FNV-1a 64
    with its byte length folded in, `source_identity`), including bounded Lean 4
    declarations (`devmap lean-tcb`), Svelte 5 template/expression parsing,
    syntax repairs for TypeScript/Rust 2024/Shell, JS/TS factory-returned object
@@ -140,12 +143,14 @@ flowchart TD
    (`MAX_FILE_SYMBOLS`, `MAX_FILE_CALLS`, `MAX_FILE_REFERENCES`). Handles Java records, compact
    constructors, enum constants, Kotlin expression-recovery, Svelte template text
    `&`/`>` repair, and CommonJS exports. Parsing and discovery gaps remain visible.
-2. `devmap-resolve` resolves symbols and relationships, preserving ambiguity and
+2. `devmap-resolve` resolves symbols and relationships (`RESOLUTION_REUSE_EPOCH = "52"`,
+   `zst2` per-file reuse cache), preserving ambiguity and
    unresolved sites rather than upgrading a name match into certainty. Supports
    Java record constructor collapse, implicit `java.lang.*` resolution, TypeScript
    barrel re-export traversal and unique interface factory return types, Rust
    same-file typed receivers and builder-chain propagation, Go build-constraint
-   variant sets, and literal constant call protection. When ambiguity limits are
+   variant sets, Go `go.mod` import-origin scoping (preventing local-directory or
+   foreign-local shadowing of Go imports), and literal constant call protection. When ambiguity limits are
    reached, candidate lists degrade gracefully (marking exported maps partial)
    rather than aborting the build.
 3. `devmap-analyze` computes graph analysis, lexical scoping (`scoping.rs`), normalized defect rates across the 9-class unresolved taxonomy (`resolution_rate.rs`), reachability, and liveness candidates.
@@ -157,13 +162,14 @@ flowchart TD
    payload validity ranges, payload-digest identity, pre-write search index
    integrity checks, and zero-copy `mmap` Compressed Sparse Row (CSR) storage
    (`devmap-store::csr`: `CsrGraphReader`, `CsrGraphWriter`, `AtomicGraphHandle`,
-   `FastBitSet`, and `sqlite_v30` pragmas) for sub-100 ns hop traversal;
-   `devmap-query` reads and composes results with the 11-tier symbol resolution
+   `FastBitSet`, `DC_GRAPH_VERSION` 2, and `sqlite_v30` pragmas) for sub-100 ns hop traversal;
+   `devmap-query` reads and composes results (`HOST_CONTRACT_VERSION` 4) with the 11-tier symbol resolution
    ladder (`rung.rs`), Blake3 content-addressed AST storage (`cas.rs`), stacked
-   worktree delta overlays (`StackedStore`, `stack_lease.json` + `delta.sqlite`
+   worktree delta overlays (`StackedStore`, `STACK_FORMAT_VERSION` 3, `stack_lease.json` + `delta.sqlite`
    over immutable `0444` bases) with roaring bitmaps and tombstones (`overlay.rs`),
    bounded unresolved-namesake site lists (`sites_omitted`), and file-hit prefix reads.
-5. `devmap-serve` watches and updates state; `devmap-cli` exposes CLI/MCP (39 tools),
+5. `devmap-serve` watches and updates state (default warm-state memory cap
+   6 GiB, idle timeout 300 s, measured-size enforcement in `warm_state.rs`); `devmap-cli` exposes CLI/MCP (39 tools),
    remote store/CSR cache relay (`devmap cache`), Codex plugin preflight &
    FIFO-safe host config checks, and integration surfaces.
 
@@ -250,6 +256,38 @@ sequenceDiagram
     Host->>Store: Persist verification run, record gaps & update recurrence
     Host-->>Agent: Verification result (status, gates applied, typed next_actions)
 ```
+
+## PR Gate and incremental review (`prgate`, `prgateapp`)
+
+The Go host includes the deterministic PR Gate CLI (`devcouncil pr-gate`,
+[`backend/go_orchestrator/devcouncil/prgate/`](../backend/go_orchestrator/devcouncil/prgate/))
+and hosted GitHub App server (`cmd/devcouncil-app`,
+[`backend/go_orchestrator/devcouncil/prgateapp/`](../backend/go_orchestrator/devcouncil/prgateapp/)):
+
+- **Bundled graph analysis & fail-closed breaking checks:** `devmap prgate-bundle` executes blast,
+  diff-check, breaking-check, diagnostics, previews, shape-check, and batched
+  access provenance in one pinned store session. `pr-gate` degrades loudly on
+  partial checks (`diff_check_base_mismatch`, unreadable/size-capped base files)
+  while preserving blocking `failed` verdicts and withholding secret-spelled
+  paths; `dc-breaking-check` pins `diff.renameLimit`, attributes every
+  declaration span and changed line regardless of git diff config, tags verdicts
+  with index maker/options/lane delta, never caches degraded reports, and stops
+  on MCP cancellation or timeout.
+- **Incremental reviews & thread resolution:** `prgateapp` starts a review at the
+  head of the last clean, complete review of the same base branch
+  (`last_reviewed_sha`), and reviews the full `base..head` after a review with
+  findings, a force-push or an unreachable commit. `prgate` renders GitHub
+  suggestion blocks for single-line patches (`review_render.go`). Addressed
+  review threads are resolved via GraphQL `ResolveReviewThread`
+  (`github_request.go`), and unmatched threads stay open.
+- **Signed PR write approvals:** [`policy/approval_ticket.go`](../backend/go_orchestrator/policy/approval_ticket.go)
+  is a library for Ed25519-signed, single-use v1 approval tickets, with which a
+  host can bind a PR mutation (`create`, `review`, `ready`, `merge`, `close`,
+  `reopen`) to a `plan_digest` SHA-256 and `head_oid`. The command gate does not
+  read tickets; see [SECURITY_BOUNDARIES](SECURITY_BOUNDARIES.md).
+- **Fail-closed GitHub egress:** Every report and review passes `dcredact`
+  redaction and active-Markdown stripping before publication; live progress
+  updates render solely from closed enums and bounded integers.
 
 ## State and artifacts
 

@@ -104,7 +104,8 @@ pub struct WarmWorkspaceEntry {
     pub resolution: ResolutionResult,
     /// Per-file reusable resolution blobs (avoids disk/SQLite reads on warm builds).
     pub reused_files: BTreeMap<String, ReusedFileResolution>,
-    /// Budget usage from the generation that produced `reused_files`.
+    /// What the whole tree had been charged at the generation that produced
+    /// `reused_files`.
     pub reuse_usage: Option<ResolutionBudgetUsage>,
     /// Analysis summary for `key.generation_id`.
     pub analysis: AnalysisSummary,

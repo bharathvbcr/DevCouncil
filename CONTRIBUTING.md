@@ -6,8 +6,9 @@ Thank you for your interest in contributing to DevCouncil!
 
 - Product code is the Rust workspace under `rust/` and the Go orchestrator under
   `backend/go_orchestrator/`.
-- Start by checking [AGENTS.md](AGENTS.md) and the
-  [documentation index](docs/README.md).
+- Start by checking the [documentation index](docs/README.md) and
+  [developer workflow](docs/workflow.md) (and your local `AGENTS.md` if
+  generated via `devmap build --guides`).
 - Run the local checks before opening a pull request:
   - Rust workspace: `cargo test --manifest-path rust/Cargo.toml`
   - Go orchestrator: `go -C backend/go_orchestrator test ./...`

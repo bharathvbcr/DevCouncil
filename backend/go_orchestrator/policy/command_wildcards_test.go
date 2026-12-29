@@ -377,8 +377,12 @@ func TestTheTimeToAskGitIsSharedByTheWholeLine(t *testing.T) {
 	if d := judgeLine(root, "git checkout ."); d.Severity == Hard {
 		t.Fatalf("one slow answer is still an answer: %s", d.Reason)
 	}
+	var line strings.Builder
+	for i := range 40 { // each of its own, since the same command is judged once
+		line.WriteString("git checkout . " + strconv.Itoa(i) + "; ")
+	}
 	start := time.Now()
-	d := judgeInTime(root, strings.Repeat("git checkout .; ", 40)+"true", LineAllowance)
+	d := judgeInTime(root, line.String()+"true", LineAllowance)
 	if d.Action != Deny || d.Severity != Hard || !strings.Contains(d.Reason, "took longer") {
 		t.Fatalf("got %s %s: %s", d.Action, d.Rule, d.Reason)
 	}

@@ -198,6 +198,19 @@ impl Store {
         Self::pending_watermark_in(&conn)
     }
 
+    /// The paths queued after `watermark` was read, oldest first, as they are stored.
+    /// For a build that is about to replace this store: what was asked of it since
+    /// has to be asked of the new one.
+    pub fn pending_paths_after(&self, watermark: &PendingWatermark) -> Result<Vec<String>> {
+        let conn = lock_conn(&self.conn)?;
+        Self::check_pending_epoch(&conn, watermark)?;
+        let mut after = conn.prepare(
+            "SELECT path FROM pending_paths WHERE revision > ?1 ORDER BY revision, path",
+        )?;
+        let paths = after.query_map([watermark.revision], |row| row.get(0))?;
+        paths.collect()
+    }
+
     fn check_pending_epoch(conn: &Connection, watermark: &PendingWatermark) -> Result<()> {
         if Self::pending_watermark_in(conn)?.epoch != watermark.epoch {
             return Err(refusal(
@@ -214,7 +227,7 @@ impl Store {
         Self::check_repo_root_in(&conn, &root)
     }
 
-    pub(super) fn normalized_repo_root(root: &Path) -> Result<String> {
+    pub(crate) fn normalized_repo_root(root: &Path) -> Result<String> {
         let absolute = root
             .canonicalize()
             .or_else(|error| {
@@ -335,6 +348,9 @@ impl Store {
             "UPDATE pending_state SET repo_root = ?1 WHERE singleton = 1",
             [root],
         )?;
+        if previous.is_none() {
+            Self::name_the_first_checkout(conn, root)?;
+        }
         Ok(previous)
     }
 

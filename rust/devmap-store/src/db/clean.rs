@@ -235,8 +235,9 @@ impl Store {
     }
 
     /// The directories beside the store in which a resolver keeps what it read
-    /// of each file. The next build that wants one makes it again.
-    fn remove_resolver_caches(store: &Path) -> std::io::Result<()> {
+    /// of each file. The next build that wants one makes it again. A store at a
+    /// path of its own has none.
+    pub fn remove_resolver_caches(store: &Path) -> std::io::Result<()> {
         let Some(state) = Self::state_dir_of(store) else {
             return Ok(());
         };
