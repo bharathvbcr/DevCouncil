@@ -534,8 +534,7 @@ fn run_build(
              starts over",
             cli.db().display()
         ));
-        let fresh = crate::commands::seed::FreshStore::beside(cli.db(), &store)?;
-        drop(store);
+        let fresh = crate::commands::seed::FreshStore::beside(cli.db(), store)?;
         let store = Store::open(fresh.staged_path())?;
         store.bind_repo_root(path)?;
         fresh_store = Some(fresh);

@@ -507,7 +507,10 @@ pub(crate) struct FreshStore {
 
 impl FreshStore {
     /// Call with the writer lock of `db`, which `old` was opened from.
-    pub(crate) fn beside(db: PathBuf, old: &Store) -> anyhow::Result<Self> {
+    pub(crate) fn beside(db: PathBuf, old: Store) -> anyhow::Result<Self> {
+        let asked_before = old.pending_watermark()?;
+        drop(old);
+        ensure_replaceable(&db)?;
         let staged_db = seed::sidecar(&db, &format!(".seed-{}", std::process::id()));
         seed::discard_staged(&staged_db);
         sweep_dead_staging(&db);
@@ -518,7 +521,7 @@ impl FreshStore {
         Ok(Self {
             staged_db,
             final_db: db,
-            asked_before: old.pending_watermark()?,
+            asked_before,
             committed: false,
         })
     }
@@ -537,6 +540,7 @@ impl FreshStore {
             Store::open(&self.staged_db)?.enqueue_pending_paths(&asked_since)?;
         }
         seed::settle_staged(&self.staged_db)?;
+        seed::remove_staged_writer_lock(&self.staged_db)?;
         place_staged(&self.staged_db, &self.final_db, Over::TheOldStore)?;
         self.committed = true;
         Store::open(&self.final_db)
@@ -548,8 +552,50 @@ impl Drop for FreshStore {
     fn drop(&mut self) {
         if !self.committed {
             seed::discard_staged(&self.staged_db);
+            if let Err(error) = seed::remove_staged_writer_lock(&self.staged_db) {
+                eprintln!("devmap: {error:#}");
+            }
         }
     }
+}
+
+/// Windows renames nothing over a file that another process has open. That is
+/// found out here, before the build, and not after it. A virus scanner holds a
+/// file for a moment only, so a held one is asked about again for a while.
+#[cfg(windows)]
+fn ensure_replaceable(db: &Path) -> anyhow::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let mut tries = 0;
+    loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(db)
+        {
+            Ok(_) => return Ok(()),
+            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                if tries == 20 {
+                    bail!(
+                        "{} cannot be replaced while another process has it open. Stop the \
+                         devmap daemon and every program that runs a devmap MCP server for \
+                         this checkout, then run the same command again",
+                        db.display()
+                    );
+                }
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot open {}", db.display()))
+            }
+        }
+        tries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_replaceable(_db: &Path) -> anyhow::Result<()> {
+    Ok(())
 }
 
 /// Validate `seed_from` against the worktree this build is for. Nothing is
@@ -797,9 +843,6 @@ fn ensure_target_absent(target_db: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// Place a settled staged store, and its sidecars when it has them, at
-/// `final_db`, which must be absent and whose writer lock the caller holds.
-///
 /// What may be at the path a staged store is placed at.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Over {
@@ -808,7 +851,11 @@ enum Over {
     TheOldStore,
 }
 
-/// Orphaned `-wal` / `-shm` / `-journal` beside the absent `final_db` are swept
+/// Place a settled staged store, and its sidecars when it has them, at
+/// `final_db`, where only what `over` names may be and whose writer lock the
+/// caller holds.
+///
+/// Any `-wal` / `-shm` / `-journal` beside `final_db` are swept
 /// first so SQLite cannot replay stale frames onto the placed store. The
 /// sidecars go first and are withdrawn if the store then fails to place, so a
 /// store is never paired with a sidecar of another generation, and no step's

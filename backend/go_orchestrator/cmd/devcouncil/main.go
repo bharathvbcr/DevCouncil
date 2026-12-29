@@ -513,10 +513,25 @@ func loadGateMap(root string) *repomap.Map {
 // asks the write ladder itself, with no task: a path no task can reach is
 // refused before the ladder looks for one, and every other path is refused only
 // for having none, or is a temp file and allowed. DEVMAP_HOME can put the state
-// directory in either of the last two places.
+// directory in either of the last two places. A path the ladder cannot read has
+// not been shown to be out of reach.
 func agentMayWrite(root, path string) bool {
+	path = withoutVerbatimPrefix(path)
 	d := policy.FileGate{Root: root, HardRules: true}.EvaluateFileChange(path, nil, dc.OpModify, false)
-	return !d.Blocked() || d.Rule == policy.RuleNoTask
+	return !d.Blocked() || d.Rule == policy.RuleNoTask || d.Rule == policy.RuleMalformedPath
+}
+
+// withoutVerbatimPrefix returns the ordinary spelling of a Windows path that
+// starts with `\\?\`, as devmap records the store a worktree was seeded from. The
+// write ladder refuses that spelling whatever file it names.
+func withoutVerbatimPrefix(path string) string {
+	if share, ok := strings.CutPrefix(path, `\\?\UNC\`); ok {
+		return `\\` + share
+	}
+	if rest, ok := strings.CutPrefix(path, `\\?\`); ok && len(rest) > 2 && rest[1] == ':' {
+		return rest
+	}
+	return path
 }
 
 // newMCPRegistry is the registry runMCP serves: its write gate follows

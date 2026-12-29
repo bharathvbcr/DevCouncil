@@ -166,6 +166,15 @@ fn store(root: &Path) -> PathBuf {
     root.join(".devmap/codeintel/devmap.sqlite")
 }
 
+/// What a staged store left beside the store of `root`.
+fn staging(root: &Path) -> Vec<String> {
+    fs::read_dir(store(root).parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains(".seed-"))
+        .collect()
+}
+
 fn edit(root: &Path) {
     let path = root.join("src/a.py");
     let mut source = fs::read_to_string(&path).unwrap();
@@ -309,6 +318,11 @@ fn a_full_build_keeps_nothing_of_an_imported_index() {
     drop(forged);
 
     fx.run(&main, &["build", "--manifest", "--full"]);
+    assert_eq!(
+        staging(&main),
+        [""; 0],
+        "the staged store left files behind"
+    );
     let rebuilt = Connection::open(store(&main)).unwrap();
     let left: i64 = rebuilt
         .query_row(
@@ -330,6 +344,38 @@ fn a_full_build_keeps_nothing_of_an_imported_index() {
     assert_eq!(after[0]["nodes"], cold[0]["nodes"]);
     assert_eq!(after[0]["edges"], cold[0]["edges"]);
     assert_eq!(after[1]["subsystems"], cold[1]["subsystems"]);
+}
+
+/// Windows cannot rename a new store over one that another process has open. The
+/// build says so before it does the work, and leaves the old store as it was.
+#[cfg(windows)]
+#[test]
+fn a_full_build_does_not_start_while_the_store_it_replaces_is_open() {
+    let fx = Fixture::new();
+    let main = fx.at("main");
+    let archive = fx.archive();
+    fx.unpack(&main, &archive);
+    let reader = Connection::open(store(&main)).unwrap();
+    let generation = |held: &Connection| -> i64 {
+        held.query_row("SELECT max(id) FROM generations", [], |row| row.get(0))
+            .unwrap()
+    };
+    let before = generation(&reader);
+
+    let refused = fx
+        .command(&main, &["build", "--manifest", "--full"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let said = stderr(&refused);
+    assert!(said.contains("another process has it open"), "{said}");
+    assert_eq!(generation(&reader), before);
+    assert_eq!(fx.kind(&main), "imported");
+    assert_eq!(staging(&main), [""; 0]);
+
+    drop(reader);
+    fx.run(&main, &["build", "--manifest", "--full"]);
+    assert_eq!(fx.kind(&main), "built");
 }
 
 /// Resolved edges come with an archive or a seed as well, in directories beside the
