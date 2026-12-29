@@ -24,12 +24,20 @@ fn dc_compat_bin() -> PathBuf {
 #[cfg(unix)]
 fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    let script = format!("#!/bin/sh\n{body}\n");
-    std::fs::write(&path, script).expect("write stub");
-    use std::os::unix::fs::PermissionsExt;
-    let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&path, perms).expect("chmod");
+    // A child writes the file. Were it open for writing here, a process another
+    // test starts at that moment would inherit the descriptor, and running the
+    // stub would fail with "text file busy" until that process execs.
+    let written = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+        ])
+        .arg(format!("#!/bin/sh\n{body}\n"))
+        .arg(&path)
+        .status()
+        .expect("start the stub's writer");
+    assert!(written.success(), "the stub was not written");
     path
 }
 

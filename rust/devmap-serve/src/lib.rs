@@ -14,6 +14,7 @@ mod mcp_answer;
 pub mod mcp_http;
 pub mod protocol;
 pub mod repo_scope;
+mod resolution_size;
 pub mod root_resolve;
 pub mod session_log;
 pub mod warm_state;

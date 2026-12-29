@@ -7,8 +7,10 @@
 //! gigabytes passed a limit of two. Walking the derived `Serialize` reaches
 //! every field a type has today and every field it gains later.
 //!
-//! What the walk cannot see is a field marked `#[serde(skip)]` and the unused
-//! capacity of a collection. [`SLACK_PERCENT`] covers the second.
+//! What the walk cannot see is a field marked `#[serde(skip)]`, the unused
+//! capacity of a collection, and that two values share an `Arc`.
+//! [`SLACK_PERCENT`] covers the second. The resolver's rows share most of what
+//! they hold, so [`crate::resolution_size`] counts those.
 //! `tests/warm_state_limit_counts_real_memory.rs` holds the total to what the
 //! allocator hands back when the state is dropped.
 

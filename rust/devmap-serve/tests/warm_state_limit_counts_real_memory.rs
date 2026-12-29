@@ -166,9 +166,44 @@ fn the_counted_size_is_the_size_really_held() {
         std::fs::write(root.join(format!("parcel_{file}.py")), python).unwrap();
         std::fs::write(root.join(format!("invoice_{file}.ts")), script).unwrap();
     }
-    let ratios = ratios(&root, &dir.join("devmap.sqlite"), &root.join("depot_7.rs"));
+    let distinct = ratios(&root, &dir.join("devmap.sqlite"), &root.join("depot_7.rs"));
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_close(ratios);
+    assert_close(distinct);
+
+    // Names that many files declare: every call of one shares its list of
+    // candidates, which was counted again for each call.
+    let dir = scratch("shared");
+    let root = dir.join("repo");
+    for file in 0..100 {
+        let mut python = String::new();
+        for name in 0..10 {
+            writeln!(
+                python,
+                "def weigh_parcel_{name}(parcel):\n    return parcel\n"
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join(format!("scale_{file}.py")), python).unwrap();
+    }
+    for file in 0..20 {
+        let mut python = String::new();
+        for caller in 0..100 {
+            writeln!(
+                python,
+                "def dispatch_{file}_{caller}(parcel):\n    return weigh_parcel_{}(parcel)\n",
+                caller % 10
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join(format!("dispatch_{file}.py")), python).unwrap();
+    }
+    let shared = ratios(
+        &root,
+        &dir.join("devmap.sqlite"),
+        &root.join("dispatch_7.py"),
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_close(shared);
 }
 
 /// The same check on a copy of a real repository, whose file is edited:
