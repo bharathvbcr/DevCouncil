@@ -302,6 +302,11 @@ use super::*;
 /// 52: a Go import written in the standard library's own source (a module called
 /// `std`) finds the packages of that source, `cmd` below it included, so
 /// stored Go edges and unresolved classes of a tree that holds it are stale.
+/// Under the same number: a Python `@many()` is read from `calls`, so a file
+/// taken from the extraction cache no longer believes the written return type of
+/// the function below it, and in Rust `a::b::foo(a::b)` no longer hides the
+/// argument's unresolved row in one. Stored Python edges and Rust unresolved rows
+/// of such files are stale.
 pub const RESOLUTION_REUSE_EPOCH: &str = "52";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
@@ -4683,20 +4688,16 @@ impl Resolver {
                 if recv.is_empty() {
                     continue;
                 }
-                // Tighten the call's prefix end to the callee's own
-                // `ReferenceKind::Call` span when present so argument
-                // expressions inside `(...)` (e.g. `a::b::foo(a::b)`)
-                // stay outside the prefix span.
-                let call_fn_end = ext
-                    .references
-                    .iter()
-                    .find(|r| {
-                        r.kind == ReferenceKind::Call
-                            && r.name == call.callee_name
-                            && r.span.start_byte == call.span.start_byte
-                            && r.span.end_byte <= call.span.end_byte
-                    })
-                    .map_or(call.span.end_byte, |r| r.span.end_byte);
+                // The prefix ends with the callee's name, so that argument
+                // expressions inside `(...)` (e.g. `a::b::foo(a::b)`) stay
+                // outside it. A turbofish makes the written path longer than
+                // this; the segments before it still end inside. Read from
+                // `calls`: the stored form drops the callee's own reference.
+                let written = recv.len() + "::".len() + call.callee_name.len();
+                let call_fn_end = call
+                    .span
+                    .end_byte
+                    .min(call.span.start_byte.saturating_add(written));
                 rust_path_prefix_targets.push(RustPathPrefixTarget {
                     prefix_start: call.span.start_byte,
                     prefix_end: call_fn_end,
