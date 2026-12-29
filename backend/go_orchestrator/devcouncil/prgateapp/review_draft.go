@@ -5,8 +5,9 @@ import (
 	"sync"
 )
 
-// maxDraftReviews bounds the memory of draftReviews. An entry lost to it costs
-// a review check that names the wrong reason, never a review.
+// maxDraftReviews bounds the memory of draftReviews. The oldest entry goes
+// first: one a job is still using lost to it could leave the draft's check above
+// the review's, and an old one costs at most a check that names the wrong reason.
 const maxDraftReviews = 4096
 
 // draftReviews keeps the review check of a draft in step with the review that
@@ -14,8 +15,9 @@ const maxDraftReviews = 4096
 // GitHub shows the newest check of a name, so a draft's check posted after the
 // review began would hide it.
 type draftReviews struct {
-	mu sync.Mutex
-	m  map[string]*draftReview
+	mu    sync.Mutex
+	m     map[string]*draftReview
+	order []string // the keys of m, oldest first
 }
 
 type draftReview struct {
@@ -34,13 +36,12 @@ func (d *draftReviews) entry(key string) *draftReview {
 		d.m = map[string]*draftReview{}
 	}
 	if len(d.m) >= maxDraftReviews {
-		for k := range d.m {
-			delete(d.m, k)
-			break
-		}
+		delete(d.m, d.order[0])
+		d.order = d.order[1:]
 	}
 	e := &draftReview{}
 	d.m[key] = e
+	d.order = append(d.order, key)
 	return e
 }
 
