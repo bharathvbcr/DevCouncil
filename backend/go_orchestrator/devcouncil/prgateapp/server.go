@@ -606,6 +606,9 @@ func (s *Server) processJob(job prGateJob) {
 		entRes, deniedCheck := s.checkPrivateEntitlement(ctx, job)
 		if deniedCheck != nil {
 			publishPRGateFinal(*deniedCheck)
+			if job.eventType == "pull_request" && !job.draft && !superseded {
+				s.replaceDraftReviewCheck(installToken, job, s.drafts.markReady(job.reviewKey()), "This repository's entitlement was not confirmed; the "+CheckRunName+" check says why.")
+			}
 			return
 		}
 		privateEnt = entRes

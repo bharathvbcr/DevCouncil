@@ -1144,6 +1144,11 @@ func TestReadyPullRequestIsNotLeftWithItsDraftCheck(t *testing.T) {
 			defer e.mu.Unlock()
 			e.res.Review = nil
 		}},
+		{name: "gate refused", replaced: "entitlement was not confirmed", change: func(_ *fakeReviewSliceRunner, e *switchEntitlement) {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			e.res = EntitlementResult{ReasonCode: "tier_required"}
+		}},
 		{name: "now a duplicate", replaced: "duplicates or conflicts", change: func(r *fakeReviewSliceRunner, _ *switchEntitlement) {
 			r.mu.Lock()
 			defer r.mu.Unlock()
