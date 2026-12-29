@@ -28,6 +28,7 @@ use devmap_resolve::{ResolutionResult, Resolver};
 use devmap_store::architecture::StoredArchitecture;
 
 use crate::heap_size::{block, grown_block, heap_bytes};
+use crate::resolution_size::ResolutionMeter;
 
 /// Default hard cap on warm workspace state memory (6 GiB).
 ///
@@ -122,9 +123,11 @@ pub struct WarmWorkspaceEntry {
 impl WarmWorkspaceEntry {
     /// Heap bytes this entry holds.
     ///
-    /// Every part is walked whole ([`crate::heap_size`]); no field is assumed
-    /// to be small. The pattern names each one, so a field added to the entry
-    /// does not compile until it is counted here or written off.
+    /// Every part is walked whole ([`crate::heap_size`]), and what the
+    /// resolver's rows share is counted once ([`crate::resolution_size`]); no
+    /// field is assumed to be small. The pattern names each one, so a field
+    /// added to the entry does not compile until it is counted here or written
+    /// off.
     fn measure(&self) -> usize {
         let Self {
             key: _,
@@ -148,13 +151,14 @@ impl WarmWorkspaceEntry {
             circular_imports,
             file_coupling,
         } = precomputed_intel;
+        let mut rows = ResolutionMeter::default();
         [
             std::mem::size_of::<Self>(),
             heap_bytes(extractions),
             heap_bytes(go_dirs_incomplete),
             heap_bytes(resolver),
-            heap_bytes(resolution),
-            heap_bytes(reused_files),
+            rows.result(resolution),
+            rows.reused_files(reused_files),
             heap_bytes(analysis),
             heap_bytes(architecture),
             heap_bytes(god_nodes),
