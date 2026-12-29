@@ -586,46 +586,62 @@ fn a_delta_build_reports_the_whole_tree() {
     let cold_root = scratch("delta-report-failed-cold");
     write_independent_tree(&root);
     let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+    let notebook = "{\"cells\": [], \"metadata\": {\"language_info\": {\"name\": \"python\"}}, \"nbformat\": 4, \"nbformat_minor\": 5}\n";
     write("src/broken.vb", "kept()\n");
+    write("src/note.ipynb", notebook);
     let first = build_json(&root);
     assert_eq!(failed_paths(&first), ["src/broken.vb"], "{first}");
 
-    type Edit<'a> = (&'a str, Box<dyn Fn() + 'a>, &'a [&'a str]);
-    let edits: [Edit; 10] = [
+    // Each edit, the failures it leaves, and whether a delta build takes it.
+    // A delta build refuses a deleted file (`deleted_paths` in the CLI build), a
+    // new file, and a changed file in a language it cannot index again, such as
+    // a notebook (`update_extractions_delta`). So today a delta build only
+    // carries a failure it did not read; the other edits hold the full builds
+    // that add or drop one.
+    type Edit<'a> = (&'a str, Box<dyn Fn() + 'a>, &'a [&'a str], bool);
+    let both: &[&str] = &["src/broken.vb", "src/note.ipynb"];
+    let edits: [Edit; 11] = [
         (
             "an unrelated edit",
             Box::new(|| note_last_module(&root, "leaf_19()  # a note")),
             &["src/broken.vb"],
+            true,
         ),
         (
             "an edit that changes a fact",
             Box::new(|| note_last_module(&root, "leaf_19() + len([])")),
             &["src/broken.vb"],
+            true,
         ),
         (
-            "the broken file edited",
+            "an edit that breaks a file",
+            Box::new(|| write("src/note.ipynb", "{")),
+            both,
+            false,
+        ),
+        (
+            "an unrelated edit beside two broken files",
+            Box::new(|| note_last_module(&root, "leaf_19()  # two")),
+            both,
+            true,
+        ),
+        (
+            "a broken file fixed",
+            Box::new(|| write("src/note.ipynb", notebook)),
+            &["src/broken.vb"],
+            false,
+        ),
+        (
+            "a broken file edited",
             Box::new(|| write("src/broken.vb", "kept(1)\n")),
             &["src/broken.vb"],
+            false,
         ),
         (
-            "a second broken file",
+            "a second broken file added",
             Box::new(|| write("src/second.vb", "other()\n")),
             &["src/broken.vb", "src/second.vb"],
-        ),
-        (
-            "a broken notebook",
-            Box::new(|| write("src/note.ipynb", "{")),
-            &["src/broken.vb", "src/note.ipynb", "src/second.vb"],
-        ),
-        (
-            "the notebook is fixed",
-            Box::new(|| {
-                write(
-                    "src/note.ipynb",
-                    "{\"cells\": [], \"metadata\": {\"language_info\": {\"name\": \"python\"}}, \"nbformat\": 4, \"nbformat_minor\": 5}\n",
-                )
-            }),
-            &["src/broken.vb", "src/second.vb"],
+            false,
         ),
         (
             "a broken file renamed",
@@ -633,24 +649,28 @@ fn a_delta_build_reports_the_whole_tree() {
                 std::fs::rename(root.join("src/second.vb"), root.join("src/third.vb")).unwrap()
             }),
             &["src/broken.vb", "src/third.vb"],
+            false,
         ),
         (
             "a broken file deleted",
             Box::new(|| std::fs::remove_file(root.join("src/broken.vb")).unwrap()),
             &["src/third.vb"],
+            false,
         ),
         (
             "a broken file now ignored",
             Box::new(|| write(".ignore", "src/third.vb\n")),
             &[],
+            false,
         ),
         (
             "an unrelated edit of a tree with none left",
             Box::new(|| note_last_module(&root, "leaf_19()")),
             &[],
+            true,
         ),
     ];
-    for (what, edit, expected) in edits {
+    for (what, edit, expected, by_delta) in edits {
         edit();
         let out = build_json(&root);
         let _ = std::fs::remove_dir_all(&cold_root);
@@ -661,15 +681,19 @@ fn a_delta_build_reports_the_whole_tree() {
             out["parse_failed_files"], cold["parse_failed_files"],
             "{what}: {out}"
         );
-        // A delta build takes both routes, over the slice and over the
-        // reassembled graph; a file added or removed is a full build.
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(by_delta),
+            "{what}: {out}"
+        );
+        // Both routes of a delta build: over the slice, and over the graph
+        // reassembled from the store.
         let scoped = match what {
             "an unrelated edit" => Some(true),
             "an edit that changes a fact" => Some(false),
             _ => None,
         };
         if let Some(scoped) = scoped {
-            assert_eq!(out["delta_index_used"].as_bool(), Some(true), "{out}");
             assert_eq!(
                 out["persist_fast_path"]["scoped_stage2_stage3"].as_bool(),
                 Some(scoped),
