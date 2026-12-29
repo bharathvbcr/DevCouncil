@@ -2213,6 +2213,104 @@ mod tests {
         );
     }
 
+    /// A cold resolve is refused when the whole tree charges more than its
+    /// budget, so an update must be measured against the whole tree too, however
+    /// many updates came before it.
+    #[test]
+    fn an_update_carries_what_the_whole_tree_was_charged() {
+        let tree = |edited: &str| {
+            let mut files: Vec<Extraction> = (0..40)
+                .map(|i| extract(&format!("p{i}.py"), "def leaf(): pass\n"))
+                .collect();
+            files.extend((0..3).map(|i| extract(&format!("q{i}.py"), "def twig(): pass\n")));
+            files.push(extract("caller.py", "def run():\n    leaf()\n    twig()\n"));
+            files.push(extract("edited.py", edited));
+            files
+        };
+        let quiet = "def quiet(): pass\n";
+        let charging = "def quiet():\n    twig()\n";
+        let before = tree(quiet);
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&before);
+        let first = resolver
+            .resolve_all_with_limits_reusing(
+                &before,
+                ResolutionLimits::default(),
+                Default::default(),
+            )
+            .expect("first resolve");
+        let mut state = ResolutionStateSnapshot::from_full_resolve(
+            &before,
+            first.result.edges,
+            first.result.unresolved,
+            first.file_index_deps,
+            first.budget,
+        );
+        let mut meta = crate::resolver::ResolutionMetaSnapshot {
+            file_index_deps: state.file_index_deps.clone(),
+            seam_state: state.seam_state.clone(),
+            usage: state.usage,
+        };
+        let figures = |usage: crate::resolver::ResolutionBudgetUsage| {
+            [usage.visits, usage.retained_bytes, usage.evidence_bytes]
+        };
+        let whole = state.usage;
+        let limits = ResolutionLimits::default();
+
+        let (mut from, mut to) = (extract("edited.py", quiet), extract("edited.py", charging));
+        let mut last = whole;
+        for round in 0..3 {
+            let changed = [to.clone()];
+            let outcome = resolver.update_extractions_delta(&changed, &[from.clone()], &[]);
+            assert!(matches!(outcome, DeltaIndexOutcome::Applied { .. }));
+            let returned = resolver
+                .resolve_delta_with_limits(&changed, &[], &[], &mut state, limits)
+                .expect("delta resolve");
+            let patch = resolver
+                .compute_delta_resolution_patch(&changed, &[], &[], &mut meta, limits)
+                .expect("delta patch");
+            for usage in [returned, patch.usage, meta.usage] {
+                assert_eq!(figures(usage), figures(state.usage), "round {round}");
+            }
+            assert!(
+                figures(state.usage)
+                    .iter()
+                    .zip(figures(last))
+                    .all(|(now, before)| *now >= before),
+                "round {round}: {:?} after {last:?}",
+                state.usage
+            );
+            last = state.usage;
+            std::mem::swap(&mut from, &mut to);
+        }
+        assert!(whole.visits >= 40 && last.visits > whole.visits, "fixture");
+
+        // A budget the whole tree alone fills refuses the smallest edit.
+        let full = ResolutionLimits {
+            candidate_visits: last.visits,
+            ..limits
+        };
+        let changed = [extract("edited.py", charging)];
+        let refused = resolver
+            .resolve_delta_with_limits(&changed, &[], &[], &mut state, full)
+            .expect_err("over budget");
+        assert_eq!(refused.resource, "candidate_visits");
+        let refused = resolver
+            .compute_delta_resolution_patch(&changed, &[], &[], &mut meta, full)
+            .expect_err("over budget");
+        assert_eq!(refused.resource, "candidate_visits");
+        assert_eq!(
+            figures(state.usage),
+            figures(last),
+            "a refusal keeps the charge"
+        );
+        assert_eq!(
+            figures(meta.usage),
+            figures(last),
+            "a refusal keeps the charge"
+        );
+    }
+
     /// A field assigned two types has none. When an edit takes the second
     /// assignment away, the note of the conflict must go with it: an update
     /// clears an edited file's rows by the start of their keys.

@@ -2402,7 +2402,11 @@ impl Daemon {
         }
         let produced = outcome.produced;
         let full_resolve = !reused_any;
-        let usage = outcome.budget;
+        // Of the whole tree: this pass did not charge the files it reused.
+        let usage = match saved_usage {
+            Some(saved) if reused_any => saved.plus(outcome.budget),
+            _ => outcome.budget,
+        };
         let mut resolution = outcome.result;
         let mut lsp_file_enrichments = std::collections::BTreeMap::new();
         if let Some(lsp_config) = &self.lsp_config {
@@ -3009,7 +3013,11 @@ impl Daemon {
         let produced = outcome.produced;
         let files_resolved = produced.len();
         let full_resolve = !reused_any;
-        let usage = outcome.budget;
+        // Of the whole tree: this pass did not charge the files it reused.
+        let usage = match saved_usage {
+            Some(saved) if reused_any => saved.plus(outcome.budget),
+            _ => outcome.budget,
+        };
         let resolution = outcome.result;
         let resolve_seconds = resolve_started.elapsed().as_secs_f64();
 

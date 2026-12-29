@@ -589,3 +589,64 @@ fn a_warm_daemon_recounts_edges_that_moved_between_unedited_files() {
         ],
     );
 }
+
+/// Forty files declare `leaf`, so binding the one call to it charges the
+/// budget for each of them.
+const CHARGING: &str = "caller.py";
+
+fn charging_files() -> Vec<(String, String)> {
+    let mut files: Vec<(String, String)> = (0..40)
+        .map(|i| (format!("p{i}.py"), "def leaf():\n    pass\n".to_string()))
+        .collect();
+    files.push((CHARGING.to_string(), "def run():\n    leaf()\n".to_string()));
+    files
+}
+
+/// A build that takes files from an earlier one does not charge them, so the
+/// warm entry must keep the sum: the next edit is measured against it.
+#[test]
+fn a_warm_entry_keeps_what_the_whole_tree_was_charged() {
+    for through_build in [false, true] {
+        let fixture = Fixture::new("charge");
+        for (path, text) in charging_files() {
+            fs::write(fixture.root.join(path), text).unwrap();
+        }
+        let daemon = fixture.daemon();
+        let charged = || {
+            let generation = fixture.store().latest_generation_id().unwrap().unwrap();
+            let entry = daemon
+                .warm_cache()
+                .take_matching(&fixture.root, generation)
+                .expect("warm entry");
+            let usage = entry.reuse_usage.expect("charge");
+            daemon.warm_cache().put(entry);
+            [usage.visits, usage.retained_bytes, usage.evidence_bytes]
+        };
+        daemon
+            .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+            .unwrap();
+        let whole = charged();
+        assert!(whole[0] >= 40, "fixture: {whole:?}");
+
+        for round in 2..4 {
+            fs::write(
+                fixture.root.join("z.py"),
+                format!("def z():\n    return {round}\n"),
+            )
+            .unwrap();
+            if through_build {
+                daemon
+                    .run_incremental_build(devmap_serve::DaemonBuildRequest { full: false })
+                    .unwrap();
+            } else {
+                fixture.enqueue("z.py");
+                assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+            }
+            let now = charged();
+            assert!(
+                now.iter().zip(whole).all(|(now, whole)| *now >= whole),
+                "round {round}, through_build={through_build}: {now:?} after {whole:?}"
+            );
+        }
+    }
+}

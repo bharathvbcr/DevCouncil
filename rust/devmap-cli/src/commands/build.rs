@@ -1685,7 +1685,11 @@ fn run_build(
 
         let files_resolved = summary.files_resolved;
         let full_resolve = !reused_any;
-        let usage = summary.budget;
+        // Of the whole tree: this pass did not charge the files it reused.
+        let usage = match saved_usage {
+            Some(saved) if reused_any => saved.plus(summary.budget),
+            _ => summary.budget,
+        };
         let can_persist_delta =
             !disabled_rung && resolver.can_snapshot() && !summary.has_budget_gaps;
 
