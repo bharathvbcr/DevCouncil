@@ -743,6 +743,10 @@ fn a_pulled_index_was_imported() {
 }
 
 /// The daemon pulls by itself when it starts with a relay's address, token and key.
+///
+/// On Windows that pull cannot take effect: a file that is open cannot be replaced, and
+/// the daemon has the store open. There it has to say so, and the store stays the one
+/// that was built here.
 #[test]
 fn an_index_the_daemon_pulled_was_imported() {
     let fx = Fixture::new();
@@ -750,22 +754,34 @@ fn an_index_the_daemon_pulled_was_imported() {
     let base = stocked_relay(&fx);
     fx.run(&main, &["build", "--manifest"]);
     assert_eq!(fx.kind(&main), "built");
+    let log = fx.base.join("daemon.log");
     let mut daemon = fx
         .command(&main, &["serve"])
         .env("GITPULSE_RELAY_URL", &base)
         .env("GITPULSE_RELAY_TOKEN", "relay-token")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
         .spawn()
         .unwrap();
+    let said = || String::from_utf8_lossy(&std::fs::read(&log).unwrap()).into_owned();
+    let refused = || said().contains("background devmap cache pull failed");
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut kind = fx.kind(&main);
-    while kind == "built" && Instant::now() < deadline {
+    while kind == "built" && !refused() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(200));
         kind = fx.kind(&main);
     }
     let _ = daemon.kill();
     let _ = daemon.wait();
-    assert_eq!(kind, "imported");
+    let said = said();
+    if cfg!(windows) {
+        assert_eq!(kind, "built", "{said}");
+        assert!(
+            said.contains("failed to atomically replace"),
+            "the daemon does not say why the pull failed: {said}"
+        );
+    } else {
+        assert_eq!(kind, "imported", "{said}");
+    }
 }
