@@ -559,3 +559,192 @@ fn diff_check_strict_gates_findings_and_degraded_runs() {
         String::from_utf8_lossy(&degraded_strict_human.stderr)
     );
 }
+
+fn write(repo: &ScratchRepo, rel: &str, content: &str) {
+    let path = repo.root.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+fn json_report(repo: &ScratchRepo, args: &[&str]) -> Value {
+    let mut all = vec!["--json"];
+    all.extend(args);
+    let out = repo.run_devmap(&all);
+    assert!(
+        out.status.success(),
+        "devmap {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    parse_single_json(&out.stdout)
+}
+
+/// Linked worktrees share one verdict cache, and an index built from edits that
+/// were never committed has the commit and the generation number of a clean one.
+#[test]
+fn a_verdict_over_uncommitted_edits_is_not_served_to_another_worktree() {
+    let repo = ScratchRepo::new("shared-cache");
+    let caller = "from lib import compute\n\ndef run():\n    return compute(1)\n";
+    write(&repo, "lib.py", "def compute(a):\n    return a\n");
+    write(&repo, "caller.py", caller);
+    let base = repo.commit("base");
+    write(&repo, "lib.py", "def compute(a, b):\n    return a + b\n");
+    repo.commit("head");
+    let trees: Vec<ScratchRepo> = ["edited", "clean"]
+        .into_iter()
+        .map(|name| {
+            let root = repo.root.with_extension(name);
+            git(
+                &repo.root,
+                &["worktree", "add", "--detach", root.to_str().unwrap()],
+            );
+            let db = root.join(".devcouncil/index.sqlite");
+            fs::create_dir_all(db.parent().unwrap()).unwrap();
+            ScratchRepo { root, db }
+        })
+        .collect();
+    // The edit is undone after the build, so only the index still holds it.
+    write(&trees[0], "caller.py", "def run():\n    return 1\n");
+    trees[0].build();
+    write(&trees[0], "caller.py", caller);
+    trees[1].build();
+    let check = |tree| json_report(tree, &["breaking-check", "--base", &base]);
+    let edited = check(&trees[0]);
+    assert_eq!(edited["verdict"], "pass", "{edited}");
+    let clean = check(&trees[1]);
+    assert_eq!(clean["verdict"], "blocking", "{clean}");
+    let again = check(&trees[1]);
+    assert_eq!(again["cache_stats"]["range_cache_hit"], true, "{again}");
+}
+
+/// Which routes a range touches is asked by the text `VERB path`, and the first
+/// route that text matches names the consumers. A wildcard route declared first
+/// therefore lends its client to `/api/me`. The route check reads the worktree
+/// too, so a cached verdict does not answer for an edited client.
+#[test]
+fn breaking_check_reads_the_clients_of_a_route_and_never_a_stale_verdict() {
+    let repo = ScratchRepo::new("breaking-routes");
+    let client = |url: &str, read: &str| {
+        format!(
+            "async function load() {{\n  const res = await fetch('{url}');\n  \
+             const data = await res.json();\n  return {read};\n}}\n"
+        )
+    };
+    write(
+        &repo,
+        "app.py",
+        "from flask import Flask\napp = Flask(__name__)\n\
+         @app.route('/<a>/<b>/<c>')\ndef page(a, b, c):\n    return {'html': 1}\n\
+         @app.route('/api/me')\ndef me():\n    return {'name': 1}\n",
+    );
+    write(&repo, "web.ts", &client("/api/me", "data.name"));
+    write(&repo, "page.ts", &client("/x/y/z", "data.html"));
+    let base = repo.commit("base");
+    write(&repo, "page.ts", &client("/x/y/z", "data.html + 1"));
+    repo.commit("only the wildcard's client changes");
+    repo.build();
+    let check = || json_report(&repo, &["breaking-check", "--base", &base]);
+    let report = check();
+    assert_eq!(report["verdict"], "pass", "{report}");
+    let report = check();
+    assert_eq!(report["cache_stats"]["range_cache_hit"], true, "{report}");
+
+    // The commits and the index stay the same; a file the check reads does not.
+    write(&repo, "web.ts", &client("/api/me", "data.age"));
+    let report = check();
+    assert_eq!(report["verdict"], "blocking", "{report}");
+    let route = &report["route_contracts"][0];
+    assert_eq!(route["route"], "/api/me", "{report}");
+    assert_eq!(route["missing_in_handler"], serde_json::json!(["age"]));
+}
+
+/// Git names neither a file edited in a nested repository nor an ignored one,
+/// and names a large asset only after reading it. The files the index holds are
+/// compared instead, and an edited tree replaces the verdict of the last one.
+#[test]
+fn a_cached_route_verdict_is_checked_against_the_indexed_files_not_git() {
+    let repo = ScratchRepo::new("nested-client");
+    let client = |read: &str| {
+        format!(
+            "async function load() {{\n  const res = await fetch('/api/me');\n  \
+             const data = await res.json();\n  return {read};\n}}\n"
+        )
+    };
+    let app = "from flask import Flask\napp = Flask(__name__)\n\
+               @app.route('/api/me')\ndef me():\n    return {'name': 1}\n";
+    write(&repo, "app.py", app);
+    write(&repo, "web.ts", &client("data.name"));
+    let base = repo.commit("base");
+    write(&repo, "web.ts", &client("data.name + 1"));
+    repo.commit("client");
+    fs::create_dir_all(repo.root.join("nest")).unwrap();
+    git(&repo.root.join("nest"), &["init"]);
+    let ignored = repo.root.with_extension("ignored");
+    fs::write(&ignored, "mine.ts\n").unwrap();
+    let ignored_arg = ignored.to_str().unwrap();
+    git(&repo.root, &["config", "core.excludesFile", ignored_arg]);
+    let others = vec!["nest/other.ts", "mine.ts", "new/other.ts"];
+    // Git does not name the target of this link, and neither does the index.
+    #[cfg(unix)]
+    let others = {
+        fs::create_dir_all(repo.root.join("gen")).unwrap();
+        write(&repo, "gen/.gitignore", "*\n");
+        std::os::unix::fs::symlink("gen/client.ts", repo.root.join("link.ts")).unwrap();
+        [others, vec!["gen/client.ts"]].concat()
+    };
+    for other in &others {
+        write(&repo, other, &client("data.name"));
+    }
+    repo.build();
+    let check = || {
+        let report = json_report(&repo, &["breaking-check", "--base", &base]);
+        let cached = report["cache_stats"]["range_cache_hit"] == true;
+        (report["verdict"].as_str().unwrap().to_string(), cached)
+    };
+    let pass = |cached| ("pass".to_string(), cached);
+    assert_eq!(check(), pass(false));
+    // `git status` fails on this index, and the check does not run it.
+    let index = fs::read(repo.root.join(".git/index")).unwrap();
+    write(&repo, ".git/index", "no index");
+    assert_eq!(check(), pass(true));
+    fs::write(repo.root.join(".git/index"), index).unwrap();
+    for other in others {
+        write(&repo, other, &client("data.age"));
+        assert_eq!(check(), ("blocking".to_string(), false), "{other}");
+        assert_eq!(check(), ("blocking".to_string(), true), "{other}");
+        write(&repo, other, &client("data.name"));
+        assert_eq!(check(), pass(false), "{other}");
+    }
+    let rows: i64 = rusqlite::Connection::open(&repo.db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM breaking_range_verdict_cache",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 1);
+    fs::remove_file(ignored).unwrap();
+}
+
+/// The files and the generation number stay the same when another version of
+/// devmap builds the index, but the calls it finds in them need not.
+#[test]
+fn a_cached_verdict_is_not_served_for_an_index_of_another_extractor() {
+    let repo = ScratchRepo::new("extractor");
+    write(&repo, "app.py", "def f():\n    return 1\n");
+    let base = repo.commit("base");
+    write(&repo, "app.py", "def f():\n    return 2\n");
+    repo.commit("head");
+    repo.build();
+    let cached = || {
+        let report = json_report(&repo, &["breaking-check", "--base", &base]);
+        assert_eq!(report["verdict"], "pass", "{report}");
+        report["cache_stats"]["range_cache_hit"] == true
+    };
+    assert_eq!([cached(), cached()], [false, true]);
+    let sql = "UPDATE file_payloads SET analyzer_version = '0.0.1:extract-v1'";
+    let store = rusqlite::Connection::open(&repo.db).unwrap();
+    assert_eq!(store.execute(sql, []).unwrap(), 1);
+    drop(store);
+    assert_eq!([cached(), cached()], [false, true]);
+}

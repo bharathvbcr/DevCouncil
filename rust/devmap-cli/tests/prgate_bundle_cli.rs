@@ -560,3 +560,154 @@ fn prgate_bundle_stacked_matches_standalone_and_persists_breaking_cache() {
 
     let _ = fs::remove_dir_all(&sandbox);
 }
+
+/// Runs the bundle over `base..head` with `paths` as both the diagnostics
+/// scope and the changed files.
+fn bundle(repo: &ScratchRepo, base: &str, head: &str, paths: &[&str]) -> Value {
+    let mut args = vec!["--json", "prgate-bundle", "--since", base, "--head", head];
+    for path in paths {
+        args.extend(["--changed-file", path, "--path", path]);
+    }
+    let out = repo.run_devmap(&args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    parse_single_json(&out.stdout)
+}
+
+/// Git saying a path was not there makes it a new file. Git failing to answer
+/// does not.
+#[test]
+fn preview_of_an_unreadable_base_is_an_error_not_a_new_file() {
+    let repo = ScratchRepo::new("bad-base");
+    fs::write(repo.root.join("a.py"), "def a():\n    return 1\n").unwrap();
+    fs::write(repo.root.join("old.py"), "def n():\n    return 2\n").unwrap();
+    let base = repo.commit("base");
+    fs::write(repo.root.join("a.py"), "def b():\n    return 1\n").unwrap();
+    // Read as a pathspec, `:a.py` is `a.py`, which the base has. Windows allows
+    // no colon in a name.
+    let new = if cfg!(windows) { "new.py" } else { ":a.py" };
+    fs::rename(repo.root.join("old.py"), repo.root.join(new)).unwrap();
+    repo.commit("head");
+    repo.build();
+    // A submodule has no file to preview, and its commit is in another repository.
+    let link = format!("160000,{},sub.py", "1".repeat(40));
+    git(&repo.root, &["update-index", "--add", "--cacheinfo", &link]);
+    git(&repo.root, &["commit", "-m", "submodule"]);
+    let linked = git(&repo.root, &["rev-parse", "HEAD"]);
+    git(&repo.root, &["rm", "-q", "--cached", "sub.py"]);
+    fs::write(repo.root.join("sub.py"), "def s():\n    return 1\n").unwrap();
+    let head = repo.commit("a file where the submodule was");
+    let sub = bundle(&repo, linked.trim(), &head, &["sub.py"]);
+    assert_eq!(sub["previews"], serde_json::json!([]), "{sub}");
+    // Drop the base tree's own object, keeping the commit: the diff's blobs
+    // are gone from git's reach, and the file is not new.
+    let tree = git(&repo.root, &["rev-parse", &format!("{base}^{{tree}}")]);
+    let tree = tree.trim();
+    let object = repo
+        .root
+        .join(".git/objects")
+        .join(&tree[..2])
+        .join(&tree[2..]);
+    let whole = bundle(&repo, &base, &head, &["a.py", new]);
+    assert_eq!(whole["previews"].as_array().unwrap().len(), 1, "{whole}");
+
+    // Git makes it read-only, which Windows may refuse to delete.
+    fs::rename(&object, repo.root.join(".git/gone")).unwrap();
+    let broken = bundle(&repo, &base, &head, &["a.py"]);
+    assert!(broken["previews"][0]["error"].is_string(), "{broken}");
+}
+
+/// A renamed file is new under its name, and a range can hold thousands.
+#[test]
+fn preview_starts_one_git_to_learn_that_a_file_is_new() {
+    let repo = ScratchRepo::new("renamed");
+    fs::write(repo.root.join("old.py"), "def n():\n    return 2\n").unwrap();
+    let base = repo.commit("base");
+    fs::rename(repo.root.join("old.py"), repo.root.join("renamed.py")).unwrap();
+    let head = repo.commit("head");
+    repo.build();
+    let trace = repo.root.join(".devcouncil/trace");
+    let out = Command::new(env!("CARGO_BIN_EXE_devmap"))
+        .current_dir(&repo.root)
+        .env("DEVMAP_AUTOSPAWN", "0")
+        .env("GIT_TRACE", &trace)
+        .args(["--progress", "never", "--db"])
+        .arg(&repo.db)
+        .args(["--json", "prgate-bundle", "--since", &base, "--head", &head])
+        .args(["--changed-file", "renamed.py"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let bundle = parse_single_json(&out.stdout);
+    assert_eq!(bundle["previews"], serde_json::json!([]), "{bundle}");
+    let log = fs::read_to_string(trace).unwrap();
+    let asked = log
+        .lines()
+        .filter(|line| line.contains("renamed.py"))
+        .filter(|line| line.contains("cat-file -e") || line.contains("ls-tree"))
+        .count();
+    assert_eq!(asked, 1, "{log}");
+}
+
+/// A lane answers from its base and its delta, so no verdict outlives a sync of
+/// the delta.
+#[test]
+fn a_stacked_lane_is_never_served_a_verdict_from_before_a_sync() {
+    let sandbox = crate::testdir::create("lane-verdicts");
+    let anchor = sandbox.join("anchor");
+    let lane = sandbox.join("lane");
+    fs::create_dir_all(&anchor).unwrap();
+    git(&anchor, &["init", "-b", "main"]);
+    git(&anchor, &["config", "user.name", "DevMap Test"]);
+    git(&anchor, &["config", "user.email", "devmap@example.invalid"]);
+    git(&anchor, &["config", "commit.gpgsign", "false"]);
+    fs::write(anchor.join(".gitignore"), ".devmap/\n.devcouncil/\n").unwrap();
+    fs::write(anchor.join("lib.py"), "def compute(a):\n    return a\n").unwrap();
+    git(&anchor, &["add", "-A"]);
+    git(&anchor, &["commit", "-m", "base"]);
+    let ok = |root: &Path, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_devmap"))
+            .current_dir(root)
+            .env("DEVMAP_AUTOSPAWN", "0")
+            .args(args)
+            .output()
+            .expect("devmap runs");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        out
+    };
+    ok(&anchor, &["build", "."]);
+    let lane_arg = lane.to_str().unwrap();
+    git(&anchor, &["worktree", "add", "--detach", lane_arg]);
+    let from = ["seed", "--stacked", "--from", anchor.to_str().unwrap(), "."];
+    ok(&lane, &from);
+    // The caller is in the lane only, so the base index knows of none.
+    let caller = "from lib import compute\n\ndef run():\n    return compute(1)\n";
+    fs::write(lane.join("caller.py"), caller).unwrap();
+    let app = "from flask import Flask\napp = Flask(__name__)\n@app.route('/api/me')\n\
+               def me():\n    return {'name': 1}\n";
+    fs::write(lane.join("app.py"), app).unwrap();
+    let client = "const res = await fetch('/api/me');\nconst d = await res.json();\nd.name;\n";
+    fs::write(lane.join("web.ts"), client).unwrap();
+    git(&lane, &["add", "-A"]);
+    git(&lane, &["commit", "-m", "caller"]);
+    fs::write(lane.join("lib.py"), "def compute(a, b):\n    return a\n").unwrap();
+    git(&lane, &["commit", "-am", "change"]);
+    let check = || {
+        let out = ok(&lane, &["--json", "breaking-check", "--base", "HEAD~1"]);
+        let report = parse_single_json(&out.stdout);
+        let cached = report["cache_stats"]["range_cache_hit"] == true;
+        (report["verdict"].as_str().unwrap().to_string(), cached)
+    };
+    assert_eq!(check(), ("pass".to_string(), false));
+    ok(&lane, &["seed", "--sync-delta", "."]);
+    assert_eq!(check(), ("blocking".to_string(), false));
+    assert_eq!(check(), ("blocking".to_string(), true));
+    // The route scan reads a client that only the lane has.
+    fs::write(lane.join("web.ts"), format!("{client}\n")).unwrap();
+    assert_eq!(check(), ("blocking".to_string(), false));
+    let _ = fs::remove_dir_all(&sandbox);
+}

@@ -1935,7 +1935,10 @@ CREATE TABLE IF NOT EXISTS payload_routes (
 ///   across stacked or rebased PRs skip re-parsing.
 /// - `breaking_range_verdict_cache` caches evaluated commit-range verdicts
 ///   keyed by `(base_sha, head_sha, generation_id, extractor_mode)` so
-///   overlapping PR checks reuse deterministic verdicts in O(1).
+///   overlapping PR checks reuse deterministic verdicts in O(1). The last
+///   column also holds what else decides a verdict: the options, the indexed
+///   files, what built the index and a lane's delta
+///   (`dc-breaking-check/src/cache.rs`).
 pub const MIGRATION_V34_TO_V35: &str = r#"
 CREATE TABLE IF NOT EXISTS breaking_file_decl_cache (
     file_path       TEXT NOT NULL,

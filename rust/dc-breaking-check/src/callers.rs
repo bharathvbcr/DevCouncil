@@ -25,7 +25,8 @@ pub struct DiffUpdateContext {
     /// Qualified symbol names that were modified/added in each changed file.
     pub modified_symbols: BTreeSet<String>,
     /// Symbol line spans `(start_line, end_line)` in changed files (post-image).
-    pub post_symbol_spans: BTreeMap<String, (u32, u32)>,
+    /// One name can be declared more than once, as a property and its setter are.
+    pub post_symbol_spans: BTreeMap<String, Vec<(u32, u32)>>,
 }
 
 impl DiffUpdateContext {
@@ -40,13 +41,15 @@ impl DiffUpdateContext {
         }
         // 2. If we have both the caller's post-image span and diff hunks for its
         //    file, check whether any diff hunk overlaps the caller symbol's span.
-        if let (Some(&(sym_start, sym_end)), Some(hunks)) = (
+        if let (Some(spans), Some(hunks)) = (
             self.post_symbol_spans.get(caller_symbol),
             self.changed_lines.get(caller_file),
         ) {
-            return hunks
-                .iter()
-                .any(|&(h_start, h_end)| h_start <= sym_end && h_end >= sym_start);
+            return hunks.iter().any(|&(h_start, h_end)| {
+                spans
+                    .iter()
+                    .any(|&(sym_start, sym_end)| h_start <= sym_end && h_end >= sym_start)
+            });
         }
         // 3. Fallback when caller_file was modified in the diff and no finer
         //    span info exists for the caller symbol: treat as updated if the
@@ -79,11 +82,13 @@ impl<'a> CallerSource<'a> {
         targets: &[String],
         exclude_file: &str,
         min_confidence: f32,
+        cancel: &Cancel,
     ) -> anyhow::Result<Option<CallersPage>> {
+        cancel.check()?;
         match self {
             Self::Plain(store) => Ok(store.callers_page(targets, exclude_file, min_confidence)?),
             Self::Stacked(stacked) => {
-                stacked.callers_page(targets, exclude_file, min_confidence, &Cancel::new())
+                stacked.callers_page(targets, exclude_file, min_confidence, cancel)
             }
         }
     }
@@ -105,11 +110,13 @@ pub fn resolve_callers_transitive(
         min_confidence,
         max_depth,
         ctx,
+        &Cancel::new(),
     )
 }
 
 /// Walk direct and transitive callers of `at_risk_symbols` declared in `source_file`
-/// over either a standalone [`Store`] or a [`StackedStore`].
+/// over either a standalone [`Store`] or a [`StackedStore`]. An `Err` once
+/// `cancel` is tripped: a walk that stopped early is not a caller list.
 pub fn resolve_callers_transitive_from(
     source: CallerSource<'_>,
     at_risk_symbols: &[String],
@@ -117,13 +124,14 @@ pub fn resolve_callers_transitive_from(
     min_confidence: f32,
     max_depth: usize,
     ctx: &DiffUpdateContext,
+    cancel: &Cancel,
 ) -> anyhow::Result<ResolvedCallers> {
     if at_risk_symbols.is_empty() {
         return Ok(ResolvedCallers::default());
     }
 
     let capped_depth = max_depth.clamp(1, MAX_TRANSITIVE_DEPTH);
-    let page = source.callers_page(at_risk_symbols, source_file, min_confidence)?;
+    let page = source.callers_page(at_risk_symbols, source_file, min_confidence, cancel)?;
     let Some(page) = page else {
         return Ok(ResolvedCallers::default());
     };
@@ -180,7 +188,7 @@ pub fn resolve_callers_transitive_from(
             .collect();
         let frontier: Vec<String> = batch.into_iter().map(|(_, sym)| sym).collect();
 
-        let next_page = source.callers_page(&frontier, "", min_confidence)?;
+        let next_page = source.callers_page(&frontier, "", min_confidence, cancel)?;
         let Some(next_page) = next_page else {
             continue;
         };

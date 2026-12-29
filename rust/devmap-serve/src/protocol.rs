@@ -4126,7 +4126,9 @@ pub(crate) fn dispatch_with_stacked(
                 include_routes: !no_routes,
                 expected_schema_version: devmap_store::CURRENT_SCHEMA_VERSION,
             };
-            let report = dc_breaking_check::check_range(&root, store, &base, &head, &opts);
+            let report = dc_breaking_check::check_range_cancellable(
+                &root, store, None, &base, &head, &opts, cancel,
+            );
             cancel.check()?;
             let value = serde_json::to_value(report)?;
             apply_optional_budget("devmap_breaking_check", value, budget)
@@ -9123,6 +9125,74 @@ mod workspace_socket_tests {
         .expect("default status");
         assert_eq!(full["source_freshness"]["fresh"], json!(false));
 
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A caller that has gone must not leave the whole check running: a run that
+    /// went on would leave its verdict in the store's cache.
+    #[test]
+    fn a_cancelled_breaking_check_stops_and_caches_nothing() {
+        let root = crate::testdir::create("ipc-breaking-cancel");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        for body in ["def f(a):\n    return a\n", "def g(a):\n    return a\n"] {
+            std::fs::write(root.join("lib.py"), body).unwrap();
+            git(&["add", "lib.py"]);
+            git(&["commit", "-q", "-m", "change"]);
+        }
+        let extractions = devmap_extract::extract_tree(&root).unwrap();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        let store = Store::open(root.join("index.sqlite")).unwrap();
+        store.bind_repo_root(&root).unwrap();
+        store
+            .save_generation_with_metadata(
+                &extractions,
+                &resolution,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                &git(&["rev-parse", "HEAD"]),
+            )
+            .unwrap();
+        let run = |cancel: &devmap_query::Cancel| {
+            let command = IpcCommand::BreakingCheck {
+                base: "HEAD~1".to_string(),
+                head: default_breaking_check_head(),
+                min_confidence: default_breaking_check_min_confidence(),
+                max_depth: default_breaking_check_max_depth(),
+                no_cache: false,
+                no_routes: false,
+                budget: None,
+            };
+            let request = IpcRequest {
+                version: PROTOCOL_VERSION,
+                command,
+            };
+            dispatch(&store, request, cancel, &UnappliedEdits::default())
+        };
+        let cancel = devmap_query::Cancel::new();
+        cancel.cancel();
+        assert!(run(&cancel).is_err());
+        for cached in [false, true] {
+            let answer = run(&devmap_query::Cancel::new()).unwrap();
+            assert_eq!(
+                answer["cache_stats"]["range_cache_hit"],
+                json!(cached),
+                "{answer}"
+            );
+        }
         drop(store);
         let _ = std::fs::remove_dir_all(&root);
     }

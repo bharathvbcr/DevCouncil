@@ -1089,6 +1089,11 @@ fn route_matches_filter(route: &Value, filter: &str) -> bool {
     paths_match(path, query)
 }
 
+/// Whether the graph holds a route at all. Reads no source file.
+pub fn graph_has_routes(graph: &Value) -> bool {
+    !routes_from_graph(graph).0.is_empty()
+}
+
 /// Compare what a handler returns against what its callers read.
 pub fn shape_check(
     root: &Path,
@@ -1426,11 +1431,14 @@ fn push_caveat_onto_json(target: &mut Value, caveat: &crate::honesty::HonestyCav
     }
 }
 
+/// [`api_impact`] over an existing map, for a caller asking about many routes:
+/// each `api_impact` call scans the whole tree.
+///
 /// `corpus_incomplete` is why the corpus `mapped` was built from cannot
 /// support an absence claim (its analysis was partial, timed out or
 /// unreadable, or a lane's edits are not in it), or `None` when it can or the
 /// caller has no store to ask.
-fn api_impact_over(mapped: &Value, target: &str, corpus_incomplete: Option<&str>) -> Value {
+pub fn api_impact_over(mapped: &Value, target: &str, corpus_incomplete: Option<&str>) -> Value {
     let matched: Vec<&Value> = mapped["routes"]
         .as_array()
         .into_iter()
