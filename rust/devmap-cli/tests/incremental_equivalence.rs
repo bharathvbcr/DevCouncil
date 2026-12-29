@@ -476,6 +476,87 @@ fn stored_edges_that_disagree_with_a_fresh_resolution_are_replaced_not_carried()
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+/// A dead row can cite a call in another file. Moving that call inside a body
+/// changes no edge, no unresolved reference and no declaration, only the byte
+/// the row of the file nobody edited cites.
+///
+/// The broken script makes the status `Partial`, as a real repository's is. The
+/// scoped analysis carries that, so the store is what has to see the moved byte.
+#[test]
+fn a_dead_row_citing_a_call_that_moved_in_another_file_is_not_carried() {
+    let root = scratch("moved-dead-evidence");
+    let cold_root = scratch("moved-dead-evidence-cold");
+    write_independent_tree(&root);
+    let caller = |body: &str| format!("def run(thing):\n    {body}\n    return 0\n");
+    for (path, text) in [
+        (
+            "src/broken.py",
+            "def ok():\n    return 1\n\n\n?? !! ))) (((\n\n\ndef after():\n    return ok()\n",
+        ),
+        ("src/owner.py", "def settle():\n    return 1\n"),
+    ] {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+    std::fs::write(root.join("src/user.py"), caller("pass; thing.settle()")).unwrap();
+    build(&root);
+
+    let rows = |root: &std::path::Path| {
+        devmap_store::Store::open(db_path(root))
+            .unwrap()
+            .latest_dead_symbols()
+            .unwrap()
+    };
+    let cited = |root: &std::path::Path| {
+        let evidence = rows(root)
+            .into_iter()
+            .find(|row| row.file_path == "src/owner.py" && row.symbol_name == "settle")
+            .expect("a function no edge reaches has a dead row")
+            .evidence
+            .expect("a row something may reach cites the site");
+        assert_eq!(evidence.first_path.as_deref(), Some("src/user.py"));
+        evidence.first_byte.expect("the cited site has a byte")
+    };
+    let before = cited(&root);
+
+    let swapped = caller("thing.settle(); pass");
+    for (what, source, carried) in [
+        ("the call moves", swapped.clone(), false),
+        (
+            "nothing the rows read moves",
+            format!("{swapped}\n# a note\n"),
+            true,
+        ),
+    ] {
+        std::fs::write(root.join("src/user.py"), source).unwrap();
+        let out = build_json(&root);
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(true),
+            "{what}: {out}"
+        );
+        let _ = cold_generation(&root, &cold_root);
+        assert_eq!(
+            cited(&cold_root) + 6,
+            before,
+            "{what}: `pass; ` was 6 bytes"
+        );
+        // Every stored field, evidence included; `dead` leaves it out.
+        assert_eq!(
+            format!("{:#?}", rows(&root)),
+            format!("{:#?}", rows(&cold_root)),
+            "{what}"
+        );
+        assert_eq!(
+            out["persist_fast_path"]["dead_symbols_carried"].as_bool(),
+            Some(carried),
+            "{what}: {out}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cold_root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Two calls swap receivers and every unresolved name stays. `ext` is an import,
 /// so `ext.gone()` is known to mean something else; `thing` is anything, so
 /// `thing.gone()` may be the `gone` nothing else calls, which is then no longer
