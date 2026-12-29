@@ -557,6 +557,193 @@ fn a_dead_row_citing_a_call_that_moved_in_another_file_is_not_carried() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A delta build holds only part of the corpus, and its report is of all of it.
+///
+/// Two trees. The first holds files that failed to parse, which the report lists
+/// whether or not this build read them. The second holds none, and its
+/// `unresolved_*` tallies are counted from the store.
+#[test]
+fn a_delta_build_reports_the_whole_tree() {
+    let failed_paths = |out: &serde_json::Value| -> Vec<String> {
+        out["parse_failed_files"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no parse_failed_files list: {out}"))
+            .iter()
+            .map(|row| row["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let note_last_module = |root: &std::path::Path, body: &str| {
+        std::fs::write(
+            root.join("src/mod_19.py"),
+            format!("def leaf_19():\n    return 19\n\n\ndef caller_19():\n    return {body}\n"),
+        )
+        .unwrap();
+    };
+
+    // No linked grammar reads `.vb`, so it is a failed parse, not a partial one,
+    // and one that leaves the analysis `Ok`: no Python file can be called from it.
+    let root = scratch("delta-report-failed");
+    let cold_root = scratch("delta-report-failed-cold");
+    write_independent_tree(&root);
+    let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+    write("src/broken.vb", "kept()\n");
+    let first = build_json(&root);
+    assert_eq!(failed_paths(&first), ["src/broken.vb"], "{first}");
+
+    type Edit<'a> = (&'a str, Box<dyn Fn() + 'a>, &'a [&'a str]);
+    let edits: [Edit; 10] = [
+        (
+            "an unrelated edit",
+            Box::new(|| note_last_module(&root, "leaf_19()  # a note")),
+            &["src/broken.vb"],
+        ),
+        (
+            "an edit that changes a fact",
+            Box::new(|| note_last_module(&root, "leaf_19() + len([])")),
+            &["src/broken.vb"],
+        ),
+        (
+            "the broken file edited",
+            Box::new(|| write("src/broken.vb", "kept(1)\n")),
+            &["src/broken.vb"],
+        ),
+        (
+            "a second broken file",
+            Box::new(|| write("src/second.vb", "other()\n")),
+            &["src/broken.vb", "src/second.vb"],
+        ),
+        (
+            "a broken notebook",
+            Box::new(|| write("src/note.ipynb", "{")),
+            &["src/broken.vb", "src/note.ipynb", "src/second.vb"],
+        ),
+        (
+            "the notebook is fixed",
+            Box::new(|| {
+                write(
+                    "src/note.ipynb",
+                    "{\"cells\": [], \"metadata\": {\"language_info\": {\"name\": \"python\"}}, \"nbformat\": 4, \"nbformat_minor\": 5}\n",
+                )
+            }),
+            &["src/broken.vb", "src/second.vb"],
+        ),
+        (
+            "a broken file renamed",
+            Box::new(|| {
+                std::fs::rename(root.join("src/second.vb"), root.join("src/third.vb")).unwrap()
+            }),
+            &["src/broken.vb", "src/third.vb"],
+        ),
+        (
+            "a broken file deleted",
+            Box::new(|| std::fs::remove_file(root.join("src/broken.vb")).unwrap()),
+            &["src/third.vb"],
+        ),
+        (
+            "a broken file now ignored",
+            Box::new(|| write(".ignore", "src/third.vb\n")),
+            &[],
+        ),
+        (
+            "an unrelated edit of a tree with none left",
+            Box::new(|| note_last_module(&root, "leaf_19()")),
+            &[],
+        ),
+    ];
+    for (what, edit, expected) in edits {
+        edit();
+        let out = build_json(&root);
+        let _ = std::fs::remove_dir_all(&cold_root);
+        copy_tree(&root, &cold_root);
+        let cold = build_json(&cold_root);
+        assert_eq!(failed_paths(&cold), expected, "{what}: {cold}");
+        assert_eq!(
+            out["parse_failed_files"], cold["parse_failed_files"],
+            "{what}: {out}"
+        );
+        // A delta build takes both routes, over the slice and over the
+        // reassembled graph; a file added or removed is a full build.
+        let scoped = match what {
+            "an unrelated edit" => Some(true),
+            "an edit that changes a fact" => Some(false),
+            _ => None,
+        };
+        if let Some(scoped) = scoped {
+            assert_eq!(out["delta_index_used"].as_bool(), Some(true), "{out}");
+            assert_eq!(
+                out["persist_fast_path"]["scoped_stage2_stage3"].as_bool(),
+                Some(scoped),
+                "{what}: {out}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&cold_root);
+
+    // The text summary counts from the same list.
+    write("src/broken.vb", "kept()\n");
+    build(&root);
+    note_last_module(&root, "leaf_19()  # again");
+    let text = Command::new(devmap())
+        .args(["build", "."])
+        .current_dir(&root)
+        .output()
+        .expect("devmap build");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&text.stdout),
+        String::from_utf8_lossy(&text.stderr)
+    );
+    assert!(text.contains("Parse failed: 1 file(s)"), "{text}");
+    let _ = std::fs::remove_dir_all(&root);
+
+    let root = scratch("delta-report-tallies");
+    write_independent_tree(&root);
+    std::fs::write(
+        root.join("src/open.py"),
+        "import os\n\n\ndef run(thing, callback):\n    print(len(thing))\n    os.getcwd()\n    thing.method()\n    callback()\n    nowhere()\n",
+    )
+    .unwrap();
+    build(&root);
+    note_last_module(&root, "leaf_19()  # a note");
+    let delta = build_json(&root);
+    assert_eq!(delta["delta_index_used"].as_bool(), Some(true), "{delta}");
+    assert_eq!(
+        delta["persist_fast_path"]["scoped_stage2_stage3"].as_bool(),
+        Some(true),
+        "the tallies must be those of a build that did not reassemble the graph: {delta}"
+    );
+    let full = Command::new(devmap())
+        .args(["--json", "build", ".", "--full"])
+        .current_dir(&root)
+        .output()
+        .expect("devmap --json build --full");
+    assert!(
+        full.status.success(),
+        "build --full failed: {}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let full: serde_json::Value = serde_json::from_slice(&full.stdout).unwrap();
+    assert_eq!(full["delta_index_used"].as_bool(), Some(false), "{full}");
+    let tallies = |out: &serde_json::Value| -> Vec<(String, u64)> {
+        out.as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.starts_with("unresolved_"))
+            .map(|(key, count)| (key.clone(), count.as_u64().unwrap()))
+            .collect()
+    };
+    assert!(
+        tallies(&full)
+            .iter()
+            .filter(|(_, count)| *count > 0)
+            .count()
+            >= 4,
+        "fixture precondition: several tallies to compare: {full}"
+    );
+    assert_eq!(tallies(&delta), tallies(&full));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Two calls swap receivers and every unresolved name stays. `ext` is an import,
 /// so `ext.gone()` is known to mean something else; `thing` is anything, so
 /// `thing.gone()` may be the `gone` nothing else calls, which is then no longer
