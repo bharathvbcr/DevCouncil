@@ -291,8 +291,15 @@ fn a_build_that_reused_files_records_what_the_whole_tree_was_charged() {
             meta.usage.evidence_bytes,
         ]
     };
-    // `--lsp` writes the per-file blobs the next build reuses.
-    run_devmap_json(&root, &["build", ".", "--lsp"]);
+    // `--lsp` writes the per-file blobs the next build reuses. An empty PATH
+    // keeps the host's language servers out of it.
+    let seeded = Command::new(devmap())
+        .args(["--json", "build", ".", "--lsp"])
+        .current_dir(&root)
+        .env("PATH", "")
+        .output()
+        .expect("run devmap build --lsp");
+    assert!(seeded.status.success(), "{seeded:?}");
     // A new file cannot be applied in place, so the tree is indexed again.
     std::fs::write(root.join("added.py"), "def added():\n    pass\n").unwrap();
     let inc = run_devmap_json(&root, &["build", "."]);

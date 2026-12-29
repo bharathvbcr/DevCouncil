@@ -449,7 +449,8 @@ pub struct ResolutionStateSnapshot {
     pub file_index_deps: BTreeMap<String, Vec<u64>>,
     /// Compact per-file seam facts for incremental cross-language seam resolution.
     pub seam_state: super::seams::SeamIndexState,
-    /// Budget usage recorded by the last full resolve.
+    /// What the whole tree has been charged: by the last full resolve and by
+    /// every pass that kept some of it since.
     pub usage: ResolutionBudgetUsage,
 }
 
