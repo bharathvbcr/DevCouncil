@@ -1,10 +1,12 @@
 package testsupport
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -73,9 +75,10 @@ func noCargoMode(t testing.TB) bool {
 // path must exist and be older than the binary. A missing or unparseable
 // dep-info is refused as unverifiable.
 //
-// Entries inside git metadata (a .git component) are skipped: they are a build
-// script's rerun triggers for embedded version info, not compiled source, and
-// in a linked worktree .git is a file. Manifests are checked only inside the
+// Entries inside git metadata (a .git component, or a file git itself names, see
+// gitTriggers) are skipped: they are a build script's rerun triggers for embedded
+// version info, not compiled source, and in a linked worktree .git is a file.
+// Manifests are checked only inside the
 // workspace. The trade-off: a path dependency outside the workspace keeps its
 // listed sources checked but not its Cargo.toml. If every entry is skipped as git
 // metadata the binary is refused as unverifiable.
@@ -113,7 +116,8 @@ func prebuiltBinary(t testing.TB, crates, crate, binary string) (path string, ok
 	prebuiltMu.Lock()
 	cached, done := prebuiltDone[key]
 	prebuiltMu.Unlock()
-	if done {
+	// A copy that has gone since is published again, after the same checks.
+	if done && reuseCopy(cached) {
 		return cached, true
 	}
 	if stale, err := staleSource(crates, crate, binary, override, info.ModTime()); err != nil {
@@ -165,14 +169,15 @@ func staleSource(crates, crate, binary, path string, built time.Time) (string, e
 	if err != nil {
 		return "", fmt.Errorf("dep-info %s is unusable (%v), so whether the binary is current cannot be told", depInfo, err)
 	}
+	triggers := gitTriggers(filepath.Join(crates, crate))
 	var sources []string
 	for _, src := range listed {
 		// An entry inside git metadata is a build script's rerun trigger for
-		// embedded version info (devmap-cli's build.rs lists ../../.git/HEAD and
-		// .git/index), not compiled source. In a linked worktree .git is a file,
+		// embedded version info (devmap-cli's build.rs lists HEAD and the
+		// index, among others), not compiled source. In a linked worktree .git is a file,
 		// so the path cannot even be opened, and .git/index changes on most git
 		// operations, which would make the binary look stale constantly.
-		if inGitMetadata(src) {
+		if inGitMetadata(src) || triggers.names(src) {
 			continue
 		}
 		sources = append(sources, filepath.Clean(src))
@@ -235,6 +240,65 @@ func inGitMetadata(path string) bool {
 		}
 	}
 	return false
+}
+
+// gitFiles are the paths git gives for the files a build script can watch.
+type gitFiles struct {
+	files []string
+	refs  string
+}
+
+// gitTriggers asks git where it keeps, for the repository dir is in, the files
+// devmap-cli's build.rs watches. The git directory of a worktree of a bare
+// repository, or of a --separate-git-dir checkout, has no .git component. The
+// files are named one by one, not by their directory: a bare repository can hold
+// its own worktrees, and their sources are compiled. When git does not answer,
+// nothing more is skipped, so the binary is refused rather than trusted.
+func gitTriggers(dir string) gitFiles {
+	// Git runs in the resolved directory and may answer relative to it.
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return gitFiles{}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), gitTriggersBound)
+	defer cancel()
+	names := []string{"HEAD", "index", "logs/HEAD", "packed-refs", "refs"}
+	args := []string{"rev-parse"}
+	for _, name := range names {
+		args = append(args, "--git-path", name)
+	}
+	cmd, err := proc.GitCommand(ctx, dir, args...)
+	if err != nil {
+		return gitFiles{}
+	}
+	out := &proc.CappedBuffer{Limit: 1 << 16}
+	cmd.Stdout = out
+	cmd.WaitDelay = time.Second
+	if err, timedOut := proc.RunBounded(ctx, cmd.Run); err != nil || timedOut {
+		return gitFiles{}
+	}
+	paths := strings.Split(strings.TrimSpace(string(out.Bytes())), "\n")
+	if len(paths) != len(names) {
+		return gitFiles{}
+	}
+	for i, path := range paths {
+		path = filepath.FromSlash(strings.TrimSpace(path))
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(dir, path)
+		}
+		paths[i] = path
+	}
+	last := len(paths) - 1
+	return gitFiles{files: paths[:last], refs: paths[last]}
+}
+
+// gitTriggersBound caps the one git read gitTriggers makes.
+const gitTriggersBound = 10 * time.Second
+
+// names reports whether path is one of the files, or is in refs.
+func (g gitFiles) names(path string) bool {
+	path = filepath.Clean(path)
+	return slices.Contains(g.files, path) || g.refs != "" && within(g.refs, path)
 }
 
 // within reports whether dir is root or lies below it, lexically.

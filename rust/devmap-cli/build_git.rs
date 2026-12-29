@@ -3,7 +3,8 @@
 //! This file is shared: `build.rs` declares it as a module and
 //! `tests/the_build_script_bounds_its_git_reads.rs` includes it by path, so the
 //! build script's behaviour under a git that never answers is tested on the code
-//! the build script runs, not on a copy.
+//! the build script runs, not on a copy. The tests in
+//! `tests/the_build_script_watches_files_that_exist.rs` reach it through there.
 //!
 //! Why it exists: this repository sets `core.fsmonitor=true`. When a worktree's
 //! builtin fsmonitor daemon stops answering, `git status` blocks forever in
@@ -14,7 +15,7 @@
 
 use std::ffi::OsStr;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -106,4 +107,118 @@ pub fn build_id(hash: Option<&str>, dirty: Option<bool>) -> String {
         (Some(hash), Some(false)) => hash.to_string(),
         (Some(hash), None) => format!("{hash}-dirty-unknown"),
     }
+}
+
+/// Ask git where it keeps `names` for `repo`. `None` when it did not say.
+fn git_paths(
+    program: &OsStr,
+    repo: &Path,
+    names: &[&str],
+    bound: Duration,
+) -> Option<Vec<PathBuf>> {
+    let mut args = vec!["rev-parse", "--path-format=absolute"];
+    for name in names {
+        args.extend(["--git-path", name]);
+    }
+    let answer = bounded_git(program, repo, &args, bound)?;
+    // A git older than 2.31 does not know `--path-format` and prints it back as
+    // a line. The paths after it are absolute in a linked worktree.
+    let paths: Vec<PathBuf> = answer
+        .lines()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .collect();
+    (paths.len() == names.len()).then_some(paths)
+}
+
+/// The files that change when the current commit moves, for a repository that
+/// keeps no `HEAD` log. `None` when they cannot be named: git did not answer, or
+/// the refs are not files (reftable).
+fn watched_tip(program: &OsStr, repo: &Path, head: &Path, bound: Duration) -> Option<Vec<PathBuf>> {
+    let Some(branch) = bounded_git(program, repo, &["symbolic-ref", "-q", "HEAD"], bound) else {
+        // A detached `HEAD` holds the commit itself, and is watched already.
+        let held = std::fs::read_to_string(head).ok()?;
+        let held = held.trim();
+        let detached = !held.is_empty() && held.bytes().all(|b| b.is_ascii_hexdigit());
+        return detached.then(Vec::new);
+    };
+    let paths = git_paths(program, repo, &[&branch, "packed-refs"], bound)?;
+    let [loose, packed] = paths.as_slice() else {
+        return None;
+    };
+    if loose.is_file() {
+        return Some(vec![loose.clone()]);
+    }
+    // The tip is packed. The next commit leaves that file alone and creates the
+    // loose one, which changes the closest directory that is there.
+    let parent = loose.ancestors().skip(1).find(|path| path.exists())?;
+    (packed.is_file() && parent.is_dir()).then(|| vec![packed.clone(), parent.to_path_buf()])
+}
+
+/// The git files whose change means the embedded build id must be read again.
+///
+/// Git is asked where they are. In a linked worktree `.git` is a file, so
+/// `<repo>/.git/HEAD` does not exist there, and cargo re-runs a build script on
+/// every build while a watched path is missing: each build of `devmap` in a
+/// worktree relinked it, with different bytes every time.
+///
+/// `HEAD` alone names a branch and does not change when the branch moves. The
+/// index changes on most commits and the `HEAD` log on every one, including
+/// `commit --amend` and `reset --soft`. A repository may keep no log. There the
+/// branch tip is watched, and if that cannot be found, the missing log is: a
+/// script that runs on every build is better than a stale id.
+///
+/// When git cannot answer, the paths of an ordinary checkout are returned. They
+/// are right in one, and anywhere else they are missing, so the next build
+/// tries again rather than keeping an id nobody could read.
+pub fn watched_git_files(program: &OsStr, repo: &Path, bound: Duration) -> Vec<PathBuf> {
+    let paths = git_paths(program, repo, &["HEAD", "index", "logs/HEAD"], bound);
+    let Some([head, index, log]) = paths.as_deref() else {
+        return vec![repo.join(".git/HEAD"), repo.join(".git/index")];
+    };
+    let mut watched = vec![head.clone(), index.clone()];
+    if log.is_file() {
+        watched.push(log.clone());
+    } else {
+        let tip = watched_tip(program, repo, head, bound);
+        watched.extend(tip.unwrap_or_else(|| vec![log.clone()]));
+    }
+    watched
+}
+
+/// Files outside the Rust workspace, relative to the repository, that the crates
+/// linked into `devmap` embed with `include_str!`. A test finds any that is
+/// missing here.
+const EMBEDDED_FROM_OUTSIDE: [&str; 2] = [
+    "antigravity/sidecars/devmap/sidecar.json",
+    "protocols/devmap/tools.v1.json",
+];
+
+/// The sources whose edit can turn a clean build id into a dirty one.
+///
+/// Watching any path turns off cargo's default of re-running the script when
+/// the package changes, and that default never covered the other crates linked
+/// into `devmap`. Without these, a build after an uncommitted edit would still
+/// carry the clean id of the commit before it.
+///
+/// Only paths that exist are returned, and never `target/`, which every build
+/// writes to.
+pub fn watched_sources(workspace: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut candidates = vec![
+        workspace.join("Cargo.toml"),
+        workspace.join("Cargo.lock"),
+        workspace.join("vendor"),
+    ];
+    candidates.extend(EMBEDDED_FROM_OUTSIDE.map(|path| workspace.join("..").join(path)));
+    for entry in std::fs::read_dir(workspace)? {
+        let member = entry?.path();
+        if member.join("Cargo.toml").is_file() {
+            for name in ["Cargo.toml", "build.rs", "src", "assets", "skills"] {
+                candidates.push(member.join(name));
+            }
+        }
+    }
+    candidates.retain(|path| path.exists());
+    candidates.sort();
+    Ok(candidates)
 }

@@ -228,6 +228,116 @@ func TestPublishArtifactReplacesACopyOfTheWrongSize(t *testing.T) {
 	}
 }
 
+// age makes the copy at path look last used d ago. Its directory carries the
+// time, because the file inside is never rewritten.
+func age(t *testing.T, path string, d time.Duration) {
+	t.Helper()
+	then := time.Now().Add(-d)
+	if err := os.Chtimes(filepath.Dir(path), then, then); err != nil {
+		t.Fatalf("age %s: %v", path, err)
+	}
+}
+
+func exists(t *testing.T, path string) bool {
+	t.Helper()
+	_, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lstat %s: %v", path, err)
+	}
+	return err == nil
+}
+
+// TestPublishingRemovesCopiesNobodyHasUsedLately covers the pile-up: every
+// distinct build leaves a copy (265 MB for a debug devmap) and nothing removed
+// them, so one worktree collected 34 in a day. What must survive matters as
+// much: a copy another test process may be about to run, and anything in the
+// directory that is not one of these copies.
+func TestPublishingRemovesCopiesNobodyHasUsedLately(t *testing.T) {
+	target := t.TempDir()
+	publish := func(binary, content string) string {
+		t.Helper()
+		path, err := publishArtifact(target, binary, []byte(content))
+		if err != nil {
+			t.Fatalf("publishArtifact: %v", err)
+		}
+		return path
+	}
+	old := publish("devmap", "an old build")
+	oldOther := publish("dcstore", "an old build of another binary")
+	recent := publish("devmap", "a recent build")
+
+	parent := filepath.Join(target, testBinDir)
+	kept := []string{
+		filepath.Join(parent, "notes", "file"),
+		filepath.Join(parent, "devmap-not-a-hash", "file"),
+		filepath.Join(parent, "devmap-0123456789abcdef0", "file"),
+	}
+	for _, path := range kept {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("not a copy"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		age(t, path, 1000*time.Hour)
+	}
+	age(t, old, 1000*time.Hour)
+	age(t, oldOther, 1000*time.Hour)
+	age(t, recent, time.Hour)
+
+	current := publish("devmap", "the current build")
+	for _, path := range []string{old, oldOther} {
+		if exists(t, filepath.Dir(path)) {
+			t.Errorf("%s was last used 1000 hours ago and is still there", path)
+		}
+	}
+	for _, path := range append(kept, recent, current) {
+		if !exists(t, path) {
+			t.Errorf("%s was removed", path)
+		}
+	}
+}
+
+// TestReusingACopyCountsAsUsingIt covers a build that does not change for a
+// long time. Its copy is old by the time it was written, and removing it would
+// take a file a concurrent test was just handed.
+func TestReusingACopyCountsAsUsingIt(t *testing.T) {
+	target := t.TempDir()
+	data := []byte("a build that does not change")
+	path, err := publishArtifact(target, "devmap", data)
+	if err != nil {
+		t.Fatalf("publishArtifact: %v", err)
+	}
+	age(t, path, 1000*time.Hour)
+	if again, err := publishArtifact(target, "devmap", data); err != nil || again != path {
+		t.Fatalf("republishing the same bytes = %q, %v; want %q", again, err, path)
+	}
+	if _, err := publishArtifact(target, "devmap", []byte("another build")); err != nil {
+		t.Fatalf("publishArtifact: %v", err)
+	}
+	if !exists(t, path) {
+		t.Fatalf("%s was handed out a moment ago and has been removed", path)
+	}
+}
+
+// TestACopyIsKeptForAtLeastADay covers a laptop that sleeps during a run: the
+// wall clock moves on while the test's own deadline does not, and a copy that is
+// still being run was removed by the next process to publish.
+func TestACopyIsKeptForAtLeastADay(t *testing.T) {
+	target := t.TempDir()
+	path, err := publishArtifact(target, "dcstore", []byte("a build in use"))
+	if err != nil {
+		t.Fatalf("publishArtifact: %v", err)
+	}
+	age(t, path, 23*time.Hour)
+	if _, err := publishArtifact(target, "devmap", []byte("another build")); err != nil {
+		t.Fatalf("publishArtifact: %v", err)
+	}
+	if !exists(t, path) {
+		t.Fatalf("%s was used 23 hours ago and has been removed", path)
+	}
+}
+
 // There is deliberately no test here for publishArtifact's deferred
 // os.Remove of its staging file. One was written and then removed: on the
 // success path os.Rename moves that file to its final name, so nothing is left

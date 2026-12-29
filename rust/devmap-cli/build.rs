@@ -6,7 +6,9 @@
 
 mod build_git;
 
-use build_git::{bounded_git, build_id, dirty_env, dirty_state, GIT_BOUND};
+use build_git::{
+    bounded_git, build_id, dirty_env, dirty_state, watched_git_files, watched_sources, GIT_BOUND,
+};
 use std::ffi::OsStr;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,16 +16,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn main() {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     let repo = Path::new(&manifest).join("../..");
-    println!(
-        "cargo:rerun-if-changed={}",
-        repo.join(".git/HEAD").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        repo.join(".git/index").display()
-    );
-
     let git = OsStr::new("git");
+    let workspace = Path::new(&manifest).join("..");
+    let sources = watched_sources(&workspace)
+        .unwrap_or_else(|err| panic!("cannot list {}: {err}", workspace.display()));
+    for path in watched_git_files(git, &repo, GIT_BOUND)
+        .into_iter()
+        .chain(sources)
+    {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+
     let hash = bounded_git(git, &repo, &["rev-parse", "--short=12", "HEAD"], GIT_BOUND);
     // `None` is "could not be read in time" (a hung fsmonitor daemon, say), which
     // is not the same claim as clean. With no hash there is no checkout to be
