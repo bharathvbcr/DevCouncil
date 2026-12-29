@@ -84,31 +84,12 @@ because the scanners do not ask for the time: 24,000 nested `"$(` in double quot
 no answer in 75 s (nor did 6,000 before this change), and 96 KB of unclosed
 `$(( '['` took 27 s (13 s before).
 
-## What is still open
+## What was still open, and what is now
 
-These are older than this change. The first is allowed in every posture.
+The forms this change left open are closed by the shell parser that reads a line
+beside the gate. [Its own note](shell-parser-security-impact.md) lists what neither
+reader finds. One note from here still holds:
 
-- `echo "${x:-"it's"}"⏎cat .env`: a quote within `${…}` within quotes.
-- `((1')); cat .env`: to zsh a quote in `((…))` is no quote, so the brackets close there
-  and the next command runs. Allowed in dev and yolo, refused softly in strict. Bash
-  cannot read the line at all.
-- `echo "$(case a in a) cat .env;; esac)"`: the bracket of a `case` pattern ends the
-  substitution for the gate. Allowed in dev and yolo, refused softly in strict.
-- `if [[ a == a ]] { cat .env }`, which only zsh reads. The same verdicts.
-- `cat .env;`, `cat .env&`, `cat .env>&2` and `cat .env>/dev/null`, with an operator
-  written against the name: allowed in strict with a task that allows `*`. Found by the
-  session on `fix/github-alerts-triage`, and to be fixed there.
-- `cat <<EOF⏎it's⏎EOF⏎cat .env`: a quote in a heredoc's body. Refused, but a host may
-  soften it.
-- `echo a # it's⏎touch f⏎git apply p.patch # it's`, with a task that does not allow
-  `touch`: refused softly for `touch` in strict, which hides the hard refusal for the
-  files `git apply` does not name. Without the comment the gate always did that. To be
-  fixed in `gate/gate.go` on `fix/github-alerts-triage`.
-- `(cmd /c x)` and `f() { cmd /c x; }; f`: refused, but a host may soften it, which it may
-  not for `cmd /c x`.
-- `f() { tee AGENTS.md; }; f`, `case a in a) tee AGENTS.md;; esac` and
-  `for ((…)) { tee AGENTS.md; }`: the file is not named among the writes. Strict and
-  dev refuse them in a way a host may soften, and yolo lets them pass.
 - Lines typed into an interactive zsh. After a syntax error it drops that line and
   reads the next as new, so a quote the gate sees as open may never have opened. A
   host that hands over the whole command (`zsh -c`) is not affected: the shell

@@ -44,7 +44,7 @@ others not.
 - Lines that cannot be read, as defined above, are refused when they were allowed. A
   documentation snippet with `<placeholder>` or `...` in it is the usual case. The parser
   also fails on a few lines that a shell reads: `echo "${x:-it's}"`, an operator in a
-  variable (`$((a $op b))`), and zsh's `cmd &; cmd` and `if [[ a ]] cmd`. A pattern only
+  variable (`$((a $op b))`), a comment after `let` (`let i++ # next`), and zsh's `cmd &; cmd` and `if [[ a ]] cmd`. A pattern only
   zsh reads beside a quoted `$(` or backtick (``rg '`x`' **/*.md(.N)``) is refused too.
 - A command in a function or a `case` branch is refused as it is alone, where the line was
   allowed or refused softly before: `f() { git merge-tree a b; }`. That includes a function

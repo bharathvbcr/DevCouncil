@@ -142,7 +142,7 @@ func TestParseLineIsBounded(t *testing.T) {
 }
 
 func TestParseLineSaysWhatItCannotRead(t *testing.T) {
-	for _, line := range []string{"echo $((a $op b))", "cat 'f", "a=(w <->\xff", "echo $(('$(cat f'))", "echo $((a[\"\\$(cat f)\"]))", "echo $(($'\\044(cat f)'))", "ls *.go(N); echo $\\\n(cat f)", "ls *.go(N) ${x:s/'$(cat f)'/b/}", "ls *.go(N); echo '$(cat f)'", strings.Repeat("(", 20000)} {
+	for _, line := range []string{"echo $((a $op b))", "let i++ # next", "cat 'f", "a=(w <->\xff", "echo $(('$(cat f'))", "echo $((a[\"\\$(cat f)\"]))", "echo $(($'\\044(cat f)'))", "ls *.go(N); echo $\\\n(cat f)", "ls *.go(N) ${x:s/'$(cat f)'/b/}", "ls *.go(N); echo '$(cat f)'", strings.Repeat("(", 20000)} {
 		if parseLine(line, nil).unread == nil {
 			t.Errorf("parseLine(%.40q) reads the line; want an error", line)
 		}

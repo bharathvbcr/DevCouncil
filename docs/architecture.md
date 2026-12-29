@@ -273,16 +273,18 @@ and hosted GitHub App server (`cmd/devcouncil-app`,
   declaration span and changed line regardless of git diff config, tags verdicts
   with index maker/options/lane delta, never caches degraded reports, and stops
   on MCP cancellation or timeout.
-- **Incremental reviews & thread resolution:** `prgate` and `prgateapp`
-  propagate `last_reviewed_sha` from the newest finished review (falling back
-  to the full `base..head` slice on force-push or unreachable commits), render
-  GitHub suggestion blocks for single-line patches (`review_render.go`), and
-  auto-resolve addressed review threads via GraphQL `ResolveReviewThread`
-  (`github_request.go`, keeping unmatched threads open).
+- **Incremental reviews & thread resolution:** `prgateapp` starts a review at the
+  head of the last clean, complete review of the same base branch
+  (`last_reviewed_sha`), and reviews the full `base..head` after a review with
+  findings, a force-push or an unreachable commit. `prgate` renders GitHub
+  suggestion blocks for single-line patches (`review_render.go`). Addressed
+  review threads are resolved via GraphQL `ResolveReviewThread`
+  (`github_request.go`), and unmatched threads stay open.
 - **Signed PR write approvals:** [`policy/approval_ticket.go`](../backend/go_orchestrator/policy/approval_ticket.go)
-  defines Ed25519-signed, single-use v1 approval tickets binding PR mutations
-  (`create`, `review`, `ready`, `merge`, `close`, `reopen`) to an exact
-  `plan_digest` SHA-256 and `head_oid`.
+  is a library for Ed25519-signed, single-use v1 approval tickets, with which a
+  host can bind a PR mutation (`create`, `review`, `ready`, `merge`, `close`,
+  `reopen`) to a `plan_digest` SHA-256 and `head_oid`. The command gate does not
+  read tickets; see [SECURITY_BOUNDARIES](SECURITY_BOUNDARIES.md).
 - **Fail-closed GitHub egress:** Every report and review passes `dcredact`
   redaction and active-Markdown stripping before publication; live progress
   updates render solely from closed enums and bounded integers.
