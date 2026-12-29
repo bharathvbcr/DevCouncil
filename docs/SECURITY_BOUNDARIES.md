@@ -300,7 +300,10 @@ is read, and a commit that is no longer the head is not sent. If GitHub cannot b
 review is sent. The same pull request, base and head are dispatched once per 24 hours
 and process unless the attempt failed. An entitled review that could not be started
 gets a failed `devcouncil/manvi-review` check with a fixed reason; a repository
-without the entitlement gets no such check. A review with no result after
+without the entitlement gets no such check. A draft is gated but not sent for a paid
+review: its `devcouncil/manvi-review` check is `action_required`, which does not
+satisfy a required check, until marking it ready (`ready_for_review`) starts the review.
+A pull request turned back into a draft while its gate runs is still reviewed. A review with no result after
 `--review-deadline` (`DEVCOUNCIL_REVIEW_DEADLINE`, default `60m`) is completed as
 a failure; a valid result that arrives later replaces it. The deadline is tracked in
 memory, so a review that is pending across a restart is not timed out.

@@ -62,10 +62,11 @@ type PullRequestChanges struct {
 // RequestsRun reports whether the event can change the gate's verdict. A
 // retarget keeps the head commit, so without a run the checks posted for the
 // old base branch would go on standing for the new one. Other edits touch only
-// the title or description.
+// the title or description. Leaving draft changes no verdict either, but it is
+// what a paid review waits for (postDraftReviewCheck).
 func (e PullRequestEvent) RequestsRun() bool {
 	switch e.Action {
-	case "opened", "synchronize", "reopened":
+	case "opened", "synchronize", "reopened", "ready_for_review":
 		return true
 	case "edited":
 		return e.Changes != nil && e.Changes.Base != nil
@@ -97,6 +98,7 @@ type PullRequestBody struct {
 	State  string       `json:"state"`
 	Title  string       `json:"title,omitempty"`
 	Body   string       `json:"body,omitempty"`
+	Draft  bool         `json:"draft,omitempty"`
 	Base   GitCommitRef `json:"base"`
 	Head   GitCommitRef `json:"head"`
 	// UpdatedAt orders the events of one pull request. Kept as text so that an
