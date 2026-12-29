@@ -650,3 +650,90 @@ fn a_warm_entry_keeps_what_the_whole_tree_was_charged() {
         }
     }
 }
+
+/// A warm daemon keeps its index only while a cold one would build the same. A
+/// Go file nobody indexes, appearing beside an edit, changes what a call in its
+/// package may bind to though no indexed file's symbols or imports change.
+#[test]
+fn an_unindexed_go_file_beside_an_edit_is_answered_like_a_cold_index() {
+    let start = [
+        // Hidden from the index, so only the directory listing shows it.
+        (".gitignore", "zz_*.go\n"),
+        ("go.mod", "module example.com/x\n\ngo 1.27\n"),
+        (
+            "api/handler.go",
+            "package api\n\nfunc Handle(id string) {\n\tif job, ok := lookup(id); ok {\n\t\tjob.record(7)\n\t}\n}\n",
+        ),
+        (
+            "api/job.go",
+            "package api\n\ntype Job struct {\n\tbuf []int\n}\n\nfunc (j *Job) record(e int) {\n\tj.buf = append(j.buf, e)\n}\n",
+        ),
+    ];
+    let edit = [
+        (
+            "api/zz_gen.go",
+            "package api\n\ntype Other struct{}\n\nfunc (Other) record(e int) {}\n",
+        ),
+        ("z.py", "def z():\n    return 2\n"),
+    ];
+    let write = |fixture: &Fixture, files: &[(&str, &str)]| {
+        for (path, source) in files {
+            let path = fixture.root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, source).unwrap();
+        }
+    };
+    let repository = |label: &str| {
+        let fixture = Fixture::new(label);
+        // An ignore file counts only inside a repository.
+        let git = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&fixture.root)
+            .status()
+            .expect("git init");
+        assert!(git.success());
+        write(&fixture, &start);
+        fixture
+    };
+    let bound = |fixture: &Fixture| {
+        fixture
+            .store()
+            .latest_edges_for_test()
+            .unwrap()
+            .iter()
+            .any(|row| row.starts_with("api/handler.go::Handle>api/job.go::Job.record:"))
+    };
+    let edges = |fixture: &Fixture| {
+        let mut rows = fixture.store().latest_edges_for_test().unwrap();
+        rows.sort();
+        rows
+    };
+    for drained in [false, true] {
+        let warm = repository("go-warm");
+        let daemon = warm.daemon();
+        daemon
+            .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+            .unwrap();
+        assert!(bound(&warm), "drained={drained}: fixture");
+
+        write(&warm, &edit);
+        if drained {
+            warm.enqueue("z.py");
+            assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+        } else {
+            let built = daemon
+                .run_incremental_build(devmap_serve::DaemonBuildRequest { full: false })
+                .unwrap();
+            assert_eq!(built["warm_cache_hit"], serde_json::json!(true), "{built}");
+        }
+        assert!(daemon.warm_cache().stats().hits >= 1, "drained={drained}");
+
+        let cold = repository("go-cold");
+        write(&cold, &edit);
+        cold.daemon()
+            .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+            .unwrap();
+        assert_eq!(edges(&warm), edges(&cold), "drained={drained}");
+        assert!(!bound(&warm), "drained={drained}: the edge is stale");
+    }
+}
