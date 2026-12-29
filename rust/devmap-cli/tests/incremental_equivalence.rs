@@ -5570,8 +5570,9 @@ fn patched_wired_to_edges_three_generation_parity_with_cold() {
 /// no file's stored share of the resolution. A build that puts the whole graph
 /// together from those shares has to add every contract node back.
 ///
-/// The broken script makes the stored status `Partial`, which the scoped
-/// analysis refuses, so the edit takes the path that reassembles the graph.
+/// The broken script makes the stored status `Partial`. The scoped analysis
+/// carries a status that only files cause, and refuses this edit because its
+/// facts changed, so the edit takes the path that reassembles the graph.
 #[test]
 fn an_incremental_build_keeps_every_contract_node() {
     let root = scratch("contract-nodes");
