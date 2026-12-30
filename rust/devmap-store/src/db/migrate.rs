@@ -22,7 +22,8 @@ use crate::schema::{
     SEED_REBIND_TABLE, SKIPPED_SCHEMA_VERSIONS, V47_EDGE_BACKFILL, V47_EDGE_SWAP, V47_EDGE_TABLES,
     V47_LEDGER_INDEXES, V47_LEDGER_SWAP, V47_LEDGER_TABLES, V47_LITERAL_INDEXES,
     V47_PAYLOAD_BACKFILL, V47_PAYLOAD_SWAP, V47_PAYLOAD_TABLES, V47_PAYLOAD_VERSION_INDEX,
-    V47_SYMBOL_TEXTS, V48_DEAD_BACKFILL, V48_DEAD_SWAP, V48_TABLES, VALIDITY_RANGE_TABLES,
+    V47_SYMBOL_TEXTS, V48_DEAD_BACKFILL, V48_DEAD_SWAP, V48_TABLES, V49_GOD_NODES_BACKFILL,
+    V49_GOD_NODES_SWAP, V49_TABLES, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -579,7 +580,11 @@ impl Store {
     /// The v44 rung: create precomputed graph-intelligence summary tables
     /// ([`MIGRATION_V43_TO_V44`]).
     fn migrate_to_v44(conn: &Connection) -> Result<()> {
-        conn.execute_batch(MIGRATION_V43_TO_V44)?;
+        if Self::relation_is_table(conn, "god_node_reports")? {
+            conn.execute_batch(&without_indexes_on_views(MIGRATION_V43_TO_V44))?;
+        } else {
+            conn.execute_batch(MIGRATION_V43_TO_V44)?;
+        }
         Ok(())
     }
 
@@ -683,6 +688,37 @@ impl Store {
                 row.get(0)
             })?;
         Self::drop_dead_lists_before(conn, newest)
+    }
+
+    /// The v49 rung: god-node lists held once per distinct snapshot with
+    /// symbol IDs interned through `symbol_texts` ([`V49_TABLES`]).
+    ///
+    /// Guarded on the shape and counted on both sides like the v48 rung: the
+    /// god-node rows of every generation, by generation.
+    fn migrate_to_v49(conn: &Connection) -> Result<()> {
+        conn.execute_batch(V49_TABLES)?;
+        if !Self::relation_is_table(conn, "generation_god_nodes")? {
+            return Ok(());
+        }
+        let god_rows = || -> Result<Vec<(i64, i64)>> {
+            conn.prepare(
+                "SELECT generation_id, COUNT(*) FROM generation_god_nodes
+                  GROUP BY generation_id ORDER BY generation_id",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+        };
+        let before = god_rows()?;
+        conn.execute_batch(V49_GOD_NODES_BACKFILL)?;
+        conn.execute_batch(V49_GOD_NODES_SWAP)?;
+        let after = god_rows()?;
+        if before != after {
+            return Err(refusal(format!(
+                "moving `generation_god_nodes` to schema 49 changed its rows per generation: \
+                 {before:?} before, {after:?} after; the store has been left unmigrated"
+            )));
+        }
+        Ok(())
     }
 
     /// Take the dead-symbol list out of the analysis document of every
@@ -1531,6 +1567,7 @@ impl Store {
             Self::migrate_to_v45(tx)?;
             Self::migrate_to_v47(tx)?;
             Self::migrate_to_v48(tx)?;
+            Self::migrate_to_v49(tx)?;
             // v28 drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -2046,6 +2083,11 @@ impl Store {
             Self::migrate_to_v48(conn)?;
             conn.execute("PRAGMA user_version = 48", [])?;
             version = 48;
+        }
+        if version == 48 {
+            Self::migrate_to_v49(conn)?;
+            conn.execute("PRAGMA user_version = 49", [])?;
+            version = 49;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

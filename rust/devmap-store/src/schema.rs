@@ -2711,13 +2711,101 @@ SELECT l.generation_id     AS generation_id,
   LEFT JOIN paths p ON p.id = d.file_id;
 "#;
 
+/// v49: share god-node lists across unchanged generations and intern symbol IDs
+/// through `symbol_texts`.
+///
+/// * `generation_god_nodes` duplicated all rows and two indexes on every
+///   unchanged incremental build and stored raw `TEXT` symbol IDs.
+/// * `god_node_reports` holds each snapshot once keyed by `(list_id, ordinal)
+///   WITHOUT ROWID` in `(degree DESC, id ASC)` rank order, with `symbol_id`
+///   referencing `symbol_texts(id)`. `god_node_lists` maps each generation to
+///   its `list_id`.
+/// * A single secondary index `idx_god_node_reports_file(list_id, file_id,
+///   ordinal)` serves path-scoped scans; the rank index is dropped because
+///   `(list_id, ordinal)` preserves rank order.
+/// * `generation_god_nodes` stays as a compatibility view with the same
+///   columns, so `MIN_READER_SCHEMA_VERSION` remains at 48.
+pub const V49_TABLES: &str = r#"
+-- `list_id` is the generation that wrote the list.
+CREATE TABLE IF NOT EXISTS god_node_lists (
+    generation_id INTEGER PRIMARY KEY,
+    list_id       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS god_node_reports (
+    list_id    INTEGER NOT NULL,
+    ordinal    INTEGER NOT NULL CHECK (ordinal >= 0),
+    file_id    INTEGER NOT NULL REFERENCES paths(id),
+    symbol_id  INTEGER NOT NULL REFERENCES symbol_texts(id),
+    degree     INTEGER NOT NULL,
+    fan_in     INTEGER NOT NULL,
+    fan_out    INTEGER NOT NULL,
+    body_nodes INTEGER,
+    byte_span  INTEGER,
+    PRIMARY KEY (list_id, ordinal)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_god_node_reports_file
+    ON god_node_reports(list_id, file_id, ordinal);
+"#;
+
+/// Copy v48 `generation_god_nodes` rows into [`V49_TABLES`], interning any
+/// missing symbol IDs into `symbol_texts` and assigning `ordinal` in
+/// `(degree DESC, id ASC)` rank order.
+pub const V49_GOD_NODES_BACKFILL: &str = r#"
+INSERT OR IGNORE INTO symbol_texts (text)
+SELECT DISTINCT id FROM generation_god_nodes
+ ORDER BY id;
+
+INSERT INTO god_node_lists (generation_id, list_id)
+SELECT DISTINCT generation_id, generation_id FROM generation_god_nodes;
+
+INSERT INTO god_node_reports
+    (list_id, ordinal, file_id, symbol_id, degree, fan_in, fan_out, body_nodes, byte_span)
+SELECT g.generation_id,
+       ROW_NUMBER() OVER (PARTITION BY g.generation_id ORDER BY g.degree DESC, g.id ASC) - 1,
+       g.file_id,
+       s.id,
+       g.degree,
+       g.fan_in,
+       g.fan_out,
+       g.body_nodes,
+       g.byte_span
+  FROM generation_god_nodes g
+  JOIN symbol_texts s ON s.text = g.id
+ ORDER BY g.generation_id, g.degree DESC, g.id ASC;
+"#;
+
+/// Replace `generation_god_nodes` with a compatibility view joining
+/// `god_node_lists`, `god_node_reports`, and `symbol_texts`.
+pub const V49_GOD_NODES_SWAP: &str = r#"
+DROP TABLE generation_god_nodes;
+
+CREATE VIEW generation_god_nodes AS
+SELECT l.generation_id AS generation_id,
+       g.file_id       AS file_id,
+       s.text          AS id,
+       g.degree        AS degree,
+       g.fan_in        AS fan_in,
+       g.fan_out       AS fan_out,
+       g.body_nodes    AS body_nodes,
+       g.byte_span     AS byte_span
+  FROM god_node_lists l
+  JOIN god_node_reports g ON g.list_id = l.list_id
+  LEFT JOIN symbol_texts s ON s.id = g.symbol_id;
+"#;
+
 /// Relations earlier batches create as tables and index, and that v47 turned
 /// into views. Their old `CREATE INDEX` text is still in those batches; it is
 /// neither demanded by the index gate nor replayed against the view. Each name
 /// is declared again on the table that replaced it.
 pub const RELATIONS_MOVED_BY_V47: &[&str] = &["unresolved_rows", "payload_literals", "edge_rows"];
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 48;
+/// Relations earlier batches create as tables and index, and that v49 turned
+/// into views. Excluded from index replay alongside [`RELATIONS_MOVED_BY_V47`].
+pub const RELATIONS_MOVED_BY_V49: &[&str] = &["generation_god_nodes"];
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 49;
 
 /// Numbers below [`CURRENT_SCHEMA_VERSION`] that no release wrote.
 ///
@@ -2788,6 +2876,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (45, 30),
     (47, 30),
     (48, 48),
+    (49, 48),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -3031,6 +3120,10 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // v48 holds the attribution buckets and dead lists once (see `Store::migrate_to_v48`).
     V48_TABLES,
     V48_DEAD_SWAP,
+    // v49 shares god-node lists and interns their symbol IDs via `symbol_texts`
+    // (see `Store::migrate_to_v49`).
+    V49_TABLES,
+    V49_GOD_NODES_SWAP,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
@@ -3089,7 +3182,8 @@ pub fn without_indexes_on_views(batch: &str) -> String {
             .trim_prefix("CREATE ")
             .trim_prefix("UNIQUE ");
         if !(body.starts_with("INDEX ")
-            && RELATIONS_MOVED_BY_V47.contains(&indexed_relation_of(body)))
+            && (RELATIONS_MOVED_BY_V47.contains(&indexed_relation_of(body))
+                || RELATIONS_MOVED_BY_V49.contains(&indexed_relation_of(body))))
         {
             kept.push_str(statement);
         }
@@ -3145,6 +3239,7 @@ pub fn declared_index_statements() -> Vec<String> {
             let statement = format!("CREATE {};", chunk[..end].trim());
             if INDEXES_REMOVED_BY_V28.contains(&index_name_of(body))
                 || RELATIONS_MOVED_BY_V47.contains(&indexed_relation_of(body))
+                || RELATIONS_MOVED_BY_V49.contains(&indexed_relation_of(body))
             {
                 continue;
             }
