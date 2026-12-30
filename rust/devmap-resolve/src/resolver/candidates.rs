@@ -684,12 +684,15 @@ impl Resolver {
             .binary_search_by_key(&sym.span.start_byte, |entry| entry.start_byte)
             .map_or("", |at| ext.sql_routine_schemas[at].schema.as_str());
         vec![
-            Self::sql_routine_key(None, &sym.name),
-            Self::sql_routine_key(Some(schema), &sym.name),
+            Self::sql_routine_key(None, Self::sql_unquoted(&sym.name)),
+            Self::sql_routine_key(Some(schema), Self::sql_unquoted(&sym.name)),
         ]
     }
 
-    /// The index names a SQL call may bind through, best first.
+    /// The index key a SQL call binds through: always a folded one, because a
+    /// routine found by its exact spelling would hide a namesake that differs
+    /// from it only in letter case. `None` is a call no repository routine can
+    /// answer.
     ///
     /// A bare call names a routine in any schema: the search path is not in the
     /// source. A call that writes a schema names the routine declared in that
@@ -697,19 +700,19 @@ impl Resolver {
     /// without any, and never for a schema the database owns
     /// (`pg_catalog.lower`). A routine declared in another schema is not
     /// offered at all.
-    pub(super) fn sql_call_names(&self, callee: &str, receiver: Option<&str>) -> Vec<String> {
+    pub(super) fn sql_call_key(&self, callee: &str, receiver: Option<&str>) -> Option<String> {
         let bare = Self::sql_unquoted(callee);
         let Some(receiver) = receiver else {
-            return vec![callee.to_string(), Self::sql_routine_key(None, bare)];
+            return Some(Self::sql_routine_key(None, bare));
         };
         let schema = Self::sql_unquoted(receiver.rsplit('.').next().unwrap_or(receiver));
         let stated = Self::sql_routine_key(Some(schema), bare);
         if self.symbol_index.contains_key(&stated) {
-            vec![stated]
+            Some(stated)
         } else if schema.is_empty() || Self::is_sql_system_schema(schema) {
-            Vec::new()
+            None
         } else {
-            vec![Self::sql_routine_key(Some(""), bare)]
+            Some(Self::sql_routine_key(Some(""), bare))
         }
     }
 

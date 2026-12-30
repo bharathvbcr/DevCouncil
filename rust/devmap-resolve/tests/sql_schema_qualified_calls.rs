@@ -119,3 +119,48 @@ fn a_system_schema_never_names_a_repository_routine() {
         "a schema a declaration states is taken at its word"
     );
 }
+
+/// PostgreSQL looks in `pg_catalog` before any schema of the user's, so a bare
+/// builtin name is the builtin in whichever file the namesake is declared.
+#[test]
+fn a_bare_builtin_name_is_the_builtin_in_every_file() {
+    for call in ["lower(n)", "LOWER(n)"] {
+        assert_eq!(across_and_within(&["lower"], call), none(), "{call}");
+        assert_eq!(
+            callees(&[("f.sql", &routine("app.lower", call))]),
+            Vec::<String>::new(),
+            "{call}: a wrapper does not call itself"
+        );
+    }
+    assert_eq!(
+        across_and_within(&["app.lower"], "app.lower(n)"),
+        bound("lower"),
+        "a written schema still names the repository's own"
+    );
+}
+
+/// Letter case does not tell two routines apart, so neither spelling of the call
+/// may pick one of them.
+#[test]
+fn a_namesake_that_differs_in_case_leaves_the_call_open() {
+    let (lower, upper) = (routine("add_one", "1"), routine("ADD_ONE", "1"));
+    for call in ["add_one(1)", "ADD_ONE(1)", "Add_One(1)"] {
+        let caller = routine("g", call);
+        assert!(
+            callees(&[
+                ("a.sql", lower.as_str()),
+                ("b.sql", upper.as_str()),
+                ("g.sql", caller.as_str()),
+            ])
+            .iter()
+            .all(|edge| !edge.starts_with("g.sql")),
+            "{call} across files"
+        );
+        let one_file = format!("{lower}{upper}{caller}");
+        assert_eq!(
+            callees(&[("f.sql", one_file.as_str())]),
+            Vec::<String>::new(),
+            "{call} in one file"
+        );
+    }
+}

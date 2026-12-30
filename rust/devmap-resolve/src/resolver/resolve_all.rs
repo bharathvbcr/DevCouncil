@@ -315,7 +315,9 @@ use super::*;
 /// by its path. C, C++, Objective-C, CUDA and PowerShell names of the standard
 /// library are `Builtin` unless the repository declares them, and more DOM names
 /// are `HostGlobal`. SQL routines bind without regard to letter case and by the
-/// schema a call names. The saved resolver snapshot gains a table. A Go file
+/// schema a call names; a bare SQL builtin is the builtin in every file, and two
+/// routines that differ only in case leave a call open. The saved resolver
+/// snapshot gains a table. A Go file
 /// reached only through a build-variant call counts as wired. Stored edges,
 /// unresolved rows and dead verdicts of these languages are stale.
 ///
@@ -2217,13 +2219,21 @@ impl Resolver {
             // outer-function or closure-local binding.
             let mut local_binding_miss = false;
             if call.receiver_expr.is_none() && resolution.is_none() {
-                if let Some(target_symbol) = self.local_extracted_callee(
-                    &ext.file_path,
-                    family,
-                    &ext.language,
-                    call.caller_symbol.as_deref(),
-                    &call.callee_name,
-                ) {
+                // SQL nests no routine in another, so all this could answer there
+                // is the caller itself, by spelling: a `lower` that wraps the
+                // builtin would call itself. Its rungs are below.
+                let nested = (family != LangFamily::Sql)
+                    .then(|| {
+                        self.local_extracted_callee(
+                            &ext.file_path,
+                            family,
+                            &ext.language,
+                            call.caller_symbol.as_deref(),
+                            &call.callee_name,
+                        )
+                    })
+                    .flatten();
+                if let Some(target_symbol) = nested {
                     resolution = Some(Arc::new(Resolution::SameFile {
                         target_symbol,
                         target_file: ext.file_path.clone(),
@@ -3566,11 +3576,9 @@ impl Resolver {
             // What the two bare-name rungs look a SQL callee up as: the folded
             // name, and for a call that writes its schema only the routines
             // that schema can hold.
-            let sql_names = if family == LangFamily::Sql && resolution.is_none() {
-                self.sql_call_names(&call.callee_name, call.receiver_expr.as_deref())
-            } else {
-                Vec::new()
-            };
+            let sql_key = (family == LangFamily::Sql && resolution.is_none())
+                .then(|| self.sql_call_key(&call.callee_name, call.receiver_expr.as_deref()))
+                .flatten();
             if resolution.is_none()
                 && (call
                     .receiver_expr
@@ -3590,7 +3598,16 @@ impl Resolver {
                             )
                         };
                         let in_scope = if family == LangFamily::Sql {
-                            sql_names.iter().find_map(|name| declared_in_scope(name))
+                            // A bare builtin name is the builtin whatever this
+                            // file declares, as the global rung answers for any
+                            // other file: the system catalog is searched first.
+                            sql_key
+                                .as_deref()
+                                .filter(|_| {
+                                    sql_schema_call
+                                        || !self.names_a_builtin(family, &call.callee_name)
+                                })
+                                .and_then(declared_in_scope)
                         } else {
                             declared_in_scope(&call.callee_name)
                         };
@@ -4336,7 +4353,7 @@ impl Resolver {
                 resolution = Some(Arc::new(self.java_bare_call_resolution(ext, call)));
             }
             if resolution.is_none()
-                && (call.receiver_expr.is_none() || !sql_names.is_empty())
+                && (call.receiver_expr.is_none() || sql_key.is_some())
                 && (sql_schema_call
                     || !self.bare_name_has_other_evidence(
                         &ext.file_path,
@@ -4360,8 +4377,8 @@ impl Resolver {
                         limits,
                     )
                 };
-                let mut candidates = if sql_schema_call {
-                    look_up(&sql_names[0])?
+                let candidates = if let Some(key) = &sql_key {
+                    look_up(key)?
                 } else {
                     match local_candidates.get(&(call.callee_name.as_str(), in_type)) {
                         Some(candidates) => Arc::clone(candidates),
@@ -4373,11 +4390,6 @@ impl Resolver {
                         }
                     }
                 };
-                for name in sql_names.iter().skip(1) {
-                    if candidates.declarations == 0 && candidates.cap.is_none() {
-                        candidates = look_up(name)?;
-                    }
-                }
                 if let Some(cap) = candidates.cap.as_ref().filter(|cap| !cap.looked_up) {
                     // The lookup itself was skipped: no claim either
                     // way, and the row says why.

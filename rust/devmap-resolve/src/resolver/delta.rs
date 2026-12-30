@@ -2936,6 +2936,11 @@ mod tests {
             sql_delta_matches_cold(&one, &routine("Add_Two"), &both),
             ["g.sql::g -> h.sql::aDD_oNE"]
         );
+        assert_eq!(
+            sql_delta_matches_cold(&routine("Add_Two"), &one, &both),
+            none,
+            "a namesake in another case opens the call"
+        );
         // The schema is a key as well: moving a routine moves its callers.
         let qualified = caller("app.add_one");
         let qualified = [("g.sql", qualified.as_str())];
