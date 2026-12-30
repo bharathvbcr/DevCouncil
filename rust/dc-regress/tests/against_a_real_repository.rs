@@ -289,8 +289,11 @@ fn an_ambiguous_bare_symptom_is_refused_with_sorted_capped_candidates() {
     let report = suspects(&repo, &graph, "run", &base, &base, 3);
     assert!(!report.complete);
     assert!(report.suspects.is_empty());
-    assert!(report.resolved_targets.is_empty());
-    assert_eq!(report.cone_size, 0);
+    assert_eq!(
+        report.resolved_targets,
+        vec!["src/a.rs::A.run".to_string(), "src/b.rs::B.run".to_string()]
+    );
+    assert_eq!(report.cone_size, 1);
     assert_eq!(
         report.unavailable,
         vec![dc_regress::Unavailable::SymptomAmbiguous {
@@ -300,7 +303,8 @@ fn an_ambiguous_bare_symptom_is_refused_with_sorted_capped_candidates() {
         }]
     );
 
-    // Exceeding MAX_LISTED_ALTERNATIVES caps candidates and records omitted count.
+    // Exceeding MAX_LISTED_ALTERNATIVES caps candidates and records omitted count,
+    // while preserving SymptomAmbiguous even when the unioned cone is empty.
     let many: Vec<String> = (0..(dc_regress::MAX_LISTED_ALTERNATIVES + 5))
         .map(|i| format!("src/m{i:02}.rs::run"))
         .collect();
@@ -325,6 +329,14 @@ fn an_ambiguous_bare_symptom_is_refused_with_sorted_capped_candidates() {
         }
         other => panic!("expected SymptomAmbiguous, got {other:?}"),
     }
+    assert!(
+        capped
+            .unavailable
+            .iter()
+            .any(|u| matches!(u, dc_regress::Unavailable::GraphEmpty { .. })),
+        "expected GraphEmpty alongside SymptomAmbiguous, got {:?}",
+        capped.unavailable
+    );
 }
 
 #[test]
