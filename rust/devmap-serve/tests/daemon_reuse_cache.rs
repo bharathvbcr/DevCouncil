@@ -566,6 +566,39 @@ fn a_warm_daemon_follows_a_macro_that_starts_to_declare_a_name() {
     );
 }
 
+/// A file can leave the index without being deleted, by growing past the size
+/// limit, and come back; one can appear; and one can be indexed that has no code.
+#[test]
+fn a_warm_daemon_follows_files_into_and_out_of_the_index() {
+    let grown = format!(
+        "def thing():\n    return 1\n{}",
+        "# filler filler filler filler filler\n".repeat(40_000)
+    );
+    assert_warm_steps_equal_cold(
+        "warm-index-members",
+        &[
+            ("p/__init__.py", ""),
+            ("p/a.py", "def thing():\n    return 1\n"),
+            (
+                "p/u.py",
+                "from p.a import thing\n\ndef u1():\n    return thing()\n",
+            ),
+        ],
+        &[
+            ("p/a.py", &grown),
+            ("p/a.py", "def thing():\n    return 2\n"),
+            (
+                "p/new.py",
+                "from p.a import thing\n\ndef n1():\n    return thing()\n",
+            ),
+            ("p/new.py", ""),
+            ("notes.md", "# Notes\n\nSee `p/a.py`.\n"),
+            ("p/data.json", "{\"a\": 1}\n"),
+            ("p/broken.py", "def (:\n  return\n"),
+        ],
+    );
+}
+
 /// Pointing a re-export at another module moves edges between two files nobody
 /// edited. The warm daemon stored the new edges with the old god nodes and file
 /// coupling, which both still credited `p/a.py`.
