@@ -30,10 +30,7 @@ impl Resolver {
         let enclosing = self.self_type_at(file, family, caller_symbol)?;
         // The caller's declaring type is an exact identity even when another
         // file declares a namesake. Only inherited lookup needs a global name.
-        if let Some(hits) = self
-            .type_methods
-            .get(&(family, enclosing.clone(), method.to_string()))
-        {
+        if let Some(hits) = self.type_methods_get(family, &enclosing, method) {
             // Rust: for concrete types under R-use-scope / R-inherent, rank all
             // impls across files via `rust_pick_method` so a local trait impl
             // never outranks a cross-file inherent impl. Inside a trait's own
@@ -59,14 +56,17 @@ impl Resolver {
                     ));
                 }
             } else {
-                let local: Vec<_> = hits.iter().filter(|(path, _)| path == file).collect();
+                let local: Vec<_> = hits
+                    .iter()
+                    .filter(|(path, _)| self.resolve_path(*path) == file)
+                    .collect();
                 if local.len() == 1 {
                     return Some(self.implicit_receiver_unique(
                         family,
                         &enclosing,
                         method,
-                        local[0].0.clone(),
-                        local[0].1.clone(),
+                        self.resolve_path(local[0].0).to_string(),
+                        self.resolve_str(local[0].1).to_string(),
                         enclosing.clone(),
                     ));
                 }
@@ -166,15 +166,15 @@ impl Resolver {
         field: &str,
     ) -> Option<ImplicitReceiverAnswer> {
         let enclosing = self.self_type_at(file, family, caller_symbol)?;
-        if let Some(hits) = self
-            .type_fields
-            .get(&(family, enclosing.clone(), field.to_string()))
-        {
-            let local: Vec<_> = hits.iter().filter(|(path, _)| path == file).collect();
+        if let Some(hits) = self.type_fields_get(family, &enclosing, field) {
+            let local: Vec<_> = hits
+                .iter()
+                .filter(|(path, _)| self.resolve_path(*path) == file)
+                .collect();
             if local.len() == 1 {
                 return Some(ImplicitReceiverAnswer::Unique {
-                    target_file: local[0].0.clone(),
-                    target_symbol: local[0].1.clone(),
+                    target_file: self.resolve_path(local[0].0).to_string(),
+                    target_symbol: self.resolve_str(local[0].1).to_string(),
                     receiver_type: enclosing,
                 });
             }
@@ -186,8 +186,8 @@ impl Resolver {
             // when the type name uniquely identifies one field declaration.
             if hits.len() == 1 && self.type_name_is_identifiable(family, &enclosing) {
                 return Some(ImplicitReceiverAnswer::Unique {
-                    target_file: hits[0].0.clone(),
-                    target_symbol: hits[0].1.clone(),
+                    target_file: self.resolve_path(hits[0].0).to_string(),
+                    target_symbol: self.resolve_str(hits[0].1).to_string(),
                     receiver_type: enclosing,
                 });
             }
@@ -205,15 +205,15 @@ impl Resolver {
                     break;
                 };
                 deref_ty = next;
-                if let Some(hits) =
-                    self.type_fields
-                        .get(&(family, deref_ty.clone(), field.to_string()))
-                {
-                    let local: Vec<_> = hits.iter().filter(|(path, _)| path == file).collect();
+                if let Some(hits) = self.type_fields_get(family, &deref_ty, field) {
+                    let local: Vec<_> = hits
+                        .iter()
+                        .filter(|(path, _)| self.resolve_path(*path) == file)
+                        .collect();
                     if local.len() == 1 {
                         return Some(ImplicitReceiverAnswer::Unique {
-                            target_file: local[0].0.clone(),
-                            target_symbol: local[0].1.clone(),
+                            target_file: self.resolve_path(local[0].0).to_string(),
+                            target_symbol: self.resolve_str(local[0].1).to_string(),
                             receiver_type: deref_ty,
                         });
                     }
@@ -222,8 +222,8 @@ impl Resolver {
                         && self.type_name_is_identifiable(family, &deref_ty)
                     {
                         return Some(ImplicitReceiverAnswer::Unique {
-                            target_file: hits[0].0.clone(),
-                            target_symbol: hits[0].1.clone(),
+                            target_file: self.resolve_path(hits[0].0).to_string(),
+                            target_symbol: self.resolve_str(hits[0].1).to_string(),
                             receiver_type: deref_ty,
                         });
                     }
@@ -299,13 +299,21 @@ impl Resolver {
                 if !self.type_name_is_identifiable(family, type_name) {
                     return None;
                 }
-                if let Some(hits) = table.get(&(family, type_name.clone(), member.to_string())) {
+                if let Some(hits) = self.interner.lookup_str(type_name).and_then(|t| {
+                    self.interner
+                        .lookup_str(member)
+                        .and_then(|m| table.get(&(family, t, m)))
+                }) {
                     // One type declaring the same member twice is an ambiguity
                     // inside that type, and nothing here can choose.
                     if hits.len() != 1 {
                         return None;
                     }
-                    found.insert((hits[0].0.clone(), hits[0].1.clone(), type_name.clone()));
+                    found.insert((
+                        self.resolve_path(hits[0].0).to_string(),
+                        self.resolve_str(hits[0].1).to_string(),
+                        type_name.clone(),
+                    ));
                 }
                 if let Some(bases) = self.supertypes.get(&(family, type_name.clone())) {
                     next.extend(bases.iter().cloned());
@@ -380,11 +388,13 @@ impl Resolver {
                 if !visited.insert(type_name.clone()) {
                     continue;
                 }
-                if let Some(hits) =
-                    self.type_methods
-                        .get(&(family, type_name.clone(), method.to_string()))
-                {
-                    found.extend(hits.iter().cloned());
+                if let Some(hits) = self.type_methods_get(family, &type_name, method) {
+                    found.extend(hits.iter().map(|(f, s)| {
+                        (
+                            self.resolve_path(*f).to_string(),
+                            self.resolve_str(*s).to_string(),
+                        )
+                    }));
                 }
                 if let Some(subs) = self.subtypes.get(&(family, type_name)) {
                     next.extend(subs.iter().cloned());
@@ -433,14 +443,15 @@ impl Resolver {
                 if !visited.insert(type_name.clone()) {
                     continue;
                 }
-                if let Some(hits) =
-                    self.type_methods
-                        .get(&(family, type_name.clone(), method.to_string()))
-                {
+                if let Some(hits) = self.type_methods_get(family, &type_name, method) {
                     if hits.len() != 1 {
                         return None;
                     }
-                    found.insert((hits[0].0.clone(), hits[0].1.clone(), type_name.clone()));
+                    found.insert((
+                        self.resolve_path(hits[0].0).to_string(),
+                        self.resolve_str(hits[0].1).to_string(),
+                        type_name.clone(),
+                    ));
                 }
                 if let Some(bases) = self.supertypes.get(&(family, type_name)) {
                     next.extend(bases.iter().cloned());
@@ -479,8 +490,7 @@ impl Resolver {
                     continue;
                 }
                 if self
-                    .type_methods
-                    .get(&(family, type_name.clone(), method.to_string()))
+                    .type_methods_get(family, &type_name, method)
                     .is_some_and(|hits| !hits.is_empty())
                 {
                     return true;
@@ -624,8 +634,8 @@ impl Resolver {
         &self,
         call_file: &str,
         type_name: &str,
-        hits: &[&'a (String, String)],
-    ) -> Option<Vec<&'a (String, String)>> {
+        hits: &[(&'a str, &'a str)],
+    ) -> Option<Vec<(&'a str, &'a str)>> {
         if hits.len() < 2 || self.family_of_file(call_file) != Some(LangFamily::JsTs) {
             return None;
         }
@@ -633,20 +643,18 @@ impl Resolver {
         // import of it is authoritative, and a nested class of the same name in
         // this file does not take its place.
         let imported = self
-            .import_bindings
-            .get(call_file)
-            .and_then(|bindings| bindings.get(type_name))
+            .import_bindings_get(call_file, type_name)
             .map(|(bound_file, _)| {
                 hits.iter()
                     .copied()
-                    .filter(|hit| &hit.0 == bound_file)
+                    .filter(|hit| hit.0 == bound_file)
                     .collect::<Vec<_>>()
             })
             .filter(|imported| !imported.is_empty());
         if imported.is_some() {
             return imported;
         }
-        let own: Vec<&(String, String)> = hits
+        let own: Vec<(&'a str, &'a str)> = hits
             .iter()
             .copied()
             .filter(|hit| hit.0 == call_file)
@@ -680,25 +688,28 @@ impl Resolver {
     /// AmbiguousGlobal and the file looked unwired. Dedup, then require
     /// every remaining hit to name that one file.
     pub(super) fn type_method_target<'a>(
-        &self,
+        &'a self,
         call_file: &str,
         type_name: &str,
-        hits: &'a [(String, String)],
+        hits: &[(PathId, SymbolStrId)],
         site: Site,
     ) -> Option<(&'a str, &'a str)> {
-        let mut uniq: Vec<&(String, String)> = hits.iter().collect();
-        uniq.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        let mut uniq: Vec<(&'a str, &'a str)> = hits
+            .iter()
+            .map(|(f, s)| (self.resolve_path(*f), self.resolve_str(*s)))
+            .collect();
+        uniq.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         uniq.dedup();
         // Swift: a type the caller's own module declares shadows the same name
         // an import brings in, and a module is where `Theme` is looked up first.
         // When some hits sit in the caller's modules, only those are candidates.
         if let Some(own) = self.swift_module_by_file.get(call_file) {
-            let in_own: Vec<&(String, String)> = uniq
+            let in_own: Vec<(&'a str, &'a str)> = uniq
                 .iter()
                 .copied()
                 .filter(|hit| {
                     self.swift_module_by_file
-                        .get(&hit.0)
+                        .get(hit.0)
                         .is_some_and(|modules| modules.iter().any(|m| own.contains(m)))
                 })
                 .collect();
@@ -738,14 +749,14 @@ impl Resolver {
             } else {
                 let bound = self
                     .import_binding_for_site(LangFamily::Rust, call_file, None, type_name, site)
-                    .map(|(file, _)| file.as_str());
+                    .map(|(file, _)| file);
                 let evidence = if origin == RustOrigin::Own {
                     Some(call_file)
                 } else {
                     bound
                 };
                 if let Some(file) = evidence {
-                    let narrowed: Vec<&(String, String)> =
+                    let narrowed: Vec<(&'a str, &'a str)> =
                         uniq.iter().copied().filter(|hit| hit.0 == file).collect();
                     if !narrowed.is_empty() {
                         uniq = narrowed;
@@ -757,21 +768,20 @@ impl Resolver {
             return None;
         }
         if rust_origin.is_some()
-            && self.rust_method_is_overloaded_across_impls(type_name, &all_hits, &uniq[0].0)
+            && self.rust_method_is_overloaded_across_impls(type_name, &all_hits, uniq[0].0)
         {
             return None;
         }
         let (target_file, target_symbol) = uniq[0];
+        let member = target_symbol.rsplit('.').next().unwrap_or(target_symbol);
         let corroborated = target_file == call_file
             || self
-                .import_bindings
-                .get(call_file)
-                .and_then(|bindings| bindings.get(type_name))
+                .import_bindings_get(call_file, type_name)
                 .is_some_and(|(imp_target_file, _)| {
                     imp_target_file == target_file
                         || match (
-                            self.swift_module_by_file.get(imp_target_file.as_str()),
-                            self.swift_module_by_file.get(target_file.as_str()),
+                            self.swift_module_by_file.get(imp_target_file),
+                            self.swift_module_by_file.get(target_file),
                         ) {
                             (Some(imp_mods), Some(target_mods)) => {
                                 imp_mods.iter().any(|module| target_mods.contains(module))
@@ -783,7 +793,7 @@ impl Resolver {
                 && rust_origin.is_some_and(|o| o != RustOrigin::Absent && o != RustOrigin::Unknown))
             || match (
                 self.swift_module_by_file.get(call_file),
-                self.swift_module_by_file.get(target_file.as_str()),
+                self.swift_module_by_file.get(target_file),
             ) {
                 (Some(caller), Some(target)) => caller.iter().any(|module| target.contains(module)),
                 _ => false,
@@ -791,15 +801,13 @@ impl Resolver {
             // An extension function reaches its receiver type through the
             // function's own import: `import p.slugify` is the evidence that
             // `"x".slugify()` names it, and the receiver type is not imported.
-            || hits_import_binding(
-                self.import_bindings.get(call_file),
-                target_symbol,
-                target_file,
-            )
+            || self
+                .import_bindings_get(call_file, member)
+                .is_some_and(|(file, _)| file == target_file)
             // A Kotlin type of the caller's own package needs no import.
             || match (
                 self.jvm_package_by_file.get(call_file),
-                self.jvm_package_by_file.get(target_file.as_str()),
+                self.jvm_package_by_file.get(target_file),
             ) {
                 (Some(caller_package), Some(target_package)) => caller_package == target_package,
                 _ => false,
@@ -809,8 +817,8 @@ impl Resolver {
             || self
                 .cstyle_included_files
                 .get(call_file)
-                .is_some_and(|included| included.contains(target_file.as_str()));
-        corroborated.then_some((target_file.as_str(), target_symbol.as_str()))
+                .is_some_and(|included| included.contains(target_file));
+        corroborated.then_some((target_file, target_symbol))
     }
 
     /// Whether the method a Rust call names has several bodies the type's
@@ -827,7 +835,7 @@ impl Resolver {
     fn rust_method_is_overloaded_across_impls(
         &self,
         type_name: &str,
-        all_hits: &[&(String, String)],
+        all_hits: &[(&str, &str)],
         chosen: &str,
     ) -> bool {
         // A file that declares no type of this name but binds the name to the
@@ -837,30 +845,31 @@ impl Resolver {
             hit.0 != chosen
                 && !self
                     .rust_site_scope
-                    .get(hit.0.as_str())
+                    .get(hit.0)
                     .is_some_and(|scope| scope.declares_anywhere(type_name))
                 && self
-                    .import_bindings
-                    .get(hit.0.as_str())
-                    .and_then(|bindings| bindings.get(type_name))
+                    .import_bindings_get(hit.0, type_name)
                     .is_some_and(|(file, _)| file == chosen)
         });
         if foreign_impl {
             return true;
         }
-        let own: Vec<&&(String, String)> = all_hits.iter().filter(|hit| hit.0 == chosen).collect();
+        let own: Vec<&(&str, &str)> = all_hits.iter().filter(|hit| hit.0 == chosen).collect();
         // Bodies under `#[cfg]` are alternatives of one method.
-        let live: Vec<&&&(String, String)> = own
+        let live: Vec<&&(&str, &str)> = own
             .iter()
             .filter(|hit| {
                 !self
                     .rust_cfg_bodies
-                    .contains(&(hit.0.clone(), hit.1.clone()))
+                    .contains(&(hit.0.to_string(), hit.1.to_string()))
             })
             .collect();
         let signatures: BTreeSet<Option<&String>> = live
             .iter()
-            .map(|hit| self.rust_signatures.get(&(hit.0.clone(), hit.1.clone())))
+            .map(|hit| {
+                self.rust_signatures
+                    .get(&(hit.0.to_string(), hit.1.to_string()))
+            })
             .collect();
         live.len() > 1 && signatures.len() > 1
     }
@@ -878,13 +887,14 @@ impl Resolver {
             return None;
         }
         let type_name = receiver.filter(|r| Self::is_plain_ident(r))?;
-        let hits = self
-            .type_methods
-            .get(&(family, type_name.to_string(), method.to_string()))?;
-        let mut uniq: Vec<&(String, String)> = hits.iter().collect();
+        let hits = self.type_methods_get(family, type_name, method)?;
+        let mut uniq: Vec<(&str, &str)> = hits
+            .iter()
+            .map(|(f, s)| (self.resolve_path(*f), self.resolve_str(*s)))
+            .collect();
         uniq.sort();
         uniq.dedup();
-        let files: BTreeSet<&str> = uniq.iter().map(|hit| hit.0.as_str()).collect();
+        let files: BTreeSet<&str> = uniq.iter().map(|hit| hit.0).collect();
         files
             .iter()
             .any(|chosen| self.rust_method_is_overloaded_across_impls(type_name, &uniq, chosen))
@@ -905,9 +915,9 @@ impl Resolver {
     /// different builds — so both are edges. Abstains (empty) unless every
     /// target of the file resolves the type to exactly one file.
     pub(super) fn type_method_targets_per_module<'a>(
-        &self,
+        &'a self,
         call_file: &str,
-        hits: &'a [(String, String)],
+        hits: &[(PathId, SymbolStrId)],
     ) -> Vec<(&'a str, &'a str)> {
         let Some(own) = self
             .swift_module_by_file
@@ -916,23 +926,24 @@ impl Resolver {
         else {
             return Vec::new();
         };
-        let mut found: Vec<(&str, &str)> = Vec::new();
+        let mut found: Vec<(&'a str, &'a str)> = Vec::new();
         for module in own {
-            let in_module: Vec<&(String, String)> = hits
+            let in_module: Vec<(&'a str, &'a str)> = hits
                 .iter()
-                .filter(|hit| {
+                .map(|(f, s)| (self.resolve_path(*f), self.resolve_str(*s)))
+                .filter(|(hit_file, _)| {
                     self.swift_module_by_file
-                        .get(&hit.0)
+                        .get(*hit_file)
                         .is_some_and(|modules| modules.contains(module))
                 })
                 .collect();
-            let files: BTreeSet<&str> = in_module.iter().map(|hit| hit.0.as_str()).collect();
+            let files: BTreeSet<&str> = in_module.iter().map(|hit| hit.0).collect();
             if files.len() != 1 {
                 return Vec::new();
             }
             let hit = in_module[0];
-            if !found.contains(&(hit.0.as_str(), hit.1.as_str())) {
-                found.push((hit.0.as_str(), hit.1.as_str()));
+            if !found.contains(&hit) {
+                found.push(hit);
             }
         }
         found

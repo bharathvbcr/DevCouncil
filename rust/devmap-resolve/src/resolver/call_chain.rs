@@ -758,17 +758,18 @@ impl Resolver {
         chains: &CallChains<'_>,
     ) -> Option<(String, String)> {
         let mut named =
-            self.symbol_index
-                .get(&call.callee_name)?
+            self.symbol_index_get(&call.callee_name)?
                 .iter()
                 .filter(|(_, kind, family, _)| {
                     *family == LangFamily::Rust
                         && matches!(kind, SymbolKind::Method | SymbolKind::Function)
                 });
-        let (target_file, _, _, target_symbol) = named.next()?;
+        let &(target_file, _, _, target_symbol) = named.next()?;
         if named.next().is_some() {
             return None;
         }
+        let target_file = self.resolve_path(target_file);
+        let target_symbol = self.resolve_str(target_symbol);
         let file = ext.file_path.as_str();
         let scope = call.caller_symbol.as_deref();
         let chain = chains.receiver(call.span.start_byte, call.span.end_byte, text)?;
@@ -777,7 +778,7 @@ impl Resolver {
             ChainType::PastMacroMethod { ty, .. }
                 if self.declaring_type_of(target_file, target_symbol) == Some(ty.as_str()) =>
             {
-                Some((target_file.clone(), target_symbol.to_string()))
+                Some((target_file.to_string(), target_symbol.to_string()))
             }
             _ => None,
         }
@@ -809,10 +810,7 @@ impl Resolver {
         } else {
             self.receiver_type_for(file, scope, root, binding.filter(|b| b.name == root))?
         };
-        if self
-            .type_methods
-            .contains_key(&(LangFamily::Rust, root_type, method.to_string()))
-        {
+        if self.type_methods_contains(LangFamily::Rust, &root_type, method) {
             return None;
         }
         self.rust_blanket_method(file, Some(call.span.start_byte), scope, method)
@@ -959,15 +957,12 @@ impl Resolver {
     /// Whether `method`, which `type_name` is not known to declare, is written
     /// in an item-level macro of a file that declares that type.
     fn rust_item_macro_declares(&self, type_name: &str, method: &str) -> bool {
-        !self.type_methods.contains_key(&(
-            LangFamily::Rust,
-            type_name.to_string(),
-            method.to_string(),
-        )) && self.rust_item_macro_names.get(method).is_some_and(|files| {
-            files
-                .iter()
-                .any(|file| self.declares_type_at(Some(file), type_name))
-        })
+        !self.type_methods_contains(LangFamily::Rust, type_name, method)
+            && self.rust_item_macro_names.get(method).is_some_and(|files| {
+                files
+                    .iter()
+                    .any(|file| self.declares_type_at(Some(file), type_name))
+            })
     }
 
     /// The type of a chain's root and how many hops that took: a value, a
@@ -1083,17 +1078,15 @@ impl Resolver {
                 })
                 .zip(used_next)
                 .is_some_and(|(ty, used_next)| {
-                    let key = (LangFamily::Rust, ty, used_next.to_string());
-                    self.type_methods.contains_key(&key) || self.type_fields.contains_key(&key)
+                    self.type_methods_contains(LangFamily::Rust, &ty, used_next)
+                        || self.type_fields_contains(LangFamily::Rust, &ty, used_next)
                 });
         }
-        let owner = owner.rsplit("::").next().unwrap_or(&owner).to_string();
-        self.type_methods
-            .get(&(LangFamily::Rust, owner, name.to_string()))
+        let owner = owner.rsplit("::").next().unwrap_or(&owner);
+        self.type_methods_get(LangFamily::Rust, owner, name)
             .is_none_or(|hits| {
-                hits.iter().all(|hit| {
-                    self.return_types
-                        .get(hit)
+                hits.iter().all(|&hit| {
+                    self.return_type_of_method(hit)
                         .is_some_and(|written| written.contains("Self::"))
                 })
             })
@@ -1118,13 +1111,11 @@ impl Resolver {
     /// then does not matter: the value keeps its type.
     fn rust_namesakes_return_their_type(&self, type_path: &str, method: &str) -> bool {
         let name = type_path.rsplit("::").next().unwrap_or(type_path);
-        self.type_methods
-            .get(&(LangFamily::Rust, name.to_string(), method.to_string()))
+        self.type_methods_get(LangFamily::Rust, name, method)
             .is_some_and(|hits| {
                 hits.len() > 1
-                    && hits.iter().all(|hit| {
-                        self.return_types
-                            .get(hit)
+                    && hits.iter().all(|&hit| {
+                        self.return_type_of_method(hit)
                             .and_then(|written| rustsig::value_type(written, false))
                             .is_some_and(|value| value == "Self" || value == name)
                     })
@@ -1161,8 +1152,7 @@ impl Resolver {
             // What a library trait gives a type that has no method of the
             // name: a type that writes its own has just answered.
             let bare = base.rsplit("::").next().unwrap_or(&base);
-            let key = (LangFamily::Rust, bare.to_string(), member.to_string());
-            if !self.type_methods.contains_key(&key) {
+            if !self.type_methods_contains(LangFamily::Rust, bare, member) {
                 // `Clone`, `ToOwned` of a `Clone` type, `Iterator` and `Read`.
                 // `by_ref` is also what syntax trees call a field, which is not
                 // indexed when a macro declares the struct.
@@ -1285,9 +1275,11 @@ impl Resolver {
         base: &str,
         method: &str,
     ) -> bool {
-        let key = (family, base.to_string(), method.to_string());
-        let declared = match self.type_methods.get(&key).map(|hits| hits.as_slice()) {
-            Some([only]) => Some(only.clone()),
+        let declared = match self.type_methods_get(family, base, method) {
+            Some(&[(file, symbol)]) => Some((
+                self.resolve_path(file).to_string(),
+                self.resolve_str(symbol).to_string(),
+            )),
             Some(_) => None,
             None => self
                 .inherited_method(family, base, method)

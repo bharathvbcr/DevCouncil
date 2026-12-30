@@ -14,7 +14,7 @@ use super::Resolver;
 
 /// Format magic and version header for serialized [`Resolver`] snapshots.
 /// Bump this whenever any serialized field or semantic invariant changes.
-const RESOLVER_SNAPSHOT_MAGIC: &[u8; 8] = b"DMRSLV06";
+const RESOLVER_SNAPSHOT_MAGIC: &[u8; 8] = b"DMRSLV07";
 
 /// Lightweight per-file surface digest recorded during
 /// [`Resolver::index_extractions`] and maintained by
@@ -205,7 +205,9 @@ impl Resolver {
 
     /// Returns `true` if `path` is currently present in the indexed file set.
     pub fn has_indexed_file(&self, path: &str) -> bool {
-        self.file_symbols.as_untracked().contains_key(path)
+        self.interner
+            .lookup_path(path)
+            .is_some_and(|id| self.file_symbols.as_untracked().contains_key(&id))
     }
 
     /// Returns the current `inert_values` set (used by incremental post-passes).

@@ -51,9 +51,8 @@ impl Resolver {
     /// Resolve a (file, bare name) pair to its graph identity, falling back to
     /// the bare name only when the file genuinely has no such symbol.
     pub(super) fn qualified_for(&self, file: &str, name: &str) -> String {
-        self.qualified_names
-            .get(&(file.to_string(), name.to_string()))
-            .and_then(|value| value.as_deref())
+        self.qualified_names_get(file, name)
+            .flatten()
             .unwrap_or(name)
             .to_string()
     }
@@ -97,16 +96,9 @@ impl Resolver {
         if enclosing_symbol.is_empty() || enclosing_symbol == file_path {
             return false;
         }
-        self.declared_types
-            .contains_key(&format!("{file_path}:{enclosing_symbol}:{name}@type"))
-            || self
-                .scoped_receiver_types
-                .contains_key(&format!("{file_path}:{enclosing_symbol}:{name}"))
-            || self.scope_locals.contains(&(
-                file_path.to_string(),
-                enclosing_symbol.to_string(),
-                name.to_string(),
-            ))
+        self.declared_types_contains(file_path, Some(enclosing_symbol), name, DeclaredSlot::Type)
+            || self.scoped_receiver_types_contains(file_path, enclosing_symbol, name)
+            || self.scope_locals_contains(file_path, enclosing_symbol, name)
     }
 
     /// The `(file, declared name)` an import binds `name` to where it is read
@@ -118,11 +110,11 @@ impl Resolver {
         file: &str,
         scope: Option<&str>,
         name: &str,
-    ) -> Option<&(String, String)> {
+    ) -> Option<(&str, &str)> {
         if family == LangFamily::Python {
             self.python_import_binding(file, scope, name)
         } else {
-            self.import_bindings.get(file)?.get(name)
+            self.import_bindings_get(file, name)
         }
     }
 
@@ -134,8 +126,7 @@ impl Resolver {
     /// asked about receivers too, and a module-scope singleton is a receiver
     /// the member rungs already type; this answers the bare-name question only.
     pub(super) fn file_scope_declares(&self, file: &str, name: &str) -> bool {
-        self.scope_locals
-            .contains(&(file.to_string(), file.to_string(), name.to_string()))
+        self.scope_locals_contains(file, file, name)
     }
 
     /// Whether `root`, written as a receiver's first segment, is a **value**
@@ -159,12 +150,8 @@ impl Resolver {
     ) -> bool {
         receiver_binding.is_some()
             || self.scope_declares_local(file_path, enclosing_symbol, root)
-            || self
-                .declared_types
-                .contains_key(&format!("{file_path}:{root}@type"))
-            || self
-                .receiver_types
-                .contains_key(&format!("{file_path}:{root}"))
+            || self.declared_types_contains(file_path, None, root, DeclaredSlot::Type)
+            || self.receiver_types_contains(file_path, root)
     }
 
     /// A binding belongs to its lexical scope. An untyped local must veto the
@@ -359,12 +346,11 @@ impl Resolver {
         };
         let nominal = Self::admissible_nominal_type(inner)?;
         let nominal = self.resolve_swift_type_alias(&callee_file, Some(&callee), &nominal)?;
-        let mut declarations: Vec<&(String, SymbolKind, LangFamily, Arc<str>)> = self
-            .symbol_index
-            .get(nominal.as_str())?
+        let mut declarations: Vec<&IndexedSymbol> = self
+            .symbol_index_get(nominal.as_str())?
             .iter()
-            .filter(|(path, kind, family, identity)| {
-                *family == LangFamily::Swift
+            .filter(|&&(path, kind, family, identity)| {
+                family == LangFamily::Swift
                     && matches!(
                         kind,
                         SymbolKind::Class
@@ -372,7 +358,12 @@ impl Resolver {
                             | SymbolKind::Enum
                             | SymbolKind::Interface
                     )
-                    && self.candidate_is_visible_from(LangFamily::Swift, file, path, identity)
+                    && self.candidate_is_visible_from(
+                        LangFamily::Swift,
+                        file,
+                        self.resolve_path(path),
+                        self.resolve_str(identity),
+                    )
             })
             .collect();
         declarations.dedup_by(|a, b| a.0 == b.0 && a.3 == b.3);
@@ -392,29 +383,35 @@ impl Resolver {
             owner_scope
                 .as_deref()
                 .and_then(|s| {
-                    self.declared_types
-                        .get(&format!("{file}:{s}:{source_shape}@elem"))
+                    self.declared_types_get(file, Some(s), source_shape, DeclaredSlot::Elem)
                 })
                 .or_else(|| {
                     scope.and_then(|s| {
-                        self.declared_types
-                            .get(&format!("{file}:{s}:{source_shape}@elem"))
+                        self.declared_types_get(file, Some(s), source_shape, DeclaredSlot::Elem)
                     })
                 })
         } else if let Some((recv_expr, field_name)) = source_shape.rsplit_once('.') {
             let owner = self.receiver_type_for(file, scope, recv_expr, None)?;
-            self.declared_types
-                .get(&format!("{file}:{file}::{owner}:{field_name}@elem"))
-                .or_else(|| {
-                    let (owner_file, owner_name) = self.jsts_type_elsewhere(file, &owner)?;
-                    self.declared_types.get(&format!(
-                        "{owner_file}:{owner_file}::{owner_name}:{field_name}@elem"
-                    ))
-                })
+            let local_owner_scope = format!("{file}::{owner}");
+            self.declared_types_get(
+                file,
+                Some(&local_owner_scope),
+                field_name,
+                DeclaredSlot::Elem,
+            )
+            .or_else(|| {
+                let (owner_file, owner_name) = self.jsts_type_elsewhere(file, &owner)?;
+                let ext_owner_scope = format!("{owner_file}::{owner_name}");
+                self.declared_types_get(
+                    &owner_file,
+                    Some(&ext_owner_scope),
+                    field_name,
+                    DeclaredSlot::Elem,
+                )
+            })
         } else {
             let mut found = scope.and_then(|s| {
-                self.declared_types
-                    .get(&format!("{file}:{s}:{source_shape}@elem"))
+                self.declared_types_get(file, Some(s), source_shape, DeclaredSlot::Elem)
             });
             if found.is_none() {
                 if let Some(mut cur_scope) = scope {
@@ -422,10 +419,12 @@ impl Resolver {
                         if !parent_scope.contains("::") {
                             break;
                         }
-                        if let Some(ty) = self
-                            .declared_types
-                            .get(&format!("{file}:{parent_scope}:{source_shape}@elem"))
-                        {
+                        if let Some(ty) = self.declared_types_get(
+                            file,
+                            Some(parent_scope),
+                            source_shape,
+                            DeclaredSlot::Elem,
+                        ) {
                             found = Some(ty);
                             break;
                         }
@@ -433,26 +432,19 @@ impl Resolver {
                     }
                 }
             }
-            found.or_else(|| {
-                self.declared_types
-                    .get(&format!("{file}:{source_shape}@elem"))
-            })
+            found.or_else(|| self.declared_types_get(file, None, source_shape, DeclaredSlot::Elem))
         }?;
         let nominal = Self::admissible_nominal_type_for(Some(LangFamily::JsTs), elem_name)?;
-        if let Some((target_file, original)) = self
-            .import_bindings
-            .get(file)
-            .and_then(|bindings| bindings.get(&nominal))
-        {
+        if let Some((target_file, original)) = self.import_bindings_get(file, &nominal) {
             let target_name = if !original.is_empty() && original != "*" && original != "default" {
-                original.as_str()
+                original
             } else {
                 nominal.as_str()
             };
-            let exists = self.symbol_index.get(target_name).is_some_and(|entries| {
-                entries.iter().any(|(path, kind, family, _)| {
-                    path == target_file
-                        && LangFamily::JsTs.admits(*family)
+            let exists = self.symbol_index_get(target_name).is_some_and(|entries| {
+                entries.iter().any(|&(path, kind, family, _)| {
+                    self.resolve_path(path) == target_file
+                        && LangFamily::JsTs.admits(family)
                         && matches!(
                             kind,
                             SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
@@ -464,12 +456,12 @@ impl Resolver {
         if self.names_a_non_local_import(file, &nominal) {
             return None;
         }
-        let candidates = self.symbol_index.get(nominal.as_str())?;
-        let mut same_file: Vec<&(String, SymbolKind, LangFamily, Arc<str>)> = candidates
+        let candidates = self.symbol_index_get(nominal.as_str())?;
+        let mut same_file: Vec<&IndexedSymbol> = candidates
             .iter()
-            .filter(|(path, kind, family, _)| {
-                path == file
-                    && LangFamily::JsTs.admits(*family)
+            .filter(|&&(path, kind, family, _)| {
+                self.resolve_path(path) == file
+                    && LangFamily::JsTs.admits(family)
                     && matches!(
                         kind,
                         SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
@@ -480,15 +472,20 @@ impl Resolver {
         if !same_file.is_empty() {
             return (same_file.len() == 1).then_some(nominal);
         }
-        let mut declarations: Vec<&(String, SymbolKind, LangFamily, Arc<str>)> = candidates
+        let mut declarations: Vec<&IndexedSymbol> = candidates
             .iter()
-            .filter(|(path, kind, family, identity)| {
-                LangFamily::JsTs.admits(*family)
+            .filter(|&&(path, kind, family, identity)| {
+                LangFamily::JsTs.admits(family)
                     && matches!(
                         kind,
                         SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
                     )
-                    && self.candidate_is_visible_from(LangFamily::JsTs, file, path, identity)
+                    && self.candidate_is_visible_from(
+                        LangFamily::JsTs,
+                        file,
+                        self.resolve_path(path),
+                        self.resolve_str(identity),
+                    )
             })
             .collect();
         declarations.dedup_by(|a, b| a.0 == b.0 && a.3 == b.3);
@@ -512,11 +509,13 @@ impl Resolver {
         }
         let owner = scope.and_then(|s| self.self_type_at(file, LangFamily::Swift, s))?;
         let owner_bare = owner.rsplit('.').next().unwrap_or(&owner).to_string();
-        let key = |ty: &str| (LangFamily::Swift, ty.to_string(), name.to_string());
         for ty in [owner.as_str(), owner_bare.as_str()] {
-            if let Some(hits) = self.type_methods.get(&key(ty)) {
-                return Some(match hits.as_slice() {
-                    [hit] => Some(hit.clone()),
+            if let Some(hits) = self.type_methods_get(LangFamily::Swift, ty, name) {
+                return Some(match hits {
+                    &[(f, s)] => Some((
+                        self.resolve_path(f).to_string(),
+                        self.resolve_str(s).to_string(),
+                    )),
                     _ => None,
                 });
             }
@@ -542,8 +541,8 @@ impl Resolver {
                     .flatten()
                 {
                     let sup_bare = sup.rsplit('.').next().unwrap_or(sup.as_str());
-                    if self.type_methods.contains_key(&key(sup))
-                        || self.type_methods.contains_key(&key(sup_bare))
+                    if self.type_methods_contains(LangFamily::Swift, sup, name)
+                        || self.type_methods_contains(LangFamily::Swift, sup_bare, name)
                     {
                         return Some(None);
                     }
@@ -675,10 +674,11 @@ impl Resolver {
                     self.scope_declares_local(file, s, callee)
                         || (!s.is_empty()
                             && s != file
-                            && self.symbol_index.get(callee).is_some_and(|hits| {
+                            && self.symbol_index_get(callee).is_some_and(|hits| {
                                 let expected = format!("{s}.{callee}");
-                                hits.iter().any(|(path, _, _, identity)| {
-                                    path == file && **identity == *expected
+                                hits.iter().any(|&(path, _, _, identity)| {
+                                    self.resolve_path(path) == file
+                                        && self.resolve_str(identity) == expected
                                 })
                             }))
                 });
@@ -816,9 +816,8 @@ impl Resolver {
             // maps below are asked instead of ending the answer here. Every
             // other family keeps the binding's word as final (SC9).
             let scoped = binding.scope.as_deref().and_then(|declaring_scope| {
-                self.scoped_receiver_types
-                    .get(&format!("{file}:{declaring_scope}:{name}"))
-                    .cloned()
+                self.scoped_receiver_types_get(file, declaring_scope, name)
+                    .map(str::to_string)
                     .or_else(|| {
                         (self.family_of_file(file) == Some(LangFamily::Python))
                             .then(|| {
@@ -842,26 +841,21 @@ impl Resolver {
                 return None;
             }
             return self
-                .receiver_types
-                .get(&format!("{file}:{name}"))
-                .cloned()
+                .receiver_types_get(file, name)
+                .map(str::to_string)
                 .or_else(|| self.lookup_declared_type_name(file, None, name))
                 .or_else(|| self.imported_receiver_type(file, name))
                 .map(ChainReceiverOutcome::Resolved);
         }
         if let Some(scope) = scope {
-            if let Some(typed) = self
-                .scoped_receiver_types
-                .get(&format!("{file}:{scope}:{name}"))
-            {
-                return Some(ChainReceiverOutcome::Resolved(typed.clone()));
+            if let Some(typed) = self.scoped_receiver_types_get(file, scope, name) {
+                return Some(ChainReceiverOutcome::Resolved(typed.to_string()));
             }
             // This scope's own declaration only: the owner-less `file:name@type`
             // slot is the file-wide rung's, asked last, because it holds
             // whichever type in the file wrote that name.
-            if let Some(typed) = self
-                .declared_types
-                .get(&format!("{file}:{scope}:{name}@type"))
+            if let Some(typed) =
+                self.declared_types_get(file, Some(scope), name, DeclaredSlot::Type)
             {
                 return Self::admissible_nominal_type_for(self.family_of_file(file), typed)
                     .map(ChainReceiverOutcome::Resolved)
@@ -888,14 +882,12 @@ impl Resolver {
             // file-wide maps below, which hold one slot per name and would
             // answer with a sibling type's same-named member.
             if let Some(owner) = self.declaring_type_of(file, scope) {
-                if let Some(typed) = [
-                    format!("{file}:{file}::{owner}:{name}"),
-                    format!("{file}:{owner}:{name}"),
-                ]
-                .iter()
-                .find_map(|key| self.scoped_receiver_types.get(key))
+                let owner_scope = format!("{file}::{owner}");
+                if let Some(typed) = self
+                    .scoped_receiver_types_get(file, &owner_scope, name)
+                    .or_else(|| self.scoped_receiver_types_get(file, owner, name))
                 {
-                    return Some(ChainReceiverOutcome::Resolved(typed.clone()));
+                    return Some(ChainReceiverOutcome::Resolved(typed.to_string()));
                 }
             }
         }
@@ -909,9 +901,8 @@ impl Resolver {
                 return chain_failure;
             }
         }
-        self.receiver_types
-            .get(&format!("{file}:{name}"))
-            .cloned()
+        self.receiver_types_get(file, name)
+            .map(str::to_string)
             .or_else(|| self.lookup_declared_type_name(file, None, name))
             // Last, because every rung above is evidence written in this file
             // and an import is evidence about another one.
@@ -967,9 +958,12 @@ impl Resolver {
                     self.family_of_file(file) == Some(LangFamily::Python)
                         && scope != file
                         && self.python_scope_lookup(file, scope, root, 0).is_some()
-                        && !self
-                            .declared_types
-                            .contains_key(&format!("{file}:{scope}:{root}@type"))
+                        && !self.declared_types_contains(
+                            file,
+                            Some(scope),
+                            root,
+                            DeclaredSlot::Type,
+                        )
                 });
                 (!shadowed)
                     .then(|| self.lookup_declared_type_name(file, scope, root))
@@ -1154,9 +1148,8 @@ impl Resolver {
             {
                 return Self::admissible_nominal_type_for(Some(LangFamily::JsTs), payload);
             }
-            if let Some(declared) = self
-                .declared_types
-                .get(&format!("{file}:{s}:{store_name}@type"))
+            if let Some(declared) =
+                self.declared_types_get(file, Some(s), store_name, DeclaredSlot::Type)
             {
                 if let Some(payload) = self.svelte_store_type_payload(file, declared) {
                     return Some(payload);
@@ -1220,9 +1213,8 @@ impl Resolver {
 
         // Explicit store type annotation (e.g., `export const featureStore: FeatureStore = ...`).
         if let Some(declared) = self
-            .receiver_types
-            .get(&format!("{file}:{name}"))
-            .or_else(|| self.declared_types.get(&format!("{file}:{name}@type")))
+            .receiver_types_get(file, name)
+            .or_else(|| self.declared_types_get(file, None, name, DeclaredSlot::Type))
         {
             if let Some(payload) = self.svelte_store_type_payload(file, declared) {
                 return Some(payload);
@@ -1279,13 +1271,11 @@ impl Resolver {
                     let (decl_file, decl_name) = self
                         .value_imports
                         .get(&(file.to_string(), obj.to_string()))?;
-                    self.receiver_types
-                        .get(&format!("{decl_file}:{decl_name}"))
+                    self.receiver_types_get(decl_file, decl_name)
                         .or_else(|| {
-                            self.declared_types
-                                .get(&format!("{decl_file}:{decl_name}@type"))
+                            self.declared_types_get(decl_file, None, decl_name, DeclaredSlot::Type)
                         })
-                        .cloned()
+                        .map(str::to_string)
                 });
                 if let Some(owner_ty) = owner_ty {
                     if let Some(owner_bare) =
@@ -1361,17 +1351,9 @@ impl Resolver {
         class_type: &str,
         method: &str,
         site_pos: usize,
-    ) -> Option<(&(String, String), String)> {
+    ) -> Option<((&str, &str), String)> {
         self.receiver_member_through_deref(
-            &self.type_methods,
-            ext,
-            family,
-            scope,
-            receiver,
-            binding,
-            class_type,
-            method,
-            site_pos,
+            false, ext, family, scope, receiver, binding, class_type, method, site_pos,
         )
     }
 
@@ -1386,24 +1368,16 @@ impl Resolver {
         class_type: &str,
         field: &str,
         site_pos: usize,
-    ) -> Option<(&(String, String), String)> {
+    ) -> Option<((&str, &str), String)> {
         self.receiver_member_through_deref(
-            &self.type_fields,
-            ext,
-            family,
-            scope,
-            receiver,
-            binding,
-            class_type,
-            field,
-            site_pos,
+            true, ext, family, scope, receiver, binding, class_type, field, site_pos,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn receiver_member_through_deref<'a>(
-        &'a self,
-        table: &'a TypeMemberIndex,
+    fn receiver_member_through_deref(
+        &self,
+        is_fields: bool,
         ext: &Extraction,
         family: LangFamily,
         scope: Option<&str>,
@@ -1412,11 +1386,15 @@ impl Resolver {
         class_type: &str,
         member: &str,
         site_pos: usize,
-    ) -> Option<(&'a (String, String), String)> {
+    ) -> Option<((&str, &str), String)> {
         let mut class_type = class_type.to_string();
         for _ in 0..=Self::RUST_DEREF_HOPS {
-            let key = (family, class_type.clone(), member.to_string());
-            if let Some(hits) = table.get(&key) {
+            let hits = if is_fields {
+                self.type_fields_get(family, &class_type, member)
+            } else {
+                self.type_methods_get(family, &class_type, member)
+            };
+            if let Some(hits) = hits {
                 return self
                     .receiver_type_method(
                         ext,
@@ -1606,11 +1584,7 @@ impl Resolver {
                 .iter()
                 .filter(|(_, filed)| *filed == slot)
                 .any(|(container, _)| {
-                    self.type_methods.contains_key(&(
-                        LangFamily::Rust,
-                        (*container).to_string(),
-                        method.to_string(),
-                    ))
+                    self.type_methods_contains(LangFamily::Rust, container, method)
                 })
         };
         let mut slots = slots.iter().filter(|slot| is_standard(slot));
@@ -1634,10 +1608,7 @@ impl Resolver {
         };
         // The extractor spells `self.open().unwrap()` and `self.open.unwrap()`
         // alike, and only the second reads the field.
-        if self
-            .type_methods
-            .contains_key(&(LangFamily::Rust, owner.clone(), field.to_string()))
-        {
+        if self.type_methods_contains(LangFamily::Rust, &owner, field) {
             return None;
         }
         slots.find_map(|slot| {
@@ -1777,7 +1748,7 @@ impl Resolver {
                     self.symbol_kind_in(found_file, found) == Some(SymbolKind::Function)
                 })
                 .or_else(|| {
-                    let (target, declared) = self.import_bindings.get(file)?.get(path)?;
+                    let (target, declared) = self.import_bindings_get(file, path)?;
                     let (target, declared) = self.declaring_site(target, declared);
                     self.lookup_in_package(&target, &declared)
                 })?;
@@ -1804,10 +1775,7 @@ impl Resolver {
             if let Some(found) = self.unique_type_method(LangFamily::Rust, owner, name) {
                 return Some(found);
             }
-            if let Some(hits) =
-                self.type_methods
-                    .get(&(LangFamily::Rust, owner.to_string(), name.to_string()))
-            {
+            if let Some(hits) = self.type_methods_get(LangFamily::Rust, owner, name) {
                 if let Some(picked) =
                     self.rust_pick_method_for_type_path(file, scope, module, name, hits)
                 {
@@ -2010,14 +1978,13 @@ impl Resolver {
             return false;
         }
         let in_crate = self.rust_same_crate_as(&crate_file);
-        self.symbol_index
-            .get(name)
+        self.symbol_index_get(name)
             .into_iter()
             .flatten()
-            .any(|(declared_in, kind, family, _)| {
-                LangFamily::Rust.admits(*family)
-                    && Self::rust_type_kind(*kind)
-                    && in_crate(declared_in)
+            .any(|&(declared_in, kind, family, _)| {
+                LangFamily::Rust.admits(family)
+                    && Self::rust_type_kind(kind)
+                    && in_crate(self.resolve_path(declared_in))
             })
     }
 
@@ -2040,7 +2007,7 @@ impl Resolver {
         }
         let foreign = devmap_extract::rustsig::is_raw_pointer(value)
             || (Self::admissible_nominal_type_for(Some(LangFamily::Rust), value)
-                .is_some_and(|nominal| self.symbol_index.contains_key(nominal.as_str()))
+                .is_some_and(|nominal| self.symbol_index_contains(&nominal))
                 && !self.rust_written_type_may_be_indexed(callee_file, callee, value));
         if !foreign {
             return written.to_string();
@@ -2097,12 +2064,11 @@ impl Resolver {
         let mut current_type = bare_base.to_string();
         let mut callee_hit = None;
         for hop in 0..=Self::RUST_DEREF_HOPS {
-            let key = (LangFamily::Rust, current_type.clone(), method.to_string());
-            if let Some(hits) = self.type_methods.get(&key) {
-                callee_hit = match hits.as_slice() {
-                    [(target_file, target_sym)] => Some((
-                        target_file.clone(),
-                        target_sym.clone(),
+            if let Some(hits) = self.type_methods_get(LangFamily::Rust, &current_type, method) {
+                callee_hit = match hits {
+                    &[(target_file, target_sym)] => Some((
+                        self.resolve_path(target_file).to_string(),
+                        self.resolve_str(target_sym).to_string(),
                         current_type.clone(),
                     )),
                     _ => self
@@ -2208,11 +2174,7 @@ impl Resolver {
         ident: &str,
         site_byte: Option<usize>,
     ) -> Option<(usize, &'a super::RustLocalSummary)> {
-        let timeline = self.rust_local_bindings.get(&(
-            file.to_string(),
-            scope.to_string(),
-            ident.to_string(),
-        ))?;
+        let timeline = self.rust_local_bindings_get(file, scope, ident)?;
         if timeline.is_empty() {
             return None;
         }
@@ -2298,14 +2260,12 @@ impl Resolver {
             let slot = format!("{source_shape}{}", devmap_extract::model::RUST_ELEMENT_SLOT);
             if let Some(elem) = scope
                 .and_then(|s| {
-                    self.declared_types
-                        .get(&format!("{file}:{s}:{slot}@type"))
-                        .cloned()
+                    self.declared_types_get(file, Some(s), &slot, DeclaredSlot::Type)
+                        .map(str::to_string)
                 })
                 .or_else(|| {
-                    self.declared_types
-                        .get(&format!("{file}:{slot}@type"))
-                        .cloned()
+                    self.declared_types_get(file, None, &slot, DeclaredSlot::Type)
+                        .map(str::to_string)
                 })
             {
                 elem
@@ -2391,9 +2351,8 @@ impl Resolver {
                 }
             }
             if let Some(scoped) = b.scope.as_deref().and_then(|declaring_scope| {
-                self.scoped_receiver_types
-                    .get(&format!("{file}:{declaring_scope}:{ident}"))
-                    .cloned()
+                self.scoped_receiver_types_get(file, declaring_scope, ident)
+                    .map(str::to_string)
             }) {
                 return Some(scoped);
             }
@@ -2403,14 +2362,13 @@ impl Resolver {
             if let Some((entry_byte, (declared_type, initializer, element_of))) =
                 self.rust_local_binding_at(file, scope, ident, site_byte)
             {
-                if let Some(declared) = declared_type.as_deref() {
+                if let Some(declared) = declared_type.map(|id| self.resolve_str(id)) {
                     let trimmed = declared.trim();
                     if matches!(trimmed, "[T]" | "Vec" | "VecDeque" | "HashSet" | "BTreeSet") {
-                        if let Some(typed) = self
-                            .declared_types
-                            .get(&format!("{file}:{scope}:{ident}@type"))
+                        if let Some(typed) =
+                            self.declared_types_get(file, Some(scope), ident, DeclaredSlot::Type)
                         {
-                            return Some(typed.clone());
+                            return Some(typed.to_string());
                         }
                     }
                     if !trimmed.is_empty() {
@@ -2420,7 +2378,7 @@ impl Resolver {
                         return Some(trimmed.to_string());
                     }
                 }
-                if let Some(init) = initializer.as_deref() {
+                if let Some(init) = initializer.map(|id| self.resolve_str(id)) {
                     if let Some(from_init) =
                         Self::type_from_initializer_shape_for(Some(LangFamily::Rust), init)
                     {
@@ -2435,7 +2393,7 @@ impl Resolver {
                         return Some(from_header);
                     }
                 }
-                if let Some(source_shape) = element_of.as_deref() {
+                if let Some(source_shape) = element_of.map(|id| self.resolve_str(id)) {
                     return self.rust_collection_element_type(
                         file,
                         Some(scope),
@@ -2445,28 +2403,21 @@ impl Resolver {
                     );
                 }
                 if initializer.is_some()
-                    || self
-                        .declared_types
-                        .contains_key(&format!("{file}:{scope}:{ident}@type"))
+                    || self.declared_types_contains(file, Some(scope), ident, DeclaredSlot::Type)
                 {
                     return None;
                 }
                 return self
-                    .scoped_receiver_types
-                    .get(&format!("{file}:{scope}:{ident}"))
-                    .cloned();
+                    .scoped_receiver_types_get(file, scope, ident)
+                    .map(str::to_string);
             }
-            if let Some(typed) = self
-                .scoped_receiver_types
-                .get(&format!("{file}:{scope}:{ident}"))
-            {
-                return Some(typed.clone());
+            if let Some(typed) = self.scoped_receiver_types_get(file, scope, ident) {
+                return Some(typed.to_string());
             }
-            if let Some(typed) = self
-                .declared_types
-                .get(&format!("{file}:{scope}:{ident}@type"))
+            if let Some(typed) =
+                self.declared_types_get(file, Some(scope), ident, DeclaredSlot::Type)
             {
-                return Some(typed.clone());
+                return Some(typed.to_string());
             }
             if self.scope_declares_local(file, scope, ident) {
                 return None;
@@ -2480,11 +2431,11 @@ impl Resolver {
                 }
             }
         }
-        if let Some(typed) = self.receiver_types.get(&format!("{file}:{ident}")) {
-            return Some(typed.clone());
+        if let Some(typed) = self.receiver_types_get(file, ident) {
+            return Some(typed.to_string());
         }
-        if let Some(typed) = self.declared_types.get(&format!("{file}:{ident}@type")) {
-            return Some(typed.clone());
+        if let Some(typed) = self.declared_types_get(file, None, ident, DeclaredSlot::Type) {
+            return Some(typed.to_string());
         }
         if let Some(imported) = self.imported_receiver_type(file, ident) {
             return Some(imported);
@@ -2708,9 +2659,9 @@ impl Resolver {
     /// is a trait: what `-> impl Render` / `-> Box<dyn Render>` names. A name
     /// that is a trait in one crate and a struct in another is not one.
     pub(super) fn unique_indexed_trait(&self, name: &str) -> bool {
-        let mut rust = self.symbol_index.get(name).into_iter().flatten().filter(
-            |(_, kind, candidate_family, _)| {
-                LangFamily::Rust.admits(*candidate_family)
+        let mut rust = self.symbol_index_get(name).into_iter().flatten().filter(
+            |&&(_, kind, candidate_family, _)| {
+                LangFamily::Rust.admits(candidate_family)
                     && matches!(
                         kind,
                         SymbolKind::Class
@@ -2723,7 +2674,7 @@ impl Resolver {
         );
         matches!(
             (rust.next(), rust.next()),
-            (Some((_, SymbolKind::Trait, _, _)), None)
+            (Some(&(_, SymbolKind::Trait, _, _)), None)
         )
     }
 
@@ -2766,8 +2717,7 @@ impl Resolver {
                 .lexical_target(file, LangFamily::Rust, scope, callee)
                 .map(|identity| (file.to_string(), identity))
                 .or_else(|| {
-                    let (target_file, target_symbol) =
-                        self.import_bindings.get(file)?.get(callee)?;
+                    let (target_file, target_symbol) = self.import_bindings_get(file, callee)?;
                     let (target_file, target_symbol) =
                         self.declaring_site(target_file, target_symbol);
                     self.lookup_in_package(&target_file, &target_symbol)
@@ -2832,10 +2782,7 @@ impl Resolver {
         } else {
             written_type.to_string()
         };
-        let Some(hits) =
-            self.type_methods
-                .get(&(LangFamily::Rust, type_name.clone(), function.to_string()))
-        else {
+        let Some(hits) = self.type_methods_get(LangFamily::Rust, &type_name, function) else {
             if function == "new" && !unwrapped {
                 return Some(type_name);
             }
@@ -2844,14 +2791,14 @@ impl Resolver {
             }
             return None;
         };
-        let every_hit_returns_it = hits.iter().all(|(hit_file, hit_identity)| {
+        let every_hit_returns_it = hits.iter().all(|&hit| {
+            let (hit_file, hit_identity) = (self.resolve_path(hit.0), self.resolve_str(hit.1));
             self.rust_signatures
-                .get(&(hit_file.clone(), hit_identity.clone()))
+                .get(&(hit_file.to_string(), hit_identity.to_string()))
                 .and_then(|header| rustsig::parse_header(header))
                 .is_some_and(|header| rustsig::returns_type(&header, &type_name, unwrapped))
                 && self
-                    .return_types
-                    .get(&(hit_file.clone(), hit_identity.clone()))
+                    .return_type_of_method(hit)
                     .and_then(|written| rustsig::value_type(written, unwrapped))
                     .is_none_or(|value| {
                         value == "Self"
@@ -2868,31 +2815,38 @@ impl Resolver {
         if self.names_a_non_local_import(file, type_name) {
             return None;
         }
-        if let Some((target_file, original)) = self
-            .import_bindings
-            .get(file)
-            .and_then(|bindings| bindings.get(type_name))
-        {
+        if let Some((target_file, original)) = self.import_bindings_get(file, type_name) {
             let target_name = if !original.is_empty() && original != "*" {
-                original.as_str()
+                original
             } else {
                 type_name
             };
-            let visible = self.symbol_index.get(target_name).is_some_and(|entries| {
-                entries.iter().any(|(path, kind, family, identity)| {
-                    path == target_file
-                        && *family == LangFamily::Rust
+            let visible = self.symbol_index_get(target_name).is_some_and(|entries| {
+                entries.iter().any(|&(path, kind, family, identity)| {
+                    let path_str = self.resolve_path(path);
+                    path_str == target_file
+                        && family == LangFamily::Rust
                         && matches!(kind, SymbolKind::Struct | SymbolKind::Enum)
-                        && self.candidate_is_visible_from(LangFamily::Rust, file, path, identity)
+                        && self.candidate_is_visible_from(
+                            LangFamily::Rust,
+                            file,
+                            path_str,
+                            self.resolve_str(identity),
+                        )
                 })
             });
             return visible.then(|| target_name.to_string());
         }
-        let visible = self.symbol_index.get(type_name).is_some_and(|entries| {
-            entries.iter().any(|(path, kind, family, identity)| {
-                *family == LangFamily::Rust
+        let visible = self.symbol_index_get(type_name).is_some_and(|entries| {
+            entries.iter().any(|&(path, kind, family, identity)| {
+                family == LangFamily::Rust
                     && matches!(kind, SymbolKind::Struct | SymbolKind::Enum)
-                    && self.candidate_is_visible_from(LangFamily::Rust, file, path, identity)
+                    && self.candidate_is_visible_from(
+                        LangFamily::Rust,
+                        file,
+                        self.resolve_path(path),
+                        self.resolve_str(identity),
+                    )
             })
         });
         visible.then(|| type_name.to_string())
@@ -3376,10 +3330,14 @@ impl Resolver {
             return Some("String".to_string());
         }
         let bare_base = base_type.rsplit("::").next().unwrap_or(base_type);
-        let key = (family, bare_base.to_string(), method.to_string());
-        let (callee_file, callee) = if let Some(hits) = self.type_methods.get(&key) {
-            match hits.as_slice() {
-                [(target_file, target_sym)] => (target_file.clone(), target_sym.clone()),
+        let (callee_file, callee) = if let Some(hits) =
+            self.type_methods_get(family, bare_base, method)
+        {
+            match hits {
+                &[(target_file, target_sym)] => (
+                    self.resolve_path(target_file).to_string(),
+                    self.resolve_str(target_sym).to_string(),
+                ),
                 _ if family == LangFamily::Rust => {
                     self.rust_pick_method_for_type_path(file, scope, base_type, method, hits)?
                 }
@@ -3470,19 +3428,22 @@ impl Resolver {
             return Some(nominal);
         }
         let bare_base = base_type.rsplit("::").next().unwrap_or(base_type);
-        let key = (LangFamily::JsTs, bare_base.to_string(), method.to_string());
-        let (callee_file, callee) = if let Some(hits) = self.type_methods.get(&key) {
-            match hits.as_slice() {
-                [(target_file, target_sym)] => (target_file.clone(), target_sym.clone()),
-                _ => return None,
-            }
-        } else if let Some((found_file, found, _)) =
-            self.inherited_method(LangFamily::JsTs, bare_base, method)
-        {
-            (found_file, found)
-        } else {
-            return None;
-        };
+        let (callee_file, callee) =
+            if let Some(hits) = self.type_methods_get(LangFamily::JsTs, bare_base, method) {
+                match hits {
+                    &[(target_file, target_sym)] => (
+                        self.resolve_path(target_file).to_string(),
+                        self.resolve_str(target_sym).to_string(),
+                    ),
+                    _ => return None,
+                }
+            } else if let Some((found_file, found, _)) =
+                self.inherited_method(LangFamily::JsTs, bare_base, method)
+            {
+                (found_file, found)
+            } else {
+                return None;
+            };
         let written = self.return_types.get(&(callee_file, callee))?.trim();
         self.ts_admissible_nominal_return_type(written, Some(bare_base))
     }
@@ -3569,10 +3530,9 @@ impl Resolver {
         if !Self::is_plain_ident(bare) || Self::TS_NON_NOMINAL_GENERICS.contains(&bare) {
             return None;
         }
-        let indexed_nominal = self.symbol_index.get(bare).is_some_and(|hits| {
-            hits.iter().any(|(_, kind, fam, _)| {
-                *fam == LangFamily::JsTs
-                    && matches!(kind, SymbolKind::Class | SymbolKind::Interface)
+        let indexed_nominal = self.symbol_index_get(bare).is_some_and(|hits| {
+            hits.iter().any(|&(_, kind, fam, _)| {
+                fam == LangFamily::JsTs && matches!(kind, SymbolKind::Class | SymbolKind::Interface)
             })
         });
         indexed_nominal.then(|| bare.to_string())
@@ -4193,15 +4153,13 @@ impl Resolver {
     ) -> Option<String> {
         let family = self.family_of_file(file);
         if let Some(scope) = scope {
-            if let Some(typed) = self
-                .declared_types
-                .get(&format!("{file}:{scope}:{name}@type"))
+            if let Some(typed) =
+                self.declared_types_get(file, Some(scope), name, DeclaredSlot::Type)
             {
                 return Self::admissible_nominal_type_for(family, typed);
             }
         }
-        self.declared_types
-            .get(&format!("{file}:{name}@type"))
+        self.declared_types_get(file, None, name, DeclaredSlot::Type)
             .and_then(|typed| Self::admissible_nominal_type_for(family, typed))
     }
 
@@ -4226,9 +4184,8 @@ impl Resolver {
         // `declaring_type_of` reduces to the bare name; the key is written with
         // the qualified spelling the extractor recorded.
         let qualified = format!("{file}::{enclosing}");
-        self.declared_types
-            .get(&format!("{file}:{qualified}:{name}@type"))
-            .and_then(|typed| Self::admissible_nominal_type(typed))
+        self.declared_types_get(file, Some(&qualified), name, DeclaredSlot::Type)
+            .and_then(Self::admissible_nominal_type)
             // A Kotlin extension is written beside neither its receiver type
             // nor that type's properties: `val Task.label get() = title..`
             // reads `Task.title` as an implicit member, declared where `Task`
@@ -4239,22 +4196,21 @@ impl Resolver {
                     return None;
                 }
                 let mut owners = self
-                    .symbol_index
-                    .get(enclosing)?
+                    .symbol_index_get(enclosing)?
                     .iter()
-                    .filter(|(path, kind, owner_family, _)| {
-                        path != file
-                            && *owner_family == family
+                    .filter(|&&(path, kind, owner_family, _)| {
+                        self.resolve_path(path) != file
+                            && owner_family == family
                             && matches!(kind, SymbolKind::Class | SymbolKind::Struct)
                     })
-                    .map(|(path, _, _, _)| path.as_str());
+                    .map(|&(path, _, _, _)| self.resolve_path(path));
                 let owner = owners.next()?;
                 if owners.next().is_some() {
                     return None;
                 }
-                self.declared_types
-                    .get(&format!("{owner}:{owner}::{enclosing}:{name}@type"))
-                    .and_then(|typed| Self::admissible_nominal_type(typed))
+                let owner_scope = format!("{owner}::{enclosing}");
+                self.declared_types_get(owner, Some(&owner_scope), name, DeclaredSlot::Type)
+                    .and_then(Self::admissible_nominal_type)
             })
             .or_else(|| self.field_initializer_type(file, enclosing, name))
     }
@@ -4274,10 +4230,7 @@ impl Resolver {
         owner: &str,
         field: &str,
     ) -> Option<String> {
-        if self
-            .poisoned_receiver_keys
-            .contains(&format!("{file}:{field}:field-initializer-unowned"))
-        {
+        if self.poisoned_field_init_contains(file, None, field) {
             return None;
         }
         let shape = self
@@ -4317,22 +4270,26 @@ impl Resolver {
             return None;
         }
         let mut owners =
-            self.symbol_index
-                .get(owner)?
+            self.symbol_index_get(owner)?
                 .iter()
-                .filter(|(path, kind, family, identity)| {
-                    *family == LangFamily::Swift
+                .filter(|&&(path, kind, family, identity)| {
+                    family == LangFamily::Swift
                         && matches!(
                             kind,
                             SymbolKind::Class | SymbolKind::Struct | SymbolKind::Enum
                         )
-                        && self.candidate_is_visible_from(LangFamily::Swift, file, path, identity)
+                        && self.candidate_is_visible_from(
+                            LangFamily::Swift,
+                            file,
+                            self.resolve_path(path),
+                            self.resolve_str(identity),
+                        )
                 });
-        let (owner_file, ..) = owners.next()?;
+        let &(owner_file, ..) = owners.next()?;
         if owners.next().is_some() {
             return None;
         }
-        let nominal = self.field_type_on(owner_file, owner, member)?;
+        let nominal = self.field_type_on(self.resolve_path(owner_file), owner, member)?;
         self.unique_indexed_type(LangFamily::Swift, &nominal)
             .then_some(nominal)
     }
@@ -4370,25 +4327,23 @@ impl Resolver {
             return;
         };
         let Some(owner) = self.python_owning_class(file, scope) else {
-            self.poisoned_receiver_keys
-                .insert(format!("{file}:{field}:field-initializer-unowned"));
+            self.poison_field_init(file, None, field);
             return;
         };
-        let key = format!("{file}:{file}::{owner}:{field}");
-        let poison = format!("{key}:field-initializer");
-        if self.poisoned_receiver_keys.contains(&poison) {
+        if self.poisoned_field_init_contains(file, Some(&owner), field) {
             return;
         }
+        let key = format!("{file}:{file}::{owner}:{field}");
         let callee_root = shape.split('.').next().unwrap_or(&shape);
         let shadowed = self.python_name_is_rebound(file, scope, callee_root);
         match self.field_initializers.get(&key) {
             _ if shadowed => {
                 self.field_initializers.remove(&key);
-                self.poisoned_receiver_keys.insert(poison);
+                self.poison_field_init(file, Some(&owner), field);
             }
             Some(existing) if *existing != shape => {
                 self.field_initializers.remove(&key);
-                self.poisoned_receiver_keys.insert(poison);
+                self.poison_field_init(file, Some(&owner), field);
             }
             Some(_) => {}
             None => {
@@ -4414,10 +4369,12 @@ impl Resolver {
         else {
             return;
         };
-        Self::bind_receiver(
-            &mut self.declared_types,
-            &mut self.poisoned_receiver_keys,
-            format!("{file}:{file}::{owner}:{field}@type"),
+        let owner_scope = format!("{file}::{owner}");
+        self.bind_declared_type(
+            file,
+            Some(&owner_scope),
+            field,
+            DeclaredSlot::Type,
             &reference.name,
         );
     }
@@ -4451,15 +4408,13 @@ impl Resolver {
             return;
         };
         let Some(owner) = self.jsts_enclosing_or_self_class(file, scope) else {
-            self.poisoned_receiver_keys
-                .insert(format!("{file}:{field}:field-initializer-unowned"));
+            self.poison_field_init(file, None, field);
             return;
         };
-        let key = format!("{file}:{file}::{owner}:{field}");
-        let poison = format!("{key}:field-initializer");
-        if self.poisoned_receiver_keys.contains(&poison) {
+        if self.poisoned_field_init_contains(file, Some(&owner), field) {
             return;
         }
+        let key = format!("{file}:{file}::{owner}:{field}");
         let callee_expr = shape.strip_prefix("await ").unwrap_or(&shape);
         let callee_root = callee_expr
             .strip_suffix("{..}")
@@ -4471,11 +4426,11 @@ impl Resolver {
         match self.field_initializers.get(&key) {
             _ if shadowed => {
                 self.field_initializers.remove(&key);
-                self.poisoned_receiver_keys.insert(poison);
+                self.poison_field_init(file, Some(&owner), field);
             }
             Some(existing) if *existing != shape => {
                 self.field_initializers.remove(&key);
-                self.poisoned_receiver_keys.insert(poison);
+                self.poison_field_init(file, Some(&owner), field);
             }
             Some(_) => {}
             None => {
@@ -4513,10 +4468,9 @@ impl Resolver {
         let mut current = symbol.to_string();
         for _ in 0..64 {
             let parent = self
-                .symbol_parents
-                .get(&(file.to_string(), current.clone()))
-                .filter(|parent| *parent != file)?
-                .clone();
+                .symbol_parents_get(file, &current)
+                .filter(|&parent| parent != file)?
+                .to_string();
             if let Some(class) = self.jsts_class_scope(file, &parent) {
                 return Some(class);
             }
@@ -4528,15 +4482,15 @@ impl Resolver {
     fn jsts_class_scope(&self, file: &str, scope: &str) -> Option<String> {
         let tail = scope.rsplit("::").next().filter(|tail| !tail.is_empty())?;
         let bare = tail.rsplit('.').next().unwrap_or(tail);
-        self.symbol_index
-            .get(bare)
+        self.symbol_index_get(bare)
             .into_iter()
             .flatten()
-            .any(|(path, kind, family, identity)| {
-                let declared = identity.rsplit("::").next().unwrap_or(identity);
-                path == file
-                    && *kind == SymbolKind::Class
-                    && LangFamily::JsTs.admits(*family)
+            .any(|&(path, kind, family, identity)| {
+                let id_str = self.resolve_str(identity);
+                let declared = id_str.rsplit("::").next().unwrap_or(id_str);
+                self.resolve_path(path) == file
+                    && kind == SymbolKind::Class
+                    && LangFamily::JsTs.admits(family)
                     && (declared == tail || declared.ends_with(&format!(".{tail}")))
             })
             .then(|| tail.to_string())
@@ -4549,10 +4503,9 @@ impl Resolver {
         let mut current = symbol.to_string();
         for _ in 0..64 {
             let parent = self
-                .symbol_parents
-                .get(&(file.to_string(), current.clone()))
-                .filter(|parent| *parent != file)?
-                .clone();
+                .symbol_parents_get(file, &current)
+                .filter(|&parent| parent != file)?
+                .to_string();
             // The nearest class wins: a class written inside a method owns the
             // `self` its own methods write, and never the outer class's.
             if let Some(class) = self.python_class_scope(file, &parent) {
@@ -4642,16 +4595,16 @@ impl Resolver {
     /// `Module` in Ruby) in `family`, allowing cross-file fields typed by an
     /// interface or mixin to pass type-identity validation.
     fn unique_indexed_interface_or_mixin(&self, family: LangFamily, name: &str) -> bool {
-        self.symbol_index.get(name).is_some_and(|candidates| {
+        self.symbol_index_get(name).is_some_and(|candidates| {
             let mut files: BTreeSet<&str> = BTreeSet::new();
-            for (path, kind, candidate_family, _) in candidates {
-                if !family.admits(*candidate_family) {
+            for &(path, kind, candidate_family, _) in candidates {
+                if !family.admits(candidate_family) {
                     continue;
                 }
                 let ok = matches!(kind, SymbolKind::Interface | SymbolKind::Trait)
-                    || (family == LangFamily::Ruby && *kind == SymbolKind::Module);
+                    || (family == LangFamily::Ruby && kind == SymbolKind::Module);
                 if ok {
-                    files.insert(path.as_str());
+                    files.insert(self.resolve_path(path));
                 } else if matches!(kind, SymbolKind::Class | SymbolKind::Struct) {
                     return false;
                 }
@@ -4741,15 +4694,14 @@ impl Resolver {
     /// The files declaring a Rust struct or enum `name`, one entry per
     /// declaration, with its identity.
     fn rust_nominal_declarations(&self, name: &str) -> impl Iterator<Item = (&str, &str)> + '_ {
-        self.symbol_index
-            .get(name)
+        self.symbol_index_get(name)
             .into_iter()
             .flatten()
-            .filter(|(_, kind, family, _)| {
-                LangFamily::Rust.admits(*family)
+            .filter(|&&(_, kind, family, _)| {
+                LangFamily::Rust.admits(family)
                     && matches!(kind, SymbolKind::Struct | SymbolKind::Enum)
             })
-            .map(|(path, _, _, identity)| (path.as_str(), &**identity))
+            .map(|&(path, _, _, identity)| (self.resolve_path(path), self.resolve_str(identity)))
     }
 
     /// Whether the type name `nominal`, written on the declaration `written_on`
@@ -4947,17 +4899,18 @@ impl Resolver {
                     identity.to_string(),
                 )
             } else {
-                let hits = self.type_methods.get(&(
-                    LangFamily::Rust,
-                    owner.clone(),
-                    member.to_string(),
-                ))?;
+                let hits = self.type_methods_get(LangFamily::Rust, &owner, member)?;
                 // The impl may sit in another file of the owner's crate.
                 let in_owner_crate = self.rust_same_crate_as(&owner_file);
-                let mut of_owner = hits.iter().filter(|(path, _)| in_owner_crate(path));
-                let (Some((callee_file, callee)), None) = (of_owner.next(), of_owner.next()) else {
+                let mut of_owner = hits
+                    .iter()
+                    .filter(|&&(path, _)| in_owner_crate(self.resolve_path(path)));
+                let (Some(&(callee_file_id, callee_id)), None) = (of_owner.next(), of_owner.next())
+                else {
                     return None;
                 };
+                let callee_file = self.resolve_path(callee_file_id).to_string();
+                let callee = self.resolve_str(callee_id).to_string();
                 let written = self
                     .return_types
                     .get(&(callee_file.clone(), callee.clone()))?;
@@ -4969,8 +4922,8 @@ impl Resolver {
                 };
                 (
                     path.rsplit_once("::").map(|(module, _)| module.to_string()),
-                    callee_file.clone(),
-                    callee.clone(),
+                    callee_file,
+                    callee,
                 )
             };
         let scope_id = self.rust_module_scope_of(&written_file, &written_on)?;
@@ -5017,10 +4970,8 @@ impl Resolver {
     ) -> Option<(String, String)> {
         let owner = Self::admissible_nominal_type(owner)?;
         let imported = self
-            .import_bindings
-            .get(file)
-            .and_then(|bindings| bindings.get(&owner))
-            .map(|(target_file, _)| target_file.clone());
+            .import_bindings_get(file, &owner)
+            .map(|(target_file, _)| target_file.to_string());
         let owner_file = imported.or_else(|| {
             // A file that imports the name from outside the index, or from a
             // local module the index does not hold, has said which `owner` it
@@ -5035,17 +4986,16 @@ impl Resolver {
             // the field too: Java/C# interface constants, PHP traits, and
             // Ruby mixin `@ivar`s.
             let candidates: Vec<&str> = self
-                .symbol_index
-                .get(&owner)?
+                .symbol_index_get(&owner)?
                 .iter()
-                .filter(|(_, kind, candidate_family, _)| {
-                    family.admits(*candidate_family)
+                .filter(|&&(_, kind, candidate_family, _)| {
+                    family.admits(candidate_family)
                         && (matches!(kind, SymbolKind::Struct | SymbolKind::Class)
                             || (family != LangFamily::Rust
                                 && matches!(kind, SymbolKind::Interface | SymbolKind::Trait))
-                            || (family == LangFamily::Ruby && *kind == SymbolKind::Module))
+                            || (family == LangFamily::Ruby && kind == SymbolKind::Module))
                 })
-                .map(|(path, ..)| path.as_str())
+                .map(|&(path, ..)| self.resolve_path(path))
                 .collect();
             if family == LangFamily::Rust {
                 let parents = self.rust_module_graph.parent_files_of(file);
@@ -5099,37 +5049,34 @@ impl Resolver {
     fn jsts_type_elsewhere(&self, file: &str, owner: &str) -> Option<(String, String)> {
         let owner = Self::admissible_nominal_type(owner)?;
         let imported = self
-            .import_bindings
-            .get(file)
-            .and_then(|bindings| bindings.get(&owner))
+            .import_bindings_get(file, &owner)
             .map(|(target_file, original)| {
                 let name = if !original.is_empty() && original != "*" && original != "default" {
-                    original.clone()
+                    original.to_string()
                 } else {
                     owner.clone()
                 };
-                (target_file.clone(), name)
+                (target_file.to_string(), name)
             });
         let (owner_file, owner_name) = imported.or_else(|| {
             if self.names_a_non_local_import(file, &owner) {
                 return None;
             }
-            let mut decls = self
-                .symbol_index
-                .get(&owner)?
-                .iter()
-                .filter(|(_, kind, family, _)| {
-                    LangFamily::JsTs.admits(*family)
-                        && matches!(
-                            kind,
-                            SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
-                        )
-                });
-            let (path, ..) = decls.next()?;
+            let mut decls =
+                self.symbol_index_get(&owner)?
+                    .iter()
+                    .filter(|&&(_, kind, family, _)| {
+                        LangFamily::JsTs.admits(family)
+                            && matches!(
+                                kind,
+                                SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
+                            )
+                    });
+            let &(path, ..) = decls.next()?;
             decls
                 .next()
                 .is_none()
-                .then(|| (path.clone(), owner.clone()))
+                .then(|| (self.resolve_path(path).to_string(), owner.clone()))
         })?;
         (owner_file != file).then_some((owner_file, owner_name))
     }
@@ -5247,30 +5194,28 @@ impl Resolver {
     /// (`model::RUST_HELD_BY`'s `Box/Arc`).
     fn declared_slot(&self, file: &str, owner: &str, slot: &str) -> Option<String> {
         let owner = Self::admissible_nominal_type(owner)?;
-        [
-            format!("{file}:{file}::{owner}:{slot}@type"),
-            format!("{file}:{owner}:{slot}@type"),
-        ]
-        .iter()
-        .find_map(|key| self.declared_types.get(key))
-        .cloned()
+        let qualified = format!("{file}::{owner}");
+        self.declared_types_get(file, Some(&qualified), slot, DeclaredSlot::Type)
+            .or_else(|| self.declared_types_get(file, Some(&owner), slot, DeclaredSlot::Type))
+            .map(str::to_string)
     }
 
     /// The one Python class called `name` in the corpus, as `(declaring file,
     /// identity)`; `None` when none or several declare it.
     fn python_unique_class(&self, name: &str) -> Option<(String, String)> {
         let mut classes = self
-            .symbol_index
-            .get(name)?
+            .symbol_index_get(name)?
             .iter()
-            .filter(|(_, kind, family, _)| {
-                *kind == SymbolKind::Class && *family == LangFamily::Python
+            .filter(|&&(_, kind, family, _)| {
+                kind == SymbolKind::Class && family == LangFamily::Python
             });
-        let (path, _, _, identity) = classes.next()?;
-        classes
-            .next()
-            .is_none()
-            .then(|| (path.clone(), identity.to_string()))
+        let &(path, _, _, identity) = classes.next()?;
+        classes.next().is_none().then(|| {
+            (
+                self.resolve_path(path).to_string(),
+                self.resolve_str(identity).to_string(),
+            )
+        })
     }
 
     /// Type of `field` on `owner`, from the field Type ref indexed at build.
@@ -5305,14 +5250,10 @@ impl Resolver {
             Some((_, last)) => last.to_string(),
             None => owner,
         };
-        let keys = [
-            format!("{file}:{file}::{owner}:{field}@type"),
-            format!("{file}:{owner}:{field}@type"),
-        ];
-        for key in &keys {
+        let qualified = format!("{file}::{owner}");
+        for scope in [qualified.as_str(), owner.as_str()] {
             if let Some(typed) = self
-                .declared_types
-                .get(key)
+                .declared_types_get(file, Some(scope), field, DeclaredSlot::Type)
                 .and_then(|t| Self::admissible_nominal_type_for(family, t))
             {
                 return Some(typed);
@@ -5322,17 +5263,13 @@ impl Resolver {
         // populated the scoped receiver map. Keyed by the owning class like
         // the declared slots above: the owner-less `file:field` key is one
         // slot per file, so another class's same-named field would answer.
-        [
-            format!("{file}:{file}::{owner}:{field}"),
-            format!("{file}:{owner}:{field}"),
-        ]
-        .iter()
-        .find_map(|key| self.scoped_receiver_types.get(key))
-        .and_then(|t| Self::admissible_nominal_type_for(family, t))
-        // No annotation and no field Type ref: the initializer is the file's
-        // only statement of the type, the same fallback the implicit-`self`
-        // rung takes. A declaration always outranks it.
-        .or_else(|| self.field_initializer_type(file, &owner, field))
+        self.scoped_receiver_types_get(file, &qualified, field)
+            .or_else(|| self.scoped_receiver_types_get(file, &owner, field))
+            .and_then(|t| Self::admissible_nominal_type_for(family, t))
+            // No annotation and no field Type ref: the initializer is the file's
+            // only statement of the type, the same fallback the implicit-`self`
+            // rung takes. A declaration always outranks it.
+            .or_else(|| self.field_initializer_type(file, &owner, field))
     }
 
     /// Whether `owner` declares `field` as a typed or initialized member.
@@ -5346,66 +5283,94 @@ impl Resolver {
     }
 
     fn has_type_field_exact(&self, file: &str, owner: &str, field: &str) -> bool {
-        [
-            format!("{file}:{file}::{owner}:{field}"),
-            format!("{file}:{owner}:{field}"),
-            format!("{file}:{file}::{owner}:{field}@type"),
-            format!("{file}:{owner}:{field}@type"),
-        ]
-        .iter()
-        .any(|key| {
-            self.scoped_receiver_types.contains_key(key)
-                || self.declared_types.contains_key(key)
-                || self.field_initializers.contains_key(key)
-        })
+        let qualified = format!("{file}::{owner}");
+        self.scoped_receiver_types_contains(file, &qualified, field)
+            || self.scoped_receiver_types_contains(file, owner, field)
+            || self.declared_types_contains(file, Some(&qualified), field, DeclaredSlot::Type)
+            || self.declared_types_contains(file, Some(owner), field, DeclaredSlot::Type)
+            || self
+                .field_initializers
+                .contains_key(&format!("{file}:{qualified}:{field}"))
+            || self
+                .field_initializers
+                .contains_key(&format!("{file}:{owner}:{field}"))
     }
 
     /// Whether any type in `file` other than `except_type` declares `name` as a member or field.
     fn is_sibling_type_field(&self, file: &str, except_type: Option<&str>, name: &str) -> bool {
-        let prefix = format!("{file}:");
-        let suffix_type = format!(":{name}@type");
-        let suffix_mod = format!(":{name}@mod");
-        let suffix_bare = format!(":{name}");
-
-        let matches_sibling = |key: &str| {
-            if !key.starts_with(&prefix) {
-                return false;
-            }
-            let is_match = key.ends_with(&suffix_type)
-                || key.ends_with(&suffix_mod)
-                || key.ends_with(&suffix_bare);
-            if !is_match {
-                return false;
-            }
-            let without_file = &key[prefix.len()..];
-            let Some((scope_part, _)) = without_file.rsplit_once(':') else {
-                return false; // file-wide key
-            };
+        let scope_is_sibling = |scope_part: &str| {
             if scope_part.is_empty() {
                 return false;
             }
             let declaring_type = scope_part.rsplit("::").next().unwrap_or(scope_part);
-            if let Some(except) = except_type {
-                declaring_type != except
-            } else {
-                true
-            }
+            except_type.is_none_or(|except| declaring_type != except)
         };
 
-        self.declared_types
+        deps::record_bucket(deps::whole_bucket_id(deps::TableId::DeclaredTypes));
+        if let (Some(pid), Some(nid)) = (
+            self.interner.lookup_path(file),
+            self.interner.lookup_str(name),
+        ) {
+            if self
+                .declared_types
+                .as_untracked()
+                .range(
+                    (
+                        pid,
+                        Some(SymbolStrId::MIN),
+                        SymbolStrId::MIN,
+                        DeclaredSlot::MIN,
+                    )
+                        ..=(
+                            pid,
+                            Some(SymbolStrId::MAX),
+                            SymbolStrId::MAX,
+                            DeclaredSlot::MAX,
+                        ),
+                )
+                .any(|(&(_, scope_id, vid, slot), _)| {
+                    vid == nid
+                        && matches!(slot, DeclaredSlot::Type | DeclaredSlot::Mod)
+                        && scope_id.is_some_and(|sid| scope_is_sibling(self.resolve_str(sid)))
+                })
+            {
+                return true;
+            }
+        }
+
+        deps::record_bucket(deps::whole_bucket_id(deps::TableId::ScopedReceiverTypes));
+        if let (Some(pid), Some(nid)) = (
+            self.interner.lookup_path(file),
+            self.interner.lookup_str(name),
+        ) {
+            if self
+                .scoped_receiver_types
+                .as_untracked()
+                .range(
+                    (pid, SymbolStrId::MIN, SymbolStrId::MIN)
+                        ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
+                )
+                .any(|(&(_, sid, vid), _)| vid == nid && scope_is_sibling(self.resolve_str(sid)))
+            {
+                return true;
+            }
+        }
+
+        let prefix = format!("{file}:");
+        let suffix_bare = format!(":{name}");
+        self.field_initializers
             .range(prefix.clone()..)
             .take_while(|(k, _)| k.starts_with(&prefix))
-            .any(|(k, _)| matches_sibling(k))
-            || self
-                .scoped_receiver_types
-                .range(prefix.clone()..)
-                .take_while(|(k, _)| k.starts_with(&prefix))
-                .any(|(k, _)| matches_sibling(k))
-            || self
-                .field_initializers
-                .range(prefix.clone()..)
-                .take_while(|(k, _)| k.starts_with(&prefix))
-                .any(|(k, _)| matches_sibling(k))
+            .any(|(k, _)| {
+                if !k.ends_with(&suffix_bare) {
+                    return false;
+                }
+                let without_file = &k[prefix.len()..];
+                let Some((scope_part, _)) = without_file.rsplit_once(':') else {
+                    return false;
+                };
+                scope_is_sibling(scope_part)
+            })
     }
 
     /// In Swift, SwiftUI `@Environment(Type.self) private var field` declares an environment property.
@@ -5447,16 +5412,12 @@ impl Resolver {
                     });
                     if !intervening {
                         let type_name = &window[1].name;
-                        Self::bind_receiver(
-                            &mut self.scoped_receiver_types,
-                            &mut self.poisoned_receiver_keys,
-                            format!("{}:{}:{}", ext.file_path, owner, sym.name),
-                            type_name,
-                        );
-                        Self::bind_receiver(
-                            &mut self.declared_types,
-                            &mut self.poisoned_receiver_keys,
-                            format!("{}:{}:{}@type", ext.file_path, owner, sym.name),
+                        self.bind_scoped_receiver(&ext.file_path, owner, &sym.name, type_name);
+                        self.bind_declared_type(
+                            &ext.file_path,
+                            Some(owner),
+                            &sym.name,
+                            DeclaredSlot::Type,
                             type_name,
                         );
                     }

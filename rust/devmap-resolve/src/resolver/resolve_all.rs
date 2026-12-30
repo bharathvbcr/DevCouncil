@@ -764,7 +764,7 @@ impl ResolutionStateSnapshot {
     pub fn into_resolution_result(self, resolver: &Resolver) -> ResolutionResult {
         ResolutionResult {
             edges: self.edges,
-            receiver_types: resolver.receiver_types.as_untracked().clone(),
+            receiver_types: resolver.materialize_receiver_types(),
             reexport_chains: resolver.reexport_chains.as_untracked().clone(),
             unresolved: self.unresolved,
         }
@@ -1389,7 +1389,7 @@ impl Resolver {
             budget,
             post_pass_edges,
             inert_values: self.inert_values.as_untracked().clone(),
-            receiver_types: self.receiver_types.as_untracked().clone(),
+            receiver_types: self.materialize_receiver_types(),
             reexport_chains: self.reexport_chains.as_untracked().clone(),
         })
     }
@@ -1668,7 +1668,7 @@ impl Resolver {
             budget,
             post_pass_edges,
             inert_values: self.inert_values.as_untracked().clone(),
-            receiver_types: self.receiver_types.as_untracked().clone(),
+            receiver_types: self.materialize_receiver_types(),
             reexport_chains: self.reexport_chains.as_untracked().clone(),
         })
     }
@@ -1783,7 +1783,7 @@ impl Resolver {
             removed_or_target,
             new_edges,
             new_unresolved,
-            receiver_types: self.receiver_types.as_untracked().clone(),
+            receiver_types: self.materialize_receiver_types(),
             reexport_chains: self.reexport_chains.as_untracked().clone(),
             usage: meta.usage,
         })
@@ -2242,9 +2242,9 @@ impl Resolver {
                     &call.callee_name,
                     binding,
                 ) {
-                    let key = (family, class_type.clone(), "invoke".to_string());
-                    if let Some((target_f, target_symbol)) =
-                        self.type_methods.get(&key).and_then(|hits| {
+                    if let Some((target_f, target_symbol)) = self
+                        .type_methods_get(family, &class_type, "invoke")
+                        .and_then(|hits| {
                             self.type_method_target(
                                 &ext.file_path,
                                 &class_type,
@@ -2283,9 +2283,9 @@ impl Resolver {
                         receiver,
                         binding,
                     ) {
-                        let key = (family, class_type.clone(), call.callee_name.clone());
-                        if let Some((target_f, target_symbol)) =
-                            self.type_methods.get(&key).and_then(|hits| {
+                        if let Some((target_f, target_symbol)) = self
+                            .type_methods_get(family, &class_type, &call.callee_name)
+                            .and_then(|hits| {
                                 self.type_method_target(
                                     &ext.file_path,
                                     &class_type,
@@ -2700,7 +2700,6 @@ impl Resolver {
                             php_namespace::PhpVerdict::PassThrough => {}
                         }
                     }
-                    let key = (family, class_type.clone(), call.callee_name.clone());
                     let own = self
                         .receiver_method_through_deref(
                             ext,
@@ -2722,7 +2721,7 @@ impl Resolver {
                             family,
                             LangFamily::Swift | LangFamily::Rust | LangFamily::JsTs
                         )
-                        && !self.type_methods.contains_key(&key))
+                        && !self.type_methods_contains(family, &class_type, &call.callee_name))
                     .then(|| {
                         self.inherited_method(family, &class_type, &call.callee_name)
                             .map(|(file, symbol, _)| (file, symbol))
@@ -2745,7 +2744,7 @@ impl Resolver {
                     let blanket = (family == LangFamily::Rust
                         && own.is_none()
                         && inherited.is_none()
-                        && !self.type_methods.contains_key(&key))
+                        && !self.type_methods_contains(family, &class_type, &call.callee_name))
                     .then(|| {
                         self.rust_blanket_method(
                             &ext.file_path,
@@ -2773,7 +2772,7 @@ impl Resolver {
                         && own.is_none()
                         && inherited.is_none()
                         && blanket.is_none()
-                        && !self.type_methods.contains_key(&key)
+                        && !self.type_methods_contains(family, &class_type, &call.callee_name)
                         && self.declares_type(family, &class_type)
                         && !self.rust_type_is_external_in_caller(
                             &ext.file_path,
@@ -2801,7 +2800,9 @@ impl Resolver {
                         }));
                     }
                     if let Some(((target_f, target_symbol), receiver_type)) = own
-                        .map(|(target, receiver_type)| (target.clone(), receiver_type))
+                        .map(|((f, s), receiver_type)| {
+                            ((f.to_string(), s.to_string()), receiver_type)
+                        })
                         .or_else(|| {
                             inherited.map(|(file, symbol)| ((file, symbol), class_type.clone()))
                         })
@@ -2962,20 +2963,26 @@ impl Resolver {
             // literal can be.
             if resolution.is_none() && family == LangFamily::Rust {
                 if let Some(recv) = call.receiver_expr.as_deref() {
-                    let mut answers: Vec<(&(String, String), &str)> = Vec::new();
+                    let mut answers: Vec<((&str, &str), &str)> = Vec::new();
                     for candidate in Self::rust_literal_types(recv) {
-                        let key = (family, candidate.to_string(), call.callee_name.clone());
-                        for hit in self.type_methods.get(&key).into_iter().flatten() {
-                            answers.push((hit, candidate));
+                        for (path_id, sym_id) in self
+                            .type_methods_get(family, candidate, &call.callee_name)
+                            .into_iter()
+                            .flatten()
+                        {
+                            answers.push((
+                                (self.resolve_path(*path_id), self.resolve_str(*sym_id)),
+                                candidate,
+                            ));
                         }
                     }
                     answers.sort();
                     answers.dedup_by(|a, b| a.0 == b.0);
                     if let [((target_f, target_symbol), receiver_type)] = answers.as_slice() {
                         resolution = Some(Arc::new(Resolution::ReceiverType {
-                            target_symbol: target_symbol.clone(),
-                            target_file: target_f.clone(),
-                            receiver_type: receiver_type.to_string(),
+                            target_symbol: (*target_symbol).to_string(),
+                            target_file: (*target_f).to_string(),
+                            receiver_type: (*receiver_type).to_string(),
                         }));
                     } else if answers.is_empty() && !Self::rust_literal_types(recv).is_empty() {
                         // No impl for the primitive itself: a blanket
@@ -3183,7 +3190,10 @@ impl Resolver {
                     // namespace object is not callable, so the call can
                     // only mean that value.
                     let target_sym = if target_sym == "*" && family == LangFamily::JsTs {
-                        self.default_exports.get(target_f).unwrap_or(target_sym)
+                        self.default_exports
+                            .get(target_f)
+                            .map(String::as_str)
+                            .unwrap_or(target_sym)
                     } else {
                         target_sym
                     };
@@ -4014,8 +4024,9 @@ impl Resolver {
                                     continue;
                                 }
                             }
-                            let key = (family, type_name.to_string(), call.callee_name.clone());
-                            if let Some(hits) = self.type_methods.get(&key) {
+                            if let Some(hits) =
+                                self.type_methods_get(family, type_name, &call.callee_name)
+                            {
                                 if let Some((target_f, target_symbol)) = self.type_method_target(
                                     &ext.file_path,
                                     type_name,
@@ -4795,19 +4806,17 @@ impl Resolver {
             let Some(error_type) = conversion.receiver_expr.as_deref() else {
                 continue;
             };
-            let key = (
-                family,
-                error_type.to_string(),
-                conversion.callee_name.clone(),
-            );
-            let Some((target_f, target_sym)) = self.type_methods.get(&key).and_then(|hits| {
-                self.type_method_target(
-                    &ext.file_path,
-                    error_type,
-                    hits,
-                    Site::of(conversion.span.start_byte),
-                )
-            }) else {
+            let Some((target_f, target_sym)) = self
+                .type_methods_get(family, error_type, &conversion.callee_name)
+                .and_then(|hits| {
+                    self.type_method_target(
+                        &ext.file_path,
+                        error_type,
+                        hits,
+                        Site::of(conversion.span.start_byte),
+                    )
+                })
+            else {
                 continue;
             };
             let caller_sym = conversion

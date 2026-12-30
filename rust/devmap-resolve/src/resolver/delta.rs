@@ -21,12 +21,17 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
+use std::ops::RangeBounds;
 
+use devmap_extract::intern::{CorpusInterner, PathId, SymbolStrId};
 use devmap_extract::model::{
     rust_mod_declaration_name, Extraction, ParseOutcome, ReferenceKind, SymbolKind,
 };
 
-use super::deps::{self, BucketSet, DetHasher, Fingerprint, NotedEntries, TrackedMap, TrackedSet};
+use super::deps::{
+    self, BucketSet, DeclaredSlot, DetHasher, Fingerprint, InternedFingerprint, InternedKey,
+    NotedEntries, ReceiverKey, TrackedMap, TrackedSet,
+};
 use super::snapshot::{DeltaIndexOutcome, FileSurfaceDigest};
 use super::{LangFamily, Resolver};
 
@@ -473,25 +478,71 @@ fn remove_map_prefix<V: Fingerprint>(
     removed
 }
 
-/// Remove all entries from a `TrackedSet<String>` whose key starts with `prefix`,
+/// Remove all entries from an interned `TrackedMap<K, V>` within `range`,
 /// returning the removed keys and noting in `before` what each held.
-fn remove_set_prefix(
-    set: &mut TrackedSet<String>,
-    prefix: &str,
+fn remove_interned_map_range<K, V>(
+    map: &mut TrackedMap<K, V>,
+    range: impl RangeBounds<K>,
+    interner: &CorpusInterner,
     before: &mut NotedEntries,
-) -> Vec<String> {
+) -> Vec<K>
+where
+    K: Ord + Copy + InternedKey,
+    V: InternedFingerprint,
+{
     let mut removed = Vec::new();
-    for k in set.as_untracked().range(prefix.to_string()..) {
-        if !k.starts_with(prefix) {
-            break;
-        }
-        set.note_fingerprint(k, before);
-        removed.push(k.clone());
+    for (k, _) in map.as_untracked().range(range) {
+        map.note_interned_fingerprint(k, interner, before);
+        removed.push(*k);
+    }
+    for k in &removed {
+        map.remove(k);
+    }
+    removed
+}
+
+/// Remove all entries from an interned `TrackedSet<K>` within `range`,
+/// returning the removed keys and noting in `before` what each held.
+fn remove_interned_set_range<K>(
+    set: &mut TrackedSet<K>,
+    range: impl RangeBounds<K>,
+    interner: &CorpusInterner,
+    before: &mut NotedEntries,
+) -> Vec<K>
+where
+    K: Ord + Copy + InternedKey,
+{
+    let mut removed = Vec::new();
+    for k in set.as_untracked().range(range) {
+        set.note_interned_fingerprint(k, interner, before);
+        removed.push(*k);
     }
     for k in &removed {
         set.remove(k);
     }
     removed
+}
+
+/// Collect all keys in an interned `TrackedMap<K, V>` within `range`.
+fn collect_interned_map_range<K: Ord + Copy, V>(
+    map: &TrackedMap<K, V>,
+    range: impl RangeBounds<K>,
+    out: &mut BTreeSet<K>,
+) {
+    for (k, _) in map.as_untracked().range(range) {
+        out.insert(*k);
+    }
+}
+
+/// Collect all keys in an interned `TrackedSet<K>` within `range`.
+fn collect_interned_set_range<K: Ord + Copy>(
+    set: &TrackedSet<K>,
+    range: impl RangeBounds<K>,
+    out: &mut BTreeSet<K>,
+) {
+    for k in set.as_untracked().range(range) {
+        out.insert(*k);
+    }
 }
 
 /// Collect all keys in a `TrackedMap<(String, A), V>` whose `.0 == file`.
@@ -566,13 +617,33 @@ fn collect_map_prefix<V>(map: &TrackedMap<String, V>, prefix: &str, out: &mut BT
     }
 }
 
-/// Collect all keys in a `TrackedSet<String>` starting with `prefix`.
-fn collect_set_prefix(set: &TrackedSet<String>, prefix: &str, out: &mut BTreeSet<String>) {
-    for k in set.as_untracked().range(prefix.to_string()..) {
-        if !k.starts_with(prefix) {
-            break;
-        }
-        out.insert(k.clone());
+/// Bring the buckets of `keys` in an interned `TrackedMap`, and the table's own,
+/// from what `before` noted to what the table holds now.
+fn refresh_interned_map_keys<K: Ord + InternedKey, V: InternedFingerprint>(
+    map: &TrackedMap<K, V>,
+    keys: &BTreeSet<K>,
+    interner: &CorpusInterner,
+    before: &NotedEntries,
+    fps: &mut deps::BucketMap,
+    mutated: &mut BucketSet,
+) {
+    for k in keys {
+        map.refresh_interned_key_fingerprint(k, interner, before, fps, mutated);
+    }
+}
+
+/// Bring the buckets of `keys` in an interned `TrackedSet`, and the table's own,
+/// from what `before` noted to what the table holds now.
+fn refresh_interned_set_keys<K: Ord + InternedKey>(
+    set: &TrackedSet<K>,
+    keys: &BTreeSet<K>,
+    interner: &CorpusInterner,
+    before: &NotedEntries,
+    fps: &mut deps::BucketMap,
+    mutated: &mut BucketSet,
+) {
+    for k in keys {
+        set.refresh_interned_key_fingerprint(k, interner, before, fps, mutated);
     }
 }
 
@@ -924,16 +995,37 @@ impl Resolver {
             .collect();
         for keys in prior_keys.iter().chain(&incoming) {
             for k in &keys.symbol_index_keys {
-                self.symbol_index.note_fingerprint(k, &mut before);
+                if let Some(sid) = self.interner.lookup_str(k) {
+                    self.symbol_index
+                        .note_interned_fingerprint(&sid, &self.interner, &mut before);
+                }
             }
             for k in &keys.selector_keys {
                 self.selector_symbols.note_fingerprint(k, &mut before);
             }
             for k in &keys.type_method_keys {
-                self.type_methods.note_fingerprint(k, &mut before);
+                if let (Some(t), Some(m)) = (
+                    self.interner.lookup_str(&k.1),
+                    self.interner.lookup_str(&k.2),
+                ) {
+                    self.type_methods.note_interned_fingerprint(
+                        &(k.0, t, m),
+                        &self.interner,
+                        &mut before,
+                    );
+                }
             }
             for k in &keys.type_field_keys {
-                self.type_fields.note_fingerprint(k, &mut before);
+                if let (Some(t), Some(m)) = (
+                    self.interner.lookup_str(&k.1),
+                    self.interner.lookup_str(&k.2),
+                ) {
+                    self.type_fields.note_interned_fingerprint(
+                        &(k.0, t, m),
+                        &self.interner,
+                        &mut before,
+                    );
+                }
             }
             for k in &keys.go_package_symbol_keys {
                 self.go_package_symbols.note_fingerprint(k, &mut before);
@@ -983,28 +1075,35 @@ impl Resolver {
 
         // Track every key touched across removal and re-insertion so we only
         // refresh mutated bucket fingerprints.
-        let mut t_symbol_index: BTreeSet<String> = BTreeSet::new();
+        let mut t_symbol_index: BTreeSet<SymbolStrId> = BTreeSet::new();
         let mut t_file_symbols: BTreeSet<String> = BTreeSet::new();
+        let mut t_file_ids: BTreeSet<PathId> = BTreeSet::new();
         let mut t_selector_symbols: BTreeSet<String> = BTreeSet::new();
         let mut t_entry_names: BTreeSet<String> = BTreeSet::new();
-        let mut t_type_methods: BTreeSet<(LangFamily, String, String)> = BTreeSet::new();
-        let mut t_type_fields: BTreeSet<(LangFamily, String, String)> = BTreeSet::new();
+        let mut t_type_methods: BTreeSet<(LangFamily, SymbolStrId, SymbolStrId)> = BTreeSet::new();
+        let mut t_type_fields: BTreeSet<(LangFamily, SymbolStrId, SymbolStrId)> = BTreeSet::new();
         let mut t_go_pkg_syms: BTreeSet<(String, String, String)> = BTreeSet::new();
         let mut t_go_pkg_methods: BTreeSet<(String, String, String)> = BTreeSet::new();
         let mut t_inert_values: BTreeSet<String> = BTreeSet::new();
-        let mut t_receiver_types: BTreeSet<String> = BTreeSet::new();
-        let mut t_scoped_receiver_types: BTreeSet<String> = BTreeSet::new();
-        let mut t_poisoned_receiver_keys: BTreeSet<String> = BTreeSet::new();
-        let mut t_declared_types: BTreeSet<String> = BTreeSet::new();
+        let mut t_receiver_types: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
+        let mut t_scoped_receiver_types: BTreeSet<(PathId, SymbolStrId, SymbolStrId)> =
+            BTreeSet::new();
+        let mut t_poisoned_receiver_keys: BTreeSet<ReceiverKey> = BTreeSet::new();
+        let mut t_declared_types: BTreeSet<(
+            PathId,
+            Option<SymbolStrId>,
+            SymbolStrId,
+            DeclaredSlot,
+        )> = BTreeSet::new();
         let mut t_field_initializers: BTreeSet<String> = BTreeSet::new();
         let mut t_rust_signatures: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut t_unexported_symbols: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut t_unexported_symbols: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
         let mut t_shared_identities: BTreeSet<(String, String)> = BTreeSet::new();
         let mut t_return_types: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut t_qualified_names: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut t_symbol_parents: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut t_scope_children: BTreeSet<(String, String, String)> = BTreeSet::new();
-        let mut t_scope_locals: BTreeSet<(String, String, String)> = BTreeSet::new();
+        let mut t_qualified_names: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
+        let mut t_symbol_parents: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
+        let mut t_scope_children: BTreeSet<(PathId, SymbolStrId, SymbolStrId)> = BTreeSet::new();
+        let mut t_scope_locals: BTreeSet<(PathId, SymbolStrId, SymbolStrId)> = BTreeSet::new();
         let mut t_uppercase_local_names: BTreeSet<(String, String)> = BTreeSet::new();
         let mut t_value_imports: BTreeSet<(String, String)> = BTreeSet::new();
         let mut t_module_value_types: BTreeSet<(String, String)> = BTreeSet::new();
@@ -1013,7 +1112,8 @@ impl Resolver {
         let mut t_rust_import_targets: BTreeSet<(String, usize, String)> = BTreeSet::new();
         let mut t_rust_cfg_bodies: BTreeSet<(String, String)> = BTreeSet::new();
         let mut t_rust_method_impls: BTreeSet<(String, String, String)> = BTreeSet::new();
-        let mut t_rust_local_bindings: BTreeSet<(String, String, String)> = BTreeSet::new();
+        let mut t_rust_local_bindings: BTreeSet<(PathId, SymbolStrId, SymbolStrId)> =
+            BTreeSet::new();
         let mut t_svelte_store_bindings: BTreeSet<(String, Option<String>, String)> =
             BTreeSet::new();
         let mut t_svelte_store_factories: BTreeSet<(String, String)> = BTreeSet::new();
@@ -1035,14 +1135,17 @@ impl Resolver {
         // Phase 1: Remove prior contributions of every changed file.
         for (ext, old_keys) in changed.iter().zip(&prior_keys) {
             let file = ext.file_path.as_str();
+            let pid = self.interner.intern_path(file);
 
             // Shared tables keyed by symbol / type / package name.
             for k in &old_keys.symbol_index_keys {
-                t_symbol_index.insert(k.clone());
-                if let Some(entries) = self.symbol_index.as_mut_untracked().get_mut(k) {
-                    entries.retain(|e| e.0 != file);
-                    if entries.is_empty() {
-                        self.symbol_index.remove(k);
+                if let Some(sid) = self.interner.lookup_str(k) {
+                    t_symbol_index.insert(sid);
+                    if let Some(entries) = self.symbol_index.as_mut_untracked().get_mut(&sid) {
+                        entries.retain(|e| e.0 != pid);
+                        if entries.is_empty() {
+                            self.symbol_index.remove(&sid);
+                        }
                     }
                 }
             }
@@ -1065,20 +1168,32 @@ impl Resolver {
                 }
             }
             for k in &old_keys.type_method_keys {
-                t_type_methods.insert(k.clone());
-                if let Some(entries) = self.type_methods.as_mut_untracked().get_mut(k) {
-                    entries.retain(|e| e.0 != file);
-                    if entries.is_empty() {
-                        self.type_methods.remove(k);
+                if let (Some(t), Some(m)) = (
+                    self.interner.lookup_str(&k.1),
+                    self.interner.lookup_str(&k.2),
+                ) {
+                    let key = (k.0, t, m);
+                    t_type_methods.insert(key);
+                    if let Some(entries) = self.type_methods.as_mut_untracked().get_mut(&key) {
+                        entries.retain(|e| e.0 != pid);
+                        if entries.is_empty() {
+                            self.type_methods.remove(&key);
+                        }
                     }
                 }
             }
             for k in &old_keys.type_field_keys {
-                t_type_fields.insert(k.clone());
-                if let Some(entries) = self.type_fields.as_mut_untracked().get_mut(k) {
-                    entries.retain(|e| e.0 != file);
-                    if entries.is_empty() {
-                        self.type_fields.remove(k);
+                if let (Some(t), Some(m)) = (
+                    self.interner.lookup_str(&k.1),
+                    self.interner.lookup_str(&k.2),
+                ) {
+                    let key = (k.0, t, m);
+                    t_type_fields.insert(key);
+                    if let Some(entries) = self.type_fields.as_mut_untracked().get_mut(&key) {
+                        entries.retain(|e| e.0 != pid);
+                        if entries.is_empty() {
+                            self.type_fields.remove(&key);
+                        }
                     }
                 }
             }
@@ -1107,8 +1222,10 @@ impl Resolver {
 
             // Direct `file`-keyed maps/sets.
             t_file_symbols.insert(file.to_string());
-            self.file_symbols.note_fingerprint(file, &mut before);
-            self.file_symbols.remove(file);
+            t_file_ids.insert(pid);
+            self.file_symbols
+                .note_interned_fingerprint(&pid, &self.interner, &mut before);
+            self.file_symbols.remove(&pid);
             self.path_module_bindings
                 .note_fingerprint(file, &mut before);
             self.path_module_bindings.remove(file);
@@ -1118,8 +1235,9 @@ impl Resolver {
             self.rust_site_scope.remove(file);
             self.rust_impl_row_files.note_fingerprint(file, &mut before);
             self.rust_impl_row_files.remove(file);
-            self.import_bindings.note_fingerprint(file, &mut before);
-            self.import_bindings.remove(file);
+            self.import_bindings
+                .note_interned_fingerprint(&pid, &self.interner, &mut before);
+            self.import_bindings.remove(&pid);
             self.external_imports.note_fingerprint(file, &mut before);
             self.external_imports.remove(file);
             self.unindexed_local_imports
@@ -1140,26 +1258,37 @@ impl Resolver {
             self.js_objects.note_fingerprint(file, &mut before);
             self.js_objects.remove(file);
 
-            // `{file}:`-prefixed string maps/sets.
+            // Interned receiver / declared tables (contiguous by `PathId`) + `{file}:`-prefixed field_initializers.
             let colon_prefix = format!("{file}:");
-            t_receiver_types.extend(remove_map_prefix(
+            t_receiver_types.extend(remove_interned_map_range(
                 &mut self.receiver_types,
-                &colon_prefix,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &self.interner,
                 &mut before,
             ));
-            t_scoped_receiver_types.extend(remove_map_prefix(
+            t_scoped_receiver_types.extend(remove_interned_map_range(
                 &mut self.scoped_receiver_types,
-                &colon_prefix,
+                (pid, SymbolStrId::MIN, SymbolStrId::MIN)
+                    ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
+                &self.interner,
                 &mut before,
             ));
-            t_poisoned_receiver_keys.extend(remove_set_prefix(
+            t_poisoned_receiver_keys.extend(remove_interned_set_range(
                 &mut self.poisoned_receiver_keys,
-                &colon_prefix,
+                ReceiverKey::min_for_path(pid)..=ReceiverKey::max_for_path(pid),
+                &self.interner,
                 &mut before,
             ));
-            t_declared_types.extend(remove_map_prefix(
+            t_declared_types.extend(remove_interned_map_range(
                 &mut self.declared_types,
-                &colon_prefix,
+                (pid, None, SymbolStrId::MIN, DeclaredSlot::MIN)
+                    ..=(
+                        pid,
+                        Some(SymbolStrId::MAX),
+                        SymbolStrId::MAX,
+                        DeclaredSlot::MAX,
+                    ),
+                &self.interner,
                 &mut before,
             ));
             t_field_initializers.extend(remove_map_prefix(
@@ -1174,9 +1303,10 @@ impl Resolver {
                 file,
                 &mut before,
             ));
-            t_unexported_symbols.extend(remove_set_tuple2_by_file(
+            t_unexported_symbols.extend(remove_interned_set_range(
                 &mut self.unexported_symbols,
-                file,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &self.interner,
                 &mut before,
             ));
             t_shared_identities.extend(remove_set_tuple2_by_file(
@@ -1189,24 +1319,30 @@ impl Resolver {
                 file,
                 &mut before,
             ));
-            t_qualified_names.extend(remove_tuple2_by_file(
+            t_qualified_names.extend(remove_interned_map_range(
                 &mut self.qualified_names,
-                file,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &self.interner,
                 &mut before,
             ));
-            t_symbol_parents.extend(remove_tuple2_by_file(
+            t_symbol_parents.extend(remove_interned_map_range(
                 &mut self.symbol_parents,
-                file,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &self.interner,
                 &mut before,
             ));
-            t_scope_children.extend(remove_tuple3_by_file(
+            t_scope_children.extend(remove_interned_map_range(
                 &mut self.scope_children,
-                file,
+                (pid, SymbolStrId::MIN, SymbolStrId::MIN)
+                    ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
+                &self.interner,
                 &mut before,
             ));
-            t_scope_locals.extend(remove_set_tuple3_by_file(
+            t_scope_locals.extend(remove_interned_set_range(
                 &mut self.scope_locals,
-                file,
+                (pid, SymbolStrId::MIN, SymbolStrId::MIN)
+                    ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
+                &self.interner,
                 &mut before,
             ));
             t_uppercase_local_names.extend(remove_set_tuple2_by_file(
@@ -1249,9 +1385,11 @@ impl Resolver {
                 file,
                 &mut before,
             ));
-            t_rust_local_bindings.extend(remove_tuple3_by_file(
+            t_rust_local_bindings.extend(remove_interned_map_range(
                 &mut self.rust_local_bindings,
-                file,
+                (pid, SymbolStrId::MIN, SymbolStrId::MIN)
+                    ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
+                &self.interner,
                 &mut before,
             ));
             t_svelte_store_bindings.extend(remove_tuple3_by_file(
@@ -1381,10 +1519,13 @@ impl Resolver {
         // `file_surface_digests`.
         for (ext, &(global_hash, exported_hash)) in changed.iter().zip(&new_hashes) {
             let file = ext.file_path.as_str();
+            let pid = self.interner.intern_path(file);
             let new_keys = self.compute_shared_table_keys(ext);
 
             for k in &new_keys.symbol_index_keys {
-                t_symbol_index.insert(k.clone());
+                if let Some(sid) = self.interner.lookup_str(k) {
+                    t_symbol_index.insert(sid);
+                }
             }
             for k in &new_keys.selector_keys {
                 t_selector_symbols.insert(k.clone());
@@ -1393,10 +1534,20 @@ impl Resolver {
                 t_entry_names.insert(k.clone());
             }
             for k in &new_keys.type_method_keys {
-                t_type_methods.insert(k.clone());
+                if let (Some(t), Some(m)) = (
+                    self.interner.lookup_str(&k.1),
+                    self.interner.lookup_str(&k.2),
+                ) {
+                    t_type_methods.insert((k.0, t, m));
+                }
             }
             for k in &new_keys.type_field_keys {
-                t_type_fields.insert(k.clone());
+                if let (Some(t), Some(m)) = (
+                    self.interner.lookup_str(&k.1),
+                    self.interner.lookup_str(&k.2),
+                ) {
+                    t_type_fields.insert((k.0, t, m));
+                }
             }
             for k in &new_keys.go_package_symbol_keys {
                 t_go_pkg_syms.insert(k.clone());
@@ -1409,18 +1560,33 @@ impl Resolver {
             }
 
             let colon_prefix = format!("{file}:");
-            collect_map_prefix(&self.receiver_types, &colon_prefix, &mut t_receiver_types);
-            collect_map_prefix(
+            collect_interned_map_range(
+                &self.receiver_types,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &mut t_receiver_types,
+            );
+            collect_interned_map_range(
                 &self.scoped_receiver_types,
-                &colon_prefix,
+                (pid, SymbolStrId::MIN, SymbolStrId::MIN)
+                    ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
                 &mut t_scoped_receiver_types,
             );
-            collect_set_prefix(
+            collect_interned_set_range(
                 &self.poisoned_receiver_keys,
-                &colon_prefix,
+                ReceiverKey::min_for_path(pid)..=ReceiverKey::max_for_path(pid),
                 &mut t_poisoned_receiver_keys,
             );
-            collect_map_prefix(&self.declared_types, &colon_prefix, &mut t_declared_types);
+            collect_interned_map_range(
+                &self.declared_types,
+                (pid, None, SymbolStrId::MIN, DeclaredSlot::MIN)
+                    ..=(
+                        pid,
+                        Some(SymbolStrId::MAX),
+                        SymbolStrId::MAX,
+                        DeclaredSlot::MAX,
+                    ),
+                &mut t_declared_types,
+            );
             collect_map_prefix(
                 &self.field_initializers,
                 &colon_prefix,
@@ -1428,13 +1594,35 @@ impl Resolver {
             );
 
             collect_tuple2_by_file(&self.rust_signatures, file, &mut t_rust_signatures);
-            collect_set_tuple2_by_file(&self.unexported_symbols, file, &mut t_unexported_symbols);
+            collect_interned_set_range(
+                &self.unexported_symbols,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &mut t_unexported_symbols,
+            );
             collect_set_tuple2_by_file(&self.shared_identities, file, &mut t_shared_identities);
             collect_tuple2_by_file(&self.return_types, file, &mut t_return_types);
-            collect_tuple2_by_file(&self.qualified_names, file, &mut t_qualified_names);
-            collect_tuple2_by_file(&self.symbol_parents, file, &mut t_symbol_parents);
-            collect_tuple3_by_file(&self.scope_children, file, &mut t_scope_children);
-            collect_set_tuple3_by_file(&self.scope_locals, file, &mut t_scope_locals);
+            collect_interned_map_range(
+                &self.qualified_names,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &mut t_qualified_names,
+            );
+            collect_interned_map_range(
+                &self.symbol_parents,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &mut t_symbol_parents,
+            );
+            collect_interned_map_range(
+                &self.scope_children,
+                (pid, SymbolStrId::MIN, SymbolStrId::MIN)
+                    ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
+                &mut t_scope_children,
+            );
+            collect_interned_set_range(
+                &self.scope_locals,
+                (pid, SymbolStrId::MIN, SymbolStrId::MIN)
+                    ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
+                &mut t_scope_locals,
+            );
             collect_set_tuple2_by_file(
                 &self.uppercase_local_names,
                 file,
@@ -1455,7 +1643,12 @@ impl Resolver {
             collect_tuple3_by_file(&self.rust_import_targets, file, &mut t_rust_import_targets);
             collect_set_tuple2_by_file(&self.rust_cfg_bodies, file, &mut t_rust_cfg_bodies);
             collect_tuple3_by_file(&self.rust_method_impls, file, &mut t_rust_method_impls);
-            collect_tuple3_by_file(&self.rust_local_bindings, file, &mut t_rust_local_bindings);
+            collect_interned_map_range(
+                &self.rust_local_bindings,
+                (pid, SymbolStrId::MIN, SymbolStrId::MIN)
+                    ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
+                &mut t_rust_local_bindings,
+            );
             collect_tuple3_by_file(
                 &self.svelte_store_bindings,
                 file,
@@ -1518,7 +1711,10 @@ impl Resolver {
         // Stabilize ordering inside shared `Vec`s touched by changed files.
         for k in &t_symbol_index {
             if let Some(v) = self.symbol_index.as_mut_untracked().get_mut(k) {
-                stabilize_by_file(v, |e| e.0.as_str());
+                if v.len() > 1 {
+                    let interner = &self.interner;
+                    v.sort_by(|a, b| interner.resolve_path(a.0).cmp(interner.resolve_path(b.0)));
+                }
             }
         }
         for k in &t_selector_symbols {
@@ -1533,12 +1729,18 @@ impl Resolver {
         }
         for k in &t_type_methods {
             if let Some(v) = self.type_methods.as_mut_untracked().get_mut(k) {
-                stabilize_by_file(v, |e| e.0.as_str());
+                if v.len() > 1 {
+                    let interner = &self.interner;
+                    v.sort_by(|a, b| interner.resolve_path(a.0).cmp(interner.resolve_path(b.0)));
+                }
             }
         }
         for k in &t_type_fields {
             if let Some(v) = self.type_fields.as_mut_untracked().get_mut(k) {
-                stabilize_by_file(v, |e| e.0.as_str());
+                if v.len() > 1 {
+                    let interner = &self.interner;
+                    v.sort_by(|a, b| interner.resolve_path(a.0).cmp(interner.resolve_path(b.0)));
+                }
             }
         }
         for k in &t_go_pkg_syms {
@@ -1555,17 +1757,20 @@ impl Resolver {
         // Phase 4: Recompute fingerprints ONLY for touched buckets.
         let mut mutated = BucketSet::default();
         let fps = &mut self.bucket_fingerprints;
+        let interner = &self.interner;
 
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.symbol_index,
             &t_symbol_index,
+            interner,
             &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.file_symbols,
-            &t_file_symbols,
+            &t_file_ids,
+            interner,
             &before,
             fps,
             &mut mutated,
@@ -1584,16 +1789,18 @@ impl Resolver {
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.type_methods,
             &t_type_methods,
+            interner,
             &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.type_fields,
             &t_type_fields,
+            interner,
             &before,
             fps,
             &mut mutated,
@@ -1679,9 +1886,10 @@ impl Resolver {
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.import_bindings,
-            &t_file_symbols,
+            &t_file_ids,
+            interner,
             &before,
             fps,
             &mut mutated,
@@ -1743,31 +1951,35 @@ impl Resolver {
             &mut mutated,
         );
 
-        // Prefix-keyed tables.
-        refresh_map_keys(
+        // Prefix-keyed / interned receiver tables.
+        refresh_interned_map_keys(
             &self.receiver_types,
             &t_receiver_types,
+            interner,
             &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.scoped_receiver_types,
             &t_scoped_receiver_types,
+            interner,
             &before,
             fps,
             &mut mutated,
         );
-        refresh_set_keys(
+        refresh_interned_set_keys(
             &self.poisoned_receiver_keys,
             &t_poisoned_receiver_keys,
+            interner,
             &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.declared_types,
             &t_declared_types,
+            interner,
             &before,
             fps,
             &mut mutated,
@@ -1788,9 +2000,10 @@ impl Resolver {
             fps,
             &mut mutated,
         );
-        refresh_set_keys(
+        refresh_interned_set_keys(
             &self.unexported_symbols,
             &t_unexported_symbols,
+            interner,
             &before,
             fps,
             &mut mutated,
@@ -1809,30 +2022,34 @@ impl Resolver {
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.qualified_names,
             &t_qualified_names,
+            interner,
             &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.symbol_parents,
             &t_symbol_parents,
+            interner,
             &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.scope_children,
             &t_scope_children,
+            interner,
             &before,
             fps,
             &mut mutated,
         );
-        refresh_set_keys(
+        refresh_interned_set_keys(
             &self.scope_locals,
             &t_scope_locals,
+            interner,
             &before,
             fps,
             &mut mutated,
@@ -1900,9 +2117,10 @@ impl Resolver {
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.rust_local_bindings,
             &t_rust_local_bindings,
+            interner,
             &before,
             fps,
             &mut mutated,
@@ -2351,6 +2569,20 @@ mod tests {
     /// clears that way; a table added there belongs here.
     #[test]
     fn every_row_kept_by_file_starts_with_its_file() {
+        /// A key field that spells a path, as text or through the interner.
+        trait PathField {
+            fn text<'a>(&'a self, resolver: &'a Resolver) -> &'a str;
+        }
+        impl PathField for String {
+            fn text<'a>(&'a self, _: &'a Resolver) -> &'a str {
+                self
+            }
+        }
+        impl PathField for PathId {
+            fn text<'a>(&'a self, resolver: &'a Resolver) -> &'a str {
+                resolver.resolve_path(*self)
+            }
+        }
         let rust_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut rows = std::collections::BTreeMap::<&str, usize>::new();
         for tree in [
@@ -2405,7 +2637,7 @@ mod tests {
             }
             // Keyed by the file path.
             check!(
-                |key| files.contains(key.as_str()),
+                |key| files.contains(key.text(&resolver)),
                 keys,
                 file_symbols,
                 path_module_bindings,
@@ -2421,7 +2653,7 @@ mod tests {
                 js_objects
             );
             check!(
-                |key| files.contains(key.as_str()),
+                |key| files.contains(key.text(&resolver)),
                 iter,
                 rust_impl_row_files,
                 py_facts_extracted
@@ -2433,19 +2665,20 @@ mod tests {
                         .is_some_and(|rest| rest.starts_with(':'))
                 })
             };
+            check!(|key| begins_with_a_file(key), keys, field_initializers);
+            // Keyed by a struct with the file in it.
             check!(
-                |key| begins_with_a_file(key),
+                |key| files.contains(key.path.text(&resolver)),
+                iter,
+                poisoned_receiver_keys
+            );
+            // Keyed by a tuple whose first field is the file.
+            check!(
+                |key| files.contains(key.0.text(&resolver)),
                 keys,
                 receiver_types,
                 scoped_receiver_types,
                 declared_types,
-                field_initializers
-            );
-            check!(|key| begins_with_a_file(key), iter, poisoned_receiver_keys);
-            // Keyed by a tuple whose first field is the file.
-            check!(
-                |key| files.contains(key.0.as_str()),
-                keys,
                 rust_signatures,
                 return_types,
                 qualified_names,
@@ -2470,7 +2703,7 @@ mod tests {
                 py_parametrized_params
             );
             check!(
-                |key| files.contains(key.0.as_str()),
+                |key| files.contains(key.0.text(&resolver)),
                 iter,
                 unexported_symbols,
                 shared_identities,
@@ -2864,17 +3097,17 @@ mod tests {
         assert!(!ts_graph.contains_key("leaf1.ts"));
         assert!(!ts_graph.contains_key("leaf2.ts"));
 
-        // Verify old DMRSLV05 header is cleanly rejected on load.
+        // Verify old DMRSLV06 header is cleanly rejected on load.
         let mut snap = resolver.to_snapshot_bytes().expect("snapshot bytes");
-        assert_eq!(&snap[..8], b"DMRSLV06");
-        snap[..8].copy_from_slice(b"DMRSLV05");
+        assert_eq!(&snap[..8], b"DMRSLV07");
+        snap[..8].copy_from_slice(b"DMRSLV06");
         let err = match Resolver::from_snapshot_bytes(&snap, &manifests) {
-            Ok(_) => panic!("DMRSLV05 snapshot must be rejected cleanly"),
+            Ok(_) => panic!("DMRSLV06 snapshot must be rejected cleanly"),
             Err(err) => err,
         };
         assert!(
             !err.is_empty(),
-            "rejected DMRSLV05 snapshot should return a diagnostic error"
+            "rejected DMRSLV06 snapshot should return a diagnostic error"
         );
     }
 

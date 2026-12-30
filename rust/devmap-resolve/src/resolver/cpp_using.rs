@@ -338,9 +338,7 @@ impl Resolver {
                 let identity =
                     devmap_extract::model::cfg_canonical(sym.qualified_name.as_str(), &file_names)
                         .to_string();
-                let is_tu_static = self
-                    .unexported_symbols
-                    .contains(&(ext.file_path.clone(), identity.clone()));
+                let is_tu_static = self.unexported_symbols_contains(&ext.file_path, &identity);
 
                 let scope_opt = ext.cpp_namespace_at(sym.span.start_byte);
                 let (ns_segs, is_anon) = match scope_opt {

@@ -62,6 +62,8 @@ mod commonjs_member_exports;
 #[cfg(feature = "parse")]
 mod commonjs_require_bindings;
 #[cfg(feature = "parse")]
+mod compact_resolver_interned_parity;
+#[cfg(feature = "parse")]
 mod cpp_using_routing;
 #[cfg(feature = "parse")]
 mod cross_language_seams;
