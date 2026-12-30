@@ -165,6 +165,55 @@ fn a_go_tree_without_a_module_file_resolves_alike() {
     );
 }
 
+/// The stored copy drops a call's `Call` reference unless its value is assigned,
+/// so a decorator written `@many()` is only readable from `calls`. What it
+/// returns is unknown, so `make`'s written return type says nothing about what
+/// `make()` yields. `lru_cache()` returns the function's own value, and an
+/// assigned call ahead of a `def` decorates nothing.
+#[test]
+fn a_python_decorator_call_hides_the_return_type_in_both_copies() {
+    let result = resolve_both(&[(
+        "m.py",
+        "import functools\n\
+         class A:\n    def run(self):\n        pass\n\n\
+         def many():\n    def wrap(f):\n        return f\n    return wrap\n\n\
+         @many()\ndef make() -> A:\n    return A()\n\n\
+         @functools.lru_cache()\ndef cached() -> A:\n    return A()\n\n\
+         settings = None\nsettings = many()\ndef plain() -> A:\n    return A()\n\n\
+         def go():\n    make().run()\n\n\
+         def go_cached():\n    cached().run()\n\n\
+         def go_plain():\n    plain().run()\n",
+    )]);
+    let runs = |caller: &str| {
+        callees(&result, caller)
+            .iter()
+            .any(|(target, _)| target == "m.py::A.run")
+    };
+    assert!(!runs("m.py::go"), "{:?}", callees(&result, "m.py::go"));
+    assert!(runs("m.py::go_cached"));
+    assert!(runs("m.py::go_plain"));
+}
+
+/// An argument spelled like the callee's path is no part of that path, so it is
+/// reported when it resolves to nothing, also when only `calls` says where the
+/// callee's name ends. A turbofish in the path changes nothing.
+#[test]
+fn a_rust_argument_spelled_like_the_callees_path_is_reported_in_both_copies() {
+    let result = resolve_both(&[(
+        "r.rs",
+        "pub fn run() {\n    a::b::foo(a::b);\n    x::y::<u8>::z(x::y);\n}\n",
+    )]);
+    let reported = |receiver: &str, name: &str| {
+        result
+            .unresolved
+            .iter()
+            .filter(|row| row.receiver.as_deref() == Some(receiver) && row.callee_name == name)
+            .count()
+    };
+    assert_eq!(reported("a", "b"), 1, "{:?}", result.unresolved);
+    assert_eq!(reported("x", "y"), 1, "{:?}", result.unresolved);
+}
+
 /// The resolver and the analyzer never name `Extraction::source_code`.
 ///
 /// Stored extractions hold no source text, so a rule that reads it gives one

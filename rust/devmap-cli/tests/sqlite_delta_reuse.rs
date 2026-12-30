@@ -268,3 +268,56 @@ fn cli_tiered_fts5_fast_probe_and_full_deep_integrity_catch_corruption() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A build that reuses cached resolutions charges only the files it resolves.
+/// The delta state it records is what the next edit in place is measured
+/// against, so it must hold the whole tree's charge.
+#[test]
+fn a_build_that_reused_files_records_what_the_whole_tree_was_charged() {
+    let root = scratch("reuse-charge");
+    for i in 0..40 {
+        std::fs::write(root.join(format!("p{i}.py")), "def leaf():\n    pass\n").unwrap();
+    }
+    std::fs::write(root.join("caller.py"), "def run():\n    leaf()\n").unwrap();
+    let charged = || {
+        let store = devmap_store::Store::open(devmap_extract::paths::store_path(&root))
+            .expect("open store");
+        let (meta, _) = store
+            .load_delta_resolution_meta(&Default::default(), &Default::default())
+            .expect("delta meta");
+        [
+            meta.usage.visits,
+            meta.usage.retained_bytes,
+            meta.usage.evidence_bytes,
+        ]
+    };
+    // `--lsp` writes the per-file blobs the next build reuses. An empty PATH
+    // keeps the host's language servers out of it.
+    let seeded = Command::new(devmap())
+        .args(["--json", "build", ".", "--lsp"])
+        .current_dir(&root)
+        .env("PATH", "")
+        .output()
+        .expect("run devmap build --lsp");
+    assert!(seeded.status.success(), "{seeded:?}");
+    // A new file cannot be applied in place, so the tree is indexed again.
+    std::fs::write(root.join("added.py"), "def added():\n    pass\n").unwrap();
+    let inc = run_devmap_json(&root, &["build", "."]);
+    assert_eq!(inc["delta_index_used"].as_bool(), Some(false));
+    assert!(
+        inc["files_resolved"].as_u64().unwrap() < 42,
+        "fixture: nothing was reused: {inc}"
+    );
+    let after_reuse = charged();
+
+    run_devmap_json(&root, &["build", ".", "--full"]);
+    let whole = charged();
+    assert!(whole[0] >= 40, "fixture: {whole:?}");
+    assert!(
+        after_reuse
+            .iter()
+            .zip(whole)
+            .all(|(kept, whole)| *kept >= whole),
+        "{after_reuse:?} kept for a tree that charges {whole:?}"
+    );
+}

@@ -473,7 +473,10 @@ devmap build . --manifest   # also write repo_map.json and code_graph.json
 devmap status               # generation, node/edge counts, freshness
 ```
 
-`--full` re-parses every source and writes a full generation. `--verify-rows` is
+`--full` re-parses every source and writes a full generation. Over an index that
+was not made in this checkout (`devmap status --json` has `index_origin`) it makes
+a new store and replaces the old one, so generations count from 1 again and
+`devmap history` starts over. `--verify-rows` is
 its cheap half: it keeps incremental extraction and only re-derives the validity
 of every stored edge. `--force` is a different flag: it needs `--manifest` and
 replaces a repo map or code graph written by another schema or tool; it does not

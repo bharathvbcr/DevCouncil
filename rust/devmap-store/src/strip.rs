@@ -97,6 +97,7 @@ const TABLES: &[(&str, Fate, Past)] = &[
     ("generation_subsystems", Kept, Follows),
     ("generation_summary_snapshots", Emptied, Follows),
     ("generations", Rewritten, Follows),
+    ("index_origin", Kept, Names),
     ("ledger_rows", Rewritten, Follows),
     ("ledger_text_shapes", Rewritten, Follows),
     ("ledger_texts", Kept, Follows),
@@ -783,6 +784,9 @@ mod tests {
             found,
             [
                 "build_history.head_sha",
+                "index_origin.origin",
+                "index_origin.repo_root",
+                "index_origin.donor",
                 "paths.path",
                 "pending_paths.path",
                 "pending_state.epoch",

@@ -111,7 +111,7 @@ func TestCommandGateVerdictEqualsFileGateVerdict(t *testing.T) {
 // `rm -rf src` removes every file under src, not only the planned one; the
 // directory is not itself planned, so it is judged as the unplanned path it is.
 func TestRecursiveRemoveOfADirectoryHoldingAPlannedFileIsRefused(t *testing.T) {
-	for _, command := range []string{"rm -rf src", "rm -rf src/", "rm -r ./src", "rm -rf *"} {
+	for _, command := range []string{"rm -rf src", "rm -rf src/", "rm -r ./src"} {
 		g := newGate(t, nil)
 		d, err := g.EvaluateCommand(command, scopedWriteTask())
 		if err != nil {
@@ -120,6 +120,12 @@ func TestRecursiveRemoveOfADirectoryHoldingAPlannedFileIsRefused(t *testing.T) {
 		if !d.Blocked() || d.Rule != policy.RuleUnplannedScope {
 			t.Errorf("%q = %s/%s, want blocked as %s", command, d.Action, d.Rule, policy.RuleUnplannedScope)
 		}
+	}
+	// `*` is the pattern and no path, and what it matches is not known. An agent could
+	// lift scope.unplanned for `*` itself, so the hard refusal is the one it gets.
+	g := newGate(t, nil)
+	if d, err := g.EvaluateCommand("rm -rf *", scopedWriteTask()); err != nil || !d.Blocked() || d.Severity != policy.Hard || d.Rule != policy.RuleCommandSubstitution {
+		t.Errorf("rm -rf * = %s %s/%s, %v; want blocked hard as %s", d.Severity, d.Action, d.Rule, err, policy.RuleCommandSubstitution)
 	}
 }
 

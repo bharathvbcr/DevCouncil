@@ -208,10 +208,15 @@ func TestExpandBindingsOversizedExpansionReportsTruncation(t *testing.T) {
 		ID:              "TASK-001",
 		AllowedCommands: []string{"for *", "echo *", "grep *"},
 	}
-	d := gate.EvaluateCommand(cmd, task)
+	d := gate.evaluateLine(cmd, task, task.ID)
 	if d.Action != Deny || d.Rule != RuleCommandOperandUnverifiable {
-		t.Fatalf("EvaluateCommand(oversized) = %v/%s (%s), want deny/%s",
+		t.Fatalf("evaluateLine(oversized) = %v/%s (%s), want deny/%s",
 			d.Action, d.Rule, d.Reason, RuleCommandOperandUnverifiable)
+	}
+	// The shell parser gives grep its own value alone, which is not oversized.
+	if d := gate.EvaluateCommand(cmd, task); !refusesForWhatItDoes(d) || d.Rule != RuleCommandSecretRead {
+		t.Fatalf("EvaluateCommand(oversized) = %v/%s (%s), want deny/%s",
+			d.Action, d.Rule, d.Reason, RuleCommandSecretRead)
 	}
 
 	// Mixed short + oversized readings: the shorter reading still gets evaluated
