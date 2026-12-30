@@ -649,3 +649,328 @@ pub fn call_hidden_dog(h: &HiddenDog) {\n\
         "cross-crate trait-impl method on private struct must not bind; got {from_hidden_dog:?}"
     );
 }
+
+#[test]
+#[cfg(feature = "parse")]
+fn go_split_file_receiver_method_resolves_parent_to_declaring_type() {
+    let file_go = extract_file(
+        "backend/go_orchestrator/policy/file.go",
+        "package policy\n\ntype FileGate struct{}\n\nfunc (g *FileGate) Check() bool { return true }\n",
+    );
+    let host_path_go = extract_file(
+        "backend/go_orchestrator/policy/host_path.go",
+        "package policy\n\nfunc (g *FileGate) EvaluateHostPath() bool { return g.Check() }\n",
+    );
+    let extractions = vec![file_go, host_path_go];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let result = resolver
+        .resolve_all(&extractions)
+        .expect("resolution budget");
+
+    let contains: Vec<_> = result
+        .edges
+        .iter()
+        .filter(|e| e.edge_kind == EdgeKind::Contains)
+        .collect();
+
+    assert!(
+        !contains
+            .iter()
+            .any(|e| e.source_symbol == "backend/go_orchestrator/policy/host_path.go::FileGate"),
+        "must not emit phantom Contains parent host_path.go::FileGate; got {contains:?}"
+    );
+    assert!(
+        contains.iter().any(|e| {
+            e.source_file == "backend/go_orchestrator/policy/file.go"
+                && e.source_symbol == "backend/go_orchestrator/policy/file.go::FileGate"
+                && e.target_file == "backend/go_orchestrator/policy/host_path.go"
+                && e.target_symbol.ends_with("EvaluateHostPath")
+                && matches!(
+                    e.resolution.as_deref(),
+                    Some(Resolution::SamePackage { .. })
+                )
+        }),
+        "expected cross-file SamePackage Contains from file.go::FileGate to EvaluateHostPath; got {contains:?}"
+    );
+    assert!(
+        contains.iter().any(|e| {
+            e.source_file == "backend/go_orchestrator/policy/host_path.go"
+                && e.source_symbol == "backend/go_orchestrator/policy/host_path.go"
+                && e.target_symbol.ends_with("EvaluateHostPath")
+                && matches!(e.resolution.as_deref(), Some(Resolution::SameFile { .. }))
+        }),
+        "expected file Contains edge from host_path.go to EvaluateHostPath; got {contains:?}"
+    );
+    assert!(
+        contains.iter().any(|e| {
+            e.source_file == "backend/go_orchestrator/policy/file.go"
+                && e.source_symbol == "backend/go_orchestrator/policy/file.go::FileGate"
+                && e.target_symbol.ends_with("Check")
+                && matches!(e.resolution.as_deref(), Some(Resolution::SameFile { .. }))
+        }),
+        "same-file method must preserve SameFile Contains edge; got {contains:?}"
+    );
+    assert!(
+        resolver.dangling_contains_sources(&result).is_empty(),
+        "expected no dangling Contains sources, got {:?}",
+        resolver.dangling_contains_sources(&result)
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn rust_split_file_impl_resolves_parent_to_declaring_type() {
+    let lib_rs = extract_file(
+        "src/lib.rs",
+        "mod imported;\nmod crate_path;\npub struct Engine;\n",
+    );
+    let imported_rs = extract_file(
+        "src/imported.rs",
+        "use super::Engine;\nimpl Engine {\n    pub fn run(&self) {}\n}\n",
+    );
+    let crate_path_rs = extract_file(
+        "src/crate_path.rs",
+        "impl crate::Engine {\n    pub fn stop(&self) {}\n}\n",
+    );
+    let extractions = vec![lib_rs, imported_rs, crate_path_rs];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let result = resolver
+        .resolve_all(&extractions)
+        .expect("resolution budget");
+
+    let contains: Vec<_> = result
+        .edges
+        .iter()
+        .filter(|e| e.edge_kind == EdgeKind::Contains)
+        .collect();
+
+    assert!(
+        !contains.iter().any(|e| {
+            e.source_symbol == "src/imported.rs::Engine"
+                || e.source_symbol == "src/crate_path.rs::crate::Engine"
+                || e.source_symbol == "src/crate_path.rs::Engine"
+        }),
+        "must not emit phantom Rust impl Contains parents; got {contains:?}"
+    );
+    assert!(
+        contains.iter().any(|e| {
+            e.source_file == "src/lib.rs"
+                && e.source_symbol == "src/lib.rs::Engine"
+                && e.target_file == "src/imported.rs"
+                && e.target_symbol.ends_with(".run")
+                && matches!(
+                    e.resolution.as_deref(),
+                    Some(Resolution::ImportScoped { .. })
+                )
+        }),
+        "expected ImportScoped Contains from src/lib.rs::Engine to imported.rs::Engine.run; got {contains:?}"
+    );
+    assert!(
+        contains.iter().any(|e| {
+            e.source_file == "src/lib.rs"
+                && e.source_symbol == "src/lib.rs::Engine"
+                && e.target_file == "src/crate_path.rs"
+                && e.target_symbol.ends_with(".stop")
+                && matches!(
+                    e.resolution.as_deref(),
+                    Some(Resolution::SamePackage { .. })
+                )
+        }),
+        "expected SamePackage Contains from src/lib.rs::Engine to crate_path.rs::*.stop; got {contains:?}"
+    );
+    assert!(
+        resolver.dangling_contains_sources(&result).is_empty(),
+        "expected no dangling Contains sources, got {:?}",
+        resolver.dangling_contains_sources(&result)
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn rust_impl_on_external_type_omits_phantom_parent_contains() {
+    let ext_rs = extract_file(
+        "src/ext.rs",
+        "impl ExternalWidget {\n    pub fn render(&self) {}\n}\n",
+    );
+    let extractions = vec![ext_rs];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let result = resolver
+        .resolve_all(&extractions)
+        .expect("resolution budget");
+
+    let contains: Vec<_> = result
+        .edges
+        .iter()
+        .filter(|e| e.edge_kind == EdgeKind::Contains)
+        .collect();
+
+    assert!(
+        !contains
+            .iter()
+            .any(|e| e.source_symbol == "src/ext.rs::ExternalWidget"),
+        "must omit phantom type Contains edge for unindexed external type; got {contains:?}"
+    );
+    assert!(
+        contains.iter().any(|e| {
+            e.source_file == "src/ext.rs"
+                && e.source_symbol == "src/ext.rs"
+                && e.target_symbol.ends_with(".render")
+        }),
+        "must keep file Contains edge for external-type impl method; got {contains:?}"
+    );
+    assert!(
+        resolver.dangling_contains_sources(&result).is_empty(),
+        "expected no dangling Contains sources, got {:?}",
+        resolver.dangling_contains_sources(&result)
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn go_split_file_contains_updates_on_delta_type_move_and_removal() {
+    let file_go = extract_file(
+        "policy/file.go",
+        "package policy\n\ntype FileGate struct{}\n",
+    );
+    let host_path_go = extract_file(
+        "policy/host_path.go",
+        "package policy\n\nfunc (g *FileGate) EvaluateHostPath() bool { return true }\n",
+    );
+    let initial = vec![file_go.clone(), host_path_go.clone()];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&initial);
+    let reuse = resolver
+        .resolve_all_with_limits_reusing(&initial, ResolutionLimits::default(), BTreeMap::new())
+        .expect("initial resolve");
+    assert!(
+        resolver.dangling_contains_sources(&reuse.result).is_empty(),
+        "initial resolve must have no dangling Contains sources"
+    );
+
+    let mut state = ResolutionStateSnapshot::from_full_resolve(
+        &initial,
+        reuse.result.edges,
+        reuse.result.unresolved,
+        reuse.file_index_deps,
+        reuse.budget,
+    );
+
+    // Move `FileGate` from `policy/file.go` to `policy/types.go` via delta update.
+    let file_go_empty = extract_file("policy/file.go", "package policy\n\nfunc helper() {}\n");
+    let types_go = extract_file(
+        "policy/types.go",
+        "package policy\n\ntype FileGate struct{}\n",
+    );
+    let changed = vec![file_go_empty.clone(), types_go.clone()];
+    let outcome = resolver.update_extractions_delta(&changed, &[], &[]);
+    if let DeltaIndexOutcome::Applied {
+        mutated_buckets, ..
+    } = outcome
+    {
+        let changed_paths: BTreeSet<String> = changed.iter().map(|e| e.file_path.clone()).collect();
+        let invalidated = state.invalidated_files(&mutated_buckets, &changed_paths);
+        assert!(
+            invalidated.iter().any(|p| p == "policy/host_path.go"),
+            "moving FileGate must invalidate policy/host_path.go; got {invalidated:?}"
+        );
+        resolver
+            .resolve_delta_with_limits(
+                &changed,
+                std::slice::from_ref(&host_path_go),
+                &[],
+                &mut state,
+                ResolutionLimits::default(),
+            )
+            .expect("delta resolve after type move");
+    } else {
+        // Fallback to full re-index is also valid when Go global surface changes.
+        let moved = vec![
+            file_go_empty.clone(),
+            types_go.clone(),
+            host_path_go.clone(),
+        ];
+        resolver.index_extractions(&moved);
+        let reuse2 = resolver
+            .resolve_all_with_limits_reusing(&moved, ResolutionLimits::default(), BTreeMap::new())
+            .expect("full resolve after move");
+        state = ResolutionStateSnapshot::from_full_resolve(
+            &moved,
+            reuse2.result.edges,
+            reuse2.result.unresolved,
+            reuse2.file_index_deps,
+            reuse2.budget,
+        );
+    }
+
+    assert!(
+        resolver
+            .dangling_contains_sources_in_edges(&state.edges)
+            .is_empty(),
+        "no dangling Contains sources after move: {:?}",
+        resolver.dangling_contains_sources_in_edges(&state.edges)
+    );
+    assert!(
+        state.edges.iter().any(|e| {
+            e.edge_kind == EdgeKind::Contains
+                && e.source_file == "policy/types.go"
+                && e.source_symbol == "policy/types.go::FileGate"
+                && e.target_file == "policy/host_path.go"
+                && e.target_symbol.ends_with("EvaluateHostPath")
+        }),
+        "expected Contains edge updated to policy/types.go::FileGate; got {:?}",
+        state
+            .edges
+            .iter()
+            .filter(|e| e.edge_kind == EdgeKind::Contains)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !state
+            .edges
+            .iter()
+            .any(|e| e.edge_kind == EdgeKind::Contains
+                && e.source_symbol == "policy/file.go::FileGate"),
+        "stale Contains edge from policy/file.go::FileGate must be removed"
+    );
+
+    // Editing `policy/types.go` with a comment must NOT drop the cross-file Contains edge
+    // owned by `policy/host_path.go` when `policy/host_path.go` is not invalidated.
+    let types_go_comment = extract_file(
+        "policy/types.go",
+        "package policy\n\n// comment\ntype FileGate struct{}\n",
+    );
+    if let DeltaIndexOutcome::Applied {
+        mutated_buckets, ..
+    } = resolver.update_extractions_delta(std::slice::from_ref(&types_go_comment), &[], &[])
+    {
+        let changed_paths: BTreeSet<String> = ["policy/types.go".to_string()].into_iter().collect();
+        let invalidated = state.invalidated_files(&mutated_buckets, &changed_paths);
+        let inv_exts: Vec<Extraction> = invalidated
+            .iter()
+            .filter(|p| p.as_str() == "policy/host_path.go")
+            .map(|_| host_path_go.clone())
+            .collect();
+        resolver
+            .resolve_delta_with_limits(
+                std::slice::from_ref(&types_go_comment),
+                &inv_exts,
+                &[],
+                &mut state,
+                ResolutionLimits::default(),
+            )
+            .expect("delta resolve after comment edit");
+        assert!(
+            state.edges.iter().any(|e| {
+                e.edge_kind == EdgeKind::Contains
+                    && e.source_file == "policy/types.go"
+                    && e.source_symbol == "policy/types.go::FileGate"
+                    && e.target_file == "policy/host_path.go"
+                    && e.target_symbol.ends_with("EvaluateHostPath")
+            }),
+            "comment-only edit to declaring file must retain cross-file Contains edge"
+        );
+    }
+}

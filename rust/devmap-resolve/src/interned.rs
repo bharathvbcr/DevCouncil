@@ -845,8 +845,14 @@ impl InternedResolutionResult {
             .filter_map(|p| self.interner.lookup_path(p))
             .collect();
 
-        self.edges
-            .retain(|e| !removed_ids.contains(&e.source_file) && e.edge_kind != EdgeKind::WiredTo);
+        self.edges.retain(|e| {
+            let owner = if e.edge_kind == EdgeKind::Contains {
+                e.target_file
+            } else {
+                e.source_file
+            };
+            !removed_ids.contains(&owner) && e.edge_kind != EdgeKind::WiredTo
+        });
         self.unresolved
             .retain(|u| !removed_ids.contains(&u.source_file));
 
