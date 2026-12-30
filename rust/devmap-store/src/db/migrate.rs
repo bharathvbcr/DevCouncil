@@ -1218,9 +1218,14 @@ impl Store {
                 .collect::<Result<_>>()?;
             names
         };
+        let read_only = conn.is_readonly(rusqlite::MAIN_DB)?;
         let missing: Vec<String> = declared_index_names()
             .into_iter()
-            .filter(|index| !present.contains(index))
+            .filter(|index| {
+                !present.contains(index)
+                    && !(read_only
+                        && crate::schema::OPTIONAL_READ_INDEXES.contains(&index.as_str()))
+            })
             .collect();
         if !missing.is_empty() {
             return Err(missing_declared_indexes_error(missing));

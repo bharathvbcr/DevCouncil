@@ -2,11 +2,12 @@ use super::{
     append_kinds, append_languages, append_narrowing, append_paths, checked_min_confidence,
     checked_span, decode_stored_outcome, distinct_kinds, fts_match_query, literal_predicate,
     lock_conn, refusal, sqlite_limit, stored_symbol_from_row, AskFtsCandidate, AskFtsOptions,
-    AskFtsPage, CallersPage, DeadFilter, DeadPage, EdgeSide, FileEdges, GenerationKindStats,
-    IndexedFiles, Keyed, KeywordNarrowing, LiteralPage, PathRanks, PrecomputedIntelMeta,
-    SearchNarrowing, SearchPage, Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol,
-    StoredSymbolDefinition, ASK_BODY_FTS_ORD_SQL, ASK_BODY_FTS_PAYLOAD_SQL, ASK_FTS_ORD_SQL,
-    ASK_FTS_PAYLOAD_SQL, FILE_PAYLOAD_IN, FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
+    AskFtsPage, CallersPage, ColdEdgeReadiness, DeadFilter, DeadPage, EdgeSide, FileEdges,
+    GenerationKindStats, IndexedFiles, Keyed, KeywordNarrowing, LiteralPage, PathRanks,
+    PrecomputedIntelMeta, SearchNarrowing, SearchPage, Store, StoredCallEdgeIds, StoredEdge,
+    StoredFile, StoredLiteral, StoredSymbol, StoredSymbolDefinition, SymbolEdgeSide,
+    ASK_BODY_FTS_ORD_SQL, ASK_BODY_FTS_PAYLOAD_SQL, ASK_FTS_ORD_SQL, ASK_FTS_PAYLOAD_SQL,
+    FILE_PAYLOAD_IN, FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
 use devmap_analyze::bloat::SymbolSizeRecord;
@@ -909,6 +910,90 @@ impl Store {
         Ok(symbols)
     }
 
+    /// Scoped counterpart to [`Self::latest_test_entry_symbols`] that reads
+    /// `file_payloads.entry_wiring_json` only for the named `paths` in
+    /// `generation`, avoiding a full scan of `file_payloads`.
+    pub fn test_entry_symbols_for_paths_in_generation(
+        &self,
+        generation: u32,
+        paths: &[&str],
+    ) -> Result<std::collections::HashSet<String>> {
+        use crate::payload_codec::{entry_wiring_of_document, StoredDocument};
+        if paths.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        enum RawWiring {
+            WiringJson(String),
+            Document(StoredDocument),
+        }
+        const CHUNK: usize = 400;
+        let raw_rows = {
+            let conn = lock_conn(&self.conn)?;
+            let mut out = Vec::new();
+            for chunk in paths.chunks(CHUNK) {
+                let placeholders: String = (0..chunk.len())
+                    .map(|i| format!("?{}", i + 2))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT p.entry_wiring_json, pa.path,
+                            CASE WHEN p.entry_wiring_json IS NULL THEN p.extraction_json END
+                       FROM paths pa
+                       JOIN file_rows r ON r.file_id = pa.id
+                       JOIN file_payloads p ON p.payload_id = r.payload_id
+                      WHERE pa.path IN ({placeholders})
+                        AND r.valid_from <= ?1
+                        AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                        AND (p.entry_wiring_json IS NULL OR p.entry_wiring_json <> '[]')"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+                bind.push(rusqlite::types::Value::Integer(i64::from(generation)));
+                for &p in chunk {
+                    bind.push(rusqlite::types::Value::Text(p.to_string()));
+                }
+                let rows = stmt.query_map(rusqlite::params_from_iter(bind), |row| {
+                    let path: String = row.get(1)?;
+                    let raw = match row.get::<_, Option<String>>(0)? {
+                        Some(json) => RawWiring::WiringJson(json),
+                        None => {
+                            RawWiring::Document(StoredDocument::from_value(row.get_ref(2)?, &path)?)
+                        }
+                    };
+                    Ok((raw, path))
+                })?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            out
+        };
+        let mut symbols = std::collections::HashSet::new();
+        for (raw, path) in raw_rows {
+            let json = match raw {
+                RawWiring::WiringJson(json) => json,
+                RawWiring::Document(document) => {
+                    let document = document.into_json(&path)?;
+                    entry_wiring_of_document(&document, &path)?
+                }
+            };
+            let wiring: Vec<devmap_extract::model::WiringAnnotation> = serde_json::from_str(&json)
+                .map_err(|error| {
+                    refusal(format!("stored wiring for {path} is invalid: {error}"))
+                })?;
+            symbols.extend(
+                wiring
+                    .into_iter()
+                    .filter(|annotation| {
+                        annotation.kind == devmap_extract::model::WiringKind::RuntimeEntryPoint
+                            && devmap_extract::wiring::is_test_harness_reason(&annotation.details)
+                    })
+                    .map(|annotation| annotation.target_symbol),
+            );
+        }
+        Ok(symbols)
+    }
+
     pub fn latest_extractions(&self) -> Result<Vec<Extraction>> {
         Ok(self
             .latest_extractions_until(&mut || false)?
@@ -1684,6 +1769,586 @@ impl Store {
         Self::edges_for_file_in(&snapshot, gen, path, min_confidence, EdgeSide::Either)
     }
 
+    /// Return whether cold uncached graph queries can serve symbol
+    /// neighborhoods via indexed `edge_facts` lookups without decoding the
+    /// full `generation_edge_snapshots` blob.
+    pub fn cold_edge_readiness(&self) -> Result<ColdEdgeReadiness> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(ColdEdgeReadiness::NoGeneration);
+        };
+        if let Ok(cache) = self.edge_index.lock() {
+            if let Some((cached_gen, index)) = cache.as_ref() {
+                if *cached_gen == gen {
+                    return Ok(ColdEdgeReadiness::Cached(gen, std::sync::Arc::clone(index)));
+                }
+            }
+        }
+        if !Self::has_edge_symbol_indexes_in(&snapshot)? || Self::has_live_edge_anomaly(&snapshot)?
+        {
+            return Ok(ColdEdgeReadiness::Fallback);
+        }
+        let analysis = self.analysis_disclosure_in(&snapshot, gen)?;
+        Ok(ColdEdgeReadiness::Indexed {
+            generation: gen,
+            analysis,
+        })
+    }
+
+    fn has_edge_symbol_indexes_in(snapshot: &Connection) -> Result<bool> {
+        if !Self::relation_is_table(snapshot, "edge_facts")? {
+            return Ok(false);
+        }
+        let count: i64 = snapshot.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+              WHERE type = 'index' AND name IN (?1, ?2)",
+            params![
+                crate::schema::EDGE_FACTS_SOURCE_SYMBOL_INDEX,
+                crate::schema::EDGE_FACTS_TARGET_SYMBOL_INDEX,
+            ],
+            |row| row.get(0),
+        )?;
+        Ok(count == 2)
+    }
+
+    /// All live edges in the latest generation touching `symbol` (either
+    /// outbound or inbound) at or above `min_confidence`, sorted in canonical
+    /// `edge_read_order`.
+    pub fn latest_edges_for_symbol(
+        &self,
+        symbol: &str,
+        min_confidence: f32,
+    ) -> Result<Vec<StoredEdge>> {
+        let min_confidence = checked_min_confidence(min_confidence)?;
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Vec::new());
+        };
+        Self::edges_for_symbols_in(
+            &snapshot,
+            gen,
+            &[symbol],
+            SymbolEdgeSide::Either,
+            min_confidence,
+            None,
+        )
+    }
+
+    /// Live edges in `generation` incident to any symbol in `symbols` on
+    /// `side`, at or above `min_confidence`, optionally filtered to a single
+    /// `edge_kind` spelling (e.g. `"Calls"`), sorted in canonical
+    /// `edge_read_order`.
+    pub fn edges_for_symbols_in_generation(
+        &self,
+        generation: u32,
+        symbols: &[&str],
+        side: SymbolEdgeSide,
+        min_confidence: f32,
+        edge_kind_filter: Option<&str>,
+    ) -> Result<Vec<StoredEdge>> {
+        let min_confidence = checked_min_confidence(min_confidence)?;
+        if symbols.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(Vec::new());
+        };
+        Self::edges_for_symbols_in(
+            &snapshot,
+            generation,
+            symbols,
+            side,
+            min_confidence,
+            edge_kind_filter,
+        )
+    }
+
+    /// Live edges in `generation` incident to pre-resolved `symbol_texts.id`s
+    /// on `side`, sorted in canonical `edge_read_order`.
+    pub fn edges_for_symbol_ids_in_generation(
+        &self,
+        generation: u32,
+        symbol_ids: &[i64],
+        side: SymbolEdgeSide,
+        min_confidence: f32,
+        edge_kind_filter: Option<&str>,
+    ) -> Result<Vec<StoredEdge>> {
+        let min_confidence = checked_min_confidence(min_confidence)?;
+        if symbol_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(Vec::new());
+        };
+        Self::edges_for_symbol_ids_in(
+            &snapshot,
+            generation,
+            symbol_ids,
+            side,
+            min_confidence,
+            edge_kind_filter,
+        )
+    }
+
+    /// Live edges in `generation` whose `source_file_id` and/or
+    /// `target_file_id` is in `file_ids`, using `idx_edge_rows_source` /
+    /// `idx_edge_rows_target`, sorted in canonical `edge_read_order`.
+    pub fn edges_for_file_ids_in_generation(
+        &self,
+        generation: u32,
+        file_ids: &[i64],
+        side: SymbolEdgeSide,
+        min_confidence: f32,
+    ) -> Result<Vec<StoredEdge>> {
+        let min_confidence = checked_min_confidence(min_confidence)?;
+        if file_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(Vec::new());
+        };
+        Self::edges_for_indexed_ids_in(
+            &snapshot,
+            generation,
+            file_ids,
+            side,
+            "source_file_id",
+            "target_file_id",
+            min_confidence,
+            None,
+        )
+    }
+
+    /// All `(id, path)` entries in `paths`, for fast path/module start
+    /// resolution without touching `edge_facts` or `generation_edge_snapshots`.
+    pub fn all_paths(&self) -> Result<Vec<(i64, String)>> {
+        let conn = lock_conn(&self.conn)?;
+        let mut stmt = conn.prepare("SELECT id, path FROM paths ORDER BY id")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// Stream `symbol_texts` and collect `(id, text)` pairs matching
+    /// `predicate`.
+    pub fn symbol_texts_matching<F>(&self, mut predicate: F) -> Result<Vec<(i64, String)>>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let conn = lock_conn(&self.conn)?;
+        let mut stmt = conn.prepare("SELECT id, text FROM symbol_texts")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let text: String = row.get(1)?;
+            if predicate(&text) {
+                out.push((id, text));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolve a batch of symbol texts to their `symbol_texts.id` values.
+    pub fn symbol_ids_for_texts(&self, texts: &[&str]) -> Result<Vec<(String, i64)>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        const CHUNK: usize = 900;
+        let conn = lock_conn(&self.conn)?;
+        let mut out = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(CHUNK) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("SELECT text, id FROM symbol_texts WHERE text IN ({placeholders})");
+            let mut stmt = conn.prepare(&sql)?;
+            let params_vec: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|s| rusqlite::types::Value::Text((*s).to_string()))
+                .collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolve a batch of `symbol_texts.id` values back to their text strings.
+    pub fn symbol_texts_for_ids(&self, ids: &[i64]) -> Result<Vec<(i64, String)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        const CHUNK: usize = 900;
+        let conn = lock_conn(&self.conn)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(CHUNK) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("SELECT id, text FROM symbol_texts WHERE id IN ({placeholders})");
+            let mut stmt = conn.prepare(&sql)?;
+            let params_vec: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|&id| rusqlite::types::Value::Integer(id))
+                .collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolve a batch of file paths to their `paths.id` values.
+    pub fn file_ids_for_paths(&self, paths: &[&str]) -> Result<Vec<i64>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        const CHUNK: usize = 900;
+        let conn = lock_conn(&self.conn)?;
+        let mut out = Vec::with_capacity(paths.len());
+        for chunk in paths.chunks(CHUNK) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("SELECT id FROM paths WHERE path IN ({placeholders})");
+            let mut stmt = conn.prepare(&sql)?;
+            let params_vec: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|s| rusqlite::types::Value::Text((*s).to_string()))
+                .collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |row| {
+                row.get::<_, i64>(0)
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolve a batch of `paths.id` values back to their path strings.
+    pub fn paths_for_ids(&self, ids: &[i64]) -> Result<Vec<(i64, String)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        const CHUNK: usize = 900;
+        let conn = lock_conn(&self.conn)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(CHUNK) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("SELECT id, path FROM paths WHERE id IN ({placeholders})");
+            let mut stmt = conn.prepare(&sql)?;
+            let params_vec: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|&id| rusqlite::types::Value::Integer(id))
+                .collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Integer-ID-only `Calls` edge lookup for cold `ask` BFS.
+    ///
+    /// Avoids joining `paths` and `symbol_texts` and avoids `String`
+    /// allocations during frontier expansion. When `generation` is the latest
+    /// generation, uses `e.valid_to IS NULL` for a single B-tree probe per
+    /// symbol ID instead of SQLite's `MULTI-INDEX OR`.
+    pub fn call_edge_ids_for_symbol_ids_in_generation(
+        &self,
+        generation: u32,
+        symbol_ids: &[i64],
+        side: SymbolEdgeSide,
+        min_confidence: f32,
+    ) -> Result<Vec<StoredCallEdgeIds>> {
+        let min_confidence = checked_min_confidence(min_confidence)?;
+        if symbol_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        const CHUNK: usize = 900;
+        let conn = lock_conn(&self.conn)?;
+        let snapshot = conn.unchecked_transaction()?;
+        let is_latest = snapshot
+            .query_row("SELECT MAX(id) FROM generations", [], |r| {
+                r.get::<_, Option<u32>>(0)
+            })?
+            .is_some_and(|latest| latest == generation);
+        let min_conf_milli = (f64::from(min_confidence) * 1000.0).round() as i64;
+        let columns: &[&str] = match side {
+            SymbolEdgeSide::Outbound => &["source_id"],
+            SymbolEdgeSide::Inbound => &["target_id"],
+            SymbolEdgeSide::Either => &["source_id", "target_id"],
+        };
+        let mut out: Vec<StoredCallEdgeIds> = Vec::new();
+        for &col in columns {
+            for chunk in symbol_ids.chunks(CHUNK) {
+                let first_id_param = if is_latest { 2 } else { 3 };
+                let placeholders = (0..chunk.len())
+                    .map(|i| format!("?{}", first_id_param + i))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = if is_latest {
+                    format!(
+                        "SELECT e.edge_id, e.source_id, e.target_id,
+                                e.source_file_id, e.target_file_id, e.confidence
+                           FROM edge_facts e
+                          WHERE e.{col} IN ({placeholders})
+                            AND e.valid_to IS NULL
+                            AND e.edge_kind = 'Calls'
+                            AND CAST(ROUND(e.confidence * 1000) AS INTEGER) >= ?1"
+                    )
+                } else {
+                    format!(
+                        "SELECT e.edge_id, e.source_id, e.target_id,
+                                e.source_file_id, e.target_file_id, e.confidence
+                           FROM edge_facts e
+                          WHERE e.{col} IN ({placeholders})
+                            AND e.valid_from <= ?1
+                            AND (e.valid_to IS NULL OR ?1 < e.valid_to)
+                            AND e.edge_kind = 'Calls'
+                            AND CAST(ROUND(e.confidence * 1000) AS INTEGER) >= ?2"
+                    )
+                };
+                let mut stmt = snapshot.prepare(&sql)?;
+                let mut params_vec: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(chunk.len() + 2);
+                if is_latest {
+                    params_vec.push(rusqlite::types::Value::Integer(min_conf_milli));
+                } else {
+                    params_vec.push(rusqlite::types::Value::Integer(i64::from(generation)));
+                    params_vec.push(rusqlite::types::Value::Integer(min_conf_milli));
+                }
+                for &id in chunk {
+                    params_vec.push(rusqlite::types::Value::Integer(id));
+                }
+                let mut rows = stmt.query(rusqlite::params_from_iter(params_vec))?;
+                while let Some(row) = rows.next()? {
+                    out.push(StoredCallEdgeIds {
+                        edge_id: row.get(0)?,
+                        source_id: row.get(1)?,
+                        target_id: row.get(2)?,
+                        source_file_id: row.get(3)?,
+                        target_file_id: row.get(4)?,
+                        confidence: row.get(5)?,
+                    });
+                }
+            }
+        }
+        if matches!(side, SymbolEdgeSide::Either) {
+            out.sort_unstable_by_key(|e| e.edge_id);
+            out.dedup_by_key(|e| e.edge_id);
+        }
+        Ok(out)
+    }
+
+    /// Single-symbol SQL statement for `EXPLAIN QUERY PLAN` verification.
+    #[cfg(test)]
+    pub(super) fn edges_for_symbol_sql(side: SymbolEdgeSide) -> String {
+        let arm = |col: &str| {
+            format!(
+                "SELECT e.edge_id, sp.path, tp.path, ss.text, ts.text,
+                        e.edge_kind, e.confidence, e.resolution
+                   FROM edge_facts e
+                   JOIN paths sp ON sp.id = e.source_file_id
+                   JOIN paths tp ON tp.id = e.target_file_id
+                   JOIN symbol_texts ss ON ss.id = e.source_id
+                   JOIN symbol_texts ts ON ts.id = e.target_id
+                  WHERE e.{col} = ?2
+                    AND e.valid_from <= ?1
+                    AND (e.valid_to IS NULL OR ?1 < e.valid_to)
+                    AND CAST(ROUND(e.confidence * 1000) AS INTEGER) >= CAST(ROUND(?3 * 1000) AS INTEGER)"
+            )
+        };
+        match side {
+            SymbolEdgeSide::Outbound => arm("source_id"),
+            SymbolEdgeSide::Inbound => arm("target_id"),
+            SymbolEdgeSide::Either => format!(
+                "{}\nUNION ALL\n{} AND e.source_id <> ?2",
+                arm("source_id"),
+                arm("target_id")
+            ),
+        }
+    }
+
+    pub(super) fn edges_for_symbols_in(
+        snapshot: &Connection,
+        gen: u32,
+        symbols: &[&str],
+        side: SymbolEdgeSide,
+        min_confidence: f32,
+        edge_kind_filter: Option<&str>,
+    ) -> Result<Vec<StoredEdge>> {
+        const CHUNK: usize = 400;
+        let mut symbol_ids: Vec<i64> = Vec::with_capacity(symbols.len());
+        for chunk in symbols.chunks(CHUNK) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("SELECT id FROM symbol_texts WHERE text IN ({placeholders})");
+            let mut stmt = snapshot.prepare(&sql)?;
+            let params_vec: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|s| rusqlite::types::Value::Text((*s).to_string()))
+                .collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |row| {
+                row.get::<_, i64>(0)
+            })?;
+            for row in rows {
+                symbol_ids.push(row?);
+            }
+        }
+        if symbol_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        symbol_ids.sort_unstable();
+        symbol_ids.dedup();
+        Self::edges_for_symbol_ids_in(
+            snapshot,
+            gen,
+            &symbol_ids,
+            side,
+            min_confidence,
+            edge_kind_filter,
+        )
+    }
+
+    fn edges_for_symbol_ids_in(
+        snapshot: &Connection,
+        gen: u32,
+        symbol_ids: &[i64],
+        side: SymbolEdgeSide,
+        min_confidence: f32,
+        edge_kind_filter: Option<&str>,
+    ) -> Result<Vec<StoredEdge>> {
+        Self::edges_for_indexed_ids_in(
+            snapshot,
+            gen,
+            symbol_ids,
+            side,
+            "source_id",
+            "target_id",
+            min_confidence,
+            edge_kind_filter,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn edges_for_indexed_ids_in(
+        snapshot: &Connection,
+        gen: u32,
+        ids: &[i64],
+        side: SymbolEdgeSide,
+        source_col: &str,
+        target_col: &str,
+        min_confidence: f32,
+        edge_kind_filter: Option<&str>,
+    ) -> Result<Vec<StoredEdge>> {
+        const CHUNK: usize = 900;
+        let is_latest = snapshot
+            .query_row("SELECT MAX(id) FROM generations", [], |r| {
+                r.get::<_, Option<u32>>(0)
+            })?
+            .is_some_and(|latest| latest == gen);
+        let columns: &[&str] = match side {
+            SymbolEdgeSide::Outbound => &[source_col],
+            SymbolEdgeSide::Inbound => &[target_col],
+            SymbolEdgeSide::Either => &[source_col, target_col],
+        };
+        let dedup_needed = matches!(side, SymbolEdgeSide::Either);
+        let mut seen_edge_ids = std::collections::HashSet::<i64>::new();
+        let mut out: Vec<StoredEdge> = Vec::new();
+        for &col in columns {
+            for chunk in ids.chunks(CHUNK) {
+                let first_id_param = if edge_kind_filter.is_some() { 4 } else { 3 };
+                let placeholders = (0..chunk.len())
+                    .map(|i| format!("?{}", first_id_param + i))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let kind_clause = if edge_kind_filter.is_some() {
+                    " AND e.edge_kind = ?3"
+                } else {
+                    ""
+                };
+                let valid_clause = if is_latest {
+                    "AND e.valid_to IS NULL"
+                } else {
+                    "AND e.valid_from <= ?1 AND (e.valid_to IS NULL OR ?1 < e.valid_to)"
+                };
+                let sql = format!(
+                    "SELECT e.edge_id, sp.path, tp.path, ss.text, ts.text,
+                            e.edge_kind, e.confidence, e.resolution
+                       FROM edge_facts e
+                       JOIN paths sp ON sp.id = e.source_file_id
+                       JOIN paths tp ON tp.id = e.target_file_id
+                       JOIN symbol_texts ss ON ss.id = e.source_id
+                       JOIN symbol_texts ts ON ts.id = e.target_id
+                      WHERE e.{col} IN ({placeholders})
+                        {valid_clause}
+                        AND CAST(ROUND(e.confidence * 1000) AS INTEGER) >= CAST(ROUND(?2 * 1000) AS INTEGER){kind_clause}"
+                );
+                let mut stmt = snapshot.prepare(&sql)?;
+                let mut params_vec: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(chunk.len() + 3);
+                params_vec.push(rusqlite::types::Value::Integer(i64::from(gen)));
+                params_vec.push(rusqlite::types::Value::Real(f64::from(min_confidence)));
+                if let Some(kind) = edge_kind_filter {
+                    params_vec.push(rusqlite::types::Value::Text(kind.to_string()));
+                }
+                for &id in chunk {
+                    params_vec.push(rusqlite::types::Value::Integer(id));
+                }
+                let mut rows = stmt.query(rusqlite::params_from_iter(params_vec))?;
+                while let Some(row) = rows.next()? {
+                    let edge_id: i64 = row.get(0)?;
+                    if dedup_needed && !seen_edge_ids.insert(edge_id) {
+                        continue;
+                    }
+                    out.push(StoredEdge {
+                        source_file: row.get(1)?,
+                        target_file: row.get(2)?,
+                        source_symbol: row.get(3)?,
+                        target_symbol: row.get(4)?,
+                        edge_kind: row.get(5)?,
+                        confidence: row.get(6)?,
+                        resolution: row.get(7)?,
+                    });
+                }
+            }
+        }
+        // Canonical `edge_read_order` matching `GenerationEdges`.
+        out.sort_by(|left, right| {
+            f64::from(right.confidence)
+                .total_cmp(&f64::from(left.confidence))
+                .then_with(|| left.source_file.cmp(&right.source_file))
+                .then_with(|| left.target_file.cmp(&right.target_file))
+                .then_with(|| left.source_symbol.cmp(&right.source_symbol))
+                .then_with(|| left.target_symbol.cmp(&right.target_symbol))
+                .then_with(|| left.edge_kind.cmp(&right.edge_kind))
+                .then_with(|| left.resolution.cmp(&right.resolution))
+        });
+        Ok(out)
+    }
+
     /// A file's own *dependencies*: the edges written in it (`source` is the
     /// file), plus a count of edges pointing at it from other files.
     ///
@@ -2040,6 +2705,8 @@ impl Store {
             return Ok(None);
         }
         let analysis = self.analysis_disclosure_in(snapshot, gen)?;
+        self.edge_snapshot_decode_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let index = match GenerationEdges::decode_snapshot(&blob, gen, analysis) {
             Ok(index) if index.len() as i64 == stored_edge_count => index,
             _ => return Ok(None),
@@ -5330,30 +5997,55 @@ impl Store {
         }
         let conn = lock_conn(&self.conn)?;
         let mut out: Vec<StoredSymbol> = Vec::new();
+        // Partition into `path::symbol` qualified names (which can seek
+        // directly via `paths.path` instead of scanning every `payload_nodes`
+        // row in the generation) and any bare names without `::`.
+        let mut with_path: Vec<(&str, &str)> = Vec::new();
+        let mut without_path: Vec<&str> = Vec::new();
+        for q in qualified_names {
+            if let Some((path, _)) = q.split_once("::") {
+                with_path.push((path, q.as_str()));
+            } else {
+                without_path.push(q.as_str());
+            }
+        }
+
         // Chunk `IN (...)` to stay well below SQLite's bind parameter limit.
         const CHUNK: usize = 200;
-        for chunk in qualified_names.chunks(CHUNK) {
-            let placeholders: String = (0..chunk.len())
+        for chunk in with_path.chunks(CHUNK) {
+            let mut paths: Vec<&str> = chunk.iter().map(|(p, _)| *p).collect();
+            paths.sort_unstable();
+            paths.dedup();
+            let path_ph: String = (0..paths.len())
                 .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let qname_start = paths.len() + 2;
+            let qname_ph: String = (0..chunk.len())
+                .map(|i| format!("?{}", qname_start + i))
                 .collect::<Vec<_>>()
                 .join(", ");
             let sql = format!(
                 "SELECT n.name, n.qualified_name, n.kind, p.path,
                         n.span_start, n.span_end, n.is_exported, fp.content_hash
-                   FROM file_rows r
+                   FROM paths p
+                   JOIN file_rows r ON r.file_id = p.id
                    JOIN payload_nodes n ON n.payload_id = r.payload_id
                    JOIN file_payloads fp ON fp.payload_id = r.payload_id
-                   JOIN paths p ON p.id = r.file_id
-                  WHERE r.valid_from <= ?1
+                  WHERE p.path IN ({path_ph})
+                    AND r.valid_from <= ?1
                     AND (r.valid_to IS NULL OR ?1 < r.valid_to)
-                    AND n.qualified_name IN ({placeholders})
+                    AND n.qualified_name IN ({qname_ph})
                   ORDER BY p.path ASC, n.qualified_name ASC, n.span_start ASC"
             );
             let mut stmt = conn.prepare(&sql)?;
-            let mut bind: Vec<Box<dyn ToSql>> = Vec::with_capacity(chunk.len() + 1);
+            let mut bind: Vec<Box<dyn ToSql>> = Vec::with_capacity(1 + paths.len() + chunk.len());
             bind.push(Box::new(i64::from(generation)));
-            for q in chunk {
-                bind.push(Box::new(q.clone()));
+            for p in &paths {
+                bind.push(Box::new((*p).to_string()));
+            }
+            for &(_, q) in chunk {
+                bind.push(Box::new(q.to_string()));
             }
             let rows =
                 stmt.query_map(params_from_iter(bind.iter().map(|p| p.as_ref())), |row| {
@@ -5375,6 +6067,58 @@ impl Store {
             for row in rows {
                 out.push(row?);
             }
+        }
+        for chunk in without_path.chunks(CHUNK) {
+            let placeholders: String = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT n.name, n.qualified_name, n.kind, p.path,
+                        n.span_start, n.span_end, n.is_exported, fp.content_hash
+                   FROM file_rows r
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                   JOIN file_payloads fp ON fp.payload_id = r.payload_id
+                   JOIN paths p ON p.id = r.file_id
+                  WHERE r.valid_from <= ?1
+                    AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                    AND n.qualified_name IN ({placeholders})
+                  ORDER BY p.path ASC, n.qualified_name ASC, n.span_start ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut bind: Vec<Box<dyn ToSql>> = Vec::with_capacity(chunk.len() + 1);
+            bind.push(Box::new(i64::from(generation)));
+            for &q in chunk {
+                bind.push(Box::new(q.to_string()));
+            }
+            let rows =
+                stmt.query_map(params_from_iter(bind.iter().map(|p| p.as_ref())), |row| {
+                    let name: String = row.get(0)?;
+                    let path: String = row.get(3)?;
+                    let (span_start, span_end) =
+                        checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
+                    Ok(StoredSymbol {
+                        name,
+                        qualified_name: row.get(1)?,
+                        kind: row.get(2)?,
+                        path,
+                        span_start,
+                        span_end,
+                        is_exported: row.get::<_, i64>(6)? != 0,
+                        content_hash: row.get::<_, i64>(7)? as u64,
+                    })
+                })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        if !with_path.is_empty() && !without_path.is_empty() {
+            out.sort_by(|a, b| {
+                a.path
+                    .cmp(&b.path)
+                    .then_with(|| a.qualified_name.cmp(&b.qualified_name))
+                    .then_with(|| a.span_start.cmp(&b.span_start))
+            });
         }
         Ok(out)
     }

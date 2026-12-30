@@ -396,6 +396,7 @@ impl Store {
             scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
+            edge_snapshot_decode_calls: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -455,6 +456,13 @@ impl Store {
     /// `latest_extractions_until` on this handle.
     pub fn latest_extractions_rows_decoded(&self) -> u64 {
         self.latest_extractions_rows_decoded
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Number of times `latest_edge_snapshot_in_tx` decoded a full
+    /// `generation_edge_snapshots` blob on this handle.
+    pub fn edge_snapshot_decode_calls(&self) -> u64 {
+        self.edge_snapshot_decode_calls
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -691,6 +699,7 @@ impl Store {
             scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
+            edge_snapshot_decode_calls: std::sync::atomic::AtomicU64::new(0),
         };
         if !read_only && stamped != 0 && stamped != CURRENT_SCHEMA_VERSION {
             // The migration has committed. A check that could not run leaves the
@@ -1710,6 +1719,7 @@ impl Store {
             scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
+            edge_snapshot_decode_calls: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1748,6 +1758,7 @@ impl Store {
             scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
+            edge_snapshot_decode_calls: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }

@@ -1186,6 +1186,9 @@ pub struct Store {
     /// Number of `file_payloads.extraction_json` rows decoded by
     /// `latest_extractions_until` on this handle.
     latest_extractions_rows_decoded: std::sync::atomic::AtomicU64,
+    /// Number of times `latest_edge_snapshot_in_tx` decoded a
+    /// `generation_edge_snapshots` blob on this handle.
+    edge_snapshot_decode_calls: std::sync::atomic::AtomicU64,
     /// The latest generation's full edge set, kept for the life of that
     /// generation.
     ///
@@ -2091,6 +2094,47 @@ pub(crate) enum EdgeSide {
     Outbound,
     /// Either endpoint is the file.
     Either,
+}
+
+/// Which endpoint of an edge must match a per-symbol or per-file-id lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolEdgeSide {
+    /// `source` matches (callees / outgoing edges).
+    Outbound,
+    /// `target` matches (callers / incoming edges).
+    Inbound,
+    /// Either `source` or `target` matches.
+    Either,
+}
+
+/// Integer-ID representation of a `Calls` edge from `edge_facts`, avoiding
+/// `paths` / `symbol_texts` joins and `String` allocations during cold BFS.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StoredCallEdgeIds {
+    pub edge_id: i64,
+    pub source_id: i64,
+    pub target_id: i64,
+    pub source_file_id: i64,
+    pub target_file_id: i64,
+    pub confidence: f32,
+}
+
+/// Whether cold uncached graph queries can serve symbol neighborhoods directly
+/// from indexed SQLite `edge_facts` lookups without decoding the full
+/// `generation_edge_snapshots` blob.
+pub enum ColdEdgeReadiness {
+    /// No persisted generation exists in the store.
+    NoGeneration,
+    /// `GenerationEdges` is already cached in memory for the latest generation.
+    Cached(u32, std::sync::Arc<GenerationEdges>),
+    /// Eligible for indexed SQLite `edge_facts` neighborhood queries.
+    Indexed {
+        generation: u32,
+        analysis: Option<devmap_analyze::model::AnalysisDisclosure>,
+    },
+    /// Must fall back to `generation_edges` / `generation_edges_with_id`
+    /// (e.g. missing symbol indexes or live edge anomaly).
+    Fallback,
 }
 
 /// Symbols declared in one file in the latest generation, with that

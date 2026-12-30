@@ -71,6 +71,8 @@ mod attack3_verdict_pin;
 mod baseline_delta_engine;
 #[cfg(feature = "parse")]
 mod bloat_and_graph_intel;
+#[cfg(feature = "parse")]
+mod cold_edge_facts_parity;
 mod common;
 #[cfg(feature = "parse")]
 mod coupling_spans_inheritance;
