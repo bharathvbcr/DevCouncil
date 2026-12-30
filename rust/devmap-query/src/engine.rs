@@ -8374,12 +8374,13 @@ fn build_unwired_report(
     cap: usize,
 ) -> UnwiredReport {
     let resolved = unwired_scan.resolved_candidates();
-    let total = resolved.len();
-    let candidates: Vec<devmap_analyze::UnwiredCandidate> = resolved
+    let generation_total = resolved.len();
+    let scoped: Vec<devmap_analyze::UnwiredCandidate> = resolved
         .into_iter()
         .filter(|candidate| in_scope(&candidate.path))
-        .take(cap)
         .collect();
+    let total = scoped.len();
+    let candidates: Vec<devmap_analyze::UnwiredCandidate> = scoped.into_iter().take(cap).collect();
     let shown = candidates.len();
     let paths: Vec<String> = candidates
         .iter()
@@ -8391,6 +8392,7 @@ fn build_unwired_report(
         candidates,
         shown,
         total,
+        generation_total: Some(generation_total),
         truncated,
         excluded_coverage_loss: unwired_scan.excluded_coverage_loss,
         excluded_import_blind: unwired_scan.excluded_import_blind,
@@ -9330,6 +9332,73 @@ mod conflict_and_merge_queue_verdict_tests {
         assert!(!empty.truncated);
         assert!(empty.candidates.is_empty());
         assert!(empty.paths.is_empty());
+    }
+
+    #[test]
+    fn build_unwired_report_scopes_total_and_truncation_to_in_scope_candidates() {
+        let scan = devmap_analyze::UnwiredScan {
+            paths: vec![
+                "pkg_a/one.py".to_string(),
+                "pkg_a/two.py".to_string(),
+                "pkg_b/three.py".to_string(),
+            ],
+            candidates: vec![
+                devmap_analyze::UnwiredCandidate {
+                    path: "pkg_a/one.py".to_string(),
+                    confidence: 0.90,
+                    reason: devmap_analyze::UnwiredReason::DirectZeroInbound,
+                },
+                devmap_analyze::UnwiredCandidate {
+                    path: "pkg_a/two.py".to_string(),
+                    confidence: 0.75,
+                    reason: devmap_analyze::UnwiredReason::PeeledDeadChain,
+                },
+                devmap_analyze::UnwiredCandidate {
+                    path: "pkg_b/three.py".to_string(),
+                    confidence: 0.60,
+                    reason: devmap_analyze::UnwiredReason::IsolatedImportCycle,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Zero matches in scope: not truncated, total reflects 0 in-scope candidates,
+        // generation_total preserves the full generation count.
+        let none_in_scope =
+            super::build_unwired_report(scan.clone(), |path| path.starts_with("pkg_c/"), 10);
+        assert_eq!(none_in_scope.shown, 0);
+        assert_eq!(none_in_scope.total, 0);
+        assert_eq!(none_in_scope.generation_total, Some(3));
+        assert!(!none_in_scope.truncated);
+        assert!(none_in_scope.paths.is_empty());
+        assert!(none_in_scope.candidates.is_empty());
+
+        // Partial matches under cap: not truncated, total reflects 2 in-scope candidates,
+        // generation_total preserves the full generation count.
+        let under_cap =
+            super::build_unwired_report(scan.clone(), |path| path.starts_with("pkg_a/"), 10);
+        assert_eq!(under_cap.shown, 2);
+        assert_eq!(under_cap.total, 2);
+        assert_eq!(under_cap.generation_total, Some(3));
+        assert!(!under_cap.truncated);
+        assert_eq!(under_cap.paths, vec!["pkg_a/one.py", "pkg_a/two.py"]);
+
+        // Partial matches over cap: truncated = true, total reflects 2 in-scope candidates,
+        // generation_total preserves the full generation count.
+        let over_cap = super::build_unwired_report(scan, |path| path.starts_with("pkg_a/"), 1);
+        assert_eq!(over_cap.shown, 1);
+        assert_eq!(over_cap.total, 2);
+        assert_eq!(over_cap.generation_total, Some(3));
+        assert!(over_cap.truncated);
+        assert_eq!(over_cap.paths, vec!["pkg_a/one.py"]);
+
+        // Deserializing legacy payloads without `generation_total` defaults to `None`.
+        let legacy: crate::model::UnwiredReport =
+            serde_json::from_str(r#"{"paths":["pkg_a/one.py"],"shown":1,"total":3}"#).unwrap();
+        assert_eq!(legacy.shown, 1);
+        assert_eq!(legacy.total, 3);
+        assert_eq!(legacy.generation_total, None);
+        assert!(!legacy.truncated);
     }
 }
 

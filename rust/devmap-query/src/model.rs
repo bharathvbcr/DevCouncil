@@ -1054,9 +1054,12 @@ pub struct UnwiredReport {
     /// Number of unwired candidates shown after scope filtering and capping.
     #[serde(default)]
     pub shown: usize,
-    /// Total unwired candidates in the generation before any path scope filter.
+    /// Total in-scope unwired candidates before capping.
     pub total: usize,
-    /// Whether `total` exceeds `shown`.
+    /// Total unwired candidates in the generation before any path scope filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_total: Option<usize>,
+    /// Whether in-scope `total` exceeds `shown` due to capping.
     #[serde(default)]
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
