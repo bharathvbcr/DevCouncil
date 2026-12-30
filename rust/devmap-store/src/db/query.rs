@@ -3476,14 +3476,15 @@ impl Store {
     /// generation's `status` was written as, so both cuts can be found without
     /// reading what lies between them.
     ///
-    /// Only for a document [`Self::analysis_meta_trusted`] vouches for, which is
-    /// what says that the part not looked at is still the JSON this store
-    /// wrote. Given that, the cuts are proven and not guessed: the head is
-    /// refused if anything in it opens a second object or an array, so
-    /// `"dead_symbols":` in it is a top-level key; and the tail must close
-    /// exactly one object at the document's last byte, which a `"status":`
-    /// inside a nested object could not. Anything else is `None`, and the
-    /// caller asks SQLite.
+    /// Only for a document [`Self::analysis_meta_trusted`] vouches for and that
+    /// has a summary row, which is what says that the part not looked at is JSON
+    /// in the order this store writes: the row comes with the document, or from
+    /// a refresh that read all of it. Given that, the cuts are proven and not
+    /// guessed: the head is refused if anything in it opens a second object or
+    /// an array, so `"dead_symbols":` in it is a top-level key; and the tail
+    /// must close exactly one object at the document's last byte, which a
+    /// `"status":` inside a nested object could not. Anything else is `None`,
+    /// and the caller asks SQLite.
     pub(super) fn analysis_excerpt_in(
         snapshot: &Connection,
         generation: u32,

@@ -852,7 +852,7 @@ impl Store {
         if let Some(generation) = Self::latest_generation_id_locked(&conn)? {
             #[cfg(test)]
             super::integrity::fire_stamp_interleave(super::integrity::StampStep::Checked);
-            self.vouch_for_fts(&conn, generation, seen, StoredSummary::Drop)?;
+            self.vouch_for_fts(&conn, generation, seen, StoredSummary::Refresh)?;
         }
         Ok(())
     }
