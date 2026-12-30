@@ -82,7 +82,7 @@ _PS_ENCODED_CONTEXT_RE = re.compile(
 )
 # The name also starts after a block's brace, an assignment or a backtick, and
 # may hold backticks: PowerShell drops one that escapes an ordinary character,
-# so i`ex runs iex. No `=` after it: `iex=1` is the name of another command.
+# so ie`x runs iex. No `=` after it: `iex=1` is the name of another command.
 _PS_INVOKE_EXPR_RE = re.compile(
     r"(?i)(?:^|[\s;&|(){}=`\"'])(?:"
     + "|".join("`?".join(map(re.escape, name)) for name in ("invoke-expression", "iex"))
