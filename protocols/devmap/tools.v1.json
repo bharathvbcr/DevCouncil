@@ -231,7 +231,7 @@
       "ipc_cmd": "merge_queue_plan",
       "cli": "devmap merge-queue-plan <targets...>",
       "profiles": ["all"],
-      "key_params": ["targets", "base_ref", "limit", "max_targets"]
+      "key_params": ["targets", "base_ref", "limit", "max_targets", "budget_ms", "include_merge_tree", "block_on_1hop", "external_conflicts"]
     },
     {
       "name": "devmap_workspace_clones",

@@ -31,6 +31,15 @@ const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(1);
 /// the write finishes; bounded, it answers with a structured error the caller
 /// can report instead of hanging.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest `budget_ms` a `merge_queue_plan` request over IPC or MCP may ask for.
+///
+/// Below [`QUERY_TIMEOUT`] on purpose. A planner that may run longer than the
+/// daemon waits never delivers its own truncated report: the caller gets
+/// `query_timeout` instead. The gap also covers waiting for a pooled reader and
+/// the step the planner is in when its budget ends. The CLI has no such timeout
+/// and keeps `devmap_query::MAX_MERGE_QUEUE_BUDGET_MS`.
+pub const MAX_DAEMON_MERGE_QUEUE_BUDGET_MS: u64 = 25_000;
+const _: () = assert!((MAX_DAEMON_MERGE_QUEUE_BUDGET_MS as u128) < QUERY_TIMEOUT.as_millis());
 /// Upper bound on how long an IPC-routed incremental `build` may occupy its
 /// connection task before the CLI falls back locally.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -1159,8 +1168,12 @@ pub enum IpcCommand {
         limit: usize,
         #[serde(default = "default_merge_queue_max_targets")]
         max_targets: usize,
+        #[serde(default = "default_merge_queue_budget_ms")]
+        budget_ms: u64,
         #[serde(default = "default_true")]
         include_merge_tree: bool,
+        #[serde(default)]
+        block_on_1hop: bool,
         #[serde(default)]
         external_conflicts: Vec<devmap_query::ExternalConflictPair>,
     },
@@ -1268,6 +1281,10 @@ fn default_semantic_conflicts_limit() -> usize {
 
 fn default_merge_queue_max_targets() -> usize {
     devmap_query::DEFAULT_MERGE_QUEUE_MAX_TARGETS
+}
+
+fn default_merge_queue_budget_ms() -> u64 {
+    devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS
 }
 
 fn default_preview_confidence() -> f32 {
@@ -2520,13 +2537,17 @@ trace or pass a symbol name, file path, or `file::symbol`"
             base_ref,
             limit,
             max_targets,
+            budget_ms,
             include_merge_tree: _,
+            block_on_1hop: _,
             external_conflicts,
         } => {
             devmap_query::contract::validate_merge_queue_plan_inputs(
                 targets,
                 *max_targets,
                 *limit,
+                *budget_ms,
+                MAX_DAEMON_MERGE_QUEUE_BUDGET_MS,
             )?;
             for target in targets {
                 if target.len() > MAX_QUERY_BYTES {
@@ -4379,7 +4400,9 @@ pub(crate) fn dispatch_with_stacked(
             base_ref,
             limit,
             max_targets,
+            budget_ms,
             include_merge_tree,
+            block_on_1hop,
             external_conflicts,
         } => {
             let root = conflict_query_root(store, stacked)?;
@@ -4387,7 +4410,9 @@ pub(crate) fn dispatch_with_stacked(
                 base_ref,
                 limit,
                 max_targets,
+                budget_ms,
                 include_merge_tree,
+                block_on_1hop,
                 external_conflicts,
                 ..Default::default()
             };
@@ -9472,27 +9497,42 @@ mod workspace_socket_tests {
             base_ref: None,
             limit: 16,
             max_targets: 32,
+            budget_ms: devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS,
             include_merge_tree: true,
+            block_on_1hop: false,
             external_conflicts: Vec::new(),
         }))
         .is_err());
 
-        for (max_targets, limit) in [(0, 16), (33, 16), (1, 0), (1, 129)] {
+        for (max_targets, limit, budget_ms) in [
+            (0, 16, devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS),
+            (33, 16, devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS),
+            (1, 0, devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS),
+            (1, 129, devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS),
+            (1, 16, 0),
+            (1, 16, MAX_DAEMON_MERGE_QUEUE_BUDGET_MS + 1),
+            (1, 16, QUERY_TIMEOUT.as_millis() as u64),
+            (1, 16, devmap_query::MAX_MERGE_QUEUE_BUDGET_MS),
+            (1, 16, devmap_query::MAX_MERGE_QUEUE_BUDGET_MS + 1),
+        ] {
             assert!(
                 validate_request(&mk_req(IpcCommand::MergeQueuePlan {
                     targets: vec!["HEAD".into()],
                     base_ref: None,
                     limit,
                     max_targets,
+                    budget_ms,
                     include_merge_tree: true,
+                    block_on_1hop: false,
                     external_conflicts: Vec::new(),
                 }))
                 .is_err(),
-                "expected IPC merge_queue_plan to reject max_targets={max_targets}, limit={limit}"
+                "expected IPC merge_queue_plan to reject max_targets={max_targets}, limit={limit}, budget_ms={budget_ms}"
             );
         }
 
-        // include_merge_tree defaults to true when omitted and accepts explicit false.
+        // Omitted wire fields default to include_merge_tree=true, block_on_1hop=false,
+        // budget_ms=DEFAULT_MERGE_QUEUE_BUDGET_MS; explicit overrides round-trip cleanly.
         let default_cmd: IpcCommand = serde_json::from_value(serde_json::json!({
             "cmd": "merge_queue_plan",
             "targets": ["HEAD"]
@@ -9500,26 +9540,58 @@ mod workspace_socket_tests {
         .expect("deserialize default MergeQueuePlan");
         match default_cmd {
             IpcCommand::MergeQueuePlan {
-                include_merge_tree, ..
-            } => assert!(
                 include_merge_tree,
-                "include_merge_tree must default to true"
-            ),
+                block_on_1hop,
+                budget_ms,
+                ..
+            } => {
+                assert!(
+                    include_merge_tree,
+                    "include_merge_tree must default to true"
+                );
+                assert!(!block_on_1hop, "block_on_1hop must default to false");
+                assert_eq!(
+                    budget_ms,
+                    devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS,
+                    "budget_ms must default to DEFAULT_MERGE_QUEUE_BUDGET_MS"
+                );
+            }
             other => panic!("unexpected command: {other:?}"),
         }
         let disabled_cmd: IpcCommand = serde_json::from_value(serde_json::json!({
             "cmd": "merge_queue_plan",
             "targets": ["HEAD"],
-            "include_merge_tree": false
+            "include_merge_tree": false,
+            "block_on_1hop": true,
+            "budget_ms": MAX_DAEMON_MERGE_QUEUE_BUDGET_MS
         }))
-        .expect("deserialize disabled MergeQueuePlan");
-        match disabled_cmd {
+        .expect("deserialize customized MergeQueuePlan");
+        assert!(validate_request(&mk_req(disabled_cmd)).is_ok());
+        let custom_cmd: IpcCommand = serde_json::from_value(serde_json::json!({
+            "cmd": "merge_queue_plan",
+            "targets": ["HEAD"],
+            "include_merge_tree": false,
+            "block_on_1hop": true,
+            "budget_ms": MAX_DAEMON_MERGE_QUEUE_BUDGET_MS
+        }))
+        .expect("deserialize customized MergeQueuePlan");
+        match custom_cmd {
             IpcCommand::MergeQueuePlan {
-                include_merge_tree, ..
-            } => assert!(
-                !include_merge_tree,
-                "include_merge_tree=false must be respected"
-            ),
+                include_merge_tree,
+                block_on_1hop,
+                budget_ms,
+                ..
+            } => {
+                assert!(
+                    !include_merge_tree,
+                    "include_merge_tree=false must be respected"
+                );
+                assert!(block_on_1hop, "block_on_1hop=true must be respected");
+                assert_eq!(
+                    budget_ms, MAX_DAEMON_MERGE_QUEUE_BUDGET_MS,
+                    "custom budget_ms must be respected"
+                );
+            }
             other => panic!("unexpected command: {other:?}"),
         }
     }
@@ -9846,7 +9918,9 @@ mod workspace_socket_tests {
                 base_ref: None,
                 limit: 16,
                 max_targets: 32,
+                budget_ms: devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS,
                 include_merge_tree: true,
+                block_on_1hop: false,
                 external_conflicts: vec![devmap_query::ExternalConflictPair {
                     target_a: "".into(),
                     target_b: "pr-b".into(),

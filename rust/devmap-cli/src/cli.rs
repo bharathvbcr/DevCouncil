@@ -1716,11 +1716,14 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             targets,
             limit,
             max_targets,
+            budget_ms,
             ..
         }) => devmap_query::contract::validate_merge_queue_plan_inputs(
             targets,
             *max_targets,
             *limit,
+            *budget_ms,
+            devmap_query::MAX_MERGE_QUEUE_BUDGET_MS,
         ),
     }
 }
@@ -2233,11 +2236,41 @@ mod tests {
             "merge-queue-plan must accept 32 targets"
         );
 
+        let max_budget_str = devmap_query::MAX_MERGE_QUEUE_BUDGET_MS.to_string();
+        let over_budget_str = (devmap_query::MAX_MERGE_QUEUE_BUDGET_MS + 1).to_string();
+
+        for good_args in [
+            vec!["devmap", "merge-queue-plan", "--block-on-1hop", "HEAD"],
+            vec!["devmap", "merge-queue-plan", "--budget-ms", "1", "HEAD"],
+            vec![
+                "devmap",
+                "merge-queue-plan",
+                "--budget-ms",
+                max_budget_str.as_str(),
+                "--block-on-1hop",
+                "HEAD",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(&good_args).unwrap();
+            assert!(
+                validate_limits(&parsed.command).is_ok(),
+                "expected validation success for {good_args:?}"
+            );
+        }
+
         for bad_args in [
             vec!["devmap", "merge-queue-plan", "--max-targets", "0", "HEAD"],
             vec!["devmap", "merge-queue-plan", "--max-targets", "33", "HEAD"],
             vec!["devmap", "merge-queue-plan", "--limit", "0", "HEAD"],
             vec!["devmap", "merge-queue-plan", "--limit", "129", "HEAD"],
+            vec!["devmap", "merge-queue-plan", "--budget-ms", "0", "HEAD"],
+            vec![
+                "devmap",
+                "merge-queue-plan",
+                "--budget-ms",
+                over_budget_str.as_str(),
+                "HEAD",
+            ],
             vec![
                 "devmap",
                 "semantic-conflicts",
@@ -2339,6 +2372,39 @@ mod tests {
             })
             .collect();
         Some(substituted)
+    }
+
+    #[test]
+    fn stdio_contract_names_every_merge_queue_plan_flag() {
+        use clap::CommandFactory;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../protocols/devmap/stdio.v4.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let contract: serde_json::Value =
+            serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+        let usage = find_key(&contract, "merge_queue_plan_result")
+            .and_then(|entry| entry["command"].as_str())
+            .expect("merge_queue_plan_result command");
+
+        let cli = Cli::command();
+        let missing: Vec<String> = cli
+            .find_subcommand("merge-queue-plan")
+            .expect("merge-queue-plan subcommand")
+            .get_arguments()
+            .filter_map(|arg| arg.get_long())
+            .map(|long| format!("--{long}"))
+            .filter(|flag| !usage.split(['[', ']', ' ']).any(|word| word == flag))
+            .collect();
+        assert!(missing.is_empty(), "{missing:?} missing from {usage:?}");
+    }
+
+    fn find_key<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        let object = value.as_object()?;
+        object
+            .get(key)
+            .or_else(|| object.values().find_map(|child| find_key(child, key)))
     }
 
     #[test]

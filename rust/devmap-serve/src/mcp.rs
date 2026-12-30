@@ -1445,6 +1445,8 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// gets a structured error it can report and retry instead of a hang it can
 /// only kill.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const _: () =
+    assert!((crate::protocol::MAX_DAEMON_MERGE_QUEUE_BUDGET_MS as u128) < CALL_TIMEOUT.as_millis());
 
 /// A response's write and flush must reach the peer within this bound once it
 /// holds the writer. A stopped reader must not retain every admission permit
@@ -3285,8 +3287,14 @@ index lacks is refused, and an unbuilt index answers `index_state: unbuilt` with
                         "maximum": devmap_query::MAX_MERGE_QUEUE_TARGETS,
                         "default": devmap_query::DEFAULT_MERGE_QUEUE_MAX_TARGETS,
                         "description": "Maximum number of targets analyzed in one planning call (capped at 32)."},
+                    "budget_ms": {"type": "integer", "minimum": 1,
+                        "maximum": crate::protocol::MAX_DAEMON_MERGE_QUEUE_BUDGET_MS,
+                        "default": devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS,
+                        "description": "Wall-clock planning budget in milliseconds (1 to 25000, default 15000). A larger value is refused, because this server stops a call after 30 seconds; `devmap merge-queue-plan --budget-ms` accepts up to 300000."},
                     "include_merge_tree": {"type": "boolean", "default": true,
                         "description": "When true (default), run a quarantined git merge-tree pass over commit-resolvable target pairs and merge textual conflicts into the conflict matrix."},
+                    "block_on_1hop": {"type": "boolean", "default": false,
+                        "description": "When true, treat 1-hop caller/callee adjacency links as hard batch-splitting conflicts in conflict_matrix instead of soft ordering advisories."},
                     "external_conflicts": {
                         "type": "array",
                         "items": {
@@ -11706,6 +11714,28 @@ pub fn entry() -> i32 {
         }
     }
 
+    #[test]
+    fn merge_queue_plan_manifest_entry_names_every_input() {
+        let entry = super::tool_manifest()
+            .tools
+            .iter()
+            .find(|entry| entry.name == "devmap_merge_queue_plan")
+            .expect("merge_queue_plan manifest entry");
+        let (_, schema) = super::describe("merge_queue_plan");
+        let mut inputs: Vec<&str> = schema["properties"]
+            .as_object()
+            .expect("inputSchema.properties")
+            .keys()
+            .map(String::as_str)
+            // Every tool takes it, so the manifest names it for none.
+            .filter(|name| *name != "repo_path")
+            .collect();
+        inputs.sort_unstable();
+        let mut named: Vec<&str> = entry.key_params.iter().map(String::as_str).collect();
+        named.sort_unstable();
+        assert_eq!(named, inputs);
+    }
+
     #[tokio::test]
     async fn core_profile_returns_in_band_cli_fallback_for_manifest_tools_and_32602_for_unknown() {
         let scratch_dir = scratch("core-manifest-fallback");
@@ -12854,6 +12884,49 @@ def handle_request(token):
             json!({"targets": ["HEAD"], "limit": 129})
         )
         .is_err());
+        assert!(validate_tool_call(
+            "devmap_merge_queue_plan",
+            json!({"targets": ["HEAD"], "budget_ms": 0})
+        )
+        .is_err());
+        assert!(validate_tool_call(
+            "devmap_merge_queue_plan",
+            json!({"targets": ["HEAD"], "budget_ms": devmap_query::MAX_MERGE_QUEUE_BUDGET_MS + 1})
+        )
+        .is_err());
+        for too_long in [
+            crate::protocol::MAX_DAEMON_MERGE_QUEUE_BUDGET_MS + 1,
+            super::CALL_TIMEOUT.as_millis() as u64,
+            devmap_query::MAX_MERGE_QUEUE_BUDGET_MS,
+        ] {
+            assert!(
+                validate_tool_call(
+                    "devmap_merge_queue_plan",
+                    json!({"targets": ["HEAD"], "budget_ms": too_long})
+                )
+                .is_err(),
+                "a {too_long} ms budget must be refused, not cut off by the call timeout"
+            );
+        }
+        // What the schema offers is what the server takes.
+        let (_, schema) = super::describe("merge_queue_plan");
+        assert_eq!(
+            schema["properties"]["budget_ms"]["maximum"],
+            json!(crate::protocol::MAX_DAEMON_MERGE_QUEUE_BUDGET_MS)
+        );
+        assert!(validate_tool_call(
+            "devmap_merge_queue_plan",
+            json!({"targets": ["HEAD"], "budget_ms": 1, "block_on_1hop": true})
+        )
+        .is_ok());
+        assert!(validate_tool_call(
+            "devmap_merge_queue_plan",
+            json!({
+                "targets": ["HEAD"],
+                "budget_ms": crate::protocol::MAX_DAEMON_MERGE_QUEUE_BUDGET_MS
+            })
+        )
+        .is_ok());
 
         assert!(validate_tool_call(
             "devmap_semantic_conflicts",
@@ -13438,12 +13511,35 @@ fn describe(cmd: &str) -> (&'static str, Value) {
             }
         ));
 
-        // 2. devmap_merge_queue_plan accepts include_merge_tree and external_conflicts.
+        // 2. devmap_merge_queue_plan defaults omitted block_on_1hop and budget_ms,
+        // and accepts include_merge_tree, block_on_1hop, budget_ms, and external_conflicts.
+        let mq_default_cmd = round_trip(
+            "devmap_merge_queue_plan",
+            json!({
+                "targets": ["pr-1", "pr-2"]
+            }),
+        );
+        match mq_default_cmd {
+            crate::protocol::IpcCommand::MergeQueuePlan {
+                include_merge_tree,
+                block_on_1hop,
+                budget_ms,
+                ..
+            } => {
+                assert!(include_merge_tree);
+                assert!(!block_on_1hop);
+                assert_eq!(budget_ms, devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
         let mq_cmd = round_trip(
             "devmap_merge_queue_plan",
             json!({
                 "targets": ["pr-1", "pr-2"],
                 "include_merge_tree": false,
+                "block_on_1hop": true,
+                "budget_ms": 20_000,
                 "external_conflicts": [
                     {
                         "target_a": "pr-1",
@@ -13462,11 +13558,15 @@ fn describe(cmd: &str) -> (&'static str, Value) {
             crate::protocol::IpcCommand::MergeQueuePlan {
                 targets,
                 include_merge_tree,
+                block_on_1hop,
+                budget_ms,
                 external_conflicts,
                 ..
             } => {
                 assert_eq!(targets, vec!["pr-1".to_string(), "pr-2".to_string()]);
                 assert!(!include_merge_tree);
+                assert!(block_on_1hop);
+                assert_eq!(budget_ms, 20_000);
                 assert_eq!(external_conflicts.len(), 2);
                 assert_eq!(external_conflicts[0].target_a, "pr-1");
                 assert_eq!(external_conflicts[0].target_b, "pr-2");
