@@ -1692,3 +1692,46 @@ fn fts_watermark_refresh_deletes_meta_on_corrupted_or_malformed_analysis_json() 
         }
     }
 }
+
+/// The epoch a refresh copies into the summary row is as bounded as the one a
+/// reader takes from the document: the row is what `latest_generation_built_by`
+/// puts into a cache key.
+#[test]
+fn fts_watermark_refresh_keeps_an_oversized_epoch_out_of_the_summary() {
+    // Two bytes each, so a bound in bytes would refuse the first.
+    for (length, kept) in [(24, 1), (25, 0), (100_000, 0)] {
+        let dir = TestTempDir::new("fts_wm_epoch_bound");
+        let (repo, db_path, _) = build_sample_store(dir.path());
+        Connection::open(&db_path)
+            .expect("raw open")
+            .execute(
+                "UPDATE generations
+                    SET analysis_json = json_set(analysis_json, '$.resolver_epoch', ?1)",
+                ["\u{e9}".repeat(length)],
+            )
+            .expect("rewrite the epoch");
+        let built_by = || {
+            Store::open_read_only(&db_path)
+                .expect("open ro")
+                .latest_generation_built_by()
+                .expect("built by")
+        };
+        let before = built_by();
+        Store::open(&db_path)
+            .expect("open writable")
+            .status(&repo.to_string_lossy())
+            .expect("status refresh");
+        assert_eq!(built_by().len(), before.len(), "{length} characters");
+        assert_eq!(built_by(), before, "{length} characters");
+        assert_eq!(summary_rows(&db_path), kept, "{length} characters");
+    }
+}
+
+fn summary_rows(db_path: &Path) -> i64 {
+    Connection::open(db_path)
+        .expect("raw open")
+        .query_row("SELECT COUNT(*) FROM generation_analysis_meta", [], |row| {
+            row.get(0)
+        })
+        .expect("count")
+}

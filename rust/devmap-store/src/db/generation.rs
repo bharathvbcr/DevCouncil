@@ -294,6 +294,10 @@ type StampRow = (
 /// The `(language, grammar, extractor)` a payload was stored under.
 type PayloadIdentity = (String, Option<String>, Option<String>);
 
+/// Characters of a stored resolver epoch a reader takes, so that a hostile stamp
+/// costs no more to read or to keep than a real one.
+const RESOLVER_EPOCH_PREFIX_CHARS: u32 = 24;
+
 /// An epoch as an unsigned integer, only when it is plain digits (no sign, no
 /// padding) and short enough to be one; anything else is not orderable.
 fn unsigned_epoch(text: &str) -> Option<u64> {
@@ -1256,7 +1260,8 @@ impl Store {
 
     /// Repopulate `generation_analysis_meta` for `generation_id` from
     /// `generations.analysis_json`, or delete the row when `analysis_json` is
-    /// missing or malformed so readers fall back and report the error.
+    /// missing or malformed so readers fall back and report the error. An epoch
+    /// longer than a reader takes from the document is not copied either.
     pub(super) fn refresh_generation_analysis_meta_locked(
         conn: &rusqlite::Connection,
         generation_id: u32,
@@ -1275,7 +1280,9 @@ impl Store {
             let parsed = parse_analysis_status_fields(&raw);
             if let (Some(status), Some(resolver_epoch), Some(resolution_rate)) = (
                 parsed.analysis_status,
-                parsed.resolver_epoch,
+                parsed.resolver_epoch.filter(|epoch| {
+                    epoch.chars().count() <= RESOLVER_EPOCH_PREFIX_CHARS as usize
+                }),
                 parsed.resolution_rate,
             ) {
                 if let Ok(status_json) = serde_json::to_string(&status) {
@@ -1339,9 +1346,9 @@ impl Store {
             None => conn
                 .query_row(
                     "SELECT CASE WHEN json_valid(analysis_json) THEN
-                            substr(json_extract(analysis_json, '$.resolver_epoch'), 1, 24) END
+                            substr(json_extract(analysis_json, '$.resolver_epoch'), 1, ?1) END
                        FROM generations WHERE id = (SELECT max(id) FROM generations)",
-                    [],
+                    [RESOLVER_EPOCH_PREFIX_CHARS],
                     |row| row.get(0),
                 )
                 .optional()?
@@ -1379,11 +1386,11 @@ impl Store {
                         CASE WHEN json_valid(analysis_json) THEN
                              json_type(analysis_json, '$.resolver_epoch') END,
                         CASE WHEN json_valid(analysis_json) THEN
-                             substr(json_extract(analysis_json, '$.resolver_epoch'), 1, 24) END,
+                             substr(json_extract(analysis_json, '$.resolver_epoch'), 1, ?1) END,
                         CASE WHEN json_valid(analysis_json) THEN
                              length(json_extract(analysis_json, '$.resolver_epoch')) END
                    FROM generations WHERE id = (SELECT max(id) FROM generations)",
-                [],
+                [RESOLVER_EPOCH_PREFIX_CHARS],
                 |row| {
                     Ok((
                         row.get(0)?,
