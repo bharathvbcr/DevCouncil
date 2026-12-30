@@ -306,7 +306,7 @@ func TestAmpersandRedirectParsesFileTargetsAndDescriptorDups(t *testing.T) {
 }
 
 // TestParenAndArithmeticScannersHonourEscapesCommentsAndNestedQuotes pins that
-// scanParenSpan and scanArithmetic do not close early on escaped quotes,
+// matchParens does not close early on escaped quotes,
 // unquoted # comments, or nested double-quoted substitutions.
 func TestParenAndArithmeticScannersHonourEscapesCommentsAndNestedQuotes(t *testing.T) {
 	gate := CommandGate{GlobalAllowedCommands: []string{"echo *", "echo"}, HardRules: true}
@@ -379,7 +379,7 @@ func TestEscapedParenAndQuotesInsideSubstitutionReportRedirects(t *testing.T) {
 		{`echo "$(echo "a\")"; git diff > ~/.ssh/authorized_keys)"`, []string{"/home/agent/.ssh/authorized_keys"}},
 		// ANSI-C $'\'' inside $(...) must not leave quotes unbalanced.
 		{`echo "$(echo $'\''; git diff > out.patch)"`, []string{"out.patch"}},
-		// Escaped \) and \" inside $(( ... )) must not end scanArithmetic early.
+		// Escaped \) and \" inside $(( ... )) must not end the arithmetic early.
 		{`echo "$(( $(echo \); git diff > out.patch) + 0 ))"`, []string{"out.patch"}},
 		{`echo "$(( $(echo "a\")"; git diff > out.patch) + 0 ))"`, []string{"out.patch"}},
 		// Process substitution with escaped \) inside <(...).

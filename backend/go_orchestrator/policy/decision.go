@@ -440,7 +440,16 @@ type Decision struct {
 	// ordinary planned write — in this run and in every run afterwards. The
 	// widening is recorded on the decision so that never happens.
 	Widened string `json:"widened,omitempty"`
+
+	// secondReading is AddedBySecondReading's.
+	secondReading bool
 }
+
+// AddedBySecondReading reports whether d is a refusal that only another reading of the
+// line gives, one with its comments read as a shell reads them or a shell parser's. It
+// says nothing of the line as the rules read it first, so it must not take the place of
+// what is said of that.
+func (d Decision) AddedBySecondReading() bool { return d.secondReading }
 
 // Blocked reports whether the decision stops the operation.
 func (d Decision) Blocked() bool { return d.Action == Deny }

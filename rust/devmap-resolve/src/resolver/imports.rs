@@ -23,9 +23,9 @@ pub enum GoImport {
 
 /// Resolve `spec`, imported by the file `importer`, the way the go command
 /// does: `replace` directives, then the longest module path that prefixes it,
-/// then `vendor/`. An import none of them maps, written in a file that a
-/// declared module covers, is outside the repository, whatever its path
-/// happens to end with.
+/// then, for the standard library's own source, its packages, then `vendor/`.
+/// An import none of them maps, written in a file that a declared module
+/// covers, is outside the repository, whatever its path happens to end with.
 ///
 /// `holds_go` says whether a repo-relative directory has importable Go files.
 /// The full build and the stacked lane both answer through this function, so
@@ -56,17 +56,27 @@ pub fn go_import(
         }
     }
     if let Some((module, rel)) = best {
-        let module_is_root = module.dir.is_empty() || module.dir == ".";
-        let dir = if rel.is_empty() {
-            module.dir.clone()
-        } else if module_is_root {
-            rel.to_string()
-        } else {
-            format!("{}/{rel}", module.dir)
-        };
+        let dir = go_dir_in_module(module, rel);
         if holds_go(&dir) {
             return GoImport::Package(dir);
         }
+    }
+
+    let covers = |module: &GoModule| {
+        module.dir != INFERRED_GO_MODULE_DIR
+            && (module.dir.is_empty() || go_path_under(importer, &module.dir).is_some())
+    };
+    // The standard library's own source: its module is called `std`, and yet
+    // its packages, and those of `cmd` below it, are imported as `net/http`.
+    let std = modules
+        .iter()
+        .filter(|module| module.prefix == "std" && covers(module))
+        .max_by_key(|module| module.dir.len());
+    if let Some(dir) = std
+        .map(|std| go_dir_in_module(std, spec))
+        .filter(|dir| holds_go(dir))
+    {
+        return GoImport::Package(dir);
     }
 
     let vendored = format!("vendor/{spec}");
@@ -74,14 +84,22 @@ pub fn go_import(
         return GoImport::Package(vendored);
     }
 
-    let covered = modules.iter().any(|module| {
-        module.dir != INFERRED_GO_MODULE_DIR
-            && (module.dir.is_empty() || go_path_under(importer, &module.dir).is_some())
-    });
-    if covered {
+    if modules.iter().any(covers) {
         GoImport::Outside
     } else {
         GoImport::Undeclared
+    }
+}
+
+/// The directory of the package at `rel` in `module`.
+fn go_dir_in_module(module: &GoModule, rel: &str) -> String {
+    let module_is_root = module.dir.is_empty() || module.dir == ".";
+    if rel.is_empty() {
+        module.dir.clone()
+    } else if module_is_root {
+        rel.to_string()
+    } else {
+        format!("{}/{rel}", module.dir)
     }
 }
 

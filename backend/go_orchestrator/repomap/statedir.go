@@ -30,10 +30,15 @@ const (
 	// CodeGraphRelPath is the symbol-level graph, relative to the state dir.
 	CodeGraphRelPath = "graph/code_graph.json"
 	// RepoMapRelPath is the authoritative subsystem manifest, relative to the state dir.
-	RepoMapRelPath = "graph/repo_map.json"
+	// It is not beside the graph: paths.rs (REPO_MAP_RELPATH) puts it at the top
+	// of the state dir, as every producer before it did.
+	RepoMapRelPath = "repo_map.json"
 	// StoreRelPath is the canonical relative path of the DevMap SQLite store
 	// within the resolved DevMap state directory.
 	StoreRelPath = "codeintel/devmap.sqlite"
+	// artifactStampSuffix is what artifacts.rs (`artifact_stamp_path`) appends to
+	// a store's path to name its stamp.
+	artifactStampSuffix = ".artifacts.json"
 )
 
 // ResolveStateDir is the precedence itself, with the environment value and the
@@ -83,4 +88,9 @@ func RepoMapPath(root string) string {
 // through StateDir(root) ($DEVMAP_HOME > .devmap > .devcouncil).
 func StorePath(root string) string {
 	return filepath.Join(StateDir(root), filepath.FromSlash(StoreRelPath))
+}
+
+// ArtifactStampPath is where DevMap records which files root's store last wrote.
+func ArtifactStampPath(root string) string {
+	return StorePath(root) + artifactStampSuffix
 }

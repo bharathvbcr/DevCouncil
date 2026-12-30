@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use devmap_store::seed::{rebind_staged, settle_staged, stage_seed_healing_wal};
+use devmap_store::seed::{rebind_staged, settle_staged, stage_seed_healing_wal, CopiedFrom};
 use devmap_store::Store;
 use rusqlite::Connection;
 
@@ -113,7 +113,7 @@ fn main() -> Result<()> {
     let t = Instant::now();
     match mode {
         "full" => rebind_full(&staged, root_str)?,
-        _ => rebind_staged(&staged, &root)?,
+        _ => rebind_staged(&staged, &root, CopiedFrom::Elsewhere)?,
     }
     let rebind_ms = t.elapsed().as_secs_f64() * 1000.0;
 

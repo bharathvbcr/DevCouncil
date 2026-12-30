@@ -6,15 +6,21 @@ import (
 	"testing"
 )
 
+// This and the next test keep what the overlay already did for a pair that was
+// found; that LoadForRoot finds the pair is tested in manifest_test.go.
 func TestLoadUnifiesRepoMapHierarchyAndRetainsUncappedAdjacency(t *testing.T) {
-	dir := t.TempDir()
-	graphPath := filepath.Join(dir, "code_graph.json")
-	repoMapPath := filepath.Join(dir, "repo_map.json")
+	state := t.TempDir()
+	graphPath := filepath.Join(state, filepath.FromSlash(CodeGraphRelPath))
+	repoMapPath := filepath.Join(state, filepath.FromSlash(RepoMapRelPath))
+	if err := os.Mkdir(filepath.Dir(graphPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	// code_graph.json has nested directories and an edge between two subsystems
 	// that repo_map.json intentionally omitted from its capped neighbors list.
 	graphJSON := `{
 		"schema_version": 2,
+		"indexed_hash": "h7", "content_fingerprint": "c3:f7",
 		"meta": {"devmap_rust": {"generation_id": 7, "analysis_status": "ok"}},
 		"nodes": [
 			{"id": "f1", "kind": "file", "path": "backend/verify/sub/a.go", "area": "backend/verify/sub"},
@@ -29,6 +35,8 @@ func TestLoadUnifiesRepoMapHierarchyAndRetainsUncappedAdjacency(t *testing.T) {
 	// repo_map.json declares authoritative top-level subsystems with explicit layers
 	// and a capped/empty neighbors list.
 	repoMapJSON := `{
+		"map_engine": "devmap-rust", "generated_head": "unavailable",
+		"indexed_hash": "h7", "content_fingerprint": "c3:f7", "freshness": {"generation_id": 7},
 		"subsystems": [
 			{"area": "backend/verify", "layer": "verification", "neighbors": []},
 			{"area": "backend/policy", "layer": "policy", "neighbors": []}
@@ -46,9 +54,9 @@ func TestLoadUnifiesRepoMapHierarchyAndRetainsUncappedAdjacency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	m, err := Load(graphPath)
+	m, err := LoadWithManifest(graphPath, repoMapPath)
 	if err != nil {
-		t.Fatalf("Load failed: %v", err)
+		t.Fatalf("LoadWithManifest failed: %v", err)
 	}
 
 	// Authoritative subsystem hierarchy from repo_map.json resolves nested files
@@ -90,12 +98,16 @@ func TestLoadUnifiesRepoMapHierarchyAndRetainsUncappedAdjacency(t *testing.T) {
 }
 
 func TestLoadAcceptsOptionalAuxiliaryAreasSeparatelyFromSubsystems(t *testing.T) {
-	dir := t.TempDir()
-	graphPath := filepath.Join(dir, "code_graph.json")
-	repoMapPath := filepath.Join(dir, "repo_map.json")
+	state := t.TempDir()
+	graphPath := filepath.Join(state, filepath.FromSlash(CodeGraphRelPath))
+	repoMapPath := filepath.Join(state, filepath.FromSlash(RepoMapRelPath))
+	if err := os.Mkdir(filepath.Dir(graphPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	graphJSON := `{
 		"schema_version": 2,
+		"indexed_hash": "h8", "content_fingerprint": "c3:f8",
 		"meta": {"devmap_rust": {"generation_id": 8, "analysis_status": "ok"}},
 		"nodes": [
 			{"id": "f1", "kind": "file", "path": "backend/contracts/schema.go", "area": "backend/contracts"},
@@ -106,6 +118,8 @@ func TestLoadAcceptsOptionalAuxiliaryAreasSeparatelyFromSubsystems(t *testing.T)
 		]
 	}`
 	repoMapJSON := `{
+		"map_engine": "devmap-rust", "generated_head": "unavailable",
+		"indexed_hash": "h8", "content_fingerprint": "c3:f8", "freshness": {"generation_id": 8},
 		"subsystems": [
 			{"area": "backend/contracts", "layer": "contracts", "neighbors": []}
 		],
@@ -125,9 +139,9 @@ func TestLoadAcceptsOptionalAuxiliaryAreasSeparatelyFromSubsystems(t *testing.T)
 		t.Fatal(err)
 	}
 
-	m, err := Load(graphPath)
+	m, err := LoadWithManifest(graphPath, repoMapPath)
 	if err != nil {
-		t.Fatalf("Load failed: %v", err)
+		t.Fatalf("LoadWithManifest failed: %v", err)
 	}
 
 	if m.IsAuxiliaryArea("backend/contracts") {

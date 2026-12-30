@@ -2837,6 +2837,15 @@ pub fn resolve_manifest_output(repo_root: Option<&str>, output: &Path) -> PathBu
 /// `force` is set. Identity is `map_engine == "devmap-rust"` — missing that
 /// key is the live Python schema.
 pub fn write_manifest_atomically(path: &Path, json: &str, force: bool) -> anyhow::Result<bool> {
+    publish_manifest(path, json, force).map(|published| published.changed)
+}
+
+/// [`write_manifest_atomically`] for a caller that records what it wrote.
+pub(crate) fn publish_manifest(
+    path: &Path,
+    json: &str,
+    force: bool,
+) -> anyhow::Result<crate::artifacts::Published> {
     write_consumer_artifact(path, json.as_bytes(), force, "/map_engine", "repo map")
 }
 

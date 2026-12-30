@@ -2452,6 +2452,27 @@ pub fn read_prior_reuse_digests(repo: &Path) -> BTreeMap<String, String> {
     read_binding_blob_digests(&reuse_dir(repo))
 }
 
+/// Record what the whole tree was charged, reused files included, so that the
+/// next build can tell when its own files on top of that pass a budget.
+fn write_budget_receipt(
+    dir: &Path,
+    limits: &ResolutionLimits,
+    usage: ResolutionBudgetUsage,
+) -> Result<(), String> {
+    let receipt = ReuseBudgetReceipt {
+        candidate_visits: limits.candidate_visits,
+        retained_candidate_bytes: limits.retained_candidate_bytes,
+        ambiguity_evidence_bytes: limits.ambiguity_evidence_bytes,
+        degraded_candidates: limits.degraded_candidates,
+        refuse: matches!(limits.on_exceed, LimitPolicy::Refuse),
+        usage,
+    };
+    let bytes = serde_json::to_vec(&receipt)
+        .map_err(|error| format!("could not encode the budget receipt: {error}"))?;
+    write_atomic(&dir.join("budget.json"), &bytes)
+        .map_err(|error| format!("could not write the budget receipt: {error}"))
+}
+
 /// Finalize the reuse cache after `save_generation` when per-file `.json.zst`
 /// blobs were already written chunk-by-chunk during Stage 2 by
 /// [`DiskResolutionChunkSink`].
@@ -2464,7 +2485,6 @@ pub fn persist_resolution_reuse_prewritten(
     prior_digests: &BTreeMap<String, String>,
     written_digests: &BTreeMap<String, String>,
     reuse_blob_error: Option<&str>,
-    full_resolve: bool,
     limits: &ResolutionLimits,
     usage: ResolutionBudgetUsage,
 ) -> Result<(), String> {
@@ -2479,20 +2499,7 @@ pub fn persist_resolution_reuse_prewritten(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("could not unbind the reuse cache: {error}")),
     }
-    if full_resolve {
-        let receipt = ReuseBudgetReceipt {
-            candidate_visits: limits.candidate_visits,
-            retained_candidate_bytes: limits.retained_candidate_bytes,
-            ambiguity_evidence_bytes: limits.ambiguity_evidence_bytes,
-            degraded_candidates: limits.degraded_candidates,
-            refuse: matches!(limits.on_exceed, LimitPolicy::Refuse),
-            usage,
-        };
-        let bytes = serde_json::to_vec(&receipt)
-            .map_err(|error| format!("could not encode the budget receipt: {error}"))?;
-        write_atomic(&dir.join("budget.json"), &bytes)
-            .map_err(|error| format!("could not write the budget receipt: {error}"))?;
-    }
+    write_budget_receipt(&dir, limits, usage)?;
     prune_reuse_blobs(&dir, extractions)
         .map_err(|error| format!("could not prune stale reuse blobs: {error}"))?;
     let mut blob_sha256: BTreeMap<String, String> = BTreeMap::new();
@@ -2519,7 +2526,6 @@ pub fn persist_resolution_reuse(
     generation_id: u32,
     extractions: &[Extraction],
     produced: &BTreeMap<String, ReusedFileResolution>,
-    full_resolve: bool,
     limits: &ResolutionLimits,
     usage: ResolutionBudgetUsage,
 ) -> Result<(), String> {
@@ -2557,20 +2563,7 @@ pub fn persist_resolution_reuse(
     if !failures.is_empty() {
         return Err(failures.join("; "));
     }
-    if full_resolve {
-        let receipt = ReuseBudgetReceipt {
-            candidate_visits: limits.candidate_visits,
-            retained_candidate_bytes: limits.retained_candidate_bytes,
-            ambiguity_evidence_bytes: limits.ambiguity_evidence_bytes,
-            degraded_candidates: limits.degraded_candidates,
-            refuse: matches!(limits.on_exceed, LimitPolicy::Refuse),
-            usage,
-        };
-        let bytes = serde_json::to_vec(&receipt)
-            .map_err(|error| format!("could not encode the budget receipt: {error}"))?;
-        write_atomic(&dir.join("budget.json"), &bytes)
-            .map_err(|error| format!("could not write the budget receipt: {error}"))?;
-    }
+    write_budget_receipt(&dir, limits, usage)?;
     prune_reuse_blobs(&dir, extractions)
         .map_err(|error| format!("could not prune stale reuse blobs: {error}"))?;
     // Assemble the authenticated blob_sha256 manifest for the surviving files:
@@ -3102,7 +3095,6 @@ mod tests {
             gen_id,
             &exts,
             &outcome.produced,
-            true,
             &limits,
             outcome.budget,
         )
@@ -3187,7 +3179,6 @@ mod tests {
             gen_id,
             &exts,
             &outcome.produced,
-            true,
             &limits,
             outcome.budget,
         )

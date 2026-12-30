@@ -9,15 +9,17 @@ import (
 )
 
 // lineReadings returns the lines a gate judges in place of command: every
-// reading of its variables (expandBindings), and each of those again as zsh
-// reads a word that begins with `=`, which there is the program it names. The
-// most important refusal among them is the answer and the files they write are
-// their union, so a reading can add a refusal and never take one away.
+// reading of its variables (expandBindings), those of the line as a shell reads
+// its comments (commentReadings), and each of them again as zsh reads a word
+// that begins with `=`, which there is the program it names. The most important
+// refusal among them is the answer and the files they write are their union, so
+// a reading can add a refusal and never take one away.
 //
 // Both shells are read because the line does not say which one runs it. The
-// readings that name the program come first: of two refusals of one weight the
-// one that says what is run is reported. With truncated set, some readings of
-// the variables are missing and the line as written is among those returned.
+// line's own readings come first, those that name the program in front: of two
+// refusals of one weight the first is reported, so a comment changes the reported
+// one only for a weightier one. With truncated set, some readings of
+// the line are missing and the line as written is among those returned.
 //
 // The readings in asPrograms (unpeeled) are judged as well, after the others.
 func lineReadings(command string, limit *LineTime) (readings, asPrograms []string, truncated bool) {
@@ -25,14 +27,30 @@ func lineReadings(command string, limit *LineTime) (readings, asPrograms []strin
 	if truncated {
 		readings = append([]string{command}, readings...)
 	}
-	asPrograms = unpeeled(readings, limit)
+	readings = withNamedFirst(readings)
+	others, complete := commentReadings(command)
+	for _, other := range others {
+		bound, dropped := expandBindings(other)
+		truncated = truncated || dropped
+		for _, reading := range withNamedFirst(bound) {
+			if !slices.Contains(readings, reading) {
+				readings = append(readings, reading)
+			}
+		}
+	}
+	return readings, unpeeled(readings, limit), truncated || !complete
+}
+
+// withNamedFirst is readings behind those of them that name a program with `=`,
+// written without it (withProgramsNamed).
+func withNamedFirst(readings []string) []string {
 	var named []string
 	for _, reading := range readings {
 		if other := withProgramsNamed(reading); !slices.Contains(readings, other) && !slices.Contains(named, other) {
 			named = append(named, other)
 		}
 	}
-	return append(named, readings...), asPrograms, truncated
+	return append(named, readings...)
 }
 
 // unpeeledMark is put at the end of a word that a reading takes as the program itself and not

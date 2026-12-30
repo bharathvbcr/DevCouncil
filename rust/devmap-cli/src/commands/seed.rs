@@ -21,8 +21,9 @@ use devmap_query::{
     seed_derived_artifacts_and_reuse_caches, GcBasesPolicy, GcBasesReport, StackedStore,
     SyncTarget, DEFAULT_BASES_MAX_BYTES,
 };
-use devmap_store::seed::{self, SeedMethod};
-use devmap_store::Store;
+use devmap_store::index_origin::OriginKind;
+use devmap_store::seed::{self, CopiedFrom, SeedMethod};
+use devmap_store::{PendingWatermark, Store};
 
 use crate::cli::{default_root_hint, root_parser, Cli};
 use crate::output::emit_json;
@@ -223,6 +224,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("cannot create {}", parent.display()))?;
     }
+    let own_store = seed::is_own_store(&target_db, &root);
 
     let _writer = Store::lock_writer_at(&target_db, Store::WRITER_LOCK_WAIT)?;
     // Another seed may have placed the store while this one waited.
@@ -256,7 +258,15 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         let m = seed::stage_seed_healing_wal(&source_store, &staged)
             .with_context(|| format!("cannot seed from {}", source_store.display()))?;
         seed_resolver_snapshot(&source_store, &staged);
-        seed::rebind_staged(&staged, &root)?;
+        let from = if main_checkout_of(&root).as_ref() == Some(&source) {
+            CopiedFrom::MainCheckout {
+                root: &source,
+                store: &source_store,
+            }
+        } else {
+            CopiedFrom::Elsewhere
+        };
+        seed::rebind_staged(&staged, &root, from)?;
         let staged_store = Store::open(&staged)
             .with_context(|| "the seeded store cannot be opened by this devmap".to_string())?;
         if let Some(damage) = staged_store.search_index_unreadable()? {
@@ -280,14 +290,16 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             drop(staged_store);
         } else {
             drop(staged_store);
-            seed_resolution_reuse_dirs(&source, &root);
+            if own_store {
+                seed_resolution_reuse_dirs(&source, &root);
+            }
             crate::commands::build::build_staged_seed_store(&staged, &root)?;
             // The staged build took its own writer lock; it is private to this
             // pid and released, so it is removed rather than left beside the store.
             seed::remove_staged_writer_lock(&staged)?;
         }
         seed::settle_staged(&staged)?;
-        place_staged(&staged, &target_db)?;
+        place_staged(&staged, &target_db, Over::Nothing)?;
         Ok((m, tree_matches_donor))
     })();
     let (method, tree_matches_donor) = match staged_outcome {
@@ -311,7 +323,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     // build's generation (the binding names a generation row, which the placed
     // store keeps, not the staged path), and donor artifacts would describe the
     // wrong tree.
-    if tree_matches_donor {
+    if tree_matches_donor && own_store {
         if let Err(error) = seed_derived_artifacts_and_reuse_caches(&source, &root) {
             eprintln!(
                 "devmap seed: store placed at {}, but derived artifacts were not seeded (the next manifest is written in full): {error:#}",
@@ -454,7 +466,7 @@ impl<'a> StagedSeed<'a> {
             drop(staged_store);
         }
         seed::settle_staged(&self.staged_db)?;
-        place_staged(&self.staged_db, &self.final_db)?;
+        place_staged(&self.staged_db, &self.final_db, Over::Nothing)?;
         self.committed = true;
         self.plan.seed_artifacts(progress);
         Store::open(&self.final_db)
@@ -468,6 +480,122 @@ impl Drop for StagedSeed<'_> {
             seed::discard_staged(&self.staged_db);
         }
     }
+}
+
+/// Whether the index at `db` was made from the files of the checkout it is in. A
+/// store that cannot be read does not say so; one that is not there has no other.
+pub(crate) fn is_built_here(db: &Path) -> bool {
+    std::fs::symlink_metadata(db).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        || Store::open_read_only(db)
+            .and_then(|store| store.index_origin())
+            .is_ok_and(|origin| origin.kind == OriginKind::Built)
+}
+
+/// A full build of a checkout whose index was not made there.
+///
+/// It is written to a new file, which then takes the old one's place. Built into
+/// the old one, it would keep rows it did not make: a write reuses a stored row
+/// when the digest beside it is the one it was going to store, and whoever made the
+/// old file chose the digest and the row.
+pub(crate) struct FreshStore {
+    staged_db: PathBuf,
+    final_db: PathBuf,
+    /// Where the old store's queue stood when this build began to read the tree.
+    asked_before: PendingWatermark,
+    committed: bool,
+}
+
+impl FreshStore {
+    /// Call with the writer lock of `db`, which `old` was opened from.
+    pub(crate) fn beside(db: PathBuf, old: Store) -> anyhow::Result<Self> {
+        let asked_before = old.pending_watermark()?;
+        drop(old);
+        ensure_replaceable(&db)?;
+        let staged_db = seed::sidecar(&db, &format!(".seed-{}", std::process::id()));
+        seed::discard_staged(&staged_db);
+        sweep_dead_staging(&db);
+        // An import brings resolved edges in these too, and a later build carries
+        // forward the digest of each blob it did not write itself.
+        Store::remove_resolver_caches(&db)
+            .with_context(|| format!("cannot remove the resolver caches of {}", db.display()))?;
+        Ok(Self {
+            staged_db,
+            final_db: db,
+            asked_before,
+            committed: false,
+        })
+    }
+
+    pub(crate) fn staged_path(&self) -> &Path {
+        &self.staged_db
+    }
+
+    /// Put the new store in the old one's place. A path queued since the build
+    /// began may be an edit it did not see, so it goes along.
+    pub(crate) fn commit(mut self) -> anyhow::Result<Store> {
+        let asked_since = Store::open_read_only(&self.final_db)
+            .and_then(|old| old.pending_paths_after(&self.asked_before))
+            .with_context(|| format!("cannot read the queue of {}", self.final_db.display()))?;
+        if !asked_since.is_empty() {
+            Store::open(&self.staged_db)?.enqueue_pending_paths(&asked_since)?;
+        }
+        seed::settle_staged(&self.staged_db)?;
+        seed::remove_staged_writer_lock(&self.staged_db)?;
+        place_staged(&self.staged_db, &self.final_db, Over::TheOldStore)?;
+        self.committed = true;
+        Store::open(&self.final_db)
+            .with_context(|| format!("cannot reopen placed store {}", self.final_db.display()))
+    }
+}
+
+impl Drop for FreshStore {
+    fn drop(&mut self) {
+        if !self.committed {
+            seed::discard_staged(&self.staged_db);
+            if let Err(error) = seed::remove_staged_writer_lock(&self.staged_db) {
+                eprintln!("devmap: {error:#}");
+            }
+        }
+    }
+}
+
+/// Windows renames nothing over a file that another process has open. That is
+/// found out here, before the build, and not after it. A virus scanner holds a
+/// file for a moment only, so a held one is asked about again for a while.
+#[cfg(windows)]
+fn ensure_replaceable(db: &Path) -> anyhow::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let mut tries = 0;
+    loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(db)
+        {
+            Ok(_) => return Ok(()),
+            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                if tries == 20 {
+                    bail!(
+                        "{} cannot be replaced while another process has it open. Stop the \
+                         devmap daemon and every program that runs a devmap MCP server for \
+                         this checkout, then run the same command again",
+                        db.display()
+                    );
+                }
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot open {}", db.display()))
+            }
+        }
+        tries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_replaceable(_db: &Path) -> anyhow::Result<()> {
+    Ok(())
 }
 
 /// Validate `seed_from` against the worktree this build is for. Nothing is
@@ -567,7 +695,9 @@ impl Plan {
         sweep_dead_staging(&db);
         match self.stage_into(&staged) {
             Ok(method) => {
-                self.seed_resolution_reuse();
+                if seed::is_own_store(&db, &self.root) {
+                    self.seed_resolution_reuse();
+                }
                 progress.note(format_args!(
                     "seeded {} from {} by {} in {} ms",
                     db.display(),
@@ -647,7 +777,14 @@ impl Plan {
         let method = seed::stage_seed(&self.source_store, staged)
             .with_context(|| format!("cannot copy {}", self.source_store.display()))?;
         seed_resolver_snapshot(&self.source_store, staged);
-        seed::rebind_staged(staged, &self.root)?;
+        seed::rebind_staged(
+            staged,
+            &self.root,
+            CopiedFrom::MainCheckout {
+                root: &self.main,
+                store: &self.source_store,
+            },
+        )?;
         Store::open(staged)
             .with_context(|| "the seed store cannot be opened by this devmap".to_string())?;
         seed::settle_staged(staged)?;
@@ -706,10 +843,19 @@ fn ensure_target_absent(target_db: &Path) -> anyhow::Result<()> {
     }
 }
 
+/// What may be at the path a staged store is placed at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Over {
+    Nothing,
+    /// The store whose writer lock the caller holds.
+    TheOldStore,
+}
+
 /// Place a settled staged store, and its sidecars when it has them, at
-/// `final_db`, which must be absent and whose writer lock the caller holds.
+/// `final_db`, where only what `over` names may be and whose writer lock the
+/// caller holds.
 ///
-/// Orphaned `-wal` / `-shm` / `-journal` beside the absent `final_db` are swept
+/// Any `-wal` / `-shm` / `-journal` beside `final_db` are swept
 /// first so SQLite cannot replay stale frames onto the placed store. The
 /// sidecars go first and are withdrawn if the store then fails to place, so a
 /// store is never paired with a sidecar of another generation, and no step's
@@ -722,8 +868,10 @@ fn ensure_target_absent(target_db: &Path) -> anyhow::Result<()> {
 /// that wrote it ran against the staged path, nothing may exist at the final
 /// path before the whole set is placed, and nothing may remain at the staged
 /// path after.
-fn place_staged(staged_db: &Path, final_db: &Path) -> anyhow::Result<()> {
-    ensure_target_absent(final_db)?;
+fn place_staged(staged_db: &Path, final_db: &Path, over: Over) -> anyhow::Result<()> {
+    if over == Over::Nothing {
+        ensure_target_absent(final_db)?;
+    }
     for suffix in seed::SQLITE_SIDECARS {
         seed::remove_file_if_present(&seed::sidecar(final_db, suffix))?;
     }
@@ -767,9 +915,13 @@ fn place_staged(staged_db: &Path, final_db: &Path) -> anyhow::Result<()> {
             }
         }
     }
-    // Never replaces: the target was absent when this seed took the writer lock,
+    // A seed never replaces: the target was absent when it took the writer lock,
     // and a store that appeared since is not this seed's to overwrite.
-    if let Err(error) = seed::rename_no_replace(staged_db, final_db) {
+    let renamed = match over {
+        Over::Nothing => seed::rename_no_replace(staged_db, final_db),
+        Over::TheOldStore => std::fs::rename(staged_db, final_db),
+    };
+    if let Err(error) = renamed {
         let error =
             anyhow::Error::new(error).context(format!("cannot place {}", final_db.display()));
         return Err(withdraw(&placed, error));
@@ -836,7 +988,7 @@ mod tests {
             devmap_store::resolver_snapshot_sidecar_path(&final_db).unwrap();
         std::fs::write(&orphan_resolver_sidecar, b"orphan resolver snapshot").unwrap();
 
-        place_staged(&staged, &final_db).unwrap();
+        place_staged(&staged, &final_db, Over::Nothing).unwrap();
 
         assert_eq!(std::fs::read(&final_db).unwrap(), b"staged store");
         for suffix in seed::STORE_SIDECARS {
@@ -861,7 +1013,7 @@ mod tests {
         std::fs::write(seed::sidecar(&staged, ".csr"), b"staged csr").unwrap();
         std::fs::write(seed::sidecar(&final_db, ".csr"), b"orphan").unwrap();
 
-        place_staged(&staged, &final_db).unwrap();
+        place_staged(&staged, &final_db, Over::Nothing).unwrap();
 
         assert_eq!(
             std::fs::read(seed::sidecar(&final_db, ".csr")).unwrap(),

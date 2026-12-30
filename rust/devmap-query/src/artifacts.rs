@@ -40,6 +40,38 @@ fn is_sharing_violation(error: &std::io::Error) -> bool {
 }
 
 pub fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<bool> {
+    publish_atomic(path, content).map(|published| published.changed)
+}
+
+/// What [`publish_atomic`] did, and the file it left, as the handle that wrote or
+/// compared that file saw it.
+///
+/// Another process can put its own file at the same name at any time: `devmap manifest
+/// --db <another store>` takes no lock. Looking at the name again afterwards would
+/// describe whichever file is there. These facts are about the file that holds our
+/// bytes, so if it is no longer the one at the name they do not match that one.
+#[derive(Debug)]
+pub(crate) struct Published {
+    /// Whether the content on disk changed.
+    pub(crate) changed: bool,
+    meta: fs::Metadata,
+    /// See [`ArtifactRecord::content_hash`]: only where there is no change clock.
+    content_hash: Option<u64>,
+}
+
+impl Published {
+    fn new(changed: bool, meta: fs::Metadata, content: &[u8]) -> Self {
+        let content_hash = (ctime_ns(&meta) < 0).then(|| devmap_extract::fnv1a64(content));
+        Self {
+            changed,
+            meta,
+            content_hash,
+        }
+    }
+}
+
+/// [`write_atomic`] for a caller that records what it wrote.
+pub(crate) fn publish_atomic(path: &Path, content: &[u8]) -> std::io::Result<Published> {
     // Every step below is safe to repeat from the top: the comparison reads,
     // the temporary name is new each time, and the rename is the only write.
     // On Windows a sharing violation can surface from any of them while
@@ -175,14 +207,16 @@ where
     result
 }
 
-fn write_atomic_once(path: &Path, content: &[u8]) -> std::io::Result<bool> {
+fn write_atomic_once(path: &Path, content: &[u8]) -> std::io::Result<Published> {
     use devmap_extract::safe_fs::{Access, Creation, PinnedDir};
     devmap_extract::safe_fs::preflight_write(path)?;
     let parent = PinnedDir::open(path.parent().unwrap_or(Path::new(".")), true)?;
     let target = path.file_name().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "artifact has no filename")
     })?;
-    let unchanged = || -> std::io::Result<bool> {
+    // The file at the name when it already holds `content`, seen through the handle
+    // that was compared.
+    let unchanged = || -> std::io::Result<Option<fs::Metadata>> {
         // A concurrent atomic publisher can unlink the snapshot between open
         // and comparison. Re-read that snapshot within a finite retry budget;
         // an unsafe live file still refuses publication.
@@ -191,14 +225,17 @@ fn write_atomic_once(path: &Path, content: &[u8]) -> std::io::Result<bool> {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let comparison = (|| -> std::io::Result<bool> {
+            let comparison = (|| -> std::io::Result<Option<fs::Metadata>> {
                 let mut existing = parent.open_file(target, Access::Read, Creation::Never)?;
                 existing.require_owned()?;
-                existing.matches_contents(content)
+                // Taken before the bytes are compared: a write in between then leaves
+                // facts that match nothing, never facts about bytes nobody compared.
+                let meta = existing.metadata()?;
+                Ok(existing.matches_contents(content)?.then_some(meta))
             })();
             match comparison {
-                Ok(true) => return Ok(true),
-                Ok(false) => break,
+                Ok(Some(meta)) => return Ok(Some(meta)),
+                Ok(None) => break,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted && attempt < 16 => {
                     continue;
@@ -216,21 +253,21 @@ fn write_atomic_once(path: &Path, content: &[u8]) -> std::io::Result<bool> {
                 Err(error) => return Err(error),
             }
         }
-        Ok(false)
+        Ok(None)
     };
     // An unchanged artifact needs no temporary file or directory write access.
-    if unchanged()? {
-        return Ok(false);
+    if let Some(meta) = unchanged()? {
+        return Ok(Published::new(false, meta, content));
     }
     // A changed artifact is staged as a copy-on-write clone of the file it
     // replaces with only the differing blocks rewritten, so the new file keeps
     // sharing disk blocks with the old one (and with whatever the old one was
     // cloned from). Where that is not possible it is written whole, as before.
     let mut created = None;
-    if let Some(name) = stage_by_patching(&parent, target, content) {
+    if let Some((name, file)) = stage_by_patching(&parent, target, content) {
         #[cfg(all(test, unix))]
         CLONE_ROUTE_PUBLICATIONS.with(|count| count.set(count.get() + 1));
-        created = Some((name, None));
+        created = Some((name, file, true));
     }
     for _ in 0..16 {
         if created.is_some() {
@@ -241,27 +278,31 @@ fn write_atomic_once(path: &Path, content: &[u8]) -> std::io::Result<bool> {
         name.push(format!(".{}.{}.tmp", std::process::id(), stamp));
         match parent.open_file(&name, Access::ReadWrite, Creation::New) {
             Ok(file) => {
-                created = Some((name, Some(file)));
+                created = Some((name, file, false));
                 break;
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
     }
-    let (temporary, plain_file) = created.ok_or_else(|| {
+    let (temporary, mut file, holds_content) = created.ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "all 16 artifact temporary names already exist",
         )
     })?;
-    let result = (|| -> std::io::Result<bool> {
-        if let Some(mut file) = plain_file {
+    let result = (|| -> std::io::Result<Published> {
+        if !holds_content {
             file.write_all(content)?;
             file.sync_all()?;
-            drop(file);
         }
-        if unchanged()? {
-            return Ok(false);
+        let before_rename = file.metadata()?;
+        // Windows does not promise to replace a name while a handle to the new file is
+        // open, nor that the times seen through it are final before it is closed.
+        #[cfg(not(unix))]
+        drop(file);
+        if let Some(meta) = unchanged()? {
+            return Ok(Published::new(false, meta, content));
         }
         #[cfg(windows)]
         {
@@ -282,9 +323,31 @@ fn write_atomic_once(path: &Path, content: &[u8]) -> std::io::Result<bool> {
         }
         #[cfg(not(windows))]
         parent.rename_child(&temporary, target)?;
-        Ok(true)
+        // The handle is still our file's, whatever is at the name by now, and the rename
+        // has moved its change time.
+        #[cfg(unix)]
+        let meta = {
+            let renamed = file.metadata()?;
+            // Written to in place meanwhile: those are not our bytes any more.
+            if renamed.len() == before_rename.len()
+                && mtime_ns(&renamed) == mtime_ns(&before_rename)
+            {
+                renamed
+            } else {
+                before_rename
+            }
+        };
+        // Here the file is opened again, and counts only if it holds our bytes. If it
+        // does not, or cannot be read, the older facts are recorded with the hash of our
+        // bytes. At worst they match nothing and the next export writes again.
+        #[cfg(not(unix))]
+        let meta = match unchanged() {
+            Ok(Some(meta)) => meta,
+            Ok(None) | Err(_) => before_rename,
+        };
+        Ok(Published::new(true, meta, content))
     })();
-    if !matches!(result, Ok(true)) {
+    if !matches!(&result, Ok(published) if published.changed) {
         // Only remove the temporary file created exclusively by this call.
         // A pre-existing attacker-chosen name was never opened or removed.
         if let Err(cleanup) = parent.remove_child(&temporary) {
@@ -328,12 +391,12 @@ thread_local! {
 /// Stage `content` as a new temporary file that is a copy-on-write clone of the
 /// existing `target`, with only the 4 KiB blocks that differ rewritten.
 ///
-/// Returns the temporary's name once it holds exactly `content`, has been
-/// flushed to disk, and has been read back and compared; the caller renames it
-/// over `target`. Returns `None` whenever this route does not apply — no
-/// existing file, a small one, a platform or filesystem without clones, any I/O
-/// error, or a read-back that disagrees — after removing anything it created,
-/// and the caller then writes the whole file as it always did. A route that
+/// Returns the temporary's name and its open handle once it holds exactly
+/// `content`, has been flushed to disk, and has been read back and compared; the
+/// caller renames it over `target`. Returns `None` whenever this route does not
+/// apply — no existing file, a small one, a platform or filesystem without
+/// clones, any I/O error, or a read-back that disagrees — after removing anything
+/// it created, and the caller then writes the whole file as it always did. A route that
 /// could not run is therefore never reported as one that did.
 ///
 /// Atomicity is unchanged. `target` is untouched until the caller's rename; a
@@ -347,8 +410,8 @@ fn stage_by_patching(
     parent: &devmap_extract::safe_fs::PinnedDir,
     target: &std::ffi::OsStr,
     content: &[u8],
-) -> Option<std::ffi::OsString> {
-    use devmap_extract::safe_fs::{Access, Creation};
+) -> Option<(std::ffi::OsString, devmap_extract::safe_fs::SafeFile)> {
+    use devmap_extract::safe_fs::{Access, Creation, SafeFile};
     use std::os::unix::fs::FileExt;
 
     let existing = parent
@@ -374,7 +437,7 @@ fn stage_by_patching(
         }
     }
     let name = name?;
-    let patched = (|| -> std::io::Result<bool> {
+    let patched = (|| -> std::io::Result<Option<SafeFile>> {
         let clone = parent.open_file(&name, Access::ReadWrite, Creation::Never)?;
         let stride = SHARE_BLOCK_BYTES * PATCH_STRIDE_BLOCKS;
         let mut old = vec![0u8; stride];
@@ -416,7 +479,7 @@ fn stage_by_patching(
         // Read back what the clone now holds. The comparison above trusted the
         // old file's bytes; this one trusts nothing it did.
         if clone.metadata()?.len() != content.len() as u64 {
-            return Ok(false);
+            return Ok(None);
         }
         let mut back = vec![0u8; stride];
         let mut at = 0usize;
@@ -424,14 +487,14 @@ fn stage_by_patching(
             let want = stride.min(content.len() - at);
             clone.read_exact_at(&mut back[..want], at as u64)?;
             if back[..want] != content[at..at + want] {
-                return Ok(false);
+                return Ok(None);
             }
             at += want;
         }
-        Ok(true)
+        Ok(Some(clone))
     })();
-    if matches!(patched, Ok(true)) {
-        return Some(name);
+    if let Ok(Some(clone)) = patched {
+        return Some((name, clone));
     }
     let _ = parent.remove_child(&name);
     None
@@ -443,7 +506,7 @@ fn stage_by_patching(
     _parent: &devmap_extract::safe_fs::PinnedDir,
     _target: &std::ffi::OsStr,
     _content: &[u8],
-) -> Option<std::ffi::OsString> {
+) -> Option<(std::ffi::OsString, devmap_extract::safe_fs::SafeFile)> {
     None
 }
 
@@ -519,10 +582,28 @@ fn unknown_ctime() -> i128 {
 }
 
 impl ArtifactRecord {
+    /// The record of a file this process wrote to `path`.
+    fn written(role: &str, path: &Path, published: &Published) -> Self {
+        Self::from_parts(role, path, &published.meta, published.content_hash)
+    }
+
+    fn from_parts(role: &str, path: &Path, meta: &fs::Metadata, content_hash: Option<u64>) -> Self {
+        Self {
+            role: role.to_string(),
+            path: path.to_string_lossy().into_owned(),
+            len: meta.len(),
+            mtime_ns: mtime_ns(meta),
+            ino: ino_of(meta),
+            ctime_ns: ctime_ns(meta),
+            content_hash,
+            generation_id: None,
+        }
+    }
+
+    /// The record of whichever file is at `path` now.
     fn of(role: &str, path: &Path) -> std::io::Result<Self> {
         let meta = fs::metadata(path)?;
-        let change_time = ctime_ns(&meta);
-        let content_hash = if change_time < 0 {
+        let content_hash = if ctime_ns(&meta) < 0 {
             use std::io::Read;
             let limit = crate::host::DEFAULT_ARTIFACT_BYTES;
             let mut content = String::new();
@@ -539,16 +620,7 @@ impl ArtifactRecord {
         } else {
             None
         };
-        Ok(Self {
-            role: role.to_string(),
-            path: path.to_string_lossy().into_owned(),
-            len: meta.len(),
-            mtime_ns: mtime_ns(&meta),
-            ino: ino_of(&meta),
-            ctime_ns: change_time,
-            content_hash,
-            generation_id: None,
-        })
+        Ok(Self::from_parts(role, path, &meta, content_hash))
     }
 
     fn with_generation(mut self, generation_id: Option<u64>) -> Self {
@@ -683,28 +755,39 @@ pub fn writer_identity() -> String {
 }
 
 impl ArtifactStamp {
-    /// Stamp `outputs` — each a `(role, path)` — as they are on disk right now.
+    /// Stamp `outputs` — each a `(role, path)` — as they are on disk right now,
+    /// whoever wrote them. An export does not use this: it records what it wrote.
     pub fn of(
         inputs: BTreeMap<String, serde_json::Value>,
         generated_head: Option<String>,
         outputs: &[(&str, &Path)],
     ) -> std::io::Result<Self> {
+        let records = outputs
+            .iter()
+            .map(|(role, path)| ArtifactRecord::of(role, path))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        Ok(Self::of_records(inputs, generated_head, records))
+    }
+
+    fn of_records(
+        inputs: BTreeMap<String, serde_json::Value>,
+        generated_head: Option<String>,
+        records: Vec<ArtifactRecord>,
+    ) -> Self {
         let generation_id = inputs
             .get("generation_id")
             .and_then(serde_json::Value::as_u64);
-        Ok(Self {
+        Self {
             version: ARTIFACT_STAMP_VERSION,
             writer: writer_identity(),
             map_engine: CONSUMER_MAP_ENGINE.to_string(),
             generated_head,
             inputs,
-            outputs: outputs
-                .iter()
-                .map(|(role, path)| {
-                    Ok(ArtifactRecord::of(role, path)?.with_generation(generation_id))
-                })
-                .collect::<std::io::Result<Vec<_>>>()?,
-        })
+            outputs: records
+                .into_iter()
+                .map(|record| record.with_generation(generation_id))
+                .collect(),
+        }
     }
 
     /// Carry forward any roles from `previous` that this write deliberately did
@@ -1002,9 +1085,9 @@ pub(crate) fn write_consumer_artifact(
     force: bool,
     engine_pointer: &str,
     artifact_label: &str,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Published> {
     refuse_foreign_artifact(path, force, engine_pointer, artifact_label)?;
-    Ok(write_atomic(path, content)?)
+    Ok(publish_atomic(path, content)?)
 }
 
 /// Refuse to overwrite a foreign (e.g. Python-generated) artifact at `path`
@@ -1797,43 +1880,48 @@ pub fn write_consumer_artifacts(
         })?;
     check_artifact_cancel(&request)?;
 
-    run_hook_phase(hooks, "artifacts:write", || {
+    // Each file is recorded as the handle that wrote it saw it, never by looking at its
+    // name again: writing the code graph can take seconds, and an export from another
+    // store that lands meanwhile would be recorded as this store's own.
+    let records = run_hook_phase(hooks, "artifacts:write", || {
         ensure_parent_dir(&dest)?;
-        crate::write_manifest_atomically(&dest, &json_str, request.force)?;
+        let written = crate::manifest::publish_manifest(&dest, &json_str, request.force)?;
+        let mut records = vec![ArtifactRecord::written("repo_map", &dest, &written)];
         if let Some(graph_json) = &graph_json {
             ensure_parent_dir(&graph_dest)?;
-            crate::write_verbose_code_graph_atomically(&graph_dest, graph_json, request.force)?;
+            let written = crate::code_graph::publish_verbose_code_graph(
+                &graph_dest,
+                graph_json,
+                request.force,
+            )?;
+            records.push(ArtifactRecord::written("code_graph", &graph_dest, &written));
         }
         if let (Some(destination), Some(json)) = (&compact_dest, &compact_graph_json) {
             ensure_parent_dir(destination)?;
-            crate::write_code_graph_atomically(destination, json, request.force)?;
+            let written = crate::code_graph::publish_code_graph(destination, json, request.force)?;
+            records.push(ArtifactRecord::written(
+                "compact_graph",
+                destination,
+                &written,
+            ));
         }
-        Ok(())
+        Ok(records)
     })?;
 
     let mut note_message: Option<String> = None;
     run_hook_phase(hooks, "artifacts:stamp_write", || {
-        match ArtifactStamp::of(inputs, stamp_generated_head, &outputs) {
-            Ok(stamp) => {
-                let stamp = if request.include_code_graph {
-                    stamp
-                } else {
-                    stamp.with_preserved_outputs(previous_stamp.as_ref())
-                };
-                if let Err(error) = stamp.write(&stamp_path) {
-                    note_message = Some(format!(
-                        "  note: could not record the artifact stamp at {} ({error}); \
-                         the next manifest will regenerate rather than skip",
-                        stamp_path.display()
-                    ));
-                }
-            }
-            Err(error) => {
-                note_message = Some(format!(
-                    "  note: could not stat the artifacts just written ({error}); \
-                     the next manifest will regenerate rather than skip"
-                ));
-            }
+        let stamp = ArtifactStamp::of_records(inputs, stamp_generated_head, records);
+        let stamp = if request.include_code_graph {
+            stamp
+        } else {
+            stamp.with_preserved_outputs(previous_stamp.as_ref())
+        };
+        if let Err(error) = stamp.write(&stamp_path) {
+            note_message = Some(format!(
+                "  note: could not record the artifact stamp at {} ({error}); \
+                 the next manifest will regenerate rather than skip",
+                stamp_path.display()
+            ));
         }
         Ok(())
     })?;
@@ -2328,7 +2416,7 @@ mod patch_tests {
 
     fn stage(dir: &std::path::Path, content: &[u8]) -> Option<std::ffi::OsString> {
         let parent = PinnedDir::open(dir, false).unwrap();
-        stage_by_patching(&parent, OsStr::new("graph.json"), content)
+        stage_by_patching(&parent, OsStr::new("graph.json"), content).map(|(name, _)| name)
     }
 
     fn bytes_written() -> u64 {
@@ -2415,6 +2503,38 @@ mod patch_tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Written whole, through the clone route, and found unchanged: each time the
+    /// record is of the file on disk, and stops being so when another file with the
+    /// same bytes takes its name.
+    #[test]
+    fn a_publication_is_recorded_as_the_file_it_left() {
+        let dir = scratch("recorded");
+        let clones = clones_here(&dir);
+        let path = dir.join("graph.json");
+        let old = pattern(BLOCKS);
+        let mut new = old.clone();
+        new[9 * SHARE_BLOCK_BYTES] ^= 0x55;
+        for (content, changed, cloned) in [
+            (&old, true, false),
+            (&new, true, clones),
+            (&new, false, false),
+        ] {
+            let before = CLONE_ROUTE_PUBLICATIONS.with(|count| count.get());
+            let published = publish_atomic(&path, content).unwrap();
+            let through_clone = CLONE_ROUTE_PUBLICATIONS.with(|count| count.get()) > before;
+            assert_eq!((published.changed, through_clone), (changed, cloned));
+            let record = ArtifactRecord::written("code_graph", &path, &published);
+            assert_eq!(record, ArtifactRecord::of("code_graph", &path).unwrap());
+            assert!(record.still_describes_disk());
+
+            let other = dir.join("other");
+            fs::write(&other, content).unwrap();
+            fs::rename(&other, &path).unwrap();
+            assert!(!record.still_describes_disk());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_small_or_missing_target_is_written_whole() {
         let dir = scratch("whole");
@@ -2490,22 +2610,28 @@ mod patch_tests {
             "err={err}"
         );
 
-        assert!(write_consumer_artifact(
-            &foreign,
-            br#"{"meta":{"map_engine":"devmap-rust"}}"#,
-            true,
-            "/meta/map_engine",
-            "code graph"
-        )
-        .unwrap());
-        assert!(!write_consumer_artifact(
-            &foreign,
-            br#"{"meta":{"map_engine":"devmap-rust"}}"#,
-            false,
-            "/meta/map_engine",
-            "code graph"
-        )
-        .unwrap());
+        assert!(
+            write_consumer_artifact(
+                &foreign,
+                br#"{"meta":{"map_engine":"devmap-rust"}}"#,
+                true,
+                "/meta/map_engine",
+                "code graph"
+            )
+            .unwrap()
+            .changed
+        );
+        assert!(
+            !write_consumer_artifact(
+                &foreign,
+                br#"{"meta":{"map_engine":"devmap-rust"}}"#,
+                false,
+                "/meta/map_engine",
+                "code graph"
+            )
+            .unwrap()
+            .changed
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }
