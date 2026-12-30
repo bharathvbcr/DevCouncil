@@ -137,6 +137,7 @@ mod index_projection_parity;
 mod interface_dispatch_and_receiver_chains;
 #[cfg(feature = "parse")]
 mod interned_reads_are_recorded;
+#[cfg(feature = "parse")]
 mod java_records_and_enum_members;
 #[cfg(feature = "parse")]
 mod js_destructured_parameters_are_locals;
