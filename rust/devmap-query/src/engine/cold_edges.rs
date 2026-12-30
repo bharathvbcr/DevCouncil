@@ -1,7 +1,8 @@
 //! Cold uncached SQLite-backed edge neighborhood assembly for `explore`,
 //! `impact`, and `ask`.
 //!
-//! When `GenerationEdges` is not cached in `Store`, the store has the additive
+//! Only for a handle that called `Store::read_edges_by_index`: one opened to answer
+//! a single question. When `GenerationEdges` is not cached, the store has the additive
 //! `idx_edge_facts_source_symbol` and `idx_edge_facts_target_symbol` indexes,
 //! no live edge anomaly is present, and no stacked worktree delta overrides
 //! edges, these helpers resolve traversal starts and expand bounded BFS
