@@ -925,7 +925,7 @@ struct StreamPassConfig {
     chunk_size: usize,
 }
 
-fn file_resolution_weight(ext: &Extraction) -> usize {
+pub(super) fn file_resolution_weight(ext: &Extraction) -> usize {
     ext.symbols
         .len()
         .saturating_add(ext.calls.len())
@@ -1159,14 +1159,11 @@ impl Resolver {
                     .map(Some)
             };
 
-        let mut offset = 0usize;
-        let mut current_chunk = if offset < total_files {
-            let count = (total_files - offset).min(chunk_size);
-            let loaded = load_chunk(offset, count).map_err(StreamedResolutionError::Sink)?;
-            offset += loaded.len();
-            loaded
-        } else {
-            Vec::new()
+        let mut chunk_starts = (0..total_files).step_by(chunk_size);
+        let mut current_chunk = match chunk_starts.next() {
+            Some(start) => load_chunk(start, total_files.saturating_sub(start).min(chunk_size))
+                .map_err(StreamedResolutionError::Sink)?,
+            None => Vec::new(),
         };
 
         while !current_chunk.is_empty() {
@@ -1177,19 +1174,16 @@ impl Resolver {
                     .iter()
                     .map(&resolve_one)
                     .collect::<Result<Vec<_>, _>>()?;
-                let next = if offset < total_files {
-                    let count = (total_files - offset).min(chunk_size);
-                    let loaded =
-                        load_chunk(offset, count).map_err(StreamedResolutionError::Sink)?;
-                    offset += loaded.len();
-                    loaded
-                } else {
-                    Vec::new()
+                let next = match chunk_starts.next() {
+                    Some(start) => {
+                        load_chunk(start, total_files.saturating_sub(start).min(chunk_size))
+                            .map_err(StreamedResolutionError::Sink)?
+                    }
+                    None => Vec::new(),
                 };
                 (res, next)
-            } else if offset < total_files {
-                let next_count = (total_files - offset).min(chunk_size);
-                let next_offset = offset;
+            } else if let Some(next_start) = chunk_starts.next() {
+                let next_count = total_files.saturating_sub(next_start).min(chunk_size);
                 let (res_result, next_result) = std::thread::scope(|s| {
                     let resolve_handle = s.spawn(|| {
                         par_try_map_largest_first(
@@ -1199,16 +1193,13 @@ impl Resolver {
                         )
                     });
                     let next =
-                        load_chunk(next_offset, next_count).map_err(StreamedResolutionError::Sink);
+                        load_chunk(next_start, next_count).map_err(StreamedResolutionError::Sink);
                     let res = resolve_handle.join().unwrap_or_else(|payload| {
                         std::panic::resume_unwind(payload);
                     });
                     (res, next)
                 });
-                let res = res_result?;
-                let next = next_result?;
-                offset += next.len();
-                (res, next)
+                (res_result?, next_result?)
             } else {
                 let res =
                     par_try_map_largest_first(&current_chunk, file_resolution_weight, resolve_one)?;
