@@ -2206,7 +2206,7 @@ impl Store {
     }
 
     /// Single-symbol SQL statement for `EXPLAIN QUERY PLAN` verification.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "parse"))]
     pub(super) fn edges_for_symbol_sql(side: SymbolEdgeSide) -> String {
         let arm = |col: &str| {
             format!(

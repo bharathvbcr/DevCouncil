@@ -4609,6 +4609,7 @@ mod polyglot_coverage_tests {
     }
 
     #[test]
+    #[cfg(feature = "parse")]
     fn a_shadowed_site_is_counted_and_said_in_the_report() {
         let scratch = super::uris_and_positions::Scratch::new("lsp-shadowed-count");
         let repo = scratch.0.join("repo");
