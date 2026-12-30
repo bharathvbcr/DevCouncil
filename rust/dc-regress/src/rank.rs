@@ -86,10 +86,22 @@ pub struct Suspect {
     /// report. Reported so a reader can see *why* one commit outranks another,
     /// not as a probability.
     pub score: u64,
-    /// The closest any touched symbol sits to the symptom.
+    /// The closest any touched symbol sits to the symptom. Omitted from JSON
+    /// for a suspect that touched no cone symbol, which [`rank_fused`] takes
+    /// from the symptom file's blame alone.
+    #[serde(default = "no_distance", skip_serializing_if = "is_no_distance")]
     pub nearest_distance: u32,
     /// Every cone symbol this commit touched, nearest first.
     pub touched: Vec<TouchedSymbol>,
+}
+
+/// [`Suspect::nearest_distance`] of a suspect with nothing in the cone.
+fn no_distance() -> u32 {
+    u32::MAX
+}
+
+fn is_no_distance(distance: &u32) -> bool {
+    *distance == u32::MAX
 }
 
 /// Everything known about one commit's footprint, before ranking.
@@ -554,6 +566,35 @@ mod tests {
         let ranked = rank_fused(Vec::new(), blame);
         let commits: Vec<&str> = ranked.iter().map(|s| s.commit.as_str()).collect();
         assert_eq!(commits, vec!["newest", "middle", "older"]);
+    }
+
+    /// A commit fused in from the symptom file's blame reached no cone symbol,
+    /// so it has no distance to report.
+    #[test]
+    fn a_file_only_suspect_reports_no_distance() {
+        let ranked = rank_fused(
+            vec![input("graph", 1, vec![touch("a", 0, 1, Some(true))])],
+            vec![BlameRecencyInput {
+                commit: "file_only".to_string(),
+                author: "ada".to_string(),
+                author_time: 2,
+                lines: 1,
+            }],
+        );
+        for suspect in &ranked {
+            let json = serde_json::to_value(suspect).unwrap();
+            assert_eq!(
+                json.get("nearest_distance").is_some(),
+                !suspect.touched.is_empty(),
+                "{json}"
+            );
+            assert_eq!(
+                &serde_json::from_value::<Suspect>(json).unwrap(),
+                suspect,
+                "an omitted distance must read back"
+            );
+        }
+        assert_eq!(ranked.len(), 2);
     }
 
     #[test]
