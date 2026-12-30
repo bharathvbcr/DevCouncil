@@ -226,9 +226,9 @@ fn unwired_section_lines(unwired: &devmap_query::UnwiredReport) -> Vec<String> {
     } else {
         unwired.paths.len()
     };
+    let generation_total = unwired.generation_total.unwrap_or(unwired.total);
     let mut lines = vec![format!(
-        "\nunwired candidates: {shown} in scope (generation total {})",
-        unwired.total
+        "\nunwired candidates: {shown} in scope (generation total {generation_total})",
     )];
     if !unwired.candidates.is_empty() {
         for cand in &unwired.candidates {
@@ -302,6 +302,42 @@ mod tests {
                 && rendered.contains("confidence: 0.90")
                 && rendered.contains("reason: direct_zero_inbound"),
             "expected confidence and reason in unwired text output: {rendered}"
+        );
+    }
+
+    #[test]
+    fn unwired_section_lines_render_in_scope_count_and_generation_total() {
+        let scoped = devmap_query::UnwiredReport {
+            paths: vec!["pkg_a/orphan.py".to_string()],
+            candidates: vec![devmap_analyze::UnwiredCandidate {
+                path: "pkg_a/orphan.py".to_string(),
+                confidence: 0.90,
+                reason: devmap_analyze::UnwiredReason::DirectZeroInbound,
+            }],
+            shown: 1,
+            total: 1,
+            generation_total: Some(7),
+            truncated: false,
+            ..Default::default()
+        };
+        let rendered = unwired_section_lines(&scoped).join("\n");
+        assert!(
+            rendered.contains("unwired candidates: 1 in scope (generation total 7)"),
+            "expected in-scope count and generation_total in unwired text output: {rendered}"
+        );
+
+        let legacy = devmap_query::UnwiredReport {
+            paths: vec!["pkg_a/orphan.py".to_string()],
+            shown: 1,
+            total: 4,
+            generation_total: None,
+            truncated: false,
+            ..Default::default()
+        };
+        let legacy_rendered = unwired_section_lines(&legacy).join("\n");
+        assert!(
+            legacy_rendered.contains("unwired candidates: 1 in scope (generation total 4)"),
+            "expected fallback to total when generation_total is None: {legacy_rendered}"
         );
     }
 
