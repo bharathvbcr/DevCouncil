@@ -84,6 +84,11 @@ func ReadArtifactStamp(stampPath string) (*ArtifactStamp, error) {
 	if err != nil {
 		return nil, fmt.Errorf("repomap: reading artifact stamp %s: %w", stampPath, err)
 	}
+	return decodeArtifactStamp(raw, stampPath)
+}
+
+// decodeArtifactStamp decodes an artifact stamp already read.
+func decodeArtifactStamp(raw []byte, stampPath string) (*ArtifactStamp, error) {
 	var stamp ArtifactStamp
 	if err := json.Unmarshal(raw, &stamp); err != nil {
 		return nil, fmt.Errorf("repomap: %s is not a valid artifact stamp: %w", stampPath, err)
@@ -163,6 +168,11 @@ func ReadRepoMapStamp(mapPath string) (*RepoMapStamp, error) {
 	if err != nil {
 		return nil, fmt.Errorf("repomap: reading repo map %s: %w", mapPath, err)
 	}
+	return decodeRepoMapStamp(raw, mapPath)
+}
+
+// decodeRepoMapStamp decodes the stamp fields from a repo map already read.
+func decodeRepoMapStamp(raw []byte, mapPath string) (*RepoMapStamp, error) {
 	var stamp RepoMapStamp
 	if err := json.Unmarshal(raw, &stamp); err != nil {
 		return nil, fmt.Errorf("repomap: %s is not valid repo map JSON: %w", mapPath, err)
@@ -186,6 +196,21 @@ func ReadRepoMapStamp(mapPath string) (*RepoMapStamp, error) {
 
 // Validate checks whether `repo_map.json`'s stamp is uncapped, healthy, and matches expectedGeneration.
 func (s *RepoMapStamp) Validate(expectedGeneration int) []string {
+	reasons := s.unfresh(expectedGeneration)
+	if s.GraphDegraded {
+		reasons = append(reasons, s.degradedReason())
+	}
+	return reasons
+}
+
+// degradedReason is the producer's own report that its analysis was partial.
+func (s *RepoMapStamp) degradedReason() string {
+	return fmt.Sprintf("repo map graph is degraded (%s)", s.GraphDegradedReason)
+}
+
+// unfresh is Validate without the partial-analysis check: the reasons the stamp
+// does not show which tree and generation the map describes.
+func (s *RepoMapStamp) unfresh(expectedGeneration int) []string {
 	var reasons []string
 	if s.MapEngine != ConsumerMapEngine {
 		reasons = append(reasons, fmt.Sprintf(
@@ -199,10 +224,6 @@ func (s *RepoMapStamp) Validate(expectedGeneration int) []string {
 		reasons = append(reasons, fmt.Sprintf(
 			"repo map freshness inventory was capped (inventory_capped_from %d); a capped inventory is never fresh",
 			*s.InventoryCappedFrom))
-	}
-	if s.GraphDegraded {
-		reasons = append(reasons, fmt.Sprintf(
-			"repo map graph is degraded (%s)", s.GraphDegradedReason))
 	}
 	if s.Freshness.PendingCount > 0 {
 		reasons = append(reasons, fmt.Sprintf(

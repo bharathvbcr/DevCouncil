@@ -2215,6 +2215,250 @@ mod tests {
         );
     }
 
+    /// A cold resolve is refused when the whole tree charges more than its
+    /// budget, so an update must be measured against the whole tree too, however
+    /// many updates came before it.
+    #[test]
+    fn an_update_carries_what_the_whole_tree_was_charged() {
+        let tree = |edited: &str| {
+            let mut files: Vec<Extraction> = (0..40)
+                .map(|i| extract(&format!("p{i}.py"), "def leaf(): pass\n"))
+                .collect();
+            files.extend((0..3).map(|i| extract(&format!("q{i}.py"), "def twig(): pass\n")));
+            files.push(extract("caller.py", "def run():\n    leaf()\n    twig()\n"));
+            files.push(extract("edited.py", edited));
+            files
+        };
+        let quiet = "def quiet(): pass\n";
+        let charging = "def quiet():\n    twig()\n";
+        let before = tree(quiet);
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&before);
+        let first = resolver
+            .resolve_all_with_limits_reusing(
+                &before,
+                ResolutionLimits::default(),
+                Default::default(),
+            )
+            .expect("first resolve");
+        let mut state = ResolutionStateSnapshot::from_full_resolve(
+            &before,
+            first.result.edges,
+            first.result.unresolved,
+            first.file_index_deps,
+            first.budget,
+        );
+        let mut meta = crate::resolver::ResolutionMetaSnapshot {
+            file_index_deps: state.file_index_deps.clone(),
+            seam_state: state.seam_state.clone(),
+            usage: state.usage,
+        };
+        let figures = |usage: crate::resolver::ResolutionBudgetUsage| {
+            [usage.visits, usage.retained_bytes, usage.evidence_bytes]
+        };
+        let whole = state.usage;
+        let limits = ResolutionLimits::default();
+
+        let (mut from, mut to) = (extract("edited.py", quiet), extract("edited.py", charging));
+        let mut last = whole;
+        for round in 0..3 {
+            let changed = [to.clone()];
+            let outcome = resolver.update_extractions_delta(&changed, &[from.clone()], &[]);
+            assert!(matches!(outcome, DeltaIndexOutcome::Applied { .. }));
+            let returned = resolver
+                .resolve_delta_with_limits(&changed, &[], &[], &mut state, limits)
+                .expect("delta resolve");
+            let patch = resolver
+                .compute_delta_resolution_patch(&changed, &[], &[], &mut meta, limits)
+                .expect("delta patch");
+            for usage in [returned, patch.usage, meta.usage] {
+                assert_eq!(figures(usage), figures(state.usage), "round {round}");
+            }
+            assert!(
+                figures(state.usage)
+                    .iter()
+                    .zip(figures(last))
+                    .all(|(now, before)| *now >= before),
+                "round {round}: {:?} after {last:?}",
+                state.usage
+            );
+            last = state.usage;
+            std::mem::swap(&mut from, &mut to);
+        }
+        assert!(whole.visits >= 40 && last.visits > whole.visits, "fixture");
+
+        // A budget the whole tree alone fills refuses the smallest edit.
+        let full = ResolutionLimits {
+            candidate_visits: last.visits,
+            ..limits
+        };
+        let changed = [extract("edited.py", charging)];
+        let refused = resolver
+            .resolve_delta_with_limits(&changed, &[], &[], &mut state, full)
+            .expect_err("over budget");
+        assert_eq!(refused.resource, "candidate_visits");
+        let refused = resolver
+            .compute_delta_resolution_patch(&changed, &[], &[], &mut meta, full)
+            .expect_err("over budget");
+        assert_eq!(refused.resource, "candidate_visits");
+        assert_eq!(
+            figures(state.usage),
+            figures(last),
+            "a refusal keeps the charge"
+        );
+        assert_eq!(
+            figures(meta.usage),
+            figures(last),
+            "a refusal keeps the charge"
+        );
+    }
+
+    /// An update takes out the rows of an edited file by the start of their keys
+    /// or by their first key field. A row filed under any other spelling would
+    /// outlive the edit. The tables are the ones `update_extractions_delta`
+    /// clears that way; a table added there belongs here.
+    #[test]
+    fn every_row_kept_by_file_starts_with_its_file() {
+        let rust_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut rows = std::collections::BTreeMap::<&str, usize>::new();
+        for tree in [
+            "testdata/capabilities",
+            "testdata/accuracy/go",
+            "testdata/accuracy/python",
+            "testdata/accuracy/rust",
+            "testdata/accuracy/svelte",
+            "testdata/accuracy/ts",
+        ] {
+            let (mut sources, _) =
+                devmap_extract::collect_sources_with_report(&rust_dir.join(tree)).unwrap();
+            // Two conflicting initializers, and one that no class owns.
+            sources.push((
+                "zz_fields.py".to_string(),
+                "class A:\n    def __init__(self):\n        self.x = B()\n\n    \
+                 def reset(self):\n        self.x = C()\n\n\n\
+                 def loose(self):\n    self.y = B()\n"
+                    .to_string(),
+            ));
+            sources.push((
+                "zz_fields.ts".to_string(),
+                "class B {}\nclass C {}\nexport class A {\n  x;\n  \
+                 constructor() { this.x = new B(); }\n  reset() { this.x = new C(); }\n}\n\
+                 export function loose() { this.y = new B(); }\n"
+                    .to_string(),
+            ));
+            let extractions: Vec<Extraction> = sources
+                .iter()
+                .map(|(path, source)| extract(path, source))
+                .collect();
+            let mut resolver = Resolver::new();
+            resolver.index_extractions(&extractions);
+            let files: BTreeSet<&str> = extractions
+                .iter()
+                .map(|ext| ext.file_path.as_str())
+                .collect();
+
+            // The key of every row of a table, with whether it is a file's.
+            macro_rules! check {
+                (|$key:ident| $filed:expr, $keys:ident, $($table:ident),+) => {$(
+                    for $key in resolver.$table.as_untracked().$keys() {
+                        assert!(
+                            $filed,
+                            "{tree}: {} has a row filed under no file: {:?}",
+                            stringify!($table),
+                            $key
+                        );
+                        *rows.entry(stringify!($table)).or_default() += 1;
+                    }
+                )+};
+            }
+            // Keyed by the file path.
+            check!(
+                |key| files.contains(key.as_str()),
+                keys,
+                file_symbols,
+                path_module_bindings,
+                py_search_dirs,
+                rust_site_scope,
+                import_bindings,
+                external_imports,
+                unindexed_local_imports,
+                external_module_roots,
+                local_module_roots,
+                rust_cargo_external_roots,
+                python_import_binds,
+                js_objects
+            );
+            check!(
+                |key| files.contains(key.as_str()),
+                iter,
+                rust_impl_row_files,
+                py_facts_extracted
+            );
+            // Keyed by a string that begins `{file}:`.
+            let begins_with_a_file = |key: &str| {
+                files.iter().any(|file| {
+                    key.strip_prefix(file)
+                        .is_some_and(|rest| rest.starts_with(':'))
+                })
+            };
+            check!(
+                |key| begins_with_a_file(key),
+                keys,
+                receiver_types,
+                scoped_receiver_types,
+                declared_types,
+                field_initializers
+            );
+            check!(|key| begins_with_a_file(key), iter, poisoned_receiver_keys);
+            // Keyed by a tuple whose first field is the file.
+            check!(
+                |key| files.contains(key.0.as_str()),
+                keys,
+                rust_signatures,
+                return_types,
+                qualified_names,
+                symbol_parents,
+                scope_children,
+                value_imports,
+                module_value_types,
+                module_value_members,
+                module_value_factories,
+                rust_import_targets,
+                rust_method_impls,
+                rust_local_bindings,
+                svelte_store_bindings,
+                svelte_store_factories,
+                python_bases,
+                python_class_enclosers,
+                python_scoped_import_bindings,
+                py_attr_assigns,
+                py_tuple_unpacks,
+                py_return_shapes,
+                py_fixtures,
+                py_parametrized_params
+            );
+            check!(
+                |key| files.contains(key.0.as_str()),
+                iter,
+                unexported_symbols,
+                shared_identities,
+                scope_locals,
+                uppercase_local_names,
+                rust_cfg_bodies,
+                python_decorated,
+                python_ambiguous_scoped_imports,
+                py_local_rebindings,
+                py_multi_bound_locals,
+                py_callable_params,
+                py_fixture_functions
+            );
+        }
+        assert!(rows.values().sum::<usize>() > 1000, "{rows:?}");
+        // The table a conflicting field's note is filed in.
+        assert!(rows.contains_key("poisoned_receiver_keys"), "{rows:?}");
+        println!("{rows:?}");
+    }
+
     /// A field assigned two types has none. When an edit takes the second
     /// assignment away, the note of the conflict must go with it: an update
     /// clears an edited file's rows by the start of their keys.

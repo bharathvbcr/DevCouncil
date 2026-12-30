@@ -2097,10 +2097,10 @@ pub(super) fn python_import_binds(
 /// qualified name.
 ///
 /// The extraction does not link a decorator to what it decorates: `@many` is a
-/// `Name` reference at the enclosing scope, ahead of the `def`. So the test is
-/// the one the spans allow, and it errs toward abstaining: a callable counts as
-/// decorated when any such reference (a name or call that is not the target of
-/// an assignment) begins after the previous symbol ended and inside the
+/// `Name` reference at the enclosing scope, ahead of the `def`, and `@many()` a
+/// call. So the test is the one the spans allow, and it errs toward abstaining: a
+/// callable counts as decorated when any such name or call (one whose value is
+/// not assigned) begins after the previous symbol ended and inside the
 /// callable's own enclosing scope, and ends before the `def`. A statement
 /// like `register(x)` between two functions therefore also counts, which costs
 /// a return type, never a wrong edge.
@@ -2147,9 +2147,8 @@ pub(super) fn python_decorated_callables(ext: &Extraction) -> Vec<String> {
         })
         .map(|r| r.span.start_byte)
         .collect();
-    let transparent = |r: &ExtractedReference| -> bool {
-        let name = r.name.as_str();
-        match r.receiver_expr.as_deref() {
+    let transparent =
+        |name: &str, receiver: Option<&str>, start: usize, is_name: bool| match receiver {
             Some(root) => is_cache_name(name) && is_functools_module(root),
             None => {
                 (matches!(name, "staticmethod" | "classmethod")
@@ -2160,28 +2159,41 @@ pub(super) fn python_decorated_callables(ext: &Extraction) -> Vec<String> {
                         Some(PythonImportBind::Member(member))
                             if member == "functools.cache" || member == "functools.lru_cache"
                     )
-                    || (is_cache_name(name) && functools_roots.contains(&r.span.start_byte))
-                    || (r.kind == ReferenceKind::Name && is_functools_module(name))
+                    || (is_cache_name(name) && functools_roots.contains(&start))
+                    || (is_name && is_functools_module(name))
             }
-        }
-    };
+        };
     let base_spans: BTreeSet<(usize, usize)> = ext
         .references
         .iter()
         .filter(|r| r.kind == ReferenceKind::Heritage)
         .map(|r| (r.span.start_byte, r.span.end_byte))
         .collect();
-    let mut gaps: Vec<(usize, usize)> = ext
+    let names = ext.references.iter().filter(|r| {
+        r.kind == ReferenceKind::Name
+            && r.assigned_to.is_none()
+            && !transparent(&r.name, r.receiver_expr.as_deref(), r.span.start_byte, true)
+            && !base_spans.contains(&(r.span.start_byte, r.span.end_byte))
+    });
+    // The store keeps a call's reference only when its value is assigned, so
+    // every call is read from `calls`, and such a reference says which are.
+    let assigned: BTreeSet<(usize, &str)> = ext
         .references
         .iter()
         .filter(|r| {
-            matches!(r.kind, ReferenceKind::Name | ReferenceKind::Call)
-                && r.assigned_to.is_none()
-                && !transparent(r)
-                && !(r.kind == ReferenceKind::Name
-                    && base_spans.contains(&(r.span.start_byte, r.span.end_byte)))
+            matches!(r.kind, ReferenceKind::Call | ReferenceKind::Constructor)
+                && r.assigned_to.is_some()
         })
+        .map(|r| (r.span.start_byte, r.name.as_str()))
+        .collect();
+    let calls = ext.calls.iter().filter(|call| {
+        let (name, start) = (call.callee_name.as_str(), call.span.start_byte);
+        !assigned.contains(&(start, name))
+            && !transparent(name, call.receiver_expr.as_deref(), start, false)
+    });
+    let mut gaps: Vec<(usize, usize)> = names
         .map(|r| (r.span.start_byte, r.span.end_byte))
+        .chain(calls.map(|call| (call.span.start_byte, call.span.end_byte)))
         .collect();
     gaps.sort_unstable();
     let mut ends: Vec<usize> = ext

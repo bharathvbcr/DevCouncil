@@ -1827,4 +1827,124 @@ mod tests {
             callers.reverse();
         }
     }
+
+    /// A type parameter counts as the whole type put in its place: a type that
+    /// fits the limit once does not fit it twice.
+    #[test]
+    fn a_substituted_type_counts_every_node_it_brings() {
+        let int = || Ty::Basic("int".to_string());
+        let param = || Box::new(Ty::Param("T".to_string()));
+        let resolver = Resolver::new();
+        let large = Ty::Tuple(vec![int(); MAX_TYPE_NODES * 3 / 4]);
+        let bound = [("T".to_string(), large.clone())];
+        assert_eq!(resolver.go_subst(*param(), &bound), large);
+        assert_eq!(
+            resolver.go_subst(Ty::Map(param(), param()), &bound),
+            Ty::Unknown
+        );
+    }
+
+    /// Every way to nest one type in another counts towards the depth limit.
+    #[test]
+    fn a_type_nested_past_the_depth_limit_ends_in_unknown() {
+        fn int() -> Box<GoType> {
+            Box::new(GoType::Name {
+                pkg: None,
+                name: "int".to_string(),
+                args: Vec::new(),
+            })
+        }
+        type Nest = fn(Box<GoType>) -> GoType;
+        let nest: [(&str, Nest); 8] = [
+            ("pointer", GoType::Ptr),
+            ("slice", GoType::Slice),
+            ("array", GoType::Array),
+            ("channel", GoType::Chan),
+            ("map key", |inner| GoType::Map(inner, int())),
+            ("map value", |inner| GoType::Map(int(), inner)),
+            ("parameter", |inner| GoType::Func {
+                params: vec![*inner],
+                results: Vec::new(),
+            }),
+            ("result", |inner| GoType::Func {
+                params: Vec::new(),
+                results: vec![*inner],
+            }),
+        ];
+        let resolver = Resolver::new();
+        let cx = Cx::decl("p/a.go", Vec::new());
+        for (label, wrap) in nest {
+            let mut written = *int();
+            for _ in 0..MAX_EVAL_DEPTH * 2 {
+                written = wrap(Box::new(written));
+            }
+            let mut built = resolver.go_ty(&cx, &written, 0);
+            let mut levels = 0;
+            loop {
+                built = match built {
+                    Ty::Ptr(inner) | Ty::Slice(inner) | Ty::Array(inner) | Ty::Chan(inner) => {
+                        *inner
+                    }
+                    Ty::Map(key, _) if label == "map key" => *key,
+                    Ty::Map(_, value) => *value,
+                    Ty::Func(mut params, mut results) => {
+                        params.pop().or_else(|| results.pop()).expect("one type")
+                    }
+                    end => {
+                        assert_eq!((levels, end), (MAX_EVAL_DEPTH + 1, Ty::Unknown), "{label}");
+                        break;
+                    }
+                };
+                levels += 1;
+            }
+        }
+    }
+
+    /// A name is the type it declares, and an alias the type it stands for.
+    #[test]
+    fn a_named_type_is_known_directly_and_through_an_alias() {
+        let file = extract_file("p/a.go", "package p\n\ntype T struct{}\n\ntype A = T\n");
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(std::slice::from_ref(&file));
+        let pkg: PkgKey = ("p".to_string(), "p".to_string());
+        let cx = Cx::decl("p/a.go", Vec::new());
+        let declared = Ty::Named {
+            key: TypeKey {
+                pkg: pkg.clone(),
+                name: "T".to_string(),
+            },
+            args: Vec::new(),
+        };
+        for name in ["T", "A"] {
+            assert_eq!(resolver.go_named(&cx, &pkg, name), declared, "{name}");
+        }
+        assert_eq!(resolver.go_named(&cx, &pkg, "Missing"), Ty::Unknown);
+    }
+
+    /// A dot-import leaves a file's calls to the lookup by receiver name. That
+    /// still types a parameter that hides an import and a variable of the
+    /// package, but not the import itself.
+    #[test]
+    fn only_a_receiver_that_names_an_import_is_left_untyped() {
+        let files = [
+            extract_file(
+                "p/logger.go",
+                "package p\n\ntype Logger struct{}\n\nfunc (*Logger) Print(m string) {}\n",
+            ),
+            extract_file(
+                "p/run.go",
+                "package p\n\nimport (\n\t\"log\"\n\t. \"strings\"\n)\n\nvar out = &Logger{}\n\nfunc Param(log *Logger) {\n\tlog.Print(ToUpper(\"a\"))\n}\n\nfunc Global() {\n\tout.Print(\"b\")\n}\n\nfunc Real() {\n\tlog.Print(\"c\")\n}\n",
+            ),
+        ];
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&files);
+        let edges = resolver.resolve_all(&files).unwrap().edges;
+        let mut callers: Vec<&str> = edges
+            .iter()
+            .filter(|edge| edge.target_symbol.ends_with("Logger.Print"))
+            .filter_map(|edge| edge.source_symbol.strip_prefix("p/run.go::"))
+            .collect();
+        callers.sort_unstable();
+        assert_eq!(callers, ["Global", "Param"]);
+    }
 }

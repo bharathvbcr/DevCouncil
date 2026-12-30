@@ -222,7 +222,6 @@ fn disk_streamed_cold_build_matches_non_chunked_queries_and_preserves_inc2_sidec
         &prior_digests,
         &reuse_meta.written_digests,
         reuse_meta.reuse_blob_error.as_deref(),
-        true,
         &limits,
         usage,
     )

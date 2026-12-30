@@ -89,6 +89,8 @@ func TestCmdStringKeepsEachCommandsRefusal(t *testing.T) {
 		{"cmd /C 'mytool ../outside.txt'", RuleCommandOperandUnverifiable},
 		{"cmd /C 'echo hi & mytool .git/config'", RuleCommandOperandUnverifiable},
 		{"cmd /C 'cat .env'", RuleCommandSecretRead},
+		// Refused as an unmodelled built-in until type became a reader (#71).
+		{"cmd /C 'type .env'", RuleCommandSecretRead},
 		{"cmd /C 'devcouncil review record --file r.json'", RuleCommandOperandUnverifiable},
 	} {
 		d := gate.EvaluateCommand(c.command, cmdTestTask())
@@ -171,7 +173,6 @@ func TestCmdStringRefusesWhatItCannotReadFaithfully(t *testing.T) {
 		// Command words cmd.exe reads differently: built-ins, names it splits,
 		// case, and a second cmd.
 		"cmd /C '@git push'",
-		"cmd /C 'type .env'",
 		"cmd /C 'set PATH=x & mytool'",
 		"cmd /C 'cd .. & mytool x'",
 		"cmd /C 'cd.. & mytool x'",
