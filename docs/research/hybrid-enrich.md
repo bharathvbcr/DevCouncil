@@ -3,7 +3,7 @@
 - **Study ID**: `hybrid-enrich`
 - **Repository**: `DevCouncil`
 - **Flag**: `DEVMAP_EXP_HYBRID_ENRICH` (removed; no binary reads it, and `DEVMAP_SCIP_INDEX` is read only by ingestion code no build calls)
-- **Code references**: `rust/devmap-resolve/src/scip.rs`, `rust/devmap-resolve/src/lsp.rs` (`LspEnrichmentConfig::selective_hybrid`, `HYBRID_LSP_SERVERS`, `site_priority_for`), `rust/devmap-resolve/src/model.rs` (`Resolution::Scip`, `Resolution::ScipDispatch`), `rust/devmap-cli/src/commands/build.rs`, `rust/devmap-resolve/tests/hybrid_enrich.rs`, `benchmarks/hybrid_enrich_study.py`
+- **Code references**: `rust/devmap-resolve/src/scip.rs`, `rust/devmap-resolve/src/lsp.rs` (`LspEnrichmentConfig::selective_hybrid`, `HYBRID_LSP_SERVERS`, `site_priority_for`), `rust/devmap-resolve/src/model.rs` (`Resolution::Scip`, `Resolution::ScipDispatch`), `rust/devmap-resolve/tests/hybrid_enrich.rs`, `benchmarks/hybrid_enrich_study.py`
 - **Status**: `drop`
 - **Owning loop**: `devmap-resolve`
 - **Measurements**: [`benchmarks/results/hybrid-enrich/20261222-study/REPORT.md`](../../benchmarks/results/hybrid-enrich/20261222-study/REPORT.md), [`20261222-study/results.json`](../../benchmarks/results/hybrid-enrich/20261222-study/results.json), and follow-up [`benchmarks/results/hybrid-enrich/20261229-study/REPORT.md`](../../benchmarks/results/hybrid-enrich/20261229-study/REPORT.md) / [`20261229-study/results.json`](../../benchmarks/results/hybrid-enrich/20261229-study/results.json)
@@ -49,6 +49,11 @@ Baseline: default `devmap build` (`DEVMAP_EXP_HYBRID_ENRICH=0`, tree-sitter synt
 **Status: `drop` (refuted; `DEVMAP_EXP_HYBRID_ENRICH` removed from code).**
 
 The follow-up study (`20261229-study`) resolved all 11 unverified DevCouncil SCIP oracle cells (`11 -> 0`, `resolution == Available` on all 27 callee symbols while preserving bare-name ambiguity refusals in `refuse_ambiguous_endpoint`) and proved that additive call-site SCIP/LSP enrichment delivers **0.0000 F1 lift** (`0.4965` vs `0.4965`, vs `0.687` `graphify` CLI gate) because oracle precision (`33.98%`) is bounded by false-positive syntax callers rather than missing call edges. Combined with the frozen `20261222-study` refutation on the 4-language blast-radius suite (`30.77%` micro recall vs `65.0%` floor / `75.0%` target, `13.48%` precision vs `20.0%` target), the study is definitively refuted. `DEVMAP_EXP_HYBRID_ENRICH` and the build's hybrid pass are gone. The SCIP ingestion in `rust/devmap-resolve/src/scip.rs` and its tests remain with no production caller. The decision preserves `Resolution::Scip` / `Resolution::ScipDispatch` deserialization and the reader floor in [`protocols/schema-versions/v1.json`](../../protocols/schema-versions/v1.json).
+
+## What the recorded figures rest on
+
+- The `20261229-study` oracle run scored `devcouncil-combined.json`, which records no verified indexer digest, so nothing shows a real indexer wrote it. The harness waived that refusal without recording it; it now refuses unless `--allow-unverified-indexer` is passed, and writes which of the two it did into `results.json`.
+- SCIP symbol input now covers a top-level descriptor only. A nested one (`Type#method().`) is left unparsed, because its last name alone would answer for every type in the file that has a member of that name. None of the SCIP symbols in that oracle file is nested.
 
 ## Owning-loop handover spec
 
