@@ -362,6 +362,9 @@ pub struct Daemon {
     /// store; callers must opt in explicitly via [`Self::with_ipc_build_enabled`]
     /// (`devmap serve --allow-ipc-build`).
     ipc_build_enabled: bool,
+    /// Shared live merge-train state hub exposed over `merge_train_subscribe`
+    /// and `merge_train_action` IPC commands.
+    merge_train: Arc<crate::merge_train::MergeTrainHub>,
     /// Runs at the top of every walk, on the walk's thread.
     #[cfg(test)]
     freshness_probe: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -654,6 +657,7 @@ impl Daemon {
             lsp_config: None,
             warm_cache: Arc::new(WarmWorkspaceCache::default()),
             ipc_build_enabled: false,
+            merge_train: Arc::new(crate::merge_train::MergeTrainHub::new()),
             #[cfg(test)]
             freshness_probe: None,
             #[cfg(test)]
@@ -700,6 +704,12 @@ impl Daemon {
     /// Inspect the daemon's warm workspace state cache (for telemetry and tests).
     pub fn warm_cache(&self) -> &Arc<WarmWorkspaceCache> {
         &self.warm_cache
+    }
+
+    /// Access the daemon's live merge-train state hub for publishing updates
+    /// or inspecting subscriber metrics.
+    pub fn merge_train(&self) -> &Arc<crate::merge_train::MergeTrainHub> {
+        &self.merge_train
     }
 
     /// Override the debounce window before pushing a settled generation to the
@@ -3446,6 +3456,11 @@ impl Daemon {
             Arc::clone(&self.shutdown),
         );
         state_val.owner_root = Some(self.root.clone());
+        state_val.merge_train = Arc::clone(&self.merge_train);
+        state_val.merge_train.set_repository_context(
+            self.root.display().to_string(),
+            crate::merge_train::resolve_owner_repo_id(&self.root),
+        );
         if self.ipc_build_enabled {
             let build_daemon = self.clone();
             state_val.build_handler =
@@ -3947,29 +3962,34 @@ impl Daemon {
                         break LoopExit::ReleaseEndpoint(Ok(()));
                     }
                     if let Some(limit) = max_idle {
-                        let idle_for = state
-                            .activity
-                            .idle_for()
-                            .unwrap_or_else(|| started_at.elapsed());
-                        if idle_for >= limit {
-                            // Pending work keeps the daemon alive through its
-                            // idle bound: retiring mid-queue would stall the
-                            // resync until some future client respawned us.
-                            //
-                            // A store that cannot answer is not evidence that
-                            // the queue is empty, so it ends the loop through
-                            // the release rather than through `?`.
-                            match self.store.get_pending_paths() {
-                                Ok(pending) if pending.is_empty() => {
-                                    info!(
-                                        "no IPC request, pending work or watcher event \
-                                         for {idle_for:?}; retiring daemon"
-                                    );
-                                    break LoopExit::ReleaseEndpoint(Ok(()));
-                                }
-                                Ok(_) => {}
-                                Err(error) => {
-                                    break LoopExit::ReleaseEndpoint(Err(error.into()));
+                        // Active merge-train UI subscribers keep the daemon
+                        // alive; once all peers disconnect (or are evicted),
+                        // the idle timer resumes from the last disconnect.
+                        if !state.activity.has_active_subscribers() {
+                            let idle_for = state
+                                .activity
+                                .idle_for()
+                                .unwrap_or_else(|| started_at.elapsed());
+                            if idle_for >= limit {
+                                // Pending work keeps the daemon alive through its
+                                // idle bound: retiring mid-queue would stall the
+                                // resync until some future client respawned us.
+                                //
+                                // A store that cannot answer is not evidence that
+                                // the queue is empty, so it ends the loop through
+                                // the release rather than through `?`.
+                                match self.store.get_pending_paths() {
+                                    Ok(pending) if pending.is_empty() => {
+                                        info!(
+                                            "no IPC request, pending work or watcher event \
+                                             for {idle_for:?}; retiring daemon"
+                                        );
+                                        break LoopExit::ReleaseEndpoint(Ok(()));
+                                    }
+                                    Ok(_) => {}
+                                    Err(error) => {
+                                        break LoopExit::ReleaseEndpoint(Err(error.into()));
+                                    }
                                 }
                             }
                         }
@@ -4238,6 +4258,7 @@ impl Daemon {
         self.stop_walks();
         drop(verdict_walk);
         drop(artifact_refresh);
+        state.request_retire();
 
         match exit {
             // The IPC future has already completed, so `UnixIpcServer::drop`

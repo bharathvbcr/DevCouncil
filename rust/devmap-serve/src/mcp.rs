@@ -13196,7 +13196,13 @@ def handle_request(token):
     }
 
     /// Intentional non-MCP `IpcCommand` variants (internal socket-only commands).
-    const NON_MCP_IPC_COMMANDS: &[&str] = &["handshake", "build", "cache_sync_config"];
+    const NON_MCP_IPC_COMMANDS: &[&str] = &[
+        "handshake",
+        "build",
+        "cache_sync_config",
+        "merge_train_subscribe",
+        "merge_train_action",
+    ];
 
     /// Intentional MCP-only schema aliases per command (excluding `repo_path`,
     /// which `with_repo_scope_args` adds to every tool schema). Each entry here

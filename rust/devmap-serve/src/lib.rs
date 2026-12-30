@@ -12,6 +12,7 @@ mod heap_size;
 pub mod mcp;
 mod mcp_answer;
 pub mod mcp_http;
+pub mod merge_train;
 pub mod protocol;
 pub mod repo_scope;
 mod resolution_size;

@@ -70,14 +70,32 @@ pub const MAX_DOC_DRIFT_PREFIXES: usize = 64;
 // engine applies them, so the transport that fronts it imports them rather
 // than keeping a second spelling that can drift.
 
-/// Records when the daemon last did anything a consumer asked of it.
+/// Records when the daemon last did anything a consumer asked of it, and how
+/// many long-lived streaming subscribers are currently connected.
 ///
 /// Shared between the IPC handlers and [`crate::daemon::Daemon::run_loop`] so
 /// an orphaned daemon whose consumers all died can tell idleness from work and
 /// retire itself (bounded by `DEVMAP_MAX_IDLE_SECS`) instead of running — and
-/// holding its store open — forever.
+/// holding its store open — forever, while active UI subscribers keep the
+/// daemon alive.
 #[derive(Default)]
-pub struct Activity(std::sync::Mutex<Option<std::time::Instant>>);
+pub struct Activity(
+    std::sync::Mutex<Option<std::time::Instant>>,
+    std::sync::atomic::AtomicUsize,
+);
+
+/// RAII guard tracking one active streaming subscriber in [`Activity`].
+///
+/// Dropping this guard decrements the active subscriber count and refreshes
+/// the last-activity timestamp so the idle timer starts cleanly from disconnect.
+pub struct SubscriberActivityGuard<'a>(&'a Activity);
+
+impl Drop for SubscriberActivityGuard<'_> {
+    fn drop(&mut self) {
+        self.0 .1.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.touch();
+    }
+}
 
 impl Activity {
     pub fn touch(&self) {
@@ -89,6 +107,24 @@ impl Activity {
     pub fn idle_for(&self) -> Option<Duration> {
         let slot = crate::lock_recover(&self.0);
         slot.map(|at| at.elapsed())
+    }
+
+    /// Register one active streaming subscriber and return an RAII guard that
+    /// unregisters it on drop.
+    pub fn register_subscriber(&self) -> SubscriberActivityGuard<'_> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.touch();
+        SubscriberActivityGuard(self)
+    }
+
+    /// Number of currently active streaming subscribers.
+    pub fn active_subscribers(&self) -> usize {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether at least one streaming subscriber is currently connected.
+    pub fn has_active_subscribers(&self) -> bool {
+        self.active_subscribers() > 0
     }
 }
 
@@ -266,6 +302,8 @@ pub struct ServeState {
     pub build_handler: Option<DaemonBuildHandler>,
     /// In-memory background cache sync coordinator state and ephemeral credentials.
     pub cache_sync: Arc<crate::cache_sync::CacheSyncState>,
+    /// Live merge-train state hub and bounded subscriber fan-out pool.
+    pub merge_train: Arc<crate::merge_train::MergeTrainHub>,
     retire_requested: std::sync::atomic::AtomicBool,
     retire_notify: Arc<tokio::sync::Notify>,
 }
@@ -279,6 +317,7 @@ impl Default for ServeState {
             owner_root: None,
             build_handler: None,
             cache_sync: Arc::new(crate::cache_sync::CacheSyncState::default()),
+            merge_train: Arc::new(crate::merge_train::MergeTrainHub::new()),
             retire_requested: std::sync::atomic::AtomicBool::new(false),
             retire_notify: Arc::new(tokio::sync::Notify::new()),
         }
@@ -294,6 +333,7 @@ impl ServeState {
             owner_root: None,
             build_handler: None,
             cache_sync: Arc::new(crate::cache_sync::CacheSyncState::default()),
+            merge_train: Arc::new(crate::merge_train::MergeTrainHub::new()),
             retire_requested: std::sync::atomic::AtomicBool::new(false),
             retire_notify,
         }
@@ -302,7 +342,7 @@ impl ServeState {
     pub fn request_retire(&self) {
         self.retire_requested
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.retire_notify.notify_one();
+        self.retire_notify.notify_waiters();
     }
 
     pub fn is_retire_requested(&self) -> bool {
@@ -1265,6 +1305,33 @@ pub enum IpcCommand {
         #[serde(default)]
         budget: Option<u32>,
     },
+    /// Open a long-lived Unix-socket JSON-RPC notification stream for live
+    /// merge-train state (initial full snapshot followed by ordered delta events).
+    MergeTrainSubscribe {
+        #[serde(default)]
+        waylode_repo_id: Option<String>,
+        #[serde(default)]
+        repo_root: Option<String>,
+        #[serde(default)]
+        after_sequence: Option<u64>,
+    },
+    /// Execute a repository-scoped merge-train operator action (`enqueue`,
+    /// `dequeue`, `land`, `retry`) and broadcast the resulting delta to subscribers.
+    MergeTrainAction {
+        waylode_repo_id: String,
+        #[serde(default)]
+        repo_root: Option<String>,
+        action: devmap_query::contract::MergeTrainActionKind,
+        target: String,
+        #[serde(default)]
+        batch_id: Option<String>,
+        #[serde(default)]
+        base_ref: Option<String>,
+        #[serde(default)]
+        priority: Option<i32>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
 }
 
 fn default_diff_check_min_confidence() -> f32 {
@@ -1844,6 +1911,76 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 space_id.as_deref(),
                 *crypto_preview,
             )?;
+            return Ok(());
+        }
+        IpcCommand::MergeTrainSubscribe {
+            waylode_repo_id,
+            repo_root,
+            ..
+        } => {
+            if let Some(id) = waylode_repo_id {
+                if id.trim().is_empty() || id.len() > crate::merge_train::MAX_MERGE_TRAIN_ID_BYTES {
+                    return Err(
+                        "waylode_repo_id must be a non-empty bounded identifier".to_string()
+                    );
+                }
+            }
+            if let Some(root) = repo_root {
+                if root.trim().is_empty() || root.len() > MAX_QUERY_BYTES {
+                    return Err("repo_root must be a non-empty bounded path".to_string());
+                }
+            }
+            return Ok(());
+        }
+        IpcCommand::MergeTrainAction {
+            waylode_repo_id,
+            repo_root,
+            target,
+            batch_id,
+            base_ref,
+            reason,
+            ..
+        } => {
+            if waylode_repo_id.trim().is_empty()
+                || waylode_repo_id.len() > crate::merge_train::MAX_MERGE_TRAIN_ID_BYTES
+            {
+                return Err("waylode_repo_id must be a non-empty bounded identifier".to_string());
+            }
+            if let Some(root) = repo_root {
+                if root.trim().is_empty() || root.len() > MAX_QUERY_BYTES {
+                    return Err("repo_root must be a non-empty bounded path".to_string());
+                }
+            }
+            if target.trim().is_empty()
+                || target.len() > crate::merge_train::MAX_MERGE_TRAIN_ID_BYTES
+                || target.chars().any(char::is_control)
+            {
+                return Err("merge_train_action target must be a non-empty bounded string without control characters".to_string());
+            }
+            if let Some(bid) = batch_id {
+                if bid.trim().is_empty()
+                    || bid.len() > crate::merge_train::MAX_MERGE_TRAIN_ID_BYTES
+                    || bid.chars().any(char::is_control)
+                {
+                    return Err("merge_train_action batch_id must be a non-empty bounded string without control characters".to_string());
+                }
+            }
+            if let Some(base) = base_ref {
+                if base.trim().is_empty()
+                    || base.len() > crate::merge_train::MAX_MERGE_TRAIN_ID_BYTES
+                {
+                    return Err(
+                        "merge_train_action base_ref must be a non-empty bounded ref".to_string(),
+                    );
+                }
+            }
+            if let Some(r) = reason {
+                if r.len() > MAX_QUERY_BYTES {
+                    return Err(format!(
+                        "merge_train_action reason exceeds {MAX_QUERY_BYTES} bytes"
+                    ));
+                }
+            }
             return Ok(());
         }
         IpcCommand::Cypher { query, limit } => {
@@ -4265,6 +4402,11 @@ pub(crate) fn dispatch_with_stacked(
                 "cache_sync_config is handled by the daemon transport, not store dispatch"
             )
         }
+        IpcCommand::MergeTrainSubscribe { .. } | IpcCommand::MergeTrainAction { .. } => {
+            anyhow::bail!(
+                "merge_train RPCs are handled by the daemon transport, not store dispatch"
+            )
+        }
         IpcCommand::Architecture {
             subsystem,
             layer,
@@ -5294,9 +5436,222 @@ where
 }
 
 pub async fn handle_stream_with_pool<S>(
+    stream: S,
+    pool: Arc<DaemonReaderPool>,
+    state: &ServeState,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_stream_with_pool_and_permit(stream, pool, state, None).await
+}
+
+async fn write_notification_frame<S>(
+    stream: &mut S,
+    notification: &devmap_query::contract::MergeTrainRpcNotification,
+) -> anyhow::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let mut payload = serde_json::to_vec(notification)?;
+    payload.push(b'\n');
+    tokio::time::timeout(
+        crate::merge_train::SUBSCRIBER_WRITE_TIMEOUT,
+        stream.write_all(&payload),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("merge-train notification write timed out"))??;
+    tokio::time::timeout(crate::merge_train::SUBSCRIBER_WRITE_TIMEOUT, stream.flush())
+        .await
+        .map_err(|_| anyhow::anyhow!("merge-train notification flush timed out"))??;
+    Ok(())
+}
+
+async fn serve_merge_train_subscription<S>(
+    mut stream: S,
+    state: &ServeState,
+    request_version: u32,
+    waylode_repo_id: Option<String>,
+    repo_root: Option<String>,
+    request_permit: Option<crate::admission::Admitted>,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if request_version != PROTOCOL_VERSION {
+        let env = failure(
+            "request_failed",
+            format!(
+                "unsupported protocol version {}; server requires {}",
+                request_version, PROTOCOL_VERSION
+            ),
+        );
+        return write_envelope(&mut stream, &env).await;
+    }
+
+    let verified_repo_id = match crate::merge_train::validate_repo_scope(
+        state.owner_root.as_deref(),
+        waylode_repo_id.as_deref(),
+        repo_root.as_deref(),
+        false,
+    ) {
+        Ok(id) => id,
+        Err(reason) => {
+            let env = failure("repo_scope_mismatch", reason);
+            return write_envelope(&mut stream, &env).await;
+        }
+    };
+
+    let Some((snapshot, mut subscription)) = state
+        .merge_train
+        .try_subscribe(state.owner_root.as_deref(), verified_repo_id)
+    else {
+        let env = failure(
+            "subscriber_limit_reached",
+            format!(
+                "merge-train subscriber limit ({}) reached",
+                crate::merge_train::MAX_MERGE_TRAIN_SUBSCRIBERS
+            ),
+        );
+        return write_envelope(&mut stream, &env).await;
+    };
+
+    // Release the request-response connection permit immediately so this
+    // long-lived subscriber only occupies a slot in the dedicated subscriber
+    // pool and never starves `MAX_CONCURRENT_CONNECTIONS`.
+    drop(request_permit);
+
+    // Keep the daemon alive while this subscriber is connected; dropping this
+    // guard on disconnect/eviction decrements the active subscriber counter.
+    let _activity_guard = state.activity.register_subscriber();
+
+    let initial = devmap_query::contract::MergeTrainRpcNotification::snapshot(&snapshot)?;
+    if let Err(err) = write_notification_frame(&mut stream, &initial).await {
+        tracing::debug!("merge-train subscriber closed during initial snapshot: {err}");
+        return Ok(());
+    }
+
+    let mut heartbeat = tokio::time::interval(state.merge_train.heartbeat_interval());
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so we don't emit a redundant heartbeat
+    // right after the initial snapshot.
+    heartbeat.tick().await;
+
+    let mut peer_buf = [0u8; 64];
+    let mut peer_write_closed = false;
+
+    loop {
+        if state.is_retire_requested() {
+            break;
+        }
+        if subscription.overflow.is_tripped() {
+            let (missed, latest_seq) = subscription.overflow.details();
+            if let Ok(err_frame) = devmap_query::contract::MergeTrainRpcNotification::resync_error(
+                missed,
+                latest_seq,
+                "subscriber broadcast queue overflowed; reconnect and re-subscribe for a fresh snapshot",
+            ) {
+                let _ = write_notification_frame(&mut stream, &err_frame).await;
+            }
+            break;
+        }
+
+        tokio::select! {
+            biased;
+            _ = state.retire_notify.notified() => {
+                if state.is_retire_requested() {
+                    break;
+                }
+            }
+            _ = subscription.overflow.notified() => {
+                let (missed, latest_seq) = subscription.overflow.details();
+                if let Ok(err_frame) = devmap_query::contract::MergeTrainRpcNotification::resync_error(
+                    missed,
+                    latest_seq,
+                    "subscriber broadcast queue overflowed; reconnect and re-subscribe for a fresh snapshot",
+                ) {
+                    let _ = write_notification_frame(&mut stream, &err_frame).await;
+                }
+                break;
+            }
+            maybe_event = subscription.rx.recv() => {
+                match maybe_event {
+                    Some(event) => {
+                        let frame = devmap_query::contract::MergeTrainRpcNotification::event(&event)?;
+                        if write_notification_frame(&mut stream, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        // Channel closed: if overflow tripped, emit explicit resync error.
+                        if subscription.overflow.is_tripped() {
+                            let (missed, latest_seq) = subscription.overflow.details();
+                            if let Ok(err_frame) = devmap_query::contract::MergeTrainRpcNotification::resync_error(
+                                missed,
+                                latest_seq,
+                                "subscriber broadcast queue overflowed; reconnect and re-subscribe for a fresh snapshot",
+                            ) {
+                                let _ = write_notification_frame(&mut stream, &err_frame).await;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            read_res = stream.read(&mut peer_buf), if !peer_write_closed => {
+                match read_res {
+                    Ok(0) => {
+                        // Peer closed its write half or dropped the socket. Probe with
+                        // a heartbeat frame: a dead peer immediately errors with EPIPE /
+                        // ECONNRESET, whereas a half-closed reader stays connected.
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        let probe = devmap_query::contract::MergeTrainRpcNotification::heartbeat(
+                            state.merge_train.current_sequence(),
+                            ts,
+                        )?;
+                        if write_notification_frame(&mut stream, &probe).await.is_err() {
+                            break;
+                        }
+                        peer_write_closed = true;
+                    }
+                    Ok(_) => {
+                        // Ignore unexpected client bytes after subscription handshake.
+                    }
+                    Err(_) => break,
+                }
+            }
+            _ = heartbeat.tick() => {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let hb = devmap_query::contract::MergeTrainRpcNotification::heartbeat(
+                    state.merge_train.current_sequence(),
+                    ts,
+                )?;
+                if write_notification_frame(&mut stream, &hb).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = tokio::time::timeout(
+        crate::merge_train::SUBSCRIBER_WRITE_TIMEOUT,
+        stream.shutdown(),
+    )
+    .await;
+    Ok(())
+}
+
+async fn handle_stream_with_pool_and_permit<S>(
     mut stream: S,
     pool: Arc<DaemonReaderPool>,
     state: &ServeState,
+    request_permit: Option<crate::admission::Admitted>,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -5325,6 +5680,22 @@ where
         Ok(request) => match validate_request(&request) {
             Err(error) => failure("invalid_parameters", error),
             Ok(()) => {
+                if let IpcCommand::MergeTrainSubscribe {
+                    waylode_repo_id,
+                    repo_root,
+                    after_sequence: _,
+                } = request.command
+                {
+                    return serve_merge_train_subscription(
+                        stream,
+                        state,
+                        request.version,
+                        waylode_repo_id,
+                        repo_root,
+                        request_permit,
+                    )
+                    .await;
+                }
                 if let IpcCommand::Handshake {
                     client_build_id,
                     client_binary_version,
@@ -5381,6 +5752,70 @@ where
                 } else {
                     state.activity.touch();
                     match request.command {
+                        IpcCommand::MergeTrainAction {
+                            waylode_repo_id,
+                            repo_root,
+                            action,
+                            target,
+                            batch_id,
+                            base_ref,
+                            priority,
+                            reason,
+                        } => {
+                            if request.version != PROTOCOL_VERSION {
+                                failure(
+                                    "request_failed",
+                                    format!(
+                                        "unsupported protocol version {}; server requires {}",
+                                        request.version, PROTOCOL_VERSION
+                                    ),
+                                )
+                            } else {
+                                match crate::merge_train::validate_repo_scope(
+                                    state.owner_root.as_deref(),
+                                    Some(waylode_repo_id.as_str()),
+                                    repo_root.as_deref(),
+                                    true,
+                                ) {
+                                    Ok(Some(verified_repo_id)) => {
+                                        let owner_root = state
+                                            .owner_root
+                                            .as_deref()
+                                            .unwrap_or_else(|| std::path::Path::new(""));
+                                        let action_req =
+                                            devmap_query::contract::MergeTrainActionRequest {
+                                                waylode_repo_id,
+                                                repo_root,
+                                                action,
+                                                target,
+                                                batch_id,
+                                                base_ref,
+                                                priority,
+                                                reason,
+                                            };
+                                        match state.merge_train.apply_action(
+                                            &action_req,
+                                            &verified_repo_id,
+                                            owner_root,
+                                        ) {
+                                            Ok(resp) => match serde_json::to_value(resp) {
+                                                Ok(val) => success(val),
+                                                Err(err) => failure(
+                                                    "internal_error",
+                                                    format!("serialize action response: {err}"),
+                                                ),
+                                            },
+                                            Err(err) => failure("action_rejected", err),
+                                        }
+                                    }
+                                    Ok(None) => failure(
+                                        "repo_scope_mismatch",
+                                        "daemon repository has no valid waylode_repo_id",
+                                    ),
+                                    Err(err) => failure("repo_scope_mismatch", err),
+                                }
+                            }
+                        }
                         IpcCommand::Build { full } => {
                             if let Some(handler) = state.build_handler.clone() {
                                 let req = crate::daemon::DaemonBuildRequest { full };
@@ -5790,8 +6225,10 @@ impl UnixIpcServer {
                     let pool = Arc::clone(&pool);
                     let state = Arc::clone(&state);
                     tokio::spawn(async move {
-                        let _permit = permit;
-                        if let Err(error) = handle_stream_with_pool(stream, pool, &state).await {
+                        if let Err(error) =
+                            handle_stream_with_pool_and_permit(stream, pool, &state, Some(permit))
+                                .await
+                        {
                             tracing::warn!("IPC connection failed: {error}");
                         }
                     });
@@ -5923,8 +6360,9 @@ pub async fn run_named_pipe_with_pool(
         let pool = Arc::clone(&pool);
         let state = Arc::clone(&state);
         tokio::spawn(async move {
-            let _permit = permit;
-            if let Err(error) = handle_stream_with_pool(connected, pool, &state).await {
+            if let Err(error) =
+                handle_stream_with_pool_and_permit(connected, pool, &state, Some(permit)).await
+            {
                 tracing::warn!("named-pipe IPC connection failed: {error}");
             }
         });
