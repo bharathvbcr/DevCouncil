@@ -3834,14 +3834,13 @@ pub(crate) fn dispatch_with_stacked(
             };
             if let Some(root) = repo_root {
                 dc_regress_store::widen_affected_tests_report(
-                    store,
-                    stacked,
+                    &engine,
                     &root,
                     budget,
                     depth,
                     effective_min_conf,
                     &mut report,
-                );
+                )?;
             }
             Ok(serde_json::to_value(report)?)
         }

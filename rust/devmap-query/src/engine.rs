@@ -539,9 +539,14 @@ impl<'a> StoreQueryEngine<'a> {
     }
 
     /// The flag this engine answers under, for the query paths that live in
-    /// other modules and run their own long loops.
-    pub(crate) fn cancel(&self) -> &Cancel {
+    /// other modules or crates and run their own long loops.
+    pub fn cancel(&self) -> &Cancel {
         &self.cancel
+    }
+
+    /// The delta overlay this engine answers over, if any.
+    pub fn stacked(&self) -> Option<&'a crate::stacked::StackedStore> {
+        self.stacked
     }
 
     /// The one exit of every public method that returns a [`Response`] or a
@@ -563,7 +568,8 @@ impl<'a> StoreQueryEngine<'a> {
         Ok(self.store.latest_generation_id()?)
     }
 
-    pub(crate) fn store(&self) -> &'a Store {
+    /// The store this engine reads.
+    pub fn store(&self) -> &'a Store {
         self.store
     }
 

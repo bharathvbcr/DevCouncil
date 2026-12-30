@@ -10,10 +10,11 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use dc_regress::{AffectedTestReason, CodeGraph};
 use dc_regress_store::{widen_affected_tests_report, StoreGraph};
-use devmap_query::StoreQueryEngine;
+use devmap_query::{Cancel, QueryCancelled, StoreQueryEngine};
 use devmap_store::{GenerationWriteOpts, Store};
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -35,7 +36,7 @@ fn git(repo: &Path, args: &[&str]) -> String {
 }
 
 fn build_store(repo: &Path, rs_files: &[&str]) -> Store {
-    let db_path = repo.join(".devmap/index.sqlite");
+    let db_path = repo.join(".devmap/codeintel/devmap.sqlite");
     std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
     let store = Store::open(&db_path).expect("open store");
     let head = git(repo, &["rev-parse", "HEAD"]);
@@ -151,11 +152,7 @@ fn per_file_deep_walk_not_suppressed_by_another_changed_file_with_shallow_test()
     );
 
     // `widen_affected_tests_report` (used by `devmap affected`, daemon, MCP) must match.
-    let engine = StoreQueryEngine::new(&store);
-    let mut affected_report = engine
-        .affected_tests_with_cursor(&seeds, 40_000, 0.0, 2, None)
-        .expect("affected_tests");
-    widen_affected_tests_report(&store, None, &repo, 40_000, 2, 0.0, &mut affected_report);
+    let affected_report = ask(&StoreQueryEngine::new(&store), &repo, &seeds, 40_000, 2);
     assert!(
         affected_report
             .tests
@@ -257,11 +254,7 @@ fn store_graph_and_affected_report_share_widening_and_exclude_out_of_workspace_c
         "out-of-workspace example crate must be excluded: {blast_tests:?}"
     );
 
-    let engine = StoreQueryEngine::new(&store);
-    let mut affected_report = engine
-        .affected_tests_with_cursor(&seeds, 40_000, 0.0, 3, None)
-        .expect("affected_tests");
-    widen_affected_tests_report(&store, None, &repo, 40_000, 3, 0.0, &mut affected_report);
+    let affected_report = ask(&StoreQueryEngine::new(&store), &repo, &seeds, 40_000, 3);
     let affected_paths: Vec<&str> = affected_report
         .tests
         .items
@@ -314,10 +307,23 @@ fn affected(
 ) -> devmap_query::AffectedTestsReport {
     let files: Vec<&str> = files.iter().map(String::as_str).collect();
     let store = build_store(root, &files);
-    let mut report = StoreQueryEngine::new(&store)
-        .affected_tests_with_cursor(&[target.to_string()], budget, 0.0, 3, None)
+    let engine = StoreQueryEngine::new(&store);
+    ask(&engine, root, &[target.to_string()], budget, 3)
+}
+
+/// `devmap affected`'s answer from `engine`.
+fn ask(
+    engine: &StoreQueryEngine<'_>,
+    root: &Path,
+    targets: &[String],
+    budget: u32,
+    depth: usize,
+) -> devmap_query::AffectedTestsReport {
+    let mut report = engine
+        .affected_tests_with_cursor(targets, budget, 0.0, depth, None)
         .expect("affected_tests");
-    widen_affected_tests_report(&store, None, root, budget, 3, 0.0, &mut report);
+    widen_affected_tests_report(engine, root, budget, depth, 0.0, &mut report)
+        .expect("not cancelled");
     report
 }
 
@@ -403,20 +409,14 @@ fn affected_needs_no_git_but_names_a_file_it_cannot_read() {
     let (top, root, files) = core_and_cli("affected-without-git", "");
     let store = build_store(&root, &files.iter().map(String::as_str).collect::<Vec<_>>());
     std::fs::rename(top.join(".git"), top.join("not-git")).unwrap();
-    let ask = || {
-        let targets = ["core/src/lib.rs".to_string()];
-        let mut report = StoreQueryEngine::new(&store)
-            .affected_tests_with_cursor(&targets, 40_000, 0.0, 3, None)
-            .expect("affected_tests");
-        widen_affected_tests_report(&store, None, &root, 40_000, 3, 0.0, &mut report);
-        report
-    };
-    let report = ask();
+    let engine = StoreQueryEngine::new(&store);
+    let targets = ["core/src/lib.rs".to_string()];
+    let report = ask(&engine, &root, &targets, 40_000, 3);
     assert_eq!(paths(&report), ["cli/tests/e2e.rs"]);
     assert_eq!(widening_gaps(&report), Vec::<String>::new());
 
     std::fs::remove_file(root.join("core/src/lib.rs")).unwrap();
-    let gaps = widening_gaps(&ask());
+    let gaps = widening_gaps(&ask(&engine, &root, &targets, 40_000, 3));
     assert!(
         gaps.iter().any(|gap| gap.contains("core/src/lib.rs")),
         "{gaps:?}"
@@ -591,6 +591,178 @@ fn a_removed_or_moved_file_selects_for_the_crate_it_left() {
         let said = format!("{:?}", report.unavailable);
         assert!(!said.contains("inline tests unknown"), "{said}");
     }
+}
+
+/// The selected tests are cut to the budget with the rest of the list, and a
+/// test the walk reached is never counted again under a selection reason.
+#[test]
+fn selected_tests_are_ranked_and_cut_with_the_walked_ones() {
+    let repo = testdir::create("selection-budget");
+    for dir in ["crates/core/src", "crates/tool/src", "crates/tool/tests"] {
+        std::fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    let write = |path: &str, text: &str| std::fs::write(repo.join(path), text).unwrap();
+    write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+    write(
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write("crates/core/src/lib.rs", "pub fn leaf() -> i32 { 1 }\n");
+    write(
+        "crates/core/src/leaf_test.rs",
+        "use crate::leaf;\n#[test]\nfn uses_leaf() { let _ = leaf(); }\n",
+    );
+    write(
+        "crates/tool/Cargo.toml",
+        "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncore_lib = { path = \"../core\" }\n",
+    );
+    write("crates/tool/src/main.rs", "fn main() {}\n");
+    let mut files = vec![
+        "crates/core/src/lib.rs".to_string(),
+        "crates/core/src/leaf_test.rs".to_string(),
+        "crates/tool/src/main.rs".to_string(),
+    ];
+    for i in 0..20 {
+        let path = format!("crates/tool/tests/t{i:02}.rs");
+        write(&path, "#[test]\nfn runs() {}\n");
+        files.push(path);
+    }
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let store = build_store(&repo, &files);
+    let engine = StoreQueryEngine::new(&store);
+    let seeds = vec!["crates/core/src/lib.rs::leaf".to_string()];
+
+    let whole = ask(&engine, &repo, &seeds, 40_000, 3);
+    assert_eq!(whole.tests.total, 21, "{:?}", whole.tests.items);
+    assert!(!whole.tests.truncated);
+    for budget in [0, 100, 300] {
+        let cut = ask(&engine, &repo, &seeds, budget, 3);
+        assert_eq!(cut.tests.total, whole.tests.total, "budget {budget}");
+        assert!(
+            cut.tests.shown < whole.tests.total,
+            "budget {budget}: {:?}",
+            cut.tests
+        );
+        assert!(
+            cut.tests.truncated && cut.completeness.truncated,
+            "budget {budget}"
+        );
+        assert_eq!(
+            cut.tests.hidden,
+            cut.tests.total - cut.tests.shown,
+            "budget {budget}"
+        );
+        assert!(
+            cut.tests.tokens_used <= budget,
+            "budget {budget}: {:?}",
+            cut.tests
+        );
+        for test in &cut.tests.items {
+            let full = whole.tests.items.iter().find(|t| t.path == test.path);
+            assert_eq!(
+                full.map(|t| (&t.reason, t.depth)),
+                Some((&test.reason, test.depth)),
+                "budget {budget}: {}",
+                test.path
+            );
+        }
+    }
+}
+
+/// In a stacked lane `blast` reads the lane's own HEAD and `affected` its working
+/// tree, and neither reads the commit the base generation was built from.
+#[test]
+fn a_stacked_lane_gets_the_same_selection_from_blast_and_affected() {
+    let root = testdir::create("stacked-selection-parity");
+    let repo = root.join("anchor");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"lane_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn leaf() -> i32 { 1 }\n").unwrap();
+    std::fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+    drop(build_store(
+        &repo,
+        &["Cargo.toml", "src/lib.rs", "src/main.rs"],
+    ));
+
+    // The binary's integration test exists only in the lane's commit.
+    let lane = root.join("lane");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "lane",
+            lane.to_str().unwrap(),
+        ],
+    );
+    devmap_query::provision_stacked_worktree(&repo, &lane).unwrap();
+    std::fs::create_dir_all(lane.join("tests")).unwrap();
+    std::fs::write(lane.join("tests/cli.rs"), "#[test]\nfn runs() {}\n").unwrap();
+    git(&lane, &["add", "tests"]);
+    git(&lane, &["commit", "-q", "-m", "add cli test"]);
+    let mut stacked = devmap_query::StackedStore::open(&lane).unwrap();
+    stacked.sync_worktree().unwrap();
+
+    let seeds = vec!["src/lib.rs::leaf".to_string()];
+    let (blast_tests, _) = StoreGraph::from_stacked(&stacked)
+        .unwrap()
+        .affected_tests(&seeds, 3);
+    let engine = StoreQueryEngine::new(stacked.base_store()).with_stacked(Some(&stacked));
+    let report = ask(&engine, stacked.worktree_root(), &seeds, 40_000, 3);
+
+    let blast_paths: Vec<&str> = blast_tests.iter().map(|t| t.path.as_str()).collect();
+    let affected_paths: Vec<&str> = report.tests.items.iter().map(|t| t.path.as_str()).collect();
+    assert_eq!(blast_paths, ["tests/cli.rs"], "{:?}", report.tests);
+    assert_eq!(affected_paths, blast_paths);
+}
+
+/// Whoever asked has gone: the widening stops with the caller's own cancel, and
+/// does not answer with a list that reads like a finished one.
+#[test]
+fn a_cancel_stops_the_widening() {
+    let (_top, root, files) = core_and_cli("widening-cancelled", "");
+    let store = build_store(&root, &files.iter().map(String::as_str).collect::<Vec<_>>());
+    let targets = ["core/src/lib.rs".to_string()];
+    let widen = |engine: &StoreQueryEngine<'_>, cancelled_first: bool| {
+        let mut report = engine
+            .affected_tests_with_cursor(&targets, 40_000, 0.0, 3, None)
+            .expect("affected_tests");
+        if cancelled_first {
+            engine.cancel().cancel();
+        }
+        widen_affected_tests_report(engine, &root, 40_000, 3, 0.0, &mut report)
+    };
+    assert_eq!(widen(&StoreQueryEngine::new(&store), false), Ok(()));
+
+    // Gone before the widening began.
+    let cancel = Cancel::new();
+    let engine = StoreQueryEngine::new(&store).with_cancel(cancel.clone());
+    assert_eq!(widen(&engine, true), Err(QueryCancelled));
+
+    // Gone while it walked: the hook runs at the end of every engine query, and
+    // the first one is the caller's.
+    let cancel = Cancel::new();
+    let queries = AtomicU32::new(0);
+    let engine = StoreQueryEngine::new(&store)
+        .with_cancel(cancel.clone())
+        .with_interleave_hook(|| {
+            if queries.fetch_add(1, Ordering::Relaxed) == 1 {
+                cancel.cancel();
+            }
+        });
+    assert_eq!(widen(&engine, false), Err(QueryCancelled));
 }
 
 include!("../../testsupport/scratch.rs");

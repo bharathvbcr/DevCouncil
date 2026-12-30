@@ -50,7 +50,8 @@ use devmap_extract::safe_fs::RepoReader;
 use devmap_extract::MAX_SOURCE_BYTES;
 use devmap_query::model::{Request, ResolutionAvailability};
 use devmap_query::{
-    HonestyCategory, HonestyCaveat, HonestySummary, StackedStore, StoreQueryEngine,
+    Cancel, HonestyCategory, HonestyCaveat, HonestySummary, QueryCancelled, StackedStore,
+    StoreQueryEngine,
 };
 use devmap_store::Store;
 
@@ -103,6 +104,9 @@ fn deep_walk_tests(
     };
     let mut nearest: BTreeMap<String, u32> = BTreeMap::new();
     for seeds in seeds_by_file.values() {
+        if engine.cancel().is_cancelled() {
+            break;
+        }
         let chunks = || seeds.chunks(devmap_query::MAX_NEIGHBOR_TARGETS);
         let found = alone_found_tests.unwrap_or_else(|| {
             chunks().any(|chunk| ask(chunk, depth).is_ok_and(|r| r.tests.total > 0))
@@ -146,6 +150,8 @@ fn deep_walk_tests(
 struct IndexedTree {
     files: BTreeSet<String>,
     reader: RepoReader,
+    /// Once tripped, nothing more is read and the answer is thrown away.
+    cancel: Cancel,
 }
 
 /// Whether the Rust widening looks at `path` at all.
@@ -159,12 +165,8 @@ impl IndexedTree {
     ///
     /// The second half comes from git when git can say; it is a gap only when
     /// the index holds no manifest to go by.
-    fn new(
-        store: &Store,
-        stacked: Option<&StackedStore>,
-        root: &Path,
-        gaps: &mut Vec<String>,
-    ) -> Self {
+    fn new(engine: &StoreQueryEngine<'_>, root: &Path, gaps: &mut Vec<String>) -> Self {
+        let (store, stacked) = (engine.store(), engine.stacked());
         let indexed = match stacked {
             Some(stacked) => stacked.all_indexed_files().map(|inputs| {
                 let files = inputs.map(|(_, _, files)| files).unwrap_or_default();
@@ -223,6 +225,7 @@ impl IndexedTree {
         Self {
             files,
             reader: RepoReader::new(root),
+            cancel: engine.cancel().clone(),
         }
     }
 }
@@ -233,6 +236,9 @@ impl RustTree for IndexedTree {
     }
 
     fn read(&self, path: &str) -> Result<String, String> {
+        if self.cancel.is_cancelled() {
+            return Err(QueryCancelled.to_string());
+        }
         self.reader
             .read(path, MAX_SOURCE_BYTES)
             .map_err(|err| err.to_string())
@@ -247,6 +253,8 @@ impl RustTree for IndexedTree {
 /// tests, and the integration tests of every binary built from a changed crate)
 /// to a `devmap affected` / MCP `devmap_affected_tests` report.
 ///
+/// `engine` is the one `report` came from: the same store, and the same cancel,
+/// which ends this with an error and leaves `report` unfit to be used.
 /// `repo_root` is the directory the generation was indexed from. `token_budget`,
 /// `depth` and `min_confidence` are the ones `report` was asked with: added
 /// tests share its budget with the rest, nearest first.
@@ -255,14 +263,13 @@ impl RustTree for IndexedTree {
 /// parse gap is recorded on `report.tests.honesty` and `report.completeness`
 /// while preserving the base report.
 pub fn widen_affected_tests_report(
-    store: &Store,
-    stacked: Option<&StackedStore>,
+    engine: &StoreQueryEngine<'_>,
     repo_root: &Path,
     token_budget: u32,
     depth: usize,
     min_confidence: f32,
     report: &mut devmap_query::AffectedTestsReport,
-) {
+) -> Result<(), QueryCancelled> {
     let root_text = repo_root.to_string_lossy();
     let file_named = |target: &str| {
         let target = devmap_query::path_norm::normalize_query_target(target, Some(&root_text));
@@ -285,11 +292,10 @@ pub fn widen_affected_tests_report(
         }
     }
     if rust_seeds_by_file.is_empty() {
-        return;
+        return Ok(());
     }
 
     let mut gaps: Vec<String> = Vec::new();
-    let engine = StoreQueryEngine::new(store).with_stacked(stacked);
 
     // What the budget cut is needed too: to rank it against what is added, and
     // so that a test already found is not added again.
@@ -310,7 +316,7 @@ pub fn widen_affected_tests_report(
             .iter()
             .all(|seed| file_of(seed).unwrap_or(seed).ends_with(".rs"));
     let mut added = deep_walk_tests(
-        &engine,
+        engine,
         &rust_seeds_by_file,
         depth,
         min_confidence,
@@ -323,8 +329,10 @@ pub fn widen_affected_tests_report(
     );
 
     let changed: Vec<String> = rust_seeds_by_file.into_keys().collect();
-    let tree = IndexedTree::new(store, stacked, repo_root, &mut gaps);
+    engine.cancel().check()?;
+    let tree = IndexedTree::new(engine, repo_root, &mut gaps);
     let outcome = rust_tests::widen(&tree, &changed, u32::try_from(depth).unwrap_or(u32::MAX));
+    engine.cancel().check()?;
     gaps.extend(outcome.gaps);
     added.extend(outcome.added);
     // The report already says so when nothing goes by a target's name.
@@ -364,6 +372,7 @@ pub fn widen_affected_tests_report(
         report.tests.honesty.push(caveat.clone());
         report.completeness.push_caveat(caveat);
     }
+    Ok(())
 }
 
 /// Symbols of some files, with the nodes that name a file kept apart.
