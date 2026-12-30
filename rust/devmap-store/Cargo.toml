@@ -284,5 +284,9 @@ required-features = ["parse"]
 name = "raw_opens_keep_sqlite_locks"
 required-features = ["parse"]
 
+[[test]]
+name = "cold_persist_fast_paths"
+required-features = ["parse"]
+
 [lints.clippy]
 all = "warn"
