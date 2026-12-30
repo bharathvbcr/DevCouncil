@@ -631,11 +631,107 @@ impl Resolver {
         self.file_scope_declares(file, name)
             || caller_symbol.is_some_and(|scope| self.scope_declares_local(file, scope, name))
             || self.names_a_non_local_import(file, name)
-            || crate::builtins::is_builtin(family, name)
+            || self.names_a_builtin(family, name)
             || crate::builtins::host_global_environment(family, name).is_some()
             || (Self::family_has_implicit_this(family)
                 && self.has_external_supertype(file, family, caller_symbol)
                 && !self.package_scope_declares(file, name))
+    }
+
+    /// Whether `name` is a builtin of the language that this repository does not
+    /// declare itself.
+    ///
+    /// The veto is for C and PowerShell. A C function reached through
+    /// `#include` and a PowerShell one loaded with `Import-Module` leave no
+    /// import that binds the name, so the only rung that finds a repository's
+    /// own `log`, `poll` or `Get-Service` is the global one, and a table hit
+    /// would close it. A repository that declares the name is the authority on
+    /// it: C links to its own definition, and a PowerShell function takes
+    /// precedence over a cmdlet of the same name. The other families' tables
+    /// hold names an import or the scope walk finds first.
+    pub(super) fn names_a_builtin(&self, family: LangFamily, name: &str) -> bool {
+        crate::builtins::is_builtin(family, name)
+            && !(matches!(family, LangFamily::CStyle | LangFamily::Powershell)
+                && self.family_declares(family, name))
+    }
+
+    /// The key a SQL routine is indexed under besides its written name. SQL
+    /// folds the case of a name, and a call may write its schema, so the folded
+    /// spellings have keys of their own: a NUL marks them, so no name in any
+    /// language is one.
+    ///
+    /// `None` is the name whatever its schema, `Some("")` a routine declared
+    /// without a schema.
+    fn sql_routine_key(schema: Option<&str>, name: &str) -> String {
+        let name = name.to_ascii_lowercase();
+        match schema {
+            None => format!("\0sql\0{name}"),
+            Some(schema) => format!("\0sql\0{}\0{name}", schema.to_ascii_lowercase()),
+        }
+    }
+
+    /// Every extra index key of `sym`: none unless it is a SQL routine. The one
+    /// statement of them, read by the full index and by the delta updater, so
+    /// the two cannot come to disagree about what a routine is filed under.
+    pub(super) fn sql_routine_keys(ext: &Extraction, sym: &ExtractedSymbol) -> Vec<String> {
+        if sym.kind != SymbolKind::Function
+            || LangFamily::from_lang(&ext.language) != LangFamily::Sql
+        {
+            return Vec::new();
+        }
+        let schema = ext
+            .sql_routine_schemas
+            .binary_search_by_key(&sym.span.start_byte, |entry| entry.start_byte)
+            .map_or("", |at| ext.sql_routine_schemas[at].schema.as_str());
+        vec![
+            Self::sql_routine_key(None, &sym.name),
+            Self::sql_routine_key(Some(schema), &sym.name),
+        ]
+    }
+
+    /// The index names a SQL call may bind through, best first.
+    ///
+    /// A bare call names a routine in any schema: the search path is not in the
+    /// source. A call that writes a schema names the routine declared in that
+    /// one; only when no declaration states that schema may it be one declared
+    /// without any, and never for a schema the database owns
+    /// (`pg_catalog.lower`). A routine declared in another schema is not
+    /// offered at all.
+    pub(super) fn sql_call_names(&self, callee: &str, receiver: Option<&str>) -> Vec<String> {
+        let bare = Self::sql_unquoted(callee);
+        let Some(receiver) = receiver else {
+            return vec![callee.to_string(), Self::sql_routine_key(None, bare)];
+        };
+        let schema = Self::sql_unquoted(receiver.rsplit('.').next().unwrap_or(receiver));
+        let stated = Self::sql_routine_key(Some(schema), bare);
+        if self.symbol_index.contains_key(&stated) {
+            vec![stated]
+        } else if schema.is_empty() || Self::is_sql_system_schema(schema) {
+            Vec::new()
+        } else {
+            vec![Self::sql_routine_key(Some(""), bare)]
+        }
+    }
+
+    fn sql_unquoted(name: &str) -> &str {
+        let name = name.trim();
+        [('"', '"'), ('`', '`'), ('[', ']')]
+            .iter()
+            .find_map(|&(open, close)| name.strip_prefix(open)?.strip_suffix(close))
+            .unwrap_or(name)
+    }
+
+    /// Schemas and packages a database ships, where a user's routine is not:
+    /// PostgreSQL reserves `pg_` (its `pg_temp` holds the session's own), and
+    /// Oracle's packages are `DBMS_` and `UTL_`.
+    fn is_sql_system_schema(schema: &str) -> bool {
+        let schema = schema.to_ascii_lowercase();
+        matches!(
+            schema.as_str(),
+            "information_schema" | "sys" | "mysql" | "performance_schema"
+        ) || schema.starts_with("dbms_")
+            || schema.starts_with("utl_")
+            || (schema.starts_with("pg_") && !schema.starts_with("pg_temp"))
     }
 
     /// Whether a declaration of `kind` can never be what a bare call in

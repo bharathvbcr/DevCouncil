@@ -3230,6 +3230,11 @@ pub struct Extraction {
     /// non-PHP files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub php_namespace_scopes: Vec<PhpNamespaceScope>,
+    /// The schema each SQL routine's declaration writes, by the start of the
+    /// routine's symbol. A routine declared without one has no entry. Sorted;
+    /// empty for non-SQL files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sql_routine_schemas: Vec<SqlRoutineSchema>,
     /// Eligible compound sub-function AST blocks extracted from `Function` and
     /// `Method` bodies for sub-function clone detection.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3255,6 +3260,16 @@ pub struct Extraction {
     /// deterministic client-to-route seam resolution. Sorted and deduplicated.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub http_client_calls: Vec<HttpClientCallSite>,
+}
+
+/// The schema written in one SQL routine's declaration: `audit` for `CREATE
+/// FUNCTION audit.log_it(...)`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SqlRoutineSchema {
+    /// Start of the routine's symbol span.
+    pub start_byte: usize,
+    /// The schema as written, without its quotes.
+    pub schema: String,
 }
 
 /// One static process-invocation call site extracted from source code.
@@ -4347,6 +4362,7 @@ impl Extraction {
             csharp_project_root: None,
             php_uses: Vec::new(),
             php_namespace_scopes: Vec::new(),
+            sql_routine_schemas: Vec::new(),
             clone_blocks: self.clone_blocks.clone(),
             process_invocations: Vec::new(),
             go_binary_hints: Vec::new(),
@@ -4511,6 +4527,7 @@ impl Extraction {
             csharp_project_root: None,
             php_uses: Vec::new(),
             php_namespace_scopes: Vec::new(),
+            sql_routine_schemas: Vec::new(),
             clone_blocks: Vec::new(),
             process_invocations: Vec::new(),
             go_binary_hints: Vec::new(),
