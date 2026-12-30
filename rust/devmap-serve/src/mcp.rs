@@ -2999,7 +2999,7 @@ or line range.",
             }),
         ),
         "suspects" => (
-            "Which commits since a known-good revision could have caused a symptom. Runs the graph first and git second: the symptom names a symbol, the graph names everything that symbol transitively *depends on*, and only the byte spans of those symbols are blamed — a file's other lines cannot have caused this failure. The direction is deliberate and is the opposite of `devmap_blast`: a symptom is caused by its own body or by what it calls, never by its callers. An empty `suspects` with `complete: true` is a finding; with `complete: false` it is not, and `unavailable` says what could not be examined.",
+            "Which commits since a known-good revision could have caused a symptom. Runs the graph first and git second: the symptom names a symbol, the graph names everything that symbol transitively *depends on*, and the byte spans of those symbols are blamed. When the symptom is ambiguous (up to 32 matches are unioned), its cone holds 8 symbols or fewer, or no commit touched the cone, the blame recency of every line of the symptom's file is fused in: a commit found only there has evidence `unknown` and `touched` is empty. The direction is deliberate and is the opposite of `devmap_blast`: a symptom is caused by its own body or by what it calls, never by its callers. An empty `suspects` with `complete: true` is a finding; with `complete: false` it is not, and `unavailable` says what could not be examined.",
             json!({
                 "type": "object",
                 "properties": {
@@ -4015,10 +4015,13 @@ Candidate list to verify, not a delete list.",
                     "description": "Exact qualified symbol ID(s) or file node(s) analyzed. \
         Empty when the analysis was refused before resolving a single target."},
                 "suspects": {"type": "array",
-                    "description": "Ranked most-suspect first. `evidence` is the primary key and \
-        is a class, not a weight: `body_changed` beats `unknown` beats `moved_only`, and no \
-        amount of churn promotes a pure move above a proven behaviour change. `score` is a \
-        scaled integer comparable only within this report."},
+                    "description": "Ranked most-suspect first. `evidence` is a class, not a \
+        weight: `body_changed` beats `unknown` beats `moved_only`. Where symptom-file blame is \
+        fused in (see the tool description), rows sort by `score` first and `evidence` second. \
+        Otherwise they sort by `evidence` first and `score` second, so no amount of churn \
+        promotes a pure move above a proven behaviour change. `score` is a scaled integer \
+        comparable only within this report. A row whose `touched` is empty came from the \
+        symptom file's blame alone, and its `nearest_distance` is omitted."},
                 "cone_size": {"type": "integer",
                     "description": "Symbols the symptom transitively depends on."},
                 "blamed_symbols": {"type": "integer",
@@ -11234,6 +11237,24 @@ mod cache_open_stat_and_poison_tests {
             json!(-32602),
             "truly unknown tool must still return -32602: {unknown_reply}"
         );
+    }
+
+    /// `suspects` fuses symptom-file blame into some answers, so its published
+    /// text must say so and state both sort orders.
+    #[test]
+    fn suspects_publishes_the_fused_ranking_it_answers_with() {
+        let (description, _) = super::describe("suspects");
+        assert!(!description.contains("cannot have caused"), "{description}");
+        for wanted in ["symptom's file", "`touched` is empty", "ambiguous"] {
+            assert!(description.contains(wanted), "missing {wanted:?}: {description}");
+        }
+        let suspects = super::describe_output("suspects");
+        let rows = suspects["properties"]["suspects"]["description"]
+            .as_str()
+            .expect("suspects description");
+        for wanted in ["`score` first", "`evidence` first", "`nearest_distance` is omitted"] {
+            assert!(rows.contains(wanted), "missing {wanted:?}: {rows}");
+        }
     }
 
     #[test]
