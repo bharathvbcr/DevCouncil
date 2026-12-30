@@ -657,6 +657,57 @@ fn breaking_check_reads_the_clients_of_a_route_and_never_a_stale_verdict() {
     assert_eq!(route["missing_in_handler"], serde_json::json!(["age"]));
 }
 
+/// The scan reads 5,000 files at most. By name, the changed client and its
+/// handler come after them.
+#[test]
+fn a_changed_client_past_the_file_limit_is_compared_and_one_left_out_is_named() {
+    let repo = ScratchRepo::new("many-files");
+    let client = |key: &str| {
+        format!(
+            "async function load(url) {{\n  const res = await fetch('/api/me');\n  \
+             const data = await res.json();\n  await fetch(url);\n  return data.{key};\n}}\n"
+        )
+    };
+    for n in 0..5_000 {
+        write(&repo, &format!("b/{n:04}.py"), "");
+    }
+    write(
+        &repo,
+        "service.py",
+        "from flask import Flask\napp = Flask(__name__)\n\
+         @app.route('/api/me')\ndef me():\n    return {'name': 1}\n",
+    );
+    write(&repo, "web.ts", &client("name"));
+    write(&repo, "app.ts", &client("name"));
+    let base = repo.commit("base");
+    write(&repo, "web.ts", &client("name + 1"));
+    write(&repo, "app.ts", &client("name + 1"));
+    repo.commit("the clients change");
+    repo.build();
+    let check = || json_report(&repo, &["breaking-check", "--base", &base]);
+    // The call whose URL is not written out does not take the answer away.
+    let report = check();
+    assert_eq!(report["verdict"], "pass", "{report}");
+    write(&repo, "web.ts", &client("age"));
+    let report = check();
+    assert_eq!(report["verdict"], "blocking", "{report}");
+    assert_eq!(report["degraded"], serde_json::json!([]), "{report}");
+
+    // The other client is too large to search. The break that was found stands,
+    // and without it there is no verdict, on the second run as on the first.
+    let large = format!("{}//{}\n", client("age"), " ".repeat(1 << 20));
+    write(&repo, "app.ts", &large);
+    let report = check();
+    assert_eq!(report["verdict"], "blocking", "{report}");
+    assert_eq!(report["degraded"][0]["code"], "route_scan_incomplete");
+    write(&repo, "web.ts", &client("name"));
+    for report in [check(), check()] {
+        assert_eq!(report["verdict"], "degraded", "{report}");
+        assert_eq!(report["degraded"][0]["code"], "route_scan_incomplete");
+        assert_eq!(report["cache_stats"]["range_cache_hit"], false, "{report}");
+    }
+}
+
 /// Git names neither a file edited in a nested repository nor an ignored one,
 /// and names a large asset only after reading it. The files the index holds are
 /// compared instead, and an edited tree replaces the verdict of the last one.

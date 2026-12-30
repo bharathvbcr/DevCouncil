@@ -338,7 +338,8 @@ Verifies the working-tree diff for `TASK_ID` through Go `verify.Run()`: no-work,
 
 `devcouncil pr-gate` judges a commit range. Exit 0 is a pass, 1 a blocking finding, 2 a check that could not run (`degraded`). `notices` in the report never change the outcome.
 
-- **A changed file that cannot be read** at the merge base degrades its preview, and changed lines that cannot be read degrade breaking-check. What was found is still reported.
+- **A changed file that cannot be read** at the merge base degrades its preview, and changed lines that cannot be read degrade breaking-check. What was found is still reported. `route_scan_incomplete` means that a changed file, or a handler of a route whose client changed, was not searched for API calls.
+- **Response fields** are compared only for routes whose client file changed. A change of only the handler is not checked against its clients. Files over 1 MiB are not in the index and are left out of this comparison without a message.
 - **Another base commit.** When diff-check compared against a commit other than the merge base, the gate degrades with `diff_check_base_mismatch` and keeps the findings.
 - **Merge results** withhold secret-spelled paths.
 
