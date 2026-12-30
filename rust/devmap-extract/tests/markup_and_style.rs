@@ -567,3 +567,55 @@ fn long_css_declarations_and_at_rules_emit_no_call_sites() {
         css.references
     );
 }
+
+/// An event handler is the one text in markup still scanned for calls. The
+/// scan's edge cases used to be held by `url(...)` in a stylesheet.
+#[test]
+fn an_event_handler_scan_survives_hostile_text_and_stops_at_its_cap() {
+    use devmap_extract::model::{ParseOutcome, MAX_CALL_BLIND_SITES};
+
+    let page =
+        |body: &str| extract_file("page.html", &format!("<html><body>{body}</body></html>\n"));
+    for (what, body, callee) in [
+        (
+            "unclosed call",
+            "<b onclick=\"kept(\">x</b>".to_string(),
+            "kept",
+        ),
+        (
+            "non-ASCII callee",
+            "<b onclick=\"名前()\">x</b>".to_string(),
+            "名前",
+        ),
+        (
+            "NUL and an emoji before it",
+            "<b title=\"\0😀\" onclick=\"kept()\">x</b>".to_string(),
+            "kept",
+        ),
+    ] {
+        assert_eq!(call_sites(&page(&body)), [callee], "{what}");
+    }
+
+    let handlers = |count: usize| page(&"<b onclick=\"handler()\">x</b>\n".repeat(count));
+    let recorded = |extraction: &Extraction| {
+        extraction
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::Call && r.name == "handler")
+            .count()
+    };
+    let full = handlers(MAX_CALL_BLIND_SITES);
+    assert_eq!(recorded(&full), MAX_CALL_BLIND_SITES);
+    let cut = handlers(MAX_CALL_BLIND_SITES + 1);
+    assert_eq!(recorded(&cut), MAX_CALL_BLIND_SITES);
+    for (extraction, dropped) in [(&full, false), (&cut, true)] {
+        let ParseOutcome::Fallback { reason } = &extraction.parse_outcome else {
+            panic!("{:?}", extraction.parse_outcome);
+        };
+        assert_eq!(
+            reason.contains("1 call site(s) dropped"),
+            dropped,
+            "{reason}"
+        );
+    }
+}

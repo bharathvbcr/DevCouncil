@@ -1335,6 +1335,10 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// is declared in. A Rust function-pointer field has no collection element. An
 /// earlier payload of these files has other symbols, calls and spans.
 ///
+/// 160 also stops reading a CSS value function (`url()`, `rgb()`, `calc()`) as a
+/// call. An earlier payload of a stylesheet has a `Call` reference for each, which
+/// the ledger lists as an unresolved call.
+///
 /// 160 also indexes static, non-computed data property keys of module-level `const`
 /// object literals and `StyleSheet.create({...})` calls in JS/JSX/TS/TSX as
 /// `SymbolKind::Field` nodes and `JsObjectPart::Field` entries. An earlier

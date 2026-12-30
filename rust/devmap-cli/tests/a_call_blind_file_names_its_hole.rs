@@ -339,6 +339,13 @@ fn hostile_call_blind_inputs_stay_named_and_bounded() {
     .unwrap();
     std::fs::write(root.join("uni.css"), ".a { background: 名前(); }\n").unwrap();
     std::fs::write(root.join("run.sh"), "kept\n").unwrap();
+    // An event handler is the one place markup text is still scanned for calls.
+    let mut capped_html = String::from("<!DOCTYPE html><html><body>\n");
+    for _ in 0..8_001 {
+        capped_html.push_str("<b onclick=\"handler()\">x</b>\n");
+    }
+    capped_html.push_str("</body></html>\n");
+    std::fs::write(root.join("capped.html"), capped_html).unwrap();
     let mut capped_css = String::new();
     for index in 0..8_001 {
         capped_css.push_str(&format!(".a{index} {{ background: url(x); }}\n"));
@@ -479,6 +486,11 @@ fn hostile_call_blind_inputs_stay_named_and_bounded() {
     assert!(
         css_gap.contains("symbol list is a prefix") && !css_gap.contains("call"),
         "CSS emits no calls so capped.css should only report the declaration cap, not dropped calls: {css_gap}"
+    );
+    let html_gap = gap_reason("capped.html");
+    assert!(
+        html_gap.contains("dropped") && html_gap.contains("call"),
+        "a capped page says its call list is a prefix: {html_gap}"
     );
     // Nothing was dropped from the HCL file, so it carries no call-blind gap
     // and no "dropped" note.
