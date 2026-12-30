@@ -948,7 +948,7 @@ fn handler_span(line_count: usize, handler: &Value) -> Option<(usize, usize)> {
 /// read as missing from the handler. A handler in a secret file is answered
 /// the same way: its keys are read from the source by pattern, which also
 /// matches inside a string.
-pub fn handler_return_keys(text: &str, handler: &Value) -> Option<Vec<String>> {
+fn handler_return_keys(text: &str, handler: &Value) -> Option<Vec<String>> {
     let chunk = handler_text(text, handler)?;
     let pat = patterns();
     let mut keys: BTreeSet<String> = BTreeSet::new();

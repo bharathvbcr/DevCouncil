@@ -9,8 +9,8 @@ use std::path::Path;
 use devmap_extract::route_sites::{scan_file, ScannedRouteSiteRow};
 use devmap_extract::secret::is_secret_path;
 use devmap_query::api_routes::{
-    api_impact_over, graph_has_routes, handler_return_keys, handler_text, route_map_for_change,
-    shape_check_over, site_calls_route, ScanBudget,
+    api_impact_over, graph_has_routes, handler_text, route_map_for_change, shape_check_over,
+    site_calls_route, ScanBudget,
 };
 use devmap_query::{Cancel, StackedStore};
 use devmap_store::Store;
@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 
 use crate::git::normalize_path;
 use crate::model::{CachedSymbolDecl, DegradedReason, RouteContractFinding};
+use crate::returns::HandlerText;
 
 /// What the route check found.
 #[derive(Debug)]
@@ -238,7 +239,7 @@ fn evaluate_route_contracts_over_graph(
         let mut missing_in_handler: Vec<String> = Vec::new();
         if check["verdict"] == "mismatch" {
             let writes_keys_out = row["handler_keys"] != json!([]);
-            let mentioned = versions.words_of(&handlers);
+            let mentioned = versions.text_of(&handlers).words;
             let missing = check["missing_in_handler"].as_array().into_iter().flatten();
             for key in missing.filter_map(Value::as_str) {
                 let readers = readers_of(row, key);
@@ -313,12 +314,12 @@ const UNKNOWN_FIELDS: &str = "(the change of the handler could not be read)";
 /// What a change took out of the handlers of one route.
 #[derive(Default)]
 struct HandlerEdit {
-    /// Words that a handler had before and that none has now.
+    /// What a handler named or wrote out before and none does now.
     lost: BTreeSet<String>,
-    /// The words of the handlers now, when one of them has no earlier version:
-    /// it is new, or it was moved or renamed.
-    appeared: Option<BTreeSet<String>>,
-    /// The keys that the changed handlers wrote out before.
+    /// The handlers now, when one of them has no earlier version: it is new, or it
+    /// was moved or renamed.
+    appeared: Option<HandlerText>,
+    /// The fields that the changed handlers wrote out before.
     wrote_out: BTreeSet<String>,
     unreadable: bool,
 }
@@ -326,17 +327,12 @@ struct HandlerEdit {
 impl HandlerEdit {
     /// Which of the keys that clients `read` this change may have taken away.
     fn keys_in_doubt(&self, read: &BTreeSet<&str>) -> BTreeSet<String> {
-        let mut keys: BTreeSet<String> = read
-            .iter()
-            .filter(|key| {
-                self.lost.contains(**key)
-                    || self
-                        .appeared
-                        .as_ref()
-                        .is_some_and(|now| !now.contains(**key))
-            })
-            .map(|key| key.to_string())
-            .collect();
+        let gone = |key: &str| {
+            let appeared = self.appeared.as_ref();
+            self.lost.contains(key) || appeared.is_some_and(|now| !now.can_return(key))
+        };
+        let keys = read.iter().filter(|key| gone(key));
+        let mut keys: BTreeSet<String> = keys.map(ToString::to_string).collect();
         if self.unreadable && !read.is_empty() {
             keys.insert(UNKNOWN_FIELDS.to_string());
         }
@@ -418,35 +414,34 @@ impl<'a> Versions<'a> {
         self.calls_before.get(path)?.as_deref()
     }
 
-    /// The words of one handler. `None` when its lines are not known, as in an
-    /// index that is older than the file.
-    fn words_now(&mut self, handler: &Value) -> Option<BTreeSet<String>> {
+    /// One handler. `None` when its lines are not known, as in an index that is
+    /// older than the file.
+    fn text_now(&mut self, handler: &Value) -> Option<HandlerText> {
         let path = handler["path"].as_str()?;
         let root = self.repo_root;
         let source = self.now.entry(path.to_string()).or_insert_with(|| {
             let limit = devmap_extract::MAX_SOURCE_BYTES;
             devmap_extract::safe_fs::read_repo_source(Some(root), path, limit).ok()
         });
-        Some(words(&handler_text(source.as_deref()?, handler)?))
+        let text = handler_text(source.as_deref()?, handler)?;
+        Some(HandlerText::read(path, &text))
     }
 
-    fn words_of(&mut self, handlers: &[&Value]) -> BTreeSet<String> {
-        let words = handlers
-            .iter()
-            .filter_map(|handler| self.words_now(handler));
-        words.flatten().collect()
+    /// The handlers of one route whose lines are known.
+    fn text_of(&mut self, handlers: &[&Value]) -> HandlerText {
+        HandlerText::join(handlers.iter().filter_map(|handler| self.text_now(handler)))
     }
 
     fn edit_of(&mut self, handlers: &[&Value]) -> HandlerEdit {
         let mut edit = HandlerEdit::default();
-        let now = self.words_of(handlers);
+        let now = self.text_of(handlers);
         for handler in handlers {
             let path = handler["path"].as_str().unwrap_or_default();
             // The keys of a secret file are not read, here or by the shape check.
             if !self.changed.paths.contains(path) || is_secret_path(path) {
                 continue;
             }
-            if self.words_now(handler).is_none() {
+            if self.text_now(handler).is_none() {
                 edit.unreadable = true;
                 continue;
             }
@@ -455,17 +450,15 @@ impl<'a> Versions<'a> {
             match before.or_insert_with(|| read(path).map_err(|_| ())) {
                 Err(()) => edit.unreadable = true,
                 Ok(before) => {
-                    let span = before.as_ref().and_then(|file| {
-                        let span = span_before(file, path, handler)?;
-                        Some((file, handler_text(&file.source, &span)?, span))
-                    });
-                    let Some((file, text, span)) = span else {
+                    let old = before.as_ref();
+                    let Some(old) = old.and_then(|file| text_before(file, path, handler)) else {
                         edit.appeared = Some(now.clone());
                         continue;
                     };
-                    edit.lost.extend(words(&text).difference(&now).cloned());
-                    let keys = handler_return_keys(&file.source, &span);
-                    edit.wrote_out.extend(keys.into_iter().flatten());
+                    let unnamed = old.words.difference(&now.words);
+                    let unwritten = old.returned.iter().filter(|field| !now.can_return(field));
+                    edit.lost.extend(unnamed.chain(unwritten).cloned());
+                    edit.wrote_out.extend(old.returned);
                 }
             }
         }
@@ -473,8 +466,8 @@ impl<'a> Versions<'a> {
     }
 }
 
-/// The lines of `handler`, now in the file at `path`, before the change.
-fn span_before(before: &FileBefore, path: &str, handler: &Value) -> Option<Value> {
+/// `handler`, now in the file at `path`, before the change.
+fn text_before(before: &FileBefore, path: &str, handler: &Value) -> Option<HandlerText> {
     // A qualified name spells its file, and the file can have moved.
     let id = handler["id"].as_str().unwrap_or_default();
     let name = id.strip_prefix(path).unwrap_or(id);
@@ -482,14 +475,9 @@ fn span_before(before: &FileBefore, path: &str, handler: &Value) -> Option<Value
         let own = decl.qualified_name.as_str();
         own.strip_prefix(before.path.as_str()).unwrap_or(own) == name
     })?;
-    Some(json!({"path": before.path, "line": decl.start_line, "end_line": decl.end_line}))
-}
-
-fn words(text: &str) -> BTreeSet<String> {
-    text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
-        .filter(|word| !word.is_empty())
-        .map(str::to_string)
-        .collect()
+    let span = json!({"path": before.path, "line": decl.start_line, "end_line": decl.end_line});
+    let text = handler_text(&before.source, &span)?;
+    Some(HandlerText::read(&before.path, &text))
 }
 
 #[cfg(test)]
@@ -792,8 +780,8 @@ mod tests {
         }
     }
 
-    /// Only the handler changed. A field that it no longer mentions and a client
-    /// reads is a reason to look; a field that it still mentions is not, however
+    /// Only the handler changed. A field that it no longer returns and a client
+    /// reads is a reason to look; a field that it can still return is not, however
     /// it is returned, and neither is one that was missing before.
     #[test]
     fn a_changed_handler_is_in_doubt_by_the_fields_it_no_longer_mentions() {
@@ -837,6 +825,31 @@ mod tests {
         .enumerate()
         {
             assert_eq!(doubt(&format!("same{n}"), &both, &body(now), "age"), "");
+        }
+        // Taken out of what the handler writes out, and named in another place.
+        for (n, now) in [
+            "return {\"name\": 1}  # the age is gone",
+            "log(age=2); return {\"name\": 1}",
+            "return {\"name\": age}",
+            "return {\"name\": {\"age\": 2}}",
+            "return {\"name\": \"age\"}, 200",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let found = doubt(&format!("named{n}"), &both, &body(now), "age");
+            assert!(found.ends_with(": GET /api/me: age"), "{now}: {found}");
+        }
+        // What is returned is not written out in full, so naming it is enough.
+        for (n, now) in [
+            "out = {\"name\": 1, \"age\": 2}; return out",
+            "return {\"name\": 1, **more(age=2)}",
+            "return {\"name\": 1}.also(\"age\", 2)",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(doubt(&format!("open{n}"), &both, &body(now), "age"), "");
         }
         // Shorter than the graph says: the index is older than the file.
         let grown = Tree::of("grown", &[("c.ts", &client("age"))]);
