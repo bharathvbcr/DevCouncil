@@ -1066,7 +1066,7 @@ fn a_held_count_is_never_what_a_stamp_is_written_from() {
             .expect("partial loss");
         let stamp = Store::connection_stamp(&conn).expect("stamp");
         let whole = usize::try_from(symbols).expect("count");
-        *store.fts_reachable.lock().expect("memo") = Some(Keyed::new(gen_id, stamp, whole));
+        *store.caches.fts_reachable.lock().expect("memo") = Some(Keyed::new(gen_id, stamp, whole));
     }
     let reason = degraded(&store, &db_path);
     assert!(names_a_partial_loss(reason.as_deref()), "{reason:?}");

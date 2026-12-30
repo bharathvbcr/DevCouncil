@@ -1,6 +1,6 @@
 use super::{
-    integrity::FtsVouch, refusal, sidecar_links, GenerationChecks, LazyWalk, ReaderMemory,
-    SidecarLinks, Store, WriterLock, WriterLockWait,
+    integrity::FtsVouch, refusal, sidecar_links, GenerationChecks, ReaderMemory,
+    SharedGenerationCaches, SidecarLinks, Store, WriterLock, WriterLockWait,
 };
 use crate::schema::CURRENT_SCHEMA_VERSION;
 use rusqlite::{Connection, Result, TransactionBehavior};
@@ -368,21 +368,10 @@ impl Store {
         };
         Ok(Self {
             conn: Mutex::new(conn),
-            edge_index: Mutex::new(None),
-            summary_snapshot: Mutex::new(None),
-            scoped_attribution_cache: Mutex::new(None),
-            docstrings_cache: Mutex::new(None),
-            generation_counts: Mutex::new(None),
-            fts_reachable: Mutex::new(None),
-            generation_analysis_status: Mutex::new(None),
+            caches: std::sync::Arc::new(SharedGenerationCaches::new()),
             generation_checks: Mutex::new(GenerationChecks::default()),
             store_health_cache: Mutex::new(None),
-            source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
-            source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                false,
-            )),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
-            lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: Some(path.to_path_buf()),
             read_only: true,
             full_text_damage,
@@ -663,21 +652,10 @@ impl Store {
         };
         let store = Self {
             conn: Mutex::new(conn),
-            edge_index: Mutex::new(None),
-            summary_snapshot: Mutex::new(None),
-            scoped_attribution_cache: Mutex::new(None),
-            docstrings_cache: Mutex::new(None),
-            generation_counts: Mutex::new(None),
-            fts_reachable: Mutex::new(None),
-            generation_analysis_status: Mutex::new(None),
+            caches: std::sync::Arc::new(SharedGenerationCaches::new()),
             generation_checks: Mutex::new(GenerationChecks::default()),
             store_health_cache: Mutex::new(None),
-            source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
-            source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                false,
-            )),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
-            lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: Some(path.to_path_buf()),
             read_only,
             full_text_damage,
@@ -1682,21 +1660,10 @@ impl Store {
 
         Ok(Self {
             conn: Mutex::new(conn),
-            edge_index: Mutex::new(None),
-            summary_snapshot: Mutex::new(None),
-            scoped_attribution_cache: Mutex::new(None),
-            docstrings_cache: Mutex::new(None),
-            generation_counts: Mutex::new(None),
-            fts_reachable: Mutex::new(None),
-            generation_analysis_status: Mutex::new(None),
+            caches: std::sync::Arc::new(SharedGenerationCaches::new()),
             generation_checks: Mutex::new(GenerationChecks::default()),
             store_health_cache: Mutex::new(None),
-            source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
-            source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                false,
-            )),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
-            lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: Some(path.to_path_buf()),
             read_only: true,
             full_text_damage: None,
@@ -1720,21 +1687,10 @@ impl Store {
         Self::migrate(&mut conn, ":memory:")?;
         Ok(Self {
             conn: Mutex::new(conn),
-            edge_index: Mutex::new(None),
-            summary_snapshot: Mutex::new(None),
-            scoped_attribution_cache: Mutex::new(None),
-            docstrings_cache: Mutex::new(None),
-            generation_counts: Mutex::new(None),
-            fts_reachable: Mutex::new(None),
-            generation_analysis_status: Mutex::new(None),
+            caches: std::sync::Arc::new(SharedGenerationCaches::new()),
             generation_checks: Mutex::new(GenerationChecks::default()),
             store_health_cache: Mutex::new(None),
-            source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
-            source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                false,
-            )),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
-            lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: None,
             read_only: false,
             full_text_damage: None,
