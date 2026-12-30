@@ -242,3 +242,196 @@ fn an_analysis_changed_behind_the_store_is_read_again() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn one_symbols_edges_are_the_edges_with_an_endpoint_matching_it() {
+    let (store, _, latest, dir) = two_generations("sym-edges");
+    assert_eq!(store.edge_snapshot_decode_calls(), 0);
+    for symbol in [
+        "src/a.py::opened",
+        "src/b.py::shared",
+        "src/b.py::inner",
+        "src/c.py::unused",
+        "src/absent.py::missing",
+    ] {
+        for min_confidence in [0.0f32, 0.95] {
+            for (side, out_ok, in_ok) in [
+                (SymbolEdgeSide::Outbound, true, false),
+                (SymbolEdgeSide::Inbound, false, true),
+                (SymbolEdgeSide::Either, true, true),
+            ] {
+                let conn = lock_conn(&store.conn).unwrap();
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
+                                e.edge_kind, e.confidence, e.resolution
+                         FROM generation_edges e
+                         JOIN paths sp ON sp.id = e.source_file_id
+                         JOIN paths tp ON tp.id = e.target_file_id
+                         WHERE e.generation_id = ?1
+                           AND ((?4 AND e.source_symbol = ?2) OR (?5 AND e.target_symbol = ?2))
+                           AND CAST(ROUND(e.confidence * 1000) AS INTEGER)
+                               >= CAST(ROUND(?3 * 1000) AS INTEGER)",
+                    )
+                    .unwrap();
+                let mut whole: Vec<StoredEdge> = stmt
+                    .query_map(
+                        params![latest, symbol, min_confidence, out_ok, in_ok],
+                        |row| {
+                            Ok(StoredEdge {
+                                source_file: row.get(0)?,
+                                target_file: row.get(1)?,
+                                source_symbol: row.get(2)?,
+                                target_symbol: row.get(3)?,
+                                edge_kind: row.get(4)?,
+                                confidence: row.get(5)?,
+                                resolution: row.get(6)?,
+                            })
+                        },
+                    )
+                    .unwrap()
+                    .collect::<Result<_>>()
+                    .unwrap();
+                whole.sort_by(|left, right| {
+                    f64::from(right.confidence)
+                        .total_cmp(&f64::from(left.confidence))
+                        .then_with(|| left.source_file.cmp(&right.source_file))
+                        .then_with(|| left.target_file.cmp(&right.target_file))
+                        .then_with(|| left.source_symbol.cmp(&right.source_symbol))
+                        .then_with(|| left.target_symbol.cmp(&right.target_symbol))
+                        .then_with(|| left.edge_kind.cmp(&right.edge_kind))
+                        .then_with(|| left.resolution.cmp(&right.resolution))
+                });
+                drop(stmt);
+                drop(conn);
+
+                let scoped = store
+                    .edges_for_symbols_in_generation(latest, &[symbol], side, min_confidence, None)
+                    .unwrap();
+                assert_eq!(scoped, whole, "{symbol} {side:?} at {min_confidence}");
+                if side == SymbolEdgeSide::Either {
+                    let latest_scoped = store
+                        .latest_edges_for_symbol(symbol, min_confidence)
+                        .unwrap();
+                    assert_eq!(latest_scoped, whole, "latest_edges_for_symbol {symbol}");
+                }
+            }
+        }
+    }
+    assert_eq!(
+        store.edge_snapshot_decode_calls(),
+        0,
+        "indexed symbol edge lookups must never decode generation_edge_snapshots"
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn one_symbols_edges_are_looked_up_by_each_symbol_index() {
+    let (store, _, latest, dir) = two_generations("sym-plan");
+    let conn = lock_conn(&store.conn).unwrap();
+    for (side, expected_indexes) in [
+        (
+            SymbolEdgeSide::Outbound,
+            vec![crate::schema::EDGE_FACTS_SOURCE_SYMBOL_INDEX],
+        ),
+        (
+            SymbolEdgeSide::Inbound,
+            vec![crate::schema::EDGE_FACTS_TARGET_SYMBOL_INDEX],
+        ),
+        (
+            SymbolEdgeSide::Either,
+            vec![
+                crate::schema::EDGE_FACTS_SOURCE_SYMBOL_INDEX,
+                crate::schema::EDGE_FACTS_TARGET_SYMBOL_INDEX,
+            ],
+        ),
+    ] {
+        let plan: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                Store::edges_for_symbol_sql(side)
+            ))
+            .unwrap()
+            .query_map(params![latest, 1, 0.0], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap();
+        for idx in expected_indexes {
+            assert!(
+                plan.iter().any(|step| step.contains(idx)),
+                "{side:?} missing {idx}: {plan:#?}"
+            );
+        }
+        assert!(
+            !plan.iter().any(|step| step.starts_with("SCAN e")),
+            "{side:?} unexpectedly scanned edge_facts: {plan:#?}"
+        );
+    }
+    drop(conn);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cold_edge_readiness_falls_back_when_indexes_missing_or_anomaly_present() {
+    let (store, _, latest, dir) = two_generations("cold-ready");
+    let db_path = dir.join("devmap.sqlite");
+    assert!(matches!(
+        store.cold_edge_readiness().unwrap(),
+        ColdEdgeReadiness::Indexed { generation, .. } if generation == latest
+    ));
+    assert_eq!(store.edge_snapshot_decode_calls(), 0);
+
+    // Warming the cache switches readiness to Cached so daemon/MCP keeps using memory.
+    let _ = store.generation_edges().unwrap().unwrap();
+    assert_eq!(store.edge_snapshot_decode_calls(), 1);
+    assert!(matches!(
+        store.cold_edge_readiness().unwrap(),
+        ColdEdgeReadiness::Cached(generation, _) if generation == latest
+    ));
+    drop(store);
+
+    // Dropping one of the optional symbol indexes keeps read-only open working
+    // and routes cold_edge_readiness to Fallback.
+    let raw = Connection::open(&db_path).unwrap();
+    raw.execute_batch(&format!(
+        "DROP INDEX {};",
+        crate::schema::EDGE_FACTS_TARGET_SYMBOL_INDEX
+    ))
+    .unwrap();
+    drop(raw);
+
+    let ro = Store::open_read_only(&db_path).unwrap();
+    assert!(matches!(
+        ro.cold_edge_readiness().unwrap(),
+        ColdEdgeReadiness::Fallback
+    ));
+    drop(ro);
+
+    // Re-opening read-write heals the missing index automatically.
+    let healed = Store::open(&db_path).unwrap();
+    assert!(matches!(
+        healed.cold_edge_readiness().unwrap(),
+        ColdEdgeReadiness::Indexed { generation, .. } if generation == latest
+    ));
+    drop(healed);
+
+    // Out-of-band live edge anomaly also forces Fallback.
+    let raw = Connection::open(&db_path).unwrap();
+    raw.execute(
+        "UPDATE edge_facts SET resolution = NULL WHERE valid_to IS NULL",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+
+    let ro = Store::open_read_only(&db_path).unwrap();
+    assert!(matches!(
+        ro.cold_edge_readiness().unwrap(),
+        ColdEdgeReadiness::Fallback
+    ));
+    drop(ro);
+    std::fs::remove_dir_all(dir).unwrap();
+}

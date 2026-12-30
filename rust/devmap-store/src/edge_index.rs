@@ -933,6 +933,19 @@ impl GenerationEdges {
             .finish_with_stored_evidence(analysis, EdgeOrder::AsPushed)?)
     }
 
+    /// Build a compact [`GenerationEdges`] in canonical `ReadOrder` for a
+    /// SQLite-fetched neighborhood subgraph of `generation`, reading each
+    /// edge's stored resolution evidence and stamping `generation`.
+    pub fn from_stored_subgraph(
+        generation: u32,
+        edges: &[StoredEdge],
+        analysis: Option<AnalysisDisclosure>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self::builder_over(edges)?
+            .finish_with_stored_evidence(analysis, EdgeOrder::ReadOrder)?
+            .with_generation(generation))
+    }
+
     fn builder_over(edges: &[StoredEdge]) -> Result<GenerationEdgesBuilder, UnknownEdgeKind> {
         let mut builder = GenerationEdgesBuilder::with_capacity(edges.len());
         for edge in edges {

@@ -2557,6 +2557,8 @@ SELECT g.id            AS generation_id,
 
 CREATE INDEX IF NOT EXISTS idx_edge_rows_source ON edge_facts(source_file_id);
 CREATE INDEX IF NOT EXISTS idx_edge_rows_target ON edge_facts(target_file_id);
+CREATE INDEX IF NOT EXISTS idx_edge_facts_source_symbol ON edge_facts(source_id, valid_to);
+CREATE INDEX IF NOT EXISTS idx_edge_facts_target_symbol ON edge_facts(target_id, valid_to);
 CREATE INDEX IF NOT EXISTS idx_edge_rows_closed
     ON edge_facts(valid_to) WHERE valid_to IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_edge_rows_confidence_mismatch
@@ -2716,6 +2718,20 @@ SELECT l.generation_id     AS generation_id,
 /// neither demanded by the index gate nor replayed against the view. Each name
 /// is declared again on the table that replaced it.
 pub const RELATIONS_MOVED_BY_V47: &[&str] = &["unresolved_rows", "payload_literals", "edge_rows"];
+
+/// Additive symbol-ID indexes on `edge_facts` introduced within schema 48 so
+/// cold uncached `explore`, `impact`, and `ask` traversals can read symbol
+/// neighborhoods via SQLite instead of decoding `generation_edge_snapshots`.
+pub const EDGE_FACTS_SOURCE_SYMBOL_INDEX: &str = "idx_edge_facts_source_symbol";
+pub const EDGE_FACTS_TARGET_SYMBOL_INDEX: &str = "idx_edge_facts_target_symbol";
+
+/// Additive indexes introduced within schema 48. Writer opens recreate them
+/// via `heal_declared_indexes`, while read-only opens still admit older schema
+/// 48 stores that predate them and fall back cleanly at query time.
+pub const OPTIONAL_READ_INDEXES: &[&str] = &[
+    EDGE_FACTS_SOURCE_SYMBOL_INDEX,
+    EDGE_FACTS_TARGET_SYMBOL_INDEX,
+];
 
 pub const CURRENT_SCHEMA_VERSION: i32 = 48;
 
