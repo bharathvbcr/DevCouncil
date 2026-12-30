@@ -52,6 +52,7 @@ devmap-analyze = { path = "../devmap-analyze" }
 devmap-store = { path = "../devmap-store" }
 dc-store = { path = "../dc-store" }
 devmap-query = { path = "../devmap-query" }
+devmap-mq = { path = "../devmap-mq" }
 devmap-wire-budget = { path = "../devmap-wire-budget" }
 dc-regress = { path = "../dc-regress" }
 dc-regress-store = { path = "../dc-regress-store" }

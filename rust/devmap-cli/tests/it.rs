@@ -134,6 +134,7 @@ mod prgate_bundle_cli;
 // Both of its tests read Linux `/proc`; on other targets it would compile to
 // nothing but unused helpers.
 mod merge_queue_plan_cli;
+mod mq_cli;
 #[cfg(target_os = "linux")]
 mod process_inspection_hardening;
 mod receiver_aware_shadowing_cli;

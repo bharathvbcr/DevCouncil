@@ -484,6 +484,7 @@ dependencies = [
  "dc-store",
  "devmap-analyze",
  "devmap-extract",
+ "devmap-mq",
  "devmap-query",
  "devmap-resolve",
  "devmap-serve",
@@ -554,6 +555,20 @@ dependencies = [
  "tree-sitter-svelte-ng",
  "tree-sitter-swift",
  "tree-sitter-typescript",
+]
+
+[[package]]
+name = "devmap-mq"
+version = "0.2.5"
+dependencies = [
+ "anyhow",
+ "dc-proc",
+ "dc-redact",
+ "devmap-query",
+ "devmap-store",
+ "serde",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]

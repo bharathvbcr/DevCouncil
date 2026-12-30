@@ -498,6 +498,11 @@ impl Cli {
                 "merge-queue-plan",
                 &["--limit", "--max-targets", "--max-json-bytes"],
             ),
+            Commands::Mq(args) => match &args.action {
+                commands::mq::MqAction::Plan { .. } => spec("mq plan", &["--max-json-bytes"]),
+                commands::mq::MqAction::Run { .. } => spec("mq run", &["--max-json-bytes"]),
+                commands::mq::MqAction::Status { .. } => spec("mq status", &["--max-json-bytes"]),
+            },
             Commands::ContextPack(_) => spec(
                 "context-pack",
                 &[
@@ -1164,6 +1169,10 @@ pub(crate) enum Commands {
     #[command(name = "merge-queue-plan")]
     MergeQueuePlan(commands::merge_queue_plan::Args),
 
+    /// Local-first Semantic Merge Queue: plan, test, bisect, and land PR batches.
+    #[command(name = "mq")]
+    Mq(commands::mq::Args),
+
     /// Audit Lean 4 (`.lean`) Trusted Computing Base (TCB) boundaries and soundness holes.
     #[command(name = "lean-tcb")]
     LeanTcb(commands::lean_tcb::Args),
@@ -1768,6 +1777,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             *max_targets,
             *limit,
         ),
+        Commands::Mq(_) => Ok(()),
     }
 }
 

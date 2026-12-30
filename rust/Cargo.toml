@@ -27,6 +27,7 @@ members = [
     "devmap-analyze",
     "devmap-store",
     "devmap-query",
+    "devmap-mq",
     "devmap-wire-budget",
     "devmap-serve",
     "devmap-cli",

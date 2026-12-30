@@ -1,0 +1,22 @@
+[package]
+name = "devmap-mq"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Local-first Semantic Merge Queue orchestrator for devmap: speculative merges, Forge bundle execution, binary-search bisection, and GitHub landing"
+
+[dependencies]
+anyhow.workspace = true
+dc-proc = { path = "../dc-proc" }
+dc-redact = { path = "../dc-redact" }
+devmap-query = { path = "../devmap-query" }
+devmap-store = { path = "../devmap-store" }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -520,7 +520,7 @@ devmap logs [--tail N] [--path] [--hook]   # Durable log of mcp/serve/hook, kept
 ### Complete `devmap` Subcommand Reference
 
 <!-- BEGIN GENERATED: devmap-commands -->
-Live `devmap` CLI subcommands (69 commands from `Cli::command()` in `rust/devmap-cli/src/cli.rs`):
+Live `devmap` CLI subcommands (70 commands from `Cli::command()` in `rust/devmap-cli/src/cli.rs`):
 
 | Subcommand | Aliases | Summary |
 |---|---|---|
@@ -584,6 +584,7 @@ Live `devmap` CLI subcommands (69 commands from `Cli::command()` in `rust/devmap
 | `devmap breaking-check` | — | Evaluate breaking changes (symbol deltas, transitive callers, route contracts) over a git range. |
 | `devmap semantic-conflicts` | — | Compare two git branches/revisions or worktrees for semantic conflicts. |
 | `devmap merge-queue-plan` | — | Plan an N-by-N merge queue across branches/revisions or worktrees. A repository whose path contains `:` (`;` on Windows) gets a degraded plan: its merges are not checked with `git merge-tree`. |
+| `devmap mq` | — | Local-first Semantic Merge Queue: plan, test, bisect, and land PR batches. |
 | `devmap lean-tcb` | — | Audit Lean 4 (`.lean`) Trusted Computing Base (TCB) boundaries and soundness holes. |
 | `devmap html` | — | Render the graph as one self-contained HTML file. |
 | `devmap hook` | — | Host-neutral hook entry point for Claude Code, Cursor, and Codex. |
