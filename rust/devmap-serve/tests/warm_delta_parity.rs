@@ -584,3 +584,90 @@ fn drain_of_an_over_limit_file_records_it_once_and_keeps_every_file() {
     assert_eq!(store.latest_generation_id().unwrap(), recorded);
     assert_recorded();
 }
+
+/// A Go file the index never held still decides an answer: while it is in the
+/// package directory, "the one method of this name" is not proven. Its removal
+/// changes no row and no inventory, and must still resolve again.
+fn removed_unindexed_go_file_resolves_again(label: &str, restart: bool) {
+    let ws = ParityWorkspace::new(label);
+    fs::create_dir_all(ws.root.join(".git")).unwrap();
+    ws.write(".gitignore", "api/hidden.go\n");
+    ws.write("go.mod", "module example.com/hidden\n\ngo 1.22\n");
+    ws.write(
+        "api/job.go",
+        "package api\n\ntype Job struct{}\n\nfunc (j *Job) recordEvent(e int) {}\n",
+    );
+    ws.write(
+        "api/handler.go",
+        "package api\n\nfunc Cancel(id string) {\n\tif job, ok := lookupJob(id); ok {\n\t\tjob.recordEvent(7)\n\t}\n}\n",
+    );
+    ws.write("api/hidden.go", "package api\n");
+    let mut daemon = ws.daemon();
+    daemon
+        .run_incremental_build(DaemonBuildRequest { full: true })
+        .unwrap();
+    let edges = ws.store().latest_edges_for_test().unwrap().len();
+    if restart {
+        daemon = ws.daemon();
+    }
+
+    ws.remove("api/hidden.go");
+    ws.enqueue("api/hidden.go");
+    assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+    assert!(
+        ws.store().latest_edges_for_test().unwrap().len() > edges,
+        "[{label}] the complete package proves the call"
+    );
+    ws.assert_cold_parity(label);
+
+    // Settled: the same event again has nothing left to say.
+    let generation = ws.store().latest_generation_id().unwrap();
+    ws.enqueue("api/hidden.go");
+    assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+    assert_eq!(ws.store().latest_generation_id().unwrap(), generation);
+}
+
+#[test]
+fn drain_of_a_removed_unindexed_go_file_resolves_again() {
+    removed_unindexed_go_file_resolves_again("drain-go-hidden", false);
+}
+
+/// The same with no warm state to compare the directories against.
+#[test]
+fn cold_drain_of_a_removed_unindexed_go_file_resolves_again() {
+    removed_unindexed_go_file_resolves_again("drain-go-hidden-cold", true);
+}
+
+/// One batch with an edit, a new over-limit file and a missing path, then the
+/// over-limit file shrunk to a source: every step agrees with a cold build.
+#[test]
+fn drain_of_an_edit_beside_an_over_limit_file_matches_a_cold_build() {
+    let (ws, daemon) = warm_two_file_daemon("drain-mixed");
+    let size = usize::try_from(devmap_extract::MAX_SOURCE_BYTES).unwrap() + 1;
+    ws.write("big.py", &"#".repeat(size));
+    ws.write("lib.py", "\ndef helper():\n    return 2\n");
+    for path in ["big.py", "lib.py", "gone.py"] {
+        ws.enqueue(path);
+    }
+    assert_eq!(daemon.drain_pending_batch().unwrap(), 3);
+    let over_limit = ws.store().latest_discovery_inventory().unwrap().over_limit;
+    assert_eq!(over_limit.len(), 1);
+    ws.assert_cold_parity("drain-mixed");
+
+    ws.write(
+        "big.py",
+        "from lib import helper\n\ndef big():\n    return helper()\n",
+    );
+    ws.enqueue("big.py");
+    ws.enqueue("gone.py");
+    assert_eq!(daemon.drain_pending_batch().unwrap(), 2);
+    let over_limit = ws.store().latest_discovery_inventory().unwrap().over_limit;
+    assert!(over_limit.is_empty());
+    ws.assert_cold_parity("drain-mixed-shrunk");
+
+    ws.write("big.py", &"#".repeat(size));
+    ws.enqueue("big.py");
+    assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+    assert_eq!(ws.store().latest_indexed_file_paths().unwrap().len(), 2);
+    ws.assert_cold_parity("drain-mixed-grown");
+}

@@ -2609,6 +2609,22 @@ impl Daemon {
                 )
             })
         {
+            // One kind of path without a row still decides an answer: a `.go`
+            // file the index lacks makes its package incomplete. With no warm
+            // state there is no earlier reading to compare, so resolve again.
+            let go_dirs_unchanged = || {
+                let names_unheld_go = affected
+                    .iter()
+                    .any(|path| path.ends_with(".go") && !graph_affected.contains(path));
+                !names_unheld_go
+                    || warm_entry.as_ref().is_some_and(|w| {
+                        w.go_dirs_incomplete
+                            == devmap_extract::go_dirs_with_unindexed_files(
+                                &self.root,
+                                previous_hashes.keys().map(String::as_str),
+                            )
+                    })
+            };
             let hashes_match = match full_extractions_opt.as_ref() {
                 Some(whole) => {
                     let batch_hashes: std::collections::BTreeMap<String, u64> = whole
@@ -2632,6 +2648,7 @@ impl Daemon {
                         && fresh.iter().all(|ext| {
                             previous_hashes.get(&ext.file_path) == Some(&ext.content_hash)
                         })
+                        && go_dirs_unchanged()
                 }
             };
             let excluded_matches = match &excluded_by_policy {
