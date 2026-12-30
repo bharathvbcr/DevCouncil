@@ -16,6 +16,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use devmap_analyze::model::AnalysisDisclosure;
+use devmap_analyze::reverse_walk_skips;
 use devmap_store::{ColdEdgeReadiness, GenerationEdges, StoredEdge, SymbolEdgeSide};
 
 use super::traversal::{refuse_ambiguous, TRAVERSAL_MAX_NODES};
@@ -486,7 +487,7 @@ impl<'a> StoreQueryEngine<'a> {
         }
 
         // Canonical `edge_read_order` sort before extracting `(symbol, file)`.
-        sort_stored_edges_read_order(&mut matched_edges);
+        matched_edges.sort_by(StoredEdge::read_order);
         let starts: Vec<(String, String)> = matched_edges
             .into_iter()
             .map(|edge| {
@@ -553,7 +554,10 @@ impl<'a> StoreQueryEngine<'a> {
             for (_, edge) in &batch {
                 let follow = if depth < max_depth {
                     if apply_reverse_traversal_filter && reverse {
-                        !is_reverse_excluded(&edge.target_symbol, &edge.edge_kind)
+                        !reverse_walk_skips(
+                            &edge.target_symbol,
+                            devmap_store::edge_kind_from_stored(&edge.edge_kind)?,
+                        )
                     } else {
                         true
                     }
@@ -589,39 +593,6 @@ impl<'a> StoreQueryEngine<'a> {
     }
 }
 
-fn is_reverse_excluded(curr: &str, edge_kind: &str) -> bool {
-    matches!(edge_kind, "Contains" | "Defines")
-        || (is_symbol_node_id(curr) && matches!(edge_kind, "Imports" | "MemberOf"))
-}
-
-fn is_symbol_node_id(id: &str) -> bool {
-    id.contains("::")
-        || (id.contains('.')
-            && !id.contains('/')
-            && !id.contains('\\')
-            && !matches!(
-                id.rsplit('.').next().unwrap_or(""),
-                "go" | "py"
-                    | "rs"
-                    | "ts"
-                    | "tsx"
-                    | "js"
-                    | "jsx"
-                    | "c"
-                    | "h"
-                    | "cc"
-                    | "cpp"
-                    | "cs"
-                    | "java"
-                    | "kt"
-                    | "swift"
-                    | "rb"
-                    | "php"
-                    | "vue"
-                    | "svelte"
-            ))
-}
-
 /// One edge read by two of the walks is one edge; two edges that agree in every
 /// column are two, as they are in the decoded snapshot.
 fn merge_edges(parts: [Vec<(i64, StoredEdge)>; 3]) -> Vec<StoredEdge> {
@@ -632,17 +603,4 @@ fn merge_edges(parts: [Vec<(i64, StoredEdge)>; 3]) -> Vec<StoredEdge> {
         .filter(|(edge_id, _)| seen.insert(*edge_id))
         .map(|(_, edge)| edge)
         .collect()
-}
-
-fn sort_stored_edges_read_order(edges: &mut [StoredEdge]) {
-    edges.sort_by(|left, right| {
-        f64::from(right.confidence)
-            .total_cmp(&f64::from(left.confidence))
-            .then_with(|| left.source_file.cmp(&right.source_file))
-            .then_with(|| left.target_file.cmp(&right.target_file))
-            .then_with(|| left.source_symbol.cmp(&right.source_symbol))
-            .then_with(|| left.target_symbol.cmp(&right.target_symbol))
-            .then_with(|| left.edge_kind.cmp(&right.edge_kind))
-            .then_with(|| left.resolution.cmp(&right.resolution))
-    });
 }

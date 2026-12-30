@@ -2364,16 +2364,7 @@ impl Store {
             }
         }
         // Canonical `edge_read_order` matching `GenerationEdges`.
-        out.sort_by(|(_, left), (_, right)| {
-            f64::from(right.confidence)
-                .total_cmp(&f64::from(left.confidence))
-                .then_with(|| left.source_file.cmp(&right.source_file))
-                .then_with(|| left.target_file.cmp(&right.target_file))
-                .then_with(|| left.source_symbol.cmp(&right.source_symbol))
-                .then_with(|| left.target_symbol.cmp(&right.target_symbol))
-                .then_with(|| left.edge_kind.cmp(&right.edge_kind))
-                .then_with(|| left.resolution.cmp(&right.resolution))
-        });
+        out.sort_by(|(_, left), (_, right)| left.read_order(right));
         Ok(out)
     }
 

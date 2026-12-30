@@ -624,22 +624,19 @@ pub fn call_neighborhood_weighted_adjacency_from_store(
                     store.symbol_texts_for_ids(&sym_ids)?.into_iter().collect();
                 let file_map: HashMap<i64, String> =
                     store.paths_for_ids(&file_ids)?.into_iter().collect();
-                layer_edges.sort_by(|a, b| {
-                    f64::from(b.confidence)
-                        .total_cmp(&f64::from(a.confidence))
-                        .then_with(|| {
-                            file_map
-                                .get(&a.source_file_id)
-                                .cmp(&file_map.get(&b.source_file_id))
-                        })
-                        .then_with(|| {
-                            file_map
-                                .get(&a.target_file_id)
-                                .cmp(&file_map.get(&b.target_file_id))
-                        })
-                        .then_with(|| sym_map.get(&a.source_id).cmp(&sym_map.get(&b.source_id)))
-                        .then_with(|| sym_map.get(&a.target_id).cmp(&sym_map.get(&b.target_id)))
-                });
+                let key = |edge: &devmap_store::StoredCallEdgeIds| devmap_store::EdgeReadKey {
+                    confidence: f64::from(edge.confidence),
+                    files: [
+                        file_map.get(&edge.source_file_id),
+                        file_map.get(&edge.target_file_id),
+                    ],
+                    symbols: [sym_map.get(&edge.source_id), sym_map.get(&edge.target_id)],
+                    // Every row is a call, and two that differ only in their
+                    // evidence reach the same node.
+                    kind: (),
+                    resolution: (),
+                };
+                layer_edges.sort_by(|a, b| key(a).read_order(&key(b)));
             }
         }
 

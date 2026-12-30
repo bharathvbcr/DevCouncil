@@ -90,8 +90,8 @@ pub use devmap_analyze::ResolutionRate;
 pub use devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
 pub use edge_index::{
     edge_kind_from_stored, edge_resolution, resolution_kind_from_stored, resolution_kind_label,
-    DirectedEdges, EdgeResolution, GenerationEdges, ResolutionSource, StoredResolutionKind,
-    UnknownEdgeKind, UnknownResolutionKind,
+    DirectedEdges, EdgeReadKey, EdgeResolution, GenerationEdges, ResolutionSource,
+    StoredResolutionKind, UnknownEdgeKind, UnknownResolutionKind,
 };
 #[cfg(feature = "parse")]
 pub use extract_cache::{
