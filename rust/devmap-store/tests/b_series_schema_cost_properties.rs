@@ -50,7 +50,7 @@ fn plan(conn: &Connection, sql: &str) -> Vec<String> {
 /// v41 (#417) the per-generation summary snapshot, and v44 the four precomputed
 /// graph-intelligence summary tables. Since v48 a generation's dead symbols are
 /// one row that names a list, and its attribution buckets are ranges. The analysis meta row is keyed by `generation_id` too.
-const PRUNED_PER_GENERATION: [&str; 17] = [
+const PRUNED_PER_GENERATION: [&str; 18] = [
     "generation_analysis_meta",
     "generation_coverage_gaps",
     "dead_lists",
@@ -61,6 +61,7 @@ const PRUNED_PER_GENERATION: [&str; 17] = [
     "generation_import_cycles",
     "generation_file_coupling",
     "generation_status_summary",
+    "generation_unresolved_class_counts",
     "generation_layers",
     "generation_subsystems",
     "generation_file_subsystems",

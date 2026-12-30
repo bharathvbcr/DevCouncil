@@ -1390,6 +1390,10 @@ impl Store {
                 params![old_gen],
             )?;
             tx.execute(
+                "DELETE FROM generation_unresolved_class_counts WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
                 "DELETE FROM generation_layers WHERE generation_id = ?1",
                 params![old_gen],
             )?;

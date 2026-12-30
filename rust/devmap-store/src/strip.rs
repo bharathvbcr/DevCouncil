@@ -96,6 +96,7 @@ const TABLES: &[(&str, Fate, Past)] = &[
     ("generation_subsystem_edges", Kept, Follows),
     ("generation_subsystems", Kept, Follows),
     ("generation_summary_snapshots", Emptied, Follows),
+    ("generation_unresolved_class_counts", Kept, Follows),
     ("generations", Rewritten, Follows),
     ("ledger_rows", Rewritten, Follows),
     ("ledger_text_shapes", Rewritten, Follows),

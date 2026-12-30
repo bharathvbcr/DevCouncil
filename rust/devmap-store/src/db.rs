@@ -3994,6 +3994,10 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "payload_encoding_clean",
         ],
     ),
+    (
+        "generation_unresolved_class_counts",
+        &["generation_id", "classification_id", "row_count"],
+    ),
     // v19's digest cache. Listed for the same reason the two above are: nothing
     // reads it but the write path, so a migration that created it with the
     // wrong columns would be caught by nothing until a build tried to record a

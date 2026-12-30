@@ -574,3 +574,34 @@ fn an_empty_key_list_and_a_repeated_key_are_answered_once() {
         );
     }
 }
+
+/// `Store::latest_unresolved_class_counts` must read the persisted
+/// `generation_unresolved_class_counts` rows via its primary key index and
+/// never scan `ledger_rows` or `unresolved_rows`.
+#[test]
+fn latest_unresolved_class_counts_uses_persisted_table_without_scanning_ledger() {
+    let (store, [_, latest]) = two_generations();
+    let plan = plan_of(
+        &store,
+        super::write::LATEST_UNRESOLVED_CLASS_COUNTS_SQL,
+        &[Value::Integer(i64::from(latest))],
+    );
+    let details: Vec<&str> = plan.iter().map(|(_, _, d)| d.as_str()).collect();
+    let joined = details.join("\n");
+    assert!(
+        details
+            .iter()
+            .any(|d| d.contains("SEARCH g USING") && d.contains("generation_id=?")),
+        "expected primary-key SEARCH on generation_unresolved_class_counts (g), got:\n{joined}"
+    );
+    assert!(
+        !details
+            .iter()
+            .any(|d| d.contains("ledger_rows") || d.contains("unresolved_rows")),
+        "latest_unresolved_class_counts must not touch ledger_rows or unresolved_rows, got:\n{joined}"
+    );
+    assert!(
+        !details.iter().any(|d| d.starts_with("SCAN g")),
+        "latest_unresolved_class_counts must not full-scan generation_unresolved_class_counts, got:\n{joined}"
+    );
+}

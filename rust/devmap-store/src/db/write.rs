@@ -3233,6 +3233,7 @@ impl Store {
             std::collections::HashMap::new();
         let mut used_scoped_unresolved_digests = false;
         let mut unresolved_changed = true;
+        let mut unresolved_class_delta: Option<std::collections::BTreeMap<i64, i64>> = None;
         {
             let _charge = charge(&mut spent.unresolved);
             if can_try_scoped_digests && sidecars.streamed_unresolved.is_none() {
@@ -3304,6 +3305,7 @@ impl Store {
                         }
                         if changed_scoped_files.is_empty() {
                             unresolved_changed = false;
+                            unresolved_class_delta = Some(std::collections::BTreeMap::new());
                         } else {
                             let changed_set: std::collections::HashSet<u32> =
                                 changed_scoped_files.iter().copied().collect();
@@ -3417,12 +3419,17 @@ impl Store {
                                 .map(|&(_, fid)| !changed_set.contains(&fid))
                                 .collect();
                             let mut close_rows: Vec<i64> = Vec::new();
+                            let mut class_deltas: std::collections::BTreeMap<i64, i64> =
+                                std::collections::BTreeMap::new();
                             for chunk in changed_scoped_files.chunks(SCOPED_IN_CHUNK_SIZE) {
                                 let sql = format!(
-                                    "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
-                                            reason_id, classification_id, receiver
-                                     FROM unresolved_rows
-                                     WHERE source_file_id IN ({}) AND valid_to IS NULL",
+                                    "SELECT u.unresolved_id, u.source_file_id, s.text, c.text,
+                                            u.reason_id, u.classification_id, r.text
+                                     FROM ledger_rows u
+                                     JOIN symbol_texts s ON s.id = u.source_id
+                                     JOIN symbol_texts c ON c.id = u.callee_id
+                                     LEFT JOIN symbol_texts r ON r.id = u.receiver_id
+                                     WHERE u.source_file_id IN ({}) AND u.valid_to IS NULL",
                                     placeholders(chunk.len()),
                                 );
                                 let mut stmt = tx.prepare(&sql)?;
@@ -3449,6 +3456,8 @@ impl Store {
                                     );
                                     if !still_valid {
                                         close_rows.push(unresolved_id);
+                                        *class_deltas.entry(live.classification_id).or_insert(0) -=
+                                            1;
                                     }
                                 }
                             }
@@ -3470,7 +3479,14 @@ impl Store {
                                     }
                                 });
                             let inserted = insert_ledger_rows(&tx, &mut symbols, rows, gen_id)?;
+                            for (slot_idx, still_valid) in ledger_matched.iter().enumerate() {
+                                if !*still_valid {
+                                    let cid = slot_ids[class_slots[slot_idx] as usize];
+                                    *class_deltas.entry(cid).or_insert(0) += 1;
+                                }
+                            }
                             unresolved_changed = !close_rows.is_empty() || inserted > 0;
+                            unresolved_class_delta = Some(class_deltas);
                         }
                     } else {
                         fresh_unresolved_digests.clear();
@@ -3684,10 +3700,13 @@ impl Store {
                                 .collect();
                             for file_chunk in chunk_files.chunks(SCOPED_IN_CHUNK_SIZE) {
                                 let sql = format!(
-                                    "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
-                                            reason_id, classification_id, receiver
-                                       FROM unresolved_rows
-                                      WHERE source_file_id IN ({}) AND valid_to IS NULL",
+                                    "SELECT u.unresolved_id, u.source_file_id, s.text, c.text,
+                                            u.reason_id, u.classification_id, r.text
+                                       FROM ledger_rows u
+                                       JOIN symbol_texts s ON s.id = u.source_id
+                                       JOIN symbol_texts c ON c.id = u.callee_id
+                                       LEFT JOIN symbol_texts r ON r.id = u.receiver_id
+                                      WHERE u.source_file_id IN ({}) AND u.valid_to IS NULL",
                                     placeholders(file_chunk.len()),
                                 );
                                 let mut stmt = tx.prepare(&sql)?;
@@ -3957,6 +3976,8 @@ impl Store {
                         .collect();
 
                     let mut close_rows: Vec<i64> = Vec::new();
+                    let mut class_deltas: std::collections::BTreeMap<i64, i64> =
+                        std::collections::BTreeMap::new();
                     {
                         let mut process_unresolved_row = |row: &rusqlite::Row<'_>| -> Result<()> {
                             let source_file_id: u32 = row.get(1)?;
@@ -3987,6 +4008,7 @@ impl Store {
                             );
                             if !still_valid {
                                 close_rows.push(unresolved_id);
+                                *class_deltas.entry(live.classification_id).or_insert(0) -= 1;
                             }
                             Ok(())
                         };
@@ -4003,10 +4025,14 @@ impl Store {
                                 total_stored_live_files,
                             ) {
                                 let mut stmt = tx.prepare(
-                                "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
-                                    reason_id, classification_id, receiver
-                             FROM unresolved_rows WHERE valid_to IS NULL",
-                            )?;
+                                    "SELECT u.unresolved_id, u.source_file_id, s.text, c.text,
+                                            u.reason_id, u.classification_id, r.text
+                                       FROM ledger_rows u
+                                       JOIN symbol_texts s ON s.id = u.source_id
+                                       JOIN symbol_texts c ON c.id = u.callee_id
+                                       LEFT JOIN symbol_texts r ON r.id = u.receiver_id
+                                      WHERE u.valid_to IS NULL",
+                                )?;
                                 let mut rows = stmt.query([])?;
                                 while let Some(row) = rows.next()? {
                                     process_unresolved_row(row)?;
@@ -4014,12 +4040,15 @@ impl Store {
                             } else {
                                 for chunk in changed_live_files.chunks(SCOPED_IN_CHUNK_SIZE) {
                                     let sql = format!(
-                                "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
-                                        reason_id, classification_id, receiver
-                                 FROM unresolved_rows
-                                 WHERE source_file_id IN ({}) AND valid_to IS NULL",
-                                placeholders(chunk.len()),
-                            );
+                                        "SELECT u.unresolved_id, u.source_file_id, s.text, c.text,
+                                                u.reason_id, u.classification_id, r.text
+                                           FROM ledger_rows u
+                                           JOIN symbol_texts s ON s.id = u.source_id
+                                           JOIN symbol_texts c ON c.id = u.callee_id
+                                           LEFT JOIN symbol_texts r ON r.id = u.receiver_id
+                                          WHERE u.source_file_id IN ({}) AND u.valid_to IS NULL",
+                                        placeholders(chunk.len()),
+                                    );
                                     let mut stmt = tx.prepare(&sql)?;
                                     let mut rows =
                                         stmt.query(params_from_iter(chunk.iter().copied()))?;
@@ -4030,9 +4059,13 @@ impl Store {
                             }
                         } else {
                             let mut stmt = tx.prepare(
-                                "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
-                                reason_id, classification_id, receiver
-                         FROM unresolved_rows WHERE valid_to IS NULL",
+                                "SELECT u.unresolved_id, u.source_file_id, s.text, c.text,
+                                        u.reason_id, u.classification_id, r.text
+                                   FROM ledger_rows u
+                                   JOIN symbol_texts s ON s.id = u.source_id
+                                   JOIN symbol_texts c ON c.id = u.callee_id
+                                   LEFT JOIN symbol_texts r ON r.id = u.receiver_id
+                                  WHERE u.valid_to IS NULL",
                             )?;
                             let mut rows = stmt.query([])?;
                             while let Some(row) = rows.next()? {
@@ -4174,6 +4207,14 @@ impl Store {
                     } else {
                         insert_rows(&tx)?;
                     }
+                    if prev_gen.is_some() && !ledger_table_empty {
+                        for (index, kept) in ledger_matched.iter().enumerate() {
+                            if !*kept {
+                                *class_deltas.entry(class_ids[index]).or_insert(0) += 1;
+                            }
+                        }
+                        unresolved_class_delta = Some(class_deltas);
+                    }
                 } // end else (!streamed_unresolved)
             } // end if !used_scoped_unresolved_digests
         }
@@ -4184,6 +4225,13 @@ impl Store {
             if symbols.finish(&tx)? {
                 Self::record_symbol_sweep(&tx)?;
             }
+            persist_generation_unresolved_class_counts(
+                &tx,
+                gen_id,
+                prev_gen,
+                unresolved_changed,
+                unresolved_class_delta.as_ref(),
+            )?;
         }
 
         {
@@ -6177,7 +6225,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Load all live unresolved references from `unresolved_rows WHERE valid_to IS NULL`
+    /// Load all live unresolved references from `ledger_rows WHERE valid_to IS NULL`
     /// inside an active commit transaction. Only called when
     /// `scoped_resolution_slice` is active and the summary snapshot carry-forward
     /// fast path could not be reused.
@@ -6186,10 +6234,22 @@ impl Store {
         tx: &rusqlite::Transaction<'_>,
     ) -> Result<Vec<UnresolvedReference>> {
         let mut stmt = tx.prepare(
-            "SELECT p.path, u.source_symbol, u.callee_name, c.text, u.receiver
-               FROM unresolved_rows u
+            "SELECT p.path, s.text, cal.text,
+                    CASE WHEN ct.symbol_id = 0 THEN ch.head
+                         ELSE ch.head
+                              || (SELECT sym.text FROM symbol_texts sym WHERE sym.id = ct.symbol_id)
+                              || ch.mid
+                              || (SELECT fp.path FROM paths fp WHERE fp.id = ct.file_id)
+                              || ch.tail
+                    END,
+                    r.text
+               FROM ledger_rows u
                JOIN paths p ON p.id = u.source_file_id
-               JOIN unresolved_texts c ON c.id = u.classification_id
+               JOIN symbol_texts s ON s.id = u.source_id
+               JOIN symbol_texts cal ON cal.id = u.callee_id
+               LEFT JOIN symbol_texts r ON r.id = u.receiver_id
+               JOIN ledger_texts ct ON ct.id = u.classification_id
+               JOIN ledger_text_shapes ch ON ch.id = ct.shape_id
               WHERE u.valid_to IS NULL
               ORDER BY u.unresolved_id",
         )?;
@@ -6236,27 +6296,213 @@ impl Store {
     /// Count live unresolved references grouped by persisted classification
     /// label (`builtin`, `host_global`, etc.) for the latest committed
     /// generation.
+    ///
+    /// Reads the pre-persisted rows from `generation_unresolved_class_counts`
+    /// (Schema 49) joined to `ledger_texts` and `ledger_text_shapes` so steady-state
+    /// incremental builds avoid scanning `ledger_rows`. Falls back to base-table
+    /// pre-aggregation over `ledger_rows WHERE +valid_to IS NULL` if the table is
+    /// absent (unmigrated Schema 48 store) or has no cached rows for the latest
+    /// generation.
     #[cfg(feature = "parse")]
     pub fn latest_unresolved_class_counts(
         &self,
     ) -> Result<std::collections::BTreeMap<String, usize>> {
         let conn = lock_conn(&self.conn)?;
+        let latest_gen: Option<u32> =
+            conn.query_row("SELECT MAX(id) FROM generations", [], |row| row.get(0))?;
+        let Some(gen_id) = latest_gen else {
+            return Ok(std::collections::BTreeMap::new());
+        };
+        if Self::relation_is_table(&conn, "generation_unresolved_class_counts")? {
+            let mut stmt = conn.prepare(LATEST_UNRESOLVED_CLASS_COUNTS_SQL)?;
+            let mut rows = stmt.query(params![gen_id])?;
+            let mut out = std::collections::BTreeMap::new();
+            let mut saw_any_row = false;
+            let mut missing_label = false;
+            while let Some(row) = rows.next()? {
+                saw_any_row = true;
+                let classification_id: i64 = row.get(0)?;
+                let label: Option<String> = row.get(1)?;
+                let count: i64 = row.get(2)?;
+                if classification_id == 0 {
+                    // Sentinel row recording zero live unresolved calls for this generation.
+                    continue;
+                }
+                if count <= 0 {
+                    continue;
+                }
+                if let Some(label) = label {
+                    *out.entry(label).or_insert(0) += usize::try_from(count).unwrap_or(0);
+                } else {
+                    missing_label = true;
+                    break;
+                }
+            }
+            if saw_any_row && !missing_label {
+                return Ok(out);
+            }
+        }
+        Self::aggregate_live_unresolved_class_counts(&conn)
+    }
+
+    /// Fallback base-table pre-aggregation on `ledger_rows` (`WHERE +valid_to IS NULL`)
+    /// bypassing the `unresolved_rows` and `unresolved_texts` compatibility views.
+    #[cfg(feature = "parse")]
+    fn aggregate_live_unresolved_class_counts(
+        conn: &rusqlite::Connection,
+    ) -> Result<std::collections::BTreeMap<String, usize>> {
         let mut stmt = conn.prepare(
-            "SELECT c.text, COUNT(*)
-               FROM unresolved_rows u
-               JOIN unresolved_texts c ON c.id = u.classification_id
-              WHERE u.valid_to IS NULL
-              GROUP BY c.text",
+            "SELECT CASE WHEN t.symbol_id = 0 THEN h.head
+                         ELSE h.head
+                              || (SELECT s.text FROM symbol_texts s WHERE s.id = t.symbol_id)
+                              || h.mid
+                              || (SELECT p.path FROM paths p WHERE p.id = t.file_id)
+                              || h.tail
+                    END AS label,
+                    agg.row_count
+               FROM (
+                   SELECT classification_id, COUNT(*) AS row_count
+                     FROM ledger_rows
+                    WHERE +valid_to IS NULL
+                    GROUP BY classification_id
+               ) agg
+               JOIN ledger_texts t ON t.id = agg.classification_id
+               JOIN ledger_text_shapes h ON h.id = t.shape_id",
         )?;
         let mut rows = stmt.query([])?;
         let mut out = std::collections::BTreeMap::new();
         while let Some(row) = rows.next()? {
             let label: String = row.get(0)?;
             let count: i64 = row.get(1)?;
-            out.insert(label, usize::try_from(count).unwrap_or(0));
+            *out.entry(label).or_insert(0) += usize::try_from(count).unwrap_or(0);
         }
         Ok(out)
     }
+}
+
+/// Persisted-count read SQL for [`Store::latest_unresolved_class_counts`].
+/// Exposed as a constant so plan tests assert the exact query plan directly.
+#[cfg(feature = "parse")]
+pub(super) const LATEST_UNRESOLVED_CLASS_COUNTS_SQL: &str = "
+SELECT g.classification_id,
+       CASE WHEN g.classification_id = 0 THEN ''
+            WHEN t.symbol_id = 0 THEN h.head
+            ELSE h.head
+                 || (SELECT s.text FROM symbol_texts s WHERE s.id = t.symbol_id)
+                 || h.mid
+                 || (SELECT p.path FROM paths p WHERE p.id = t.file_id)
+                 || h.tail
+       END AS label,
+       g.row_count
+  FROM generation_unresolved_class_counts g
+  LEFT JOIN ledger_texts t ON t.id = g.classification_id
+  LEFT JOIN ledger_text_shapes h ON h.id = t.shape_id
+ WHERE g.generation_id = ?1";
+
+/// Persist `generation_unresolved_class_counts` for `gen_id` inside the commit
+/// transaction.
+///
+/// - When `!unresolved_changed`, carries forward `prev_gen`'s rows in one SQL
+///   statement.
+/// - When `deltas` are available and `prev_gen` has persisted count rows,
+///   applies `deltas` in memory and writes the updated counts.
+/// - Falls back to base-table pre-aggregation (`ledger_rows WHERE +valid_to IS NULL`)
+///   on cold builds, streaming builds, when `prev_gen` has no cached rows, or if
+///   a defensive check detects a negative count.
+#[cfg(feature = "parse")]
+fn persist_generation_unresolved_class_counts(
+    tx: &rusqlite::Transaction<'_>,
+    gen_id: u32,
+    prev_gen: Option<u32>,
+    unresolved_changed: bool,
+    deltas: Option<&std::collections::BTreeMap<i64, i64>>,
+) -> Result<()> {
+    if !unresolved_changed {
+        if let Some(prev) = prev_gen {
+            let copied = tx.execute(
+                "INSERT INTO generation_unresolved_class_counts
+                     (generation_id, classification_id, row_count)
+                 SELECT ?1, classification_id, row_count
+                   FROM generation_unresolved_class_counts
+                  WHERE generation_id = ?2",
+                params![gen_id, prev],
+            )?;
+            if copied > 0 {
+                return Ok(());
+            }
+        }
+    } else if let (Some(prev), Some(deltas)) = (prev_gen, deltas) {
+        let mut counts = std::collections::BTreeMap::<i64, i64>::new();
+        let mut prev_has_rows = false;
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT classification_id, row_count
+                   FROM generation_unresolved_class_counts
+                  WHERE generation_id = ?1",
+            )?;
+            let mut rows = stmt.query(params![prev])?;
+            while let Some(row) = rows.next()? {
+                prev_has_rows = true;
+                let cid: i64 = row.get(0)?;
+                let count: i64 = row.get(1)?;
+                if cid > 0 && count > 0 {
+                    counts.insert(cid, count);
+                }
+            }
+        }
+        if prev_has_rows {
+            let mut valid = true;
+            for (&cid, &delta) in deltas {
+                if delta == 0 {
+                    continue;
+                }
+                let updated = counts.get(&cid).copied().unwrap_or(0) + delta;
+                if updated < 0 {
+                    valid = false;
+                    break;
+                }
+                if updated == 0 {
+                    counts.remove(&cid);
+                } else {
+                    counts.insert(cid, updated);
+                }
+            }
+            if valid {
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO generation_unresolved_class_counts
+                         (generation_id, classification_id, row_count)
+                     VALUES (?1, ?2, ?3)",
+                )?;
+                if counts.is_empty() {
+                    insert.execute(params![gen_id, 0i64, 0i64])?;
+                } else {
+                    for (cid, count) in counts {
+                        insert.execute(params![gen_id, cid, count])?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    let inserted = tx.execute(
+        "INSERT INTO generation_unresolved_class_counts
+             (generation_id, classification_id, row_count)
+         SELECT ?1, classification_id, COUNT(*)
+           FROM ledger_rows
+          WHERE +valid_to IS NULL
+          GROUP BY classification_id",
+        params![gen_id],
+    )?;
+    if inserted == 0 {
+        tx.execute(
+            "INSERT INTO generation_unresolved_class_counts
+                 (generation_id, classification_id, row_count)
+             VALUES (?1, 0, 0)",
+            params![gen_id],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "parse")]

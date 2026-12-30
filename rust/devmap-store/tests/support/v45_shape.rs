@@ -284,6 +284,10 @@ pub const REDUCE_V48_TO_V47: &str = v48_to_v47!();
 #[allow(dead_code)]
 pub const REDUCE_V47_TO_V45: &str = v47_to_v45!();
 
-/// Both of the above, for a store at the current schema.
+/// Undo v49, v48, and v47 for a store at the current schema.
 #[allow(dead_code)]
-pub const REDUCE_TO_V45: &str = concat!(v48_to_v47!(), v47_to_v45!());
+pub const REDUCE_TO_V45: &str = concat!(
+    "DROP TABLE IF EXISTS generation_unresolved_class_counts;\n",
+    v48_to_v47!(),
+    v47_to_v45!()
+);

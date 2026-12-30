@@ -1161,3 +1161,280 @@ fn a_sampled_symbol_keeps_the_literal_the_extractor_emitted() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Oracle query through the Schema 47 compatibility views (`unresolved_rows`
+/// and `unresolved_texts`), used to assert 100% parity with the Schema 49
+/// persisted `generation_unresolved_class_counts` fast path.
+fn compat_view_class_counts(db: &Path) -> std::collections::BTreeMap<String, usize> {
+    let conn = Connection::open(db).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.text, COUNT(*)
+               FROM unresolved_rows u
+               JOIN unresolved_texts c ON c.id = u.classification_id
+              WHERE u.valid_to IS NULL
+              GROUP BY c.text",
+        )
+        .unwrap();
+    let mut rows = stmt.query([]).unwrap();
+    let mut out = std::collections::BTreeMap::new();
+    while let Some(row) = rows.next().unwrap() {
+        let label: String = row.get(0).unwrap();
+        let count: i64 = row.get(1).unwrap();
+        out.insert(label, usize::try_from(count).unwrap());
+    }
+    out
+}
+
+fn typed_row(n: usize, class: UnresolvedClass) -> UnresolvedReference {
+    let mut r = row(n);
+    r.class = class;
+    r
+}
+
+/// Schema 49 `generation_unresolved_class_counts` tracks cold builds,
+/// incremental delta commits (additions, closures, class changes), no-op
+/// commits, transitions to and from zero unresolved calls (sentinel row),
+/// retention pruning, and missing-cache fallback with 100% parity against the
+/// compatibility views.
+#[test]
+fn persisted_class_counts_match_compat_views_across_cold_delta_noop_zero_and_prune() {
+    let dir = tmp_dir("class-counts-lifecycle");
+    let db = dir.join("devmap.sqlite");
+    let store = Store::open(&db).unwrap();
+    let extractions = vec![extract_file(SOURCE.0, SOURCE.1)];
+
+    let commit_unresolved = |unresolved: Vec<UnresolvedReference>| -> u32 {
+        let resolution = ResolutionResult {
+            edges: Vec::new(),
+            receiver_types: Default::default(),
+            reexport_chains: Default::default(),
+            unresolved,
+        };
+        let analysis = analyze(&extractions, &resolution);
+        store
+            .save_generation_with_opts(
+                &extractions,
+                &resolution,
+                &analysis,
+                GenerationWriteOpts::default(),
+            )
+            .unwrap()
+    };
+
+    // 1. Cold build with multiple classifications.
+    let gen1 = commit_unresolved(vec![
+        typed_row(1, UnresolvedClass::Builtin),
+        typed_row(2, UnresolvedClass::Builtin),
+        typed_row(3, UnresolvedClass::Unresolved),
+        typed_row(4, UnresolvedClass::LocalBinding),
+    ]);
+    assert_eq!(
+        store.latest_unresolved_class_counts().unwrap(),
+        compat_view_class_counts(&db),
+        "cold build counts must match compatibility views"
+    );
+
+    // 2. No-op commit: unresolved_changed == false carries forward gen1 counts.
+    let gen2 = commit_unresolved(vec![
+        typed_row(1, UnresolvedClass::Builtin),
+        typed_row(2, UnresolvedClass::Builtin),
+        typed_row(3, UnresolvedClass::Unresolved),
+        typed_row(4, UnresolvedClass::LocalBinding),
+    ]);
+    assert!(gen2 > gen1);
+    assert_eq!(
+        store.latest_unresolved_class_counts().unwrap(),
+        compat_view_class_counts(&db),
+        "no-op commit carry-forward must match compatibility views"
+    );
+
+    // 3. Incremental delta commit: close all LocalBinding rows, reclassify row 3, add NoNamesake.
+    let gen3 = commit_unresolved(vec![
+        typed_row(1, UnresolvedClass::Builtin),
+        typed_row(3, UnresolvedClass::UnresolvedMember),
+        typed_row(5, UnresolvedClass::NoNamesake),
+        typed_row(6, UnresolvedClass::NoNamesake),
+    ]);
+    assert_eq!(
+        store.latest_unresolved_class_counts().unwrap(),
+        compat_view_class_counts(&db),
+        "incremental delta commit must match compatibility views"
+    );
+
+    // 4. Transition to zero unresolved calls: must record sentinel (gen4, 0, 0).
+    let gen4 = commit_unresolved(Vec::new());
+    assert!(
+        store.latest_unresolved_class_counts().unwrap().is_empty(),
+        "zero-unresolved generation must return empty counts"
+    );
+    assert_eq!(
+        store.latest_unresolved_class_counts().unwrap(),
+        compat_view_class_counts(&db)
+    );
+    {
+        let conn = Connection::open(&db).unwrap();
+        let sentinel: Vec<(i64, i64)> = conn
+            .prepare(
+                "SELECT classification_id, row_count
+                   FROM generation_unresolved_class_counts
+                  WHERE generation_id = ?1",
+            )
+            .unwrap()
+            .query_map([gen4], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            sentinel,
+            vec![(0, 0)],
+            "zero-unresolved generation must persist the (gen_id, 0, 0) sentinel row"
+        );
+    }
+
+    // 5. No-op commit on zero-unresolved generation carries forward sentinel.
+    let gen5 = commit_unresolved(Vec::new());
+    assert!(store.latest_unresolved_class_counts().unwrap().is_empty());
+    {
+        let conn = Connection::open(&db).unwrap();
+        let sentinel_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM generation_unresolved_class_counts
+                  WHERE generation_id = ?1 AND classification_id = 0 AND row_count = 0",
+                [gen5],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sentinel_count, 1);
+    }
+
+    // 6. Transition back from zero (sentinel) to non-zero counts via delta.
+    let gen6 = commit_unresolved(vec![
+        typed_row(10, UnresolvedClass::UninferredReceiver),
+        typed_row(11, UnresolvedClass::ModulePath),
+    ]);
+    assert_eq!(
+        store.latest_unresolved_class_counts().unwrap(),
+        compat_view_class_counts(&db),
+        "transition from zero sentinel to non-zero must match compatibility views"
+    );
+
+    // 7. Prune old generations: older count rows are removed, latest stays intact.
+    store.prune_generations_except_latest(1).unwrap();
+    {
+        let conn = Connection::open(&db).unwrap();
+        let stale: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM generation_unresolved_class_counts
+                  WHERE generation_id <> ?1",
+                [gen6],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stale, 0,
+            "pruned generations must not leave orphan count rows"
+        );
+    }
+    assert_eq!(
+        store.latest_unresolved_class_counts().unwrap(),
+        compat_view_class_counts(&db),
+        "pruned store counts must match compatibility views"
+    );
+
+    // 8. Fallback when persisted count rows are absent for the latest generation.
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "DELETE FROM generation_unresolved_class_counts WHERE generation_id = ?1",
+            [gen6],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        store.latest_unresolved_class_counts().unwrap(),
+        compat_view_class_counts(&db),
+        "fallback base-table pre-aggregation must match compatibility views"
+    );
+
+    // Next commit after missing prior cache repopulates generation_unresolved_class_counts.
+    let gen7 = commit_unresolved(vec![
+        typed_row(10, UnresolvedClass::UninferredReceiver),
+        typed_row(12, UnresolvedClass::Builtin),
+    ]);
+    {
+        let conn = Connection::open(&db).unwrap();
+        let cached: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM generation_unresolved_class_counts WHERE generation_id = ?1",
+                [gen7],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cached, 2);
+    }
+    assert_eq!(
+        store.latest_unresolved_class_counts().unwrap(),
+        compat_view_class_counts(&db)
+    );
+    let _ = gen3;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Migrating a Schema 48 store to Schema 49 creates
+/// `generation_unresolved_class_counts` and backfills the latest generation
+/// with 100% parity against the compatibility views (for both populated and
+/// zero-unresolved stores).
+#[test]
+fn schema_48_to_49_migration_backfills_class_counts() {
+    for (label, rows) in [
+        (
+            "populated",
+            vec![
+                typed_row(1, UnresolvedClass::Builtin),
+                typed_row(2, UnresolvedClass::Builtin),
+                typed_row(3, UnresolvedClass::Unresolved),
+            ],
+        ),
+        ("empty", Vec::new()),
+    ] {
+        let dir = tmp_dir(&format!("v48-to-v49-{label}"));
+        let db = write_ledger(&dir, rows);
+        let expected = compat_view_class_counts(&db);
+
+        // Downgrade to Schema 48 shape.
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "DROP TABLE generation_unresolved_class_counts;
+                 PRAGMA user_version = 48;",
+            )
+            .unwrap();
+        }
+
+        // Reopen to trigger Schema 48 -> 49 migration.
+        let store = Store::open(&db).unwrap();
+        assert_eq!(
+            store.latest_unresolved_class_counts().unwrap(),
+            expected,
+            "{label}: migrated store counts must match compatibility views"
+        );
+        let conn = Connection::open(&db).unwrap();
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, devmap_store::CURRENT_SCHEMA_VERSION);
+        let persisted_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM generation_unresolved_class_counts",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            persisted_rows >= 1,
+            "{label}: migration must backfill persisted counts (or sentinel row)"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -155,12 +155,12 @@ pub(super) fn keyed_ledger_sql(
     let placeholders = vec!["?"; key_count].join(", ");
     let (column, key_filter) = match key {
         LedgerKey::Callee => (
-            "u.callee_name",
-            format!("u.callee_name IN ({placeholders})"),
+            "cal.text",
+            format!("u.callee_id IN (SELECT id FROM symbol_texts WHERE text IN ({placeholders}))"),
         ),
         LedgerKey::SourceSymbol => (
-            "u.source_symbol",
-            format!("u.source_symbol IN ({placeholders})"),
+            "s.text",
+            format!("u.source_id IN (SELECT id FROM symbol_texts WHERE text IN ({placeholders}))"),
         ),
         LedgerKey::SourceFile => (
             "p.path",
@@ -178,7 +178,9 @@ pub(super) fn keyed_ledger_sql(
     let class_filter = if unattributed_only {
         let recv_clause = match receiver_filter {
             LedgerReceiverFilter::Any => "",
-            LedgerReceiverFilter::ReceiverNullOnly => "\n                   AND u.receiver IS NULL",
+            LedgerReceiverFilter::ReceiverNullOnly => {
+                "\n                   AND u.receiver_id IS NULL"
+            }
         };
         format!(
             // Straight to the label rows: `unresolved_texts` is a view, and a
@@ -193,19 +195,30 @@ pub(super) fn keyed_ledger_sql(
     } else {
         String::new()
     };
+    let class_expr = "CASE WHEN ct.symbol_id = 0 THEN ch.head
+                             ELSE ch.head
+                                  || (SELECT sym.text FROM symbol_texts sym WHERE sym.id = ct.symbol_id)
+                                  || ch.mid
+                                  || (SELECT fp.path FROM paths fp WHERE fp.id = ct.file_id)
+                                  || ch.tail
+                        END";
     if apply_row_cap {
         format!(
             "SELECT key, path, source_symbol, receiver, class, rn, callee_name FROM (
                  SELECT {column} AS key, p.path AS path,
-                        u.source_symbol AS source_symbol, u.receiver AS receiver,
-                        c.text AS class, u.callee_name AS callee_name,
+                        s.text AS source_symbol, r.text AS receiver,
+                        {class_expr} AS class, cal.text AS callee_name,
                         ROW_NUMBER() OVER (
                             PARTITION BY {column}
-                            ORDER BY p.path, u.source_symbol, u.unresolved_id
+                            ORDER BY p.path, s.text, u.unresolved_id
                         ) AS rn
-                 FROM unresolved_rows u
-                 JOIN paths p            ON p.id = u.source_file_id
-                 JOIN unresolved_texts c ON c.id = u.classification_id
+                 FROM ledger_rows u
+                 JOIN paths p             ON p.id = u.source_file_id
+                 JOIN symbol_texts s      ON s.id = u.source_id
+                 JOIN symbol_texts cal    ON cal.id = u.callee_id
+                 LEFT JOIN symbol_texts r ON r.id = u.receiver_id
+                 JOIN ledger_texts ct     ON ct.id = u.classification_id
+                 JOIN ledger_text_shapes ch ON ch.id = ct.shape_id
                  WHERE {key_filter}
                    {validity_filter}
                    {class_filter}
@@ -216,15 +229,19 @@ pub(super) fn keyed_ledger_sql(
     } else {
         format!(
             "SELECT {column} AS key, p.path AS path,
-                    u.source_symbol AS source_symbol, u.receiver AS receiver,
-                    c.text AS class, u.callee_name AS callee_name
-             FROM unresolved_rows u
-             JOIN paths p            ON p.id = u.source_file_id
-             JOIN unresolved_texts c ON c.id = u.classification_id
+                    s.text AS source_symbol, r.text AS receiver,
+                    {class_expr} AS class, cal.text AS callee_name
+             FROM ledger_rows u
+             JOIN paths p             ON p.id = u.source_file_id
+             JOIN symbol_texts s      ON s.id = u.source_id
+             JOIN symbol_texts cal    ON cal.id = u.callee_id
+             LEFT JOIN symbol_texts r ON r.id = u.receiver_id
+             JOIN ledger_texts ct     ON ct.id = u.classification_id
+             JOIN ledger_text_shapes ch ON ch.id = ct.shape_id
              WHERE {key_filter}
                {validity_filter}
                {class_filter}
-             ORDER BY key, p.path, u.source_symbol, u.unresolved_id"
+             ORDER BY key, p.path, s.text, u.unresolved_id"
         )
     }
 }

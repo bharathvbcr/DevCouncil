@@ -204,6 +204,8 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // `Store::migrate_to_v49`: per-generation unresolved class counts.
+        49 => "DROP TABLE generation_unresolved_class_counts;",
         // `Store::migrate_to_v48`: dead lists and attribution buckets held once.
         48 => v45_shape::REDUCE_V48_TO_V47,
         // `Store::migrate_to_v47`: row text moved into dictionaries.

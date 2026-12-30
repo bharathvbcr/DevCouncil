@@ -2711,13 +2711,26 @@ SELECT l.generation_id     AS generation_id,
   LEFT JOIN paths p ON p.id = d.file_id;
 "#;
 
+/// Schema 49: per-generation unresolved classification counts updated via commit
+/// deltas. A generation with zero live unresolved calls records a sentinel row
+/// `(generation_id, 0, 0)` so readers distinguish "recorded zero counts" from
+/// "no cached counts" without scanning `ledger_rows`.
+pub const V49_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_unresolved_class_counts (
+    generation_id     INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    classification_id INTEGER NOT NULL CHECK (classification_id >= 0),
+    row_count         INTEGER NOT NULL CHECK (row_count >= 0),
+    PRIMARY KEY (generation_id, classification_id)
+);
+"#;
+
 /// Relations earlier batches create as tables and index, and that v47 turned
 /// into views. Their old `CREATE INDEX` text is still in those batches; it is
 /// neither demanded by the index gate nor replayed against the view. Each name
 /// is declared again on the table that replaced it.
 pub const RELATIONS_MOVED_BY_V47: &[&str] = &["unresolved_rows", "payload_literals", "edge_rows"];
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 48;
+pub const CURRENT_SCHEMA_VERSION: i32 = 49;
 
 /// Numbers below [`CURRENT_SCHEMA_VERSION`] that no release wrote.
 ///
@@ -2788,6 +2801,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (45, 30),
     (47, 30),
     (48, 48),
+    (49, 48),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -3031,6 +3045,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // v48 holds the attribution buckets and dead lists once (see `Store::migrate_to_v48`).
     V48_TABLES,
     V48_DEAD_SWAP,
+    // v49 persists per-generation unresolved classification counts via commit deltas.
+    V49_TABLES,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

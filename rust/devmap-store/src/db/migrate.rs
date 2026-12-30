@@ -22,7 +22,8 @@ use crate::schema::{
     SEED_REBIND_TABLE, SKIPPED_SCHEMA_VERSIONS, V47_EDGE_BACKFILL, V47_EDGE_SWAP, V47_EDGE_TABLES,
     V47_LEDGER_INDEXES, V47_LEDGER_SWAP, V47_LEDGER_TABLES, V47_LITERAL_INDEXES,
     V47_PAYLOAD_BACKFILL, V47_PAYLOAD_SWAP, V47_PAYLOAD_TABLES, V47_PAYLOAD_VERSION_INDEX,
-    V47_SYMBOL_TEXTS, V48_DEAD_BACKFILL, V48_DEAD_SWAP, V48_TABLES, VALIDITY_RANGE_TABLES,
+    V47_SYMBOL_TEXTS, V48_DEAD_BACKFILL, V48_DEAD_SWAP, V48_TABLES, V49_TABLES,
+    VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -683,6 +684,43 @@ impl Store {
                 row.get(0)
             })?;
         Self::drop_dead_lists_before(conn, newest)
+    }
+
+    /// The v49 rung: persist per-generation unresolved classification counts
+    /// ([`V49_TABLES`]) and backfill the latest generation if one already exists.
+    fn migrate_to_v49(conn: &Connection) -> Result<()> {
+        conn.execute_batch(V49_TABLES)?;
+        let latest: Option<i64> =
+            conn.query_row("SELECT MAX(id) FROM generations", [], |row| row.get(0))?;
+        if let Some(latest_gen) = latest {
+            let already_populated: bool = conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM generation_unresolved_class_counts WHERE generation_id = ?1
+                 )",
+                params![latest_gen],
+                |row| row.get(0),
+            )?;
+            if !already_populated {
+                let inserted = conn.execute(
+                    "INSERT INTO generation_unresolved_class_counts
+                         (generation_id, classification_id, row_count)
+                     SELECT ?1, classification_id, COUNT(*)
+                       FROM ledger_rows
+                      WHERE +valid_to IS NULL
+                      GROUP BY classification_id",
+                    params![latest_gen],
+                )?;
+                if inserted == 0 {
+                    conn.execute(
+                        "INSERT INTO generation_unresolved_class_counts
+                             (generation_id, classification_id, row_count)
+                         VALUES (?1, 0, 0)",
+                        params![latest_gen],
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Take the dead-symbol list out of the analysis document of every
@@ -1531,6 +1569,7 @@ impl Store {
             Self::migrate_to_v45(tx)?;
             Self::migrate_to_v47(tx)?;
             Self::migrate_to_v48(tx)?;
+            Self::migrate_to_v49(tx)?;
             // v28 drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -2046,6 +2085,11 @@ impl Store {
             Self::migrate_to_v48(conn)?;
             conn.execute("PRAGMA user_version = 48", [])?;
             version = 48;
+        }
+        if version == 48 {
+            Self::migrate_to_v49(conn)?;
+            conn.execute("PRAGMA user_version = 49", [])?;
+            version = 49;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));
