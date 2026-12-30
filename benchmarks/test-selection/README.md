@@ -13,4 +13,7 @@ python3 analyze.py                        # tables, intervals and the pre-stated
 ```
 
 `oracle.py` never sees a selector and `arms.py` never sees the ground truth.
+The rule the study adopted is on in every build, so `blast` measures it. To compare
+with the prototype it came from, pass `--prototype` a `devmap` built at `5c946751`;
+`analyze.py --subject prototype` needs that arm.
 Mutants run only in throwaway copies under `RTS_WORK/copies`.
