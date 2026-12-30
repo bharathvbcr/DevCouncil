@@ -1627,17 +1627,17 @@ fn fts_watermark_refresh_deletes_meta_on_corrupted_or_malformed_analysis_json() 
         ("invalid_json", "NOT_JSON{{{", ResolverStamp::Unreadable),
         (
             "duplicate_epoch",
-            r#"{"status":"Ok","resolver_epoch":"1","resolver_epoch":"2"}"#,
+            r#"{"dead_symbols":[],"communities":[],"status":"Ok","resolver_epoch":"1","resolver_epoch":"2"}"#,
             ResolverStamp::Malformed,
         ),
         (
             "non_string_epoch",
-            r#"{"status":"Ok","resolver_epoch":42}"#,
+            r#"{"dead_symbols":[],"communities":[],"status":"Ok","resolver_epoch":42}"#,
             ResolverStamp::Malformed,
         ),
         (
             "malformed_rate",
-            r#"{"status":"Ok","resolver_epoch":"1","resolution_rate":"bad"}"#,
+            r#"{"dead_symbols":[],"communities":[],"status":"Ok","resolver_epoch":"1","resolution_rate":"bad"}"#,
             ResolverStamp::Older,
         ),
     ];
@@ -1768,6 +1768,120 @@ fn an_analysis_that_is_not_text_does_not_stop_the_stamp() {
                 0,
                 "{document}, repair: {repair}: the index was not stamped"
             );
+        }
+    }
+}
+
+/// `Store::analysis_excerpt_in` cuts everything from `dead_symbols` to `status`
+/// out of a document that has a summary row, so a document with another key
+/// between them, or with one of the fields the row is made from twice, must not
+/// get one.
+#[test]
+fn fts_watermark_refresh_summarises_only_a_document_the_excerpt_can_cut() {
+    let first = r#""status":{"Partial":{"reason":"first"}}"#;
+    for (label, order, kept) in [
+        (
+            "written",
+            vec!["dead_symbols", "communities", "status"],
+            true,
+        ),
+        (
+            "before status",
+            vec!["dead_symbols", "communities", "unwired", "status"],
+            false,
+        ),
+        (
+            "between the lists",
+            vec!["dead_symbols", "unwired", "communities", "status"],
+            false,
+        ),
+        (
+            "status twice",
+            vec!["dead_symbols", "communities", first, "unwired", "status"],
+            false,
+        ),
+        (
+            "all three twice",
+            [["dead_symbols", "communities", "status"]; 2].concat(),
+            false,
+        ),
+        (
+            "rate twice",
+            vec![
+                "dead_symbols",
+                "communities",
+                "status",
+                "resolution_rate",
+                "resolution_rate",
+            ],
+            false,
+        ),
+        (
+            "status first",
+            vec!["status", "dead_symbols", "communities", "unwired"],
+            false,
+        ),
+    ] {
+        let dir = TestTempDir::new("fts_wm_key_order");
+        let (_repo, db_path, gen_id) = build_sample_store(dir.path());
+        let raw = Connection::open(&db_path).expect("raw open");
+        let document: String = raw
+            .query_row("SELECT analysis_json FROM generations", [], |row| {
+                row.get(0)
+            })
+            .expect("document");
+        let document: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&document).expect("parse");
+        assert!(!document["unwired"].is_null(), "there is a scan to lose");
+        let counters = ["total_files", "total_symbols", "total_edges"];
+        let rest = document
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !counters.contains(key) && !order.contains(key));
+        let fields: Vec<String> = counters
+            .into_iter()
+            .chain(order.iter().copied())
+            .chain(rest)
+            .map(|key| match document.get(key) {
+                Some(value) => format!("\"{key}\":{value}"),
+                None => key.to_string(),
+            })
+            .collect();
+        raw.execute(
+            "UPDATE generations SET analysis_json = ?1",
+            [format!("{{{}}}", fields.join(","))],
+        )
+        .expect("rewrite the document");
+        let unwired = || {
+            let found = Store::open_read_only(&db_path)
+                .expect("open ro")
+                .unwired_for_generation(gen_id)
+                .expect("unwired");
+            format!("{found:?}")
+        };
+        let before = unwired();
+        assert!(before.starts_with("Some("), "{label}: {before}");
+        assert_eq!(
+            Store::open(&db_path)
+                .expect("open writable")
+                .search_index_damage()
+                .expect("damage refresh"),
+            None
+        );
+        assert_eq!(unwired(), before, "{label}");
+        assert_eq!(summary_rows(&db_path), i64::from(kept), "{label}");
+        let cut = Store::analysis_excerpt_in(&raw, gen_id).expect("excerpt");
+        assert_eq!(cut.is_some(), kept, "{label}");
+        if let Some(cut) = cut {
+            let stripped: String = raw
+                .query_row(
+                    "SELECT json_remove(analysis_json, '$.dead_symbols', '$.communities')
+                       FROM generations",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("json_remove");
+            assert_eq!(cut, stripped, "{label}");
         }
     }
 }

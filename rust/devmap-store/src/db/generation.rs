@@ -312,12 +312,21 @@ struct ParsedAnalysisStatusFields {
     resolver_epoch: Option<String>,
     analysis_status: Option<AnalysisStatus>,
     resolution_rate: Option<Option<devmap_analyze::ResolutionRate>>,
+    /// `dead_symbols`, `communities` and `status` follow each other as the
+    /// writer puts them, and no field a summary row stands for is repeated.
+    /// `Store::analysis_excerpt_in` cuts from the first to the last without
+    /// looking at what is between them.
+    laid_out_as_written: bool,
 }
 
 /// Extract `resolver_epoch`, `status`, and `resolution_rate` from
 /// `generations.analysis_json` in a single streaming JSON pass, skipping large
 /// fields such as `dead_symbols` and `communities` without allocating them.
 fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
+    /// What a summary row stands for, besides the epoch counted on its own.
+    const SUMMARISED_FIELDS: [&str; 4] =
+        ["dead_symbols", "communities", "status", "resolution_rate"];
+
     struct TopLevelVisitor;
 
     impl<'de> serde::de::Visitor<'de> for TopLevelVisitor {
@@ -368,8 +377,20 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
             let mut epoch_non_string = false;
             let mut analysis_status: Option<AnalysisStatus> = None;
             let mut resolution_rate: Option<Option<devmap_analyze::ResolutionRate>> = Some(None);
+            let mut laid_out_as_written = true;
+            let mut previous: Option<std::borrow::Cow<'de, str>> = None;
+            let mut seen = [false; SUMMARISED_FIELDS.len()];
 
             while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                let after = previous.as_deref();
+                laid_out_as_written &= match key.as_ref() {
+                    "communities" => after == Some("dead_symbols"),
+                    "status" => after == Some("communities"),
+                    _ => !matches!(after, Some("dead_symbols" | "communities")),
+                };
+                if let Some(field) = SUMMARISED_FIELDS.iter().position(|field| *field == key) {
+                    laid_out_as_written &= !std::mem::replace(&mut seen[field], true);
+                }
                 match key.as_ref() {
                     "resolver_epoch" => {
                         epoch_count += 1;
@@ -398,6 +419,7 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
                         let _ = map.next_value::<serde::de::IgnoredAny>()?;
                     }
                 }
+                previous = Some(key);
             }
 
             let (resolver_stamp, resolver_epoch) =
@@ -415,6 +437,7 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
                 resolver_epoch,
                 analysis_status,
                 resolution_rate,
+                laid_out_as_written,
             })
         }
     }
@@ -425,6 +448,7 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
             resolver_epoch: None,
             analysis_status: None,
             resolution_rate: None,
+            laid_out_as_written: false,
         }
     }
 
@@ -445,6 +469,7 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
             resolver_epoch: None,
             analysis_status: None,
             resolution_rate: None,
+            laid_out_as_written: false,
         },
     }
 }
@@ -1261,7 +1286,9 @@ impl Store {
     /// Repopulate `generation_analysis_meta` for `generation_id` from
     /// `generations.analysis_json`, or delete the row when `analysis_json` is
     /// missing or malformed so readers fall back and report the error. An epoch
-    /// longer than a reader takes from the document is not copied either.
+    /// longer than a reader takes from the document is not copied either, and a
+    /// document in another order than the writer's has no row: with one, a
+    /// reader would cut it by position ([`Self::analysis_excerpt_in`]).
     pub(super) fn refresh_generation_analysis_meta_locked(
         conn: &rusqlite::Connection,
         generation_id: u32,
@@ -1285,13 +1312,14 @@ impl Store {
                 },
             )
             .optional()?
-            .flatten();
+            .flatten()
+            .filter(|parsed| parsed.laid_out_as_written);
         if let Some(parsed) = parsed {
             if let (Some(status), Some(resolver_epoch), Some(resolution_rate)) = (
                 parsed.analysis_status,
-                parsed.resolver_epoch.filter(|epoch| {
-                    epoch.chars().count() <= RESOLVER_EPOCH_PREFIX_CHARS as usize
-                }),
+                parsed
+                    .resolver_epoch
+                    .filter(|epoch| epoch.chars().count() <= RESOLVER_EPOCH_PREFIX_CHARS as usize),
                 parsed.resolution_rate,
             ) {
                 if let Ok(status_json) = serde_json::to_string(&status) {
