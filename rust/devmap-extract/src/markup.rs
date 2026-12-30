@@ -520,7 +520,6 @@ fn read_declaration(declaration: &str, base: usize, in_rule: bool, collector: &m
         // Still scanned for `var()` — a long declaration is ordinary (a
         // `grid-template-areas`, a `box-shadow` list) and its reads are real.
         read_var_uses(declaration, base, collector);
-        record_code_calls(declaration, base, collector, true);
         return;
     }
     let leading = declaration.len() - declaration.trim_start().len();
@@ -539,7 +538,6 @@ fn read_declaration(declaration: &str, base: usize, in_rule: bool, collector: &m
         }
     }
     read_var_uses(declaration, base, collector);
-    record_code_calls(declaration, base, collector, true);
 }
 
 /// Words that take `(` and are not calls.
@@ -547,12 +545,10 @@ const CALL_KEYWORDS: &[&str] = &["function", "if", "for", "while", "switch", "ca
 
 /// Record `name(` call sites in `text`.
 ///
-/// `css` skips `var(` (already a selector reference) and `//` comments, which
-/// CSS does not have — a `url(//host/a)` value is a url, not a comment.
-/// Strings and block comments are skipped either way, so a name inside one
-/// is not a call. The scan stops at [`MAX_CALL_BLIND_SITES`] and counts the
+/// Strings, block comments, and `//` line comments are skipped so a name inside
+/// one is not a call. The scan stops at [`MAX_CALL_BLIND_SITES`] and counts the
 /// rest on [`MarkupScan::truncated_calls`].
-fn record_code_calls(text: &str, base: usize, collector: &mut Collector, css: bool) {
+fn record_code_calls(text: &str, base: usize, collector: &mut Collector) {
     let bytes = text.as_bytes();
     let mut at = 0usize;
     while at < bytes.len() {
@@ -573,7 +569,7 @@ fn record_code_calls(text: &str, base: usize, collector: &mut Collector, css: bo
                 at = (at + 2).min(bytes.len());
                 continue;
             }
-            b'/' if !css && at + 1 < bytes.len() && bytes[at + 1] == b'/' => {
+            b'/' if at + 1 < bytes.len() && bytes[at + 1] == b'/' => {
                 while at < bytes.len() && bytes[at] != b'\n' {
                     at += 1;
                 }
@@ -591,8 +587,7 @@ fn record_code_calls(text: &str, base: usize, collector: &mut Collector, css: bo
                     look += 1;
                 }
                 if look < bytes.len() && bytes[look] == b'(' {
-                    let skip = CALL_KEYWORDS.contains(&name) || (css && name == "var");
-                    if !skip {
+                    if !CALL_KEYWORDS.contains(&name) {
                         collector.add_call(
                             name,
                             Span {
@@ -631,7 +626,7 @@ fn record_script_calls(source: &str, collector: &mut Collector) {
         if !source.is_char_boundary(start) || !source.is_char_boundary(end) {
             continue;
         }
-        record_code_calls(&source[start..end], start, collector, false);
+        record_code_calls(&source[start..end], start, collector);
     }
 }
 
@@ -828,7 +823,7 @@ fn read_attribute(
             }
         }
         other if is_event_handler(other) => {
-            record_code_calls(value, value_span.start_byte, collector, false);
+            record_code_calls(value, value_span.start_byte, collector);
         }
         _ => {}
     }
@@ -1438,7 +1433,7 @@ fn enclosing_symbol_for(span: &Span, symbols: &[ExtractedSymbol], file_path: &st
     for symbol in symbols {
         if matches!(
             symbol.kind,
-            SymbolKind::File | SymbolKind::MarkupAnchor | SymbolKind::StyleRule
+            SymbolKind::File | SymbolKind::MarkupAnchor | SymbolKind::StyleRule | SymbolKind::Field
         ) {
             continue;
         }

@@ -376,8 +376,7 @@ fn run_build(
     // success.
     let path = &cli.root_hint();
     let progress = progress.expect("main supplies a build reporter");
-    let hybrid_enrich = devmap_resolve::scip::hybrid_enrich_enabled();
-    let effective_lsp = *lsp || hybrid_enrich;
+    let effective_lsp = *lsp;
 
     // Route eligible incremental (and daemon-hosted full) builds through a
     // live, schema-compatible `devmap serve` daemon so consecutive builds
@@ -1386,7 +1385,6 @@ fn run_build(
         disabled_rung,
         budget_gaps,
         resolution_budget_json,
-        scip_report,
         lsp_report,
         lsp_file_enrichments,
         delta_narrowed_paths,
@@ -1444,7 +1442,6 @@ fn run_build(
             false,
             budget_gaps,
             resolution_budget_json,
-            None,
             None,
             std::collections::BTreeMap::new(),
             delta.narrowed_paths,
@@ -1792,7 +1789,6 @@ fn run_build(
             budget_gaps,
             resolution_budget_json,
             None,
-            None,
             std::collections::BTreeMap::new(),
             Vec::new(),
             all_blobs_match_binding,
@@ -2074,27 +2070,13 @@ fn run_build(
                 })
             })
             .collect();
-        let mut scip_report = None;
         let mut lsp_report = None;
         let mut lsp_file_enrichments = std::collections::BTreeMap::new();
         if effective_lsp {
-            progress.display.detail(if hybrid_enrich && !*lsp {
-                "selective hybrid enrichment pass (DEVMAP_EXP_HYBRID_ENRICH=1)"
-            } else {
-                "language-server pass (opt-in)"
-            });
-            // The hybrid pass asks afresh for every file, so nothing is
-            // re-applied from the cache and the reused share it reports is zero.
-            let applied = if hybrid_enrich {
-                devmap_store::reuse_cache::LspReuseApplied::default()
-            } else {
-                apply_reused_lsp_blobs(&mut resolution, &reused_lsp_files)
-            };
-            let skip_files: std::collections::BTreeSet<String> = if hybrid_enrich {
-                std::collections::BTreeSet::new()
-            } else {
-                reused_lsp_files.keys().cloned().collect()
-            };
+            progress.display.detail("language-server pass (opt-in)");
+            let applied = apply_reused_lsp_blobs(&mut resolution, &reused_lsp_files);
+            let skip_files: std::collections::BTreeSet<String> =
+                reused_lsp_files.keys().cloned().collect();
             drop(reused_lsp_files);
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let sources_vec = lsp_sources.expect("--lsp retained the scanned sources");
@@ -2111,25 +2093,6 @@ fn run_build(
             }
             if let Some(max_files) = lsp_max_files {
                 lsp_config.file_budget = *max_files;
-            }
-            if hybrid_enrich {
-                let scip_config = devmap_resolve::scip::ScipEnrichmentConfig {
-                    index_paths: devmap_resolve::scip::discover_scip_index_paths(path),
-                    pass_budget: lsp_config.pass_budget,
-                    ..devmap_resolve::scip::ScipEnrichmentConfig::default()
-                };
-                let scip_out = progress.timed("resolve:scip", || {
-                    Ok::<_, anyhow::Error>(devmap_resolve::scip::enrich_with_scip_indexes(
-                        &extractions,
-                        &sources,
-                        &mut resolution,
-                        &scip_config,
-                    ))
-                })?;
-                scip_report = Some(scip_out);
-                if !*lsp {
-                    lsp_config.selective_hybrid = true;
-                }
             }
             let lsp_outcome = progress.timed("resolve:lsp", || {
                 Ok::<_, anyhow::Error>(
@@ -2178,7 +2141,6 @@ fn run_build(
             disabled_rung,
             budget_gaps,
             resolution_budget_json,
-            scip_report,
             lsp_report,
             lsp_file_enrichments,
             Vec::new(),
@@ -2905,6 +2867,8 @@ fn run_build(
                         "edges_added": report.edges_added,
                         "sites_resolved": report.sites_resolved,
                         "sites_left_unresolved": report.sites_left_unresolved,
+                        // Never asked about; they are among those left unresolved.
+                        "sites_shadowed": report.sites_shadowed,
                         // The part of this build's language-server work taken
                         // from the reuse cache: files not asked about again,
                         // and how much of `edges_added` and `sites_resolved`
@@ -2937,9 +2901,6 @@ fn run_build(
         // reader can tell "none failed" from "this build did not say".
         // Absent on the unchanged early return, which extracts nothing.
         result["parse_failed_files"] = parse_failed_files;
-        if let Some(scip) = &scip_report {
-            result["scip"] = serde_json::json!(scip);
-        }
         if let Some(stats) = store.last_persist_stats() {
             let extraction_json_decodes =
                 store.latest_extraction_for_path_calls() + store.latest_extractions_rows_decoded();

@@ -2557,6 +2557,8 @@ SELECT g.id            AS generation_id,
 
 CREATE INDEX IF NOT EXISTS idx_edge_rows_source ON edge_facts(source_file_id);
 CREATE INDEX IF NOT EXISTS idx_edge_rows_target ON edge_facts(target_file_id);
+CREATE INDEX IF NOT EXISTS idx_edge_facts_source_symbol ON edge_facts(source_id, valid_to);
+CREATE INDEX IF NOT EXISTS idx_edge_facts_target_symbol ON edge_facts(target_id, valid_to);
 CREATE INDEX IF NOT EXISTS idx_edge_rows_closed
     ON edge_facts(valid_to) WHERE valid_to IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_edge_rows_confidence_mismatch
@@ -2711,13 +2713,132 @@ SELECT l.generation_id     AS generation_id,
   LEFT JOIN paths p ON p.id = d.file_id;
 "#;
 
+/// v49: share god-node lists across unchanged generations and intern symbol IDs
+/// through `symbol_texts`.
+///
+/// * `generation_god_nodes` duplicated all rows and two indexes on every
+///   unchanged incremental build and stored raw `TEXT` symbol IDs.
+/// * `god_node_reports` holds each snapshot once keyed by `(list_id, ordinal)
+///   WITHOUT ROWID` in `(degree DESC, id ASC)` rank order, with `symbol_id`
+///   referencing `symbol_texts(id)`. `god_node_lists` maps each generation to
+///   its `list_id`.
+/// * [`V49_GOD_NODES_INDEXES`] keeps the two index names of the old table.
+/// * `generation_god_nodes` stays as a compatibility view with the same
+///   columns, so `MIN_READER_SCHEMA_VERSION` remains at 48.
+pub const V49_TABLES: &str = r#"
+-- `list_id` is the generation that wrote the list.
+CREATE TABLE IF NOT EXISTS god_node_lists (
+    generation_id INTEGER PRIMARY KEY,
+    list_id       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS god_node_reports (
+    list_id    INTEGER NOT NULL,
+    ordinal    INTEGER NOT NULL CHECK (ordinal >= 0),
+    file_id    INTEGER NOT NULL REFERENCES paths(id),
+    symbol_id  INTEGER NOT NULL REFERENCES symbol_texts(id),
+    degree     INTEGER NOT NULL,
+    fan_in     INTEGER NOT NULL,
+    fan_out    INTEGER NOT NULL,
+    body_nodes INTEGER,
+    byte_span  INTEGER,
+    PRIMARY KEY (list_id, ordinal)
+) WITHOUT ROWID;
+"#;
+
+/// The indexes on [`V49_TABLES`], created once the table whose index names they
+/// take is gone. A v48 reader asks for both names before it reads a store, and
+/// the reader floor of v49 admits it.
+///
+/// `_file` serves the path-scoped reads. The rank is the primary key's order
+/// now, so `_rank` serves the prune instead, which asks which lists are still
+/// named: one entry per retained generation.
+pub const V49_GOD_NODES_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_generation_god_nodes_file
+    ON god_node_reports(list_id, file_id, ordinal);
+CREATE INDEX IF NOT EXISTS idx_generation_god_nodes_rank
+    ON god_node_lists(list_id);
+"#;
+
+/// Copy v48 `generation_god_nodes` rows into [`V49_TABLES`], interning any
+/// missing symbol IDs into `symbol_texts` and assigning `ordinal` in
+/// `(degree DESC, id ASC)` rank order.
+pub const V49_GOD_NODES_BACKFILL: &str = r#"
+INSERT OR IGNORE INTO symbol_texts (text)
+SELECT DISTINCT id FROM generation_god_nodes
+ ORDER BY id;
+
+INSERT INTO god_node_lists (generation_id, list_id)
+SELECT DISTINCT generation_id, generation_id FROM generation_god_nodes;
+
+INSERT INTO god_node_reports
+    (list_id, ordinal, file_id, symbol_id, degree, fan_in, fan_out, body_nodes, byte_span)
+SELECT g.generation_id,
+       ROW_NUMBER() OVER (PARTITION BY g.generation_id ORDER BY g.degree DESC, g.id ASC) - 1,
+       g.file_id,
+       s.id,
+       g.degree,
+       g.fan_in,
+       g.fan_out,
+       g.body_nodes,
+       g.byte_span
+  FROM generation_god_nodes g
+  JOIN symbol_texts s ON s.text = g.id
+ ORDER BY g.generation_id, g.degree DESC, g.id ASC;
+"#;
+
+/// Replace `generation_god_nodes` with a compatibility view joining
+/// `god_node_lists`, `god_node_reports`, and `symbol_texts`.
+pub const V49_GOD_NODES_SWAP: &str = r#"
+DROP TABLE generation_god_nodes;
+
+CREATE VIEW generation_god_nodes AS
+SELECT l.generation_id AS generation_id,
+       g.file_id       AS file_id,
+       s.text          AS id,
+       g.degree        AS degree,
+       g.fan_in        AS fan_in,
+       g.fan_out       AS fan_out,
+       g.body_nodes    AS body_nodes,
+       g.byte_span     AS byte_span
+  FROM god_node_lists l
+  JOIN god_node_reports g ON g.list_id = l.list_id
+  LEFT JOIN symbol_texts s ON s.id = g.symbol_id;
+"#;
+
 /// Relations earlier batches create as tables and index, and that v47 turned
 /// into views. Their old `CREATE INDEX` text is still in those batches; it is
 /// neither demanded by the index gate nor replayed against the view. Each name
 /// is declared again on the table that replaced it.
 pub const RELATIONS_MOVED_BY_V47: &[&str] = &["unresolved_rows", "payload_literals", "edge_rows"];
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 48;
+/// Additive symbol-ID indexes on `edge_facts` introduced within schema 48 so
+/// cold uncached `explore`, `impact`, and `ask` traversals can read symbol
+/// neighborhoods via SQLite instead of decoding `generation_edge_snapshots`.
+pub const EDGE_FACTS_SOURCE_SYMBOL_INDEX: &str = "idx_edge_facts_source_symbol";
+pub const EDGE_FACTS_TARGET_SYMBOL_INDEX: &str = "idx_edge_facts_target_symbol";
+
+/// Additive indexes introduced within schema 48. Writer opens recreate them
+/// via `heal_declared_indexes`, while read-only opens still admit older schema
+/// 48 stores that predate them and fall back cleanly at query time.
+pub const OPTIONAL_READ_INDEXES: &[&str] = &[
+    EDGE_FACTS_SOURCE_SYMBOL_INDEX,
+    EDGE_FACTS_TARGET_SYMBOL_INDEX,
+];
+
+/// Add `is_test_scoped` on `payload_nodes` so clone and bloat queries can
+/// distinguish inline test items (e.g. Rust `#[cfg(test)]`) from production
+/// symbols without re-parsing source files. Older v48 readers never select
+/// `is_test_scoped`, so `MIN_READER_SCHEMA_VERSION` stays at 48.
+pub const MIGRATION_V48_TO_V49: &str = r#"
+ALTER TABLE payload_nodes ADD COLUMN is_test_scoped INTEGER NOT NULL DEFAULT 0;
+"#;
+
+/// Relations earlier batches create as tables and index, and that v49 turned
+/// into views. Excluded from index replay alongside [`RELATIONS_MOVED_BY_V47`].
+pub const RELATIONS_MOVED_BY_V49: &[&str] = &["generation_god_nodes"];
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 49;
 
 /// Numbers below [`CURRENT_SCHEMA_VERSION`] that no release wrote.
 ///
@@ -2788,6 +2909,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (45, 30),
     (47, 30),
     (48, 48),
+    (49, 48),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -3045,6 +3167,13 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // v48 holds the attribution buckets and dead lists once (see `Store::migrate_to_v48`).
     V48_TABLES,
     V48_DEAD_SWAP,
+    // v49 adds `payload_nodes.is_test_scoped` for inline test-scope filtering.
+    MIGRATION_V48_TO_V49,
+    // v49 shares god-node lists and interns their symbol IDs via `symbol_texts`
+    // (see `Store::migrate_to_v49`).
+    V49_TABLES,
+    V49_GOD_NODES_SWAP,
+    V49_GOD_NODES_INDEXES,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
@@ -3104,7 +3233,8 @@ pub fn without_indexes_on_views(batch: &str) -> String {
             .trim_prefix("CREATE ")
             .trim_prefix("UNIQUE ");
         if !(body.starts_with("INDEX ")
-            && RELATIONS_MOVED_BY_V47.contains(&indexed_relation_of(body)))
+            && (RELATIONS_MOVED_BY_V47.contains(&indexed_relation_of(body))
+                || RELATIONS_MOVED_BY_V49.contains(&indexed_relation_of(body))))
         {
             kept.push_str(statement);
         }
@@ -3160,6 +3290,7 @@ pub fn declared_index_statements() -> Vec<String> {
             let statement = format!("CREATE {};", chunk[..end].trim());
             if INDEXES_REMOVED_BY_V28.contains(&index_name_of(body))
                 || RELATIONS_MOVED_BY_V47.contains(&indexed_relation_of(body))
+                || RELATIONS_MOVED_BY_V49.contains(&indexed_relation_of(body))
             {
                 continue;
             }

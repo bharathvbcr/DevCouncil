@@ -108,6 +108,7 @@ impl From<ArtifactExtraction> for Extraction {
             csharp_project_root: None,
             php_uses: Vec::new(),
             php_namespace_scopes: Vec::new(),
+            sql_routine_schemas: Vec::new(),
             clone_blocks: Vec::new(),
             process_invocations: Vec::new(),
             go_binary_hints: Vec::new(),

@@ -128,6 +128,30 @@ fn test_something() {
 }
 
 #[test]
+fn rust_test_does_not_tag_the_production_function_of_the_same_name() {
+    let prod = "pub fn parse_frame() -> i32 {\n    1\n}\n";
+    let test = "mod tests {\n    #[tokio::test]\n    async fn parse_frame() {\n        fn nested() {}\n    }\n}\n";
+    for (source, prod_start) in [
+        (format!("{prod}{test}"), 0),
+        (format!("{test}{prod}"), test.len()),
+    ] {
+        let ext = extract_file("src/frame.rs", &source);
+        let scoped: Vec<_> = ext
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymbolKind::Function)
+            .map(|s| (s.span.start_byte == prod_start, s.is_test_scoped))
+            .collect();
+        assert_eq!(scoped.len(), 3, "{:?}", ext.symbols);
+        assert!(
+            scoped.iter().all(|(is_prod, scoped)| is_prod != scoped),
+            "{:?}",
+            ext.symbols
+        );
+    }
+}
+
+#[test]
 fn test_files_and_inline_test_harnesses_are_tagged_across_languages() {
     let py_test_file = extract_file(
         "tests/test_widget.py",
@@ -154,11 +178,11 @@ fn test_files_and_inline_test_harnesses_are_tagged_across_languages() {
 #[test]
 fn extraction_cache_round_trips_is_test_scoped_at_schema_v129() {
     // #522 stamped this rung 124 on its branch; the wave 5 merge takes 129.
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "159");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "160");
     let (_, analyzer_version) = current_payload_identity("rust");
     assert!(
-        analyzer_version.contains("159"),
-        "analyzer_version should include schema v159: {analyzer_version}"
+        analyzer_version.contains("160"),
+        "analyzer_version should include schema v160: {analyzer_version}"
     );
 
     let src = r#"

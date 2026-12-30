@@ -1684,8 +1684,9 @@ pub fn lsp_reuse_dir(repo: &Path) -> PathBuf {
 
 fn lsp_reuse_dir_name() -> String {
     format!(
-        "lsp-reuse-{RESOLUTION_REUSE_EPOCH}-ext{}-zst1",
-        devmap_extract::cache::EXTRACTION_SCHEMA_VERSION
+        "lsp-reuse-{RESOLUTION_REUSE_EPOCH}-ext{}-sites{}-zst1",
+        devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
+        devmap_resolve::lsp::LSP_SITE_FILTER_REVISION
     )
 }
 
@@ -3260,6 +3261,12 @@ mod tests {
             "lsp-reuse-47-zst1".to_string(),
             format!("lsp-reuse-{RESOLUTION_REUSE_EPOCH}-zst1"),
             format!("lsp-reuse-{RESOLUTION_REUSE_EPOCH}-ext156-zst1"),
+            // Written before the pass skipped macro- and cfg-shadowed sites:
+            // its edges include answers a full build no longer asks for.
+            format!(
+                "lsp-reuse-{RESOLUTION_REUSE_EPOCH}-ext{}-zst1",
+                devmap_extract::cache::EXTRACTION_SCHEMA_VERSION
+            ),
         ] {
             let older = state_dir.join(older);
             std::fs::rename(&current, &older).unwrap();

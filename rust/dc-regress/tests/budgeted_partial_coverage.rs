@@ -186,6 +186,7 @@ fn oversized_diff_prioritizes_source_and_reports_partial_coverage() {
         tests: vec![AffectedTestFile {
             path: "tests/core_test.rs".to_string(),
             distance: 1,
+            reason: None,
         }],
     };
 

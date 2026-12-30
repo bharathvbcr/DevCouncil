@@ -383,3 +383,70 @@ fn every_hook_a_known_base_dispatches_is_spared() {
         );
     }
 }
+
+/// A key of a module-level object literal is read through the object: by a
+/// computed key, by `Object.values`, by a spread, or by whatever the object is
+/// handed to. None of those names the key, so no read is not evidence of death.
+#[test]
+fn a_key_of_an_unexported_const_object_is_never_actionably_dead() {
+    for (what, file, source, key) in [
+        (
+            "computed key",
+            "labels.ts",
+            "const LABELS = { a: 'x', b: 'y' };\nexport function label(k: string) { return (LABELS as any)[k]; }\n",
+            "LABELS.a",
+        ),
+        (
+            "Object.values",
+            "values.ts",
+            "const LABELS = { a: 'x', b: 'y' };\nexport function all() { return Object.values(LABELS); }\n",
+            "LABELS.b",
+        ),
+        (
+            "spread",
+            "spread.ts",
+            "const BASE = { a: 'x' };\nexport function merged() { return { ...BASE, c: 1 }; }\n",
+            "BASE.a",
+        ),
+        (
+            "passed whole",
+            "passed.js",
+            "const OPTS = { depth: 3 };\nexport function go(run) { return run(OPTS); }\n",
+            "OPTS.depth",
+        ),
+        (
+            "unread StyleSheet key",
+            "Screen.tsx",
+            "import { StyleSheet } from 'react-native';\nconst styles = StyleSheet.create({ card: { flex: 1 }, row: { flex: 2 } });\nexport function pick(k: 'card' | 'row') { return styles[k]; }\n",
+            "styles.row",
+        ),
+        (
+            "a const exported by a clause",
+            "clause.ts",
+            "const theme = { ink: '#000' };\nexport { theme };\n",
+            "theme.ink",
+        ),
+    ] {
+        let (extractions, resolution) = resolve(&[(file, source)]);
+        let reports = analyze_liveness(&extractions, &resolution);
+        let Some(report) = reports.iter().find(|r| r.symbol_name == key) else {
+            assert_eq!(what, "a const exported by a clause", "{key} is not reported: {reports:#?}");
+            continue;
+        };
+        if report.is_exempt {
+            assert_eq!(what, "a const exported by a clause", "{report:?}");
+            continue;
+        }
+        assert!(
+            !confidently_dead(report) && report.confidence < 0.9,
+            "{what}: {report:?}"
+        );
+        assert!(
+            report
+                .exemption_reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with(OBJECT_LITERAL_MEMBER)),
+            "{what}: {report:?}"
+        );
+    }
+}

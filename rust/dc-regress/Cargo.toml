@@ -18,6 +18,7 @@ dc-proc = { path = "../dc-proc" }
 devmap-extract = { path = "../devmap-extract", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 
 # No parsing frontend, deliberately. This crate answers from a graph it is
 # *given* and from git; it never builds one. That keeps it out of the `parse`

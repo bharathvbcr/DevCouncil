@@ -1,0 +1,314 @@
+{
+  "mode": "abba",
+  "rounds": 12,
+  "binaries": {
+    "a": {
+      "path": "devmap-base",
+      "sha256": "ba86aa072d724259ff74c8a2ffe7c528ab7e04f7e0aea1657574a067184be67e"
+    },
+    "b": {
+      "path": "devmap-head",
+      "sha256": "97edca3254560f1a4c78633fe07c61c320ffb948ec4013b66eb49e7924894120"
+    }
+  },
+  "corpora": [
+    {
+      "name": "DevCouncil",
+      "repo": "corpus/DevCouncil",
+      "store": {
+        "db_path": "DevCouncil.sqlite",
+        "db_bytes": 399638528,
+        "db_mib": 381.12,
+        "generation_id": 1,
+        "indexed_files": 3813,
+        "scoped_attribution_rows": 54712,
+        "default_file": "docs/verify-sandbox-security-impact.md",
+        "default_symbol": "backend/go_orchestrator/cmd/dcinstall/main_test.go::TestAnUnknownVerbIsAUsageError"
+      },
+      "bytes_saved_on_disk": 0,
+      "noise_floor_ms": 6.12,
+      "queries": {
+        "snapshots_all": {
+          "args": [
+            "snapshots"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 12,
+              "min_ms": 10.28,
+              "median_ms": 12.24,
+              "max_ms": 545.94,
+              "spread_ms": 535.66,
+              "peak_rss_mib_median": 15.23,
+              "peak_rss_mib_max": 15.38
+            },
+            "b": {
+              "n": 12,
+              "min_ms": 11.68,
+              "median_ms": 12.26,
+              "max_ms": 13.03,
+              "spread_ms": 1.35,
+              "peak_rss_mib_median": 15.12,
+              "peak_rss_mib_max": 15.27
+            }
+          },
+          "delta": {
+            "min_ms_saved": -1.4,
+            "median_ms_saved": -0.02,
+            "speedup_median": 1.0,
+            "peak_rss_mib_saved": 0.11
+          }
+        },
+        "snapshots_file": {
+          "args": [
+            "snapshots",
+            "docs/verify-sandbox-security-impact.md"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 12,
+              "min_ms": 10.0,
+              "median_ms": 11.33,
+              "max_ms": 12.4,
+              "spread_ms": 2.4,
+              "peak_rss_mib_median": 14.33,
+              "peak_rss_mib_max": 14.38
+            },
+            "b": {
+              "n": 12,
+              "min_ms": 9.83,
+              "median_ms": 11.4,
+              "max_ms": 12.22,
+              "spread_ms": 2.38,
+              "peak_rss_mib_median": 14.14,
+              "peak_rss_mib_max": 14.42
+            }
+          },
+          "delta": {
+            "min_ms_saved": 0.17,
+            "median_ms_saved": -0.07,
+            "speedup_median": 0.99,
+            "peak_rss_mib_saved": 0.19
+          }
+        },
+        "explore": {
+          "args": [
+            "explore",
+            "backend/go_orchestrator/cmd/dcinstall/main_test.go::TestAnUnknownVerbIsAUsageError"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 12,
+              "min_ms": 54.13,
+              "median_ms": 54.86,
+              "max_ms": 75.47,
+              "spread_ms": 21.34,
+              "peak_rss_mib_median": 90.73,
+              "peak_rss_mib_max": 90.94
+            },
+            "b": {
+              "n": 12,
+              "min_ms": 25.71,
+              "median_ms": 26.36,
+              "max_ms": 29.57,
+              "spread_ms": 3.85,
+              "peak_rss_mib_median": 39.29,
+              "peak_rss_mib_max": 39.64
+            }
+          },
+          "delta": {
+            "min_ms_saved": 28.42,
+            "median_ms_saved": 28.5,
+            "speedup_median": 2.08,
+            "peak_rss_mib_saved": 51.44
+          }
+        },
+        "impact": {
+          "args": [
+            "impact",
+            "backend/go_orchestrator/cmd/dcinstall/main_test.go::TestAnUnknownVerbIsAUsageError"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 12,
+              "min_ms": 54.59,
+              "median_ms": 56.37,
+              "max_ms": 57.97,
+              "spread_ms": 3.38,
+              "peak_rss_mib_median": 91.19,
+              "peak_rss_mib_max": 91.73
+            },
+            "b": {
+              "n": 12,
+              "min_ms": 23.33,
+              "median_ms": 24.72,
+              "max_ms": 26.3,
+              "spread_ms": 2.97,
+              "peak_rss_mib_median": 37.68,
+              "peak_rss_mib_max": 37.95
+            }
+          },
+          "delta": {
+            "min_ms_saved": 31.26,
+            "median_ms_saved": 31.65,
+            "speedup_median": 2.28,
+            "peak_rss_mib_saved": 53.51
+          }
+        }
+      }
+    },
+    {
+      "name": "GitPulse",
+      "repo": "corpus/GitPulse",
+      "store": {
+        "db_path": "GitPulse.sqlite",
+        "db_bytes": 805978112,
+        "db_mib": 768.64,
+        "generation_id": 1,
+        "indexed_files": 6260,
+        "scoped_attribution_rows": 155193,
+        "default_file": "src-tauri/vendored/devmap-extract/src/langdecl/java.rs",
+        "default_symbol": ".devcontainer/setup.sh::fetch_pinned"
+      },
+      "bytes_saved_on_disk": 0,
+      "noise_floor_ms": 6.51,
+      "queries": {
+        "snapshots_all": {
+          "args": [
+            "snapshots"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 12,
+              "min_ms": 12.55,
+              "median_ms": 13.09,
+              "max_ms": 14.63,
+              "spread_ms": 2.08,
+              "peak_rss_mib_median": 16.02,
+              "peak_rss_mib_max": 16.16
+            },
+            "b": {
+              "n": 12,
+              "min_ms": 11.27,
+              "median_ms": 12.97,
+              "max_ms": 13.89,
+              "spread_ms": 2.62,
+              "peak_rss_mib_median": 15.97,
+              "peak_rss_mib_max": 16.41
+            }
+          },
+          "delta": {
+            "min_ms_saved": 1.28,
+            "median_ms_saved": 0.12,
+            "speedup_median": 1.01,
+            "peak_rss_mib_saved": 0.05
+          }
+        },
+        "snapshots_file": {
+          "args": [
+            "snapshots",
+            "src-tauri/vendored/devmap-extract/src/langdecl/java.rs"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 12,
+              "min_ms": 9.93,
+              "median_ms": 11.34,
+              "max_ms": 21.58,
+              "spread_ms": 11.65,
+              "peak_rss_mib_median": 14.39,
+              "peak_rss_mib_max": 14.69
+            },
+            "b": {
+              "n": 12,
+              "min_ms": 10.49,
+              "median_ms": 11.51,
+              "max_ms": 12.04,
+              "spread_ms": 1.55,
+              "peak_rss_mib_median": 14.2,
+              "peak_rss_mib_max": 14.53
+            }
+          },
+          "delta": {
+            "min_ms_saved": -0.56,
+            "median_ms_saved": -0.17,
+            "speedup_median": 0.99,
+            "peak_rss_mib_saved": 0.19
+          }
+        },
+        "explore": {
+          "args": [
+            "explore",
+            ".devcontainer/setup.sh::fetch_pinned"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 12,
+              "min_ms": 115.11,
+              "median_ms": 116.89,
+              "max_ms": 118.85,
+              "spread_ms": 3.74,
+              "peak_rss_mib_median": 179.95,
+              "peak_rss_mib_max": 180.28
+            },
+            "b": {
+              "n": 12,
+              "min_ms": 37.07,
+              "median_ms": 37.79,
+              "max_ms": 52.67,
+              "spread_ms": 15.59,
+              "peak_rss_mib_median": 60.2,
+              "peak_rss_mib_max": 60.72
+            }
+          },
+          "delta": {
+            "min_ms_saved": 78.04,
+            "median_ms_saved": 79.1,
+            "speedup_median": 3.09,
+            "peak_rss_mib_saved": 119.75
+          }
+        },
+        "impact": {
+          "args": [
+            "impact",
+            ".devcontainer/setup.sh::fetch_pinned"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 12,
+              "min_ms": 120.81,
+              "median_ms": 123.58,
+              "max_ms": 126.24,
+              "spread_ms": 5.43,
+              "peak_rss_mib_median": 185.61,
+              "peak_rss_mib_max": 185.86
+            },
+            "b": {
+              "n": 12,
+              "min_ms": 36.13,
+              "median_ms": 37.27,
+              "max_ms": 39.25,
+              "spread_ms": 3.12,
+              "peak_rss_mib_median": 59.86,
+              "peak_rss_mib_max": 60.22
+            }
+          },
+          "delta": {
+            "min_ms_saved": 84.68,
+            "median_ms_saved": 86.31,
+            "speedup_median": 3.32,
+            "peak_rss_mib_saved": 125.75
+          }
+        }
+      }
+    }
+  ]
+}

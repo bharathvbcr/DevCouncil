@@ -750,6 +750,7 @@ fn streaming_clone_aggregator_matches_monolithic_and_prunes_singletons() {
                 sketch: None,
                 is_block: false,
                 block_kind: None,
+                is_test_scoped: false,
             };
             repo_bucket.push(cand.clone());
             all_candidates.push(cand);
@@ -772,6 +773,7 @@ fn streaming_clone_aggregator_matches_monolithic_and_prunes_singletons() {
             sketch: None,
             is_block: false,
             block_kind: None,
+            is_test_scoped: false,
         };
         repo_bucket.push(cand.clone());
         all_candidates.push(cand);
@@ -793,6 +795,7 @@ fn streaming_clone_aggregator_matches_monolithic_and_prunes_singletons() {
             sketch: None,
             is_block: false,
             block_kind: None,
+            is_test_scoped: false,
         };
         by_repo[r].push(cand.clone());
         all_candidates.push(cand);
@@ -813,6 +816,7 @@ fn streaming_clone_aggregator_matches_monolithic_and_prunes_singletons() {
         sketch: Some(sketch_a),
         is_block: false,
         block_kind: None,
+        is_test_scoped: false,
     };
     let near_2 = CloneCandidate {
         repo: Some("repo-2".into()),
@@ -828,6 +832,7 @@ fn streaming_clone_aggregator_matches_monolithic_and_prunes_singletons() {
         sketch: Some(sketch_b),
         is_block: false,
         block_kind: None,
+        is_test_scoped: false,
     };
     by_repo[0].push(near_0.clone());
     by_repo[2].push(near_2.clone());
@@ -887,6 +892,7 @@ fn streaming_clone_aggregator_bounds_lsh_comparisons_per_shard() {
             sketch: Some(s),
             is_block: false,
             block_kind: None,
+            is_test_scoped: false,
         });
     }
 

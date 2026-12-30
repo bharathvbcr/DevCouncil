@@ -44,6 +44,8 @@ pub(super) enum StructuralKey {
     TypeAlias(String, String),
 }
 
+impl deps::SpelledKey for StructuralKey {}
+
 impl Fingerprint for StructuralKey {
     fn fingerprint(&self, h: &mut DetHasher) {
         match self {
@@ -219,7 +221,7 @@ impl Resolver {
             }
             if let Some(rt) = f.return_type.as_deref() {
                 if !aliases_by_name.contains_key(rt)
-                    && self.symbol_index.get(rt).is_some_and(|hits| {
+                    && self.symbol_index_get(rt).is_some_and(|hits| {
                         hits.iter().any(|(_, kind, _, _)| {
                             matches!(
                                 kind,
@@ -353,13 +355,10 @@ impl Resolver {
         if let Some(ty) = context_types.get(&(file.to_string(), context_name.to_string())) {
             return Some((file.to_string(), ty.clone()));
         }
-        if let Some((target_file, target_sym)) = self
-            .import_bindings
-            .get(file)
-            .and_then(|m| m.get(context_name))
-        {
-            if let Some(ty) = context_types.get(&(target_file.clone(), target_sym.clone())) {
-                return Some((target_file.clone(), ty.clone()));
+        if let Some((target_file, target_sym)) = self.import_bindings_get(file, context_name) {
+            if let Some(ty) = context_types.get(&(target_file.to_string(), target_sym.to_string()))
+            {
+                return Some((target_file.to_string(), ty.clone()));
             }
         }
         None
@@ -377,13 +376,9 @@ impl Resolver {
         if files.iter().any(|f| f == file) {
             return Some(file.to_string());
         }
-        if let Some((target_file, _)) = self
-            .import_bindings
-            .get(file)
-            .and_then(|m| m.get(alias_name))
-        {
+        if let Some((target_file, _)) = self.import_bindings_get(file, alias_name) {
             if files.iter().any(|f| f == target_file) {
-                return Some(target_file.clone());
+                return Some(target_file.to_string());
             }
         }
         if let [only] = files.as_slice() {
@@ -416,16 +411,13 @@ impl Resolver {
                 // callable in `scope_children`. Keep `StructuralValueExpr::Opaque`
                 // (non-const, reassigned, mutated, or duplicate locals) opaque.
                 if val == StructuralMember::Opaque && li.init != StructuralValueExpr::Opaque {
-                    if let Some(children) =
-                        self.scope_children
-                            .get(&(f.file.clone(), f.qname.clone(), li.name.clone()))
-                    {
-                        let callables: Vec<&Arc<str>> = children
+                    if let Some(children) = self.scope_children_get(&f.file, &f.qname, &li.name) {
+                        let callables: Vec<&str> = children
                             .iter()
                             .filter(|(kind, _)| {
                                 matches!(kind, SymbolKind::Function | SymbolKind::Method)
                             })
-                            .map(|(_, id)| id)
+                            .map(|(_, id)| self.resolve_str(*id))
                             .collect();
                         if let [only] = callables.as_slice() {
                             val = StructuralMember::Symbol(f.file.clone(), only.to_string());
@@ -468,9 +460,11 @@ impl Resolver {
             match prop {
                 StructuralProperty::Inline { key } => {
                     let qualified = format!("{factory_qname}.{key}");
-                    let declared = self.symbol_index.get(&qualified).is_some_and(|hits| {
-                        hits.iter()
-                            .any(|(path, _, _, identity)| path == file && **identity == *qualified)
+                    let declared = self.symbol_index_get(&qualified).is_some_and(|hits| {
+                        hits.iter().any(|(path, _, _, identity)| {
+                            self.resolve_path(*path) == file
+                                && self.resolve_str(*identity) == qualified
+                        })
                     });
                     out.members.insert(
                         key.clone(),
@@ -488,17 +482,15 @@ impl Resolver {
                 StructuralProperty::Forward { key, value } => {
                     let resolved = if let Some(local_val) = local_env.get(value.as_str()) {
                         local_val.clone()
-                    } else if let Some(children) = self.scope_children.get(&(
-                        file.to_string(),
-                        factory_qname.to_string(),
-                        value.clone(),
-                    )) {
-                        let callables: Vec<&Arc<str>> = children
+                    } else if let Some(children) =
+                        self.scope_children_get(file, factory_qname, value)
+                    {
+                        let callables: Vec<&str> = children
                             .iter()
                             .filter(|(kind, _)| {
                                 matches!(kind, SymbolKind::Function | SymbolKind::Method)
                             })
-                            .map(|(_, id)| id)
+                            .map(|(_, id)| self.resolve_str(*id))
                             .collect();
                         if let [only] = callables.as_slice() {
                             StructuralMember::Symbol(file.to_string(), only.to_string())
@@ -741,11 +733,7 @@ impl Resolver {
     }
 
     fn structural_forwarded_decl(&self, file: &str, identifier: &str) -> Option<(String, String)> {
-        match self
-            .import_bindings
-            .get(file)
-            .and_then(|bindings| bindings.get(identifier))
-        {
+        match self.import_bindings_get(file, identifier) {
             Some((target_file, target_symbol)) => {
                 self.lookup_in_package(target_file, target_symbol)
             }

@@ -839,13 +839,8 @@ impl Store {
         };
 
         // The memos described the index/file this just replaced.
+        self.caches.clear_after_repair();
         if let Ok(mut cache) = self.fts_reachable.lock() {
-            *cache = None;
-        }
-        if let Ok(mut cache) = self.generation_counts.lock() {
-            *cache = None;
-        }
-        if let Ok(mut cache) = self.edge_index.lock() {
             *cache = None;
         }
         if let Ok(mut cache) = self.generation_analysis_status.lock() {
@@ -857,7 +852,7 @@ impl Store {
         if let Some(generation) = Self::latest_generation_id_locked(&conn)? {
             #[cfg(test)]
             super::integrity::fire_stamp_interleave(super::integrity::StampStep::Checked);
-            self.vouch_for_fts(&conn, generation, seen, StoredSummary::Drop)?;
+            self.vouch_for_fts(&conn, generation, seen, StoredSummary::Refresh)?;
         }
         Ok(())
     }
@@ -1370,7 +1365,7 @@ impl Store {
                 params![old_gen],
             )?;
             tx.execute(
-                "DELETE FROM generation_god_nodes WHERE generation_id = ?1",
+                "DELETE FROM god_node_lists WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute(
@@ -1480,6 +1475,12 @@ impl Store {
         if dead_rows_deleted > 0 || thorough {
             tx.execute(RETIRE_DEAD_LABELS, [])?;
         }
+        // A god-node list outlives the generation that wrote it for as long as
+        // a retained generation still points at it.
+        tx.execute(
+            "DELETE FROM god_node_reports WHERE list_id NOT IN (SELECT list_id FROM god_node_lists)",
+            [],
+        )?;
 
         // A payload outlives its generations only for as long as some range
         // still names it. Closing and deleting the ranges above frees nothing on
@@ -1561,7 +1562,8 @@ impl Store {
                 AND id NOT IN (SELECT target_file_id FROM edge_facts)
                 AND id NOT IN (SELECT source_file_id FROM ledger_rows)
                 AND id NOT IN (SELECT file_id FROM ledger_texts)
-                AND id NOT IN (SELECT file_id FROM dead_reports)",
+                AND id NOT IN (SELECT file_id FROM dead_reports)
+                AND id NOT IN (SELECT file_id FROM god_node_reports)",
             [],
         )?;
 
