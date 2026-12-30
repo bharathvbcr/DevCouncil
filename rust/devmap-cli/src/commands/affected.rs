@@ -83,7 +83,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     };
     dc_regress_store::widen_affected_tests_report(
         &engine,
-        &root,
+        Some(&root),
         *budget,
         *depth,
         *min_confidence,

@@ -3832,16 +3832,14 @@ pub(crate) fn dispatch_with_stacked(
                     .flatten()
                     .map(std::path::PathBuf::from),
             };
-            if let Some(root) = repo_root {
-                dc_regress_store::widen_affected_tests_report(
-                    &engine,
-                    &root,
-                    budget,
-                    depth,
-                    effective_min_conf,
-                    &mut report,
-                )?;
-            }
+            dc_regress_store::widen_affected_tests_report(
+                &engine,
+                repo_root.as_deref(),
+                budget,
+                depth,
+                effective_min_conf,
+                &mut report,
+            )?;
             Ok(serde_json::to_value(report)?)
         }
         IpcCommand::Suspects {

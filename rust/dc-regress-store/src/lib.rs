@@ -255,7 +255,8 @@ impl RustTree for IndexedTree {
 ///
 /// `engine` is the one `report` came from: the same store, and the same cancel,
 /// which ends this with an error and leaves `report` unfit to be used.
-/// `repo_root` is the directory the generation was indexed from. `token_budget`,
+/// `repo_root` is the directory the generation was indexed from; without it there
+/// is nothing to read manifests or sources from, which is a gap. `token_budget`,
 /// `depth` and `min_confidence` are the ones `report` was asked with: added
 /// tests share its budget with the rest, nearest first.
 ///
@@ -264,15 +265,15 @@ impl RustTree for IndexedTree {
 /// while preserving the base report.
 pub fn widen_affected_tests_report(
     engine: &StoreQueryEngine<'_>,
-    repo_root: &Path,
+    repo_root: Option<&Path>,
     token_budget: u32,
     depth: usize,
     min_confidence: f32,
     report: &mut devmap_query::AffectedTestsReport,
 ) -> Result<(), QueryCancelled> {
-    let root_text = repo_root.to_string_lossy();
+    let root_text = repo_root.map(Path::to_string_lossy);
     let file_named = |target: &str| {
-        let target = devmap_query::path_norm::normalize_query_target(target, Some(&root_text));
+        let target = devmap_query::path_norm::normalize_query_target(target, root_text.as_deref());
         file_of(&target).unwrap_or(&target).to_string()
     };
     let mut rust_seeds_by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -330,8 +331,16 @@ pub fn widen_affected_tests_report(
 
     let changed: Vec<String> = rust_seeds_by_file.into_keys().collect();
     engine.cancel().check()?;
-    let tree = IndexedTree::new(engine, repo_root, &mut gaps);
-    let outcome = rust_tests::widen(&tree, &changed, u32::try_from(depth).unwrap_or(u32::MAX));
+    let outcome = if let Some(repo_root) = repo_root {
+        let tree = IndexedTree::new(engine, repo_root, &mut gaps);
+        rust_tests::widen(&tree, &changed, u32::try_from(depth).unwrap_or(u32::MAX))
+    } else {
+        gaps.push(
+            "rust test widening skipped: the index records no repository root to read manifests and sources from"
+                .to_string(),
+        );
+        rust_tests::WidenOutcome::default()
+    };
     engine.cancel().check()?;
     gaps.extend(outcome.gaps);
     added.extend(outcome.added);
@@ -1402,14 +1411,13 @@ impl CodeGraph for StoreGraph<'_> {
                     }
                     rust_tests::merge_widened_tests(&mut tests, outcome.added);
                 }
-                Some(_) => {}
-                None => {
-                    if self.repo.join(".git").exists() {
-                        collector.push_reason(
-                            "rust test widening skipped: store has no recorded head commit",
-                        );
-                    }
+                // Outside every repository there is no commit to record.
+                _ if self.repo.ancestors().any(|dir| dir.join(".git").exists()) => {
+                    collector.push_reason(
+                        "rust test widening skipped: the index records no commit to read manifests and sources from",
+                    );
                 }
+                _ => {}
             }
         }
 

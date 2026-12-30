@@ -322,7 +322,7 @@ fn ask(
     let mut report = engine
         .affected_tests_with_cursor(targets, budget, 0.0, depth, None)
         .expect("affected_tests");
-    widen_affected_tests_report(engine, root, budget, depth, 0.0, &mut report)
+    widen_affected_tests_report(engine, Some(root), budget, depth, 0.0, &mut report)
         .expect("not cancelled");
     report
 }
@@ -742,7 +742,7 @@ fn a_cancel_stops_the_widening() {
         if cancelled_first {
             engine.cancel().cancel();
         }
-        widen_affected_tests_report(engine, &root, 40_000, 3, 0.0, &mut report)
+        widen_affected_tests_report(engine, Some(&root), 40_000, 3, 0.0, &mut report)
     };
     assert_eq!(widen(&StoreQueryEngine::new(&store), false), Ok(()));
 
@@ -763,6 +763,27 @@ fn a_cancel_stops_the_widening() {
             }
         });
     assert_eq!(widen(&engine, false), Err(QueryCancelled));
+}
+
+/// An index that cannot say which commit it describes gives the rule nothing to
+/// read, and that is said.
+#[test]
+fn blast_names_the_widening_it_skipped_for_want_of_a_commit() {
+    // Below the repository's top there is no `.git` beside the index.
+    for below in ["", "rust"] {
+        let (_top, root, files) = core_and_cli(&format!("blast-no-commit-{below}"), below);
+        let store = build_store(&root, &files.iter().map(String::as_str).collect::<Vec<_>>());
+        let seeds = ["core/src/lib.rs::answer".to_string()];
+        store.restamp_latest_head("unknown").expect("head");
+        let graph = StoreGraph::new(&store, &root).expect("StoreGraph");
+        let (tests, completeness) = graph.affected_tests(&seeds, 3);
+        assert!(tests.is_empty(), "{tests:?}");
+        let said = format!("{completeness:?}");
+        assert!(
+            completeness.is_incomplete() && said.contains("rust test widening skipped"),
+            "{below:?}: {said}"
+        );
+    }
 }
 
 include!("../../testsupport/scratch.rs");
