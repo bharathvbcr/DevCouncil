@@ -4390,6 +4390,8 @@ impl Store {
 
     fn clone_block_candidates_in(snapshot: &Connection, gen: u32) -> Result<Vec<CloneCandidate>> {
         let mut stmt = snapshot.prepare(
+            // Test scope goes by span: a test and a production function can share
+            // the owner name.
             "SELECT p.path, b.owner_name, b.owner_qualified_name, b.block_kind,
                     b.span_start, b.span_end, b.body_exact, b.body_structural,
                     b.body_nodes, b.body_sketch,
@@ -4397,8 +4399,9 @@ impl Store {
                         SELECT 1
                           FROM payload_nodes n
                          WHERE n.payload_id = b.payload_id
-                           AND n.qualified_name = b.owner_qualified_name
                            AND n.is_test_scoped != 0
+                           AND n.span_start <= b.span_start
+                           AND n.span_end >= b.span_end
                     )
              FROM generations g
              JOIN file_rows r

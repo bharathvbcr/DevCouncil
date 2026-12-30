@@ -366,11 +366,12 @@ pub fn candidates_from_extractions(extractions: &[Extraction]) -> Vec<CloneCandi
 pub fn block_candidates_from_extractions(extractions: &[Extraction]) -> Vec<CloneCandidate> {
     let mut candidates = Vec::new();
     for extraction in extractions {
-        let test_scoped_owners: std::collections::HashSet<&str> = extraction
+        // By span: a test and a production function can share the owner name.
+        let test_spans: Vec<_> = extraction
             .symbols
             .iter()
             .filter(|s| s.is_test_scoped)
-            .map(|s| s.qualified_name.as_str())
+            .map(|s| &s.span)
             .collect();
         for block in &extraction.clone_blocks {
             candidates.push(CloneCandidate {
@@ -387,7 +388,9 @@ pub fn block_candidates_from_extractions(extractions: &[Extraction]) -> Vec<Clon
                 sketch: block.sketch,
                 is_block: true,
                 block_kind: Some(block.block_kind.clone()),
-                is_test_scoped: test_scoped_owners.contains(block.owner_qualified_name.as_str()),
+                is_test_scoped: test_spans.iter().any(|s| {
+                    s.start_byte <= block.span.start_byte && block.span.end_byte <= s.end_byte
+                }),
             });
         }
     }
