@@ -409,6 +409,33 @@ fn trim_allocator_heaps() {
     }
 }
 
+/// Temporarily move `edges` and `unresolved` out of `snapshot` into a
+/// [`devmap_resolve::ResolutionResult`] without cloning, to be moved back via
+/// [`restore_from_resolution_result`].
+///
+/// Leaves `receiver_types` and `reexport_chains` empty because storage and
+/// analysis passes do not read them.
+fn take_resolution_result(
+    snapshot: &mut ResolutionStateSnapshot,
+) -> devmap_resolve::ResolutionResult {
+    devmap_resolve::ResolutionResult {
+        edges: std::mem::take(&mut snapshot.edges),
+        receiver_types: std::collections::BTreeMap::new(),
+        reexport_chains: std::collections::BTreeMap::new(),
+        unresolved: std::mem::take(&mut snapshot.unresolved),
+    }
+}
+
+/// Move `edges` and `unresolved` back from a [`devmap_resolve::ResolutionResult`]
+/// created by [`take_resolution_result`].
+fn restore_from_resolution_result(
+    snapshot: &mut ResolutionStateSnapshot,
+    result: devmap_resolve::ResolutionResult,
+) {
+    snapshot.edges = result.edges;
+    snapshot.unresolved = result.unresolved;
+}
+
 /// Output of a successful warm in-place delta resolution + analysis pass.
 struct WarmDeltaOutput {
     resolver: Resolver,
@@ -697,7 +724,7 @@ impl Daemon {
         all_extractions.extend(changed_extractions.iter().cloned());
         all_extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
 
-        let resolution = entry.resolution_state.take_resolution_result();
+        let resolution = take_resolution_result(&mut entry.resolution_state);
         let mut analysis = devmap_analyze::analyze_with_packages(
             &all_extractions,
             &resolution,
@@ -723,9 +750,7 @@ impl Daemon {
             &live_file_refs,
             &symbol_sizes,
         );
-        entry
-            .resolution_state
-            .restore_from_resolution_result(resolution);
+        restore_from_resolution_result(&mut entry.resolution_state, resolution);
 
         self.warm_cache.record_full_fallback();
         Ok(Some(WarmDeltaOutput {
@@ -2946,7 +2971,7 @@ impl Daemon {
         let manifest_fingerprint = package_manifests.fingerprint.clone();
         // Temporarily wrap `resolution_state` edges/unresolved in a
         // `ResolutionResult` without cloning, then restore them right back.
-        let resolution_for_write = resolution_state.take_resolution_result();
+        let resolution_for_write = take_resolution_result(&mut resolution_state);
         // Writer ownership has been held since before the base snapshot was read.
         let save_res = self.store.save_generation_timed_with_policy(
             write_input,
@@ -2978,7 +3003,7 @@ impl Daemon {
             excluded_by_policy.as_deref(),
             Some(&policy_rule_set),
         );
-        resolution_state.restore_from_resolution_result(resolution_for_write);
+        restore_from_resolution_result(&mut resolution_state, resolution_for_write);
         let (generation_id, _) = save_res?;
 
         // Update the shared resolution-reuse cache so subsequent CLI builds and
@@ -3488,7 +3513,7 @@ impl Daemon {
                     .expect("full_scope always has full extractions");
                 (slice.as_slice(), Vec::new(), Vec::new())
             };
-        let resolution_for_write = resolution_state.take_resolution_result();
+        let resolution_for_write = take_resolution_result(&mut resolution_state);
         let save_res = self.store.save_generation_timed_with_policy(
             write_input,
             &resolution_for_write,
@@ -3511,7 +3536,7 @@ impl Daemon {
             Some(&excluded_by_policy),
             Some(&policy_rule_set),
         );
-        resolution_state.restore_from_resolution_result(resolution_for_write);
+        restore_from_resolution_result(&mut resolution_state, resolution_for_write);
         let (generation_id, _) = save_res?;
         let write_seconds = write_started.elapsed().as_secs_f64();
 
