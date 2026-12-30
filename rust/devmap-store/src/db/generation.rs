@@ -1269,15 +1269,24 @@ impl Store {
         if !Self::relation_is_table(conn, "generation_analysis_meta")? {
             return Ok(());
         }
-        let raw: Option<String> = conn
+        // A value that is not UTF-8 text is a malformed document and not an error:
+        // the stamp this row goes with is about the index.
+        let parsed = conn
             .query_row(
                 "SELECT analysis_json FROM generations WHERE id = ?1",
                 params![generation_id],
-                |row| row.get(0),
+                |row| {
+                    Ok(match row.get_ref(0)? {
+                        rusqlite::types::ValueRef::Text(raw) => std::str::from_utf8(raw)
+                            .ok()
+                            .map(parse_analysis_status_fields),
+                        _ => None,
+                    })
+                },
             )
-            .optional()?;
-        if let Some(raw) = raw {
-            let parsed = parse_analysis_status_fields(&raw);
+            .optional()?
+            .flatten();
+        if let Some(parsed) = parsed {
             if let (Some(status), Some(resolver_epoch), Some(resolution_rate)) = (
                 parsed.analysis_status,
                 parsed.resolver_epoch.filter(|epoch| {

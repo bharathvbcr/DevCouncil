@@ -1735,3 +1735,39 @@ fn summary_rows(db_path: &Path) -> i64 {
         })
         .expect("count")
 }
+
+/// A document that is not text has no summary, and says nothing about the index:
+/// the index is stamped all the same, and a repair of it succeeds.
+#[test]
+fn an_analysis_that_is_not_text_does_not_stop_the_stamp() {
+    for document in [
+        "CAST(analysis_json AS BLOB)",
+        "X'FF00FF'",
+        "CAST(X'7B22FF223A317D' AS TEXT)",
+    ] {
+        for repair in [false, true] {
+            let dir = TestTempDir::new("fts_wm_not_text");
+            let (_repo, db_path, _) = build_sample_store(dir.path());
+            Connection::open(&db_path)
+                .expect("raw open")
+                .execute(
+                    &format!("UPDATE generations SET analysis_json = {document}"),
+                    [],
+                )
+                .expect("replace the document");
+            let store = Store::open(&db_path).expect("open writable");
+            if repair {
+                store.repair_fts().expect("the index was rebuilt");
+            } else {
+                assert_eq!(store.search_index_damage().expect("damage"), None);
+            }
+            drop(store);
+            assert_eq!(summary_rows(&db_path), 0, "{document}, repair: {repair}");
+            assert_eq!(
+                deep_checks_for_a_reader(&db_path),
+                0,
+                "{document}, repair: {repair}: the index was not stamped"
+            );
+        }
+    }
+}
