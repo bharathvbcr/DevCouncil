@@ -8,6 +8,9 @@ use std::collections::BTreeSet;
 
 use regex::Regex;
 
+#[cfg(feature = "parse")]
+mod axios;
+
 /// Lines of context read after a call site when looking for response keys.
 const SCAN_WINDOW: usize = 40;
 
@@ -61,7 +64,7 @@ fn patterns() -> &'static SitePatterns {
         )
         .unwrap(),
         verbed: Regex::new(
-            r#"(?i)\b(?:axios(?:\.default)?|requests|httpx)\.(get|post|put|patch|delete)\s*\(\s*['"`]([^'"`]+)['"`]"#,
+            r"(?i)\b(?:axios(?:\.default)?|requests|httpx)\.(get|post|put|patch|delete)\s*(?:<[^()]*>)?\s*\(",
         )
         .unwrap(),
         resp_var: Regex::new(
@@ -107,6 +110,8 @@ pub struct ScannedRouteSites {
 /// through [`withhold_site`]; `scan_source` alone sees the text as written.
 pub fn scan_file(path: &str, text: &str) -> ScannedRouteSites {
     let mut scanned = scan_source(text);
+    #[cfg(feature = "parse")]
+    axios::add_body_fields(path, text, &mut scanned.rows);
     for row in &mut scanned.rows {
         withhold_site(path, row);
     }
@@ -200,12 +205,18 @@ pub fn scan_source(text: &str) -> ScannedRouteSites {
                 None => unreadable += 1,
             }
         }
+        let mut verbed = Vec::new();
         for caps in pat.verbed.captures_iter(line) {
-            found.push((caps[2].to_string(), caps[1].to_ascii_uppercase()));
+            let open = caps.get(0).expect("group 0").end();
+            let call = call_text(&lines, index, open);
+            if let Some((url, _)) = first_string_argument(&call) {
+                found.push((url, caps[1].to_ascii_uppercase()));
+                verbed.push(open);
+            }
         }
         for caps in pat.wrapper_open.captures_iter(line) {
             let whole = caps.get(0).expect("group 0");
-            if pat.verbed.is_match(&line[whole.start()..]) {
+            if verbed.contains(&whole.end()) {
                 // Already read as axios / requests / httpx above.
                 continue;
             }
@@ -497,6 +508,36 @@ mod response_key_tests {
         }
         let two = "const a = await fetch('/a');\na.ok;\nconst { ok } = await fetch('/b');\n";
         assert_eq!(keys(two), [Vec::<String>::new(), Vec::new()]);
+    }
+
+    #[test]
+    fn a_call_is_found_with_a_type_and_on_two_lines() {
+        let calls = |source| {
+            let rows = scan_source(source).rows.into_iter();
+            let calls = rows.map(|row| (row.line, row.verb, row.url));
+            calls.collect::<Vec<_>>()
+        };
+        let call = |line, verb: &str, url: &str| (line, verb.to_string(), url.to_string());
+        for source in [
+            "axios.get<User>('/a');\n",
+            "axios.get<Page<User>[]>('/a', { params });\n",
+            "axios.get<{ name: string }>(`/a`);\n",
+            "axios.default.get<User>(\n  '/a',\n  { params },\n);\n",
+            "axios.get(\n  '/a',\n);\n",
+            "requests.get(\n    \"/a\",\n)\n",
+        ] {
+            assert_eq!(calls(source), [call(1, "GET", "/a")], "{source}");
+        }
+        assert_eq!(calls("axios.get<User>(url);\n"), []);
+        // Each call on a line is found once, whichever is first.
+        assert_eq!(
+            calls("api.post('/a'); axios.get<User>('/b'); requests.put('/c');\n"),
+            [
+                call(1, "GET", "/b"),
+                call(1, "PUT", "/c"),
+                call(1, "POST", "/a")
+            ]
+        );
     }
 
     /// Off the body the same names are fields, and any other name always is.
