@@ -53,6 +53,7 @@ pub struct SymbolSizeRecord {
     pub span_end: usize,
     pub is_exported: bool,
     pub body_nodes: Option<u32>,
+    pub is_test_scoped: bool,
 }
 
 impl SymbolSizeRecord {
@@ -81,6 +82,7 @@ pub fn symbol_sizes_from_extractions(extractions: &[Extraction]) -> Vec<SymbolSi
                 span_end: symbol.span.end_byte,
                 is_exported: symbol.is_exported,
                 body_nodes: symbol.body_signature.map(|sig| sig.nodes),
+                is_test_scoped: symbol.is_test_scoped,
             });
         }
     }
@@ -331,7 +333,9 @@ pub fn analyze_bloat_with_context(
         if record.kind == SymbolKind::File {
             continue;
         }
-        if !options.include_tests && devmap_extract::languages::is_test_path(&record.file_path) {
+        if !options.include_tests
+            && (devmap_extract::languages::is_test_path(&record.file_path) || record.is_test_scoped)
+        {
             continue;
         }
         included_symbols += 1;
@@ -550,6 +554,7 @@ mod tests {
             span_end,
             is_exported,
             body_nodes,
+            is_test_scoped: false,
         }
     }
 
@@ -652,6 +657,7 @@ mod tests {
                 span_end: 40_000,
                 is_exported: false,
                 body_nodes: None,
+                is_test_scoped: false,
             },
             record("src/app.rs", "worker", 0, 2_000, true, Some(50)),
         ];
@@ -722,6 +728,7 @@ mod tests {
                 span_end: 500,
                 is_exported: true,
                 body_nodes: None,
+                is_test_scoped: false,
             },
             SymbolSizeRecord {
                 file_path: "src/types.rs".to_string(),
@@ -732,6 +739,7 @@ mod tests {
                 span_end: 540,
                 is_exported: true,
                 body_nodes: None,
+                is_test_scoped: false,
             },
             SymbolSizeRecord {
                 file_path: "src/unparsed.rs".to_string(),
@@ -742,6 +750,7 @@ mod tests {
                 span_end: 300,
                 is_exported: true,
                 body_nodes: None,
+                is_test_scoped: false,
             },
             record("src/ok.rs", "compute", 0, 200, true, Some(40)),
         ];
@@ -883,5 +892,50 @@ mod tests {
         // Verify 2-decimal rounding
         let score = with_churn.god_files[0].bloat_score;
         assert_eq!(score, (score * 100.0).round() / 100.0);
+    }
+
+    #[test]
+    fn excludes_is_test_scoped_symbols_by_default_and_includes_with_option() {
+        let prod = record("src/lib.rs", "prod_big", 0, 6_000, true, Some(300));
+        let mut inline_test = record(
+            "src/lib.rs",
+            "inline_test_big",
+            6_100,
+            14_000,
+            false,
+            Some(500),
+        );
+        inline_test.is_test_scoped = true;
+        let records = vec![prod, inline_test];
+        let churn = FileChurn::unavailable("no git");
+
+        let default_summary = analyze_bloat_with_context(
+            &records,
+            0,
+            &BloatThresholds::default(),
+            &[],
+            &churn,
+            BloatOptions::default(),
+        );
+        assert_eq!(default_summary.total_symbols, 1);
+        assert_eq!(default_summary.oversized_symbols.len(), 1);
+        assert_eq!(default_summary.oversized_symbols[0].symbol_name, "prod_big");
+
+        let with_tests = analyze_bloat_with_context(
+            &records,
+            0,
+            &BloatThresholds::default(),
+            &[],
+            &churn,
+            BloatOptions {
+                include_tests: true,
+            },
+        );
+        assert_eq!(with_tests.total_symbols, 2);
+        assert_eq!(with_tests.oversized_symbols.len(), 2);
+        assert_eq!(
+            with_tests.oversized_symbols[0].symbol_name,
+            "inline_test_big"
+        );
     }
 }

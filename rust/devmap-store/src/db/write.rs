@@ -904,8 +904,9 @@ impl Store {
                 tx.prepare_cached(
                     "INSERT INTO payload_nodes
                         (payload_id, ord_in_file, name, qualified_name, kind, span_start,
-                         span_end, is_exported, body_exact, body_structural, body_nodes, body_sketch)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                         span_end, is_exported, body_exact, body_structural, body_nodes,
+                         body_sketch, is_test_scoped)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 )?
                 .execute(params![
                     payload_id,
@@ -927,6 +928,7 @@ impl Store {
                     sym.body_signature.map(|s| s.structural as i64),
                     sym.body_signature.map(|s| i64::from(s.nodes)),
                     sketch_blob,
+                    sym.is_test_scoped as i32,
                 ])?;
             }
             // Splitting the text into search words is most of the cost of these rows.
@@ -5263,10 +5265,8 @@ impl Store {
                     )?;
                     if has_prev_intel {
                         tx.execute(
-                            "INSERT INTO generation_god_nodes
-                             (generation_id, file_id, id, degree, fan_in, fan_out, body_nodes, byte_span)
-                             SELECT ?1, file_id, id, degree, fan_in, fan_out, body_nodes, byte_span
-                               FROM generation_god_nodes WHERE generation_id = ?2",
+                            "INSERT INTO god_node_lists (generation_id, list_id)
+                             SELECT ?1, list_id FROM god_node_lists WHERE generation_id = ?2",
                             params![gen_id, prev],
                         )?;
                         tx.execute(
@@ -5319,6 +5319,7 @@ impl Store {
                                         span_end: symbol.span.end_byte,
                                         is_exported: symbol.is_exported,
                                         body_nodes: symbol.body_signature.map(|sig| sig.nodes),
+                                        is_test_scoped: symbol.is_test_scoped,
                                     });
                                 }
                             }
@@ -5327,7 +5328,7 @@ impl Store {
                             let mut records = Vec::new();
                             let mut stmt = tx.prepare(
                             "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
-                                    n.is_exported, n.body_nodes
+                                    n.is_exported, n.body_nodes, n.is_test_scoped
                                FROM file_rows r
                                JOIN payload_nodes n ON n.payload_id = r.payload_id
                                JOIN paths p ON p.id = r.file_id
@@ -5354,6 +5355,7 @@ impl Store {
                                     crate::db::checked_span(&path, &name, start, end)?;
                                 let is_exported: i64 = row.get(6)?;
                                 let body_nodes: Option<i64> = row.get(7)?;
+                                let is_test_scoped: i64 = row.get(8)?;
                                 records.push(devmap_analyze::SymbolSizeRecord {
                                     file_path: path,
                                     symbol_name: name,
@@ -5363,6 +5365,7 @@ impl Store {
                                     span_end,
                                     is_exported: is_exported != 0,
                                     body_nodes: body_nodes.and_then(|v| u32::try_from(v).ok()),
+                                    is_test_scoped: is_test_scoped != 0,
                                 });
                             }
                             records
@@ -5410,18 +5413,38 @@ impl Store {
                         )
                     }
                 };
-                {
-                    let mut insert_god = tx.prepare(
-                        "INSERT INTO generation_god_nodes
-                     (generation_id, file_id, id, degree, fan_in, fan_out, body_nodes, byte_span)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                if !precomputed.god_nodes.is_empty() {
+                    tx.execute(
+                        "INSERT INTO god_node_lists (generation_id, list_id) VALUES (?1, ?1)",
+                        params![gen_id],
                     )?;
-                    for node in &precomputed.god_nodes {
+                    let mut god_symbols = TextIds::open(&tx, SYMBOL_TEXTS)?;
+                    if precomputed.god_nodes.len() > 256 {
+                        god_symbols.load(&tx)?;
+                    }
+                    god_symbols.intern_all(
+                        &tx,
+                        precomputed.god_nodes.iter().map(|node| node.id.as_str()),
+                    )?;
+                    let mut insert_god = tx.prepare(
+                        "INSERT INTO god_node_reports
+                         (list_id, ordinal, file_id, symbol_id, degree, fan_in, fan_out, body_nodes, byte_span)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    )?;
+                    // Readers take the ordinal as the rank, whatever order the
+                    // caller's list was in.
+                    let mut ranked: Vec<&devmap_analyze::GodNode> =
+                        precomputed.god_nodes.iter().collect();
+                    ranked.sort_by(|a, b| b.degree.cmp(&a.degree).then_with(|| a.id.cmp(&b.id)));
+                    for (ordinal, node) in ranked.into_iter().enumerate() {
                         let file_id = Self::ensure_path_id_cached(&tx, &mut path_ids, &node.path)?;
+                        let symbol_id = god_symbols.id(&node.id)?;
                         insert_god.execute(params![
                             gen_id,
+                            i64::try_from(ordinal)
+                                .map_err(|_| refusal("god-node ordinal does not fit"))?,
                             i64::from(file_id),
-                            node.id,
+                            symbol_id,
                             i64::from(node.degree),
                             i64::from(node.fan_in),
                             i64::from(node.fan_out),
@@ -5690,7 +5713,7 @@ impl Store {
         let mut nodes_stmt = stage_conn.prepare(
             "SELECT ord, ord_in_file, name, qualified_name, kind, span_start, span_end,
                         is_exported, body_exact, body_structural, body_nodes, body_sketch,
-                        ask_name, ask_qname, ask_doc, ask_body
+                        is_test_scoped, ask_name, ask_qname, ask_doc, ask_body
                    FROM staged_nodes",
         )?;
         let mut blocks_stmt = stage_conn.prepare(
@@ -5728,10 +5751,11 @@ impl Store {
                     row.get::<_, Option<i64>>(9)?,
                     row.get::<_, Option<i64>>(10)?,
                     row.get::<_, Option<Vec<u8>>>(11)?,
-                    row.get::<_, String>(12)?,
+                    row.get::<_, i32>(12)?,
                     row.get::<_, String>(13)?,
                     row.get::<_, String>(14)?,
-                    row.get::<_, Option<String>>(15)?,
+                    row.get::<_, String>(15)?,
+                    row.get::<_, Option<String>>(16)?,
                 ),
             ))
         })?;
@@ -5955,6 +5979,7 @@ impl Store {
                     body_structural,
                     body_nodes,
                     body_sketch,
+                    is_test_scoped,
                     ask_name,
                     ask_qname,
                     ask_doc,
@@ -5968,8 +5993,9 @@ impl Store {
                         tx.prepare_cached(
                                 "INSERT INTO payload_nodes
                                     (payload_id, ord_in_file, name, qualified_name, kind, span_start,
-                                     span_end, is_exported, body_exact, body_structural, body_nodes, body_sketch)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                     span_end, is_exported, body_exact, body_structural, body_nodes,
+                                     body_sketch, is_test_scoped)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                             )?
                             .execute(params![
                                 payload_id,
@@ -5984,6 +6010,7 @@ impl Store {
                                 body_structural,
                                 body_nodes,
                                 body_sketch,
+                                is_test_scoped,
                             ])?;
                     }
                     fts_chunk.push((fts_rowid, name, qualified_name));
@@ -6528,7 +6555,7 @@ fn compare_fresh_against_prev(
           WHERE generation_id = ?1 AND file_id = ?2",
     )?;
     let mut nodes_stmt = tx.prepare_cached(
-        "SELECT name, qualified_name, kind, span_start, span_end, is_exported, body_nodes
+        "SELECT name, qualified_name, kind, span_start, span_end, is_exported, body_nodes, is_test_scoped
            FROM payload_nodes WHERE payload_id = ?1",
     )?;
 
@@ -6609,7 +6636,7 @@ fn compare_fresh_against_prev(
             dead_inputs_unchanged = false;
         }
 
-        type NodeTuple = (String, String, String, i64, i64, i64, Option<i64>);
+        type NodeTuple = (String, String, String, i64, i64, i64, Option<i64>, i64);
         let mut old_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let mut old_sizes: Vec<NodeTuple> = Vec::new();
         let mut old_total_nodes = 0usize;
@@ -6623,10 +6650,20 @@ fn compare_fresh_against_prev(
                 let end: i64 = row.get(4)?;
                 let is_exported: i64 = row.get(5)?;
                 let body_nodes: Option<i64> = row.get(6)?;
+                let is_test_scoped: i64 = row.get(7)?;
                 old_total_nodes += 1;
                 old_names.insert(name.clone());
                 if kind != "File" {
-                    old_sizes.push((name, qn, kind, start, end, is_exported, body_nodes));
+                    old_sizes.push((
+                        name,
+                        qn,
+                        kind,
+                        start,
+                        end,
+                        is_exported,
+                        body_nodes,
+                        is_test_scoped,
+                    ));
                 }
             }
         }
@@ -6645,6 +6682,7 @@ fn compare_fresh_against_prev(
                     sym.span.end_byte as i64,
                     i64::from(sym.is_exported),
                     sym.body_signature.map(|s| i64::from(s.nodes)),
+                    i64::from(sym.is_test_scoped),
                 ));
             }
         }

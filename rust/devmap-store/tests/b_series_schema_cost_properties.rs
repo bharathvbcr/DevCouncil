@@ -57,7 +57,7 @@ const PRUNED_PER_GENERATION: [&str; 17] = [
     "generation_edge_snapshots",
     "generation_summary_snapshots",
     "generation_intel_meta",
-    "generation_god_nodes",
+    "god_node_lists",
     "generation_import_cycles",
     "generation_file_coupling",
     "generation_status_summary",
@@ -482,7 +482,7 @@ fn b9_no_primary_key_carries_a_column_its_ordinal_already_determines() {
             // is the redundant column B9 retired (`payload_hash` in the plan).
             // A dead list is named by the generation that wrote it (v48).
             let owner = match table.as_str() {
-                "dead_reports" => "list_id",
+                "dead_reports" | "god_node_reports" => "list_id",
                 _ => "generation_id",
             };
             assert_eq!(

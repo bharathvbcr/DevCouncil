@@ -4177,6 +4177,21 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "file_coupling_total",
         ],
     ),
+    ("god_node_lists", &["generation_id", "list_id"]),
+    (
+        "god_node_reports",
+        &[
+            "list_id",
+            "ordinal",
+            "file_id",
+            "symbol_id",
+            "degree",
+            "fan_in",
+            "fan_out",
+            "body_nodes",
+            "byte_span",
+        ],
+    ),
     (
         "generation_god_nodes",
         &[
@@ -4367,6 +4382,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "body_structural",
             "body_nodes",
             "body_sketch",
+            "is_test_scoped",
         ],
     ),
     (

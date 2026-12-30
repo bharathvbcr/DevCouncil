@@ -5112,6 +5112,7 @@ path, or `file::symbol` for both `from` and `to`"
             if !options.include_tests {
                 candidates.retain(|candidate| {
                     !devmap_extract::languages::is_test_path(&candidate.file_path)
+                        && !candidate.is_test_scoped
                 });
             }
             self.cancel.check()?;
@@ -5349,6 +5350,7 @@ path, or `file::symbol` for both `from` and `to`"
                 if !options.include_tests {
                     base_candidates.retain(|candidate| {
                         !devmap_extract::languages::is_test_path(&candidate.file_path)
+                            && !candidate.is_test_scoped
                     });
                 }
                 // Group BASE without path scoping so an existing group that

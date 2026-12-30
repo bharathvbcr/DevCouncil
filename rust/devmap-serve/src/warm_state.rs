@@ -179,6 +179,7 @@ fn symbol_sizes_bytes(sizes: &[SymbolSizeRecord]) -> usize {
                 span_end: _,
                 is_exported: _,
                 body_nodes: _,
+                is_test_scoped: _,
             } = record;
             [file_path, symbol_name, qualified_name]
                 .into_iter()
@@ -205,6 +206,7 @@ pub fn build_symbol_sizes(extractions: &[Extraction]) -> Vec<SymbolSizeRecord> {
                 span_end: sym.span.end_byte,
                 is_exported: sym.is_exported,
                 body_nodes: sym.body_signature.map(|sig| sig.nodes),
+                is_test_scoped: sym.is_test_scoped,
             });
         }
     }
@@ -239,6 +241,7 @@ pub fn update_symbol_sizes(
                     span_end: sym.span.end_byte,
                     is_exported: sym.is_exported,
                     body_nodes: sym.body_signature.map(|sig| sig.nodes),
+                    is_test_scoped: sym.is_test_scoped,
                 });
             }
         }
