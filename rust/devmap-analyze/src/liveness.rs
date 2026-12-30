@@ -1867,15 +1867,39 @@ fn external_supertype_of<'e>(
     None
 }
 
-/// Why an uncalled method that would otherwise be confident is unconfirmed:
-/// something outside the call graph dispatches to it by name.
+/// Every variable that owns a method or a field: a `const` holding an object
+/// literal. Collected once, because a table of ten thousand keys would otherwise
+/// search its file's symbols ten thousand times.
+fn variables_with_members(extractions: &[Extraction]) -> HashSet<&str> {
+    extractions
+        .iter()
+        .flat_map(|ext| {
+            let owners: HashSet<&str> = ext
+                .symbols
+                .iter()
+                .filter(|sym| matches!(sym.kind, SymbolKind::Method | SymbolKind::Field))
+                .filter_map(|sym| sym.parent_symbol.as_deref())
+                .collect();
+            ext.symbols
+                .iter()
+                .filter(|sym| sym.kind == SymbolKind::Variable)
+                .map(|sym| sym.qualified_name.as_str())
+                .filter(move |name| owners.contains(name))
+        })
+        .collect()
+}
+
+/// Why an uncalled member that would otherwise be confident is unconfirmed:
+/// something outside the call graph reaches it by name.
 ///
 /// * **`object_literal_member`** — a TypeScript/JavaScript method declared in
 ///   an object literal (`{ startState() {…}, token() {…} }`,
 ///   `components={{ pre() {…} }}`) is reached through the object, by key, by
 ///   whatever the object is handed to. The extractor parents it on the file,
 ///   or on the module-level `const` that holds the object (`parser.startState`),
-///   never on a class, which is how it is told from a class method.
+///   never on a class, which is how it is told from a class method. A data key
+///   of such a `const` (`LABELS.a`) is read the same way: `LABELS[key]`,
+///   `Object.values(LABELS)` and `{ ...LABELS }` name no key.
 /// * **`external_supertype`** — a method on a class whose supertype chain
 ///   reaches a type the corpus does not declare, in a language where an
 ///   override is not marked.
@@ -1888,21 +1912,32 @@ fn unconfirmed_dispatch_reason(
     identity: &str,
     supertypes: &HashMap<(&str, &str), Vec<(&str, &str)>>,
     external: &HashMap<(&str, &str), &str>,
+    variables_with_members: &HashSet<&str>,
 ) -> Option<String> {
     let language = ext.code_language();
     if sym.kind == SymbolKind::Module && matches!(language, "typescript" | "tsx" | "javascript") {
         return Some(NAMESPACE_READ_UNEXTRACTED.to_string());
     }
+    let owned_by_a_variable = sym
+        .parent_symbol
+        .as_deref()
+        .is_some_and(|parent| variables_with_members.contains(parent));
+    if sym.kind == SymbolKind::Field && owned_by_a_variable {
+        return Some(format!(
+            "{OBJECT_LITERAL_MEMBER}: a key of an object literal, read through the object by a \
+             computed key, a spread or whatever the object is passed to — no read names it, which \
+             is not evidence nothing reads it"
+        ));
+    }
     if sym.kind != SymbolKind::Method || !overrides_without_keyword(language) {
         return None;
     }
     if matches!(language, "typescript" | "tsx" | "javascript")
-        && sym.parent_symbol.as_deref().is_none_or(|parent| {
-            parent == ext.file_path
-                || ext.symbols.iter().any(|owner| {
-                    owner.qualified_name == parent && owner.kind == SymbolKind::Variable
-                })
-        })
+        && (sym
+            .parent_symbol
+            .as_deref()
+            .is_none_or(|parent| parent == ext.file_path)
+            || owned_by_a_variable)
     {
         return Some(format!(
             "{OBJECT_LITERAL_MEMBER}: a method of an object literal, reached through the object \
@@ -5044,6 +5079,7 @@ fn analyze_liveness_inner<R: ResolutionView>(
     let scopes = manifest_scopes(extractions);
     let supertypes = supertypes_by_type(resolution);
     let external_bases = external_supertypes(extractions, &supertypes);
+    let variables_with_members = variables_with_members(extractions);
 
     // Confirmed/unreferenced non-exempt dead symbols (outside call-blind files
     // and excluding caller-uncertain 0.4-tier reports) and their published
@@ -5153,7 +5189,14 @@ fn analyze_liveness_inner<R: ResolutionView>(
 
             let dispatch_reason = (!is_exported && unspared)
                 .then(|| {
-                    unconfirmed_dispatch_reason(ext, sym, &identity, &supertypes, &external_bases)
+                    unconfirmed_dispatch_reason(
+                        ext,
+                        sym,
+                        &identity,
+                        &supertypes,
+                        &external_bases,
+                        &variables_with_members,
+                    )
                 })
                 .flatten();
 
@@ -5431,6 +5474,7 @@ fn analyze_liveness_inner<R: ResolutionView>(
                             &cand.identity,
                             &supertypes,
                             &external_bases,
+                            &variables_with_members,
                         )
                     })
                     .flatten();
