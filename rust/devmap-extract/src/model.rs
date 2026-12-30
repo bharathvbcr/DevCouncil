@@ -3851,6 +3851,14 @@ pub enum JsObjectPart {
     /// `key() {}` or `key: () => {}`: a function written in place, which the
     /// extractor already files as the symbol `owner.key`.
     Inline(String),
+    /// `key: value` on an owned module-level `const` object literal (or
+    /// `StyleSheet.create({...})`) whose value is a static data expression
+    /// rather than an inline function, forwarded identifier, or dynamic call.
+    /// The extractor files it as a `SymbolKind::Field` symbol `owner.key`.
+    ///
+    /// Resolves to `owner.key` for `ReferenceKind::Name` lookups and abstains
+    /// for `Call` lookups because a data field is not callable.
+    Field(String),
     /// `key: value` or the shorthand `key` where the value is an identifier.
     Forward { key: String, value: String },
     /// A key whose value names nothing the extraction can follow

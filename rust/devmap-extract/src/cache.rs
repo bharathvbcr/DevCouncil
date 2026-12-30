@@ -1329,7 +1329,12 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// collection field read through a typed name; and `*` under a Python file's
 /// `{file}::__all__` when the list is not only the literals written in it. An
 /// earlier payload has none of them.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "159";
+///
+/// 160 indexes static, non-computed data property keys of module-level `const`
+/// object literals and `StyleSheet.create({...})` calls in JS/JSX/TS/TSX as
+/// `SymbolKind::Field` nodes and `JsObjectPart::Field` entries. An earlier
+/// payload lacks those field symbols and `JsObjectPart::Field` facts.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "160";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

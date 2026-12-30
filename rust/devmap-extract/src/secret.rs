@@ -130,7 +130,7 @@ fn kind_of(list: &str, field: &str) -> Text {
     match (list, field) {
         ("literals" | "go_binary_hints", "value") | ("http_client_calls", "url") => Text::Value,
         ("js_objects" | "structural_shapes", "value" | "key" | "properties" | "parts")
-        | ("js_objects", "name" | "alias_of" | "Inline" | "Opaque" | "Spread")
+        | ("js_objects", "name" | "alias_of" | "Inline" | "Field" | "Opaque" | "Spread")
         | (
             "structural_shapes",
             "name" | "context_name" | "type_name" | "members" | "member" | "base" | "callee"

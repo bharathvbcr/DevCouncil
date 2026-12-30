@@ -250,6 +250,7 @@ impl Resolver {
         value: &str,
         member: &str,
         limit: Option<usize>,
+        allow_data_fields: bool,
         trail: &mut Vec<(String, String)>,
     ) -> ObjectMember {
         let key = (file.to_string(), value.to_string());
@@ -286,6 +287,7 @@ impl Resolver {
                     &target_value,
                     member,
                     if same_file { limit } else { None },
+                    allow_data_fields,
                     trail,
                 );
                 trail.pop();
@@ -347,7 +349,7 @@ impl Resolver {
             }));
         }
         trail.push(key);
-        let answer = self.apply_steps(file, member, &steps, trail);
+        let answer = self.apply_steps(file, member, &steps, allow_data_fields, trail);
         trail.pop();
         answer
     }
@@ -357,6 +359,7 @@ impl Resolver {
         file: &str,
         member: &str,
         steps: &[Step],
+        allow_data_fields: bool,
         trail: &mut Vec<(String, String)>,
     ) -> ObjectMember {
         for step in steps.iter().rev() {
@@ -368,7 +371,13 @@ impl Resolver {
                     // The extractor files a member under its owner's own
                     // identity, which is the file-qualified name; the owner is
                     // the declaration this step belongs to.
-                    return self.inline_member(file, member, trail);
+                    return self.inline_member(file, member, trail, false);
+                }
+                JsObjectPart::Field(key) if key == member => {
+                    if !allow_data_fields || step.conditional {
+                        return ObjectMember::Abstain;
+                    }
+                    return self.inline_member(file, member, trail, true);
                 }
                 JsObjectPart::Forward {
                     key,
@@ -384,7 +393,14 @@ impl Resolver {
                     let answer = match self.object_ref(file, reference) {
                         ObjectRef::Object(source_file, source) => {
                             let limit = (source_file == file).then_some(step.at);
-                            self.object_member_walk(&source_file, &source, member, limit, trail)
+                            self.object_member_walk(
+                                &source_file,
+                                &source,
+                                member,
+                                limit,
+                                allow_data_fields,
+                                trail,
+                            )
                         }
                         ObjectRef::Namespace(module_file) => {
                             match self.lookup_in_package(&module_file, member) {
@@ -412,14 +428,27 @@ impl Resolver {
 
     /// The symbol a member written in place is: `file::owner.member`, where
     /// `owner` is the innermost object on the walk's trail.
-    fn inline_member(&self, file: &str, member: &str, trail: &[(String, String)]) -> ObjectMember {
+    fn inline_member(
+        &self,
+        file: &str,
+        member: &str,
+        trail: &[(String, String)],
+        require_field: bool,
+    ) -> ObjectMember {
         let Some((_, owner)) = trail.last() else {
             return ObjectMember::Abstain;
         };
         let qualified = format!("{file}::{owner}.{member}");
         let declared = self.symbol_index.get(&qualified).and_then(|hits| {
-            hits.iter()
-                .find(|(path, _, _, identity)| path == file && **identity == *qualified)
+            hits.iter().find(|(path, kind, _, identity)| {
+                path == file
+                    && **identity == *qualified
+                    && if require_field {
+                        *kind == SymbolKind::Field
+                    } else {
+                        *kind != SymbolKind::Field
+                    }
+            })
         });
         match declared {
             Some(_) => ObjectMember::Bound(file.to_string(), qualified),
@@ -558,7 +587,9 @@ impl Resolver {
                     // 3. Module-level or imported declaration in `factory_file`.
                     return self.forwarded_declaration(factory_file, forwarded);
                 }
-                JsObjectPart::Opaque(key) if key == member => return ObjectMember::Abstain,
+                JsObjectPart::Field(key) | JsObjectPart::Opaque(key) if key == member => {
+                    return ObjectMember::Abstain;
+                }
                 JsObjectPart::Spread(reference) => {
                     if let Some(callee) = reference.strip_suffix("()") {
                         let answer = match self.resolve_factory_callee(
@@ -588,7 +619,14 @@ impl Resolver {
                     let answer = match self.object_ref(factory_file, reference) {
                         ObjectRef::Object(source_file, source) => {
                             let limit = (source_file == factory_file).then_some(at);
-                            self.object_member_walk(&source_file, &source, member, limit, trail)
+                            self.object_member_walk(
+                                &source_file,
+                                &source,
+                                member,
+                                limit,
+                                false,
+                                trail,
+                            )
                         }
                         ObjectRef::Namespace(module_file) => {
                             match self.lookup_in_package(&module_file, member) {
@@ -646,12 +684,20 @@ impl Resolver {
         receiver: &str,
         member: &str,
         use_at: Option<usize>,
+        allow_data_fields: bool,
     ) -> ObjectMember {
         let ObjectRef::Object(object_file, object) = self.object_ref(file, receiver) else {
             return ObjectMember::Absent;
         };
         let limit = if object_file == file { use_at } else { None };
-        self.object_member_walk(&object_file, &object, member, limit, &mut Vec::new())
+        self.object_member_walk(
+            &object_file,
+            &object,
+            member,
+            limit,
+            allow_data_fields,
+            &mut Vec::new(),
+        )
     }
 
     /// A receiver the extractor wrote as a call's result, and the callee it

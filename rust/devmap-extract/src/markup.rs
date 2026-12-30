@@ -1438,7 +1438,7 @@ fn enclosing_symbol_for(span: &Span, symbols: &[ExtractedSymbol], file_path: &st
     for symbol in symbols {
         if matches!(
             symbol.kind,
-            SymbolKind::File | SymbolKind::MarkupAnchor | SymbolKind::StyleRule
+            SymbolKind::File | SymbolKind::MarkupAnchor | SymbolKind::StyleRule | SymbolKind::Field
         ) {
             continue;
         }

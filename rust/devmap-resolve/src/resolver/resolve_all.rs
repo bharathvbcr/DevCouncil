@@ -307,7 +307,13 @@ use super::*;
 /// the function below it, and in Rust `a::b::foo(a::b)` no longer hides the
 /// argument's unresolved row in one. Stored Python edges and Rust unresolved rows
 /// of such files are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "52";
+///
+/// 53: `ReferenceKind::Name` lookups on module-level `const` object literals and
+/// `StyleSheet.create({...})` calls resolve static `JsObjectPart::Field` keys to
+/// `SymbolKind::Field` targets (`SameFile` or `ImportScoped`), while `Call`
+/// lookups on data fields continue to abstain. Stored JS/TS/TSX edges and
+/// unresolved rows of such files are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "53";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -3123,6 +3129,7 @@ impl Resolver {
                             recv,
                             &call.callee_name,
                             use_at,
+                            false,
                         ) {
                             jsobjects::ObjectMember::Absent => {
                                 match self.structural_member_target(

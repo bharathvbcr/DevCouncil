@@ -678,7 +678,14 @@ impl Resolver {
                     .enclosing_symbol
                     .is_none()
                     .then_some(reference.span.start_byte);
-                match self.object_member_target(&ext.file_path, receiver, name, use_at) {
+                let allow_data_fields = reference.kind == ReferenceKind::Name;
+                match self.object_member_target(
+                    &ext.file_path,
+                    receiver,
+                    name,
+                    use_at,
+                    allow_data_fields,
+                ) {
                     jsobjects::ObjectMember::Absent => {
                         match self.structural_member_target(
                             &ext.file_path,

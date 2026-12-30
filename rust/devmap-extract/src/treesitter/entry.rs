@@ -1862,7 +1862,10 @@ pub(crate) fn publish_exports(symbols: &[ExtractedSymbol], exports: &mut Vec<Ext
         .filter(|export| export.module_specifier.is_none() && export.exported_name != "default")
         .filter_map(|export| export.local_name.clone())
         .collect();
-    for symbol in symbols.iter().filter(|symbol| symbol.is_exported) {
+    for symbol in symbols
+        .iter()
+        .filter(|symbol| symbol.is_exported && symbol.kind != SymbolKind::Field)
+    {
         // A symbol already published under another name —
         // `export { local as Public }` — is not also exported as
         // itself. Matching on `exported_name` alone fabricated a
