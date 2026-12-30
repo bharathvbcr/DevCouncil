@@ -16,6 +16,7 @@ pub mod index_state;
 // never touches them.
 #[cfg(feature = "parse")]
 pub mod extract_cache;
+pub mod extraction_sidecar;
 pub mod full_text;
 pub(crate) mod payload_codec;
 #[cfg(feature = "parse")]
@@ -33,6 +34,9 @@ pub mod summary_snapshot;
 #[path = "../tests/support/v45_shape.rs"]
 mod v45_shape;
 
+pub use extraction_sidecar::{
+    extraction_payloads_sidecar_path, EXTRACTION_PAYLOADS_SIDECAR_NAME, SIDECAR_SENTINEL_JSON,
+};
 pub use payload_codec::{compress_json_frame, inflate_json_frame};
 
 pub use architecture::{

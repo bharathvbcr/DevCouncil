@@ -1242,6 +1242,9 @@ pub struct Store {
     /// decoding completely while bounding memory to one generation's
     /// docstrings.
     docstrings_cache: Mutex<Option<CachedDocstrings>>,
+    /// Cached verified handle to the optional local `extraction-payloads.zst`
+    /// sidecar beside `devmap.sqlite`.
+    extraction_sidecar: Mutex<Option<crate::extraction_sidecar::CachedExtractionSidecar>>,
     /// `(generation, node_count, edge_count)` for the generation last asked
     /// about.
     ///

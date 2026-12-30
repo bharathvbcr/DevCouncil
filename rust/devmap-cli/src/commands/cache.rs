@@ -2360,11 +2360,15 @@ fn verify_and_install_staged_store(
         db_path,
     ));
 
-    // Remote cache archives deliberately omit the local resolver snapshot
-    // sidecar (`resolver-snapshot.bin.zst`); remove any stale local file so
-    // the next build populates a fresh sidecar cleanly.
+    // Remote cache archives deliberately omit the local resolver snapshot and
+    // extraction payload sidecars (`resolver-snapshot.bin.zst`,
+    // `extraction-payloads.zst`); remove any stale local files so the next
+    // build populates fresh sidecars cleanly.
     if let Some(resolver_sidecar) = devmap_store::resolver_snapshot_sidecar_path(db_path) {
         let _ = std::fs::remove_file(&resolver_sidecar);
+    }
+    if let Some(extraction_sidecar) = devmap_store::extraction_payloads_sidecar_path(db_path) {
+        let _ = std::fs::remove_file(&extraction_sidecar);
     }
 
     // Place any legacy resolution-reuse-* cache files safely under state_dir(root).

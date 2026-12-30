@@ -28,7 +28,8 @@ use rayon::prelude::*;
 use rusqlite::{params, Connection, Result};
 
 use crate::ask_fts::{extract_symbol_body_tokens, tokenize_for_fts, MAX_ASK_FTS_DOCSTRING_TOKENS};
-use crate::db::{payload_digest, refusal, serialize_route_middleware};
+use crate::db::{refusal, serialize_route_middleware};
+use crate::extraction_sidecar::{strip_durable_extraction, stripped_payload_digest};
 use crate::payload_codec::{compress_document, entry_wiring_json, inflate_json_frame};
 
 static STAGE_NONCE: AtomicU64 = AtomicU64::new(0);
@@ -45,6 +46,7 @@ struct PreparedStagedFile {
     parse_outcome_json: String,
     engine_json: String,
     extraction_frame: Vec<u8>,
+    stripped_frame: Vec<u8>,
     entry_wiring_json: String,
     payload_digest: [u8; 16],
     route_sites_bytes: Option<i64>,
@@ -153,10 +155,24 @@ fn prepare_staged_file(ord: usize, extraction: &Extraction) -> Result<PreparedSt
         ))
     })?;
     let entry_wiring_json = entry_wiring_json(&durable_extraction.wiring)?;
-    let digest = payload_digest(&parse_outcome_json, &engine_json, &extraction_json);
     let extraction_frame = compress_document(&extraction_json)?;
     drop(extraction_json);
-    drop(durable_extraction);
+    let stripped_payload = strip_durable_extraction(durable_extraction);
+    let stripped_json = serde_json::to_string(&stripped_payload).map_err(|error| {
+        refusal(format!(
+            "stripped extraction serialization failed for {}: {error}",
+            extraction.file_path
+        ))
+    })?;
+    let digest = stripped_payload_digest(
+        &parse_outcome_json,
+        &engine_json,
+        &stripped_json,
+        extraction,
+    );
+    let stripped_frame = compress_document(&stripped_json)?;
+    drop(stripped_json);
+    drop(stripped_payload);
 
     let scanned_route_sites = extraction
         .source_code
@@ -312,6 +328,7 @@ fn prepare_staged_file(ord: usize, extraction: &Extraction) -> Result<PreparedSt
         parse_outcome_json,
         engine_json,
         extraction_frame,
+        stripped_frame,
         entry_wiring_json,
         payload_digest: digest,
         route_sites_bytes,
@@ -416,6 +433,7 @@ impl PayloadStagingDb {
                  parse_outcome_json TEXT NOT NULL,
                  engine_json TEXT NOT NULL,
                  extraction_frame BLOB NOT NULL,
+                 stripped_frame BLOB NOT NULL,
                  entry_wiring_json TEXT NOT NULL,
                  payload_digest BLOB NOT NULL,
                  route_sites_bytes INTEGER,
@@ -577,10 +595,10 @@ impl PayloadStagingDb {
             let mut ins_payload = tx.prepare_cached(
                 "INSERT INTO staged_payloads
                     (ord, file_path, content_hash, language, grammar_version, analyzer_version,
-                     parse_outcome_json, engine_json, extraction_frame, entry_wiring_json,
-                     payload_digest, route_sites_bytes, symbol_count, route_count,
-                     clone_block_count, is_secret_file)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                     parse_outcome_json, engine_json, extraction_frame, stripped_frame,
+                     entry_wiring_json, payload_digest, route_sites_bytes, symbol_count,
+                     route_count, clone_block_count, is_secret_file)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             )?;
             let mut ins_node = tx.prepare_cached(
                 "INSERT INTO staged_nodes
@@ -626,6 +644,7 @@ impl PayloadStagingDb {
                     file.parse_outcome_json,
                     file.engine_json,
                     file.extraction_frame,
+                    file.stripped_frame,
                     file.entry_wiring_json,
                     file.payload_digest.as_slice(),
                     file.route_sites_bytes,

@@ -881,6 +881,10 @@ impl Store {
     /// them, and the migration refuses the store ([`Self::migrate_to_v29`]), so
     /// the list is never read as "converted".
     fn heal_extraction_encoding(conn: &Connection) -> Result<Vec<(String, String)>> {
+        use crate::extraction_sidecar::{
+            entry_wiring_of_stripped_json, extraction_payloads_sidecar_path,
+            is_sidecar_sentinel_json, SidecarReader,
+        };
         use crate::payload_codec::{
             compress_document, decode_value, entry_wiring_of_document, inflate_document,
         };
@@ -897,11 +901,22 @@ impl Store {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut read = conn.prepare(
-            "SELECT fp.extraction_json, pa.path
+        let has_digest = Self::has_column(conn, "file_payloads", "payload_digest")?;
+        let sidecar: Option<SidecarReader> = conn
+            .path()
+            .filter(|p| !p.is_empty())
+            .and_then(|p| extraction_payloads_sidecar_path(Path::new(p)))
+            .and_then(|path| SidecarReader::open(&path));
+        let read_sql = if has_digest {
+            "SELECT fp.extraction_json, pa.path, fp.payload_digest
                FROM file_payloads fp JOIN paths pa ON pa.id = fp.file_id
-              WHERE fp.payload_id = ?1",
-        )?;
+              WHERE fp.payload_id = ?1"
+        } else {
+            "SELECT fp.extraction_json, pa.path, NULL
+               FROM file_payloads fp JOIN paths pa ON pa.id = fp.file_id
+              WHERE fp.payload_id = ?1"
+        };
+        let mut read = conn.prepare(read_sql)?;
         let mut write = conn.prepare(
             "UPDATE file_payloads SET extraction_json = ?2, entry_wiring_json = ?3
               WHERE payload_id = ?1",
@@ -913,10 +928,26 @@ impl Store {
             let converted = read.query_row(params![id], |row| {
                 let path: String = row.get(1)?;
                 let value = row.get_ref(0)?;
+                let digest_bytes: Option<Vec<u8>> = row.get(2)?;
+                let digest = digest_bytes
+                    .as_deref()
+                    .and_then(|b| <[u8; 16]>::try_from(b).ok());
                 let was_text = matches!(value, rusqlite::types::ValueRef::Text(_));
                 let outcome = (|| -> Result<(Option<Vec<u8>>, String)> {
                     let json = decode_value(value, &path)?;
-                    let entries = entry_wiring_of_document(&json, &path)?;
+                    let entries = if is_sidecar_sentinel_json(&json) {
+                        if let (Some(reader), Some(digest)) = (sidecar.as_ref(), digest) {
+                            if let Some(stripped) = reader.get_stripped_json((id, digest)) {
+                                entry_wiring_of_stripped_json(&stripped, &path)?
+                            } else {
+                                "[]".to_string()
+                            }
+                        } else {
+                            "[]".to_string()
+                        }
+                    } else {
+                        entry_wiring_of_document(&json, &path)?
+                    };
                     if !was_text {
                         return Ok((None, entries));
                     }

@@ -850,10 +850,17 @@ impl Store {
     /// that still decodes its document, so the answer never depends on who
     /// wrote the row. The test-harness judgement stays here, where it was.
     pub fn latest_test_entry_symbols(&self) -> Result<std::collections::HashSet<String>> {
+        use crate::extraction_sidecar::{
+            entry_wiring_of_stripped_json, is_sidecar_sentinel_json, SidecarReader,
+        };
         use crate::payload_codec::{entry_wiring_of_document, StoredDocument};
         enum RawWiring {
             WiringJson(String),
-            Document(StoredDocument),
+            Document {
+                document: StoredDocument,
+                payload_id: i64,
+                payload_digest: Option<[u8; 16]>,
+            },
         }
         let raw_rows = {
             let conn = lock_conn(&self.conn)?;
@@ -864,7 +871,8 @@ impl Store {
             // wiring; for every other row the column is never loaded.
             let mut stmt = snapshot.prepare(
                 "SELECT p.entry_wiring_json, pa.path,
-                        CASE WHEN p.entry_wiring_json IS NULL THEN p.extraction_json END
+                        CASE WHEN p.entry_wiring_json IS NULL THEN p.extraction_json END,
+                        p.payload_id, p.payload_digest
                  FROM generation_file_rows m
                  JOIN file_payloads p ON p.payload_id = m.payload_id
                  JOIN paths pa ON pa.id = m.file_id
@@ -876,20 +884,47 @@ impl Store {
                 let raw = match row.get::<_, Option<String>>(0)? {
                     Some(json) => RawWiring::WiringJson(json),
                     None => {
-                        RawWiring::Document(StoredDocument::from_value(row.get_ref(2)?, &path)?)
+                        let payload_id: i64 = row.get(3)?;
+                        let digest_bytes: Option<Vec<u8>> = row.get(4)?;
+                        let payload_digest = digest_bytes
+                            .as_deref()
+                            .and_then(|b| <[u8; 16]>::try_from(b).ok());
+                        RawWiring::Document {
+                            document: StoredDocument::from_value(row.get_ref(2)?, &path)?,
+                            payload_id,
+                            payload_digest,
+                        }
                     }
                 };
                 Ok((raw, path))
             })?;
             rows.collect::<Result<Vec<_>>>()?
         };
+        let mut sidecar: Option<Option<std::sync::Arc<SidecarReader>>> = None;
         let mut symbols = std::collections::HashSet::new();
         for (raw, path) in raw_rows {
             let json = match raw {
                 RawWiring::WiringJson(json) => json,
-                RawWiring::Document(document) => {
+                RawWiring::Document {
+                    document,
+                    payload_id,
+                    payload_digest,
+                } => {
                     let document = document.into_json(&path)?;
-                    entry_wiring_of_document(&document, &path)?
+                    if is_sidecar_sentinel_json(&document) {
+                        let reader = sidecar.get_or_insert_with(|| self.open_extraction_sidecar());
+                        if let (Some(reader), Some(digest)) = (reader.as_ref(), payload_digest) {
+                            if let Some(stripped) = reader.get_stripped_json((payload_id, digest)) {
+                                entry_wiring_of_stripped_json(&stripped, &path)?
+                            } else {
+                                "[]".to_string()
+                            }
+                        } else {
+                            "[]".to_string()
+                        }
+                    } else {
+                        entry_wiring_of_document(&document, &path)?
+                    }
                 }
             };
             let wiring: Vec<devmap_extract::model::WiringAnnotation> = serde_json::from_str(&json)
@@ -941,33 +976,81 @@ impl Store {
     ) -> Result<Option<Vec<T>>> {
         use rayon::prelude::*;
 
-        let raw_rows: Vec<(crate::payload_codec::StoredDocument, String)> = {
+        struct RawExtractionRow {
+            payload_id: i64,
+            payload_digest: Option<Vec<u8>>,
+            doc: crate::payload_codec::StoredDocument,
+            path: String,
+            meta: crate::extraction_sidecar::RelationalPayloadMeta,
+            relational: Option<crate::extraction_sidecar::RelationalPayloadRows>,
+        }
+
+        let sentinel_frame = crate::extraction_sidecar::sidecar_sentinel_frame()?;
+        let raw_rows: Vec<RawExtractionRow> = {
             let conn = lock_conn(&self.conn)?;
             let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
                 return Ok(Some(Vec::new()));
             };
             let mut stmt = snapshot.prepare(
-                "SELECT f.extraction_json, p.path
-                 FROM generation_files f
-                 JOIN paths p ON p.id = f.file_id
-                 WHERE f.generation_id = ?1
-                 ORDER BY p.path",
+                "SELECT p.payload_id, p.payload_digest, p.extraction_json, pa.path,
+                        p.language, p.content_hash, p.parse_outcome_json, p.engine_json,
+                        p.entry_wiring_json
+                 FROM generation_file_rows m
+                 JOIN file_payloads p ON p.payload_id = m.payload_id
+                 JOIN paths pa ON pa.id = m.file_id
+                 WHERE m.generation_id = ?1
+                 ORDER BY pa.path",
             )?;
             let rows = stmt.query_map(params![gen], |row| {
-                let path: String = row.get(1)?;
-                let doc = crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, &path)?;
-                Ok((doc, path))
+                let payload_id: i64 = row.get(0)?;
+                let payload_digest: Option<Vec<u8>> = row.get(1)?;
+                let path: String = row.get(3)?;
+                let meta = crate::extraction_sidecar::RelationalPayloadMeta {
+                    language: row.get(4)?,
+                    content_hash: row.get::<_, i64>(5)? as u64,
+                    parse_outcome_json: row.get(6)?,
+                    engine_json: row.get(7)?,
+                    entry_wiring_json: row.get(8)?,
+                };
+                let val = row.get_ref(2)?;
+                let is_sentinel_blob =
+                    crate::extraction_sidecar::is_sidecar_sentinel_value(val, sentinel_frame);
+                let doc = crate::payload_codec::StoredDocument::from_value(val, &path)?;
+                Ok((
+                    payload_id,
+                    payload_digest,
+                    doc,
+                    path,
+                    meta,
+                    is_sentinel_blob,
+                ))
             })?;
             let mut collected = Vec::new();
             for row in rows {
                 if stop() {
                     return Ok(None);
                 }
-                collected.push(row?);
+                let (payload_id, payload_digest, doc, path, meta, is_sentinel_blob) = row?;
+                let relational = if is_sentinel_blob {
+                    Some(crate::extraction_sidecar::fetch_relational_rows(
+                        &conn, payload_id, false,
+                    )?)
+                } else {
+                    None
+                };
+                collected.push(RawExtractionRow {
+                    payload_id,
+                    payload_digest,
+                    doc,
+                    path,
+                    meta,
+                    relational,
+                });
             }
             collected
         };
 
+        let sidecar = self.open_extraction_sidecar();
         const DECODE_CHUNK: usize = 64;
         let mut extractions = Vec::with_capacity(raw_rows.len());
         let mut iter = raw_rows.into_iter();
@@ -981,11 +1064,54 @@ impl Store {
             }
             let decoded: Result<Vec<T>> = chunk
                 .into_par_iter()
-                .map(|(doc, path)| {
-                    let json = doc.into_json(&path)?;
-                    serde_json::from_str(&json).map_err(|error| {
-                        refusal(format!("stored extraction for {path} is invalid: {error}"))
-                    })
+                .map(|item| {
+                    let json = item.doc.into_json(&item.path)?;
+                    if crate::extraction_sidecar::is_sidecar_sentinel_json(&json) {
+                        let rows = item.relational.unwrap_or_default();
+                        let sidecar_hit = item
+                            .payload_digest
+                            .as_deref()
+                            .and_then(crate::extraction_sidecar::parse_payload_digest)
+                            .and_then(|digest| {
+                                sidecar
+                                    .as_deref()
+                                    .and_then(|r| r.get_stripped_json((item.payload_id, digest)))
+                            });
+                        let full = match sidecar_hit {
+                            Some(stripped_json) => {
+                                let stripped: crate::extraction_sidecar::StrippedExtractionPayload =
+                                    serde_json::from_str(&stripped_json).map_err(|error| {
+                                        refusal(format!(
+                                            "sidecar extraction for {} is invalid: {error}",
+                                            item.path
+                                        ))
+                                    })?;
+                                crate::extraction_sidecar::rehydrate_from_rows(stripped, rows)
+                            }
+                            None => crate::extraction_sidecar::rehydrate_relational_only(
+                                &item.path, item.meta, rows,
+                            )?,
+                        };
+                        let full_json = serde_json::to_string(&full).map_err(|error| {
+                            refusal(format!(
+                                "rehydrated extraction for {} failed to serialize: {error}",
+                                item.path
+                            ))
+                        })?;
+                        serde_json::from_str(&full_json).map_err(|error| {
+                            refusal(format!(
+                                "rehydrated extraction for {} is invalid: {error}",
+                                item.path
+                            ))
+                        })
+                    } else {
+                        serde_json::from_str(&json).map_err(|error| {
+                            refusal(format!(
+                                "stored extraction for {} is invalid: {error}",
+                                item.path
+                            ))
+                        })
+                    }
                 })
                 .collect();
             let decoded = decoded?;
@@ -1014,16 +1140,20 @@ impl Store {
     where
         F: FnMut(Extraction),
     {
+        let sidecar = self.open_extraction_sidecar();
         let conn = lock_conn(&self.conn)?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(true);
         };
         let mut stmt = snapshot.prepare(
-            "SELECT f.extraction_json, p.path
-             FROM generation_files f
-             JOIN paths p ON p.id = f.file_id
-             WHERE f.generation_id = ?1
-             ORDER BY p.path",
+            "SELECT p.payload_id, p.payload_digest, p.extraction_json, pa.path,
+                    p.language, p.content_hash, p.parse_outcome_json, p.engine_json,
+                    p.entry_wiring_json
+             FROM generation_file_rows m
+             JOIN file_payloads p ON p.payload_id = m.payload_id
+             JOIN paths pa ON pa.id = m.file_id
+             WHERE m.generation_id = ?1
+             ORDER BY pa.path",
         )?;
         let mut rows = stmt.query(params![gen])?;
         loop {
@@ -1036,11 +1166,50 @@ impl Store {
             if stop() {
                 return Ok(false);
             }
-            let path: String = row.get(1)?;
-            let json = crate::payload_codec::decode_value(row.get_ref(0)?, &path)?;
-            let extraction: Extraction = serde_json::from_str(json.as_ref()).map_err(|error| {
-                refusal(format!("stored extraction for {path} is invalid: {error}"))
-            })?;
+            let payload_id: i64 = row.get(0)?;
+            let payload_digest: Option<Vec<u8>> = row.get(1)?;
+            let path: String = row.get(3)?;
+            let json = crate::payload_codec::decode_value(row.get_ref(2)?, &path)?;
+            let extraction: Extraction =
+                if crate::extraction_sidecar::is_sidecar_sentinel_json(json.as_ref()) {
+                    let rel_rows =
+                        crate::extraction_sidecar::fetch_relational_rows(&conn, payload_id, false)?;
+                    let sidecar_hit = payload_digest
+                        .as_deref()
+                        .and_then(crate::extraction_sidecar::parse_payload_digest)
+                        .and_then(|digest| {
+                            sidecar
+                                .as_deref()
+                                .and_then(|r| r.get_stripped_json((payload_id, digest)))
+                        });
+                    match sidecar_hit {
+                        Some(stripped_json) => {
+                            let stripped: crate::extraction_sidecar::StrippedExtractionPayload =
+                                serde_json::from_str(&stripped_json).map_err(|error| {
+                                    refusal(format!(
+                                        "sidecar extraction for {path} is invalid: {error}"
+                                    ))
+                                })?;
+                            crate::extraction_sidecar::rehydrate_from_rows(stripped, rel_rows)
+                        }
+                        None => {
+                            let meta = crate::extraction_sidecar::RelationalPayloadMeta {
+                                language: row.get(4)?,
+                                content_hash: row.get::<_, i64>(5)? as u64,
+                                parse_outcome_json: row.get(6)?,
+                                engine_json: row.get(7)?,
+                                entry_wiring_json: row.get(8)?,
+                            };
+                            crate::extraction_sidecar::rehydrate_relational_only(
+                                &path, meta, rel_rows,
+                            )?
+                        }
+                    }
+                } else {
+                    serde_json::from_str(json.as_ref()).map_err(|error| {
+                        refusal(format!("stored extraction for {path} is invalid: {error}"))
+                    })?
+                };
             super::record_extraction_json_decodes(1);
             visit(extraction);
         }
@@ -1446,29 +1615,90 @@ impl Store {
         // The raw bytes are copied out under the connection guard and the
         // snapshot; zstd inflation and JSON parsing run after both are
         // released, so one large file does not hold the connection mutex.
-        let doc: Option<crate::payload_codec::StoredDocument> = {
+        let sentinel_frame = crate::extraction_sidecar::sidecar_sentinel_frame()?;
+        let row_data = {
             let conn = lock_conn(&self.conn)?;
             let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
                 return Ok(None);
             };
-            snapshot
+            let fetched = snapshot
                 .query_row(
-                    "SELECT f.extraction_json
-                     FROM generation_files f
-                     JOIN paths p ON p.id = f.file_id
-                     WHERE f.generation_id = ?1 AND p.path = ?2",
+                    "SELECT p.payload_id, p.payload_digest, p.extraction_json,
+                            p.language, p.content_hash, p.parse_outcome_json, p.engine_json,
+                            p.entry_wiring_json
+                     FROM generation_file_rows m
+                     JOIN file_payloads p ON p.payload_id = m.payload_id
+                     JOIN paths pa ON pa.id = m.file_id
+                     WHERE m.generation_id = ?1 AND pa.path = ?2",
                     params![gen, path],
-                    |row| crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, path),
+                    |row| {
+                        let payload_id: i64 = row.get(0)?;
+                        let payload_digest: Option<Vec<u8>> = row.get(1)?;
+                        let val = row.get_ref(2)?;
+                        let is_sentinel = crate::extraction_sidecar::is_sidecar_sentinel_value(
+                            val,
+                            sentinel_frame,
+                        );
+                        let doc = crate::payload_codec::StoredDocument::from_value(val, path)?;
+                        let meta = crate::extraction_sidecar::RelationalPayloadMeta {
+                            language: row.get(3)?,
+                            content_hash: row.get::<_, i64>(4)? as u64,
+                            parse_outcome_json: row.get(5)?,
+                            engine_json: row.get(6)?,
+                            entry_wiring_json: row.get(7)?,
+                        };
+                        Ok((payload_id, payload_digest, doc, meta, is_sentinel))
+                    },
                 )
-                .optional()?
+                .optional()?;
+            match fetched {
+                Some((payload_id, payload_digest, doc, meta, is_sentinel)) => {
+                    let rel = if is_sentinel {
+                        Some(crate::extraction_sidecar::fetch_relational_rows(
+                            &conn, payload_id, false,
+                        )?)
+                    } else {
+                        None
+                    };
+                    Some((payload_id, payload_digest, doc, meta, rel))
+                }
+                None => None,
+            }
         };
-        let Some(doc) = doc else {
+        let Some((payload_id, payload_digest, doc, meta, rel_rows)) = row_data else {
             return Ok(None);
         };
         let json = doc.into_json(path)?;
-        let extraction = serde_json::from_str(&json).map_err(|error| {
-            refusal(format!("stored extraction for {path} is invalid: {error}"))
-        })?;
+        let extraction = if crate::extraction_sidecar::is_sidecar_sentinel_json(&json) {
+            let rows = match rel_rows {
+                Some(rows) => rows,
+                None => {
+                    let conn = lock_conn(&self.conn)?;
+                    crate::extraction_sidecar::fetch_relational_rows(&conn, payload_id, false)?
+                }
+            };
+            let sidecar_hit = payload_digest
+                .as_deref()
+                .and_then(crate::extraction_sidecar::parse_payload_digest)
+                .and_then(|digest| {
+                    self.open_extraction_sidecar()
+                        .and_then(|r| r.get_stripped_json((payload_id, digest)))
+                });
+            match sidecar_hit {
+                Some(stripped_json) => {
+                    let stripped: crate::extraction_sidecar::StrippedExtractionPayload =
+                        serde_json::from_str(&stripped_json).map_err(|error| {
+                            refusal(format!("sidecar extraction for {path} is invalid: {error}"))
+                        })?;
+                    crate::extraction_sidecar::rehydrate_from_rows(stripped, rows)
+                }
+                None => crate::extraction_sidecar::rehydrate_relational_only(path, meta, rows)?,
+            }
+        } else {
+            serde_json::from_str(&json).map_err(|error| {
+                refusal(format!("stored extraction for {path} is invalid: {error}"))
+            })?
+        };
         Ok(Some(extraction))
     }
 
@@ -6640,15 +6870,22 @@ impl Store {
             wiring: Vec<devmap_extract::model::WiringAnnotation>,
         }
 
+        #[derive(serde::Deserialize)]
+        struct StrippedWiringOnly {
+            extraction: WiringOnly,
+        }
+
         if stop() {
             return Ok(false);
         }
+        let sidecar = self.open_extraction_sidecar();
         let conn = lock_conn(&self.conn)?;
         let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
             return Ok(true);
         };
         let mut stmt = conn.prepare(
-            "SELECT p.path, fp.language, fp.parse_outcome_json, fp.engine_json, fp.extraction_json
+            "SELECT p.path, fp.language, fp.parse_outcome_json, fp.engine_json,
+                    fp.extraction_json, fp.payload_id, fp.payload_digest, fp.entry_wiring_json
                FROM file_rows r
                JOIN paths p ON p.id = r.file_id
                JOIN file_payloads fp ON fp.payload_id = r.payload_id
@@ -6665,6 +6902,9 @@ impl Store {
             let parse_outcome_json: String = row.get(2)?;
             let engine_json: String = row.get(3)?;
             let doc = crate::payload_codec::decode_value(row.get_ref(4)?, &path)?;
+            let payload_id: i64 = row.get(5)?;
+            let payload_digest: Option<Vec<u8>> = row.get(6)?;
+            let entry_wiring_json: Option<String> = row.get(7)?;
             let parse_outcome: devmap_extract::model::ParseOutcome =
                 serde_json::from_str(&parse_outcome_json).map_err(|error| {
                     refusal(format!(
@@ -6677,18 +6917,35 @@ impl Store {
                         "stored engine_json for {path} is invalid JSON: {error}"
                     ))
                 })?;
-            let wiring_only: WiringOnly = serde_json::from_str(doc.as_ref()).map_err(|error| {
-                refusal(format!(
-                    "stored extraction for {path} is invalid JSON: {error}"
-                ))
-            })?;
-            cb(
-                &path,
-                &language,
-                &parse_outcome,
-                &engine,
-                &wiring_only.wiring,
-            );
+            let wiring: Vec<devmap_extract::model::WiringAnnotation> =
+                if crate::extraction_sidecar::is_sidecar_sentinel_json(doc.as_ref()) {
+                    let from_sidecar = payload_digest
+                        .as_deref()
+                        .and_then(crate::extraction_sidecar::parse_payload_digest)
+                        .and_then(|digest| {
+                            sidecar
+                                .as_deref()
+                                .and_then(|r| r.get_stripped_json((payload_id, digest)))
+                        })
+                        .and_then(|s| serde_json::from_str::<StrippedWiringOnly>(&s).ok())
+                        .map(|w| w.extraction.wiring);
+                    match from_sidecar {
+                        Some(w) => w,
+                        None => entry_wiring_json
+                            .as_deref()
+                            .and_then(|j| serde_json::from_str(j).ok())
+                            .unwrap_or_default(),
+                    }
+                } else {
+                    let wiring_only: WiringOnly =
+                        serde_json::from_str(doc.as_ref()).map_err(|error| {
+                            refusal(format!(
+                                "stored extraction for {path} is invalid JSON: {error}"
+                            ))
+                        })?;
+                    wiring_only.wiring
+                };
+            cb(&path, &language, &parse_outcome, &engine, &wiring);
         }
         Ok(true)
     }

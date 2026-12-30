@@ -6,17 +6,24 @@ use super::interned::{
     literal_values_of, retire_literal_values, CloneBlockRow, EdgeInsert, EdgeRow, LedgerInsert,
     LedgerRow, LiteralRow, TextIds, LITERAL_VALUES, SYMBOL_TEXTS,
 };
+#[cfg(all(test, feature = "parse"))]
+use super::payload_digest;
 use super::Store;
 #[cfg(feature = "parse")]
 use super::{
     bucket_identities, charge, claim_matching_candidate, decode_stored_outcome, edge_tuple_ref,
-    lock_conn, payload_digest, refusal, stored_is_parse_failure, validate_head_sha, EdgeTuple,
-    GenerationSidecars, GenerationWriteOpts, PersistFastPathStats, RowSetDigest, StoredPayload,
-    UnresolvedTuple, WriteBreakdown,
+    lock_conn, refusal, stored_is_parse_failure, validate_head_sha, EdgeTuple, GenerationSidecars,
+    GenerationWriteOpts, PersistFastPathStats, RowSetDigest, StoredPayload, UnresolvedTuple,
+    WriteBreakdown,
+};
+#[cfg(feature = "parse")]
+use crate::extraction_sidecar::{
+    merge_and_write_sidecar, sidecar_sentinel_frame, strip_durable_extraction,
+    stripped_payload_digest,
 };
 #[cfg(feature = "parse")]
 use crate::payload_codec::{
-    compress_document, decode_value, entry_wiring_json, entry_wiring_of_document,
+    compress_document, decode_value, entry_wiring_json, entry_wiring_of_document, inflate_bytes,
 };
 #[cfg(feature = "parse")]
 use crate::schema::BUILD_HISTORY_RETENTION;
@@ -153,6 +160,9 @@ pub(crate) struct PayloadJson {
     /// the JSON is made, on a serializer thread, so compression never runs on
     /// the thread holding the writer lock.
     pub(crate) extraction: Vec<u8>,
+    /// Serialized [`crate::extraction_sidecar::StrippedExtractionPayload`] JSON
+    /// bytes for file-backed stores (`None` only for synthetic test fixtures).
+    pub(crate) stripped_json: Option<Vec<u8>>,
     /// Bytes of the JSON `extraction` was compressed from. The window budget is
     /// counted in this, not in the frame's length: the budget bounds what a
     /// serializer thread had to hold while it made the document, which is the
@@ -172,7 +182,7 @@ pub(crate) struct PayloadJson {
     pub(crate) route_sites: Option<devmap_extract::route_sites::ScannedRouteSites>,
 }
 
-#[cfg(feature = "parse")]
+#[cfg(all(test, feature = "parse"))]
 impl PayloadJson {
     fn new(
         parse_outcome: String,
@@ -185,6 +195,7 @@ impl PayloadJson {
             parse_outcome,
             engine,
             extraction: compress_document(extraction)?,
+            stripped_json: None,
             extraction_json_bytes: extraction.len(),
             entry_wiring,
             digest,
@@ -285,20 +296,30 @@ pub(crate) fn serialize_payload(extraction: &Extraction) -> Result<PayloadJson> 
     })?;
     let mut durable_extraction = extraction.for_durable_store();
     durable_extraction.source_code = None;
-    let extraction_json = serde_json::to_string(&durable_extraction).map_err(|error| {
+    let entry_wiring = entry_wiring_json(&durable_extraction.wiring)?;
+    let stripped = strip_durable_extraction(durable_extraction);
+    let stripped_json = serde_json::to_string(&stripped).map_err(|error| {
         refusal(format!(
             "extraction serialization failed for {}: {error}",
             extraction.file_path
         ))
     })?;
-    let entry_wiring = entry_wiring_json(&durable_extraction.wiring)?;
+    let digest = stripped_payload_digest(&parse_outcome, &engine, &stripped_json, extraction);
     let route_sites = extraction
         .source_code
         .as_deref()
         .map(|text| devmap_extract::route_sites::scan_file(&extraction.file_path, text));
-    let mut payload = PayloadJson::new(parse_outcome, engine, &extraction_json, entry_wiring)?;
-    payload.route_sites = route_sites;
-    Ok(payload)
+    let extraction_json_bytes = stripped_json.len();
+    Ok(PayloadJson {
+        parse_outcome,
+        engine,
+        extraction: Vec::new(),
+        stripped_json: Some(stripped_json.into_bytes()),
+        extraction_json_bytes,
+        entry_wiring,
+        digest,
+        route_sites,
+    })
 }
 
 /// Runs `serialize` on `extraction`, turning a panic into the extraction's
@@ -1872,6 +1893,14 @@ impl Store {
             Self::widen_fts_buffers_of_an_empty_store(&tx)?;
         }
 
+        let use_sidecar = self.db_path.is_some();
+        let existing_sidecar = if use_sidecar {
+            self.open_extraction_sidecar()
+        } else {
+            None
+        };
+        let mut pending_sidecar_entries: Vec<(i64, [u8; 16], Vec<u8>)> = Vec::new();
+
         if let Some(stage) = staged {
             Self::write_staged_payloads_tx(
                 &tx,
@@ -1886,6 +1915,9 @@ impl Store {
                 &mut symbols,
                 &mut values,
                 spent,
+                use_sidecar,
+                existing_sidecar.as_deref(),
+                &mut pending_sidecar_entries,
             )?;
         } else {
             // The serializer threads, started once for the whole write and only
@@ -1955,12 +1987,30 @@ impl Store {
                         let PayloadJson {
                             parse_outcome: parse_json,
                             engine: engine_json,
-                            extraction: extraction_frame,
+                            extraction: mut extraction_frame,
+                            stripped_json,
                             extraction_json_bytes: _,
                             entry_wiring,
                             digest,
                             route_sites,
                         } = documents?;
+                        let stored_frame: &[u8] = if use_sidecar && stripped_json.is_some() {
+                            sidecar_sentinel_frame()?
+                        } else {
+                            if extraction_frame.is_empty() {
+                                let mut durable = extraction.for_durable_store();
+                                durable.source_code = None;
+                                let full_json =
+                                    serde_json::to_string(&durable).map_err(|error| {
+                                        refusal(format!(
+                                            "extraction serialization failed for {}: {error}",
+                                            extraction.file_path
+                                        ))
+                                    })?;
+                                extraction_frame = compress_document(&full_json)?;
+                            }
+                            &extraction_frame
+                        };
                         let route_sites_bytes = route_sites
                             .as_ref()
                             .map(|s| i64::try_from(s.source_bytes).unwrap_or(i64::MAX));
@@ -1988,13 +2038,28 @@ impl Store {
                                     analyzer_version: &identity.analyzer_version,
                                     parse_outcome_json: &parse_json,
                                     engine_json: &engine_json,
-                                    extraction_frame: &extraction_frame,
+                                    extraction_frame: stored_frame,
                                     entry_wiring_json: &entry_wiring,
                                     payload_digest: &digest,
                                     route_sites_bytes,
                                 },
                             )?
                         };
+                        if use_sidecar {
+                            if let Some(stripped_bytes) = stripped_json {
+                                let needs_sidecar = payload_state == PayloadState::New
+                                    || !existing_sidecar
+                                        .as_deref()
+                                        .is_some_and(|r| r.contains(&(payload_id, digest)));
+                                if needs_sidecar {
+                                    pending_sidecar_entries.push((
+                                        payload_id,
+                                        digest,
+                                        stripped_bytes,
+                                    ));
+                                }
+                            }
+                        }
                         // The rows derived from the payload are the payload's, and
                         // are written when it is.
                         Self::write_payload_rows(
@@ -5506,6 +5571,15 @@ impl Store {
             &opts.deleted_paths,
         )?;
 
+        drop(existing_sidecar);
+        if !pending_sidecar_entries.is_empty() {
+            if let Some(sidecar_path) = self.extraction_payloads_sidecar_path() {
+                let _charge = charge(&mut spent.payloads);
+                merge_and_write_sidecar(&sidecar_path, pending_sidecar_entries, None)?;
+                self.invalidate_extraction_sidecar();
+            }
+        }
+
         {
             let _charge = charge(&mut spent.commit);
             tx.commit()?;
@@ -5542,6 +5616,9 @@ impl Store {
         symbols: &mut TextIds,
         values: &mut TextIds,
         spent: &mut WriteBreakdown,
+        use_sidecar: bool,
+        existing_sidecar: Option<&crate::extraction_sidecar::SidecarReader>,
+        pending_sidecar_entries: &mut Vec<(i64, [u8; 16], Vec<u8>)>,
     ) -> Result<()> {
         struct StagedCursor<'s, T, F> {
             rows: rusqlite::Rows<'s>,
@@ -5605,9 +5682,9 @@ impl Store {
         let stage_conn = stage.connection();
         let mut payloads_stmt = stage_conn.prepare(
             "SELECT ord, file_path, content_hash, language, grammar_version, analyzer_version,
-                        parse_outcome_json, engine_json, extraction_frame, entry_wiring_json,
-                        payload_digest, route_sites_bytes, symbol_count, route_count,
-                        clone_block_count
+                        parse_outcome_json, engine_json, extraction_frame, stripped_frame,
+                        entry_wiring_json, payload_digest, route_sites_bytes, symbol_count,
+                        route_count, clone_block_count
                    FROM staged_payloads
                   ORDER BY ord",
         )?;
@@ -5742,15 +5819,22 @@ impl Store {
             let parse_outcome_json: String = row.get(6)?;
             let engine_json: String = row.get(7)?;
             let extraction_frame: Vec<u8> = row.get(8)?;
-            let entry_wiring_json: String = row.get(9)?;
-            let digest_vec: Vec<u8> = row.get(10)?;
+            let stripped_frame: Vec<u8> = row.get(9)?;
+            let entry_wiring_json: String = row.get(10)?;
+            let digest_vec: Vec<u8> = row.get(11)?;
             let payload_digest: [u8; 16] = digest_vec
                 .try_into()
                 .map_err(|_| refusal("staged payload_digest length != 16"))?;
-            let route_sites_bytes: Option<i64> = row.get(11)?;
-            let symbol_count: i64 = row.get(12)?;
-            let route_count: i64 = row.get(13)?;
-            let clone_block_count: i64 = row.get(14)?;
+            let route_sites_bytes: Option<i64> = row.get(12)?;
+            let symbol_count: i64 = row.get(13)?;
+            let route_count: i64 = row.get(14)?;
+            let clone_block_count: i64 = row.get(15)?;
+
+            let stored_frame: &[u8] = if use_sidecar {
+                sidecar_sentinel_frame()?
+            } else {
+                &extraction_frame
+            };
 
             let file_id = Self::ensure_path_id_cached(tx, path_ids, &file_path)?;
             let (payload_id, payload_state) = {
@@ -5765,13 +5849,21 @@ impl Store {
                         analyzer_version: &analyzer_version,
                         parse_outcome_json: &parse_outcome_json,
                         engine_json: &engine_json,
-                        extraction_frame: &extraction_frame,
+                        extraction_frame: stored_frame,
                         entry_wiring_json: &entry_wiring_json,
                         payload_digest: &payload_digest,
                         route_sites_bytes,
                     },
                 )?
             };
+            if use_sidecar {
+                let needs_sidecar = payload_state == PayloadState::New
+                    || !existing_sidecar.is_some_and(|r| r.contains(&(payload_id, payload_digest)));
+                if needs_sidecar {
+                    let stripped_bytes = inflate_bytes(&stripped_frame, &file_path)?;
+                    pending_sidecar_entries.push((payload_id, payload_digest, stripped_bytes));
+                }
+            }
 
             let mut write_children = true;
             if payload_state == PayloadState::Reused {

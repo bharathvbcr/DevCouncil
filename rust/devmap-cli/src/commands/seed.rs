@@ -681,14 +681,21 @@ fn seed_resolution_reuse_dirs(source_root: &Path, target_root: &Path) {
 /// names the snapshot by digest, so one the donor replaced during the copy is
 /// ignored, and that build resolves every file.
 fn seed_resolver_snapshot(source_store: &Path, staged_db: &Path) {
-    let (Some(source), Some(target)) = (
+    if let (Some(source), Some(target)) = (
         devmap_store::resolver_snapshot_sidecar_path(source_store),
         devmap_store::resolver_snapshot_sidecar_path(staged_db),
-    ) else {
-        return;
-    };
-    if seed::remove_file_if_present(&target).is_ok() && source.is_file() {
-        let _ = seed::clone_or_copy(&source, &target);
+    ) {
+        if seed::remove_file_if_present(&target).is_ok() && source.is_file() {
+            let _ = seed::clone_or_copy(&source, &target);
+        }
+    }
+    if let (Some(source), Some(target)) = (
+        devmap_store::extraction_payloads_sidecar_path(source_store),
+        devmap_store::extraction_payloads_sidecar_path(staged_db),
+    ) {
+        if seed::remove_file_if_present(&target).is_ok() && source.is_file() {
+            let _ = seed::clone_or_copy(&source, &target);
+        }
     }
 }
 

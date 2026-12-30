@@ -388,6 +388,7 @@ impl Store {
             full_text_damage,
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            extraction_sidecar: Mutex::new(None),
             fts_deep_check_calls: std::sync::atomic::AtomicU64::new(0),
             fts_vouch: Mutex::new(FtsVouch::Unasked),
             store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
@@ -683,6 +684,7 @@ impl Store {
             full_text_damage,
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            extraction_sidecar: Mutex::new(None),
             fts_deep_check_calls: std::sync::atomic::AtomicU64::new(0),
             fts_vouch: Mutex::new(FtsVouch::Unasked),
             store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
@@ -1702,6 +1704,7 @@ impl Store {
             full_text_damage: None,
             repo_root_override,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            extraction_sidecar: Mutex::new(None),
             fts_deep_check_calls: std::sync::atomic::AtomicU64::new(0),
             fts_vouch: Mutex::new(FtsVouch::Unasked),
             store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
@@ -1740,6 +1743,7 @@ impl Store {
             full_text_damage: None,
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            extraction_sidecar: Mutex::new(None),
             fts_deep_check_calls: std::sync::atomic::AtomicU64::new(0),
             fts_vouch: Mutex::new(FtsVouch::Unasked),
             store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
@@ -1749,5 +1753,76 @@ impl Store {
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Path to the local extraction payloads sidecar beside this store's SQLite
+    /// file, or `None` for in-memory stores.
+    pub fn extraction_payloads_sidecar_path(&self) -> Option<std::path::PathBuf> {
+        self.db_path
+            .as_deref()
+            .and_then(crate::extraction_sidecar::extraction_payloads_sidecar_path)
+    }
+
+    pub(crate) fn open_extraction_sidecar(
+        &self,
+    ) -> Option<std::sync::Arc<crate::extraction_sidecar::SidecarReader>> {
+        let path = self.extraction_payloads_sidecar_path()?;
+        let mut slot = self
+            .extraction_sidecar
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::extraction_sidecar::CachedExtractionSidecar::load_or_refresh(&mut slot, &path)
+    }
+
+    pub(crate) fn invalidate_extraction_sidecar(&self) {
+        let mut slot = self
+            .extraction_sidecar
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+    }
+
+    /// Garbage-collect stale entries from `extraction-payloads.zst` that are no
+    /// longer referenced by any row in `file_payloads`.
+    ///
+    /// Returns the number of stale entries removed (0 when the sidecar is
+    /// absent, in-memory, or already clean).
+    pub fn gc_extraction_sidecar(&self) -> Result<usize> {
+        let Some(sidecar_path) = self.extraction_payloads_sidecar_path() else {
+            return Ok(0);
+        };
+        let Some(reader) = self.open_extraction_sidecar() else {
+            return Ok(0);
+        };
+        let live_keys: std::collections::HashSet<crate::extraction_sidecar::SidecarKey> = {
+            let conn = super::lock_conn(&self.conn)?;
+            let mut stmt = conn.prepare("SELECT payload_id, payload_digest FROM file_payloads")?;
+            let rows = stmt.query_map([], |row| {
+                let id: i64 = row.get(0)?;
+                let digest_bytes: Option<Vec<u8>> = row.get(1)?;
+                Ok((id, digest_bytes))
+            })?;
+            let mut out = std::collections::HashSet::new();
+            for row in rows {
+                let (id, digest_bytes) = row?;
+                if let Some(bytes) = digest_bytes {
+                    if let Some(digest) = crate::extraction_sidecar::parse_payload_digest(&bytes) {
+                        out.insert((id, digest));
+                    }
+                }
+            }
+            out
+        };
+        if !reader.has_stale_entries(&live_keys) {
+            return Ok(0);
+        }
+        drop(reader);
+        let removed = crate::extraction_sidecar::merge_and_write_sidecar(
+            &sidecar_path,
+            Vec::new(),
+            Some(&live_keys),
+        )?;
+        self.invalidate_extraction_sidecar();
+        Ok(removed)
     }
 }

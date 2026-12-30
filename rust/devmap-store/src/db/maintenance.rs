@@ -19,6 +19,9 @@ pub(crate) const RETIRE_DEAD_LABELS: &str = "DELETE FROM dead_labels WHERE id NO
           UNION SELECT test_reachability_id FROM dead_reports
           WHERE test_reachability_id IS NOT NULL)";
 
+#[cfg(feature = "parse")]
+type CachedFallbackRow = (i64, Option<Vec<u8>>, crate::payload_codec::StoredDocument);
+
 struct FtsSourceRow {
     payload_id: i64,
     ord: usize,
@@ -461,6 +464,7 @@ impl Store {
         // refusing to reclaim because bookkeeping was unavailable would be
         // worse than reclaiming on a conservative estimate.
         let checkpoint_before = self.checkpoint_wal().ok();
+        let _ = self.gc_extraction_sidecar();
 
         if self.may_hold_older_text()? {
             let (freelist_before, page_count_before) = {
@@ -1172,7 +1176,10 @@ impl Store {
     ///
     /// The one place a payload is retired. Run after the closed ranges have been
     /// deleted, in the retention transaction.
-    pub(super) fn delete_unreferenced_payloads(tx: &Connection) -> Result<usize> {
+    pub(super) fn delete_unreferenced_payloads(
+        tx: &Connection,
+        sidecar: Option<&crate::extraction_sidecar::SidecarReader>,
+    ) -> Result<usize> {
         let orphans: Vec<i64> = {
             let mut stmt = tx.prepare(
                 "SELECT payload_id FROM file_payloads
@@ -1207,7 +1214,7 @@ impl Store {
                 }
                 if !needed.is_empty() {
                     let mut lookup = tx.prepare_cached(
-                        "SELECT p.path, fp.content_hash, fp.extraction_json
+                        "SELECT p.path, fp.content_hash, fp.extraction_json, fp.payload_digest
                            FROM file_payloads fp
                            JOIN paths p ON p.id = fp.file_id
                           WHERE fp.payload_id = ?1",
@@ -1218,18 +1225,70 @@ impl Store {
                          VALUES (?1, ?2, ?3)",
                     )?;
                     for payload_id in &orphans {
-                        if let Some((path, content_hash, extraction_blob)) = lookup
+                        if let Some((path, content_hash, extraction_blob, digest_bytes)) = lookup
                             .query_row(params![payload_id], |row| {
                                 Ok((
                                     row.get::<_, String>(0)?,
                                     row.get::<_, i64>(1)?,
                                     row.get::<_, rusqlite::types::Value>(2)?,
+                                    row.get::<_, Option<Vec<u8>>>(3)?,
                                 ))
                             })
                             .optional()?
                         {
                             if needed.contains(&(path.clone(), content_hash)) {
-                                archive.execute(params![path, content_hash, extraction_blob])?;
+                                let is_sentinel = match &extraction_blob {
+                                    rusqlite::types::Value::Blob(bytes) => {
+                                        crate::extraction_sidecar::sidecar_sentinel_frame()
+                                            .is_ok_and(|s| s == bytes.as_slice())
+                                    }
+                                    rusqlite::types::Value::Text(text) => {
+                                        crate::extraction_sidecar::is_sidecar_sentinel_json(text)
+                                    }
+                                    _ => false,
+                                };
+                                if is_sentinel {
+                                    let hydrated_frame = digest_bytes
+                                        .as_deref()
+                                        .and_then(crate::extraction_sidecar::parse_payload_digest)
+                                        .and_then(|digest| {
+                                            sidecar.and_then(|r| {
+                                                r.get_stripped_json((*payload_id, digest))
+                                            })
+                                        })
+                                        .and_then(|stripped_json| {
+                                            serde_json::from_str::<
+                                                crate::extraction_sidecar::StrippedExtractionPayload,
+                                            >(&stripped_json)
+                                            .ok()
+                                        })
+                                        .and_then(|stripped| {
+                                            crate::extraction_sidecar::fetch_relational_rows(
+                                                tx,
+                                                *payload_id,
+                                                false,
+                                            )
+                                            .ok()
+                                            .map(|rows| {
+                                                crate::extraction_sidecar::rehydrate_from_rows(
+                                                    stripped, rows,
+                                                )
+                                            })
+                                        })
+                                        .and_then(|full| serde_json::to_string(&full).ok())
+                                        .and_then(|json| {
+                                            crate::payload_codec::compress_document(&json).ok()
+                                        });
+                                    if let Some(frame) = hydrated_frame {
+                                        archive.execute(params![path, content_hash, frame])?;
+                                    }
+                                } else {
+                                    archive.execute(params![
+                                        path,
+                                        content_hash,
+                                        extraction_blob
+                                    ])?;
+                                }
                             }
                         }
                     }
@@ -1496,7 +1555,10 @@ impl Store {
         // Deferred to after the loop rather than run per generation: a payload
         // shared by two pruned generations would otherwise be probed twice, and
         // the anti-join is one index scan either way.
-        let fts_rows_removed = Self::delete_unreferenced_payloads(&tx)?;
+        let sidecar_for_prune = self.open_extraction_sidecar();
+        let fts_rows_removed =
+            Self::delete_unreferenced_payloads(&tx, sidecar_for_prune.as_deref())?;
+        drop(sidecar_for_prune);
 
         // The ledger's interning pool, retired because nothing else
         // would. Since v22 `reason` and `classification` are ids into
@@ -1599,6 +1661,8 @@ impl Store {
 
         tx.commit()?;
         conn.restore()?;
+        drop(conn);
+        let _ = self.gc_extraction_sidecar();
         Ok(pruned_count)
     }
 
@@ -1755,17 +1819,19 @@ impl Store {
         path: Option<&str>,
         key: &devmap_extract::cache::CacheKey,
         what: &str,
-    ) -> Result<Option<crate::payload_codec::StoredDocument>> {
+    ) -> Result<Option<CachedFallbackRow>> {
         match path {
             Some(path) => conn
                 .query_row(
-                    "SELECT extraction_json FROM generation_files
-                     WHERE content_hash = ?1 AND language = ?2
-                       AND grammar_version = ?3 AND analyzer_version = ?4
-                       AND file_id = (SELECT id FROM paths WHERE path = ?5)
-                       AND (parse_outcome_json NOT LIKE '{\"Failed\":%'
-                            OR engine_json LIKE '{\"NotApplicable\":%')
-                     ORDER BY generation_id DESC
+                    "SELECT fp.payload_id, fp.payload_digest, fp.extraction_json
+                     FROM generation_file_rows m
+                     JOIN file_payloads fp ON fp.payload_id = m.payload_id
+                     WHERE fp.content_hash = ?1 AND fp.language = ?2
+                       AND fp.grammar_version = ?3 AND fp.analyzer_version = ?4
+                       AND m.file_id = (SELECT id FROM paths WHERE path = ?5)
+                       AND (fp.parse_outcome_json NOT LIKE '{\"Failed\":%'
+                            OR fp.engine_json LIKE '{\"NotApplicable\":%')
+                     ORDER BY m.generation_id DESC
                      LIMIT 1",
                     params![
                         key.content_hash as i64,
@@ -1774,17 +1840,28 @@ impl Store {
                         key.analyzer_version,
                         path
                     ],
-                    |row| crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, what),
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, Option<Vec<u8>>>(1)?,
+                            crate::payload_codec::StoredDocument::from_value(
+                                row.get_ref(2)?,
+                                what,
+                            )?,
+                        ))
+                    },
                 )
                 .optional(),
             None => conn
                 .query_row(
-                    "SELECT extraction_json FROM generation_files
-                     WHERE content_hash = ?1 AND language = ?2
-                       AND grammar_version = ?3 AND analyzer_version = ?4
-                       AND (parse_outcome_json NOT LIKE '{\"Failed\":%'
-                            OR engine_json LIKE '{\"NotApplicable\":%')
-                     ORDER BY generation_id DESC
+                    "SELECT fp.payload_id, fp.payload_digest, fp.extraction_json
+                     FROM generation_file_rows m
+                     JOIN file_payloads fp ON fp.payload_id = m.payload_id
+                     WHERE fp.content_hash = ?1 AND fp.language = ?2
+                       AND fp.grammar_version = ?3 AND fp.analyzer_version = ?4
+                       AND (fp.parse_outcome_json NOT LIKE '{\"Failed\":%'
+                            OR fp.engine_json LIKE '{\"NotApplicable\":%')
+                     ORDER BY m.generation_id DESC
                      LIMIT 1",
                     params![
                         key.content_hash as i64,
@@ -1792,7 +1869,16 @@ impl Store {
                         key.grammar_version,
                         key.analyzer_version
                     ],
-                    |row| crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, what),
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, Option<Vec<u8>>>(1)?,
+                            crate::payload_codec::StoredDocument::from_value(
+                                row.get_ref(2)?,
+                                what,
+                            )?,
+                        ))
+                    },
                 )
                 .optional(),
         }
@@ -1800,17 +1886,64 @@ impl Store {
 
     #[cfg(feature = "parse")]
     fn decode_cached_payload<E>(
+        &self,
         table: &str,
+        payload_meta: Option<(i64, Option<Vec<u8>>)>,
         document: crate::payload_codec::StoredDocument,
         key: &devmap_extract::cache::CacheKey,
         parse: &mut impl FnMut(&str) -> std::result::Result<devmap_extract::model::Extraction, E>,
-    ) -> Result<devmap_extract::model::Extraction>
+    ) -> Result<Option<devmap_extract::model::Extraction>>
     where
         E: std::fmt::Display,
     {
         let what = format!("{table} content {:#018x}", key.content_hash);
         let json = document.into_json(&what)?;
-        parse(&json).map_err(|error| {
+        if table == "generation_files" && crate::extraction_sidecar::is_sidecar_sentinel_json(&json)
+        {
+            let Some((payload_id, digest_bytes)) = payload_meta else {
+                return Ok(None);
+            };
+            let Some(digest) = digest_bytes
+                .as_deref()
+                .and_then(crate::extraction_sidecar::parse_payload_digest)
+            else {
+                return Ok(None);
+            };
+            let Some(sidecar) = self.open_extraction_sidecar() else {
+                return Ok(None);
+            };
+            let Some(stripped_json) = sidecar.get_stripped_json((payload_id, digest)) else {
+                return Ok(None);
+            };
+            let Ok(stripped) = serde_json::from_str::<
+                crate::extraction_sidecar::StrippedExtractionPayload,
+            >(&stripped_json) else {
+                return Ok(None);
+            };
+            let rel_rows = {
+                let conn = lock_conn(&self.conn)?;
+                crate::extraction_sidecar::fetch_relational_rows(&conn, payload_id, false)?
+            };
+            let full = crate::extraction_sidecar::rehydrate_from_rows(stripped, rel_rows);
+            let full_json = serde_json::to_string(&full).map_err(|error| {
+                refusal(format!(
+                    "rehydrated cached extraction for content {:#018x} could not serialize: {error}",
+                    key.content_hash
+                ))
+            })?;
+            return parse(&full_json).map(Some).map_err(|error| {
+                refusal(format!(
+                    "stored extraction payload in {table} for content \
+                     {hash:#018x} ({language}, grammar {grammar}, analyzer \
+                     {analyzer}) is invalid: {error}",
+                    hash = key.content_hash,
+                    language = key.language,
+                    grammar = key.grammar_version,
+                    analyzer = key.analyzer_version,
+                ))
+            });
+        }
+        parse(&json).map(Some).map_err(|error| {
             refusal(format!(
                 "stored extraction payload in {table} for content \
                  {hash:#018x} ({language}, grammar {grammar}, analyzer \
@@ -1873,9 +2006,12 @@ impl Store {
             // rows (prose/data) are still admitted so existing stores hit cache
             // immediately.
             match payload {
-                Some(found) => Some(("extraction_cache", found)),
-                None => Self::query_generation_files_fallback(&conn, path, key, &what)?
-                    .map(|json| ("generation_files", json)),
+                Some(found) => Some(("extraction_cache", None, found)),
+                None => Self::query_generation_files_fallback(&conn, path, key, &what)?.map(
+                    |(payload_id, payload_digest, doc)| {
+                        ("generation_files", Some((payload_id, payload_digest)), doc)
+                    },
+                ),
             }
         };
         // S-5: a stored payload that will not parse is a store fault, not a
@@ -1886,10 +2022,14 @@ impl Store {
         // A frame is decompressed here, after the guard: the incremental pass
         // reloads every cached file on rayon, and decompression must not make
         // it serial any more than parsing may.
-        let Some((table, document)) = payload else {
+        let Some((table, payload_meta, document)) = payload else {
             return Ok(None);
         };
-        let parsed = Self::decode_cached_payload(table, document, key, &mut parse)?;
+        let Some(parsed) =
+            self.decode_cached_payload(table, payload_meta, document, key, &mut parse)?
+        else {
+            return Ok(None);
+        };
         if table == "extraction_cache" {
             if let Some(expected_path) = path {
                 if parsed.file_path != expected_path {
@@ -1906,11 +2046,16 @@ impl Store {
                             &what,
                         )?
                     };
-                    return fallback
-                        .map(|doc| {
-                            Self::decode_cached_payload("generation_files", doc, key, &mut parse)
-                        })
-                        .transpose();
+                    return match fallback {
+                        Some((payload_id, payload_digest, doc)) => self.decode_cached_payload(
+                            "generation_files",
+                            Some((payload_id, payload_digest)),
+                            doc,
+                            key,
+                            &mut parse,
+                        ),
+                        None => Ok(None),
+                    };
                 }
             }
         }

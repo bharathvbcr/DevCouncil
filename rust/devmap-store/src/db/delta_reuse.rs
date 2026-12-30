@@ -2192,31 +2192,88 @@ impl Store {
     }
 
     /// Load the latest generation's extraction for `path` directly from
-    /// `file_rows JOIN file_payloads`.
+    /// `file_rows JOIN file_payloads` (rehydrating from `extraction-payloads.zst`
+    /// when `file_payloads.extraction_json` holds a sidecar sentinel).
     fn load_latest_extraction_for_path(&self, path: &str) -> Result<Option<Extraction>, String> {
-        let doc: Option<crate::payload_codec::StoredDocument> = {
+        let sentinel_frame =
+            crate::extraction_sidecar::sidecar_sentinel_frame().map_err(|e| e.to_string())?;
+        let fetched = {
             let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
             let what = format!("latest file_payloads({path})");
-            conn.query_row(
-                "SELECT fp.extraction_json
-                   FROM file_rows fr
-                   JOIN paths p ON p.id = fr.file_id
-                   JOIN file_payloads fp ON fp.payload_id = fr.payload_id
-                  WHERE p.path = ?1 AND fr.valid_to IS NULL",
-                params![path],
-                |row| crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, &what),
-            )
-            .optional()
-            .map_err(|e| format!("read latest extraction for {path}: {e}"))?
+            let row = conn
+                .query_row(
+                    "SELECT fp.payload_id, fp.payload_digest, fp.extraction_json
+                       FROM file_rows fr
+                       JOIN paths p ON p.id = fr.file_id
+                       JOIN file_payloads fp ON fp.payload_id = fr.payload_id
+                      WHERE p.path = ?1 AND fr.valid_to IS NULL",
+                    params![path],
+                    |row| {
+                        let payload_id: i64 = row.get(0)?;
+                        let payload_digest: Option<Vec<u8>> = row.get(1)?;
+                        let val = row.get_ref(2)?;
+                        let is_sentinel = crate::extraction_sidecar::is_sidecar_sentinel_value(
+                            val,
+                            sentinel_frame,
+                        );
+                        let doc = crate::payload_codec::StoredDocument::from_value(val, &what)?;
+                        Ok((payload_id, payload_digest, doc, is_sentinel))
+                    },
+                )
+                .optional()
+                .map_err(|e| format!("read latest extraction for {path}: {e}"))?;
+            match row {
+                Some((payload_id, payload_digest, doc, is_sentinel)) => {
+                    let rel = if is_sentinel {
+                        Some(
+                            crate::extraction_sidecar::fetch_relational_rows(
+                                &conn, payload_id, false,
+                            )
+                            .map_err(|e| format!("read relational rows for {path}: {e}"))?,
+                        )
+                    } else {
+                        None
+                    };
+                    Some((payload_id, payload_digest, doc, rel))
+                }
+                None => None,
+            }
         };
-        let Some(doc) = doc else {
+        let Some((payload_id, payload_digest, doc, rel_rows)) = fetched else {
             return Ok(None);
         };
         let json = doc
             .into_json(&format!("latest file_payloads({path})"))
             .map_err(|e| format!("decompress latest extraction for {path}: {e}"))?;
-        let ext: Extraction = serde_json::from_str(&json)
-            .map_err(|e| format!("parse latest extraction for {path}: {e}"))?;
+        let ext: Extraction = if crate::extraction_sidecar::is_sidecar_sentinel_json(&json) {
+            let Some(digest) = payload_digest
+                .as_deref()
+                .and_then(crate::extraction_sidecar::parse_payload_digest)
+            else {
+                return Ok(None);
+            };
+            let Some(sidecar) = self.open_extraction_sidecar() else {
+                return Ok(None);
+            };
+            let Some(stripped_json) = sidecar.get_stripped_json((payload_id, digest)) else {
+                return Ok(None);
+            };
+            let stripped: crate::extraction_sidecar::StrippedExtractionPayload =
+                serde_json::from_str(&stripped_json)
+                    .map_err(|e| format!("parse sidecar extraction for {path}: {e}"))?;
+            let rows = match rel_rows {
+                Some(rows) => rows,
+                None => {
+                    let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
+                    crate::extraction_sidecar::fetch_relational_rows(&conn, payload_id, false)
+                        .map_err(|e| format!("read relational rows for {path}: {e}"))?
+                }
+            };
+            crate::extraction_sidecar::rehydrate_from_rows(stripped, rows)
+        } else {
+            serde_json::from_str(&json)
+                .map_err(|e| format!("parse latest extraction for {path}: {e}"))?
+        };
         Ok((ext.file_path == path).then_some(ext))
     }
 
@@ -2794,36 +2851,95 @@ impl Store {
             out
         };
 
+        let sentinel_frame =
+            crate::extraction_sidecar::sidecar_sentinel_frame().map_err(|e| e.to_string())?;
+        let sidecar = self.open_extraction_sidecar();
         let mut projected = Vec::with_capacity(ordered_payloads.len());
         let mut signed_symbols: usize = 0;
         let mut unsigned_symbols: usize = 0;
 
         for chunk in ordered_payloads.chunks(DELTA_STREAM_BATCH_FILES) {
-            let raw_batch: Vec<(crate::payload_codec::StoredDocument, String)> = {
+            let raw_batch = {
                 let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT extraction_json FROM file_payloads WHERE payload_id = ?1",
+                        "SELECT payload_digest, extraction_json FROM file_payloads WHERE payload_id = ?1",
                     )
                     .map_err(|e| format!("prepare delta projected payload fetch: {e}"))?;
                 let mut out = Vec::with_capacity(chunk.len());
                 for (payload_id, path) in chunk {
-                    let doc = stmt
+                    let (payload_digest, doc, is_sentinel) = stmt
                         .query_row(params![payload_id], |row| {
-                            crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, path)
+                            let digest: Option<Vec<u8>> = row.get(0)?;
+                            let val = row.get_ref(1)?;
+                            let is_sentinel = crate::extraction_sidecar::is_sidecar_sentinel_value(
+                                val,
+                                sentinel_frame,
+                            );
+                            let doc = crate::payload_codec::StoredDocument::from_value(val, path)?;
+                            Ok((digest, doc, is_sentinel))
                         })
                         .map_err(|e| format!("read payload {payload_id} for {path}: {e}"))?;
-                    out.push((doc, path.clone()));
+                    let rel = if is_sentinel {
+                        let symbols_only = !keep_full_paths.contains(path);
+                        Some(
+                            crate::extraction_sidecar::fetch_relational_rows(
+                                &conn,
+                                *payload_id,
+                                symbols_only,
+                            )
+                            .map_err(|e| {
+                                format!(
+                                    "read relational rows for payload {payload_id} ({path}): {e}"
+                                )
+                            })?,
+                        )
+                    } else {
+                        None
+                    };
+                    out.push((*payload_id, payload_digest, doc, path.clone(), rel));
                 }
                 out
             };
 
             let decoded: Result<Vec<(Extraction, usize, usize)>, String> = raw_batch
                 .into_par_iter()
-                .map(|(doc, path)| {
+                .map(|(payload_id, payload_digest, doc, path, rel_rows)| {
                     let json = doc.into_json(&path).map_err(|e| e.to_string())?;
-                    let ext: Extraction = serde_json::from_str(&json)
-                        .map_err(|e| format!("decode extraction JSON for {path}: {e}"))?;
+                    let ext: Extraction = if crate::extraction_sidecar::is_sidecar_sentinel_json(&json)
+                    {
+                        let digest = payload_digest
+                            .as_deref()
+                            .and_then(crate::extraction_sidecar::parse_payload_digest)
+                            .ok_or_else(|| {
+                                format!(
+                                    "payload {payload_id} ({path}) sentinel missing 16-byte payload_digest"
+                                )
+                            })?;
+                        let reader = sidecar.as_deref().ok_or_else(|| {
+                            format!(
+                                "extraction-payloads.zst sidecar missing while loading delta analysis for {path}"
+                            )
+                        })?;
+                        let stripped_json = reader
+                            .get_stripped_json((payload_id, digest))
+                            .ok_or_else(|| {
+                                format!(
+                                    "extraction-payloads.zst sidecar missing entry for {path} (payload_id={payload_id})"
+                                )
+                            })?;
+                        let stripped: crate::extraction_sidecar::StrippedExtractionPayload =
+                            serde_json::from_str(&stripped_json).map_err(|e| {
+                                format!("decode sidecar extraction JSON for {path}: {e}")
+                            })?;
+                        crate::extraction_sidecar::rehydrate_from_rows(
+                            stripped,
+                            rel_rows.unwrap_or_default(),
+                        )
+                    } else {
+                        serde_json::from_str(&json)
+                            .map_err(|e| format!("decode extraction JSON for {path}: {e}"))?
+                    };
                     let mut signed = 0usize;
                     let mut unsigned = 0usize;
                     for sym in &ext.symbols {
