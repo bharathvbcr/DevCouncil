@@ -1445,6 +1445,8 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// gets a structured error it can report and retry instead of a hang it can
 /// only kill.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const _: () =
+    assert!((crate::protocol::MAX_DAEMON_MERGE_QUEUE_BUDGET_MS as u128) < CALL_TIMEOUT.as_millis());
 
 /// A response's write and flush must reach the peer within this bound once it
 /// holds the writer. A stopped reader must not retain every admission permit
@@ -3286,9 +3288,9 @@ index lacks is refused, and an unbuilt index answers `index_state: unbuilt` with
                         "default": devmap_query::DEFAULT_MERGE_QUEUE_MAX_TARGETS,
                         "description": "Maximum number of targets analyzed in one planning call (capped at 32)."},
                     "budget_ms": {"type": "integer", "minimum": 1,
-                        "maximum": devmap_query::MAX_MERGE_QUEUE_BUDGET_MS,
+                        "maximum": crate::protocol::MAX_DAEMON_MERGE_QUEUE_BUDGET_MS,
                         "default": devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS,
-                        "description": "Wall-clock planning budget in milliseconds (1 to 300000, default 15000). Daemon IPC and MCP calls remain capped by the 30s daemon query timeout; standalone CLI invocations support the full budget range."},
+                        "description": "Wall-clock planning budget in milliseconds (1 to 25000, default 15000). A larger value is refused, because this server stops a call after 30 seconds; `devmap merge-queue-plan --budget-ms` accepts up to 300000."},
                     "include_merge_tree": {"type": "boolean", "default": true,
                         "description": "When true (default), run a quarantined git merge-tree pass over commit-resolvable target pairs and merge textual conflicts into the conflict matrix."},
                     "block_on_1hop": {"type": "boolean", "default": false,
@@ -12870,6 +12872,26 @@ def handle_request(token):
             json!({"targets": ["HEAD"], "budget_ms": devmap_query::MAX_MERGE_QUEUE_BUDGET_MS + 1})
         )
         .is_err());
+        for too_long in [
+            crate::protocol::MAX_DAEMON_MERGE_QUEUE_BUDGET_MS + 1,
+            super::CALL_TIMEOUT.as_millis() as u64,
+            devmap_query::MAX_MERGE_QUEUE_BUDGET_MS,
+        ] {
+            assert!(
+                validate_tool_call(
+                    "devmap_merge_queue_plan",
+                    json!({"targets": ["HEAD"], "budget_ms": too_long})
+                )
+                .is_err(),
+                "a {too_long} ms budget must be refused, not cut off by the call timeout"
+            );
+        }
+        // What the schema offers is what the server takes.
+        let (_, schema) = super::describe("merge_queue_plan");
+        assert_eq!(
+            schema["properties"]["budget_ms"]["maximum"],
+            json!(crate::protocol::MAX_DAEMON_MERGE_QUEUE_BUDGET_MS)
+        );
         assert!(validate_tool_call(
             "devmap_merge_queue_plan",
             json!({"targets": ["HEAD"], "budget_ms": 1, "block_on_1hop": true})
@@ -12877,7 +12899,10 @@ def handle_request(token):
         .is_ok());
         assert!(validate_tool_call(
             "devmap_merge_queue_plan",
-            json!({"targets": ["HEAD"], "budget_ms": devmap_query::MAX_MERGE_QUEUE_BUDGET_MS})
+            json!({
+                "targets": ["HEAD"],
+                "budget_ms": crate::protocol::MAX_DAEMON_MERGE_QUEUE_BUDGET_MS
+            })
         )
         .is_ok());
 
@@ -13492,7 +13517,7 @@ fn describe(cmd: &str) -> (&'static str, Value) {
                 "targets": ["pr-1", "pr-2"],
                 "include_merge_tree": false,
                 "block_on_1hop": true,
-                "budget_ms": 45_000,
+                "budget_ms": 20_000,
                 "external_conflicts": [
                     {
                         "target_a": "pr-1",
@@ -13519,7 +13544,7 @@ fn describe(cmd: &str) -> (&'static str, Value) {
                 assert_eq!(targets, vec!["pr-1".to_string(), "pr-2".to_string()]);
                 assert!(!include_merge_tree);
                 assert!(block_on_1hop);
-                assert_eq!(budget_ms, 45_000);
+                assert_eq!(budget_ms, 20_000);
                 assert_eq!(external_conflicts.len(), 2);
                 assert_eq!(external_conflicts[0].target_a, "pr-1");
                 assert_eq!(external_conflicts[0].target_b, "pr-2");

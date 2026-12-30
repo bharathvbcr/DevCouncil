@@ -31,6 +31,15 @@ const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(1);
 /// the write finishes; bounded, it answers with a structured error the caller
 /// can report instead of hanging.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest `budget_ms` a `merge_queue_plan` request over IPC or MCP may ask for.
+///
+/// Below [`QUERY_TIMEOUT`] on purpose. A planner that may run longer than the
+/// daemon waits never delivers its own truncated report: the caller gets
+/// `query_timeout` instead. The gap also covers waiting for a pooled reader and
+/// the step the planner is in when its budget ends. The CLI has no such timeout
+/// and keeps `devmap_query::MAX_MERGE_QUEUE_BUDGET_MS`.
+pub const MAX_DAEMON_MERGE_QUEUE_BUDGET_MS: u64 = 25_000;
+const _: () = assert!((MAX_DAEMON_MERGE_QUEUE_BUDGET_MS as u128) < QUERY_TIMEOUT.as_millis());
 /// Upper bound on how long an IPC-routed incremental `build` may occupy its
 /// connection task before the CLI falls back locally.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -2538,6 +2547,7 @@ trace or pass a symbol name, file path, or `file::symbol`"
                 *max_targets,
                 *limit,
                 *budget_ms,
+                MAX_DAEMON_MERGE_QUEUE_BUDGET_MS,
             )?;
             for target in targets {
                 if target.len() > MAX_QUERY_BYTES {
@@ -9500,6 +9510,9 @@ mod workspace_socket_tests {
             (1, 0, devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS),
             (1, 129, devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS),
             (1, 16, 0),
+            (1, 16, MAX_DAEMON_MERGE_QUEUE_BUDGET_MS + 1),
+            (1, 16, QUERY_TIMEOUT.as_millis() as u64),
+            (1, 16, devmap_query::MAX_MERGE_QUEUE_BUDGET_MS),
             (1, 16, devmap_query::MAX_MERGE_QUEUE_BUDGET_MS + 1),
         ] {
             assert!(
@@ -9550,7 +9563,7 @@ mod workspace_socket_tests {
             "targets": ["HEAD"],
             "include_merge_tree": false,
             "block_on_1hop": true,
-            "budget_ms": 60_000
+            "budget_ms": MAX_DAEMON_MERGE_QUEUE_BUDGET_MS
         }))
         .expect("deserialize customized MergeQueuePlan");
         assert!(validate_request(&mk_req(disabled_cmd)).is_ok());
@@ -9559,7 +9572,7 @@ mod workspace_socket_tests {
             "targets": ["HEAD"],
             "include_merge_tree": false,
             "block_on_1hop": true,
-            "budget_ms": 60_000
+            "budget_ms": MAX_DAEMON_MERGE_QUEUE_BUDGET_MS
         }))
         .expect("deserialize customized MergeQueuePlan");
         match custom_cmd {
@@ -9574,7 +9587,10 @@ mod workspace_socket_tests {
                     "include_merge_tree=false must be respected"
                 );
                 assert!(block_on_1hop, "block_on_1hop=true must be respected");
-                assert_eq!(budget_ms, 60_000, "custom budget_ms must be respected");
+                assert_eq!(
+                    budget_ms, MAX_DAEMON_MERGE_QUEUE_BUDGET_MS,
+                    "custom budget_ms must be respected"
+                );
             }
             other => panic!("unexpected command: {other:?}"),
         }

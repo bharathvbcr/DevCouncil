@@ -34,8 +34,8 @@ pub const MAX_MERGE_QUEUE_TARGETS: usize = 32;
 /// Default wall-clock budget in milliseconds for a single merge-queue plan.
 pub const DEFAULT_MERGE_QUEUE_BUDGET_MS: u64 = 15_000;
 /// Hard ceiling on wall-clock budget in milliseconds for a single merge-queue plan
-/// (5 minutes). Standalone CLI invocations support up to this ceiling; daemon IPC
-/// and MCP calls remain subject to the daemon's `QUERY_TIMEOUT`.
+/// (5 minutes). Only the standalone CLI accepts this much; the daemon refuses a
+/// budget it could not wait for (`MAX_DAEMON_MERGE_QUEUE_BUDGET_MS` in devmap-serve).
 pub const MAX_MERGE_QUEUE_BUDGET_MS: u64 = 300_000;
 /// Default diagnostic entries cap per conflict edge category.
 pub const DEFAULT_MERGE_QUEUE_DIAGNOSTICS_LIMIT: usize = DEFAULT_SEMANTIC_CONFLICTS_LIMIT;

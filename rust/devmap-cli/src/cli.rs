@@ -1723,6 +1723,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             *max_targets,
             *limit,
             *budget_ms,
+            devmap_query::MAX_MERGE_QUEUE_BUDGET_MS,
         ),
     }
 }

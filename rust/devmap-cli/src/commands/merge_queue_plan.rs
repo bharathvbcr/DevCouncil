@@ -64,8 +64,8 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = false)]
     pub(crate) block_on_1hop: bool,
     /// Wall-clock planning budget in milliseconds (1 to 300000, default 15000).
-    /// Standalone CLI runs support the full budget range; daemon IPC and MCP
-    /// calls remain capped by the daemon query timeout (30s).
+    /// The same request over daemon IPC or MCP may ask for at most 25000, because
+    /// the daemon stops a query after 30 seconds.
     #[arg(long, default_value_t = devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS)]
     pub(crate) budget_ms: u64,
 }
