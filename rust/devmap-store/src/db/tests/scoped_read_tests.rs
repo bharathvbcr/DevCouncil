@@ -378,6 +378,12 @@ fn one_symbols_edges_are_looked_up_by_each_symbol_index() {
 fn cold_edge_readiness_falls_back_when_indexes_missing_or_anomaly_present() {
     let (store, _, latest, dir) = two_generations("cold-ready");
     let db_path = dir.join("devmap.sqlite");
+    // Off until a handle asks for it, however ready the store is.
+    assert!(matches!(
+        store.cold_edge_readiness().unwrap(),
+        ColdEdgeReadiness::Fallback
+    ));
+    store.read_edges_by_index();
     assert!(matches!(
         store.cold_edge_readiness().unwrap(),
         ColdEdgeReadiness::Indexed { generation, .. } if generation == latest
@@ -404,6 +410,7 @@ fn cold_edge_readiness_falls_back_when_indexes_missing_or_anomaly_present() {
     drop(raw);
 
     let ro = Store::open_read_only(&db_path).unwrap();
+    ro.read_edges_by_index();
     assert!(matches!(
         ro.cold_edge_readiness().unwrap(),
         ColdEdgeReadiness::Fallback
@@ -412,6 +419,7 @@ fn cold_edge_readiness_falls_back_when_indexes_missing_or_anomaly_present() {
 
     // Re-opening read-write heals the missing index automatically.
     let healed = Store::open(&db_path).unwrap();
+    healed.read_edges_by_index();
     assert!(matches!(
         healed.cold_edge_readiness().unwrap(),
         ColdEdgeReadiness::Indexed { generation, .. } if generation == latest
@@ -428,6 +436,7 @@ fn cold_edge_readiness_falls_back_when_indexes_missing_or_anomaly_present() {
     drop(raw);
 
     let ro = Store::open_read_only(&db_path).unwrap();
+    ro.read_edges_by_index();
     assert!(matches!(
         ro.cold_edge_readiness().unwrap(),
         ColdEdgeReadiness::Fallback
