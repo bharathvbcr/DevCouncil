@@ -6,6 +6,8 @@ ground truth. The test-file universe (files that executed at least one test in
 the clean runs) is applied afterwards, identically, to every arm.
 
   arms.py --repo NAME --devmap BIN     writes data/NAME/selected.jsonl
+      --prototype-devmap BIN           adds the `prototype` arm: a build from before the
+                                       rule shipped, which still reads DEVMAP_EXP_TEST_SELECTION
 """
 import argparse
 import ast
@@ -352,8 +354,8 @@ class DevMap:
             ms += t
         return files, complete, ms, sorted(kinds)
 
-    def affected(self, locs, *extra):
-        v, ms = self.call("affected", *sorted({l[0] for l in locs}), *extra)
+    def affected(self, locs, *extra, env=None):
+        v, ms = self.call("affected", *sorted({l[0] for l in locs}), *extra, env=env)
         complete = not v["tests"].get("hidden") and not v.get("walk_incomplete") and not v["tests"].get("walk_incomplete")
         return {x["path"] for x in v["tests"]["items"]}, bool(complete), ms, [f"hidden:{v['tests'].get('hidden')}"]
 
@@ -364,10 +366,22 @@ def files_with_tests(repo, data):
     return {f for f in files if not f.startswith(tuple(repo.get("not_tests", ())))}
 
 
+def build(devmap, root, db):
+    """A cold index of `root` at `db`; the seconds it took."""
+    db.parent.mkdir(exist_ok=True)
+    for old in db.parent.glob(db.name + "*"):
+        old.unlink()
+    t = time.time()
+    subprocess.run([devmap, "--root", str(root), "--db", str(db), "--no-daemon", "--progress", "never", "build"], check=True,
+                   capture_output=True)
+    return time.time() - t
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", required=True)
     ap.add_argument("--devmap", required=True)
+    ap.add_argument("--prototype-devmap")
     a = ap.parse_args()
     repo = oracle.corpus()[a.repo]
     root = oracle.WORK / "repos" / repo["name"]
@@ -376,25 +390,25 @@ def main():
     if dirty:
         sys.exit(f"{repo['name']}: the tree is not clean:\n{dirty}")
     db = oracle.WORK / "db" / f"{repo['name']}.sqlite"
-    db.parent.mkdir(exist_ok=True)
-    for old in db.parent.glob(db.name + "*"):
-        old.unlink()
-    t = time.time()
-    subprocess.run([a.devmap, "--root", str(root), "--db", str(db), "--no-daemon", "--progress", "never", "build"], check=True,
-                   capture_output=True)
-    build_s = time.time() - t
+    build_s = build(a.devmap, root, db)
     tests = files_with_tests(repo, data)
     tree = Tree(root, repo)
     names, closure, dm = Names(tree), Closure(tree), DevMap(a.devmap, root, db)
+    prototype = None
+    if a.prototype_devmap:
+        old_db = oracle.WORK / "db" / f"{repo['name']}.prototype.sqlite"
+        build(a.prototype_devmap, root, old_db)
+        prototype = DevMap(a.prototype_devmap, root, old_db)
     with (data / "selected.jsonl").open("w") as h:
         for f in json.loads((data / "faults.json").read_text()):
             if f["kind"] == "placebo":
                 continue
             locs = locations(f)
             row = {"id": f["id"], "arms": {}}
+            prototyped = {"prototype": prototype.blast(locs, env={"DEVMAP_EXP_TEST_SELECTION": "1"})} if prototype else {}
             for arm, (files, complete, ms, why) in {
                 "blast": dm.blast(locs),
-                "prototype": dm.blast(locs, env={"DEVMAP_EXP_TEST_SELECTION": "1"}),
+                **prototyped,
                 "blast_deep": dm.blast(locs, "--depth", "16"),
                 "affected": dm.affected(locs),
                 "affected_wide": dm.affected(locs, "--budget", "100000", "--depth", "16"),
