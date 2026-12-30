@@ -267,4 +267,20 @@ mod tests {
         let with_deps = ResolutionMeter::default().state_snapshot(&with_deps);
         assert!(with_deps > bare, "{bare} to {with_deps}");
     }
+
+    #[test]
+    fn state_snapshot_deduplicates_shared_candidate_lists_and_counts_index_deps() {
+        let shared = list();
+        let one_list = ResolutionMeter::default().candidates(&shared);
+        let one = ambiguous(&shared);
+        let mut both = snapshot(&[Arc::clone(&one), ambiguous(&shared)]);
+        both.file_index_deps = BTreeMap::from([("a.py".to_string(), vec![1, 2, 3, 4])]);
+        let single = measured(&[one]);
+        let both = ResolutionMeter::default().state_snapshot(&both);
+        assert!(both > single, "second edge + file_index_deps counted");
+        assert!(
+            both < single + one_list / 2,
+            "shared Arc candidate list must not be double-counted: {single} vs {both}"
+        );
+    }
 }
