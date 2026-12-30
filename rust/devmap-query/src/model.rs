@@ -1484,6 +1484,9 @@ pub struct AffectedTest {
     /// exact count.
     pub symbols: Vec<String>,
     pub reached_symbols: u32,
+    /// Provenance reason when widened beyond the base inbound call-graph walk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Test files reachable through the inbound blast radius of some targets.

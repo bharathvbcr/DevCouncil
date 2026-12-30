@@ -4093,6 +4093,7 @@ path, or `file::symbol` for both `from` and `to`"
                 depth,
                 reached_symbols: u32::try_from(symbols.len()).unwrap_or(u32::MAX),
                 symbols: symbols.into_iter().take(AFFECTED_SYMBOL_SAMPLE).collect(),
+                reason: None,
             })
             .collect();
         // Nearest first, then alphabetically — ranked before the budgeter cuts.
@@ -6913,6 +6914,7 @@ path, or `file::symbol` for both `from` and `to`"
                 depth,
                 reached_symbols: u32::try_from(symbols.len()).unwrap_or(u32::MAX),
                 symbols: symbols.into_iter().take(AFFECTED_SYMBOL_SAMPLE).collect(),
+                reason: None,
             })
             .collect();
         tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
