@@ -27,6 +27,11 @@ pub(super) fn extract_field_symbols(
                 extract_go_field(node, source, file_symbol_name, symbols);
             }
         }
+        "javascript" | "jsx" => {
+            if node.kind() == "variable_declarator" {
+                extract_js_const_object_fields(node, source, file_symbol_name, symbols);
+            }
+        }
         "typescript" | "tsx" => match node.kind() {
             "public_field_definition" => {
                 extract_ts_class_field(node, source, file_symbol_name, symbols);
@@ -36,6 +41,9 @@ pub(super) fn extract_field_symbols(
             }
             "required_parameter" | "optional_parameter" => {
                 extract_ts_constructor_param_property(node, source, file_symbol_name, symbols);
+            }
+            "variable_declarator" => {
+                extract_js_const_object_fields(node, source, file_symbol_name, symbols);
             }
             _ => {}
         },
@@ -430,6 +438,77 @@ fn extract_ts_constructor_param_property(
         None,
         symbols,
     );
+}
+
+fn extract_js_const_object_fields(
+    node: Node,
+    source: &str,
+    file_symbol_name: &str,
+    symbols: &mut Vec<ExtractedSymbol>,
+) {
+    let Some(name_node) = node
+        .child_by_field_name("name")
+        .filter(|n| n.kind() == "identifier")
+    else {
+        return;
+    };
+    let is_const = bounded_parent(node)
+        .filter(|parent| parent.kind() == "lexical_declaration")
+        .and_then(|parent| parent.child(0))
+        .is_some_and(|keyword| keyword.kind() == "const");
+    if !is_const || !is_module_level(node) {
+        return;
+    }
+    let Some(raw_value) = node.child_by_field_name("value") else {
+        return;
+    };
+    let value = js_unwrap_value(raw_value);
+    let object = match value.kind() {
+        "object" => value,
+        "call_expression" => {
+            let Some(sheet_obj) = crate::jsobjects::stylesheet_create_object(value, source) else {
+                return;
+            };
+            sheet_obj
+        }
+        _ => return,
+    };
+    let owner_name = get_node_text(name_node, source);
+    let is_exported = js_symbol_is_exported(node, source);
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor = object.walk();
+    for member in object.named_children(&mut cursor) {
+        if member.kind() != "pair" {
+            continue;
+        }
+        let Some(key) = member
+            .child_by_field_name("key")
+            .and_then(|k| crate::jsobjects::key_text(k, source))
+        else {
+            continue;
+        };
+        if key == "__proto__" || key.is_empty() {
+            continue;
+        }
+        let Some(pair_value) = member.child_by_field_name("value").map(js_unwrap_value) else {
+            continue;
+        };
+        if !crate::jsobjects::is_static_data_value(pair_value) {
+            continue;
+        }
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        push_field_symbol(
+            file_symbol_name,
+            &owner_name,
+            key,
+            node_span(member),
+            is_exported,
+            None,
+            symbols,
+        );
+    }
 }
 
 fn python_class_is_dataclass(class_node: Node, source: &str) -> bool {

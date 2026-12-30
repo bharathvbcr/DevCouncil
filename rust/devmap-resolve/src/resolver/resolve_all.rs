@@ -318,6 +318,12 @@ use super::*;
 /// schema a call names. The saved resolver snapshot gains a table. A Go file
 /// reached only through a build-variant call counts as wired. Stored edges,
 /// unresolved rows and dead verdicts of these languages are stale.
+///
+/// 53 also covers const object fields: a `ReferenceKind::Name` read of a static
+/// key of a module-level `const` object literal or `StyleSheet.create({...})`
+/// resolves to its `SymbolKind::Field` symbol (`SameFile` or `ImportScoped`),
+/// while a `Call` on a data field continues to abstain. Stored JS/TS/TSX edges and
+/// unresolved rows of such files are stale.
 pub const RESOLUTION_REUSE_EPOCH: &str = "53";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
@@ -3189,6 +3195,7 @@ impl Resolver {
                             recv,
                             &call.callee_name,
                             use_at,
+                            false,
                         ) {
                             jsobjects::ObjectMember::Absent => {
                                 match self.structural_member_target(

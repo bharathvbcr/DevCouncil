@@ -1264,7 +1264,7 @@ impl Resolver {
         {
             if let Some((obj, prop)) = Self::one_hop_field(alias) {
                 if let jsobjects::ObjectMember::Bound(target_file, target_qn) =
-                    self.object_member_target(file, obj, prop, None)
+                    self.object_member_target(file, obj, prop, None, false)
                 {
                     let target_name = target_qn.rsplit("::").next().unwrap_or(&target_qn);
                     return self.svelte_store_payload_in_module(

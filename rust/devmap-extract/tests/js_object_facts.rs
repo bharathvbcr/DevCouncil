@@ -261,3 +261,123 @@ export function taintedSpread() {
         "escaped local factory binding must not be rewritten to a factory spread"
     );
 }
+
+#[test]
+fn const_object_literal_and_stylesheet_create_emit_field_symbols_and_facts() {
+    use devmap_extract::model::SymbolKind;
+
+    let ts_ext = extract_file(
+        "src/theme/tokens.ts",
+        "export const colors = { text: '#fff', md: 12 } as const;\n",
+    );
+    let ts_fields: Vec<&str> = ts_ext
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Field)
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert!(
+        ts_fields.contains(&"src/theme/tokens.ts::colors.text"),
+        "expected colors.text field symbol, got {ts_fields:?}"
+    );
+    assert!(
+        ts_fields.contains(&"src/theme/tokens.ts::colors.md"),
+        "expected colors.md field symbol, got {ts_fields:?}"
+    );
+    assert!(
+        ts_ext
+            .symbols
+            .iter()
+            .find(|s| s.qualified_name == "src/theme/tokens.ts::colors.text")
+            .is_some_and(|s| s.is_exported),
+        "exported const object fields should be marked exported"
+    );
+
+    let js_ext = extract_file(
+        "src/spacing.js",
+        "export const spacing = { sm: 8, nested: { inner: 1 } };\n",
+    );
+    let js_fields: Vec<&str> = js_ext
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Field)
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert!(
+        js_fields.contains(&"src/spacing.js::spacing.sm"),
+        "expected spacing.sm field symbol in JS, got {js_fields:?}"
+    );
+    assert!(
+        js_fields.contains(&"src/spacing.js::spacing.nested"),
+        "expected spacing.nested field symbol in JS, got {js_fields:?}"
+    );
+    assert!(
+        !js_fields.iter().any(|f| f.ends_with(".inner")),
+        "nested object literal keys beyond top level must not emit fields: {js_fields:?}"
+    );
+
+    let tsx_ext = extract_file(
+        "src/Screen.tsx",
+        "\
+import { StyleSheet, View } from 'react-native';
+export function Screen() { return <View style={styles.card} />; }
+const styles = StyleSheet.create({
+  card: { flex: 1, padding: 12 },
+  row: { flexDirection: 'row' },
+});
+",
+    );
+    let tsx_fields: Vec<&str> = tsx_ext
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Field)
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert!(
+        tsx_fields.contains(&"src/Screen.tsx::styles.card"),
+        "expected styles.card field symbol, got {tsx_fields:?}"
+    );
+    assert!(
+        tsx_fields.contains(&"src/Screen.tsx::styles.row"),
+        "expected styles.row field symbol, got {tsx_fields:?}"
+    );
+    assert!(
+        !tsx_fields
+            .iter()
+            .any(|f| f.ends_with(".flex") || f.ends_with(".padding")),
+        "nested StyleSheet properties must not emit field symbols: {tsx_fields:?}"
+    );
+    let styles_fact = declared(&tsx_ext.js_objects, "styles");
+    assert_eq!(styles_fact.alias_of, None);
+    assert_eq!(styles_fact.parts.len(), 2, "got {:?}", styles_fact.parts);
+}
+
+#[test]
+fn non_const_local_and_computed_object_keys_do_not_emit_field_symbols() {
+    use devmap_extract::model::SymbolKind;
+
+    let ext = extract_file(
+        "src/dynamic.ts",
+        "\
+let mutable = { a: 1 };
+var legacy = { b: 2 };
+function helper() {
+  const local = { c: 3 };
+  return local;
+}
+const k = 'd';
+const mixed = { [k]: 4, fn: () => 5, ok: 'yes' };
+",
+    );
+    let fields: Vec<&str> = ext
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Field)
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert_eq!(
+        fields,
+        vec!["src/dynamic.ts::mixed.ok"],
+        "only static non-function keys on module-level const objects should emit fields: {fields:?}"
+    );
+}

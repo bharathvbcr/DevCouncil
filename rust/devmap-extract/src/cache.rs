@@ -1334,6 +1334,11 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// gives the calls inside them to the routine, and records the schema a routine
 /// is declared in. A Rust function-pointer field has no collection element. An
 /// earlier payload of these files has other symbols, calls and spans.
+///
+/// 160 also indexes static, non-computed data property keys of module-level `const`
+/// object literals and `StyleSheet.create({...})` calls in JS/JSX/TS/TSX as
+/// `SymbolKind::Field` nodes and `JsObjectPart::Field` entries. An earlier
+/// payload lacks those field symbols and `JsObjectPart::Field` facts.
 pub const EXTRACTION_SCHEMA_VERSION: &str = "160";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
