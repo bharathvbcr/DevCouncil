@@ -304,6 +304,7 @@ fn unsigned_epoch(text: &str) -> Option<u64> {
 
 struct ParsedAnalysisStatusFields {
     resolver_stamp: ResolverStamp,
+    resolver_epoch: Option<String>,
     analysis_status: Option<AnalysisStatus>,
     resolution_rate: Option<Option<devmap_analyze::ResolutionRate>>,
 }
@@ -394,29 +395,19 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
                 }
             }
 
-            let resolver_stamp = match (epoch_count, epoch_non_string, epoch_string) {
-                (0, _, _) => ResolverStamp::Unrecorded,
-                (1, false, Some(stored)) => {
-                    let current = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
-                    if stored == current {
-                        ResolverStamp::Current
-                    } else {
-                        match (unsigned_epoch(&stored), unsigned_epoch(current)) {
-                            (Some(stored), Some(current)) if stored < current => {
-                                ResolverStamp::Older
-                            }
-                            (Some(stored), Some(current)) if stored > current => {
-                                ResolverStamp::Newer
-                            }
-                            _ => ResolverStamp::Different,
-                        }
+            let (resolver_stamp, resolver_epoch) =
+                match (epoch_count, epoch_non_string, epoch_string) {
+                    (0, _, _) => (ResolverStamp::Unrecorded, None),
+                    (1, false, Some(stored)) => {
+                        let stamp = Store::classify_resolver_epoch(&stored);
+                        (stamp, Some(stored))
                     }
-                }
-                _ => ResolverStamp::Malformed,
-            };
+                    _ => (ResolverStamp::Malformed, None),
+                };
 
             Ok(ParsedAnalysisStatusFields {
                 resolver_stamp,
+                resolver_epoch,
                 analysis_status,
                 resolution_rate,
             })
@@ -426,6 +417,7 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
     fn non_object_fields() -> ParsedAnalysisStatusFields {
         ParsedAnalysisStatusFields {
             resolver_stamp: ResolverStamp::Unrecorded,
+            resolver_epoch: None,
             analysis_status: None,
             resolution_rate: None,
         }
@@ -445,6 +437,7 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
         Ok(Wrapper(fields)) => fields,
         Err(_) => ParsedAnalysisStatusFields {
             resolver_stamp: ResolverStamp::Unreadable,
+            resolver_epoch: None,
             analysis_status: None,
             resolution_rate: None,
         },
@@ -1258,6 +1251,59 @@ impl Store {
                 _ => ResolverStamp::Different,
             }
         }
+    }
+
+    /// Repopulate `generation_analysis_meta` for `generation_id` from
+    /// `generations.analysis_json`, or delete the row when `analysis_json` is
+    /// missing or malformed so readers fall back and report the error.
+    pub(super) fn refresh_generation_analysis_meta_locked(
+        conn: &rusqlite::Connection,
+        generation_id: u32,
+    ) -> Result<()> {
+        if !Self::relation_is_table(conn, "generation_analysis_meta")? {
+            return Ok(());
+        }
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT analysis_json FROM generations WHERE id = ?1",
+                params![generation_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = raw {
+            let parsed = parse_analysis_status_fields(&raw);
+            if let (Some(status), Some(resolver_epoch), Some(resolution_rate)) = (
+                parsed.analysis_status,
+                parsed.resolver_epoch,
+                parsed.resolution_rate,
+            ) {
+                if let Ok(status_json) = serde_json::to_string(&status) {
+                    let resolution_rate_json = match resolution_rate {
+                        Some(rate) => serde_json::to_string(&rate).ok().map(Some),
+                        None => Some(None),
+                    };
+                    if let Some(resolution_rate_json) = resolution_rate_json {
+                        conn.execute(
+                            "INSERT OR REPLACE INTO generation_analysis_meta
+                                (generation_id, status_json, resolver_epoch, resolution_rate_json)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![
+                                generation_id,
+                                status_json,
+                                resolver_epoch,
+                                resolution_rate_json,
+                            ],
+                        )?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        conn.execute(
+            "DELETE FROM generation_analysis_meta WHERE generation_id = ?1",
+            params![generation_id],
+        )?;
+        Ok(())
     }
 
     /// The latest generation's resolver epoch from `generation_analysis_meta`,
@@ -2361,8 +2407,12 @@ impl Store {
             #[cfg(test)]
             super::integrity::fire_stamp_interleave(super::integrity::StampStep::Checked);
             if whole {
-                let _ =
-                    self.vouch_for_fts(&conn, generation, stamp.data_version, StoredSummary::Drop);
+                let _ = self.vouch_for_fts(
+                    &conn,
+                    generation,
+                    stamp.data_version,
+                    StoredSummary::Refresh,
+                );
             } else {
                 let _ = Self::record_fts_watermark(
                     &conn,
@@ -2370,7 +2420,7 @@ impl Store {
                     generation,
                     false,
                     stamp.data_version,
-                    StoredSummary::Drop,
+                    StoredSummary::Refresh,
                 );
             }
         }
@@ -3527,7 +3577,7 @@ generation {latest}; run `devmap status` to re-verify",
                     generation,
                     true,
                     stamp.data_version,
-                    StoredSummary::Drop,
+                    StoredSummary::Refresh,
                 );
             }
         }
