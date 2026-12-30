@@ -877,6 +877,71 @@ fn an_express_route_that_names_another_handler_is_compared_with_the_earlier_one(
     }
 }
 
+/// Another file declares a function of the same name, which says nothing about this
+/// route. `zip` is only there and was never in the response.
+#[test]
+fn an_express_handler_is_looked_up_in_the_module_that_it_is_imported_from() {
+    let handlers = "export function getMe() {\n  return { name: 1, age: 2 };\n}\n\
+                    export function getMeV2() {\n  return { name: 1 };\n}\n";
+    let other = "export function getMe() {\n  return { zip: 1 };\n}\n";
+    let v2 = handlers.replace(", age: 2", "");
+    let app = |import: &str, handler: &str| {
+        format!(
+            "import express from 'express';\n{import}\nconst app = express();\n\
+             app.get('/api/me', {handler});\n"
+        )
+    };
+    let check = |tag: &str, key: &str, base: &str, head: &str, moved: bool| {
+        let client = web_client(key);
+        let base = [
+            ("s.ts", base),
+            ("h.ts", handlers),
+            ("v2.ts", &v2),
+            ("svc/h.ts", other),
+            (
+                "d.ts",
+                "export default (q, s) => s.json({ name: 1, age: 2 });\n",
+            ),
+            ("web.ts", &client),
+        ];
+        let moves = [("s.ts", head), ("h.ts", ""), ("x/h.ts", handlers)];
+        verdict_of(tag, &base, &moves[..if moved { 3 } else { 1 }])
+    };
+    let named = app("import { getMe } from './h';", "getMe");
+    let whole = |module: &str, name: &str| {
+        let import = format!("import * as h from '{module}';");
+        app(&import, &format!("h.{name}"))
+    };
+    let from_h = whole("./h", "getMe");
+    let default = |name: &str| app(&format!("import {name} from './d';"), name);
+    let inline = |name: &str| {
+        let function = format!("function {name}(q, s) {{ s.json({{ name: 1, age: 2 }}); }}");
+        app("", &function)
+    };
+
+    // The handler stays the same.
+    for key in ["age", "zip"] {
+        let same = |tag: &str, base: &str, head: &str| {
+            assert_eq!(check(tag, key, base, head, false), "pass", "{tag} {key}");
+        };
+        let extension = app("import { getMe } from './h.js';", "getMe");
+        same("extension", &named, &extension);
+        same("namespace", &named, &from_h);
+        same("default", &default("a"), &default("b"));
+        same("function", &inline("a"), &inline("b"));
+        let moved = app("import { getMe } from './x/h';", "getMe");
+        assert_eq!(check("moved", key, &named, &moved, true), "pass", "{key}");
+    }
+    // It does not.
+    for (tag, head) in [
+        ("member", whole("./h", "getMeV2")),
+        ("module", whole("./v2", "getMe")),
+    ] {
+        assert_eq!(check(tag, "age", &from_h, &head, false), UNPROVEN, "{tag}");
+        assert_eq!(check(tag, "zip", &from_h, &head, false), "pass", "{tag}");
+    }
+}
+
 /// As above, for a decorator that moves.
 #[test]
 fn a_flask_route_that_moves_to_another_handler_is_compared_with_the_earlier_one() {

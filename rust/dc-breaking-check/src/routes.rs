@@ -16,7 +16,7 @@ use devmap_query::{Cancel, StackedStore};
 use devmap_store::Store;
 use serde_json::{json, Value};
 
-use crate::bindings::{bindings, Binding};
+use crate::bindings::{bindings, file_key, Binding};
 use crate::git::normalize_path;
 use crate::model::{CachedSymbolDecl, DegradedReason, RouteContractFinding};
 use crate::returns::HandlerText;
@@ -535,6 +535,7 @@ impl<'a> Versions<'a> {
     /// The changed files that register a route, or that may have done so.
     fn bindings(&mut self) -> Vec<FileBindings> {
         let mut files = Vec::new();
+        let mut earlier = BTreeMap::new();
         for path in self.changed.paths {
             if self.cancel.is_cancelled() {
                 break;
@@ -544,12 +545,25 @@ impl<'a> Versions<'a> {
             }
             let read = |file: &FileBefore| bindings(&file.path, &file.source);
             let before = self.file_before(path);
-            let before = before.map(|file| file.map(read).unwrap_or_default());
+            let old_path = before.flatten().map_or(path, |file| &file.path);
+            if old_path != path {
+                earlier.insert(file_key(path), file_key(old_path));
+            }
+            let old_path = old_path.clone();
+            let mut before = before.map(|file| file.map(read).unwrap_or_default());
+            for binding in before.iter_mut().flatten() {
+                binding.resolve(&old_path, &BTreeMap::new());
+            }
             let now = self.source_now(path).map(|source| bindings(path, source));
             let now = now.unwrap_or_default();
             if !now.is_empty() || before.as_ref().is_none_or(|before| !before.is_empty()) {
                 let path = path.clone();
                 files.push(FileBindings { path, before, now });
+            }
+        }
+        for file in &mut files {
+            for binding in &mut file.now {
+                binding.resolve(&file.path, &earlier);
             }
         }
         files
@@ -577,7 +591,7 @@ impl<'a> Versions<'a> {
             let text = known.then(|| binding.arguments.clone());
             return text.into_iter().collect();
         }
-        if !binding.is_imported() {
+        if binding.module.is_none() {
             match self.declared_before(path, name) {
                 Some(found) if found.is_empty() => {}
                 found => return found.unwrap_or_default(),
@@ -587,12 +601,48 @@ impl<'a> Versions<'a> {
         let nodes = graph["nodes"].as_array().into_iter().flatten();
         let named = nodes.filter(|node| node["name"] == name && node["kind"] != "file");
         let mut files: BTreeSet<&str> = named.filter_map(|node| node["path"].as_str()).collect();
+        let changed = self.changed.paths.iter().map(String::as_str);
+        let changed = changed.filter(|path| devmap_extract::is_indexable_source(path));
+        // The module that the name comes from, unless that only passes it on.
+        if let Some(module) = &binding.module {
+            let all = files.iter().copied().chain(changed.clone());
+            let all: BTreeMap<&str, String> = all.map(|p| (p, self.key_before(p))).collect();
+            let tail = format!("/{module}");
+            let is_it = |key: &String| key == module;
+            let ends = |key: &String| key.ends_with(&tail);
+            for is_module in [&is_it as &dyn Fn(&String) -> bool, &ends] {
+                let of_module = all.iter().filter(|(_, key)| is_module(key));
+                let of_module = Vec::from_iter(of_module.map(|(path, _)| *path));
+                if of_module.len() > MAX_HANDLER_FILES {
+                    return Vec::new();
+                }
+                let found = self.all_declared_before(of_module, name);
+                if !found.is_empty() {
+                    return found;
+                }
+            }
+        }
         if files.len() > MAX_HANDLER_FILES {
             return Vec::new();
         }
-        let changed = self.changed.paths.iter().map(String::as_str);
-        files.extend(changed.filter(|path| devmap_extract::is_indexable_source(path)));
-        let found = files
+        files.extend(changed);
+        self.all_declared_before(files, name)
+    }
+
+    /// The `file_key` of a file before the change.
+    fn key_before(&mut self, path: &str) -> String {
+        let is_changed = self.changed.paths.contains(path);
+        let before = is_changed.then(|| self.file_before(path)).flatten();
+        file_key(before.flatten().map_or(path, |file| &file.path))
+    }
+
+    /// As `declared_before`, for several files. Empty when one could not be read.
+    fn all_declared_before<'p>(
+        &mut self,
+        paths: impl IntoIterator<Item = &'p str>,
+        name: &str,
+    ) -> Vec<HandlerText> {
+        let found = paths
             .into_iter()
             .map(|path| self.declared_before(path, name))
             .collect::<Option<Vec<_>>>();
