@@ -45,6 +45,7 @@ impl Resolver {
         self.rust_signatures.clear();
         self.rust_local_bindings.clear();
         self.unexported_symbols.clear();
+        self.names_with_unexported.clear();
         self.reexport_chains.clear();
         self.ts_export_graph.clear();
         self.reexport_glob_cutoff.set(None);
@@ -554,8 +555,57 @@ impl Resolver {
         }
         self.rust_slice_impl_types.set(rust_slice_impl_types);
         self.build_structural_types(extractions);
+        self.rebuild_names_with_unexported();
         self.refresh_bucket_fingerprints();
         Ok(())
+    }
+
+    /// Rebuild [`Self::names_with_unexported`] from `symbol_index` and
+    /// `unexported_symbols`. Called after full indexing and when rehydrating a
+    /// deserialized snapshot.
+    pub(super) fn rebuild_names_with_unexported(&mut self) {
+        self.names_with_unexported.clear();
+        if self.unexported_symbols.as_untracked().is_empty() {
+            return;
+        }
+        let unexported: HashSet<(&str, &str)> = self
+            .unexported_symbols
+            .as_untracked()
+            .iter()
+            .map(|(path, id)| (path.as_str(), id.as_str()))
+            .collect();
+        for (name, hits) in self.symbol_index.as_untracked() {
+            if hits.iter().any(|(path, _, _, identity)| {
+                unexported.contains(&(path.as_str(), identity.as_ref()))
+            }) {
+                self.names_with_unexported.insert(name.clone());
+            }
+        }
+    }
+
+    /// Incrementally update [`Self::names_with_unexported`] for the `symbol_index`
+    /// keys touched by a delta update.
+    pub(super) fn refresh_names_with_unexported_for_keys(&mut self, keys: &BTreeSet<String>) {
+        if keys.is_empty() {
+            return;
+        }
+        let unexported = self.unexported_symbols.as_untracked();
+        for name in keys {
+            let has_unexported = self
+                .symbol_index
+                .as_untracked()
+                .get(name)
+                .is_some_and(|hits| {
+                    hits.iter().any(|(path, _, _, identity)| {
+                        unexported.contains(&(path.clone(), identity.to_string()))
+                    })
+                });
+            if has_unexported {
+                self.names_with_unexported.insert(name.clone());
+            } else {
+                self.names_with_unexported.remove(name);
+            }
+        }
     }
 
     fn index_swift_static_properties_for_file(&mut self, ext: &Extraction) {

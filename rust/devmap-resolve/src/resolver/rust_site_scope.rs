@@ -4196,6 +4196,11 @@ impl RustModuleGraph {
         self.crate_set_of.get(file).is_none()
     }
 
+    pub(super) fn crate_set_id(&self, file: &str) -> Option<usize> {
+        self.crate_set_of.get(file).copied()
+    }
+
+    #[allow(dead_code)]
     pub(super) fn crate_view_key(&self, file: &str) -> String {
         match self.crate_set_of.get(file) {
             Some(id) => format!("crate-set:{id}"),
