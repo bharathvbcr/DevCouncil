@@ -262,6 +262,13 @@ fn warm_delta_parity_body_local_and_line_moving_edits_across_languages() {
         daemon.store().latest_extraction_for_path_calls() > lookup_before,
         "warm delta path must lazily load prior changed extraction by path"
     );
+    let stage = |name: &str| {
+        let stages = body_res["timings"]["stages"].as_array().unwrap();
+        let stage = stages.iter().find(|s| s["stage"] == name).unwrap();
+        stage["seconds"].as_f64().unwrap()
+    };
+    assert!(stage("resolving") > 0.0, "{body_res}");
+    assert!(stage("analyzing") > 0.0, "{body_res}");
     ws.assert_cold_parity("body-local-py");
 
     // 2. Line-moving edits across TypeScript, Rust, Python, and Go.

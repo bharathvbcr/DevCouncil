@@ -423,6 +423,7 @@ struct WarmDeltaOutput {
     symbol_sizes: Vec<devmap_analyze::SymbolSizeRecord>,
     files_resolved: usize,
     incremental_analysis: bool,
+    analyze_seconds: f64,
 }
 
 impl Daemon {
@@ -566,6 +567,7 @@ impl Daemon {
         }
 
         self.warm_cache.record_delta_resolution();
+        let analyze_started = std::time::Instant::now();
 
         let resolver_degraded_reason = entry.resolver.degraded_reason();
 
@@ -674,6 +676,7 @@ impl Daemon {
                     symbol_sizes,
                     files_resolved,
                     incremental_analysis: true,
+                    analyze_seconds: analyze_started.elapsed().as_secs_f64(),
                 }));
             }
         }
@@ -741,6 +744,7 @@ impl Daemon {
             symbol_sizes,
             files_resolved,
             incremental_analysis: false,
+            analyze_seconds: analyze_started.elapsed().as_secs_f64(),
         }))
     }
 }
@@ -3356,8 +3360,8 @@ impl Daemon {
                 delta.files_resolved,
                 delta.incremental_analysis,
                 false,
-                combined_seconds,
-                0.0,
+                (combined_seconds - delta.analyze_seconds).max(0.0),
+                delta.analyze_seconds,
                 None,
             )
         } else {
