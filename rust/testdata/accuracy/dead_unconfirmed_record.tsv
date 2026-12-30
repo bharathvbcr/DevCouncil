@@ -28,11 +28,9 @@
 # fixture added dead_tier_probes.rs::ProbeRecord.unused_field (negative-control
 # unread private field, landing at 0.4 with confident_tier_unproven while rust
 # remains off CONFIDENT_TIER_ELIGIBLE).
-# 2026-12-30: svelte entered at 2 rows (0 false positives) when module-level
-# const object literal field extraction emitted src/Stores.svelte::obj.$item
-# and src/Stores.svelte::obj.$zap (unread private fields landing at 0.4 with
-# confident_tier_unproven while svelte remains off CONFIDENT_TIER_ELIGIBLE).
 # language	rows	false_positive
+# 2026-12-30: svelte enters with 2 rows, both `truly_dead`: the keys of a module-level
+# const object are symbols now, and an unread one is `object_literal_member`.
 c	3	0
 cpp	2	0
 csharp	2	0

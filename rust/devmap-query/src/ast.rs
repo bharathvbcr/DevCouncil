@@ -182,7 +182,10 @@ pub fn ast_query(store: &Store, filter: &AstFilter) -> anyhow::Result<Value> {
         }
     }
 
-    Ok(json!({
+    let envelope = crate::honesty::HonestyEnvelope::from_store(store)
+        .with_store_analysis_status(store)
+        .with_store_pattern_recovered(store);
+    let mut answer = json!({
         "matches": rows,
         "shown": rows.len(),
         "total": total,
@@ -190,7 +193,11 @@ pub fn ast_query(store: &Store, filter: &AstFilter) -> anyhow::Result<Value> {
         "truncated": total > rows.len(),
         "corpus_symbols": corpus,
         "unmatched_filters": unmatched_filters,
-    }))
+    });
+    if let Some(map) = answer.as_object_mut() {
+        envelope.apply_to_json(map);
+    }
+    Ok(answer)
 }
 
 /// Kinds and languages this generation actually holds.
@@ -204,9 +211,16 @@ pub fn ast_facets(store: &Store) -> anyhow::Result<Value> {
         *kinds.entry(symbol.kind.clone()).or_default() += 1;
         *languages.entry(language_of(&symbol.path)).or_default() += 1;
     }
-    Ok(json!({
+    let envelope = crate::honesty::HonestyEnvelope::from_store(store)
+        .with_store_analysis_status(store)
+        .with_store_pattern_recovered(store);
+    let mut answer = json!({
         "kinds": kinds,
         "languages": languages,
         "corpus_symbols": symbols.len(),
-    }))
+    });
+    if let Some(map) = answer.as_object_mut() {
+        envelope.apply_to_json(map);
+    }
+    Ok(answer)
 }

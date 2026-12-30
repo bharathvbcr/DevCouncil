@@ -288,8 +288,10 @@ pub(crate) enum FtsVouch {
 pub(super) enum StoredSummary {
     /// The stamping handle wrote it, or knows no one has changed it.
     Keep,
-    /// The stamping handle only looked at the index: it cannot know.
-    Drop,
+    /// The stamping handle only looked at the index: refresh the row from
+    /// `generations.analysis_json` (or delete it if missing/malformed) before
+    /// stamping so readers stay fast without trusting stale or corrupt metadata.
+    Refresh,
 }
 
 /// Where a test can commit from another connection while a stamp is made.
@@ -424,7 +426,7 @@ impl Store {
         };
         #[cfg(test)]
         fire_stamp_interleave(StampStep::Checked);
-        self.vouch_for_fts(&conn, generation, seen, StoredSummary::Drop)
+        self.vouch_for_fts(&conn, generation, seen, StoredSummary::Refresh)
     }
 
     /// Record that a write went into an index nothing vouches for.
@@ -651,13 +653,16 @@ impl Store {
 
         // One transaction, so that no other connection commits between the question
         // and the row. `false`, with nothing written, if one already had.
-        let upsert = |cc: u32,
-                      pages: u32,
-                      ckpt_seq: u32,
-                      salt1: u32,
-                      salt2: u32,
-                      mx_frame: u32,
-                      wal_len: u64|
+        // Refresh `generation_analysis_meta` at most once across retry attempts so
+        // `analysis_json` is not re-parsed and single-frame WAL predictions hold.
+        let mut summary_applied = false;
+        let mut upsert = |cc: u32,
+                          pages: u32,
+                          ckpt_seq: u32,
+                          salt1: u32,
+                          salt2: u32,
+                          mx_frame: u32,
+                          wal_len: u64|
          -> rusqlite::Result<bool> {
             let tx = rusqlite::Transaction::new_unchecked(
                 conn,
@@ -666,13 +671,8 @@ impl Store {
             if !unmoved()? {
                 return Ok(false);
             }
-            if summary == StoredSummary::Drop
-                && Self::relation_is_table(&tx, "generation_analysis_meta")?
-            {
-                tx.execute(
-                    "DELETE FROM generation_analysis_meta WHERE generation_id = ?1",
-                    [generation_id],
-                )?;
+            if !summary_applied && summary == StoredSummary::Refresh {
+                Self::refresh_generation_analysis_meta_locked(&tx, generation_id)?;
             }
             tx.execute(
                 "INSERT INTO fts_integrity_watermark
@@ -705,6 +705,7 @@ impl Store {
                 ],
             )?;
             tx.commit()?;
+            summary_applied = true;
             #[cfg(test)]
             fire_stamp_interleave(StampStep::RowWritten);
             Ok(true)

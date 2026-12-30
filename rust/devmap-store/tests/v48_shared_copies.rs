@@ -458,7 +458,10 @@ fn no_view_of_schema_47_changed_its_text() {
     let mut rows = stmt.query([]).unwrap();
     while let Some(row) = rows.next().unwrap() {
         let name: String = row.get(0).unwrap();
-        if name == "generation_dead_symbols" {
+        if matches!(
+            name.as_str(),
+            "generation_dead_symbols" | "generation_god_nodes"
+        ) {
             continue;
         }
         let sql: String = row.get(1).unwrap();

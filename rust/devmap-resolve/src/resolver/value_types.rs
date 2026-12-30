@@ -42,7 +42,7 @@ impl Resolver {
     /// name to a type: a type the corpus declares twice cannot be dispatched
     /// on, so it types nothing.
     pub(super) fn unique_indexed_type(&self, family: LangFamily, name: &str) -> bool {
-        self.symbol_index.get(name).is_some_and(|candidates| {
+        self.symbol_index_get(name).is_some_and(|candidates| {
             candidates
                 .iter()
                 .filter(|(_, kind, candidate_family, _)| {
@@ -56,7 +56,7 @@ impl Resolver {
     }
 
     pub(super) fn has_any_indexed_type(&self, family: LangFamily, name: &str) -> bool {
-        self.symbol_index.get(name).is_some_and(|candidates| {
+        self.symbol_index_get(name).is_some_and(|candidates| {
             candidates.iter().any(|(_, kind, candidate_family, _)| {
                 family.admits(*candidate_family)
                     && matches!(
@@ -357,11 +357,10 @@ impl Resolver {
     /// The language family a file was indexed under, read from its own `File`
     /// symbol so it cannot disagree with the family its symbols carry.
     pub(super) fn family_of_file(&self, file: &str) -> Option<LangFamily> {
-        self.symbol_index
-            .get(file)?
+        self.symbol_index_get(file)?
             .iter()
             .find_map(|(path, kind, family, _)| {
-                (path == file && *kind == SymbolKind::File).then_some(*family)
+                (self.resolve_path(*path) == file && *kind == SymbolKind::File).then_some(*family)
             })
     }
 
@@ -387,17 +386,18 @@ impl Resolver {
         .then(|| {
             // `a <+> b`: the operator's own declaration says what it returns.
             let mut declared =
-                self.symbol_index
-                    .get(shape)?
+                self.symbol_index_get(shape)?
                     .iter()
                     .filter(|(_, kind, candidate, _)| {
                         *kind == SymbolKind::Method && family.admits(*candidate)
                     });
             let (file, _, _, identity) = declared.next()?;
-            declared
-                .next()
-                .is_none()
-                .then(|| (file.clone(), identity.to_string()))
+            declared.next().is_none().then(|| {
+                (
+                    self.resolve_path(*file).to_string(),
+                    self.resolve_str(*identity).to_string(),
+                )
+            })
         });
         if let Some(found) = operator {
             found
@@ -442,16 +442,26 @@ impl Resolver {
                             }
                         }
                         let base_type = self.receiver_type_for(file, scope, receiver, None)?;
-                        let key = (family, base_type, function.to_string());
-                        self.type_methods.get(&key)?.first().cloned()
+                        self.type_methods_get(family, &base_type, function)?
+                            .first()
+                            .map(|(f, s)| {
+                                (
+                                    self.resolve_path(*f).to_string(),
+                                    self.resolve_str(*s).to_string(),
+                                )
+                            })
                     }
                 }
             } else {
                 if let Some(base_type) = self.receiver_type_for(file, scope, receiver, None) {
-                    let key = (family, base_type, function.to_string());
-                    if let Some(hit) = self.type_methods.get(&key).and_then(|v| v.first()).cloned()
+                    if let Some((f, s)) = self
+                        .type_methods_get(family, &base_type, function)
+                        .and_then(|v| v.first())
                     {
-                        return Some(hit);
+                        return Some((
+                            self.resolve_path(*f).to_string(),
+                            self.resolve_str(*s).to_string(),
+                        ));
                     }
                 }
                 if family == LangFamily::JsTs && !shadowed {
@@ -476,14 +486,16 @@ impl Resolver {
                             .map(str::to_string)
                     })
                 {
-                    if let Some(hits) =
-                        self.type_methods
-                            .get(&(LangFamily::Kotlin, owner, shape.to_string()))
-                    {
-                        let same_file: Vec<_> =
-                            hits.iter().filter(|(path, _)| path == file).collect();
+                    if let Some(hits) = self.type_methods_get(LangFamily::Kotlin, &owner, shape) {
+                        let same_file: Vec<_> = hits
+                            .iter()
+                            .filter(|(path, _)| self.resolve_path(*path) == file)
+                            .collect();
                         if same_file.len() == 1 {
-                            return Some(same_file[0].clone());
+                            return Some((
+                                self.resolve_path(same_file[0].0).to_string(),
+                                self.resolve_str(same_file[0].1).to_string(),
+                            ));
                         }
                         if same_file.len() > 1 {
                             return None;
@@ -561,11 +573,7 @@ impl Resolver {
             {
                 return lookup_in(declaring_file, declared);
             }
-            if let Some((module_file, _)) = self
-                .import_bindings
-                .get(file)
-                .and_then(|bindings| bindings.get(receiver))
-            {
+            if let Some((module_file, _)) = self.import_bindings_get(file, receiver) {
                 if let Some(declared) = self.default_exports.get(module_file) {
                     return lookup_in(module_file, declared);
                 }
@@ -576,7 +584,7 @@ impl Resolver {
         if self.is_value_import(file, root) {
             return None;
         }
-        let (module_file, _) = self.import_bindings.get(file)?.get(root)?;
+        let (module_file, _) = self.import_bindings_get(file, root)?;
         lookup_in(module_file, member)
     }
 
@@ -841,12 +849,12 @@ impl Resolver {
         let nominal = Self::admissible_nominal_type_for(Some(LangFamily::CStyle), only)?;
         if let Some((target_file, target_symbol)) = self.lookup_in_package(&ext.file_path, &nominal)
         {
-            let is_nominal = self.symbol_index.get(&nominal).is_some_and(|candidates| {
+            let is_nominal = self.symbol_index_get(&nominal).is_some_and(|candidates| {
                 candidates
                     .iter()
                     .any(|(path, kind, candidate_family, identity)| {
-                        *path == target_file
-                            && **identity == *target_symbol
+                        self.resolve_path(*path) == target_file
+                            && self.resolve_str(*identity) == target_symbol
                             && LangFamily::CStyle.admits(*candidate_family)
                             && matches!(kind, SymbolKind::Class | SymbolKind::Struct)
                     })
@@ -866,24 +874,26 @@ impl Resolver {
                 });
             }
         }
-        let candidates = self.symbol_index.get(&nominal)?;
+        let candidates = self.symbol_index_get(&nominal)?;
         let mut hits = candidates.iter().filter(|(_, kind, candidate_family, _)| {
             LangFamily::CStyle.admits(*candidate_family)
                 && matches!(kind, SymbolKind::Class | SymbolKind::Struct)
         });
-        let (target_file, _, _, target_symbol) = hits.next()?;
+        let (target_file_id, _, _, target_symbol_id) = hits.next()?;
         if hits.next().is_some() {
             return None;
         }
-        Some(if target_file == &ext.file_path {
+        let target_file = self.resolve_path(*target_file_id);
+        let target_symbol = self.resolve_str(*target_symbol_id);
+        Some(if target_file == ext.file_path {
             Resolution::SameFile {
                 target_symbol: target_symbol.to_string(),
-                target_file: target_file.clone(),
+                target_file: target_file.to_string(),
             }
         } else {
             Resolution::ImportScoped {
                 target_symbol: target_symbol.to_string(),
-                target_file: target_file.clone(),
+                target_file: target_file.to_string(),
                 imported_from: format!("std::{}", call.callee_name),
             }
         })
@@ -939,7 +949,7 @@ impl Resolver {
     }
 
     pub(super) fn unique_js_ts_interface(&self, name: &str) -> bool {
-        let Some(candidates) = self.symbol_index.get(name) else {
+        let Some(candidates) = self.symbol_index_get(name) else {
             return false;
         };
         let mut count = 0usize;
@@ -1003,12 +1013,12 @@ impl Resolver {
         if self.lookup_in_package(callee_file, nominal).as_ref() != Some(&here) {
             return false;
         }
-        self.symbol_index.get(nominal).is_some_and(|candidates| {
+        self.symbol_index_get(nominal).is_some_and(|candidates| {
             candidates
                 .iter()
                 .any(|(path, kind, candidate_family, identity)| {
-                    *path == here.0
-                        && **identity == *here.1
+                    self.resolve_path(*path) == here.0
+                        && self.resolve_str(*identity) == here.1
                         && (matches!(kind, SymbolKind::Class | SymbolKind::Struct)
                             || (*kind == SymbolKind::Interface
                                 && LangFamily::JsTs.admits(*candidate_family)))
@@ -1025,13 +1035,14 @@ impl Resolver {
         type_name: &str,
         method: &str,
     ) -> Option<(String, String)> {
-        let hits = self
-            .type_methods
-            .get(&(family, type_name.to_string(), method.to_string()))?;
-        let [only] = hits.as_slice() else {
+        let hits = self.type_methods_get(family, type_name, method)?;
+        let [only] = hits else {
             return None;
         };
-        Some(only.clone())
+        Some((
+            self.resolve_path(only.0).to_string(),
+            self.resolve_str(only.1).to_string(),
+        ))
     }
 
     /// The type of a receiver this file reaches through an import: a named
@@ -1049,7 +1060,7 @@ impl Resolver {
         if self.is_value_import(file, root) {
             return None;
         }
-        let (module_file, _) = self.import_bindings.get(file)?.get(root)?;
+        let (module_file, _) = self.import_bindings_get(file, root)?;
         self.module_value_type(module_file, member)
     }
 
@@ -1104,9 +1115,9 @@ impl Resolver {
     /// Whether `file` declares a class, struct, enum, interface or trait
     /// named `name`; with no `file`, whether any file does.
     pub(super) fn declares_type_at(&self, file: Option<&str>, name: &str) -> bool {
-        self.symbol_index.get(name).is_some_and(|candidates| {
+        self.symbol_index_get(name).is_some_and(|candidates| {
             candidates.iter().any(|(path, kind, _, _)| {
-                file.is_none_or(|file| path == file)
+                file.is_none_or(|file| self.resolve_path(*path) == file)
                     && matches!(
                         kind,
                         SymbolKind::Class
@@ -1138,9 +1149,11 @@ impl Resolver {
         else {
             return false;
         };
-        self.type_methods
-            .get(&(family, declared.clone(), member.to_string()))
-            .is_some_and(|hits| hits.iter().any(|(path, _)| path == declaring_file))
+        self.type_methods_get(family, declared, member)
+            .is_some_and(|hits| {
+                hits.iter()
+                    .any(|(path, _)| self.resolve_path(*path) == declaring_file)
+            })
     }
 
     /// Record `key -> type_name`, poisoning the key if a second type claims it.
@@ -1148,6 +1161,7 @@ impl Resolver {
     /// Last-write-wins here is what made SC9 a *confidently wrong* answer rather
     /// than a missing one: the loser of the race still got resolved, at
     /// DETERMINISTIC confidence, to the wrong type.
+    #[cfg(test)]
     pub(super) fn bind_receiver(
         map: &mut deps::TrackedMap<String, String>,
         poisoned: &mut deps::TrackedSet<String>,

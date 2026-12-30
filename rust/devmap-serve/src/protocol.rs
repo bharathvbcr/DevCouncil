@@ -31,6 +31,15 @@ const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(1);
 /// the write finishes; bounded, it answers with a structured error the caller
 /// can report instead of hanging.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest `budget_ms` a `merge_queue_plan` request over IPC or MCP may ask for.
+///
+/// Below [`QUERY_TIMEOUT`] on purpose. A planner that may run longer than the
+/// daemon waits never delivers its own truncated report: the caller gets
+/// `query_timeout` instead. The gap also covers waiting for a pooled reader and
+/// the step the planner is in when its budget ends. The CLI has no such timeout
+/// and keeps `devmap_query::MAX_MERGE_QUEUE_BUDGET_MS`.
+pub const MAX_DAEMON_MERGE_QUEUE_BUDGET_MS: u64 = 25_000;
+const _: () = assert!((MAX_DAEMON_MERGE_QUEUE_BUDGET_MS as u128) < QUERY_TIMEOUT.as_millis());
 /// Upper bound on how long an IPC-routed incremental `build` may occupy its
 /// connection task before the CLI falls back locally.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -321,22 +330,6 @@ fn default_workspace_rows() -> u32 {
 
 fn default_budget() -> u32 {
     devmap_query::params::DEFAULT_TOKEN_BUDGET
-}
-
-fn default_context_pack_budget() -> u32 {
-    devmap_query::CONTEXT_PACK_DEFAULT_BUDGET
-}
-
-fn default_context_pack_hops() -> u32 {
-    devmap_query::CONTEXT_PACK_DEFAULT_HOPS
-}
-
-fn default_context_pack_max_nodes() -> usize {
-    devmap_query::CONTEXT_PACK_DEFAULT_MAX_NODES
-}
-
-fn default_context_pack_focal_count() -> usize {
-    devmap_query::CONTEXT_PACK_DEFAULT_FOCAL_COUNT
 }
 
 fn default_depth() -> usize {
@@ -650,27 +643,6 @@ pub enum IpcCommand {
         query: String,
         #[serde(default = "default_budget")]
         budget: u32,
-        #[serde(default)]
-        min_confidence: Option<f32>,
-        #[serde(default)]
-        min_rung: Option<String>,
-        #[serde(default)]
-        paths: Vec<String>,
-        #[serde(default)]
-        languages: Vec<String>,
-    },
-    /// Experimental graph-guided context packer gated behind
-    /// `DEVMAP_EXP_CONTEXT_PACK=1`.
-    ContextPack {
-        query: String,
-        #[serde(default = "default_context_pack_budget")]
-        budget: u32,
-        #[serde(default = "default_context_pack_hops")]
-        max_hops: u32,
-        #[serde(default = "default_context_pack_max_nodes")]
-        max_nodes: usize,
-        #[serde(default = "default_context_pack_focal_count")]
-        focal_count: usize,
         #[serde(default)]
         min_confidence: Option<f32>,
         #[serde(default)]
@@ -1196,8 +1168,12 @@ pub enum IpcCommand {
         limit: usize,
         #[serde(default = "default_merge_queue_max_targets")]
         max_targets: usize,
+        #[serde(default = "default_merge_queue_budget_ms")]
+        budget_ms: u64,
         #[serde(default = "default_true")]
         include_merge_tree: bool,
+        #[serde(default)]
+        block_on_1hop: bool,
         #[serde(default)]
         external_conflicts: Vec<devmap_query::ExternalConflictPair>,
     },
@@ -1305,6 +1281,10 @@ fn default_semantic_conflicts_limit() -> usize {
 
 fn default_merge_queue_max_targets() -> usize {
     devmap_query::DEFAULT_MERGE_QUEUE_MAX_TARGETS
+}
+
+fn default_merge_queue_budget_ms() -> u64 {
+    devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS
 }
 
 fn default_preview_confidence() -> f32 {
@@ -1416,7 +1396,6 @@ fn request_min_rung(command: &IpcCommand) -> Option<&str> {
     match command {
         IpcCommand::Ask { min_rung, .. }
         | IpcCommand::AskEvidence { min_rung, .. }
-        | IpcCommand::ContextPack { min_rung, .. }
         | IpcCommand::Deps { min_rung, .. }
         | IpcCommand::Impact { min_rung, .. }
         | IpcCommand::Trace { min_rung, .. }
@@ -1471,9 +1450,6 @@ fn scope_of(command: &IpcCommand) -> Result<Option<devmap_query::SymbolScope>, S
         }
         | IpcCommand::AskEvidence {
             paths, languages, ..
-        }
-        | IpcCommand::ContextPack {
-            paths, languages, ..
         } => scope_from(paths, languages, true),
         _ => Ok(None),
     }
@@ -1490,7 +1466,7 @@ fn scope_from(
     devmap_query::SymbolScope::new(paths, languages).map_err(|err| err.to_string())
 }
 
-/// A ranked question (`ask`, `ask_evidence`, `context_pack`) must say something.
+/// A ranked question (`ask`, `ask_evidence`) must say something.
 fn refuse_blank_question(query: &str) -> Result<(), String> {
     if query.trim().is_empty() {
         return Err(
@@ -1897,42 +1873,6 @@ filter for non-semantic search); pass a symbol name or prefix in `query`, or nar
             // nothing instead.
             refuse_blank_question(query)?;
             (query.as_str(), *budget, 1, *min_confidence)
-        }
-        IpcCommand::ContextPack {
-            query,
-            budget,
-            max_hops,
-            max_nodes,
-            focal_count,
-            min_confidence,
-            ..
-        } => {
-            refuse_blank_question(query)?;
-            if *max_hops > devmap_query::CONTEXT_PACK_MAX_HOPS {
-                return Err(format!(
-                    "max_hops exceeds ceiling of {}",
-                    devmap_query::CONTEXT_PACK_MAX_HOPS
-                ));
-            }
-            if *max_nodes > devmap_query::CONTEXT_PACK_MAX_NODES {
-                return Err(format!(
-                    "max_nodes exceeds ceiling of {}",
-                    devmap_query::CONTEXT_PACK_MAX_NODES
-                ));
-            }
-            if *focal_count == 0 || *focal_count > devmap_query::CONTEXT_PACK_MAX_FOCAL_COUNT {
-                return Err(format!(
-                    "focal_count must be between 1 and {}, got {}",
-                    devmap_query::CONTEXT_PACK_MAX_FOCAL_COUNT,
-                    focal_count
-                ));
-            }
-            (
-                query.as_str(),
-                *budget,
-                (*max_hops).max(1) as usize,
-                *min_confidence,
-            )
         }
         IpcCommand::Deps {
             target,
@@ -2597,13 +2537,17 @@ trace or pass a symbol name, file path, or `file::symbol`"
             base_ref,
             limit,
             max_targets,
+            budget_ms,
             include_merge_tree: _,
+            block_on_1hop: _,
             external_conflicts,
         } => {
             devmap_query::contract::validate_merge_queue_plan_inputs(
                 targets,
                 *max_targets,
                 *limit,
+                *budget_ms,
+                MAX_DAEMON_MERGE_QUEUE_BUDGET_MS,
             )?;
             for target in targets {
                 if target.len() > MAX_QUERY_BYTES {
@@ -3557,37 +3501,6 @@ pub(crate) fn dispatch_with_stacked(
                 scope.as_ref(),
             )?)?)
         }
-        IpcCommand::ContextPack {
-            query,
-            budget,
-            max_hops,
-            max_nodes,
-            focal_count,
-            min_confidence,
-            min_rung,
-            paths,
-            languages,
-        } => {
-            let scope = scope_from(&paths, &languages, true).map_err(anyhow::Error::msg)?;
-            let effective_confidence = match (min_confidence, parsed_min_rung(&min_rung)) {
-                (Some(conf), Some(_)) => conf.max(rung_floor(&min_rung)),
-                (Some(conf), None) => conf,
-                (None, Some(_)) => rung_floor(&min_rung),
-                (None, None) => devmap_query::CONTEXT_PACK_DEFAULT_MIN_CONFIDENCE,
-            };
-            let opts = devmap_query::ContextPackOptions {
-                token_budget: budget,
-                max_hops,
-                max_nodes,
-                focal_count,
-                min_confidence: effective_confidence,
-            };
-            Ok(serde_json::to_value(engine.context_pack_scoped(
-                &query,
-                &opts,
-                scope.as_ref(),
-            )?)?)
-        }
         IpcCommand::Deps {
             target,
             budget,
@@ -3923,13 +3836,33 @@ pub(crate) fn dispatch_with_stacked(
             min_confidence,
             min_rung,
             cursor,
-        } => Ok(serde_json::to_value(engine.affected_tests_with_cursor(
-            &targets,
-            budget,
-            min_confidence.max(rung_floor(&min_rung)),
-            depth,
-            cursor.as_ref(),
-        )?)?),
+        } => {
+            let effective_min_conf = min_confidence.max(rung_floor(&min_rung));
+            let mut report = engine.affected_tests_with_cursor(
+                &targets,
+                budget,
+                effective_min_conf,
+                depth,
+                cursor.as_ref(),
+            )?;
+            let repo_root = match stacked {
+                Some(stacked) => Some(stacked.worktree_root().to_path_buf()),
+                None => store
+                    .latest_generation_repo_root()
+                    .ok()
+                    .flatten()
+                    .map(std::path::PathBuf::from),
+            };
+            dc_regress_store::widen_affected_tests_report(
+                &engine,
+                repo_root.as_deref(),
+                budget,
+                depth,
+                effective_min_conf,
+                &mut report,
+            )?;
+            Ok(serde_json::to_value(report)?)
+        }
         IpcCommand::Suspects {
             symptom,
             since,
@@ -4467,7 +4400,9 @@ pub(crate) fn dispatch_with_stacked(
             base_ref,
             limit,
             max_targets,
+            budget_ms,
             include_merge_tree,
+            block_on_1hop,
             external_conflicts,
         } => {
             let root = conflict_query_root(store, stacked)?;
@@ -4475,7 +4410,9 @@ pub(crate) fn dispatch_with_stacked(
                 base_ref,
                 limit,
                 max_targets,
+                budget_ms,
                 include_merge_tree,
+                block_on_1hop,
                 external_conflicts,
                 ..Default::default()
             };
@@ -5034,17 +4971,26 @@ struct ReaderPoolState {
 /// The daemon keeps its dedicated read-write `primary` `Arc<Store>` for the
 /// file watcher (`enqueue_pending_paths_under_root`), `WatcherLive`, and
 /// background `drain_pending_batch`. Concurrent IPC queries check out separate
-/// read-only WAL handles from this pool (sharing `primary`'s in-memory
-/// source-freshness verdict cache and live-watcher flag via
-/// [`Store::share_freshness_state_from`]) so reads never stall behind
+/// read-only WAL handles from this pool (sharing `primary`'s per-generation
+/// decoded caches, source-freshness verdict cache, and live-watcher flag via
+/// [`Store::share_caches_from`]) so reads never stall behind
 /// `Store::save_generation_tuned` or behind each other.
 ///
 /// For in-memory stores (`store_path == None`), or if opening a read-only
 /// handle fails (e.g. file unlinked during shutdown), checkouts fall back
 /// cleanly to sharing `primary`.
+///
+/// A reader shares the primary's caches only when it opened the primary's file.
+/// One opened after the file was replaced keeps its own until the daemon notices
+/// the replacement and retires.
 pub struct DaemonReaderPool {
     primary: Arc<Store>,
     store_path: Option<std::path::PathBuf>,
+    /// The file `primary` has open. Unix only: elsewhere the identity also
+    /// carries the size and time, which the primary's own writes change, and
+    /// Windows does not let a file SQLite holds open be replaced.
+    #[cfg(unix)]
+    primary_file: Option<crate::repo_scope::StoreFileIdentity>,
     state: Arc<std::sync::Mutex<ReaderPoolState>>,
     notify: Arc<tokio::sync::Notify>,
 }
@@ -5060,6 +5006,10 @@ impl DaemonReaderPool {
         cap: usize,
     ) -> Self {
         Self {
+            #[cfg(unix)]
+            primary_file: store_path
+                .as_deref()
+                .and_then(crate::repo_scope::StoreFileIdentity::at),
             primary,
             store_path,
             state: Arc::new(std::sync::Mutex::new(ReaderPoolState {
@@ -5076,6 +5026,20 @@ impl DaemonReaderPool {
     pub fn from_store(primary: Arc<Store>) -> Self {
         let store_path = primary.db_path().map(std::path::Path::to_path_buf);
         Self::new(primary, store_path)
+    }
+
+    /// Whether `path`, just opened, still names the file `primary` has open.
+    fn is_primary_file(&self, path: &std::path::Path) -> bool {
+        #[cfg(unix)]
+        {
+            self.primary_file.is_some()
+                && crate::repo_scope::StoreFileIdentity::at(path) == self.primary_file
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            true
+        }
     }
 
     /// Single-handle fallback pool that always serves `primary` directly.
@@ -5133,7 +5097,9 @@ impl DaemonReaderPool {
                 };
                 match Store::open_read_only_with(path, crate::repo_scope::POOLED_READER_MEMORY) {
                     Ok(mut reader) => {
-                        reader.share_freshness_state_from(&self.primary);
+                        if self.is_primary_file(path) {
+                            reader.share_caches_from(&self.primary);
+                        }
                         Some(reservation.into_lease(Arc::new(reader)))
                     }
                     Err(error) => {
@@ -9024,7 +8990,6 @@ mod workspace_socket_tests {
             json!({"version": 1, "cmd": "ask", "query": "", "paths": ["src/"]}),
             json!({"version": 1, "cmd": "ask_evidence", "query": ""}),
             json!({"version": 1, "cmd": "ask_evidence", "query": "  "}),
-            json!({"version": 1, "cmd": "context_pack", "query": " \n"}),
             json!({"version": 1, "cmd": "search", "query": ""}),
             json!({"version": 1, "cmd": "search", "query": "   \t"}),
             json!({"version": 1, "cmd": "search", "query": "  ", "semantic": true, "paths": ["src/"]}),
@@ -9532,27 +9497,42 @@ mod workspace_socket_tests {
             base_ref: None,
             limit: 16,
             max_targets: 32,
+            budget_ms: devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS,
             include_merge_tree: true,
+            block_on_1hop: false,
             external_conflicts: Vec::new(),
         }))
         .is_err());
 
-        for (max_targets, limit) in [(0, 16), (33, 16), (1, 0), (1, 129)] {
+        for (max_targets, limit, budget_ms) in [
+            (0, 16, devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS),
+            (33, 16, devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS),
+            (1, 0, devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS),
+            (1, 129, devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS),
+            (1, 16, 0),
+            (1, 16, MAX_DAEMON_MERGE_QUEUE_BUDGET_MS + 1),
+            (1, 16, QUERY_TIMEOUT.as_millis() as u64),
+            (1, 16, devmap_query::MAX_MERGE_QUEUE_BUDGET_MS),
+            (1, 16, devmap_query::MAX_MERGE_QUEUE_BUDGET_MS + 1),
+        ] {
             assert!(
                 validate_request(&mk_req(IpcCommand::MergeQueuePlan {
                     targets: vec!["HEAD".into()],
                     base_ref: None,
                     limit,
                     max_targets,
+                    budget_ms,
                     include_merge_tree: true,
+                    block_on_1hop: false,
                     external_conflicts: Vec::new(),
                 }))
                 .is_err(),
-                "expected IPC merge_queue_plan to reject max_targets={max_targets}, limit={limit}"
+                "expected IPC merge_queue_plan to reject max_targets={max_targets}, limit={limit}, budget_ms={budget_ms}"
             );
         }
 
-        // include_merge_tree defaults to true when omitted and accepts explicit false.
+        // Omitted wire fields default to include_merge_tree=true, block_on_1hop=false,
+        // budget_ms=DEFAULT_MERGE_QUEUE_BUDGET_MS; explicit overrides round-trip cleanly.
         let default_cmd: IpcCommand = serde_json::from_value(serde_json::json!({
             "cmd": "merge_queue_plan",
             "targets": ["HEAD"]
@@ -9560,26 +9540,58 @@ mod workspace_socket_tests {
         .expect("deserialize default MergeQueuePlan");
         match default_cmd {
             IpcCommand::MergeQueuePlan {
-                include_merge_tree, ..
-            } => assert!(
                 include_merge_tree,
-                "include_merge_tree must default to true"
-            ),
+                block_on_1hop,
+                budget_ms,
+                ..
+            } => {
+                assert!(
+                    include_merge_tree,
+                    "include_merge_tree must default to true"
+                );
+                assert!(!block_on_1hop, "block_on_1hop must default to false");
+                assert_eq!(
+                    budget_ms,
+                    devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS,
+                    "budget_ms must default to DEFAULT_MERGE_QUEUE_BUDGET_MS"
+                );
+            }
             other => panic!("unexpected command: {other:?}"),
         }
         let disabled_cmd: IpcCommand = serde_json::from_value(serde_json::json!({
             "cmd": "merge_queue_plan",
             "targets": ["HEAD"],
-            "include_merge_tree": false
+            "include_merge_tree": false,
+            "block_on_1hop": true,
+            "budget_ms": MAX_DAEMON_MERGE_QUEUE_BUDGET_MS
         }))
-        .expect("deserialize disabled MergeQueuePlan");
-        match disabled_cmd {
+        .expect("deserialize customized MergeQueuePlan");
+        assert!(validate_request(&mk_req(disabled_cmd)).is_ok());
+        let custom_cmd: IpcCommand = serde_json::from_value(serde_json::json!({
+            "cmd": "merge_queue_plan",
+            "targets": ["HEAD"],
+            "include_merge_tree": false,
+            "block_on_1hop": true,
+            "budget_ms": MAX_DAEMON_MERGE_QUEUE_BUDGET_MS
+        }))
+        .expect("deserialize customized MergeQueuePlan");
+        match custom_cmd {
             IpcCommand::MergeQueuePlan {
-                include_merge_tree, ..
-            } => assert!(
-                !include_merge_tree,
-                "include_merge_tree=false must be respected"
-            ),
+                include_merge_tree,
+                block_on_1hop,
+                budget_ms,
+                ..
+            } => {
+                assert!(
+                    !include_merge_tree,
+                    "include_merge_tree=false must be respected"
+                );
+                assert!(block_on_1hop, "block_on_1hop=true must be respected");
+                assert_eq!(
+                    budget_ms, MAX_DAEMON_MERGE_QUEUE_BUDGET_MS,
+                    "custom budget_ms must be respected"
+                );
+            }
             other => panic!("unexpected command: {other:?}"),
         }
     }
@@ -9906,7 +9918,9 @@ mod workspace_socket_tests {
                 base_ref: None,
                 limit: 16,
                 max_targets: 32,
+                budget_ms: devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS,
                 include_merge_tree: true,
+                block_on_1hop: false,
                 external_conflicts: vec![devmap_query::ExternalConflictPair {
                     target_a: "".into(),
                     target_b: "pr-b".into(),

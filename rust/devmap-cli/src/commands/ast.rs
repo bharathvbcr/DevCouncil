@@ -1,5 +1,7 @@
 use crate::cli::Cli;
-use crate::output::{emit_json, open_for_read};
+use crate::output::{
+    emit_source_freshness, emit_store_answer, emit_walk_incomplete, open_for_read,
+};
 
 #[derive(clap::Args)]
 #[group(id = "Ast")]
@@ -39,7 +41,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if *facets {
         let facets = devmap_query::ast::ast_facets(&store)?;
         if cli.json {
-            emit_json(cli, &facets)?;
+            emit_store_answer(cli, &store, facets)?;
         } else {
             outln!("kinds:");
             for (name, count) in facets["kinds"].as_object().into_iter().flatten() {
@@ -49,6 +51,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             for (name, count) in facets["languages"].as_object().into_iter().flatten() {
                 outln!("  {name:<16} {count}");
             }
+            emit_ast_warnings(&facets, &store, cli.verbose);
         }
         return Ok(());
     }
@@ -61,11 +64,25 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     };
     let answer = devmap_query::ast::ast_query(&store, &filter)?;
     if cli.json {
-        emit_json(cli, &answer)?;
+        emit_store_answer(cli, &store, answer)?;
     } else {
         report_ast(&answer);
+        emit_ast_warnings(&answer, &store, cli.verbose);
     }
     Ok(())
+}
+
+fn emit_ast_warnings(payload: &serde_json::Value, store: &devmap_store::Store, verbose: bool) {
+    if let Some(reason) = payload["walk_incomplete"].as_str() {
+        emit_walk_incomplete(reason, verbose);
+    }
+    let freshness = payload
+        .get("source_freshness")
+        .and_then(|v| serde_json::from_value::<devmap_query::SourceFreshness>(v.clone()).ok())
+        .unwrap_or_else(|| {
+            devmap_query::SourceFreshness::from_store(store.query_source_freshness())
+        });
+    emit_source_freshness(&freshness);
 }
 
 /// One line per symbol, then the counts — never a page length alone.

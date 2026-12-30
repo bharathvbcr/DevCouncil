@@ -80,7 +80,14 @@ _PS_ENCODED_UNCONDITIONAL_RE = re.compile(r"(?i)(?:^|\s)-(?:enc|encodedcommand)(
 _PS_ENCODED_CONTEXT_RE = re.compile(
     r"(?i)(?:^|\s)-(?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?:\s|$)"
 )
-_PS_INVOKE_EXPR_RE = re.compile(r"(?i)(?:^|[\s;&|()])(?:invoke-expression|iex)(?:\s|$)")
+# The name also starts after a block's brace, an assignment or a backtick, and
+# may hold backticks: PowerShell drops one that escapes an ordinary character,
+# so ie`x runs iex. No `=` after it: `iex=1` is the name of another command.
+_PS_INVOKE_EXPR_RE = re.compile(
+    r"(?i)(?:^|[\s;&|(){}=`\"'])(?:"
+    + "|".join("`?".join(map(re.escape, name)) for name in ("invoke-expression", "iex"))
+    + r")(?:[\s;|&(){}`\"']|$)"
+)
 _CMD_DELAYED_EXPANSION_RE = re.compile(r"(?i)(?:\bsetlocal\s+enabledelayedexpansion\b|(?:\s|^)/v:on(?:\s|$))")
 
 _CLAUSE_SEPARATORS = {";", "&&", "||", "|", "&"}
@@ -604,33 +611,34 @@ def _detect_opaque_shell_construct(cmd: str, tool_name: str) -> Optional[str]:
     return None
 
 
-def _unwrap_single_shell_wrapper(cmd: str) -> tuple[str, bool, Optional[str]]:
+def _unwrap_single_shell_wrapper(cmd: str) -> tuple[str, Optional[str], Optional[str]]:
     """
     Unwraps at most one top-level shell wrapper (e.g. `cmd /C "..."`, `powershell -Command "..."`,
-    `bash -c "..."`). Returns `(inner_cmd, was_unwrapped, opaque_error)`.
+    `bash -c "..."`). Returns `(inner_cmd, wrapper_kind, opaque_error)` where `wrapper_kind` is
+    `"cmd"`, `"powershell"`, `"unix"`, or `None` if no wrapper was unwrapped.
     """
     stripped = cmd.strip()
 
     m_cmd = _CMD_WRAPPER_RE.match(stripped)
     if m_cmd and _program_basename(m_cmd.group("prog")) in {"cmd", "cmd.exe"}:
         if m_cmd.group("flag").lower() != "/c":
-            return stripped, False, "Interactive or persistent cmd.exe flags (/K) are opaque and blocked."
-        return _strip_wrapping_quotes(m_cmd.group("payload")), True, None
+            return stripped, None, "Interactive or persistent cmd.exe flags (/K) are opaque and blocked."
+        return _strip_wrapping_quotes(m_cmd.group("payload")), "cmd", None
 
     # Catch cmd/cmd.exe with other flags (e.g. cmd /V:ON /C ..., cmd /U /C ...)
     first_tok = stripped.split(None, 1)[0] if stripped else ""
     if _program_basename(first_tok) in {"cmd", "cmd.exe"}:
-        return stripped, False, "Opaque cmd.exe invocation with unsupported flags is blocked."
+        return stripped, None, "Opaque cmd.exe invocation with unsupported flags is blocked."
 
     m_ps = _PS_WRAPPER_RE.match(stripped)
     if m_ps and _program_basename(m_ps.group("prog")) in {"powershell", "powershell.exe", "pwsh", "pwsh.exe"}:
-        return _strip_wrapping_quotes(m_ps.group("payload")), True, None
+        return _strip_wrapping_quotes(m_ps.group("payload")), "powershell", None
 
     m_unix = _UNIX_SHELL_WRAPPER_RE.match(stripped)
     if m_unix and _program_basename(m_unix.group("prog")) in {"bash", "sh", "zsh"}:
-        return _strip_wrapping_quotes(m_unix.group("payload")), True, None
+        return _strip_wrapping_quotes(m_unix.group("payload")), "unix", None
 
-    return stripped, False, None
+    return stripped, None, None
 
 
 def _detect_nested_shell_wrapper(clauses: list[list[str]], was_unwrapped: bool) -> Optional[str]:
@@ -1123,7 +1131,8 @@ async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
             )
 
         # 4. Unwrap at most one top-level shell wrapper (e.g. `cmd /C "..."`)
-        inner_cmd, was_unwrapped, wrapper_err = _unwrap_single_shell_wrapper(cmd)
+        inner_cmd, wrapper_kind, wrapper_err = _unwrap_single_shell_wrapper(cmd)
+        was_unwrapped = wrapper_kind is not None
         if wrapper_err:
             logger.warning("Command Security Policy blocked opaque wrapper: %s", wrapper_err)
             return HookResult(
@@ -1137,7 +1146,8 @@ async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
                     allow=False,
                     reason="COMMAND SECURITY POLICY: Empty wrapped shell command rejected.",
                 )
-            inner_opaque = _detect_opaque_shell_construct(inner_cmd, tool_name)
+            effective_tool_name = "powershell" if wrapper_kind == "powershell" else tool_name
+            inner_opaque = _detect_opaque_shell_construct(inner_cmd, effective_tool_name)
             if inner_opaque:
                 return HookResult(
                     allow=False,

@@ -2243,6 +2243,18 @@
             "maxLength": 4096,
             "type": "string"
           },
+          "block_on_1hop": {
+            "default": false,
+            "description": "When true, treat 1-hop caller/callee adjacency links as hard batch-splitting conflicts in conflict_matrix instead of soft ordering advisories.",
+            "type": "boolean"
+          },
+          "budget_ms": {
+            "default": 15000,
+            "description": "Wall-clock planning budget in milliseconds (1 to 25000, default 15000). A larger value is refused, because this server stops a call after 30 seconds; `devmap merge-queue-plan --budget-ms` accepts up to 300000.",
+            "maximum": 25000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "external_conflicts": {
             "description": "Optional caller-supplied external (non-CSR) conflict pairs, such as results from git merge-tree.",
             "items": {

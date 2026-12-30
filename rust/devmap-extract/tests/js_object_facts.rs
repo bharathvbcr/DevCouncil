@@ -381,3 +381,63 @@ const mixed = { [k]: 4, fn: () => 5, ok: 'yes' };
         "only static non-function keys on module-level const objects should emit fields: {fields:?}"
     );
 }
+
+/// Keys take only the room the file's declarations leave under the symbol
+/// ceiling: a table of any size costs its own tail and never the file.
+#[test]
+fn a_huge_const_table_keeps_the_rest_of_its_file() {
+    use devmap_extract::model::{ParseOutcome, SymbolKind};
+    use devmap_extract::treesitter::MAX_FILE_SYMBOLS;
+
+    let mut table = String::from("const TABLE = {\n");
+    for index in 0..20_050 {
+        table.push_str(&format!("  k{index}: {index},\n"));
+    }
+    table.push_str("};\n");
+    let mut functions = String::new();
+    for index in 0..50 {
+        functions.push_str(&format!("function f{index}() {{ return g{index}(); }}\n"));
+    }
+    for source in [format!("{table}{functions}"), format!("{functions}{table}")] {
+        let ext = extract_file("src/table.ts", &source);
+        let count = |kind: SymbolKind| ext.symbols.iter().filter(|s| s.kind == kind).count();
+        assert_eq!(count(SymbolKind::Function), 50, "{:?}", ext.parse_outcome);
+        assert_eq!(ext.calls.len(), 50);
+        // The file's own node is not a declaration; 50 functions and TABLE are.
+        assert_eq!(count(SymbolKind::Field), MAX_FILE_SYMBOLS - 51);
+        let ParseOutcome::Partial { error_ranges, .. } = &ext.parse_outcome else {
+            panic!("the cut is not recorded: {:?}", ext.parse_outcome);
+        };
+        let cut = source.find("  k19949: ").unwrap() + 2;
+        let end = source.find("k20049: 20049").unwrap() + "k20049: 20049".len();
+        assert_eq!(
+            error_ranges
+                .iter()
+                .map(|range| (range.start_byte, range.end_byte))
+                .collect::<Vec<_>>(),
+            [(cut, end)],
+            "only the dropped keys are unread"
+        );
+        assert!(
+            ext.diagnostics
+                .iter()
+                .any(|line| line.contains("101 key(s)")),
+            "{:?}",
+            ext.diagnostics
+        );
+    }
+}
+
+#[test]
+fn a_repeated_key_is_one_symbol_in_every_language() {
+    for path in ["src/a.js", "src/a.jsx", "src/a.ts", "src/a.tsx"] {
+        let ext = extract_file(path, "const o = { a() {}, a: 1 };\n");
+        let named: Vec<_> = ext
+            .symbols
+            .iter()
+            .filter(|s| s.qualified_name == format!("{path}::o.a"))
+            .map(|s| s.kind)
+            .collect();
+        assert_eq!(named.len(), 1, "{path}: {named:?}");
+    }
+}

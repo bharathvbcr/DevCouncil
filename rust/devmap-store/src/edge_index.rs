@@ -354,15 +354,60 @@ impl Adjacency {
 /// symbols and kind labels are interned by text, so the same holds for them by
 /// construction. A rank tie is therefore a text tie, exactly as SQL saw it.
 fn edge_read_order(left: &EdgeSortKey, right: &EdgeSortKey) -> std::cmp::Ordering {
-    right
-        .confidence
-        .total_cmp(&left.confidence)
-        .then_with(|| left.source_file.cmp(&right.source_file))
-        .then_with(|| left.target_file.cmp(&right.target_file))
-        .then_with(|| left.source_symbol.cmp(&right.source_symbol))
-        .then_with(|| left.target_symbol.cmp(&right.target_symbol))
-        .then_with(|| left.kind.cmp(&right.kind))
-        .then_with(|| left.resolution.cmp(&right.resolution))
+    let key = |edge: &EdgeSortKey| EdgeReadKey {
+        confidence: edge.confidence,
+        files: [edge.source_file, edge.target_file],
+        symbols: [edge.source_symbol, edge.target_symbol],
+        kind: edge.kind,
+        resolution: edge.resolution,
+    };
+    key(left).read_order(&key(right))
+}
+
+/// What the store's read order looks at, most significant first: the higher
+/// confidence, then source file, target file, source symbol, target symbol, kind
+/// and resolution, each ascending.
+///
+/// The one owner of that order, over whatever stands for the text: ranks in a
+/// decoded generation, the text itself in a row read from SQLite.
+#[derive(Debug, Clone, Copy)]
+pub struct EdgeReadKey<T, K, R> {
+    pub confidence: f64,
+    /// Source, then target.
+    pub files: [T; 2],
+    /// Source, then target.
+    pub symbols: [T; 2],
+    pub kind: K,
+    pub resolution: R,
+}
+
+impl<T: Ord, K: Ord, R: Ord> EdgeReadKey<T, K, R> {
+    #[inline]
+    pub fn read_order(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .confidence
+            .total_cmp(&self.confidence)
+            .then_with(|| self.files.cmp(&other.files))
+            .then_with(|| self.symbols.cmp(&other.symbols))
+            .then_with(|| self.kind.cmp(&other.kind))
+            .then_with(|| self.resolution.cmp(&other.resolution))
+    }
+}
+
+impl StoredEdge {
+    /// How the store orders this edge against `other`.
+    pub fn read_order(&self, other: &Self) -> std::cmp::Ordering {
+        fn key(edge: &StoredEdge) -> EdgeReadKey<&str, &str, Option<&str>> {
+            EdgeReadKey {
+                confidence: f64::from(edge.confidence),
+                files: [&edge.source_file, &edge.target_file],
+                symbols: [&edge.source_symbol, &edge.target_symbol],
+                kind: &edge.edge_kind,
+                resolution: edge.resolution.as_deref(),
+            }
+        }
+        key(self).read_order(&key(other))
+    }
 }
 
 /// One row's keys under [`edge_read_order`], gathered so the sort moves 40
@@ -785,6 +830,7 @@ impl GenerationEdgesBuilder {
             text: self.text,
             analysis,
             generation: None,
+            is_subgraph: false,
             empty: Vec::new(),
         }
     }
@@ -876,6 +922,9 @@ pub struct GenerationEdges {
     /// ledger read needs the id to make both describe one generation, and
     /// without it must say the paired read could not run.
     generation: Option<u32>,
+    /// Whether these are only the edges around one question's targets, so that
+    /// a symbol missing here can still be in the generation.
+    is_subgraph: bool,
     by_source_symbol: Adjacency,
     by_target_symbol: Adjacency,
     by_source_file: Adjacency,
@@ -931,6 +980,27 @@ impl GenerationEdges {
     ) -> anyhow::Result<Self> {
         Ok(Self::builder_over(&edges)?
             .finish_with_stored_evidence(analysis, EdgeOrder::AsPushed)?)
+    }
+
+    /// Build a compact [`GenerationEdges`] in canonical `ReadOrder` for a
+    /// SQLite-fetched neighborhood subgraph of `generation`, reading each
+    /// edge's stored resolution evidence and stamping `generation`.
+    pub fn from_stored_subgraph(
+        generation: u32,
+        edges: &[StoredEdge],
+        analysis: Option<AnalysisDisclosure>,
+    ) -> anyhow::Result<Self> {
+        let mut index = Self::builder_over(edges)?
+            .finish_with_stored_evidence(analysis, EdgeOrder::ReadOrder)?
+            .with_generation(generation);
+        index.is_subgraph = true;
+        Ok(index)
+    }
+
+    /// Whether this holds a neighborhood ([`Self::from_stored_subgraph`]) and
+    /// not every edge of its generation.
+    pub fn is_subgraph(&self) -> bool {
+        self.is_subgraph
     }
 
     fn builder_over(edges: &[StoredEdge]) -> Result<GenerationEdgesBuilder, UnknownEdgeKind> {
@@ -1504,6 +1574,7 @@ impl GenerationEdges {
             confidence_mismatches: computed_mismatches,
             analysis,
             generation: Some(generation_id),
+            is_subgraph: false,
             by_source_symbol,
             by_target_symbol,
             by_source_file,
@@ -1850,6 +1921,7 @@ impl GenerationEdges {
             confidence_mismatches,
             analysis: None,
             generation: Some(new_gen),
+            is_subgraph: false,
             by_source_symbol,
             by_target_symbol,
             by_source_file,

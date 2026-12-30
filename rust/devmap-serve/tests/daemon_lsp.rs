@@ -207,6 +207,74 @@ fn daemon_default_stays_syntax_only_while_opt_in_lsp_enriches_and_reuses() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// `devmap build` through the daemon asks no language server. A warm entry left by
+/// a drain that did must not lend it that drain's edges: the unedited file would
+/// keep one and the edited file would not.
+#[test]
+fn a_build_does_not_mix_in_the_edges_a_drain_asked_a_language_server_for() {
+    let dir = tmp_dir("build-after-drain");
+    let root = dir.join("repo");
+    let bin = dir.join("bin");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    let files = ["engine.py", "caller_a.py", "caller_b.py"];
+    for (file, text) in files.iter().zip([
+        "class Engine:\n    def run(self):\n        return 1\n",
+        "def invoke_a(e):\n    return e.run()\n",
+        "def invoke_b(e):\n    return e.run()\n",
+    ]) {
+        fs::write(root.join(file), text).unwrap();
+    }
+    write_fake_pyright(&bin, &root.join("engine.py"), &dir.join("queries.log"), 0);
+    let lsp_config = LspEnrichmentConfig {
+        path_override: Some(bin.into_os_string()),
+        ..LspEnrichmentConfig::default()
+    };
+    let edges = |db: &Path| -> Vec<String> {
+        let mut rows = Store::open(db).unwrap().latest_edges_for_test().unwrap();
+        rows.sort();
+        rows
+    };
+    let asked = |db: &Path| {
+        Store::open(db)
+            .unwrap()
+            .latest_edges(0.0)
+            .unwrap()
+            .iter()
+            .filter(|e| e.resolution.as_deref() == Some("LanguageServer"))
+            .count()
+    };
+
+    let warm_db = dir.join("warm.sqlite");
+    let daemon = Daemon::new(Store::open(&warm_db).unwrap(), root.clone())
+        .with_lsp_config(Some(lsp_config.clone()));
+    Store::open(&warm_db)
+        .unwrap()
+        .enqueue_pending_paths(&files.map(|file| root.join(file).to_string_lossy().into_owned()))
+        .unwrap();
+    assert_eq!(daemon.drain_pending_batch().unwrap(), 3);
+    assert_eq!(asked(&warm_db), 2, "premise: the drain asked");
+
+    fs::write(
+        root.join("caller_b.py"),
+        "def invoke_b(e):\n    # edited\n    return e.run()\n",
+    )
+    .unwrap();
+    let built = daemon
+        .run_incremental_build(devmap_serve::DaemonBuildRequest { full: false })
+        .unwrap();
+    assert_eq!(built["warm_cache_hit"], serde_json::json!(true), "{built}");
+
+    let cold_db = dir.join("cold.sqlite");
+    Daemon::new(Store::open(&cold_db).unwrap(), root.clone())
+        .with_lsp_config(Some(lsp_config))
+        .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+        .unwrap();
+    assert_eq!(asked(&warm_db), asked(&cold_db));
+    assert_eq!(edges(&warm_db), edges(&cold_db));
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn daemon_lsp_respects_timeout_and_memory_caps_without_failing_drain() {
     let dir = tmp_dir("caps");
