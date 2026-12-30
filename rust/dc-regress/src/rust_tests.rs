@@ -1222,6 +1222,9 @@ impl RustTree for CommitTree<'_> {
 
 /// Compute widened Rust tests for `changed` files at the indexed commit `rev`.
 ///
+/// `gone` names the changed files the change itself took away. Their crates are
+/// tested, and that `rev` does not hold them is no gap.
+///
 /// Never aborts on read/parse failures: keeps whatever tests were discovered
 /// and records diagnostics in [`WidenOutcome::gaps`].
 pub fn widen_at_commit(
@@ -1230,10 +1233,14 @@ pub fn widen_at_commit(
     blobs: &BlobReader,
     rev: &str,
     changed: &[String],
+    gone: &BTreeSet<String>,
     depth: u32,
 ) -> WidenOutcome {
     let mut outcome = widen(&CommitTree::new(program, repo, blobs, rev), changed, depth);
-    let absent: BTreeSet<String> = std::mem::take(&mut outcome.absent).into_iter().collect();
+    let absent: BTreeSet<String> = std::mem::take(&mut outcome.absent)
+        .into_iter()
+        .filter(|path| !gone.contains(path))
+        .collect();
     if !absent.is_empty() {
         outcome.gaps.push(sampled(
             &format!("inline tests unknown for files not in {rev}"),

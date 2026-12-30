@@ -477,4 +477,120 @@ fn blast_selects_across_crates_without_a_workspace() {
     assert_eq!(found, ["cli/tests/e2e.rs"]);
 }
 
+/// The files `blast` selects for the last commit of `root`, and its report.
+fn blast_last_commit(
+    root: &Path,
+    files: &[String],
+) -> (
+    Vec<(String, Option<AffectedTestReason>)>,
+    dc_regress::BlastReport,
+) {
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let store = build_store(root, &files);
+    let graph = StoreGraph::new(&store, root).expect("StoreGraph");
+    let base = git(root, &["rev-parse", "HEAD~1"]);
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let report = dc_regress::blast(root, &graph, &base, &head, 3);
+    let tests = report
+        .tests
+        .iter()
+        .map(|test| (test.path.clone(), test.reason))
+        .collect();
+    (tests, report)
+}
+
+const INLINE: &str = "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn unit() {}\n}\n";
+
+/// A change that lands in no symbol still changed its crate: the file's inline
+/// tests and the integration tests of the binary are selected for it.
+#[test]
+fn a_change_outside_every_symbol_still_selects_the_rust_tests() {
+    let (_top, root, files) = core_and_cli("blast-no-seed", "");
+    let main = |import: &str| format!("use std::{import} as _;\n\nfn main() {{}}\n{INLINE}");
+    write(&root, "cli/src/main.rs", &main("fmt::Write"));
+    git(&root, &["commit", "-q", "-am", "before"]);
+    write(&root, "cli/src/main.rs", &main("io::Write"));
+    git(&root, &["commit", "-q", "-am", "swap the import"]);
+
+    let (tests, report) = blast_last_commit(&root, &files);
+    assert!(report.seeds.is_empty(), "{:?}", report.seeds);
+    assert_eq!(
+        tests,
+        [
+            (
+                "cli/src/main.rs".to_string(),
+                Some(AffectedTestReason::InlineTests)
+            ),
+            (
+                "cli/tests/e2e.rs".to_string(),
+                Some(AffectedTestReason::CargoBinaryIntegration)
+            ),
+        ],
+        "{report:#?}"
+    );
+}
+
+/// The symbol changed in one file does not speak for another file, of which only
+/// a `use` line changed.
+#[test]
+fn a_file_changed_outside_every_symbol_is_selected_for_beside_a_seeded_one() {
+    let (_top, root, mut files) = core_and_cli("blast-mixed", "");
+    let lib = |answer: u32| format!("pub fn lone() -> u32 {{ {answer} }}\n");
+    let main = |import: &str| format!("use std::{import} as _;\n\nfn main() {{}}\n{INLINE}");
+    write(&root, "lone/Cargo.toml", "[package]\nname = \"lone\"\n");
+    write(&root, "lone/src/lib.rs", &lib(1));
+    write(&root, "cli/src/main.rs", &main("fmt::Write"));
+    files.extend(["lone/Cargo.toml", "lone/src/lib.rs"].map(str::to_string));
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "before"]);
+    write(&root, "lone/src/lib.rs", &lib(2));
+    write(&root, "cli/src/main.rs", &main("io::Write"));
+    git(&root, &["commit", "-q", "-am", "both"]);
+
+    let (tests, report) = blast_last_commit(&root, &files);
+    let seeds: Vec<&str> = report
+        .seeds
+        .iter()
+        .map(|seed| seed.qualified_name.as_str())
+        .collect();
+    assert_eq!(seeds, ["lone/src/lib.rs::lone"]);
+    let paths: Vec<&str> = tests.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["cli/src/main.rs", "cli/tests/e2e.rs"],
+        "complete: {}, {report:#?}",
+        report.complete
+    );
+}
+
+/// A file that a commit removes or moves away has no inline tests to miss, and
+/// the crate it left still has to be tested.
+#[test]
+fn a_removed_or_moved_file_selects_for_the_crate_it_left() {
+    for moved in [false, true] {
+        let tag = format!("blast-left-{moved}");
+        let (_top, root, mut files) = core_and_cli(&tag, "");
+        let old = "#[allow(dead_code)]\npub fn old() -> u32 { 7 }\n// one\n// two\n// three\n";
+        write(&root, "core/src/old.rs", old);
+        write(&root, "lone/Cargo.toml", "[package]\nname = \"lone\"\n");
+        write(&root, "lone/src/lib.rs", "");
+        files.extend(["lone/Cargo.toml", "lone/src/lib.rs"].map(str::to_string));
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "before"]);
+        std::fs::remove_file(root.join("core/src/old.rs")).unwrap();
+        if moved {
+            write(&root, "lone/src/old.rs", old);
+            files.push("lone/src/old.rs".to_string());
+        }
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-m", "take it away"]);
+
+        let (tests, report) = blast_last_commit(&root, &files);
+        let paths: Vec<&str> = tests.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["cli/tests/e2e.rs"], "moved: {moved}, {report:#?}");
+        let said = format!("{:?}", report.unavailable);
+        assert!(!said.contains("inline tests unknown"), "{said}");
+    }
+}
+
 include!("../../testsupport/scratch.rs");

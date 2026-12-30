@@ -1306,6 +1306,7 @@ fn widen_at_commit_reads_indexed_commit_not_working_tree_and_records_gaps() {
         &blobs,
         &head,
         &["src/main.rs".to_string()],
+        &Default::default(),
         3,
     );
     assert!(
@@ -1333,6 +1334,7 @@ fn widen_at_commit_reads_indexed_commit_not_working_tree_and_records_gaps() {
         &blobs,
         "0000000000000000000000000000000000000000",
         &["src/main.rs".to_string()],
+        &Default::default(),
         3,
     );
     assert!(!bad.gaps.is_empty(), "expected gap for missing revision");
@@ -1383,6 +1385,7 @@ fn a_linked_manifest_is_read_through_the_link_at_the_commit() {
         &dc_regress::BlobReader::new(program, &repo),
         &head,
         &["core/src/lib.rs".to_string()],
+        &Default::default(),
         3,
     );
     assert!(outcome.gaps.is_empty(), "{:?}", outcome.gaps);

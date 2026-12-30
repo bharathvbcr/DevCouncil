@@ -39,6 +39,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use dc_regress::change::{ChangeStatus, FileChange};
 use dc_regress::history::HistoryRefusal;
 use dc_regress::rust_tests::{self, RustTree, DEEP_WALK};
 use dc_regress::{
@@ -1170,7 +1171,34 @@ impl CodeGraph for StoreGraph<'_> {
         seeds: &[String],
         depth: u32,
     ) -> (Vec<AffectedTestFile>, WalkCompleteness) {
-        if seeds.is_empty() {
+        self.affected_tests_of_change(seeds, &[], depth)
+    }
+
+    fn affected_tests_of_change(
+        &self,
+        seeds: &[String],
+        changed: &[FileChange],
+        depth: u32,
+    ) -> (Vec<AffectedTestFile>, WalkCompleteness) {
+        // Files the change took away: deleted ones, and the old name of a moved
+        // one, whose crate lost it.
+        let gone: BTreeSet<String> = changed
+            .iter()
+            .filter_map(|file| match file.status {
+                ChangeStatus::Deleted => Some(&file.path),
+                _ => file.renamed_from.as_ref(),
+            })
+            .filter(|path| path.ends_with(".rs"))
+            .cloned()
+            .collect();
+        let changed_rust: BTreeSet<&String> = changed
+            .iter()
+            .filter(|file| !matches!(file.status, ChangeStatus::Unreadable { .. }))
+            .map(|file| &file.path)
+            .filter(|path| path.ends_with(".rs"))
+            .chain(&gone)
+            .collect();
+        if seeds.is_empty() && changed_rust.is_empty() {
             return (Vec::new(), WalkCompleteness::Complete);
         }
         // `affected_tests` refuses more than `MAX_NEIGHBOR_TARGETS` targets
@@ -1323,6 +1351,11 @@ impl CodeGraph for StoreGraph<'_> {
                     .push(seed.clone());
             }
         }
+        // A changed file with no seed has nothing to walk from, and still has
+        // inline tests and a crate.
+        for path in changed_rust {
+            rust_seeds_by_file.entry(path.clone()).or_default();
+        }
         if !rust_seeds_by_file.is_empty() {
             let only_one_rust_file = rust_seeds_by_file.len() == 1
                 && seeds
@@ -1352,6 +1385,7 @@ impl CodeGraph for StoreGraph<'_> {
                         &self.blobs,
                         head_sha,
                         &rust_files,
+                        &gone,
                         depth,
                     );
                     for gap in outcome.gaps {
