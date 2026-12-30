@@ -7,7 +7,7 @@ use std::path::Path;
 
 use devmap_extract::cache::EXTRACTION_SCHEMA_VERSION;
 use devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION;
-use devmap_query::contract::HOST_CONTRACT_VERSION;
+use devmap_query::contract::{HOST_CONTRACT_VERSION, MERGE_TRAIN_CONTRACT_VERSION};
 use devmap_query::stacked::STACK_FORMAT_VERSION;
 use devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
 use devmap_store::csr::DC_GRAPH_VERSION;
@@ -73,6 +73,64 @@ fn manifest_pins_every_devmap_schema_and_format_constant() {
         Some(u64::from(HOST_CONTRACT_VERSION)),
         "devmap_formats.host_contract_version disagrees with HOST_CONTRACT_VERSION"
     );
+    assert_eq!(
+        m["devmap_formats"]["merge_train_contract_version"].as_u64(),
+        Some(u64::from(MERGE_TRAIN_CONTRACT_VERSION)),
+        "devmap_formats.merge_train_contract_version disagrees with MERGE_TRAIN_CONTRACT_VERSION"
+    );
+}
+
+#[test]
+fn merge_train_rpc_v1_schema_pins_contract_version_and_methods() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocols/devmap/merge-train-rpc.v1.json"
+    );
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let doc: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {path}: {e}"));
+    assert_eq!(
+        doc["contract"].as_str(),
+        Some("devmap-merge-train-rpc/v1"),
+        "merge-train-rpc.v1.json must declare contract id"
+    );
+    assert_eq!(
+        doc["merge_train_contract_version"].as_u64(),
+        Some(u64::from(MERGE_TRAIN_CONTRACT_VERSION)),
+        "merge-train-rpc.v1.json must pin MERGE_TRAIN_CONTRACT_VERSION"
+    );
+    assert_eq!(
+        doc["protocol_version"].as_u64(),
+        Some(1),
+        "merge-train-rpc.v1.json must pin IPC protocol_version 1"
+    );
+    for cmd in ["merge_train_subscribe", "merge_train_action"] {
+        assert!(
+            doc["commands"][cmd].is_object(),
+            "merge-train-rpc.v1.json missing commands.{cmd}"
+        );
+    }
+    for method in [
+        "merge_train/snapshot",
+        "merge_train/event",
+        "merge_train/heartbeat",
+        "merge_train/error",
+    ] {
+        assert!(
+            doc["notifications"][method].is_object(),
+            "merge-train-rpc.v1.json missing notifications.{method}"
+        );
+    }
+    for code in [
+        "resync_required",
+        "repo_scope_mismatch",
+        "subscriber_limit_reached",
+        "action_rejected",
+    ] {
+        assert!(
+            doc["error_codes"][code].is_string(),
+            "merge-train-rpc.v1.json missing error_codes.{code}"
+        );
+    }
 }
 
 #[test]

@@ -10,6 +10,7 @@
     "resolution_reuse_epoch": "52",
     "stack_lease_format": 3,
     "host_contract_version": 4,
+    "merge_train_contract_version": 1,
     "csr_graph_version": 2
   },
   "dc_store": {
@@ -75,6 +76,11 @@
       "file": "devmap-query/src/contract.rs",
       "constant": "HOST_CONTRACT_VERSION",
       "label": "host contract"
+    },
+    "devmap_formats.merge_train_contract_version": {
+      "file": "devmap-query/src/contract.rs",
+      "constant": "MERGE_TRAIN_CONTRACT_VERSION",
+      "label": "merge train contract"
     },
     "devmap_formats.csr_graph_version": {
       "file": "devmap-store/src/csr/graph.rs",

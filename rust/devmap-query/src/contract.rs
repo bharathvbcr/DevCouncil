@@ -30,6 +30,388 @@ pub use crate::model::{Response as BudgetedEnvelope, SourceFreshness};
 /// and `DevMapCompletenessEnvelope` v2.
 pub const HOST_CONTRACT_VERSION: u32 = 4;
 
+/// Live merge-train Unix-socket JSON-RPC wire contract version.
+///
+/// Pinned in `protocols/schema-versions/v1.json` as
+/// `devmap_formats.merge_train_contract_version` and documented in
+/// `protocols/devmap/merge-train-rpc.v1.json`.
+pub const MERGE_TRAIN_CONTRACT_VERSION: u32 = 1;
+
+/// JSON-RPC 2.0 protocol version literal carried on merge-train stream frames.
+pub const MERGE_TRAIN_JSONRPC_VERSION: &str = "2.0";
+
+/// JSON-RPC notification method for the initial full merge-train snapshot.
+pub const MERGE_TRAIN_METHOD_SNAPSHOT: &str = "merge_train/snapshot";
+/// JSON-RPC notification method for incremental merge-train delta events.
+pub const MERGE_TRAIN_METHOD_EVENT: &str = "merge_train/event";
+/// JSON-RPC notification method for stream keepalive / liveness probes.
+pub const MERGE_TRAIN_METHOD_HEARTBEAT: &str = "merge_train/heartbeat";
+/// JSON-RPC notification method for terminal stream errors (e.g. slow-consumer resync).
+pub const MERGE_TRAIN_METHOD_ERROR: &str = "merge_train/error";
+
+/// Error code emitted when a subscriber's bounded queue overflows and it must
+/// reconnect and re-subscribe for a fresh snapshot.
+pub const MERGE_TRAIN_ERROR_RESYNC_REQUIRED: &str = "resync_required";
+
+/// Lifecycle state of an individual item in the merge train queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeTrainItemStatus {
+    Queued,
+    Planning,
+    SpeculativeMerge,
+    Testing,
+    Bisecting,
+    Landing,
+    Landed,
+    Failed,
+    Dequeued,
+}
+
+/// Lifecycle stage of a merge-train batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeTrainBatchStage {
+    Planning,
+    SpeculativeMerge,
+    Testing,
+    Bisecting,
+    Landing,
+    Landed,
+    Failed,
+    Evicted,
+}
+
+/// Status of an active or completed batch bisection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeTrainBisectionStatus {
+    Running,
+    Isolated,
+    Inconclusive,
+    Cancelled,
+}
+
+/// Supported operator actions invoked over `merge_train_action`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeTrainActionKind {
+    Enqueue,
+    Dequeue,
+    Land,
+    Retry,
+}
+
+/// One PR/branch/target tracked in the live merge-train queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeTrainQueueItem {
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    pub status: MergeTrainItemStatus,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_score: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    pub enqueued_at_unix_ms: u64,
+    pub updated_at_unix_ms: u64,
+}
+
+/// One speculative or landing batch in the merge train.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeTrainBatch {
+    pub batch_id: String,
+    pub stage: MergeTrainBatchStage,
+    pub targets: Vec<String>,
+    #[serde(default = "default_merge_train_attempt")]
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    pub started_at_unix_ms: u64,
+    pub updated_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+fn default_merge_train_attempt() -> u32 {
+    1
+}
+
+/// One detected semantic or merge-tree collision between two merge-train targets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeTrainCollision {
+    pub collision_id: String,
+    pub target_a: String,
+    pub target_b: String,
+    pub source: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    pub blocking: bool,
+    pub detected_at_unix_ms: u64,
+}
+
+/// State of a bisection isolating a failing target inside a batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeTrainBisection {
+    pub bisection_id: String,
+    pub batch_id: String,
+    pub status: MergeTrainBisectionStatus,
+    pub suspect_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub culprit_target: Option<String>,
+    pub step: u32,
+    pub updated_at_unix_ms: u64,
+}
+
+/// Full point-in-time merge-train state emitted as the initial frame of
+/// `merge_train_subscribe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeTrainSnapshot {
+    pub contract_version: u32,
+    pub sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+    pub repo_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    pub updated_at_unix_ms: u64,
+    #[serde(default)]
+    pub queue: Vec<MergeTrainQueueItem>,
+    #[serde(default)]
+    pub batches: Vec<MergeTrainBatch>,
+    #[serde(default)]
+    pub collisions: Vec<MergeTrainCollision>,
+    #[serde(default)]
+    pub bisections: Vec<MergeTrainBisection>,
+}
+
+/// Incremental state delta emitted on `merge_train/event`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MergeTrainEventKind {
+    QueueUpdated {
+        item: MergeTrainQueueItem,
+        #[serde(default)]
+        removed: bool,
+    },
+    BatchUpdated {
+        batch: MergeTrainBatch,
+    },
+    CollisionDetected {
+        collision: MergeTrainCollision,
+    },
+    CollisionResolved {
+        collision_id: String,
+    },
+    BisectionUpdated {
+        bisection: MergeTrainBisection,
+    },
+    ActionApplied {
+        action: MergeTrainActionKind,
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        batch_id: Option<String>,
+    },
+}
+
+/// Versioned, sequenced incremental delta event pushed to subscribers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeTrainEvent {
+    pub contract_version: u32,
+    pub sequence: u64,
+    pub timestamp_unix_ms: u64,
+    #[serde(flatten)]
+    pub event: MergeTrainEventKind,
+}
+
+/// Heartbeat payload sent on `merge_train/heartbeat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeTrainHeartbeat {
+    pub contract_version: u32,
+    pub sequence: u64,
+    pub timestamp_unix_ms: u64,
+}
+
+/// Structured terminal stream error emitted when a slow subscriber overflows
+/// its bounded queue and must reconnect for a fresh snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeTrainResyncError {
+    pub contract_version: u32,
+    pub code: String,
+    pub message: String,
+    pub missed_events: u64,
+    pub latest_sequence: u64,
+}
+
+/// Newline-delimited JSON-RPC 2.0 notification pushed over `merge_train_subscribe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeTrainRpcNotification {
+    pub jsonrpc: String,
+    pub method: String,
+    pub params: Value,
+}
+
+impl MergeTrainRpcNotification {
+    pub fn snapshot(snapshot: &MergeTrainSnapshot) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            jsonrpc: MERGE_TRAIN_JSONRPC_VERSION.to_owned(),
+            method: MERGE_TRAIN_METHOD_SNAPSHOT.to_owned(),
+            params: serde_json::to_value(snapshot)?,
+        })
+    }
+
+    pub fn event(event: &MergeTrainEvent) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            jsonrpc: MERGE_TRAIN_JSONRPC_VERSION.to_owned(),
+            method: MERGE_TRAIN_METHOD_EVENT.to_owned(),
+            params: serde_json::to_value(event)?,
+        })
+    }
+
+    pub fn heartbeat(sequence: u64, timestamp_unix_ms: u64) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            jsonrpc: MERGE_TRAIN_JSONRPC_VERSION.to_owned(),
+            method: MERGE_TRAIN_METHOD_HEARTBEAT.to_owned(),
+            params: serde_json::to_value(MergeTrainHeartbeat {
+                contract_version: MERGE_TRAIN_CONTRACT_VERSION,
+                sequence,
+                timestamp_unix_ms,
+            })?,
+        })
+    }
+
+    pub fn resync_error(
+        missed_events: u64,
+        latest_sequence: u64,
+        message: impl Into<String>,
+    ) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            jsonrpc: MERGE_TRAIN_JSONRPC_VERSION.to_owned(),
+            method: MERGE_TRAIN_METHOD_ERROR.to_owned(),
+            params: serde_json::to_value(MergeTrainResyncError {
+                contract_version: MERGE_TRAIN_CONTRACT_VERSION,
+                code: MERGE_TRAIN_ERROR_RESYNC_REQUIRED.to_owned(),
+                message: message.into(),
+                missed_events,
+                latest_sequence,
+            })?,
+        })
+    }
+}
+
+/// Request payload for `merge_train_action`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeTrainActionRequest {
+    pub waylode_repo_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<String>,
+    pub action: MergeTrainActionKind,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Response payload returned by `merge_train_action`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeTrainActionResponse {
+    pub contract_version: u32,
+    pub accepted: bool,
+    pub action: MergeTrainActionKind,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    pub sequence: u64,
+    pub repo_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// JSON Schema for [`MergeTrainSnapshot`].
+pub fn merge_train_snapshot_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "contract_version": { "type": "integer", "minimum": 1 },
+            "sequence": { "type": "integer", "minimum": 0 },
+            "repo_id": { "type": ["string", "null"] },
+            "repo_root": { "type": "string" },
+            "base_ref": { "type": ["string", "null"] },
+            "updated_at_unix_ms": { "type": "integer", "minimum": 0 },
+            "queue": { "type": "array" },
+            "batches": { "type": "array" },
+            "collisions": { "type": "array" },
+            "bisections": { "type": "array" }
+        },
+        "required": [
+            "contract_version",
+            "sequence",
+            "repo_root",
+            "updated_at_unix_ms",
+            "queue",
+            "batches",
+            "collisions",
+            "bisections"
+        ],
+        "additionalProperties": true
+    })
+}
+
+/// JSON Schema for [`MergeTrainEvent`].
+pub fn merge_train_event_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "contract_version": { "type": "integer", "minimum": 1 },
+            "sequence": { "type": "integer", "minimum": 1 },
+            "timestamp_unix_ms": { "type": "integer", "minimum": 0 },
+            "kind": {
+                "type": "string",
+                "enum": [
+                    "queue_updated",
+                    "batch_updated",
+                    "collision_detected",
+                    "collision_resolved",
+                    "bisection_updated",
+                    "action_applied"
+                ]
+            }
+        },
+        "required": ["contract_version", "sequence", "timestamp_unix_ms", "kind"],
+        "additionalProperties": true
+    })
+}
+
+/// JSON Schema for [`MergeTrainActionResponse`].
+pub fn merge_train_action_response_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "contract_version": { "type": "integer", "minimum": 1 },
+            "accepted": { "type": "boolean" },
+            "action": { "type": "string", "enum": ["enqueue", "dequeue", "land", "retry"] },
+            "target": { "type": "string" },
+            "batch_id": { "type": ["string", "null"] },
+            "sequence": { "type": "integer", "minimum": 0 },
+            "repo_id": { "type": "string" },
+            "message": { "type": ["string", "null"] }
+        },
+        "required": ["contract_version", "accepted", "action", "target", "sequence", "repo_id"],
+        "additionalProperties": true
+    })
+}
+
 /// Canonical required fields on a budgeted query envelope (`devmap-serve`).
 pub const CANONICAL_ENVELOPE_REQUIRED_FIELDS: &[&str] = &[
     "source_freshness",
@@ -1623,6 +2005,140 @@ capped below the confident tier";
             validate_output_against_schema("devmap_neighbors", &schema, &missing_truncated)
                 .is_some(),
             "missing required truncated must fail validation"
+        );
+    }
+
+    #[test]
+    fn merge_train_contracts_roundtrip_and_match_schemas() {
+        let snapshot = MergeTrainSnapshot {
+            contract_version: MERGE_TRAIN_CONTRACT_VERSION,
+            sequence: 7,
+            repo_id: Some("repo:0123456789abcdef".to_owned()),
+            repo_root: "/tmp/example-repo".to_owned(),
+            base_ref: Some("main".to_owned()),
+            updated_at_unix_ms: 1_700_000_000_000,
+            queue: vec![MergeTrainQueueItem {
+                target: "pr-42".to_owned(),
+                branch: Some("feat/stream".to_owned()),
+                head_sha: Some("deadbeef".to_owned()),
+                status: MergeTrainItemStatus::Testing,
+                priority: 1,
+                risk_score: Some(12),
+                batch_id: Some("batch-1".to_owned()),
+                enqueued_at_unix_ms: 1_700_000_000_000,
+                updated_at_unix_ms: 1_700_000_000_050,
+            }],
+            batches: vec![MergeTrainBatch {
+                batch_id: "batch-1".to_owned(),
+                stage: MergeTrainBatchStage::Testing,
+                targets: vec!["pr-42".to_owned()],
+                attempt: 1,
+                base_ref: Some("main".to_owned()),
+                head_sha: Some("deadbeef".to_owned()),
+                started_at_unix_ms: 1_700_000_000_010,
+                updated_at_unix_ms: 1_700_000_000_050,
+                summary: Some("running suite".to_owned()),
+            }],
+            collisions: vec![MergeTrainCollision {
+                collision_id: "col-1".to_owned(),
+                target_a: "pr-42".to_owned(),
+                target_b: "pr-43".to_owned(),
+                source: "semantic".to_owned(),
+                paths: vec!["src/lib.rs".to_owned()],
+                blocking: true,
+                detected_at_unix_ms: 1_700_000_000_020,
+            }],
+            bisections: vec![MergeTrainBisection {
+                bisection_id: "bis-1".to_owned(),
+                batch_id: "batch-1".to_owned(),
+                status: MergeTrainBisectionStatus::Running,
+                suspect_targets: vec!["pr-42".to_owned()],
+                culprit_target: None,
+                step: 1,
+                updated_at_unix_ms: 1_700_000_000_040,
+            }],
+        };
+
+        let snapshot_val = serde_json::to_value(&snapshot).expect("serialize snapshot");
+        assert_eq!(
+            validate_output_against_schema(
+                "merge_train_snapshot",
+                &merge_train_snapshot_schema(),
+                &snapshot_val,
+            ),
+            None
+        );
+        let decoded_snapshot: MergeTrainSnapshot =
+            serde_json::from_value(snapshot_val).expect("deserialize snapshot");
+        assert_eq!(decoded_snapshot, snapshot);
+
+        let event = MergeTrainEvent {
+            contract_version: MERGE_TRAIN_CONTRACT_VERSION,
+            sequence: 8,
+            timestamp_unix_ms: 1_700_000_000_100,
+            event: MergeTrainEventKind::BatchUpdated {
+                batch: snapshot.batches[0].clone(),
+            },
+        };
+        let event_val = serde_json::to_value(&event).expect("serialize event");
+        assert_eq!(
+            validate_output_against_schema(
+                "merge_train_event",
+                &merge_train_event_schema(),
+                &event_val,
+            ),
+            None
+        );
+        let decoded_event: MergeTrainEvent =
+            serde_json::from_value(event_val).expect("deserialize event");
+        assert_eq!(decoded_event, event);
+
+        let notif = MergeTrainRpcNotification::event(&event).expect("wrap notification");
+        assert_eq!(notif.jsonrpc, "2.0");
+        assert_eq!(notif.method, MERGE_TRAIN_METHOD_EVENT);
+
+        let resync = MergeTrainRpcNotification::resync_error(3, 12, "slow consumer")
+            .expect("wrap resync error");
+        assert_eq!(resync.method, MERGE_TRAIN_METHOD_ERROR);
+        assert_eq!(
+            resync.params["code"].as_str(),
+            Some(MERGE_TRAIN_ERROR_RESYNC_REQUIRED)
+        );
+        assert_eq!(resync.params["missed_events"].as_u64(), Some(3));
+        assert_eq!(resync.params["latest_sequence"].as_u64(), Some(12));
+
+        let req = MergeTrainActionRequest {
+            waylode_repo_id: "repo:0123456789abcdef".to_owned(),
+            repo_root: Some("/tmp/example-repo".to_owned()),
+            action: MergeTrainActionKind::Enqueue,
+            target: "pr-42".to_owned(),
+            batch_id: None,
+            base_ref: Some("main".to_owned()),
+            priority: Some(1),
+            reason: None,
+        };
+        let req_roundtrip: MergeTrainActionRequest =
+            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        assert_eq!(req_roundtrip, req);
+
+        let resp = MergeTrainActionResponse {
+            contract_version: MERGE_TRAIN_CONTRACT_VERSION,
+            accepted: true,
+            action: MergeTrainActionKind::Enqueue,
+            target: "pr-42".to_owned(),
+            batch_id: None,
+            sequence: 8,
+            repo_id: "repo:0123456789abcdef".to_owned(),
+            message: Some("enqueued".to_owned()),
+        };
+        let resp_val = serde_json::to_value(&resp).expect("serialize action response");
+        assert_eq!(
+            validate_output_against_schema(
+                "merge_train_action",
+                &merge_train_action_response_schema(),
+                &resp_val,
+            ),
+            None
         );
     }
 }

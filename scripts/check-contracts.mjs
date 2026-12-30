@@ -67,6 +67,7 @@ export function checkContracts(root = DEFAULT_ROOT) {
     { file: "rust/devmap-resolve/src/resolver/resolve_all.rs", constant: "RESOLUTION_REUSE_EPOCH", expected: String(v1.devmap_formats.resolution_reuse_epoch) },
     { file: "rust/devmap-query/src/stacked.rs", constant: "STACK_FORMAT_VERSION", expected: v1.devmap_formats.stack_lease_format },
     { file: "rust/devmap-query/src/contract.rs", constant: "HOST_CONTRACT_VERSION", expected: v1.devmap_formats.host_contract_version },
+    { file: "rust/devmap-query/src/contract.rs", constant: "MERGE_TRAIN_CONTRACT_VERSION", expected: v1.devmap_formats.merge_train_contract_version },
     { file: "rust/devmap-store/src/csr/graph.rs", constant: "DC_GRAPH_VERSION", expected: v1.devmap_formats.csr_graph_version },
     { file: "rust/dc-store/src/lib.rs", constant: "SCHEMA_VERSION", expected: v1.dc_store.schema_version },
     { file: "rust/dc-store/src/workbench/mod.rs", constant: "WORKBENCH_SCHEMA", expected: v1.dc_store.workbench_schema },

@@ -1,0 +1,111 @@
+{
+  "contract": "devmap-merge-train-rpc/v1",
+  "merge_train_contract_version": 1,
+  "protocol_version": 1,
+  "about": "Live Unix-socket JSON-RPC streaming and action protocol for merge-train state in devmap-serve. Clients open a newline-delimited `merge_train_subscribe` stream to receive an initial full `MergeTrainSnapshot` followed by incremental JSON-RPC 2.0 notifications (`merge_train/event`, `merge_train/heartbeat`, `merge_train/error`), and invoke `merge_train_action` (`enqueue`, `dequeue`, `land`, `retry`) with fail-closed `waylode_repo_id` repository scope validation. Streaming subscribers use a dedicated connection admission pool separate from `MAX_CONCURRENT_CONNECTIONS` and do not trip `FIRST_BYTE_TIMEOUT` or `REQUEST_DEADLINE` after subscription admission.",
+  "commands": {
+    "merge_train_subscribe": {
+      "request": {
+        "required": {
+          "version": "integer",
+          "cmd": "merge_train_subscribe"
+        },
+        "optional": {
+          "waylode_repo_id": "string",
+          "repo_root": "string",
+          "after_sequence": "integer"
+        }
+      },
+      "stream_framing": "newline-delimited JSON-RPC 2.0 notifications after admission; standard devmap-serve error envelope if admission or scope validation fails",
+      "initial_notification": "merge_train/snapshot"
+    },
+    "merge_train_action": {
+      "request": {
+        "required": {
+          "version": "integer",
+          "cmd": "merge_train_action",
+          "waylode_repo_id": "string",
+          "action": ["enqueue", "dequeue", "land", "retry"],
+          "target": "string"
+        },
+        "optional": {
+          "repo_root": "string",
+          "batch_id": "string",
+          "base_ref": "string",
+          "priority": "integer",
+          "reason": "string"
+        }
+      },
+      "response": {
+        "required": {
+          "contract_version": "integer",
+          "accepted": "boolean",
+          "action": "string",
+          "target": "string",
+          "sequence": "integer",
+          "repo_id": "string"
+        },
+        "optional": {
+          "batch_id": ["string", "null"],
+          "message": ["string", "null"]
+        }
+      }
+    }
+  },
+  "notifications": {
+    "merge_train/snapshot": {
+      "jsonrpc": "2.0",
+      "params_required": [
+        "contract_version",
+        "sequence",
+        "repo_root",
+        "updated_at_unix_ms",
+        "queue",
+        "batches",
+        "collisions",
+        "bisections"
+      ]
+    },
+    "merge_train/event": {
+      "jsonrpc": "2.0",
+      "params_required": [
+        "contract_version",
+        "sequence",
+        "timestamp_unix_ms",
+        "kind"
+      ],
+      "kinds": [
+        "queue_updated",
+        "batch_updated",
+        "collision_detected",
+        "collision_resolved",
+        "bisection_updated",
+        "action_applied"
+      ]
+    },
+    "merge_train/heartbeat": {
+      "jsonrpc": "2.0",
+      "params_required": [
+        "contract_version",
+        "sequence",
+        "timestamp_unix_ms"
+      ]
+    },
+    "merge_train/error": {
+      "jsonrpc": "2.0",
+      "params_required": [
+        "contract_version",
+        "code",
+        "message",
+        "missed_events",
+        "latest_sequence"
+      ]
+    }
+  },
+  "error_codes": {
+    "resync_required": "Per-subscriber bounded broadcast queue overflowed; consumer was evicted and must reconnect and re-subscribe for a fresh snapshot.",
+    "repo_scope_mismatch": "Requested waylode_repo_id or repo_root does not match the daemon's repository identity (fail-closed).",
+    "subscriber_limit_reached": "Dedicated merge-train subscriber pool is saturated; request-response connections remain unaffected.",
+    "action_rejected": "Action was well-formed and authorized for the repository but could not be applied to current merge-train state."
+  }
+}
