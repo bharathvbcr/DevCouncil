@@ -957,6 +957,13 @@ impl Resolver {
             if local_gap.is_some_and(|imports| imports.contains_key(STAR_IMPORT)) {
                 return UnresolvedClass::Unresolved;
             }
+            // A namesake that differs only in case is one where names have none.
+            if self
+                .folded_call_key(family, callee_name, None)
+                .is_some_and(|key| self.symbol_index.contains_key(&key))
+            {
+                return UnresolvedClass::Unresolved;
+            }
             return self.bare_name_miss(file_path, callee_name);
         };
 

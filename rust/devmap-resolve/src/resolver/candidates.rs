@@ -651,8 +651,20 @@ impl Resolver {
     /// hold names an import or the scope walk finds first.
     pub(super) fn names_a_builtin(&self, family: LangFamily, name: &str) -> bool {
         crate::builtins::is_builtin(family, name)
-            && !(matches!(family, LangFamily::CStyle | LangFamily::Powershell)
-                && self.family_declares(family, name))
+            && !match family {
+                LangFamily::CStyle => self.family_declares(family, name),
+                // Asked the way the table is: a command name has no letter case.
+                LangFamily::Powershell => self
+                    .symbol_index
+                    .contains_key(&Self::powershell_function_key(name)),
+                _ => false,
+            }
+    }
+
+    /// The key a PowerShell function is indexed under besides its written name,
+    /// for the reason [`Self::sql_routine_key`] has one.
+    fn powershell_function_key(name: &str) -> String {
+        format!("\0powershell\0{}", name.to_ascii_lowercase())
     }
 
     /// The key a SQL routine is indexed under besides its written name. SQL
@@ -670,15 +682,19 @@ impl Resolver {
         }
     }
 
-    /// Every extra index key of `sym`: none unless it is a SQL routine, and none
-    /// for a trigger, which a SQL call therefore never reaches. The one statement
+    /// Every extra index key of `sym`: none unless it is a PowerShell function or
+    /// a SQL routine, whose names have no letter case, and none for a SQL
+    /// trigger, which a call therefore never reaches. The one statement
     /// of them, read by the full index and by the delta updater, so the two cannot
     /// come to disagree about what a routine is filed under.
-    pub(super) fn sql_routine_keys(ext: &Extraction, sym: &ExtractedSymbol) -> Vec<String> {
-        if sym.kind != SymbolKind::Function
-            || LangFamily::from_lang(&ext.language) != LangFamily::Sql
-        {
+    pub(super) fn folded_routine_keys(ext: &Extraction, sym: &ExtractedSymbol) -> Vec<String> {
+        if sym.kind != SymbolKind::Function {
             return Vec::new();
+        }
+        match LangFamily::from_lang(&ext.language) {
+            LangFamily::Sql => {}
+            LangFamily::Powershell => return vec![Self::powershell_function_key(&sym.name)],
+            _ => return Vec::new(),
         }
         let written = ext
             .sql_routine_schemas
@@ -695,6 +711,23 @@ impl Resolver {
         ]
     }
 
+    /// The index key a call binds through in a family whose routine names have no
+    /// letter case, SQL and PowerShell; `None` in any other.
+    pub(super) fn folded_call_key(
+        &self,
+        family: LangFamily,
+        callee: &str,
+        receiver: Option<&str>,
+    ) -> Option<String> {
+        match family {
+            LangFamily::Sql => self.sql_call_key(callee, receiver),
+            LangFamily::Powershell if receiver.is_none() => {
+                Some(Self::powershell_function_key(callee))
+            }
+            _ => None,
+        }
+    }
+
     /// The index key a SQL call binds through: always a folded one, because a
     /// routine found by its exact spelling would hide a namesake that differs
     /// from it only in letter case. `None` is a call no repository routine can
@@ -706,7 +739,7 @@ impl Resolver {
     /// without any, and never for a schema the database owns
     /// (`pg_catalog.lower`). A routine declared in another schema is not
     /// offered at all.
-    pub(super) fn sql_call_key(&self, callee: &str, receiver: Option<&str>) -> Option<String> {
+    fn sql_call_key(&self, callee: &str, receiver: Option<&str>) -> Option<String> {
         let bare = Self::sql_unquoted(callee);
         let Some(receiver) = receiver else {
             return Some(Self::sql_routine_key(None, bare));

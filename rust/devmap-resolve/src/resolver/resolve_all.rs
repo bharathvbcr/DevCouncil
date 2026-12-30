@@ -317,7 +317,9 @@ use super::*;
 /// are `HostGlobal`. SQL routines bind without regard to letter case and by the
 /// schema a call names; a bare SQL builtin is the builtin in every file, and two
 /// routines that differ only in case leave a call open. No SQL call binds to a
-/// trigger. The saved resolver snapshot gains a table. A Go file reached only
+/// trigger. A PowerShell call binds without regard to letter case, and a cmdlet
+/// name the repository declares in any case is not `Builtin`. The saved resolver
+/// snapshot gains a table. A Go file reached only
 /// through a build-variant call counts as wired. Stored edges, unresolved rows
 /// and dead verdicts of these languages are stale.
 ///
@@ -3573,11 +3575,14 @@ impl Resolver {
             // passes. A `self.`/`this.` receiver keeps reaching methods,
             // because there the receiver *is* the declaring type.
             let sql_schema_call = family == LangFamily::Sql && call.receiver_expr.is_some();
-            // What the two bare-name rungs look a SQL callee up as: the folded
-            // name, and for a call that writes its schema only the routines
-            // that schema can hold.
-            let sql_key = (family == LangFamily::Sql && resolution.is_none())
-                .then(|| self.sql_call_key(&call.callee_name, call.receiver_expr.as_deref()))
+            // What the two bare-name rungs look a SQL or PowerShell callee up
+            // as: the folded name, and for a SQL call that writes its schema
+            // only the routines that schema can hold.
+            let folded_key = resolution
+                .is_none()
+                .then(|| {
+                    self.folded_call_key(family, &call.callee_name, call.receiver_expr.as_deref())
+                })
                 .flatten();
             if resolution.is_none()
                 && (call
@@ -3597,19 +3602,18 @@ impl Resolver {
                                 name,
                             )
                         };
-                        let in_scope = if family == LangFamily::Sql {
-                            // A bare builtin name is the builtin whatever this
-                            // file declares, as the global rung answers for any
-                            // other file: the system catalog is searched first.
-                            sql_key
-                                .as_deref()
-                                .filter(|_| {
-                                    sql_schema_call
-                                        || !self.names_a_builtin(family, &call.callee_name)
-                                })
-                                .and_then(declared_in_scope)
+                        // A bare SQL builtin name is the builtin whatever this
+                        // file declares, as the global rung answers for any other
+                        // file: the system catalog is searched first.
+                        let in_scope = if family == LangFamily::Sql
+                            && !sql_schema_call
+                            && self.names_a_builtin(family, &call.callee_name)
+                        {
+                            None
+                        } else if family == LangFamily::Sql {
+                            folded_key.as_deref().and_then(declared_in_scope)
                         } else {
-                            declared_in_scope(&call.callee_name)
+                            declared_in_scope(folded_key.as_deref().unwrap_or(&call.callee_name))
                         };
                         if let Some(target_symbol) = in_scope
                             .or_else(|| {
@@ -4353,7 +4357,7 @@ impl Resolver {
                 resolution = Some(Arc::new(self.java_bare_call_resolution(ext, call)));
             }
             if resolution.is_none()
-                && (call.receiver_expr.is_none() || sql_key.is_some())
+                && (call.receiver_expr.is_none() || folded_key.is_some())
                 && (sql_schema_call
                     || !self.bare_name_has_other_evidence(
                         &ext.file_path,
@@ -4377,7 +4381,7 @@ impl Resolver {
                         limits,
                     )
                 };
-                let candidates = if let Some(key) = &sql_key {
+                let candidates = if let Some(key) = &folded_key {
                     look_up(key)?
                 } else {
                     match local_candidates.get(&(call.callee_name.as_str(), in_type)) {

@@ -872,7 +872,7 @@ impl Resolver {
                 .entry((ext.file_path.clone(), parent.clone(), sym.name.clone()))
                 .or_default()
                 .push((sym.kind, Arc::clone(&identity)));
-            for key in Self::sql_routine_keys(ext, sym) {
+            for key in Self::folded_routine_keys(ext, sym) {
                 self.scope_children
                     .entry((ext.file_path.clone(), parent.clone(), key.clone()))
                     .or_default()
