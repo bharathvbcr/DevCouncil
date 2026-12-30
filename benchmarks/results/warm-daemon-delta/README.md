@@ -1,20 +1,24 @@
-# Warm-Daemon Thin State & Delta Resolution Benchmark
+# One-file line-moving edits: warm daemon and uncached build
 
-Measured with `benchmarks/warm_daemon_line_move_ab.py` using interleaved ABBA rounds (`--rounds 4 --noise-rounds 2`) on frozen `git archive HEAD` snapshots of `DevCouncil` and `GitPulse`, with the default `DEVMAP_WARM_STATE_MAX_MB` (6 GiB) cap unchanged.
+Measured with `benchmarks/warm_daemon_line_move_ab.py` (`--rounds 4 --noise-rounds 2`, interleaved ABBA) on frozen `git archive HEAD` snapshots of `DevCouncil` and `GitPulse`, on Linux, with the default `DEVMAP_WARM_STATE_MAX_MB` (6 GiB) limit. The binary was the one of pull request #1041 before it was merged; see "What this does not show".
 
-Each round applies a one-file line-moving edit (prepending 5 comment lines at the top of the target file) to both the warm-daemon arm and the uncached (`--no-daemon`) CLI arm, asserting exact `files_indexed`, `symbols`, and `edges` parity on every round, plus `warm_daemon=true`, `warm_cache_hit=true`, and `delta_resolution=true` on the warm arm.
+Each round puts 5 comment lines at the top of one file in both arms and builds. The daemon arm answers from its warm state (`warm_cache_hit=true`, `delta_resolution=true`); the other arm is `devmap build --no-daemon`, which starts a process and reads the store. The file, symbol and edge counts of the two arms were equal in every round.
 
-## Summary Results
+## Results
 
-| Corpus | Edit Target | Files Indexed | Resting Warm Memory (min of 7, `VmRSS`) | Resting Spread | Peak Warm RSS (`VmHWM`) | Warm Line-Moving Edit (min / median / spread) | Uncached Line-Moving Edit (min / median / spread) | Speedup (min / median) | A/A Noise Floor |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **DevCouncil** | `rust/devmap-serve/src/warm_state.rs` | 3,794 | **1.508 GiB** (1,544.03 MiB) | 166.68 MiB | **3.136 GiB** (3,210.77 MiB) | **2.814s** / 2.901s / 0.225s (7.75%) | 4.710s / 4.752s / 3.985s (83.85%) | **1.67x** / **1.64x** | 10.94 ms (0.38%) |
-| **GitPulse** | `apps/mobile/app/_layout.tsx` | 6,317 | **3.153 GiB** (3,228.99 MiB) | 321.52 MiB | **6.536 GiB** (6,692.96 MiB) | **6.694s** / 7.276s / 3.505s (48.17%) | 20.310s / 21.146s / 8.895s (42.07%) | **3.03x** / **2.91x** | 95.55 ms (1.43%) |
+| Corpus | Files | Warm daemon, min / median / max (n=4) | Uncached, min / median / max (n=4) | Ratio of minima / medians | Daemon at rest, `VmRSS` min / max (n=7) | Daemon peak, `VmHWM` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| DevCouncil (`rust/devmap-serve/src/warm_state.rs`) | 3,794 | 2.814 / 2.901 / 3.039 s | 4.710 / 4.752 / 8.695 s | 1.67 / 1.64 | 1,544 / 1,711 MiB | 3,211 MiB |
+| GitPulse (`apps/mobile/app/_layout.tsx`) | 6,317 | 6.694 / 7.276 / 10.199 s | 20.310 / 21.146 / 29.205 s | 3.03 / 2.91 | 3,229 / 3,551 MiB | 6,693 MiB |
 
-### Comparison Against Pre-Change Baseline (`DevCouncil@14a8fe710`)
+In both corpora the slowest warm build was faster than the fastest uncached one. Two groups of two warm builds each differed by 11 ms (DevCouncil) and 96 ms (GitPulse) in their medians.
 
-- **DevCouncil**: resting warm memory dropped from **2.4 GiB -> 1.508 GiB (-37.2%)**; peak warm daemon RSS dropped from **6.6 GiB -> 3.136 GiB (-52.5%)**; one-file line-moving edits flipped from slower-than-uncached to **1.67x faster** than uncached CLI builds.
-- **GitPulse**: resting warm memory dropped from **5.0 GiB -> 3.153 GiB (-36.9%)**; peak warm daemon RSS dropped from **13.9 GiB -> 6.536 GiB (-53.0%)**; one-file line-moving edits flipped from slower-than-uncached to **3.03x faster** than uncached CLI builds.
+## What this does not show
+
+- Four builds an arm, with a spread of up to 84% of the median in the uncached arm: the ratios are of this run, not a bound.
+- A saving over an earlier version. No earlier version was measured here, neither in time nor in memory.
+- The peak of the code that was merged. A daemon pass that resolves the tree now keeps each file's resolution until it has written them beside the store, so its peak may be higher than the one above. The pass measured in the timed rounds does not hold them.
+- The cost to the next cold build. A pass over the warm state has no per-file resolutions to write and unbinds those on disk, so the next build that starts without the warm state resolves every file.
 
 ## Reproducing
 
