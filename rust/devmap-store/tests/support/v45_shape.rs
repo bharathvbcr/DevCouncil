@@ -92,6 +92,8 @@ macro_rules! v49_to_v48 {
         SELECT generation_id, file_id, id, degree, fan_in, fan_out, body_nodes, byte_span
           FROM generation_god_nodes;
         DROP VIEW generation_god_nodes;
+        DROP INDEX idx_generation_god_nodes_rank;
+        DROP INDEX idx_generation_god_nodes_file;
         ALTER TABLE generation_god_nodes_v48 RENAME TO generation_god_nodes;
         CREATE INDEX IF NOT EXISTS idx_generation_god_nodes_rank
             ON generation_god_nodes(generation_id, degree DESC);

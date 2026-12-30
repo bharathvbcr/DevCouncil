@@ -2722,9 +2722,7 @@ SELECT l.generation_id     AS generation_id,
 ///   WITHOUT ROWID` in `(degree DESC, id ASC)` rank order, with `symbol_id`
 ///   referencing `symbol_texts(id)`. `god_node_lists` maps each generation to
 ///   its `list_id`.
-/// * A single secondary index `idx_god_node_reports_file(list_id, file_id,
-///   ordinal)` serves path-scoped scans; the rank index is dropped because
-///   `(list_id, ordinal)` preserves rank order.
+/// * [`V49_GOD_NODES_INDEXES`] keeps the two index names of the old table.
 /// * `generation_god_nodes` stays as a compatibility view with the same
 ///   columns, so `MIN_READER_SCHEMA_VERSION` remains at 48.
 pub const V49_TABLES: &str = r#"
@@ -2746,9 +2744,20 @@ CREATE TABLE IF NOT EXISTS god_node_reports (
     byte_span  INTEGER,
     PRIMARY KEY (list_id, ordinal)
 ) WITHOUT ROWID;
+"#;
 
-CREATE INDEX IF NOT EXISTS idx_god_node_reports_file
+/// The indexes on [`V49_TABLES`], created once the table whose index names they
+/// take is gone. A v48 reader asks for both names before it reads a store, and
+/// the reader floor of v49 admits it.
+///
+/// `_file` serves the path-scoped reads. The rank is the primary key's order
+/// now, so `_rank` serves the prune instead, which asks which lists are still
+/// named: one entry per retained generation.
+pub const V49_GOD_NODES_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_generation_god_nodes_file
     ON god_node_reports(list_id, file_id, ordinal);
+CREATE INDEX IF NOT EXISTS idx_generation_god_nodes_rank
+    ON god_node_lists(list_id);
 "#;
 
 /// Copy v48 `generation_god_nodes` rows into [`V49_TABLES`], interning any
@@ -3164,6 +3173,7 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // (see `Store::migrate_to_v49`).
     V49_TABLES,
     V49_GOD_NODES_SWAP,
+    V49_GOD_NODES_INDEXES,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

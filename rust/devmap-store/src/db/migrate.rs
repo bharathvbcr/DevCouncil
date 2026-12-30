@@ -23,8 +23,8 @@ use crate::schema::{
     V47_EDGE_BACKFILL, V47_EDGE_SWAP, V47_EDGE_TABLES, V47_LEDGER_INDEXES, V47_LEDGER_SWAP,
     V47_LEDGER_TABLES, V47_LITERAL_INDEXES, V47_PAYLOAD_BACKFILL, V47_PAYLOAD_SWAP,
     V47_PAYLOAD_TABLES, V47_PAYLOAD_VERSION_INDEX, V47_SYMBOL_TEXTS, V48_DEAD_BACKFILL,
-    V48_DEAD_SWAP, V48_TABLES, V49_GOD_NODES_BACKFILL, V49_GOD_NODES_SWAP, V49_TABLES,
-    VALIDITY_RANGE_TABLES,
+    V48_DEAD_SWAP, V48_TABLES, V49_GOD_NODES_BACKFILL, V49_GOD_NODES_INDEXES, V49_GOD_NODES_SWAP,
+    V49_TABLES, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -725,7 +725,7 @@ impl Store {
     fn share_god_nodes(conn: &Connection) -> Result<()> {
         conn.execute_batch(V49_TABLES)?;
         if !Self::relation_is_table(conn, "generation_god_nodes")? {
-            return Ok(());
+            return conn.execute_batch(V49_GOD_NODES_INDEXES);
         }
         let god_rows = || -> Result<Vec<(i64, i64)>> {
             conn.prepare(
@@ -745,7 +745,7 @@ impl Store {
                  {before:?} before, {after:?} after; the store has been left unmigrated"
             )));
         }
-        Ok(())
+        conn.execute_batch(V49_GOD_NODES_INDEXES)
     }
 
     /// Take the dead-symbol list out of the analysis document of every

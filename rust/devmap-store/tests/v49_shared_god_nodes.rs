@@ -13,7 +13,7 @@ use devmap_store::{
 };
 use rusqlite::Connection;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn scratch(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -387,5 +387,64 @@ fn v48_migrates_to_v49_with_exact_rank_and_view_parity() {
         !plan.iter().any(|step| step.contains("TEMP B-TREE")),
         "repo-wide god_node_reports query must use PK order without temp B-tree: {plan:?}"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// What the store at `db` lacks of what a schema 48 binary asks for.
+fn missing_for_a_v48_reader(db: &Path) -> Vec<String> {
+    let conn = Connection::open(db).unwrap();
+    let mut missing = Vec::new();
+    let mut asked = 0;
+    for line in include_str!("support/v48_reader_requires.txt").lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut words = line.split(' ');
+        let (relation, rest) = (words.next().unwrap(), words);
+        for name in rest {
+            asked += 1;
+            let (sql, args) = if relation == "index" {
+                (
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?2 AND ?1 = 'index'",
+                    [relation, name],
+                )
+            } else {
+                (
+                    "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                    [relation, name],
+                )
+            };
+            let found: i64 = conn.query_row(sql, args, |row| row.get(0)).unwrap();
+            if found != 1 {
+                missing.push(format!("{relation} {name}"));
+            }
+        }
+    }
+    assert!(asked > 400, "the frozen list was read: {asked}");
+    missing
+}
+
+/// The floor row `(49, 48)` promises a schema 48 binary that it can read this
+/// store. That binary checks for more than the number, and refuses a store that
+/// lacks one index it knows by name.
+#[test]
+fn a_fresh_and_a_migrated_store_keep_what_a_v48_reader_requires() {
+    let dir = scratch("v48-reader");
+    let db = dir.join("devmap.sqlite");
+    let files = sample_tree();
+    let (res, ana) = pipeline(&files);
+    let store = Store::open(&db).unwrap();
+    store.save_generation(&files, &res, &ana).unwrap();
+    drop(store);
+    let fresh = missing_for_a_v48_reader(&db);
+
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(v45_shape::REDUCE_V49_TO_V48).unwrap();
+    drop(conn);
+    assert_eq!(missing_for_a_v48_reader(&db), Vec::<String>::new());
+    drop(Store::open(&db).unwrap());
+    let migrated = missing_for_a_v48_reader(&db);
+
+    assert_eq!((fresh, migrated), (Vec::new(), Vec::new()));
     let _ = fs::remove_dir_all(&dir);
 }
