@@ -830,6 +830,7 @@ export function testsupportPathsMissing(yaml, label) {
   // empty one matches nothing.
   /** @type {Record<string, string[] | "all" | null>} */
   const events = { push: null, pull_request: null };
+  let hasWorkflowCall = false;
   let event = "";
   let inPaths = false;
   for (const line of head.split(/\r?\n/)) {
@@ -837,6 +838,7 @@ export function testsupportPathsMissing(yaml, label) {
     if (ev) {
       event = ev[1];
       inPaths = false;
+      if (event === "workflow_call") hasWorkflowCall = true;
       if (Object.prototype.hasOwnProperty.call(events, event) && events[event] === null) {
         events[event] = "all";
       }
@@ -861,6 +863,7 @@ export function testsupportPathsMissing(yaml, label) {
   for (const name of ["push", "pull_request"]) {
     const globs = events[name];
     if (globs === null) {
+      if (name === "pull_request" && hasWorkflowCall) continue;
       failures.push(`${label}: ${name} is absent, so a testsupport-only ${name} does not run`);
       continue;
     }
@@ -1421,6 +1424,189 @@ export function secretGuardsAfterPublish(workflows) {
 }
 
 /**
+ * Workflows routed through `ci-router.yml` via `workflow_call` on pull requests.
+ */
+export const ROUTED_PR_WORKFLOWS = [
+  "rust.yml",
+  "selected-tests.yml",
+  "analysis-plane.yml",
+  "compile.yml",
+  "ci.yml",
+  "consumer-compat.yml",
+  "npm-publish.yml",
+];
+
+const ROUTER_DOMAIN_FLAGS = [
+  "rust_kernel",
+  "analysis_plane",
+  "go_orchestrator",
+  "npm_packaging",
+  "release_files",
+  "docs_only",
+];
+
+const SHARED_BINARIES = ["devmap", "dcverify", "dcstore", "dcgrep", "devcouncil"];
+
+/**
+ * True when `yaml` declares a `workflow_call:` trigger before `jobs:`.
+ * @param {string} yaml
+ * @returns {boolean}
+ */
+export function triggersWorkflowCall(yaml) {
+  const jobsAt = yaml.search(/^jobs\s*:/m);
+  const head = jobsAt === -1 ? yaml : yaml.slice(0, jobsAt);
+  let inOn = false;
+  for (const line of head.split(/\r?\n/)) {
+    if (/^\s*#/.test(line)) continue;
+    const top = /^(on|permissions|env|concurrency|name|jobs|defaults)\s*:/.exec(line);
+    if (top) {
+      inOn = top[1] === "on";
+      const inline = /^on\s*:\s*\[(.*)\]/.exec(line);
+      if (inline && inline[1].split(",").some((part) => part.trim() === "workflow_call")) return true;
+      continue;
+    }
+    if (!inOn) continue;
+    if (/^\s*-\s*workflow_call\s*(?:#.*)?$/.test(line)) return true;
+    if (/^\s*workflow_call\s*:/.test(line)) return true;
+  }
+  return false;
+}
+
+/**
+ * True when `yaml` has an unfiltered `pull_request` trigger (no `paths:` or
+ * `branches:` filter under `pull_request:`).
+ * @param {string} yaml
+ * @returns {boolean}
+ */
+function hasUnfilteredPullRequestTrigger(yaml) {
+  if (!triggersPullRequest(yaml)) return false;
+  const jobsAt = yaml.search(/^jobs\s*:/m);
+  const head = jobsAt === -1 ? yaml : yaml.slice(0, jobsAt);
+  const lines = head.split(/\r?\n/);
+  const start = lines.findIndex((l) => /^ {2}pull_request\s*:/.test(l));
+  if (start < 0) return true;
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*(#.*)?$/.test(line)) continue;
+    if (/^\s{0,2}\S/.test(line)) break;
+    if (/^ {4}(?:paths|paths-ignore|branches|branches-ignore)\s*:/.test(line)) return false;
+  }
+  return true;
+}
+
+/**
+ * Enforces the single path-aware `ci-router.yml` topology for pull requests:
+ * - `ci-router.yml` is the single unfiltered PR build/test router with
+ *   read-only `contents: read` permissions, `detect-changes`, a shared binary
+ *   build stage, and a final `gate` job (`if: always()`).
+ * - Overlapping build/test workflows (`ROUTED_PR_WORKFLOWS`) use
+ *   `workflow_call` instead of triggering directly on `pull_request`.
+ * - No duplicate `pull_request` workflows invoke `cargo` or `go` builds.
+ * - `pr-gate.yml` / `pr-gate-post.yml` remain outside the router.
+ *
+ * @param {Record<string, string>} workflows
+ * @returns {string[]}
+ */
+export function pullRequestTopologyFailures(workflows) {
+  /** @type {string[]} */
+  const failures = [];
+  const router = workflows["ci-router.yml"];
+  if (typeof router !== "string") {
+    failures.push("missing .github/workflows/ci-router.yml; pull request build/test workflows must route through one ci-router.yml");
+  } else {
+    const routerCode = router
+      .split(/\r?\n/)
+      .filter((l) => !/^\s*#/.test(l))
+      .join("\n");
+    if (!hasUnfilteredPullRequestTrigger(router)) {
+      failures.push("ci-router.yml: must declare an unfiltered pull_request trigger (no paths/branches filter)");
+    }
+    const jobsAt = router.search(/^jobs\s*:/m);
+    const head = jobsAt === -1 ? router : router.slice(0, jobsAt);
+    const perms = permissionsAt(head, 0);
+    if (!perms.found || perms.writeAll || perms.contents !== "read" || perms.idToken === "write") {
+      failures.push("ci-router.yml: must declare workflow-level permissions: contents: read only");
+    }
+    if (/:\s*write\b/.test(routerCode)) {
+      failures.push("ci-router.yml: must not request write permissions; keep privileged workflows separate");
+    }
+    if (/pr-gate(?:-post)?\.yml/.test(routerCode)) {
+      failures.push("ci-router.yml: must not reference or route pr-gate.yml or pr-gate-post.yml");
+    }
+    const routerJobs = jobsOf(router);
+    const detectJob = routerJobs.find((j) => j.id === "detect-changes");
+    if (!detectJob) {
+      failures.push("ci-router.yml: missing detect-changes job");
+    } else {
+      for (const flag of ROUTER_DOMAIN_FLAGS) {
+        if (!new RegExp(`\\b${flag}\\b`).test(detectJob.body)) {
+          failures.push(`ci-router.yml: detect-changes job must output domain flag ${flag}`);
+        }
+      }
+      if (!/rust\/testsupport\//.test(detectJob.body)) {
+        failures.push("ci-router.yml: detect-changes must match rust/testsupport/ for rust_kernel");
+      }
+    }
+    const sharedBuildJob = routerJobs.find((j) => j.id === "build-shared-binaries");
+    if (!sharedBuildJob) {
+      failures.push("ci-router.yml: missing build-shared-binaries job");
+    } else {
+      for (const bin of SHARED_BINARIES) {
+        if (!new RegExp(`\\b${bin}\\b`).test(sharedBuildJob.body)) {
+          failures.push(`ci-router.yml: build-shared-binaries must build and stage ${bin}`);
+        }
+      }
+    }
+    const gateJob = routerJobs.find((j) => j.id === "gate");
+    if (!gateJob) {
+      failures.push("ci-router.yml: missing final gate aggregation job");
+    } else if (!/\balways\(\)/.test(gateJob.condition)) {
+      failures.push("ci-router.yml: gate job must use if: always() so skipped jobs never stall branch protection");
+    }
+  }
+
+  for (const name of ROUTED_PR_WORKFLOWS) {
+    const yaml = workflows[name];
+    if (typeof yaml !== "string") continue;
+    if (triggersPullRequest(yaml)) {
+      failures.push(`${name}: must not trigger directly on pull_request; route it via ci-router.yml (workflow_call)`);
+    }
+    if (!triggersWorkflowCall(yaml)) {
+      failures.push(`${name}: must declare workflow_call so ci-router.yml can invoke it`);
+    }
+  }
+
+  // Separate workflows with specialized triggers/permissions that legitimately
+  // run outside ci-router.yml: mutants.yml (cargo-mutants diff shards),
+  // codeql.yml (security-events: write), release.yml (cargo-dist plan dry-run).
+  const cargoExempt = new Set(["mutants.yml", "release.yml"]);
+  const goExempt = new Set(["codeql.yml", "release.yml"]);
+  const prCargoWorkflows = [];
+  const prGoWorkflows = [];
+  for (const [name, yaml] of Object.entries(workflows)) {
+    if (!triggersPullRequest(yaml)) continue;
+    const bodies = runBodies(yaml).join("\n");
+    if (!cargoExempt.has(name) && /\bcargo\s+(?:build|test|check|clippy)\b/.test(bodies)) {
+      prCargoWorkflows.push(name);
+    }
+    if (!goExempt.has(name) && /\bgo\s+(?:build|test|vet|run)\b/.test(bodies)) {
+      prGoWorkflows.push(name);
+    }
+  }
+  if (prCargoWorkflows.length > 1) {
+    failures.push(
+      `multiple pull_request workflows invoke cargo (${prCargoWorkflows.sort().join(", ")}); route them through ci-router.yml`,
+    );
+  }
+  if (prGoWorkflows.length > 1) {
+    failures.push(
+      `multiple pull_request workflows invoke go (${prGoWorkflows.sort().join(", ")}); route them through ci-router.yml`,
+    );
+  }
+  return failures;
+}
+
+/**
  * Structural checks that need no actionlint. Returns the failures.
  * @param {string} repoRoot
  * @returns {string[]}
@@ -1428,6 +1614,7 @@ export function secretGuardsAfterPublish(workflows) {
 export function structuralFailures(repoRoot) {
   const workflows = readWorkflows(path.join(repoRoot, ".github", "workflows"));
   const failures = [];
+  failures.push(...pullRequestTopologyFailures(workflows));
   const channel = workflowsNamingAChannel(workflows);
   if (channel.length > 0) {
     failures.push(`workflows name a Rust channel instead of using .github/actions/setup-rust: ${channel.join(", ")}`);
@@ -1468,7 +1655,7 @@ export function structuralFailures(repoRoot) {
   // A cargo build, test, check, or clippy that omits --locked rewrites
   // Cargo.lock on the runner and can still exit 0. fmt, run, and mutants
   // are a different contract; ignored-tests.yml already passes the flag.
-  for (const name of ["rust.yml", "analysis-plane.yml", "compile.yml"]) {
+  for (const name of ["rust.yml", "analysis-plane.yml", "compile.yml", "ci-router.yml"]) {
     const yaml = workflows[name];
     if (typeof yaml !== "string") {
       failures.push(`missing workflow ${name}; cargo --locked was not checked`);

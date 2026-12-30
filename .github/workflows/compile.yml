@@ -17,7 +17,19 @@ name: compile
 # names the ones that failed and the ones that were never reached.
 
 on:
-  pull_request:
+  workflow_call:
+    inputs:
+      run-go:
+        description: "Run cross-OS go vet checks"
+        required: false
+        type: boolean
+        default: true
+      run-rust:
+        description: "Run per-crate cargo check --no-default-features"
+        required: false
+        type: boolean
+        default: true
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -29,6 +41,7 @@ concurrency:
 jobs:
   go:
     name: go vet (linux, windows, darwin)
+    if: ${{ inputs.run-go != false }}
     timeout-minutes: 25
     runs-on: ubuntu-latest
     env:
@@ -90,6 +103,7 @@ jobs:
 
   rust:
     name: cargo check (--no-default-features, each crate)
+    if: ${{ inputs.run-rust != false }}
     timeout-minutes: 60
     runs-on: ubuntu-latest
     env:

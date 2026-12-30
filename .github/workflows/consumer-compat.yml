@@ -1,12 +1,13 @@
 name: Consumer Compatibility Matrix
 
 on:
-  pull_request:
-    paths:
-      - 'rust/**'
-      - 'protocols/**'
-      - 'backend/go_orchestrator/dc/**'
-      - '.github/workflows/consumer-compat.yml'
+  workflow_call:
+    inputs:
+      shared-bins-artifact:
+        description: "Optional prebuilt shared binaries artifact name from ci-router.yml"
+        required: false
+        type: string
+        default: ""
   push:
     branches: [main]
     paths:
@@ -35,6 +36,7 @@ env:
 jobs:
   build-binaries:
     name: Build DevCouncil Rust Binaries
+    if: ${{ inputs.shared-bins-artifact == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -75,6 +77,7 @@ jobs:
   consumer-compat:
     name: Live Compat (${{ matrix.consumer }})
     needs: build-binaries
+    if: ${{ !cancelled() && (needs.build-binaries.result == 'success' || (needs.build-binaries.result == 'skipped' && inputs.shared-bins-artifact != '')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -96,7 +99,7 @@ jobs:
       - name: Download DevCouncil binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: devcouncil-consumer-compat-bins
+          name: ${{ inputs.shared-bins-artifact || 'devcouncil-consumer-compat-bins' }}
           path: ${{ runner.temp }}/dc-bins
 
       - name: Mark downloaded binaries executable

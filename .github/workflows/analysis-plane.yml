@@ -34,21 +34,13 @@ on:
       - ".github/actions/setup-gusset/**"
       - ".github/actions/setup-rust/**"
       - "rust-toolchain.toml"
-  pull_request:
-    paths:
-      - "rust/**"
-      - "backend/go_orchestrator/**"
-      # policy's contract tests read these, including the CHECKSUMS check
-      # that fails when a contract changes without its manifest.
-      - "backend/contracts/**"
-      - "protocols/dcverify/**"
-      - "protocols/lappi/**"
-      - "protocols/schema-versions/**"
-      - "scripts/gen-dcverify-wire.mjs"
-      - ".github/workflows/analysis-plane.yml"
-      - ".github/actions/setup-gusset/**"
-      - ".github/actions/setup-rust/**"
-      - "rust-toolchain.toml"
+  workflow_call:
+    inputs:
+      shared-bins-artifact:
+        description: "Optional prebuilt shared binaries artifact name from ci-router.yml"
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
   # The macOS and Windows legs are off pull requests; this keeps them checked
   # even on a day nothing lands.
@@ -222,7 +214,23 @@ jobs:
       # Go client here with nothing to notice. Building it makes those three
       # tests actually run, which is why rust/** is in this workflow's
       # trigger paths.
+      - name: Download shared devmap binary
+        if: ${{ inputs.shared-bins-artifact != '' && runner.os == 'Linux' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ inputs.shared-bins-artifact }}
+          path: ${{ runner.temp }}/dc-bins
+
+      - name: Stage shared devmap binary
+        if: ${{ inputs.shared-bins-artifact != '' && runner.os == 'Linux' }}
+        run: |
+          set -euo pipefail
+          mkdir -p rust/target/debug
+          cp "${RUNNER_TEMP}/dc-bins/devmap" rust/target/debug/devmap
+          chmod +x rust/target/debug/devmap
+
       - name: Build devmap
+        if: ${{ inputs.shared-bins-artifact == '' || runner.os != 'Linux' }}
         working-directory: rust
         run: cargo build --locked -p devmap-cli --bin devmap
 

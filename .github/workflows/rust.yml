@@ -61,58 +61,13 @@ on:
       - "backend/go_orchestrator/fnmatch/**"
       - "tests/synthetic_benchmarks/**"
       - "benchmarks/semantic-conflict/**"
-  pull_request:
-    paths:
-      - "rust/devmap-*/**"
-      # devmap-serve depends on mcp-negotiation, and both replay the shared
-      # conformance transcript under protocols/mcp/.
-      - "rust/mcp-negotiation/**"
-      - "protocols/mcp/**"
-      # include!'d by devmap-cli tests. Not a workspace member, so the member
-      # check never asks for it, and a change here would not start this job.
-      - "rust/testsupport/**"
-      # Its own workspace, compiled only by the nightly fuzz.yml; its format
-      # step below is the one pull request check that reads it.
-      - "rust/fuzz/**"
-      # Every devmap crate depends on these three.
-      - "rust/dc-proc/**"
-      - "rust/dc-regress/**"
-      - "rust/dc-regress-store/**"
-      # devmap-cli depends on it for `devmap breaking-check`; the workspace
-      # test run below covers it, so a change to it has to start this job.
-      - "rust/dc-breaking-check/**"
-      # devmap-cli depends on it for `devmap doctor`; the workspace test run
-      # below covers it, so a change to it has to start this job.
-      - "rust/dc-compat/**"
-      # dc-redact, dc-glob and dc-evidence are dependencies of devmap-extract (and
-      # of devmap-resolve, devmap-query and devmap-cli), but this job excludes
-      # them from its own test run. Without these paths a change to one of them
-      # never ran the kernel on macOS or Windows; selected-tests is ubuntu only.
-      - "rust/dc-redact/**"
-      - "rust/dc-glob/**"
-      - "rust/dc-evidence/**"
-      - "rust/dc-parse-repair/**"
-      - "rust/vendor/**"
-      - "rust/testdata/**"
-      - "rust/tools/**"
-      - "rust/verify.sh"
-      - "rust/Cargo.toml"
-      - "rust/Cargo.lock"
-      - "rust/.gitignore"
-      - ".github/workflows/rust.yml"
-      - "scripts/report-configs.sh"
-      - ".github/actions/setup-gusset/**"
-      - ".github/actions/setup-rust/**"
-      - "rust-toolchain.toml"
-      - "rust/gusset-engine/**"
-      - "rust/dc-sparse-encode/**"
-      # devmap-serve depends on it for MCP protocol version negotiation.
-      - "rust/mcp-negotiation/**"
-      - "backend/go_orchestrator/gussetfn/**"
-      - "backend/go_orchestrator/policy/**"
-      - "backend/go_orchestrator/fnmatch/**"
-      - "tests/synthetic_benchmarks/**"
-      - "benchmarks/semantic-conflict/**"
+  workflow_call:
+    inputs:
+      shared-bins-artifact:
+        description: "Optional prebuilt shared binaries artifact name from ci-router.yml"
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
   # The macOS and Windows legs are off pull requests; this keeps them checked
   # even on a day nothing lands.
@@ -529,14 +484,30 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-rust
+        if: ${{ inputs.shared-bins-artifact == '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ inputs.shared-bins-artifact == '' }}
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
           workspaces: rust
       - name: Install pytest
         run: sudo apt-get update && sudo apt-get install -y python3-pytest
+      - name: Download shared devmap binary
+        if: ${{ inputs.shared-bins-artifact != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ inputs.shared-bins-artifact }}
+          path: ${{ runner.temp }}/dc-bins
+      - name: Stage shared devmap binary
+        if: ${{ inputs.shared-bins-artifact != '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p rust/target/debug
+          cp "${RUNNER_TEMP}/dc-bins/devmap" rust/target/debug/devmap
+          chmod +x rust/target/debug/devmap
       - name: Build devmap binary
+        if: ${{ inputs.shared-bins-artifact == '' }}
         working-directory: rust
         run: cargo build --locked -p devmap-cli --bin devmap
       - name: Run synthetic benchmarks against real devmap CLI
@@ -571,14 +542,30 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-rust
+        if: ${{ inputs.shared-bins-artifact == '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ inputs.shared-bins-artifact == '' }}
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
           workspaces: rust
       - name: Run semantic-conflict benchmark unit tests
         run: python3 -m unittest benchmarks/semantic-conflict/test_semantic_conflict.py
+      - name: Download shared devmap binary
+        if: ${{ inputs.shared-bins-artifact != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ inputs.shared-bins-artifact }}
+          path: ${{ runner.temp }}/dc-bins
+      - name: Stage shared devmap binary
+        if: ${{ inputs.shared-bins-artifact != '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p rust/target/debug
+          cp "${RUNNER_TEMP}/dc-bins/devmap" rust/target/debug/devmap
+          chmod +x rust/target/debug/devmap
       - name: Build devmap binary
+        if: ${{ inputs.shared-bins-artifact == '' }}
         working-directory: rust
         run: cargo build --locked -p devmap-cli --bin devmap
       - name: Run offline v3 historical baseline regression gate

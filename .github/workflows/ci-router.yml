@@ -1,0 +1,379 @@
+name: ci-router
+
+# Single path-aware pull request CI router for DevCouncil.
+#
+# Pull requests trigger this unfiltered workflow once. It classifies changed
+# paths into domain flags, compiles shared binaries (devmap, dcverify, dcstore,
+# dcgrep, devcouncil) once per commit when code changes, invokes only the
+# matching reusable workflows via `workflow_call`, and publishes one
+# deterministic `ci-router / gate` status check so branch protection and the
+# Semantic Merge Queue never stall on skipped jobs.
+#
+# Privileged and security-scoped workflows (pr-gate.yml, pr-gate-post.yml,
+# codeql.yml, dependency-review.yml, labeler.yml, mutants.yml, release.yml)
+# stay separate so this workflow remains strictly read-only (`contents: read`).
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect-changes:
+    name: detect changes
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    outputs:
+      rust_kernel: ${{ steps.classify.outputs.rust_kernel }}
+      analysis_plane: ${{ steps.classify.outputs.analysis_plane }}
+      go_orchestrator: ${{ steps.classify.outputs.go_orchestrator }}
+      npm_packaging: ${{ steps.classify.outputs.npm_packaging }}
+      release_files: ${{ steps.classify.outputs.release_files }}
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify changed paths
+        id: classify
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          rust_kernel=false
+          analysis_plane=false
+          go_orchestrator=false
+          npm_packaging=false
+          release_files=false
+          docs_only=true
+
+          if [ -n "${CHANGED_FILES_OVERRIDE:-}" ]; then
+            changed="$CHANGED_FILES_OVERRIDE"
+          else
+            if ! changed="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" 2>/dev/null)"; then
+              echo "::warning::git diff failed; failing closed and enabling all CI domains"
+              {
+                echo "rust_kernel=true"
+                echo "analysis_plane=true"
+                echo "go_orchestrator=true"
+                echo "npm_packaging=true"
+                echo "release_files=true"
+                echo "docs_only=false"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          file_count=0
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            file_count=$((file_count + 1))
+
+            case "$file" in
+              CHANGELOG*|RELEASE*)
+                docs_only=false
+                release_files=true
+                ;;
+              *.md|docs/*|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE.md|LICENSE|LICENSE-*|NOTICE)
+                # Keep docs_only true unless another file is non-doc.
+                case "$file" in
+                  */*)
+                    case "$file" in
+                      docs/*|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE.md) ;;
+                      *) docs_only=false ;;
+                    esac
+                    ;;
+                esac
+                ;;
+              *)
+                docs_only=false
+                ;;
+            esac
+
+            case "$file" in
+              rust/devmap-*/*|rust/mcp-negotiation/*|rust/testsupport/*|rust/fuzz/*|\
+              rust/dc-proc/*|rust/dc-regress/*|rust/dc-regress-store/*|\
+              rust/dc-breaking-check/*|rust/dc-compat/*|rust/dc-redact/*|\
+              rust/dc-glob/*|rust/dc-evidence/*|rust/dc-parse-repair/*|\
+              rust/dc-sparse-encode/*|rust/gusset-engine/*|rust/vendor/*|\
+              rust/testdata/*|rust/tools/*|rust/verify.sh|rust/Cargo.toml|\
+              rust/Cargo.lock|rust/.gitignore|rust-toolchain.toml|\
+              protocols/mcp/*|backend/go_orchestrator/gussetfn/*|\
+              backend/go_orchestrator/policy/*|backend/go_orchestrator/fnmatch/*|\
+              tests/synthetic_benchmarks/*|benchmarks/semantic-conflict/*|\
+              scripts/report-configs.sh|.github/workflows/rust.yml|\
+              .github/actions/setup-rust/*|.github/actions/setup-gusset/*)
+                rust_kernel=true
+                ;;
+            esac
+
+            case "$file" in
+              rust/*|backend/go_orchestrator/*|backend/contracts/*|\
+              protocols/dcverify/*|protocols/lappi/*|protocols/schema-versions/*|\
+              scripts/gen-dcverify-wire.mjs|.github/workflows/analysis-plane.yml|\
+              .github/actions/setup-gusset/*|.github/actions/setup-rust/*|rust-toolchain.toml)
+                analysis_plane=true
+                ;;
+            esac
+
+            case "$file" in
+              backend/go_orchestrator/*|backend/contracts/*|go.work|go.work.sum|\
+              tools/mcp-conformance/*|tools/accuracy/*|benchmarks/plots/*|\
+              benchmarks/prgate-eval/*|protocols/*|.github/actions/setup-gusset/*|\
+              .github/workflows/ci.yml|.github/workflows/compile.yml)
+                go_orchestrator=true
+                ;;
+            esac
+
+            case "$file" in
+              bin/*|package.json|package-lock.json|packages/shared-contracts/*|\
+              scripts/npm-*|scripts/pack-contracts-package*|scripts/check-contracts*|\
+              .github/workflows/npm-publish.yml)
+                npm_packaging=true
+                ;;
+            esac
+
+            case "$file" in
+              dist-workspace.toml|package.json|CHANGELOG*|RELEASE*|\
+              scripts/release-*|scripts/generate-sidecar-manifest*|scripts/check-pin-parity*|\
+              backend/go_orchestrator/cmd/dcrelease/*|backend/go_orchestrator/devcouncil/release/*|\
+              protocols/release-train/*|protocols/schema-versions/*|\
+              .github/workflows/release.yml|.github/workflows/release-train*.yml|\
+              .github/workflows/npm-publish.yml)
+                release_files=true
+                ;;
+            esac
+          done <<< "$changed"
+
+          if [ "$file_count" -eq 0 ]; then
+            docs_only=true
+          fi
+
+          {
+            echo "rust_kernel=$rust_kernel"
+            echo "analysis_plane=$analysis_plane"
+            echo "go_orchestrator=$go_orchestrator"
+            echo "npm_packaging=$npm_packaging"
+            echo "release_files=$release_files"
+            echo "docs_only=$docs_only"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Classified $file_count changed file(s): rust_kernel=$rust_kernel analysis_plane=$analysis_plane go_orchestrator=$go_orchestrator npm_packaging=$npm_packaging release_files=$release_files docs_only=$docs_only"
+
+  docs-checks:
+    name: docs and workflow lint
+    needs: detect-changes
+    if: ${{ needs.detect-changes.outputs.docs_only == 'true' }}
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "20"
+
+      - name: Install actionlint
+        run: |
+          set -euo pipefail
+          version="1.7.12"
+          name="actionlint_${version}_linux_amd64.tar.gz"
+          sha="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          archive="${RUNNER_TEMP}/${name}"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$archive" "https://github.com/rhysd/actionlint/releases/download/v${version}/${name}"
+          echo "${sha}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          mkdir -p "${RUNNER_TEMP}/bin"
+          install -m 0755 "${RUNNER_TEMP}/actionlint" "${RUNNER_TEMP}/bin/actionlint"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
+
+      - name: Lightweight docs, script, and workflow checks
+        run: |
+          set -euo pipefail
+          npm run test:scripts
+          npm run check:workflows
+          npm run check:gen-docs
+          npm run check:benchmark-docs
+          npm run check:research-ledger
+          npm run check:contracts
+          npm run check:pin-parity
+
+  build-shared-binaries:
+    name: build shared binaries
+    needs: detect-changes
+    if: ${{ needs.detect-changes.outputs.docs_only != 'true' && (needs.detect-changes.outputs.rust_kernel == 'true' || needs.detect-changes.outputs.analysis_plane == 'true' || needs.detect-changes.outputs.go_orchestrator == 'true') }}
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+          workspaces: rust
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: backend/go_orchestrator/go.mod
+          cache-dependency-path: backend/go_orchestrator/go.mod
+
+      - name: Set up Gusset
+        uses: ./.github/actions/setup-gusset
+
+      - name: Build devmap, dcverify, dcstore, dcgrep, and devcouncil once
+        run: |
+          set -euo pipefail
+          mkdir -p dist/dc-bins
+          cargo build --release --locked --manifest-path rust/Cargo.toml -p devmap-cli --bin devmap
+          cargo build --locked --manifest-path rust/Cargo.toml \
+            -p dc-verify --bin dcverify \
+            -p dc-store --bin dcstore \
+            -p dc-grep --bin dcgrep
+          go -C backend/go_orchestrator build -o "$PWD/dist/dc-bins/devcouncil" ./cmd/devcouncil
+          cp rust/target/release/devmap dist/dc-bins/devmap
+          cp rust/target/debug/dcverify dist/dc-bins/dcverify
+          cp rust/target/debug/dcstore dist/dc-bins/dcstore
+          cp rust/target/debug/dcgrep dist/dc-bins/dcgrep
+          chmod +x dist/dc-bins/*
+
+      - name: Upload shared binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: devcouncil-shared-bins
+          path: dist/dc-bins
+          retention-days: 1
+
+  ci:
+    needs: [detect-changes, build-shared-binaries]
+    if: ${{ !cancelled() && needs.detect-changes.outputs.docs_only != 'true' && (needs.build-shared-binaries.result == 'success' || needs.build-shared-binaries.result == 'skipped') }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      shared-bins-artifact: ${{ needs.build-shared-binaries.result == 'success' && 'devcouncil-shared-bins' || '' }}
+      run-conformance: ${{ needs.detect-changes.outputs.rust_kernel == 'true' || needs.detect-changes.outputs.analysis_plane == 'true' || needs.detect-changes.outputs.go_orchestrator == 'true' }}
+
+  compile:
+    needs: [detect-changes]
+    if: ${{ needs.detect-changes.outputs.docs_only != 'true' && (needs.detect-changes.outputs.rust_kernel == 'true' || needs.detect-changes.outputs.analysis_plane == 'true' || needs.detect-changes.outputs.go_orchestrator == 'true') }}
+    uses: ./.github/workflows/compile.yml
+    with:
+      run-go: ${{ needs.detect-changes.outputs.go_orchestrator == 'true' || needs.detect-changes.outputs.analysis_plane == 'true' }}
+      run-rust: ${{ needs.detect-changes.outputs.rust_kernel == 'true' || needs.detect-changes.outputs.analysis_plane == 'true' }}
+
+  rust:
+    needs: [detect-changes, build-shared-binaries]
+    if: ${{ !cancelled() && needs.detect-changes.outputs.rust_kernel == 'true' && (needs.build-shared-binaries.result == 'success' || needs.build-shared-binaries.result == 'skipped') }}
+    uses: ./.github/workflows/rust.yml
+    with:
+      shared-bins-artifact: ${{ needs.build-shared-binaries.result == 'success' && 'devcouncil-shared-bins' || '' }}
+
+  analysis-plane:
+    needs: [detect-changes, build-shared-binaries]
+    if: ${{ !cancelled() && needs.detect-changes.outputs.analysis_plane == 'true' && (needs.build-shared-binaries.result == 'success' || needs.build-shared-binaries.result == 'skipped') }}
+    uses: ./.github/workflows/analysis-plane.yml
+    with:
+      shared-bins-artifact: ${{ needs.build-shared-binaries.result == 'success' && 'devcouncil-shared-bins' || '' }}
+
+  selected-tests:
+    needs: [detect-changes, build-shared-binaries]
+    if: ${{ !cancelled() && (needs.detect-changes.outputs.rust_kernel == 'true' || needs.detect-changes.outputs.analysis_plane == 'true' || needs.detect-changes.outputs.go_orchestrator == 'true') && (needs.build-shared-binaries.result == 'success' || needs.build-shared-binaries.result == 'skipped') }}
+    uses: ./.github/workflows/selected-tests.yml
+    with:
+      shared-bins-artifact: ${{ needs.build-shared-binaries.result == 'success' && 'devcouncil-shared-bins' || '' }}
+
+  consumer-compat:
+    needs: [detect-changes, build-shared-binaries]
+    if: ${{ !cancelled() && (needs.detect-changes.outputs.rust_kernel == 'true' || needs.detect-changes.outputs.analysis_plane == 'true' || needs.detect-changes.outputs.go_orchestrator == 'true') && needs.build-shared-binaries.result == 'success' }}
+    uses: ./.github/workflows/consumer-compat.yml
+    with:
+      shared-bins-artifact: devcouncil-shared-bins
+    secrets: inherit
+
+  npm-publish:
+    needs: [detect-changes]
+    if: ${{ needs.detect-changes.outputs.npm_packaging == 'true' || needs.detect-changes.outputs.release_files == 'true' }}
+    uses: ./.github/workflows/npm-publish.yml
+
+  gate:
+    name: gate
+    if: always()
+    needs:
+      - detect-changes
+      - docs-checks
+      - build-shared-binaries
+      - ci
+      - compile
+      - rust
+      - analysis-plane
+      - selected-tests
+      - consumer-compat
+      - npm-publish
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    env:
+      RESULT_DETECT_CHANGES: ${{ needs.detect-changes.result }}
+      RESULT_DOCS_CHECKS: ${{ needs.docs-checks.result }}
+      RESULT_BUILD_SHARED_BINARIES: ${{ needs.build-shared-binaries.result }}
+      RESULT_CI: ${{ needs.ci.result }}
+      RESULT_COMPILE: ${{ needs.compile.result }}
+      RESULT_RUST: ${{ needs.rust.result }}
+      RESULT_ANALYSIS_PLANE: ${{ needs.analysis-plane.result }}
+      RESULT_SELECTED_TESTS: ${{ needs.selected-tests.result }}
+      RESULT_CONSUMER_COMPAT: ${{ needs.consumer-compat.result }}
+      RESULT_NPM_PUBLISH: ${{ needs.npm-publish.result }}
+    steps:
+      - name: Aggregate router results
+        run: |
+          set -euo pipefail
+          failed=0
+          if [ "$RESULT_DETECT_CHANGES" != "success" ]; then
+            echo "::error::detect-changes concluded with: $RESULT_DETECT_CHANGES"
+            failed=1
+          fi
+          check_result() {
+            local name="$1"
+            local result="$2"
+            printf '%-24s %s\n' "$name" "$result"
+            case "$result" in
+              success|skipped) ;;
+              *)
+                echo "::error::$name concluded with: $result"
+                failed=1
+                ;;
+            esac
+          }
+          check_result "docs-checks" "$RESULT_DOCS_CHECKS"
+          check_result "build-shared-binaries" "$RESULT_BUILD_SHARED_BINARIES"
+          check_result "ci" "$RESULT_CI"
+          check_result "compile" "$RESULT_COMPILE"
+          check_result "rust" "$RESULT_RUST"
+          check_result "analysis-plane" "$RESULT_ANALYSIS_PLANE"
+          check_result "selected-tests" "$RESULT_SELECTED_TESTS"
+          check_result "consumer-compat" "$RESULT_CONSUMER_COMPAT"
+          check_result "npm-publish" "$RESULT_NPM_PUBLISH"
+          exit "$failed"

@@ -3,8 +3,18 @@ name: CI
 on:
   push:
     branches: ["main"]
-  pull_request:
-    branches: ["main"]
+  workflow_call:
+    inputs:
+      shared-bins-artifact:
+        description: "Optional prebuilt shared binaries artifact name from ci-router.yml"
+        required: false
+        type: string
+        default: ""
+      run-conformance:
+        description: "Run MCP stdio conformance and PR gate regression suites"
+        required: false
+        type: boolean
+        default: true
   # Run by hand on a branch, so a fix is verified before its PR exists.
   workflow_dispatch:
 
@@ -140,6 +150,7 @@ jobs:
 
   mcp-conformance:
     name: MCP Stdio Conformance
+    if: ${{ inputs.run-conformance != false }}
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
@@ -155,13 +166,32 @@ jobs:
           cache-dependency-path: backend/go_orchestrator/go.mod
 
       - name: Set up Gusset
+        if: ${{ inputs.shared-bins-artifact == '' }}
         uses: ./.github/actions/setup-gusset
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ inputs.shared-bins-artifact == '' }}
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
           workspaces: rust
+
+      - name: Download shared binaries
+        if: ${{ inputs.shared-bins-artifact != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ inputs.shared-bins-artifact }}
+          path: ${{ runner.temp }}/dc-bins
+
+      - name: Stage shared devcouncil and devmap binaries
+        if: ${{ inputs.shared-bins-artifact != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p rust/target/release
+          cp "${RUNNER_TEMP}/dc-bins/devcouncil" "${RUNNER_TEMP}/devcouncil"
+          cp "${RUNNER_TEMP}/dc-bins/devmap" rust/target/release/devmap
+          chmod +x "${RUNNER_TEMP}/devcouncil" rust/target/release/devmap
 
       - name: Test conformance runner
         working-directory: tools/mcp-conformance
@@ -175,8 +205,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd backend/go_orchestrator && go build -o "${RUNNER_TEMP}/devcouncil" ./cmd/devcouncil)
-          (cd rust && cargo build --release --locked -p devmap-cli --bin devmap)
+          if [ ! -x "${RUNNER_TEMP}/devcouncil" ]; then
+            (cd backend/go_orchestrator && go build -o "${RUNNER_TEMP}/devcouncil" ./cmd/devcouncil)
+          fi
+          if [ ! -x rust/target/release/devmap ]; then
+            (cd rust && cargo build --release --locked -p devmap-cli --bin devmap)
+          fi
           (cd tools/mcp-conformance && go build -o "${RUNNER_TEMP}/mcp-conformance" .)
 
       - name: Run stdio conformance against devcouncil mcp
@@ -209,6 +243,7 @@ jobs:
 
   prgate-regression-gate:
     name: PR Gate Corpus Regression Gate
+    if: ${{ inputs.run-conformance != false }}
     timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
@@ -224,15 +259,33 @@ jobs:
           cache-dependency-path: benchmarks/prgate-eval/go.mod
 
       - name: Set up Rust
+        if: ${{ inputs.shared-bins-artifact == '' }}
         uses: ./.github/actions/setup-rust
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ inputs.shared-bins-artifact == '' }}
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
           workspaces: rust
 
+      - name: Download shared dcverify binary
+        if: ${{ inputs.shared-bins-artifact != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ inputs.shared-bins-artifact }}
+          path: ${{ runner.temp }}/dc-bins
+
+      - name: Stage shared dcverify binary
+        if: ${{ inputs.shared-bins-artifact != '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p rust/target/debug
+          cp "${RUNNER_TEMP}/dc-bins/dcverify" rust/target/debug/dcverify
+          chmod +x rust/target/debug/dcverify
+
       - name: Build dcverify
+        if: ${{ inputs.shared-bins-artifact == '' }}
         working-directory: rust
         run: cargo build --locked -p dc-verify --bin dcverify
 

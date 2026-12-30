@@ -12,9 +12,12 @@ import {
   interpret,
   membersOutOfScope,
   pipesCurlToShell,
+  pullRequestTopologyFailures,
   readWorkflows,
+  ROUTED_PR_WORKFLOWS,
   rustlabelGoldenMissing,
   tslabelGoldenMissing,
+  triggersWorkflowCall,
   cargoStepsMissingLocked,
   cargoFeatures,
   featureOffConfigs,
@@ -368,6 +371,177 @@ if [[ "$1" == list ]]; then printf '%s\\n' m/cmd/devcouncil m/cmd/devcouncil-app
       } finally {
         rmSync(tmp, { recursive: true, force: true });
       }
+    });
+  });
+
+  describe("pull_request ci-router topology", () => {
+    const validRouter = `name: ci-router
+on:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-router-\${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      rust_kernel: \${{ steps.classify.outputs.rust_kernel }}
+      analysis_plane: \${{ steps.classify.outputs.analysis_plane }}
+      go_orchestrator: \${{ steps.classify.outputs.go_orchestrator }}
+      npm_packaging: \${{ steps.classify.outputs.npm_packaging }}
+      release_files: \${{ steps.classify.outputs.release_files }}
+      docs_only: \${{ steps.classify.outputs.docs_only }}
+    steps:
+      - id: classify
+        run: echo rust/testsupport/
+  build-shared-binaries:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          cargo build --locked -p devmap-cli --bin devmap
+          cargo build --locked -p dc-verify --bin dcverify -p dc-store --bin dcstore -p dc-grep --bin dcgrep
+          go build -o devcouncil ./cmd/devcouncil
+  gate:
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+`;
+    const reusable = (extra = "") => `on:\n  workflow_call:\n  push:\n    branches: [main]\n${extra}jobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n`;
+
+    it("accepts a single ci-router.yml with reusable routed workflows", () => {
+      const wfs = {
+        "ci-router.yml": validRouter,
+        ...Object.fromEntries(ROUTED_PR_WORKFLOWS.map((name) => [name, reusable()])),
+      };
+      assert.deepEqual(pullRequestTopologyFailures(wfs), []);
+    });
+
+    it("fails when multiple pull_request workflows duplicate cargo or go builds", () => {
+      const dup = {
+        "ci-router.yml": validRouter,
+        "rust.yml": "on:\n  pull_request:\njobs:\n  t:\n    steps:\n      - run: cargo test --locked --workspace\n",
+        "compile.yml": "on:\n  pull_request:\njobs:\n  t:\n    steps:\n      - run: go vet ./...\n",
+      };
+      const failures = pullRequestTopologyFailures(dup);
+      assert.ok(failures.some((f) => f.includes("rust.yml: must not trigger directly on pull_request")), JSON.stringify(failures));
+      assert.ok(failures.some((f) => f.includes("multiple pull_request workflows invoke cargo")), JSON.stringify(failures));
+      assert.ok(failures.some((f) => f.includes("multiple pull_request workflows invoke go")), JSON.stringify(failures));
+    });
+
+    it("fails when ci-router.yml is missing, filters pull_request, requests write permissions, or routes pr-gate.yml", () => {
+      assert.ok(pullRequestTopologyFailures({}).some((f) => f.includes("missing .github/workflows/ci-router.yml")));
+      const filtered = validRouter.replace("  pull_request:\n", "  pull_request:\n    paths:\n      - rust/**\n");
+      assert.ok(pullRequestTopologyFailures({ "ci-router.yml": filtered }).some((f) => f.includes("unfiltered pull_request")));
+      const writable = validRouter.replace("  contents: read", "  contents: read\n  pull-requests: write");
+      assert.ok(pullRequestTopologyFailures({ "ci-router.yml": writable }).some((f) => f.includes("must not request write permissions")));
+      const routesPrGate = validRouter + "  bad:\n    uses: ./.github/workflows/pr-gate.yml\n";
+      assert.ok(pullRequestTopologyFailures({ "ci-router.yml": routesPrGate }).some((f) => f.includes("pr-gate.yml")));
+    });
+
+    it("detects workflow_call in block and flow forms", () => {
+      assert.equal(triggersWorkflowCall("on:\n  workflow_call:\njobs: {}\n"), true);
+      assert.equal(triggersWorkflowCall("on: [push, workflow_call]\njobs: {}\n"), true);
+      assert.equal(triggersWorkflowCall("on:\n  pull_request:\njobs: {}\n"), false);
+    });
+
+    it("classifies Rust kernel, docs-only, npm packaging, and testsupport paths accurately in ci-router.yml", () => {
+      const router = readFileSync(fileURLToPath(new URL("../.github/workflows/ci-router.yml", import.meta.url)), "utf8");
+      const classifyBody = runBodies(router).find((b) => b.includes("CHANGED_FILES_OVERRIDE"));
+      assert.ok(classifyBody, "ci-router.yml classify step not found");
+      const runClassify = (files) => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "dc-router-"));
+        try {
+          const outFile = path.join(tmp, "out");
+          writeFileSync(outFile, "");
+          const res = spawnSync("bash", ["-e", "-c", classifyBody], {
+            encoding: "utf8",
+            env: {
+              ...process.env,
+              GITHUB_OUTPUT: outFile,
+              CHANGED_FILES_OVERRIDE: files.join("\n"),
+              BASE_SHA: "0".repeat(40),
+              HEAD_SHA: "1".repeat(40),
+            },
+          });
+          assert.equal(res.status, 0, res.stdout + res.stderr);
+          return Object.fromEntries(
+            readFileSync(outFile, "utf8")
+              .trim()
+              .split("\n")
+              .filter(Boolean)
+              .map((line) => line.split("=")),
+          );
+        } finally {
+          rmSync(tmp, { recursive: true, force: true });
+        }
+      };
+
+      const rustKernel = runClassify(["rust/devmap-resolve/src/lib.rs"]);
+      assert.equal(rustKernel.rust_kernel, "true");
+      assert.equal(rustKernel.analysis_plane, "true");
+      assert.equal(rustKernel.go_orchestrator, "false");
+      assert.equal(rustKernel.npm_packaging, "false");
+      assert.equal(rustKernel.release_files, "false");
+      assert.equal(rustKernel.docs_only, "false");
+
+      const docsOnly = runClassify(["README.md", "docs/architecture.md"]);
+      assert.equal(docsOnly.docs_only, "true");
+      assert.equal(docsOnly.rust_kernel, "false");
+      assert.equal(docsOnly.analysis_plane, "false");
+      assert.equal(docsOnly.go_orchestrator, "false");
+      assert.equal(docsOnly.npm_packaging, "false");
+
+      const testsupport = runClassify(["README.md", "rust/testsupport/restriction.rs"]);
+      assert.equal(testsupport.docs_only, "false");
+      assert.equal(testsupport.rust_kernel, "true");
+
+      const npmOnly = runClassify(["bin/devcouncil.js"]);
+      assert.equal(npmOnly.npm_packaging, "true");
+      assert.equal(npmOnly.rust_kernel, "false");
+      assert.equal(npmOnly.docs_only, "false");
+    });
+
+    it("aggregates router gate results: passes with skipped jobs and fails on failure or cancellation", () => {
+      const router = readFileSync(fileURLToPath(new URL("../.github/workflows/ci-router.yml", import.meta.url)), "utf8");
+      const gateBody = runBodies(router).find((b) => b.includes("RESULT_DETECT_CHANGES"));
+      assert.ok(gateBody, "ci-router.yml gate step not found");
+      const baseEnv = {
+        RESULT_DETECT_CHANGES: "success",
+        RESULT_DOCS_CHECKS: "skipped",
+        RESULT_BUILD_SHARED_BINARIES: "success",
+        RESULT_CI: "success",
+        RESULT_COMPILE: "success",
+        RESULT_RUST: "success",
+        RESULT_ANALYSIS_PLANE: "skipped",
+        RESULT_SELECTED_TESTS: "success",
+        RESULT_CONSUMER_COMPAT: "success",
+        RESULT_NPM_PUBLISH: "skipped",
+      };
+      const runGate = (overrides = {}) =>
+        spawnSync("bash", ["-e", "-c", gateBody], {
+          encoding: "utf8",
+          env: { ...process.env, ...baseEnv, ...overrides },
+        });
+      assert.equal(runGate().status, 0);
+      assert.equal(
+        runGate({
+          RESULT_DOCS_CHECKS: "success",
+          RESULT_BUILD_SHARED_BINARIES: "skipped",
+          RESULT_CI: "skipped",
+          RESULT_COMPILE: "skipped",
+          RESULT_RUST: "skipped",
+          RESULT_SELECTED_TESTS: "skipped",
+          RESULT_CONSUMER_COMPAT: "skipped",
+        }).status,
+        0,
+        "docs-only run with skipped code workflows must pass gate",
+      );
+      assert.equal(runGate({ RESULT_RUST: "failure" }).status, 1, "failed reusable workflow must fail gate");
+      assert.equal(runGate({ RESULT_CI: "cancelled" }).status, 1, "cancelled reusable workflow must fail gate");
+      assert.equal(runGate({ RESULT_DETECT_CHANGES: "failure" }).status, 1, "failed detect-changes must fail gate");
     });
   });
 
