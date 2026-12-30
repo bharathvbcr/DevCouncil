@@ -970,3 +970,328 @@ pub fn exercise() -> Result<(), String> {
         r.edges
     );
 }
+
+/// A return type written by path names the type at that path. A repository
+/// type that only shares its last segment is another type.
+#[test]
+fn a_path_qualified_return_type_is_not_a_repository_namesake() {
+    let lock_rs = "\
+pub struct MutexGuard<T>(T);
+impl<T> MutexGuard<T> { pub fn len(&self) -> usize { 0 } }
+pub struct Response<T>(T);
+impl<T> Response<T> {
+    pub fn status(&self) {}
+    pub fn mk() -> http::Response<u8> { todo!() }
+}
+pub struct Plain;
+impl Plain { pub fn poke(&self) {} }
+pub struct App<T>(T);
+impl<T> App<T> { pub fn run(&self) {} }
+pub struct Holder;
+impl Holder {
+    pub fn resp(&self) -> http::Response<u8> { todo!() }
+    pub fn plain(&self) -> other::Plain { todo!() }
+    pub fn app(&self) -> crate::lock::App<u8> { todo!() }
+}
+";
+    let imp_rs = "\
+use http::Response;
+pub fn imported() -> Response<u8> { todo!() }
+";
+    let lib_rs = "\
+mod lock;
+mod imp;
+use crate::lock as lk;
+use http as h;
+use lock::Holder;
+use crate::deep::cell::{self};
+pub use crate::deep::cell as cellar;
+mod deep;
+fn guard() -> std::sync::MutexGuard<'static, Vec<u8>> { todo!() }
+fn resp() -> http::Response<u8> { todo!() }
+fn aliased() -> h::Response<u8> { todo!() }
+fn plain() -> other::Plain { todo!() }
+fn maybe() -> Option<http::Response<u8>> { None }
+fn child() -> lock::App<u8> { todo!() }
+fn renamed() -> lk::App<u8> { todo!() }
+fn rooted() -> crate::lock::App<u8> { todo!() }
+fn handled() -> cell::Pod<u8> { todo!() }
+fn reexported() -> crate::cellar::Pod<u8> { todo!() }
+pub fn no_guard() { let g = guard(); g.len(); }
+pub fn no_resp() { let g = resp(); g.status(); }
+pub fn no_aliased() { let g = aliased(); g.status(); }
+pub fn no_plain() { let g = plain(); g.poke(); }
+pub fn no_maybe() { let g = maybe().unwrap(); g.status(); }
+pub fn no_imported() { let g = imp::imported(); g.status(); }
+pub fn no_imported_chain() { imp::imported().status(); }
+pub fn no_constructor() { use lock::Response; let g = Response::mk(); g.status(); }
+pub fn no_method(h: &Holder) { h.resp().status(); }
+pub fn no_plain_method(h: &Holder) { h.plain().poke(); }
+pub fn ok_child() { let g = child(); g.run(); }
+pub fn ok_renamed() { let g = renamed(); g.run(); }
+pub fn ok_rooted() { let g = rooted(); g.run(); }
+pub fn ok_method(h: &Holder) { h.app().run(); }
+pub fn ok_handled() { let g = handled(); g.open(); }
+pub fn ok_reexported() { let g = reexported(); g.open(); }
+";
+    let r = resolve(&[
+        ("src/lib.rs", lib_rs),
+        ("src/lock.rs", lock_rs),
+        ("src/imp.rs", imp_rs),
+        ("src/deep/mod.rs", "pub mod cell;\n"),
+        (
+            "src/deep/cell.rs",
+            "pub struct Pod<T>(T);\nimpl<T> Pod<T> { pub fn open(&self) {} }\n",
+        ),
+    ]);
+    for caller in ["ok_handled", "ok_reexported"] {
+        assert!(
+            r.has(
+                &format!("src/lib.rs::{caller}"),
+                "src/deep/cell.rs::Pod.open"
+            ),
+            "{caller} must reach Pod.open: {:?} {:?}",
+            r.edges,
+            r.reasons
+        );
+    }
+    for caller in ["ok_child", "ok_renamed", "ok_rooted", "ok_method"] {
+        assert!(
+            r.has(&format!("src/lib.rs::{caller}"), "src/lock.rs::App.run"),
+            "{caller} must reach App.run: {:?} {:?}",
+            r.edges,
+            r.reasons
+        );
+    }
+    let namesakes = [
+        "src/lock.rs::MutexGuard.len",
+        "src/lock.rs::Response.status",
+        "src/lock.rs::Plain.poke",
+    ];
+    let wrong: Vec<_> = r
+        .edges
+        .iter()
+        .filter(|(_, target, kind)| kind == "Calls" && namesakes.contains(&target.as_str()))
+        .collect();
+    assert!(wrong.is_empty(), "bound to a namesake: {wrong:?}");
+}
+
+/// A crate root whose names a macro may supply still names its own types.
+#[test]
+fn a_path_through_a_macro_bearing_module_still_reaches_its_type() {
+    let lib_rs = "\
+mod app;
+mod page;
+cfg_rt! { pub use app::App; }
+pub use http::Page;
+fn mk() -> crate::App<u8> { todo!() }
+fn mk_page() -> crate::Page<u8> { todo!() }
+pub fn go() { let a = mk(); a.run(); }
+pub fn go_page() { let p = mk_page(); p.turn(); }
+";
+    let app_rs = "pub struct App<T>(T);\nimpl<T> App<T> { pub fn run(&self) {} }\n";
+    let page_rs = "pub struct Page<T>(T);\nimpl<T> Page<T> { pub fn turn(&self) {} }\n";
+    let r = resolve(&[
+        ("src/lib.rs", lib_rs),
+        ("src/app.rs", app_rs),
+        ("src/page.rs", page_rs),
+    ]);
+    assert!(
+        r.has("src/lib.rs::go", "src/app.rs::App.run"),
+        "{:?} {:?}",
+        r.edges,
+        r.reasons
+    );
+    assert!(
+        !r.has("src/lib.rs::go_page", "src/page.rs::Page.turn"),
+        "crate::Page is http's: {:?}",
+        r.edges
+    );
+}
+
+/// A crate that declares its own `HashMap` means that one; a file that writes
+/// the standard library's does not.
+#[test]
+fn a_repository_that_declares_a_std_collection_name_keeps_its_edges() {
+    for name in ["HashMap", "VecDeque", "BTreeMap", "HashSet", "BTreeSet"] {
+        let lib_rs = "\
+mod std_user;
+pub struct NAME<K, V>(K, V);
+impl<K, V> NAME<K, V> {
+    pub fn probe_it(&self) {}
+    pub fn again(&self) -> NAME<K, V> { todo!() }
+}
+pub fn go_chain(m: &NAME<u8, u8>) { m.again().probe_it(); }
+pub fn mk_opt() -> Option<NAME<u8, u8>> { None }
+pub fn go_opt() { let m = mk_opt().unwrap(); m.probe_it(); }
+"
+        .replace("NAME", name);
+        let std_rs = "\
+use std::collections::NAME;
+pub fn mk_std() -> Option<NAME<u8, u8>> { None }
+pub fn go_std() { let m = mk_std().unwrap(); m.probe_it(); }
+pub fn mk_path() -> Option<std::collections::NAME<u8, u8>> { None }
+pub fn go_path() { let m = mk_path().unwrap(); m.probe_it(); }
+"
+        .replace("NAME", name);
+        let r = resolve(&[("src/lib.rs", &lib_rs), ("src/std_user.rs", &std_rs)]);
+        let probe = format!("src/lib.rs::{name}.probe_it");
+        for caller in ["go_chain", "go_opt"] {
+            assert!(
+                r.has(&format!("src/lib.rs::{caller}"), &probe),
+                "{name} {caller}: {:?} {:?}",
+                r.edges,
+                r.reasons
+            );
+        }
+        for caller in ["go_std", "go_path"] {
+            assert!(
+                !r.has(&format!("src/std_user.rs::{caller}"), &probe),
+                "{name} {caller} means the standard library's: {:?}",
+                r.edges
+            );
+        }
+    }
+}
+
+/// `p.read()` on a raw pointer is the pointer's own `read`.
+#[test]
+fn a_raw_pointer_return_does_not_lend_its_pointees_methods() {
+    let r = resolve(&[(
+        "src/lib.rs",
+        "\
+pub struct Slot<T>(T);
+impl<T> Slot<T> {
+    pub fn read(&self) {}
+    pub fn next(&self) -> *mut Slot<u8> { todo!() }
+    pub fn head() -> *mut Slot<u8> { todo!() }
+}
+pub fn raw() -> *const Slot<u8> { todo!() }
+pub fn maybe() -> Option<*mut Slot<u8>> { None }
+pub fn by_ref() -> &'static Slot<u8> { todo!() }
+pub fn go() { let p = raw(); unsafe { p.read(); } }
+pub fn go_maybe() { let p = maybe().unwrap(); unsafe { p.read(); } }
+pub fn go_head() { let p = Slot::head(); unsafe { p.read(); } }
+pub fn go_next(s: &Slot<u8>) { unsafe { s.next().read(); } }
+pub fn ok_ref() { let p = by_ref(); p.read(); }
+",
+    )]);
+    let readers: Vec<&str> = r
+        .edges
+        .iter()
+        .filter(|(_, target, kind)| kind == "Calls" && target == "src/lib.rs::Slot.read")
+        .map(|(source, _, _)| source.as_str())
+        .collect();
+    assert_eq!(readers, ["src/lib.rs::ok_ref"], "{:?}", r.reasons);
+}
+
+/// `ziplike::ziplike(1)` and `ziplike(1).step()` have the same receiver text.
+/// A generic return type on the function must not hide the module's functions.
+#[test]
+fn a_module_named_after_a_generic_function_keeps_its_calls() {
+    let r = resolve(&[
+        (
+            "src/lib.rs",
+            "\
+mod ziplike;
+pub mod fut;
+pub use ziplike::ziplike;
+pub fn go() { ziplike::ziplike(1); }
+pub fn go_other() { ziplike::helper(); }
+pub fn go_value() { ziplike(1).step(); }
+",
+        ),
+        (
+            "src/ziplike.rs",
+            "\
+pub struct Zip<T>(T);
+impl<T> Zip<T> { pub fn step(&self) {} }
+pub fn ziplike<T>(t: T) -> Zip<T> { Zip(t) }
+pub fn helper() {}
+",
+        ),
+        (
+            "src/fut/mod.rs",
+            "pub mod join;\npub mod all;\npub use join::join;\n",
+        ),
+        (
+            "src/fut/join.rs",
+            "\
+pub struct Join<T>(T);
+pub fn join<T>(t: T) -> Join<T> { Join(t) }
+pub(crate) fn pin_all() {}
+",
+        ),
+        (
+            "src/fut/all.rs",
+            "use super::join;\npub fn go_all() { join::pin_all(); }\n",
+        ),
+    ]);
+    for (source, target) in [
+        ("src/lib.rs::go", "src/ziplike.rs::ziplike"),
+        ("src/lib.rs::go_other", "src/ziplike.rs::helper"),
+        ("src/lib.rs::go_value", "src/ziplike.rs::Zip.step"),
+        ("src/fut/all.rs::go_all", "src/fut/join.rs::pin_all"),
+    ] {
+        assert!(
+            r.has(source, target),
+            "{source} -> {target}: {:?} {:?}",
+            r.edges,
+            r.reasons
+        );
+    }
+}
+
+/// `w::x::Thing` beside an inline `mod w { pub mod x; }` is this crate's type,
+/// and a name an inline module re-exports from another crate is not.
+#[test]
+fn a_return_type_path_through_an_inline_module_reaches_its_type() {
+    let r = resolve(&[
+        (
+            "src/lib.rs",
+            "\
+mod w { pub mod x; }
+mod gen { include!(\"gen_x.rs\"); }
+mod out { pub use http::Page; }
+pub fn a() -> w::x::Thing<u8> { todo!() }
+pub fn go() { let t = a(); t.act(); }
+pub fn g() -> gen::Gen { todo!() }
+pub fn go_gen() { let t = g(); t.act(); }
+pub fn p() -> out::Page<u8> { todo!() }
+pub fn no_page() { let t = p(); t.turn(); }
+pub fn q() -> crate::out::Page<u8> { todo!() }
+pub fn no_rooted_page() { let t = q(); t.turn(); }
+",
+        ),
+        (
+            "src/w/x.rs",
+            "pub struct Thing<T>(T);\nimpl<T> Thing<T> { pub fn act(&self) {} }\n",
+        ),
+        (
+            "src/gen_x.rs",
+            "pub struct Gen;\nimpl Gen { pub fn act(&self) {} }\n",
+        ),
+        (
+            "src/page.rs",
+            "pub struct Page<T>(T);\nimpl<T> Page<T> { pub fn turn(&self) {} }\n",
+        ),
+    ]);
+    for (source, target) in [
+        ("src/lib.rs::go", "src/w/x.rs::Thing.act"),
+        ("src/lib.rs::go_gen", "src/gen_x.rs::Gen.act"),
+    ] {
+        assert!(
+            r.has(source, target),
+            "{source} -> {target}: {:?} {:?}",
+            r.edges,
+            r.reasons
+        );
+    }
+    for source in ["src/lib.rs::no_page", "src/lib.rs::no_rooted_page"] {
+        assert!(
+            !r.has(source, "src/page.rs::Page.turn"),
+            "{source} means http's Page: {:?}",
+            r.edges
+        );
+    }
+}

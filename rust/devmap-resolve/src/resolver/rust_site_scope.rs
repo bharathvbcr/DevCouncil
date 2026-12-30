@@ -1248,6 +1248,18 @@ impl RustFileScope {
         Some(module)
     }
 
+    /// Whether the module `parent_module` writes a `mod name { .. }` body, once
+    /// or under several `#[cfg]`s.
+    pub(super) fn declares_inline_module(&self, parent_module: usize, name: &str) -> bool {
+        self.scopes.iter().skip(1).any(|scope| {
+            scope.module
+                && scope.name == name
+                && scope
+                    .parent
+                    .is_some_and(|parent| self.module_of(parent) == parent_module)
+        })
+    }
+
     fn child_module(&self, parent_module: usize, name: &str) -> Option<usize> {
         let mut found: Option<usize> = None;
         for i in 1..self.scopes.len() {
@@ -2459,6 +2471,85 @@ impl Resolver {
         self.rust_type_origin(file, site_scope_id, type_path)
     }
 
+    /// [`Self::rust_resolve_type_path_origin`] for a path written at module
+    /// level in the module `scope_id`.
+    pub(super) fn rust_type_path_origin_in(
+        &self,
+        file: &str,
+        scope_id: usize,
+        type_path: &str,
+    ) -> Option<(String, String)> {
+        let site_pos = self
+            .rust_site_scope
+            .get(file)
+            .and_then(|scope| scope.scopes.get(scope_id))
+            .map_or(0, |scope| scope.start);
+        self.rust_resolve_type_path_origin(file, site_pos, scope_id, type_path)
+            .one()
+    }
+
+    /// `path` with a first segment that a module-level `use` binds replaced by
+    /// what that `use` names: under `use crate::lock as lk;`, `lk::App` is
+    /// `crate::lock::App`. A path no `use` starts comes back unchanged; one
+    /// whose first segment several differing imports bind is no path.
+    pub(super) fn rust_path_through_use(
+        &self,
+        file: &str,
+        scope_id: usize,
+        path: &str,
+    ) -> Option<String> {
+        let mut path = path.to_string();
+        let Some(scope) = self.rust_site_scope.get(file) else {
+            return Some(path);
+        };
+        // A `use rand::rand;` names itself again; each name is read once.
+        let mut read: BTreeSet<&str> = BTreeSet::new();
+        while let Some((root, rest)) = path.split_once("::") {
+            let Some((name, imports)) = scope.named.get_key_value(root) else {
+                break;
+            };
+            let mut targets: Vec<(&str, &str)> = imports
+                .iter()
+                .filter(|import| import.scope == scope_id)
+                .map(|import| (import.specifier.as_str(), import.imported.as_str()))
+                .collect();
+            targets.sort_unstable();
+            targets.dedup();
+            let (specifier, imported) = match targets.as_slice() {
+                [] => break,
+                [only] => *only,
+                _ => return None,
+            };
+            if !read.insert(name) {
+                break;
+            }
+            path = format!("{specifier}::{imported}::{rest}");
+        }
+        Some(path)
+    }
+
+    /// The indexed file of the module that `name` is a handle on in module
+    /// `scope_id` of `file`: `registry` under `use crate::registry::{self};`,
+    /// `subprocess` under `use dc_proc as subprocess;`.
+    pub(super) fn rust_module_handle(
+        &self,
+        file: &str,
+        scope_id: usize,
+        name: &str,
+    ) -> Option<&str> {
+        let imported_as_item = self.rust_site_scope.get(file).is_some_and(|scope| {
+            scope
+                .named
+                .get(name)
+                .is_some_and(|imports| imports.iter().any(|import| import.scope == scope_id))
+        });
+        if imported_as_item {
+            return None;
+        }
+        let (module_file, _) = self.import_bindings.get(file)?.get(name)?;
+        Some(module_file)
+    }
+
     /// Resolve a multi-hit Rust method on `type_path` (bare or qualified) at
     /// `file` / `scope` via `rust_resolve_type_path_origin` + `rust_pick_method`.
     pub(super) fn rust_pick_method_for_type_path(
@@ -2479,10 +2570,7 @@ impl Resolver {
         let scope_id = site_scope
             .module_scope_for_path_str(module_path)
             .unwrap_or(0);
-        let site_pos = site_scope.scopes.get(scope_id).map_or(0, |s| s.start);
-        let home = self
-            .rust_resolve_type_path_origin(file, site_pos, scope_id, type_path)
-            .one()?;
+        let home = self.rust_type_path_origin_in(file, scope_id, type_path)?;
         match self.rust_pick_method(&home, hits, method, file, scope_id) {
             RustPick::One(picked) => Some(picked),
             RustPick::None | RustPick::Abstain(_) => None,
