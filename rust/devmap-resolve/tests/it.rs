@@ -56,6 +56,8 @@ mod calls_target_callables_only;
 #[cfg(feature = "parse")]
 mod captured_receiver_attribution;
 #[cfg(feature = "parse")]
+mod chained_receiver_diagnostics;
+#[cfg(feature = "parse")]
 mod commonjs_member_exports;
 #[cfg(feature = "parse")]
 mod commonjs_require_bindings;

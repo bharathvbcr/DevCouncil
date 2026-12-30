@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use super::call_chain::CallChains;
 use super::ts_chain_types::TsChainMember;
 use super::*;
 
@@ -307,7 +308,17 @@ use super::*;
 /// the function below it, and in Rust `a::b::foo(a::b)` no longer hides the
 /// argument's unresolved row in one. Stored Python edges and Rust unresolved rows
 /// of such files are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "52";
+///
+/// 53: a step of a call chain that cannot be typed no longer answers with the
+/// type of the chain's first value, and more steps are typed (Rust above all,
+/// some Python, JS/TS and Swift). A Rust function's generic return type is read
+/// by its path. C, C++, Objective-C, CUDA and PowerShell names of the standard
+/// library are `Builtin` unless the repository declares them, and more DOM names
+/// are `HostGlobal`. SQL routines bind without regard to letter case and by the
+/// schema a call names. The saved resolver snapshot gains a table. A Go file
+/// reached only through a build-variant call counts as wired. Stored edges,
+/// unresolved rows and dead verdicts of these languages are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "53";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -2053,6 +2064,8 @@ impl Resolver {
             Default::default()
         };
 
+        let call_chains = CallChains::new(ext, family);
+
         // The Go type evaluator's per-file tables; `None` for a file
         // with no extracted Go facts, which leaves its calls to the
         // name-based ladder below.
@@ -2266,6 +2279,7 @@ impl Resolver {
             // declares, derefs to, inherits and is blanket-supplied no
             // member of this name (set by the typed-receiver rung).
             let mut rust_member_miss = false;
+            let mut chain_outcome: Option<receiver_types::ChainReceiverOutcome> = None;
             let mut rust_derived_clone = false;
             let mut typed_member_absent = false;
             // A Rust call the receiver's wrapper answers itself
@@ -2456,50 +2470,91 @@ impl Resolver {
                 let is_go_import = go_index
                     .as_ref()
                     .is_some_and(|index| self.go_receiver_is_import(&ext.file_path, index, call));
-                if let Some(class_type) = if is_type_qualifier_chain
+                let resolved_receiver = if is_type_qualifier_chain
                     || is_go_import
                     || ts_member != TsChainMember::NotDecided
                     || resolution.is_some()
                 {
                     None
                 } else if let Some(chain) = receiver_chain {
-                    self.resolve_structured_receiver_chain(
+                    match self.resolve_structured_receiver_chain(
                         &ext.file_path,
                         call.caller_symbol.as_deref(),
                         chain,
                         site_binding,
-                    )
+                    ) {
+                        Some(receiver_types::ChainReceiverOutcome::Resolved(ty)) => Some(ty),
+                        Some(hop @ receiver_types::ChainReceiverOutcome::UninferredHop { .. }) => {
+                            chain_outcome = Some(hop);
+                            None
+                        }
+                        None => None,
+                    }
                 } else {
                     match call_result {
                         Some(result_type) => result_type,
-                        None => self.receiver_type_for(
-                            &ext.file_path,
-                            call.caller_symbol.as_deref(),
-                            recv,
-                            site_binding,
-                        ),
+                        None => {
+                            let outcome = self.call_receiver_outcome(
+                                ext,
+                                call,
+                                recv,
+                                site_binding,
+                                &call_chains,
+                            );
+                            match outcome {
+                                Some(receiver_types::ChainReceiverOutcome::Resolved(ty)) => {
+                                    Some(ty)
+                                }
+                                unread => {
+                                    chain_outcome = unread;
+                                    None
+                                }
+                            }
+                        }
+                    }
+                };
+                if family == LangFamily::Rust
+                    && matches!(
+                        chain_outcome,
+                        Some(receiver_types::ChainReceiverOutcome::UninferredHop { .. })
+                    )
+                {
+                    if let Some((target_file, target_symbol)) = self.rust_method_of_untyped_chain(
+                        ext,
+                        call,
+                        recv,
+                        site_binding,
+                        &call_chains,
+                    ) {
+                        resolution = Some(Arc::new(Resolution::UniqueGlobal {
+                            target_symbol,
+                            target_file,
+                            family,
+                        }));
                     }
                 }
-                .filter(|_| family.admits(family))
-                .filter(|ty| {
-                    family != LangFamily::Rust
-                        || site_binding.is_some()
-                        || !self.rust_receiver_is_module_of(
+                if let Some(class_type) = resolved_receiver
+                    .filter(|_| family.admits(family))
+                    .filter(|ty| {
+                        family != LangFamily::Rust
+                            || site_binding.is_some()
+                            || !self.rust_receiver_is_module_of(
+                                &ext.file_path,
+                                recv,
+                                ty,
+                                &call.callee_name,
+                                Site::of(call.span.start_byte),
+                            )
+                    })
+                    .and_then(|ty| {
+                        self.rust_generic_receiver_type(
                             &ext.file_path,
-                            recv,
+                            family,
+                            call.caller_symbol.as_deref(),
                             ty,
-                            &call.callee_name,
-                            Site::of(call.span.start_byte),
                         )
-                })
-                .and_then(|ty| {
-                    self.rust_generic_receiver_type(
-                        &ext.file_path,
-                        family,
-                        call.caller_symbol.as_deref(),
-                        ty,
-                    )
-                }) {
+                    })
+                {
                     // Python names its class: the file's own `class`
                     // statement, else the import that bound it. A flat
                     // `type_methods` hit in another file's namesake is
@@ -4604,6 +4659,13 @@ impl Resolver {
                                         &call.callee_name,
                                     )
                                 })
+                                .or_else(|| {
+                                    chain_outcome.as_ref().and_then(|outcome| {
+                                        call.receiver_expr.as_deref().and_then(|recv| {
+                                            outcome.format_reason(recv, &call.callee_name)
+                                        })
+                                    })
+                                })
                                 .unwrap_or_else(|| {
                                     format!(
                                         "no resolution ladder rung matched {:?} in {} family {:?}",
@@ -4846,6 +4908,7 @@ impl Resolver {
                 family,
                 reference,
                 go_index.as_ref(),
+                &call_chains,
                 &mut go_ref_unresolved,
             ) {
                 edges.push(edge);

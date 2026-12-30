@@ -1329,7 +1329,12 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// collection field read through a typed name; and `*` under a Python file's
 /// `{file}::__all__` when the list is not only the literals written in it. An
 /// earlier payload has none of them.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "159";
+///
+/// 160 recovers SQL triggers, procedures and `CALL`s the grammar cannot read,
+/// gives the calls inside them to the routine, and records the schema a routine
+/// is declared in. A Rust function-pointer field has no collection element. An
+/// earlier payload of these files has other symbols, calls and spans.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "160";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

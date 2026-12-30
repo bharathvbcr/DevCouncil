@@ -1,3 +1,4 @@
+use super::call_chain::CallChains;
 use super::gotypes::GoMemberRef;
 use super::ts_chain_types::TsChainMember;
 use super::*;
@@ -30,6 +31,7 @@ impl Resolver {
         receiver: &str,
         name: &str,
         go_index: Option<&GoFileIndex>,
+        call_chains: &CallChains<'_>,
         go_unresolved: &mut Option<(UnresolvedClass, String)>,
     ) -> Option<ResolvedEdge> {
         // Go: evaluate non-call selector expressions (`recv.Field`,
@@ -171,12 +173,9 @@ impl Resolver {
                     );
                 }
             }
-            if let Some(class_type) = self.receiver_type_for(
-                &ext.file_path,
-                reference.enclosing_symbol.as_deref(),
-                receiver,
-                binding,
-            ) {
+            if let Some(class_type) =
+                self.read_receiver_type(ext, reference, receiver, binding, call_chains)
+            {
                 if let Some(((target_file, target_symbol), receiver_type)) = self
                     .receiver_field_through_deref(
                         ext,
@@ -284,12 +283,7 @@ impl Resolver {
                 }
             }
         }
-        let receiver_type = self.receiver_type_for(
-            &ext.file_path,
-            reference.enclosing_symbol.as_deref(),
-            receiver,
-            binding,
-        );
+        let receiver_type = self.read_receiver_type(ext, reference, receiver, binding, call_chains);
         // Python: a field/attribute read (`Engine(1).size`) or method value on
         // a class written at the reference, or of a typed receiver, through the
         // file's own class identity and the declared C3 bases — querying
@@ -924,6 +918,7 @@ impl Resolver {
         family: LangFamily,
         reference: &ExtractedReference,
         go_index: Option<&GoFileIndex>,
+        call_chains: &CallChains<'_>,
         go_unresolved: &mut Option<(UnresolvedClass, String)>,
     ) -> Option<ResolvedEdge> {
         let name = reference.name.rsplit('.').next().unwrap_or(&reference.name);
@@ -1134,6 +1129,7 @@ impl Resolver {
                 qualifier,
                 name,
                 go_index,
+                call_chains,
                 go_unresolved,
             ) {
                 return Some(edge);
@@ -1177,6 +1173,7 @@ impl Resolver {
                 receiver,
                 name,
                 go_index,
+                call_chains,
                 go_unresolved,
             ) {
                 return Some(edge);
