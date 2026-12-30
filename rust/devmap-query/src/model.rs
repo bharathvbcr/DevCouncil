@@ -1474,25 +1474,27 @@ pub struct LiteralReport {
     pub index_state: IndexState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_action: Option<RecoveryAction>,
+    #[serde(flatten)]
+    pub completeness: CompositeCompleteness,
     pub query: String,
     pub exact: bool,
     pub items: Vec<LiteralSite>,
     pub shown: u32,
     pub hidden: u32,
     pub total: u32,
-    pub truncated: bool,
     pub tokens_used: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub walk_incomplete: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "crate::honesty::HonestySummary::is_empty"
-    )]
-    pub honesty: crate::honesty::HonestySummary,
-    #[serde(default)]
-    pub source_freshness: SourceFreshness,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryHint>,
+}
+
+impl CompletenessReport for LiteralReport {
+    fn completeness(&self) -> &CompositeCompleteness {
+        &self.completeness
+    }
+
+    fn completeness_mut(&mut self) -> &mut CompositeCompleteness {
+        &mut self.completeness
+    }
 }
 
 /// A test file the inbound walk reached, and how far away it was.
@@ -1858,6 +1860,7 @@ mod composite_completeness_tests {
         assert_impl::<PreviewReport>();
         assert_impl::<AffectedTestsReport>();
         assert_impl::<ExploreReport>();
+        assert_impl::<LiteralReport>();
     }
 
     #[test]

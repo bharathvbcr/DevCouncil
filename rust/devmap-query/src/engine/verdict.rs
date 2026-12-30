@@ -228,7 +228,7 @@ impl StoreVerdict for crate::repo_map::RepoMapReport {
 
 impl StoreVerdict for LiteralReport {
     fn stamp(&mut self, verdict: &SourceFreshness) {
-        self.source_freshness = verdict.clone();
+        stamp_completeness(self, verdict);
     }
 
     fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {

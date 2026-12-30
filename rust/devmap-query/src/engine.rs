@@ -6493,11 +6493,13 @@ path, or `file::symbol` for both `from` and `to`"
                     shown: 0,
                     hidden: 0,
                     total: 0,
-                    truncated: false,
                     tokens_used: 0,
-                    walk_incomplete: envelope.walk_incomplete(),
-                    honesty: envelope.honesty,
-                    source_freshness: envelope.source_freshness,
+                    completeness: CompositeCompleteness {
+                        truncated: false,
+                        walk_incomplete: envelope.walk_incomplete(),
+                        honesty: envelope.honesty,
+                        source_freshness: envelope.source_freshness,
+                    },
                     recovery: None,
                 });
             }
@@ -6524,11 +6526,13 @@ path, or `file::symbol` for both `from` and `to`"
                     shown: 0,
                     hidden: 0,
                     total: 0,
-                    truncated: false,
                     tokens_used: 0,
-                    walk_incomplete: envelope.walk_incomplete(),
-                    honesty: envelope.honesty,
-                    source_freshness: envelope.source_freshness,
+                    completeness: CompositeCompleteness {
+                        truncated: false,
+                        walk_incomplete: envelope.walk_incomplete(),
+                        honesty: envelope.honesty,
+                        source_freshness: envelope.source_freshness,
+                    },
                     recovery: None,
                 });
             };
@@ -6585,11 +6589,13 @@ path, or `file::symbol` for both `from` and `to`"
                 shown,
                 hidden,
                 total,
-                truncated: hidden > 0,
                 tokens_used,
-                walk_incomplete: envelope.walk_incomplete(),
-                honesty: envelope.honesty,
-                source_freshness: envelope.source_freshness,
+                completeness: CompositeCompleteness {
+                    truncated: hidden > 0,
+                    walk_incomplete: envelope.walk_incomplete(),
+                    honesty: envelope.honesty,
+                    source_freshness: envelope.source_freshness,
+                },
                 recovery: (total == 0).then(|| crate::recovery::literals_empty_hint(query, exact)),
             })
         })

@@ -31,7 +31,10 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     } else {
         emit_literals(&report, cli.verbose);
         emit_text_footer(
-            &TextFooter::freshness_and_lane(Some(&report.source_freshness), Some(&store)),
+            &TextFooter::freshness_and_lane(
+                Some(&report.completeness.source_freshness),
+                Some(&store),
+            ),
             cli.verbose,
         )?;
     }
@@ -59,12 +62,12 @@ fn emit_literals(report: &devmap_query::LiteralReport, verbose: bool) {
         report.shown,
         report.hidden,
         report.total,
-        report.truncated,
+        report.completeness.truncated,
         Some(WIDEN_BUDGET),
     );
-    if !report.honesty.is_empty() {
-        emit_honesty_summary(&report.honesty, verbose);
-    } else if let Some(reason) = &report.walk_incomplete {
+    if !report.completeness.honesty.is_empty() {
+        emit_honesty_summary(&report.completeness.honesty, verbose);
+    } else if let Some(reason) = &report.completeness.walk_incomplete {
         emit_walk_incomplete(reason, verbose);
     }
     emit_recovery(report.recovery.as_ref(), None);
