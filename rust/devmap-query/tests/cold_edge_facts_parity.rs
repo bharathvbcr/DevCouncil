@@ -728,6 +728,31 @@ fn an_edge_with_a_lost_name_is_refused_by_index() {
     }
 }
 
+/// A test is not listed as a neighbour, also when its file's path contains `::`.
+#[test]
+fn ask_knows_a_test_in_a_file_whose_path_holds_the_separator() {
+    let caller = "pub fn wrap() -> u32 {\n    crate::core::kernel()\n}\n\n\
+                  #[cfg(test)]\nmod tests {\n    #[test]\n    fn checks_it() {\n        crate::core::kernel();\n    }\n}\n";
+    let corpus = [
+        (
+            "src/core.rs",
+            "pub fn kernel() -> u32 {\n    let frobnicate = 1;\n    frobnicate\n}\n",
+        ),
+        ("src/Plain.rs", caller),
+        ("src/Foo::Bar.rs", caller),
+    ]
+    .map(|(path, source)| extract_file(path, source));
+    let (dir, db_path) = build_store("separator", &[corpus.to_vec()]);
+    for store in [one_question_store(&db_path), warm_store(&db_path)] {
+        let answer = shown(StoreQueryEngine::new(&store).ask("frobnicate", 4_000, 0.0));
+        for file in ["src/Plain.rs", "src/Foo::Bar.rs"] {
+            assert!(answer.contains(&format!("{file}::wrap")), "{answer}");
+        }
+        assert!(!answer.contains("checks_it"), "{answer}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Reading by index is for a handle that answers one question. A server's handle
 /// decodes the edges for its first question and answers the rest from memory;
 /// reading by index, it would go through every symbol name in the store and run

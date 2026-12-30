@@ -7743,7 +7743,7 @@ path, or `file::symbol` for both `from` and `to`"
                     {
                         let mut candidate_paths: Vec<&str> = raw_candidates
                             .iter()
-                            .map(|(name, _)| name.split_once("::").map_or(*name, |(p, _)| p))
+                            .flat_map(|(name, _)| Store::files_a_name_can_be_in(name))
                             .collect();
                         candidate_paths.sort_unstable();
                         candidate_paths.dedup();
