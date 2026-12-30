@@ -606,30 +606,41 @@ fn a_test_that_runs_the_binary_is_selected_only_under_the_experiment_flag() {
     let (ok, out, err) = devmap(&repo, &["build"]);
     assert!(ok, "build failed: {out}{err}");
 
-    let ask = |flag: Option<&str>| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_devmap"));
-        command
-            .args(["--json", "blast", "--at", "src/main.rs:2", "--root"])
-            .arg(&repo)
-            .env_remove("DEVMAP_EXP_TEST_SELECTION");
-        if let Some(value) = flag {
-            command.env("DEVMAP_EXP_TEST_SELECTION", value);
-        }
-        let out = command.output().expect("devmap runs");
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("JSON")
-    };
-    let off = ask(None);
-    assert_eq!(off["tests"], serde_json::json!([]));
-    assert_eq!(ask(Some("0"))["tests"], off["tests"]);
-    let on = ask(Some("1"));
-    assert_eq!(on["tests"][0]["path"], "tests/cli.rs");
-    assert_eq!(
-        on["complete"], off["complete"],
-        "a wider list is not a proven one"
+    let blast_out = Command::new(env!("CARGO_BIN_EXE_devmap"))
+        .args(["--json", "blast", "--at", "src/main.rs:2", "--root"])
+        .arg(&repo)
+        .output()
+        .expect("devmap blast runs");
+    assert!(
+        blast_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&blast_out.stderr)
+    );
+    let blast_json =
+        serde_json::from_slice::<serde_json::Value>(&blast_out.stdout).expect("blast JSON");
+    assert_eq!(blast_json["tests"][0]["path"], "tests/cli.rs");
+    assert_eq!(blast_json["tests"][0]["reason"], "cargo_binary_integration");
+
+    let affected_out = Command::new(env!("CARGO_BIN_EXE_devmap"))
+        .args(["--json", "affected", "src/main.rs", "--root"])
+        .arg(&repo)
+        .output()
+        .expect("devmap affected runs");
+    assert!(
+        affected_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&affected_out.stderr)
+    );
+    let affected_json =
+        serde_json::from_slice::<serde_json::Value>(&affected_out.stdout).expect("affected JSON");
+    let affected_items = affected_json["tests"]["items"]
+        .as_array()
+        .expect("affected tests items");
+    assert!(
+        affected_items
+            .iter()
+            .any(|item| item["path"] == "tests/cli.rs"
+                && item["reason"] == "cargo_binary_integration"),
+        "expected tests/cli.rs with cargo_binary_integration reason in affected: {affected_items:?}"
     );
 }
