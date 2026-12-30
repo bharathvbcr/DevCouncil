@@ -1446,19 +1446,17 @@ fn basename_fallback_and_disallowed_external_imports_never_populate_file_binding
     resolver.index_extractions(&extractions);
     assert!(
         resolver
-            .import_bindings
-            .get("src/main/kotlin/app/App.kt")
+            .import_bindings_file("src/main/kotlin/app/App.kt")
             .is_none_or(|b| b.is_empty()),
         "Kotlin external import must not populate import_bindings: {:?}",
-        resolver.import_bindings.get("src/main/kotlin/app/App.kt")
+        resolver.import_bindings_file("src/main/kotlin/app/App.kt")
     );
     assert!(
         resolver
-            .import_bindings
-            .get("src/App.php")
+            .import_bindings_file("src/App.php")
             .is_none_or(|b| b.is_empty()),
         "PHP external import must not populate import_bindings: {:?}",
-        resolver.import_bindings.get("src/App.php")
+        resolver.import_bindings_file("src/App.php")
     );
 
     // 2. C++ and Erlang basename-fallback includes must not populate
@@ -1480,8 +1478,7 @@ fn basename_fallback_and_disallowed_external_imports_never_populate_file_binding
     resolver.index_extractions(&extractions);
     assert!(
         resolver
-            .import_bindings
-            .get("app/main.cpp")
+            .import_bindings_file("app/main.cpp")
             .is_none_or(|b| b.is_empty()),
         "C++ basename fallback must not populate deterministic import_bindings"
     );
@@ -1494,8 +1491,7 @@ fn basename_fallback_and_disallowed_external_imports_never_populate_file_binding
     );
     assert!(
         resolver
-            .import_bindings
-            .get("src/app.erl")
+            .import_bindings_file("src/app.erl")
             .is_none_or(|b| b.is_empty()),
         "Erlang basename fallback must not populate deterministic import_bindings"
     );

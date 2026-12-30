@@ -57,10 +57,7 @@ impl Resolver {
         caller: Option<&str>,
         callee_name: &str,
     ) -> bool {
-        let parent_of = |qualified: &str| {
-            self.symbol_parents
-                .get(&(file_path.to_string(), qualified.to_string()))
-        };
+        let parent_of = |qualified: &str| self.symbol_parents_get(file_path, qualified);
         let callee_qualified = self.qualified_for(file_path, callee_name);
         let Some(callee_parent) = parent_of(&callee_qualified) else {
             // Not indexed as a symbol of this file, so nothing claims it is in
@@ -96,8 +93,7 @@ impl Resolver {
     /// type or another callable.
     pub(super) fn declared_at_file_level(&self, file: &str, bare_name: &str) -> bool {
         let qualified = self.qualified_for(file, bare_name);
-        self.symbol_parents
-            .get(&(file.to_string(), qualified))
+        self.symbol_parents_get(file, &qualified)
             .is_some_and(|parent| parent == file)
     }
 
@@ -131,10 +127,7 @@ impl Resolver {
     ) -> bool {
         receiver == Some("self")
             && caller
-                .and_then(|caller| {
-                    self.symbol_parents
-                        .get(&(file.to_string(), caller.to_string()))
-                })
+                .and_then(|caller| self.symbol_parents_get(file, caller))
                 .is_some_and(|parent| parent != file)
     }
 
@@ -154,17 +147,16 @@ impl Resolver {
     /// this list. Two file-level functions with different identities abstain;
     /// the same identity repeated (one `#[cfg]` pair) is one function.
     pub(super) fn rust_file_level_function(&self, file: &str, name: &str) -> Option<String> {
-        let hits =
-            self.scope_children
-                .get(&(file.to_string(), file.to_string(), name.to_string()))?;
+        let hits = self.scope_children_get(file, file, name)?;
         let mut found: Option<&str> = None;
         for (kind, identity) in hits {
             if *kind != SymbolKind::Function {
                 continue;
             }
+            let ident_str = self.resolve_str(*identity);
             match found {
-                None => found = Some(identity.as_ref()),
-                Some(previous) if previous == identity.as_ref() => {}
+                None => found = Some(ident_str),
+                Some(previous) if previous == ident_str => {}
                 Some(_) => return None,
             }
         }
@@ -189,8 +181,7 @@ impl Resolver {
     /// split of the method's qualified name on `.`: `Outer.Inner.method` and a
     /// module-level `a.b` are the same string to that rule and different facts.
     pub(super) fn declaring_type_of(&self, file: &str, symbol: &str) -> Option<&str> {
-        self.symbol_parents
-            .get(&(file.to_string(), symbol.to_string()))
+        self.symbol_parents_get(file, symbol)
             .filter(|parent| *parent != file)
             .and_then(|parent| parent.rsplit("::").next())
             .filter(|type_name| !type_name.is_empty())
@@ -237,12 +228,11 @@ impl Resolver {
             return Some(parent.to_string());
         }
         let declares_a_type_here = self
-            .symbol_index
-            .get(caller_symbol)
+            .symbol_index_get(caller_symbol)
             .into_iter()
             .flatten()
             .any(|(path, kind, candidate_family, _)| {
-                path == file
+                self.resolve_path(*path) == file
                     && family.admits(*candidate_family)
                     && matches!(
                         kind,
@@ -303,12 +293,13 @@ impl Resolver {
             )
         };
         let target_is_a_type =
-            self.symbol_index
-                .get(target)
+            self.symbol_index_get(target)
                 .into_iter()
                 .flatten()
                 .any(|(path, kind, _, identity)| {
-                    path == target_file && **identity == *target && is_type(*kind)
+                    self.resolve_path(*path) == target_file
+                        && self.resolve_str(*identity) == target
+                        && is_type(*kind)
                 });
         let Some(outer) = self
             .declaring_type_of(target_file, target)
@@ -343,12 +334,11 @@ impl Resolver {
         // the target's outer type.
         let file_prefix = format!("{file}::");
         let type_named = |bare: &str| -> Vec<String> {
-            self.symbol_index
-                .get(bare)
+            self.symbol_index_get(bare)
                 .into_iter()
                 .flatten()
-                .filter(|(path, kind, _, _)| path == file && is_type(*kind))
-                .map(|(_, _, _, identity)| identity.to_string())
+                .filter(|(path, kind, _, _)| self.resolve_path(*path) == file && is_type(*kind))
+                .map(|(_, _, _, identity)| self.resolve_str(*identity).to_string())
                 .collect()
         };
         let mut climbing = type_named(caller_type.rsplit('.').next().unwrap_or(&caller_type));
@@ -363,8 +353,7 @@ impl Resolver {
                     return false;
                 }
                 if let Some(parent) = self
-                    .symbol_parents
-                    .get(&(file.to_string(), identity))
+                    .symbol_parents_get(file, &identity)
                     .and_then(|parent| parent.strip_prefix(&file_prefix))
                 {
                     if inside(parent) {
@@ -417,7 +406,7 @@ impl Resolver {
     /// merge happened to produce.
     /// Whether the index declares a type of this name in `family`.
     pub(super) fn declares_type(&self, family: LangFamily, type_name: &str) -> bool {
-        self.symbol_index.get(type_name).into_iter().flatten().any(
+        self.symbol_index_get(type_name).into_iter().flatten().any(
             |(_, kind, candidate_family, _)| {
                 family.admits(*candidate_family)
                     && matches!(
@@ -434,7 +423,7 @@ impl Resolver {
     pub(super) fn type_name_is_identifiable(&self, family: LangFamily, type_name: &str) -> bool {
         let mut files: BTreeSet<&str> = BTreeSet::new();
         for (path, kind, candidate_family, _) in
-            self.symbol_index.get(type_name).into_iter().flatten()
+            self.symbol_index_get(type_name).into_iter().flatten()
         {
             if family.admits(*candidate_family)
                 && matches!(
@@ -446,7 +435,7 @@ impl Resolver {
                         | SymbolKind::Trait
                 )
             {
-                files.insert(path.as_str());
+                files.insert(self.resolve_path(*path));
             }
         }
         files.len() <= 1
@@ -464,9 +453,9 @@ impl Resolver {
         type_name: &str,
         receiver_mod_qualifier: Option<&str>,
     ) -> bool {
-        let declared_in_caller = self.symbol_index.get(type_name).into_iter().flatten().any(
+        let declared_in_caller = self.symbol_index_get(type_name).into_iter().flatten().any(
             |(path, kind, candidate_family, _)| {
-                path == caller_file
+                self.resolve_path(*path) == caller_file
                     && LangFamily::Rust.admits(*candidate_family)
                     && matches!(
                         kind,
@@ -510,11 +499,7 @@ impl Resolver {
         {
             return true;
         }
-        if self
-            .import_bindings
-            .get(caller_file)
-            .is_some_and(|bindings| bindings.contains_key(type_name))
-        {
+        if self.import_bindings_get(caller_file, type_name).is_some() {
             return false;
         }
         // A split-file child module writing `use super::*;` inherits its parent
@@ -533,9 +518,9 @@ impl Resolver {
                 }
                 for parent in self.rust_module_graph.parent_files_of(file) {
                     let parent_declares_local =
-                        self.symbol_index.get(type_name).into_iter().flatten().any(
+                        self.symbol_index_get(type_name).into_iter().flatten().any(
                             |(path, kind, candidate_family, _)| {
-                                path == &parent
+                                self.resolve_path(*path) == parent
                                     && LangFamily::Rust.admits(*candidate_family)
                                     && matches!(
                                         kind,
@@ -592,7 +577,7 @@ impl Resolver {
         let mut files: BTreeSet<&str> = BTreeSet::new();
         let mut only_interfaces = true;
         for (path, kind, candidate_family, _) in
-            self.symbol_index.get(type_name).into_iter().flatten()
+            self.symbol_index_get(type_name).into_iter().flatten()
         {
             if family.admits(*candidate_family)
                 && matches!(
@@ -604,7 +589,7 @@ impl Resolver {
                         | SymbolKind::Trait
                 )
             {
-                files.insert(path.as_str());
+                files.insert(self.resolve_path(*path));
                 only_interfaces &= *kind == SymbolKind::Interface;
             }
         }
@@ -630,10 +615,15 @@ impl Resolver {
     }
 
     pub(super) fn type_declares_any_method(&self, family: LangFamily, type_name: &str) -> bool {
+        deps::record_bucket(deps::whole_bucket_id(deps::TableId::TypeMethods));
+        let Some(type_id) = self.interner.lookup_str(type_name) else {
+            return false;
+        };
         self.type_methods
-            .range((family, type_name.to_string(), String::new())..)
+            .as_untracked()
+            .range((family, type_id, SymbolStrId::MIN)..=(family, type_id, SymbolStrId::MAX))
             .next()
-            .is_some_and(|((f, t, _), _)| *f == family && t == type_name)
+            .is_some()
     }
 
     pub(super) fn type_has_method(
@@ -642,8 +632,7 @@ impl Resolver {
         type_name: &str,
         method: &str,
     ) -> bool {
-        self.type_methods
-            .contains_key(&(family, type_name.to_string(), method.to_string()))
+        self.type_methods_contains(family, type_name, method)
     }
 
     /// `method` on `type_name`, or on a Rust `Deref` target within
@@ -721,12 +710,12 @@ impl Resolver {
         if !bare.is_empty() && !bare.chars().any(|c| c.is_alphanumeric() || c == '_') {
             return false;
         }
-        let target_is_method = self.symbol_index.get(bare).into_iter().flatten().any(
+        let target_is_method = self.symbol_index_get(bare).into_iter().flatten().any(
             |(path, kind, family, identity)| {
-                path == target_file
+                self.resolve_path(*path) == target_file
                     && *family == LangFamily::Swift
                     && *kind == SymbolKind::Method
-                    && **identity == *target
+                    && self.resolve_str(*identity) == target
             },
         );
         if !target_is_method {

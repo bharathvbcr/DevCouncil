@@ -1217,12 +1217,16 @@ pub fn validate_semantic_conflicts_inputs(
 /// Validate `merge_queue_plan` inputs at CLI, IPC, and MCP boundaries.
 ///
 /// Enforces `1..=MAX_MERGE_QUEUE_TARGETS` (`1..=32`) non-empty targets,
-/// `max_targets` in `1..=MAX_MERGE_QUEUE_TARGETS` (`1..=32`), and `limit` in
-/// `1..=MAX_SEMANTIC_CONFLICTS_LIMIT` (`1..=128`).
+/// `max_targets` in `1..=MAX_MERGE_QUEUE_TARGETS` (`1..=32`), `limit` in
+/// `1..=MAX_SEMANTIC_CONFLICTS_LIMIT` (`1..=128`), and `budget_ms` in
+/// `1..=max_budget_ms`. The caller names `max_budget_ms`: the CLI passes
+/// `MAX_MERGE_QUEUE_BUDGET_MS`, a server passes a bound below its own timeout.
 pub fn validate_merge_queue_plan_inputs(
     targets: &[String],
     max_targets: usize,
     limit: usize,
+    budget_ms: u64,
+    max_budget_ms: u64,
 ) -> Result<(), String> {
     if targets.is_empty() {
         return Err("merge_queue_plan requires at least one target".to_string());
@@ -1247,6 +1251,11 @@ pub fn validate_merge_queue_plan_inputs(
         return Err(format!(
             "merge_queue_plan limit must be between 1 and {}, got {limit}",
             crate::overlay::MAX_SEMANTIC_CONFLICTS_LIMIT
+        ));
+    }
+    if budget_ms == 0 || budget_ms > max_budget_ms {
+        return Err(format!(
+            "merge_queue_plan budget_ms must be between 1 and {max_budget_ms}, got {budget_ms}"
         ));
     }
     Ok(())
@@ -1393,44 +1402,72 @@ mod tests {
     #[test]
     fn validate_merge_queue_plan_inputs_enforces_bounds() {
         let one = vec!["HEAD".to_string()];
-        assert!(validate_merge_queue_plan_inputs(&one, 1, 1).is_ok());
+        let default_budget = crate::merge_queue::DEFAULT_MERGE_QUEUE_BUDGET_MS;
+        let validate = |targets: &[String], max_targets, limit, budget_ms| {
+            validate_merge_queue_plan_inputs(
+                targets,
+                max_targets,
+                limit,
+                budget_ms,
+                crate::merge_queue::MAX_MERGE_QUEUE_BUDGET_MS,
+            )
+        };
+        assert!(validate(&one, 1, 1, 1).is_ok());
 
         let max_targets: Vec<String> = (0..crate::merge_queue::MAX_MERGE_QUEUE_TARGETS)
             .map(|i| format!("branch-{i}"))
             .collect();
-        assert!(validate_merge_queue_plan_inputs(
+        assert!(validate(
             &max_targets,
             crate::merge_queue::MAX_MERGE_QUEUE_TARGETS,
-            crate::overlay::MAX_SEMANTIC_CONFLICTS_LIMIT
+            crate::overlay::MAX_SEMANTIC_CONFLICTS_LIMIT,
+            crate::merge_queue::MAX_MERGE_QUEUE_BUDGET_MS,
         )
         .is_ok());
 
         // Empty targets or whitespace target
-        assert!(validate_merge_queue_plan_inputs(&[], 1, 16).is_err());
-        assert!(validate_merge_queue_plan_inputs(&["  ".to_string()], 1, 16).is_err());
+        assert!(validate(&[], 1, 16, default_budget).is_err());
+        assert!(validate(&["  ".to_string()], 1, 16, default_budget).is_err());
 
         // Too many targets (> 32)
         let mut too_many = max_targets.clone();
         too_many.push("branch-overflow".to_string());
-        assert!(validate_merge_queue_plan_inputs(&too_many, 32, 16).is_err());
+        assert!(validate(&too_many, 32, 16, default_budget).is_err());
 
         // Out-of-range max_targets
-        assert!(validate_merge_queue_plan_inputs(&one, 0, 16).is_err());
-        assert!(validate_merge_queue_plan_inputs(
+        assert!(validate(&one, 0, 16, default_budget).is_err());
+        assert!(validate(
             &one,
             crate::merge_queue::MAX_MERGE_QUEUE_TARGETS + 1,
-            16
+            16,
+            default_budget,
         )
         .is_err());
 
         // Out-of-range limit
-        assert!(validate_merge_queue_plan_inputs(&one, 1, 0).is_err());
-        assert!(validate_merge_queue_plan_inputs(
+        assert!(validate(&one, 1, 0, default_budget).is_err());
+        assert!(validate(
             &one,
             1,
-            crate::overlay::MAX_SEMANTIC_CONFLICTS_LIMIT + 1
+            crate::overlay::MAX_SEMANTIC_CONFLICTS_LIMIT + 1,
+            default_budget,
         )
         .is_err());
+
+        // Out-of-range budget_ms
+        assert!(validate(&one, 1, 16, 0).is_err());
+        assert!(validate(
+            &one,
+            1,
+            16,
+            crate::merge_queue::MAX_MERGE_QUEUE_BUDGET_MS + 1,
+        )
+        .is_err());
+
+        // The caller's own, lower ceiling is the one that applies and is named.
+        assert!(validate_merge_queue_plan_inputs(&one, 1, 16, 100, 100).is_ok());
+        let refused = validate_merge_queue_plan_inputs(&one, 1, 16, 101, 100).unwrap_err();
+        assert!(refused.contains("between 1 and 100, got 101"), "{refused}");
     }
 
     /// A build that would leave the same reason behind is not a remedy; every

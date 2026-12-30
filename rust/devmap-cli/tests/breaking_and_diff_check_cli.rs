@@ -657,6 +657,436 @@ fn breaking_check_reads_the_clients_of_a_route_and_never_a_stale_verdict() {
     assert_eq!(route["missing_in_handler"], serde_json::json!(["age"]));
 }
 
+fn flask_app(body: &str) -> String {
+    format!(
+        "from flask import Flask\napp = Flask(__name__)\n\
+         @app.route('/api/me')\ndef me():\n    return {body}\n"
+    )
+}
+
+/// Reads one key of `/api/me`, and calls a URL that is not written out, as most
+/// projects do somewhere.
+fn web_client(key: &str) -> String {
+    format!(
+        "async function load(url) {{\n  const res = await fetch('/api/me');\n  \
+         const data = await res.json();\n  await fetch(url);\n  return data.{key};\n}}\n"
+    )
+}
+
+/// A handler that stops returning a key breaks the clients that read it, and in
+/// the change that does it only the handler is edited.
+#[test]
+fn a_change_of_only_the_handler_is_checked_against_its_clients() {
+    let repo = ScratchRepo::new("handler-in-doubt");
+    let verdict = |base: &str| {
+        let report = json_report(&repo, &["breaking-check", "--base", base]);
+        let codes = report["degraded"].as_array().unwrap().iter();
+        let codes: Vec<String> = codes.map(|d| d["code"].as_str().unwrap().into()).collect();
+        (report["verdict"].as_str().unwrap().to_string(), codes)
+    };
+    let pass = ("pass".to_string(), vec![]);
+    let unproven = ("degraded".to_string(), vec!["route_shape_unproven".into()]);
+    write(
+        &repo,
+        "app.py",
+        &flask_app("{'name': 1, 'age': 2, 'note': 3}"),
+    );
+    write(&repo, "web.ts", &web_client("age"));
+    write(&repo, "other.ts", "export const n = 1;\n");
+    repo.commit("base");
+    write(&repo, "app.py", &flask_app("{'name': 1, 'age': 2}"));
+    repo.commit("no client reads the note");
+    repo.build();
+    assert_eq!(verdict("HEAD~1"), pass);
+
+    write(&repo, "app.py", &flask_app("{'name': 1}"));
+    repo.commit("a client reads the age");
+    // The index still holds the handler as it was, and then as it is.
+    assert_eq!(verdict("HEAD~1").0, "degraded");
+    repo.build();
+    assert_eq!(verdict("HEAD~1"), unproven);
+    assert_eq!(verdict("HEAD~1"), unproven);
+
+    write(
+        &repo,
+        "app.py",
+        &format!("# a note\n{}", flask_app("{'name': 1}")),
+    );
+    repo.commit("an edit that takes nothing away");
+    repo.build();
+    assert_eq!(verdict("HEAD~1"), pass);
+
+    write(&repo, "app.py", &flask_app("{'name': 1, 'years': 2}"));
+    write(&repo, "web.ts", &web_client("years"));
+    repo.commit("the key and its client are renamed together");
+    repo.build();
+    assert_eq!(verdict("HEAD~2"), pass);
+
+    // An indexed file that is now too large to search may hold a client. That
+    // matters to a handler that lost something, and to no other change.
+    let large = format!("//{}\n", " ".repeat(1 << 20));
+    write(&repo, "app.py", &flask_app("{'name': 1}"));
+    write(&repo, "web.ts", &web_client("name"));
+    repo.commit("the handler loses a key that no client reads");
+    repo.build();
+    assert_eq!(verdict("HEAD~1"), pass);
+    write(&repo, "other.ts", &large);
+    let cut = ("degraded".to_string(), vec!["route_scan_incomplete".into()]);
+    assert_eq!([verdict("HEAD~1"), verdict("HEAD~1")], [cut.clone(), cut]);
+}
+
+/// The scan reads 5,000 files at most. By name, the client comes after them, and
+/// the index holds the call.
+#[test]
+fn a_client_or_handler_past_the_file_limit_is_still_compared() {
+    let repo = ScratchRepo::new("many-files-indexed");
+    for n in 0..5_000 {
+        write(&repo, &format!("b/{n:04}.py"), "");
+    }
+    write(&repo, "service.py", &flask_app("{'name': 1, 'age': 2}"));
+    write(&repo, "web.ts", &web_client("age"));
+    repo.commit("base");
+    write(&repo, "service.py", &flask_app("{'name': 1}"));
+    repo.commit("a client reads the age");
+    repo.build();
+    let check = || json_report(&repo, &["breaking-check", "--base", "HEAD~1"]);
+    let report = check();
+    let reasons = report["degraded"].as_array().unwrap();
+    assert_eq!(reasons.len(), 1, "{report}");
+    assert_eq!(reasons[0]["code"], "route_shape_unproven", "{report}");
+    write(&repo, "web.ts", &web_client("size"));
+    repo.commit("the client reads a key that was never there");
+    repo.build();
+    let report = check();
+    assert_eq!(report["verdict"], "blocking", "{report}");
+    assert_eq!(report["degraded"], serde_json::json!([]), "{report}");
+    assert_eq!(report["route_contracts"][0]["handler_file"], "service.py");
+}
+
+/// `web.ts` reads a field that the handler never returned. A change answers for
+/// what it does: an edit around the field passes, one more client of it blocks.
+#[test]
+fn a_field_that_was_already_missing_does_not_block() {
+    let repo = ScratchRepo::new("already-missing");
+    let verdict = |what: &str| {
+        repo.commit(what);
+        repo.build();
+        let report = json_report(&repo, &["breaking-check", "--base", "HEAD~1"]);
+        assert_eq!(
+            report["degraded"],
+            serde_json::json!([]),
+            "{what}: {report}"
+        );
+        report["verdict"].as_str().unwrap().to_string()
+    };
+    write(&repo, "app.py", &flask_app("{'name': 1}"));
+    write(&repo, "web.ts", &web_client("age"));
+    write(&repo, "list.ts", &web_client("name"));
+    repo.commit("base");
+    write(&repo, "app.py", &flask_app("{'name': 1, 'note': 3}"));
+    assert_eq!(verdict("the handler"), "pass");
+    write(&repo, "list.ts", &web_client("name + 1"));
+    assert_eq!(verdict("a client that reads another field"), "pass");
+    write(&repo, "web.ts", &web_client("age + 1"));
+    assert_eq!(verdict("the client that reads it"), "pass");
+    write(&repo, "app.py", &flask_app("{'name': 1}"));
+    write(&repo, "web.ts", &web_client("age + 2"));
+    assert_eq!(verdict("that client and the handler"), "pass");
+    fs::remove_file(repo.root.join("web.ts")).unwrap();
+    write(&repo, "ui/web.ts", &web_client("age"));
+    assert_eq!(verdict("a move of that client"), "pass");
+    write(&repo, "more.ts", &web_client("age"));
+    assert_eq!(verdict("a new client that reads it"), "blocking");
+}
+
+/// Builds `base` and then `head` over it, and says what breaking-check finds:
+/// the verdict and the codes. A file without text is deleted.
+fn verdict_of(tag: &str, base: &[(&str, &str)], head: &[(&str, &str)]) -> String {
+    let repo = ScratchRepo::new(tag);
+    for (what, files) in [("base", base), ("head", head)] {
+        for (path, text) in files {
+            if text.is_empty() {
+                fs::remove_file(repo.root.join(path)).unwrap();
+            } else {
+                write(&repo, path, text);
+            }
+        }
+        repo.commit(what);
+    }
+    repo.build();
+    let report = json_report(&repo, &["breaking-check", "--base", "HEAD~1"]);
+    let codes = report["degraded"].as_array().unwrap().iter();
+    let codes = codes.map(|reason| reason["code"].as_str().unwrap());
+    let verdict = report["verdict"].as_str().unwrap();
+    Vec::from_iter([verdict].into_iter().chain(codes)).join(" ")
+}
+
+const UNPROVEN: &str = "degraded route_shape_unproven";
+
+/// The handlers stay as they are and the route is given to another one. What the
+/// earlier one returned and the present one does not is in doubt.
+#[test]
+fn an_express_route_that_names_another_handler_is_compared_with_the_earlier_one() {
+    let handlers = "export function getMe() {\n  return { name: 1, age: 2 };\n}\n\
+                    export function getAll() {\n  return { id: 0, name: 1, age: 2 };\n}\n\
+                    export function getMeV2() {\n  return { name: 1 };\n}\n";
+    let app = |import: &str, handler: &str| {
+        format!(
+            "import express from 'express';\n{import}\nconst app = express();\n\
+             app.get('/api/me', {handler});\n"
+        )
+    };
+    let here = |handler: &str| app(handlers, handler);
+    let there = |handler: &str| app("import { getMe, getAll, getMeV2 } from './h';", handler);
+    let (age, size) = (web_client("age"), web_client("size"));
+    let check = |tag: &str, base: &str, head: &str, client: &str| {
+        let base = [("s.ts", base), ("h.ts", handlers), ("web.ts", client)];
+        verdict_of(tag, &base, &[("s.ts", head)])
+    };
+    for (n, file) in [&here as &dyn Fn(&str) -> String, &there]
+        .into_iter()
+        .enumerate()
+    {
+        let to = |what: &str, handler: &str, client: &str| {
+            let tag = format!("express-{what}-{n}");
+            check(&tag, &file("getMe"), &file(handler), client)
+        };
+        assert_eq!(to("lost", "getMeV2", &age), UNPROVEN, "{n}");
+        assert_eq!(to("kept", "getAll", &age), "pass", "{n}");
+        assert_eq!(to("never", "getMeV2", &size), "pass", "{n}");
+        assert_eq!(to("wrapped", "wrap(getMe)", &age), "pass", "{n}");
+        assert_eq!(to("other", "wrap(getMeV2)", &age), UNPROVEN, "{n}");
+        assert_eq!(to("same", "auth, getMe", &size), "pass", "{n}");
+    }
+    let inline = here("(req, res) => res.json({ name: 1, age: 2 })");
+    assert_eq!(check("express-in", &here("getMe"), &inline, &age), "pass");
+    let out = check("express-out", &inline, &here("getMeV2"), &age);
+    assert_eq!(out, UNPROVEN);
+
+    // The name stays, and comes from another module.
+    let v2 = "export function getMe() {\n  return { name: 1 };\n}\n";
+    let from = |module: &str| app(&format!("import {{ getMe }} from '{module}';"), "getMe");
+    let (old, new) = (from("./h"), from("./v2"));
+    for (client, found) in [(&age, UNPROVEN), (&size, "pass")] {
+        let base = [("h.ts", handlers), ("v2.ts", v2), ("web.ts", client)];
+        let base = [&base[..], &[("s.ts", &old)]].concat();
+        assert_eq!(
+            verdict_of("express-module", &base, &[("s.ts", &new)]),
+            found
+        );
+    }
+}
+
+/// Another file declares a function of the same name, which says nothing about this
+/// route. `zip` is only there and was never in the response.
+#[test]
+fn an_express_handler_is_looked_up_in_the_module_that_it_is_imported_from() {
+    let handlers = "export function getMe() {\n  return { name: 1, age: 2 };\n}\n\
+                    export function getMeV2() {\n  return { name: 1 };\n}\n";
+    let other = "export function getMe() {\n  return { zip: 1 };\n}\n";
+    let v2 = handlers.replace(", age: 2", "");
+    let app = |import: &str, handler: &str| {
+        format!(
+            "import express from 'express';\n{import}\nconst app = express();\n\
+             app.get('/api/me', {handler});\n"
+        )
+    };
+    let check = |tag: &str, key: &str, base: &str, head: &str, moved: bool| {
+        let client = web_client(key);
+        let base = [
+            ("s.ts", base),
+            ("h.ts", handlers),
+            ("v2.ts", &v2),
+            ("svc/h.ts", other),
+            (
+                "d.ts",
+                "export default (q, s) => s.json({ name: 1, age: 2 });\n",
+            ),
+            ("web.ts", &client),
+        ];
+        let moves = [("s.ts", head), ("h.ts", ""), ("x/h.ts", handlers)];
+        verdict_of(tag, &base, &moves[..if moved { 3 } else { 1 }])
+    };
+    let named = app("import { getMe } from './h';", "getMe");
+    let whole = |module: &str, name: &str| {
+        let import = format!("import * as h from '{module}';");
+        app(&import, &format!("h.{name}"))
+    };
+    let from_h = whole("./h", "getMe");
+    let default = |name: &str| app(&format!("import {name} from './d';"), name);
+    let inline = |name: &str| {
+        let function = format!("function {name}(q, s) {{ s.json({{ name: 1, age: 2 }}); }}");
+        app("", &function)
+    };
+
+    // The handler stays the same.
+    for key in ["age", "zip"] {
+        let same = |tag: &str, base: &str, head: &str| {
+            assert_eq!(check(tag, key, base, head, false), "pass", "{tag} {key}");
+        };
+        let extension = app("import { getMe } from './h.js';", "getMe");
+        same("extension", &named, &extension);
+        same("namespace", &named, &from_h);
+        same("default", &default("a"), &default("b"));
+        same("function", &inline("a"), &inline("b"));
+        let moved = app("import { getMe } from './x/h';", "getMe");
+        assert_eq!(check("moved", key, &named, &moved, true), "pass", "{key}");
+    }
+    // It does not.
+    for (tag, head) in [
+        ("member", whole("./h", "getMeV2")),
+        ("module", whole("./v2", "getMe")),
+    ] {
+        assert_eq!(check(tag, "age", &from_h, &head, false), UNPROVEN, "{tag}");
+        assert_eq!(check(tag, "zip", &from_h, &head, false), "pass", "{tag}");
+    }
+}
+
+/// The earlier handler is in a package that is not in the repository. The one
+/// function of its name here is another one: what that wrote out is a guess, which
+/// can withhold the verdict and never blocks.
+#[test]
+fn a_namesake_of_a_handler_that_was_not_found_does_not_block() {
+    let app = |handler: &str, module: &str| {
+        format!(
+            "import express from 'express';\nimport {{ {handler} }} from '{module}';\n\
+             const app = express();\napp.get('/api/me', {handler});\n"
+        )
+    };
+    let (from, to) = (app("getMe", "accounts-pkg"), app("getMeV2", "./h"));
+    let base = [
+        ("s.ts", from.as_str()),
+        (
+            "h.ts",
+            "export function getMeV2() {\n  return { name: 1 };\n}\n",
+        ),
+        (
+            "svc/other.ts",
+            "export function getMe() {\n  return { name: 1, zip: 1 };\n}\n",
+        ),
+        ("web.ts", &web_client("zip")),
+    ];
+    let client = web_client("zip + 1");
+    let head = [("s.ts", to.as_str()), ("web.ts", &client)];
+    assert_eq!(verdict_of("namesake", &base, &head), UNPROVEN);
+}
+
+/// As above, for a decorator that moves.
+#[test]
+fn a_flask_route_that_moves_to_another_handler_is_compared_with_the_earlier_one() {
+    let app = "from flask import Flask\napp = Flask(__name__)\n";
+    let handler = |bound: bool, name: &str, body: &str| {
+        let route = if bound { "@app.route('/api/me')\n" } else { "" };
+        format!("{route}def {name}():\n    return {body}\n")
+    };
+    let me = |bound: bool| handler(bound, "me", "{'name': 1, 'age': 2}");
+    let v2 = |bound: bool| handler(bound, "me_v2", "{'name': 1}");
+    let all = |bound: bool| handler(bound, "everyone", "{'age': 2, 'name': 1}");
+    let file = |handlers: &[String]| format!("{app}{}", handlers.concat());
+    let (age, size) = (web_client("age"), web_client("size"));
+
+    // In one file: a switch, and a route that loses one of its two handlers.
+    for (tag, base, head) in [
+        ("switch", [me(true), v2(false)], [me(false), v2(true)]),
+        ("one-of-two", [me(true), v2(true)], [me(false), v2(true)]),
+    ] {
+        let (base, head) = (file(&base), file(&head));
+        for (client, found) in [(&age, UNPROVEN), (&size, "pass")] {
+            let base = [("s.py", base.as_str()), ("web.ts", client)];
+            assert_eq!(verdict_of(tag, &base, &[("s.py", &head)]), found, "{tag}");
+        }
+        // A client that goes on reading what the earlier handler wrote out breaks.
+        let base = [("s.py", base.as_str()), ("web.ts", &age)];
+        let client = web_client("age + 1");
+        let head = [("s.py", head.as_str()), ("web.ts", &client)];
+        assert_eq!(verdict_of(tag, &base, &head), "blocking", "{tag}");
+    }
+    let base = file(&[me(true), all(false)]);
+    let base = [("s.py", base.as_str()), ("web.ts", &age)];
+    let head = file(&[me(false), all(true)]);
+    assert_eq!(verdict_of("kept", &base, &[("s.py", &head)]), "pass");
+
+    // To a handler in another file.
+    let (from, to) = (file(&[me(true)]), file(&[me(false)]));
+    let other = |bound: bool| file(&[v2(bound)]);
+    for (client, found) in [(&age, UNPROVEN), (&size, "pass")] {
+        let base = [
+            ("s.py", from.as_str()),
+            ("t.py", &other(false)),
+            ("web.ts", client),
+        ];
+        let head = [("s.py", to.as_str()), ("t.py", &other(true))];
+        assert_eq!(verdict_of("across", &base, &head), found);
+    }
+
+    // Two services have the path. An edit of one says nothing about the other.
+    let one = file(&[me(true), all(false)]);
+    let base = [
+        ("s.py", one.as_str()),
+        ("t.py", &other(true)),
+        ("web.ts", &age),
+    ];
+    let head = file(&[me(false), all(true)]);
+    assert_eq!(verdict_of("two", &base, &[("s.py", &head)]), "pass");
+}
+
+/// `b.ts` starts to read a field that was missing all along. `a.ts` stops reading
+/// it and still calls the route, so a part of it may have moved to `b.ts`.
+#[test]
+fn a_new_reader_is_not_hidden_by_a_client_that_stops_reading() {
+    let (missing, name) = (flask_app("{'name': 1}"), web_client("name"));
+    let age = web_client("age");
+    let base = [("app.py", missing.as_str()), ("a.ts", &age)];
+    let stops = [("a.ts", name.as_str()), ("b.ts", &age)];
+    assert_eq!(verdict_of("stops", &base, &stops), UNPROVEN);
+    // It no longer calls the route, or is gone.
+    let moved = [("a.ts", "export const n = 1;\n"), ("b.ts", &age)];
+    assert_eq!(verdict_of("moved", &base, &moved), "pass");
+    assert_eq!(
+        verdict_of("deleted", &base, &[("a.ts", ""), ("b.ts", &age)]),
+        "pass"
+    );
+    // More start to read it than can have moved.
+    let two = [&stops[..], &[("c.ts", &age)]].concat();
+    assert_eq!(verdict_of("two-start", &base, &two), "blocking");
+    // The field was there before, so a client that moved breaks as well.
+    let aged = flask_app("{'name': 1, 'age': 2}");
+    let base = [("app.py", aged.as_str()), ("a.ts", &age)];
+    let head = [&stops[..], &[("app.py", &missing)]].concat();
+    assert_eq!(verdict_of("both", &base, &head), "blocking");
+}
+
+/// The change takes a key out of the response and leaves the client that reads
+/// it as it was. That is no proven break, and never a pass.
+#[test]
+fn a_response_key_removed_without_touching_its_client_gives_no_verdict() {
+    let repo = ScratchRepo::new("handler-only");
+    let handler = |keys: &str| {
+        format!(
+            "from flask import Flask\napp = Flask(__name__)\n\
+             @app.route('/api/me')\ndef me():\n    return {{{keys}}}\n"
+        )
+    };
+    write(&repo, "app.py", &handler("'name': 1, 'age': 2"));
+    write(
+        &repo,
+        "web.ts",
+        "async function load() {\n  const res = await fetch('/api/me');\n  \
+         const data = await res.json();\n  return data.age;\n}\n",
+    );
+    let base = repo.commit("base");
+    write(&repo, "app.py", &handler("'name': 1"));
+    repo.commit("drop a key");
+    repo.build();
+    let report = json_report(&repo, &["breaking-check", "--base", &base]);
+    assert_eq!(report["verdict"], "degraded", "{report}");
+    assert_eq!(report["route_contracts"], serde_json::json!([]), "{report}");
+    let reason = &report["degraded"][0];
+    assert_eq!(reason["code"], "route_shape_unproven", "{report}");
+    let message = reason["message"].as_str().unwrap();
+    assert!(message.ends_with(": ANY /api/me: age"), "{message}");
+}
+
 /// The scan reads 5,000 files at most. By name, the changed client and its
 /// handler come after them.
 #[test]

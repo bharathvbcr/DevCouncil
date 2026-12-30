@@ -227,7 +227,7 @@ fn literals_zero_matches_returns_recovery_without_walk_incomplete() {
 
     let exact_miss = engine.literals("session.", true, 2_000).unwrap();
     assert_eq!(exact_miss.total, 0);
-    assert_eq!(exact_miss.walk_incomplete, None);
+    assert_eq!(exact_miss.completeness.walk_incomplete, None);
     let recovery = exact_miss.recovery.as_ref().expect("recovery hint");
     assert_eq!(recovery.kind, RecoveryKind::NoLiteralMatches);
     assert!(
@@ -241,7 +241,7 @@ fn literals_zero_matches_returns_recovery_without_walk_incomplete() {
         .literals("nonexistent_literal", false, 2_000)
         .unwrap();
     assert_eq!(prefix_miss.total, 0);
-    assert_eq!(prefix_miss.walk_incomplete, None);
+    assert_eq!(prefix_miss.completeness.walk_incomplete, None);
     let recovery = prefix_miss.recovery.as_ref().expect("recovery hint");
     assert_eq!(recovery.kind, RecoveryKind::NoLiteralMatches);
     assert_eq!(recovery.next_tool.as_deref(), Some("devmap_search"));

@@ -1,0 +1,178 @@
+[
+  {
+    "round": 0,
+    "position": 0,
+    "arm": "a",
+    "load": [
+      0.7705078125,
+      1.94873046875,
+      2.27734375
+    ],
+    "wall_s": 167.02926088500044,
+    "resolve_s": 58.452887147,
+    "resolver_index_s": 12.633146358,
+    "peak_rss_kib": 2419452,
+    "persist_write_s": 49.677556454,
+    "persist_unresolved_s": 15.303525259999999,
+    "persist_commit_s": 0.48950945,
+    "files": 6138,
+    "symbols": 189673,
+    "edges": 758429,
+    "unresolved_calls": 1495560,
+    "store_bytes": 769507328
+  },
+  {
+    "round": 0,
+    "position": 1,
+    "arm": "b",
+    "load": [
+      1.66845703125,
+      2.04931640625,
+      2.2763671875
+    ],
+    "wall_s": 163.80227057899992,
+    "resolve_s": 52.572730233,
+    "resolver_index_s": 13.319930996,
+    "peak_rss_kib": 2467840,
+    "persist_write_s": 49.867991648,
+    "persist_unresolved_s": 15.307612179,
+    "persist_commit_s": 0.49449148,
+    "files": 6138,
+    "symbols": 189673,
+    "edges": 758429,
+    "unresolved_calls": 1495560,
+    "store_bytes": 769507328
+  },
+  {
+    "round": 1,
+    "position": 0,
+    "arm": "b",
+    "load": [
+      1.56787109375,
+      2.06201171875,
+      2.26171875
+    ],
+    "wall_s": 163.63263280000047,
+    "resolve_s": 51.624081189,
+    "resolver_index_s": 11.646171664,
+    "peak_rss_kib": 2465412,
+    "persist_write_s": 50.812104549,
+    "persist_unresolved_s": 16.278626187,
+    "persist_commit_s": 0.280605873,
+    "files": 6138,
+    "symbols": 189673,
+    "edges": 758429,
+    "unresolved_calls": 1495560,
+    "store_bytes": 769507328
+  },
+  {
+    "round": 1,
+    "position": 1,
+    "arm": "a",
+    "load": [
+      1.970703125,
+      2.314453125,
+      2.34619140625
+    ],
+    "wall_s": 167.97446183699958,
+    "resolve_s": 59.296788723,
+    "resolver_index_s": 11.43751366,
+    "peak_rss_kib": 2428568,
+    "persist_write_s": 49.593870341,
+    "persist_unresolved_s": 14.964953867,
+    "persist_commit_s": 0.289273331,
+    "files": 6138,
+    "symbols": 189673,
+    "edges": 758429,
+    "unresolved_calls": 1495560,
+    "store_bytes": 769507328
+  },
+  {
+    "round": 2,
+    "position": 0,
+    "arm": "b",
+    "load": [
+      1.87060546875,
+      2.26220703125,
+      2.33349609375
+    ],
+    "wall_s": 160.548785691999,
+    "resolve_s": 53.064551691,
+    "resolver_index_s": 11.340239134,
+    "peak_rss_kib": 2464128,
+    "persist_write_s": 48.264672746,
+    "persist_unresolved_s": 14.524209698,
+    "persist_commit_s": 0.475630461,
+    "files": 6138,
+    "symbols": 189673,
+    "edges": 758429,
+    "unresolved_calls": 1495560,
+    "store_bytes": 769507328
+  },
+  {
+    "round": 2,
+    "position": 1,
+    "arm": "a",
+    "load": [
+      2.1748046875,
+      2.443359375,
+      2.408203125
+    ],
+    "wall_s": 164.62404181800048,
+    "resolve_s": 57.803813071,
+    "resolver_index_s": 11.231954735,
+    "peak_rss_kib": 2419052,
+    "persist_write_s": 47.888363728,
+    "persist_unresolved_s": 15.364023216000001,
+    "persist_commit_s": 0.22318297299999998,
+    "files": 6138,
+    "symbols": 189673,
+    "edges": 758429,
+    "unresolved_calls": 1495560,
+    "store_bytes": 769507328
+  },
+  {
+    "round": 3,
+    "position": 0,
+    "arm": "a",
+    "load": [
+      2.06640625,
+      2.443359375,
+      2.4267578125
+    ],
+    "wall_s": 162.4308628309991,
+    "resolve_s": 57.606741787,
+    "resolver_index_s": 11.030357198,
+    "peak_rss_kib": 2414628,
+    "persist_write_s": 47.656025646,
+    "persist_unresolved_s": 14.596243767,
+    "persist_commit_s": 0.273095224,
+    "files": 6138,
+    "symbols": 189673,
+    "edges": 758429,
+    "unresolved_calls": 1495560,
+    "store_bytes": 769507328
+  },
+  {
+    "round": 3,
+    "position": 1,
+    "arm": "b",
+    "load": [
+      1.7158203125,
+      2.33984375,
+      2.404296875
+    ],
+    "wall_s": 157.47504055699937,
+    "resolve_s": 53.452391402,
+    "resolver_index_s": 11.519806072,
+    "peak_rss_kib": 2475784,
+    "persist_write_s": 46.951959659,
+    "persist_unresolved_s": 14.327069788,
+    "persist_commit_s": 0.353196524,
+    "files": 6138,
+    "symbols": 189673,
+    "edges": 758429,
+    "unresolved_calls": 1495560,
+    "store_bytes": 769507328
+  }
+]

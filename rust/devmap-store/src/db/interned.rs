@@ -880,6 +880,7 @@ pub(super) const SYMBOL_TEXT_REFERENCES: &[(&str, &str)] = &[
     ("clone_block_rows", "name_id"),
     ("edge_facts", "source_id"),
     ("edge_facts", "target_id"),
+    ("god_node_reports", "symbol_id"),
 ];
 
 impl Store {
@@ -973,6 +974,7 @@ mod tests {
             crate::schema::V47_LEDGER_TABLES,
             crate::schema::V47_PAYLOAD_TABLES,
             crate::schema::V47_EDGE_TABLES,
+            crate::schema::V49_TABLES,
         ] {
             conn.execute_batch(batch).unwrap();
         }
@@ -988,7 +990,7 @@ mod tests {
     }
 
     /// One row per column that names a symbol, each naming its own.
-    const NAME_ONE_THROUGH_TEN: &str = "
+    const NAME_ONE_THROUGH_ELEVEN: &str = "
         INSERT INTO ledger_rows (source_file_id, source_id, callee_id, reason_id,
                                  classification_id, receiver_id, valid_from)
             VALUES (1, 1, 2, 1, 1, 3, 1);
@@ -997,13 +999,15 @@ mod tests {
         INSERT INTO clone_block_rows VALUES (1, 0, 7, 8, 'for', 0, 1, 1, 1, 1, NULL);
         INSERT INTO edge_facts (source_file_id, target_file_id, source_id, target_id,
                                 edge_kind, confidence, valid_from)
-            VALUES (1, 1, 9, 10, 'Calls', 1.0, 1);";
+            VALUES (1, 1, 9, 10, 'Calls', 1.0, 1);
+        INSERT INTO god_node_reports (list_id, ordinal, file_id, symbol_id, degree, fan_in, fan_out)
+            VALUES (1, 0, 1, 11, 2, 1, 1);";
 
     #[test]
     fn a_sweep_keeps_every_named_symbol_and_only_those() {
         let conn = store_with_symbols(5000);
-        conn.execute_batch(NAME_ONE_THROUGH_TEN).unwrap();
-        assert_eq!(Store::retire_symbol_texts(&conn, false).unwrap(), 4990);
+        conn.execute_batch(NAME_ONE_THROUGH_ELEVEN).unwrap();
+        assert_eq!(Store::retire_symbol_texts(&conn, false).unwrap(), 4989);
         let kept: Vec<i64> = conn
             .prepare("SELECT id FROM symbol_texts ORDER BY id")
             .unwrap()
@@ -1011,7 +1015,7 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(kept, (1..=10).collect::<Vec<_>>());
+        assert_eq!(kept, (1..=11).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1034,9 +1038,9 @@ mod tests {
 
     #[test]
     fn a_lost_symbol_is_named_whichever_column_lost_it() {
-        for lost in 1..=10 {
-            let conn = store_with_symbols(10);
-            conn.execute_batch(NAME_ONE_THROUGH_TEN).unwrap();
+        for lost in 1..=11 {
+            let conn = store_with_symbols(11);
+            conn.execute_batch(NAME_ONE_THROUGH_ELEVEN).unwrap();
             assert_eq!(Store::dangling_symbol_text(&conn).unwrap(), None);
             conn.execute("DELETE FROM symbol_texts WHERE id = ?1", [lost])
                 .unwrap();

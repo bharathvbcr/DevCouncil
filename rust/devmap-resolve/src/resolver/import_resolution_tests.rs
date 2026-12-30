@@ -1,4 +1,6 @@
-use super::imports::{apply_go_replace, INFERRED_GO_MODULE_DIR};
+use super::imports::apply_go_replace;
+#[cfg(feature = "parse")]
+use super::imports::INFERRED_GO_MODULE_DIR;
 use super::*;
 use devmap_extract::GoModule;
 

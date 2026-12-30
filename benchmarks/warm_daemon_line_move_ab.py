@@ -30,6 +30,29 @@ import statistics
 import subprocess
 import tempfile
 import time
+from typing import Any
+
+
+def memory_report(resting_kb: list[int], hwm_kb: int | None) -> dict[str, Any]:
+    """The daemon's memory; null where the platform has no /proc to read."""
+    if not resting_kb:
+        return {"resting_warm_memory": None, "peak_warm_rss": None}
+    low, high = min(resting_kb), max(resting_kb)
+    peak = hwm_kb or high
+    return {
+        "resting_warm_memory": {
+            "n": len(resting_kb),
+            "min_mib": round(low / 1024.0, 2),
+            "median_mib": round(int(statistics.median(resting_kb)) / 1024.0, 2),
+            "max_mib": round(high / 1024.0, 2),
+            "min_gib": round(low / (1024.0 * 1024.0), 3),
+            "spread_mib": round((high - low) / 1024.0, 2),
+        },
+        "peak_warm_rss": {
+            "hwm_mib": round(peak / 1024.0, 2),
+            "hwm_gib": round(peak / (1024.0 * 1024.0), 3),
+        },
+    }
 
 
 def read_proc_kb(pid: int, field: str) -> int | None:
@@ -346,10 +369,9 @@ def main() -> int:
             if rss is not None:
                 resting_rss_kb_samples.append(rss)
 
-        peak_hwm_kb = read_proc_kb(daemon_proc.pid, "VmHWM") or max(resting_rss_kb_samples)
-        min_resting_kb = min(resting_rss_kb_samples)
-        med_resting_kb = int(statistics.median(resting_rss_kb_samples))
-        max_resting_kb = max(resting_rss_kb_samples)
+        memory = memory_report(
+            resting_rss_kb_samples, read_proc_kb(daemon_proc.pid, "VmHWM")
+        )
 
         aa_med1 = statistics.median(aa_arm1)
         aa_med2 = statistics.median(aa_arm2)
@@ -372,18 +394,7 @@ def main() -> int:
                 "warm_daemon": round(warm_cold_s, 4),
                 "uncached": round(uncached_cold_s, 4),
             },
-            "resting_warm_memory": {
-                "n": len(resting_rss_kb_samples),
-                "min_mib": round(min_resting_kb / 1024.0, 2),
-                "median_mib": round(med_resting_kb / 1024.0, 2),
-                "max_mib": round(max_resting_kb / 1024.0, 2),
-                "min_gib": round(min_resting_kb / (1024.0 * 1024.0), 3),
-                "spread_mib": round((max_resting_kb - min_resting_kb) / 1024.0, 2),
-            },
-            "peak_warm_rss": {
-                "hwm_mib": round(peak_hwm_kb / 1024.0, 2),
-                "hwm_gib": round(peak_hwm_kb / (1024.0 * 1024.0), 3),
-            },
+            **memory,
             "line_moving_edit_seconds": {
                 "warm_daemon": warm_summary,
                 "uncached": uncached_summary,

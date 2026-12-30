@@ -591,6 +591,7 @@ fn a_pure_rename_seeds_indexed_symbols_and_marks_report_incomplete() {
         tests: vec![AffectedTestFile {
             path: "tests/rename_it.rs".into(),
             distance: 1,
+            reason: None,
         }],
         ..Default::default()
     };
@@ -683,6 +684,7 @@ fn a_deleted_file_seeds_indexed_symbols_with_deletion_only() {
         tests: vec![AffectedTestFile {
             path: "tests/deleted_it.rs".into(),
             distance: 1,
+            reason: None,
         }],
         ..Default::default()
     };
@@ -753,6 +755,7 @@ fn the_inbound_walk_is_handed_the_seeds_and_its_result_is_reported() {
         tests: vec![AffectedTestFile {
             path: "tests/it.rs".into(),
             distance: 1,
+            reason: None,
         }],
         ..Default::default()
     };
@@ -1181,6 +1184,213 @@ fn go_build_directive_and_mixed_import_and_raw_string_and_deletion_only_remain_i
         !deletion_report.complete,
         "deletion_only hunk on a blank line must leave complete: false: {deletion_report:#?}"
     );
+}
+
+#[test]
+fn empty_test_list_fails_closed_for_go_func_init_and_rust_inline_tests() {
+    let repo = testdir::create("empty-tests-fail-closed");
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+
+    const GO_SRC: &str =
+        "package middleware\n\nvar prefix string\n\nfunc init() {\n    prefix = \"req-\"\n}\n";
+    const RS_SRC: &str = "pub fn value() -> i32 {\n    42\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks() {\n        assert_eq!(super::value(), 42);\n    }\n}\n";
+
+    std::fs::create_dir_all(repo.join("middleware")).unwrap();
+    std::fs::create_dir_all(repo.join("crates/core")).unwrap();
+    std::fs::write(repo.join("middleware/request_id.go"), GO_SRC).unwrap();
+    std::fs::write(repo.join("crates/core/defs.rs"), RS_SRC).unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+
+    // 1. Go `func init()` seeded with zero inbound call edges and empty tests.
+    let init_start = GO_SRC.find("func init()").unwrap();
+    let go_graph = FakeGraph {
+        symbols: vec![GraphSymbol {
+            qualified_name: "middleware/request_id.go::init".into(),
+            file_path: "middleware/request_id.go".into(),
+            span_start: init_start,
+            span_end: GO_SRC.len(),
+            body_exact: None,
+        }],
+        basis: Some(blob_of(&repo, &head, "middleware/request_id.go")),
+        ..Default::default()
+    };
+    let go_report = run(
+        &repo,
+        &go_graph,
+        &change_of("middleware/request_id.go", &[(6, 6)]),
+        &head,
+    );
+    assert!(
+        !go_report.complete,
+        "empty test list on Go func init() must not report complete: true: {go_report:#?}"
+    );
+    assert!(
+        go_report
+            .unavailable
+            .iter()
+            .any(|u| matches!(u, dc_regress::Unavailable::AffectedTestsIncomplete { .. })),
+        "expected AffectedTestsIncomplete for Go func init(): {:?}",
+        go_report.unavailable
+    );
+
+    // 2. Rust file with inline tests when graph returns an empty test list.
+    let val_start = RS_SRC.find("pub fn value").unwrap();
+    let val_end = RS_SRC.find("\n\n#[cfg(test)]").unwrap();
+    let rs_graph = FakeGraph {
+        symbols: vec![GraphSymbol {
+            qualified_name: "crates/core/defs.rs::value".into(),
+            file_path: "crates/core/defs.rs".into(),
+            span_start: val_start,
+            span_end: val_end,
+            body_exact: None,
+        }],
+        basis: Some(blob_of(&repo, &head, "crates/core/defs.rs")),
+        ..Default::default()
+    };
+    let rs_report = run(
+        &repo,
+        &rs_graph,
+        &change_of("crates/core/defs.rs", &[(2, 2)]),
+        &head,
+    );
+    assert!(
+        !rs_report.complete,
+        "empty test list on Rust file with inline tests must not report complete: true: {rs_report:#?}"
+    );
+    assert!(
+        rs_report
+            .unavailable
+            .iter()
+            .any(|u| matches!(u, dc_regress::Unavailable::AffectedTestsIncomplete { .. })),
+        "expected AffectedTestsIncomplete for Rust inline tests: {:?}",
+        rs_report.unavailable
+    );
+}
+
+#[test]
+fn widen_at_commit_reads_indexed_commit_not_working_tree_and_records_gaps() {
+    let repo = testdir::create("widen-at-commit-indexed");
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/main.rs"),
+        "fn main() {}\n#[cfg(test)]\nmod t { #[test] fn ok() {} }\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("tests/cli.rs"), "#[test]\nfn it() {}\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "indexed"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+
+    // Corrupt working tree AFTER commit: indexed-commit read must ignore disk.
+    std::fs::write(repo.join("Cargo.toml"), "[[[broken working tree").unwrap();
+    std::fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    let blobs = dc_regress::BlobReader::new(std::ffi::OsStr::new("git"), &repo);
+    let outcome = dc_regress::rust_tests::widen_at_commit(
+        std::ffi::OsStr::new("git"),
+        &repo,
+        &blobs,
+        &head,
+        &["src/main.rs".to_string()],
+        &Default::default(),
+        3,
+    );
+    assert!(
+        outcome.gaps.is_empty(),
+        "indexed commit is valid; dirty working tree must not cause gaps: {:?}",
+        outcome.gaps
+    );
+    assert!(
+        outcome.added.iter().any(|t| t.path == "src/main.rs"
+            && t.reason == Some(dc_regress::AffectedTestReason::InlineTests)),
+        "expected inline test from indexed commit: {:?}",
+        outcome.added
+    );
+    assert!(
+        outcome.added.iter().any(|t| t.path == "tests/cli.rs"
+            && t.reason == Some(dc_regress::AffectedTestReason::CargoBinaryIntegration)),
+        "expected binary integration test from indexed commit: {:?}",
+        outcome.added
+    );
+
+    // Invalid revision records a gap without panicking.
+    let bad = dc_regress::rust_tests::widen_at_commit(
+        std::ffi::OsStr::new("git"),
+        &repo,
+        &blobs,
+        "0000000000000000000000000000000000000000",
+        &["src/main.rs".to_string()],
+        &Default::default(),
+        3,
+    );
+    assert!(!bad.gaps.is_empty(), "expected gap for missing revision");
+}
+
+/// A `Cargo.toml` that is a link is committed as the path it points at, which is
+/// not TOML; Cargo reads what is behind it.
+#[cfg(unix)]
+#[test]
+fn a_linked_manifest_is_read_through_the_link_at_the_commit() {
+    let repo = testdir::create("widen-linked-manifest");
+    git(&repo, &["init", "-q"]);
+    for dir in ["core/src", "cli/src", "cli/tests", "manifests"] {
+        std::fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    for (path, text) in [
+        ("core/Cargo.toml", "[package]\nname = 'core1'\n"),
+        ("core/src/lib.rs", "pub fn f() {}\n"),
+        (
+            "manifests/cli.toml",
+            "[package]\nname = 'cli'\n[dependencies]\ncore1 = { path = '../core' }\n",
+        ),
+        ("cli/src/main.rs", "fn main() {}\n"),
+        ("cli/tests/e2e.rs", "#[test]\nfn t() {}\n"),
+    ] {
+        std::fs::write(repo.join(path), text).unwrap();
+    }
+    std::os::unix::fs::symlink("../manifests/cli.toml", repo.join("cli/Cargo.toml")).unwrap();
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "x",
+        ],
+    );
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let program = std::ffi::OsStr::new("git");
+    let outcome = dc_regress::rust_tests::widen_at_commit(
+        program,
+        &repo,
+        &dc_regress::BlobReader::new(program, &repo),
+        &head,
+        &["core/src/lib.rs".to_string()],
+        &Default::default(),
+        3,
+    );
+    assert!(outcome.gaps.is_empty(), "{:?}", outcome.gaps);
+    let paths: Vec<&str> = outcome.added.iter().map(|t| t.path.as_str()).collect();
+    assert_eq!(paths, ["cli/tests/e2e.rs"]);
 }
 
 include!("../../testsupport/scratch.rs");

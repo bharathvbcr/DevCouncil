@@ -18,10 +18,16 @@ pub fn traversal_start_matches(query: &str, symbol: &str, file: &str) -> bool {
     }
 }
 
-/// True when a `::`-qualified query matches `(symbol, file)` by matching a
-/// `::`-delimited prefix against `file` (exact/suffix file path or module path)
-/// and the remaining suffix against `symbol`.
+/// True when a `::`-qualified or SCIP-qualified query matches `(symbol, file)`
+/// by matching its file/module/directory prefix against `file` and the
+/// remaining suffix against `symbol`.
 pub(crate) fn qualified_file_or_module_matches(query: &str, symbol: &str, file: &str) -> bool {
+    if let Some((scip_path, scip_sym)) = parse_scip_symbol(query) {
+        return (path_matches(file, scip_path)
+            || module_path_matches(file, scip_path)
+            || dir_prefix_matches(file, scip_path))
+            && symbol_matches(symbol, scip_sym);
+    }
     if has_empty_qualified_segment(query) {
         return false;
     }
@@ -78,6 +84,9 @@ pub fn classify(query: &str) -> StartQuery<'_> {
     if query.is_empty() {
         return StartQuery::Nothing;
     }
+    if let Some((file, symbol)) = parse_scip_symbol(query) {
+        return StartQuery::Qualified { file, symbol };
+    }
     if let Some((file, symbol)) = split_qualified(query) {
         return StartQuery::Qualified { file, symbol };
     }
@@ -85,6 +94,56 @@ pub fn classify(query: &str) -> StartQuery<'_> {
         return StartQuery::Path(query);
     }
     StartQuery::Symbol(query)
+}
+
+/// Parses a SCIP symbol string (`<scheme> <manager> <package> <version> <descriptors>`)
+/// into `(path_or_module, symbol_name)` slices with zero heap allocations.
+///
+/// Examples:
+/// - ``scip-python local devcouncil 0.2.5 `benchmarks/ground_truth.py`/caller().``
+///   -> `Some(("benchmarks/ground_truth.py", "caller"))`
+/// - ``scip-go gomod devcouncil 0.2.5 `backend/go_orchestrator/repomap`/loadBounded().``
+///   -> `Some(("backend/go_orchestrator/repomap", "loadBounded"))`
+pub(crate) fn parse_scip_symbol(query: &str) -> Option<(&str, &str)> {
+    let mut parts = query.splitn(5, ' ');
+    let scheme = parts.next()?;
+    if !scheme.starts_with("scip-") && scheme != "rust-analyzer" && !scheme.starts_with("lsif-") {
+        return None;
+    }
+    let _manager = parts.next()?;
+    let _package = parts.next()?;
+    let _version = parts.next()?;
+    let descriptors = parts.next()?.trim();
+    if descriptors.is_empty() {
+        return None;
+    }
+    let (path, rest) = if let Some(after_open) = descriptors.strip_prefix('`') {
+        let close = after_open.find("`/")?;
+        (&after_open[..close], &after_open[close + 2..])
+    } else {
+        descriptors.rsplit_once('/')?
+    };
+    if path.is_empty() || rest.is_empty() {
+        return None;
+    }
+    // Strip trailing SCIP descriptor markers (`().`, `()`, `.`, `#`, `:`, `!`).
+    let stripped = rest.trim_end_matches(['.', '(', ')', '#', ':', '!']);
+    // A member of a container (`Type#method().`) is not named by its last
+    // descriptor alone, so a nested symbol is left unparsed.
+    if stripped.is_empty() || stripped.contains(['#', '/']) {
+        return None;
+    }
+    Some((path, stripped))
+}
+
+/// True when `file` resides directly inside a directory matching `dir`
+/// (e.g., `backend/go_orchestrator/repomap/repomap.go` matches Go SCIP package
+/// path `backend/go_orchestrator/repomap`).
+fn dir_prefix_matches(file: &str, dir: &str) -> bool {
+    let Some((parent, _)) = file.rsplit_once(['/', '\\']) else {
+        return false;
+    };
+    !parent.is_empty() && path_matches(parent, dir)
 }
 
 fn split_qualified(query: &str) -> Option<(&str, &str)> {
@@ -830,5 +889,94 @@ mod tests {
         assert!(!symbol_matches(inst, "+render"));
         assert!(symbol_matches(cls, "+render"));
         assert!(!symbol_matches(cls, "-render"));
+    }
+
+    /// Keeping only the last name of `Type#method` would answer for every
+    /// type in the file that has a method of that name.
+    #[test]
+    fn a_nested_scip_descriptor_is_not_reduced_to_its_member_name() {
+        for nested in [
+            "scip-python local demo 1.0 `a.py`/A#run().",
+            "scip-typescript npm demo 1.0 `a.ts`/A#run().",
+            "rust-analyzer cargo demo 1.0 `src/a.rs`/impl#[A]run().",
+        ] {
+            assert_eq!(parse_scip_symbol(nested), None, "{nested}");
+            for other in ["A.run", "B.run", "run"] {
+                for file in ["a.py", "a.ts", "src/a.rs"] {
+                    assert!(
+                        !traversal_start_matches(nested, &format!("{file}::{other}"), file),
+                        "{nested} matched {file}::{other}"
+                    );
+                }
+            }
+        }
+        // A type on its own is not nested.
+        assert_eq!(
+            parse_scip_symbol("scip-python local demo 1.0 `a.py`/A#"),
+            Some(("a.py", "A"))
+        );
+    }
+
+    #[test]
+    fn scip_symbol_queries_classify_and_match_without_breaking_bare_names() {
+        let py = "scip-python local devcouncil 0.2.5 `benchmarks/ground_truth.py`/caller().";
+        assert_eq!(
+            classify(py),
+            StartQuery::Qualified {
+                file: "benchmarks/ground_truth.py",
+                symbol: "caller",
+            }
+        );
+        assert!(traversal_start_matches(
+            py,
+            "benchmarks/ground_truth.py::caller",
+            "benchmarks/ground_truth.py",
+        ));
+        assert!(!traversal_start_matches(
+            py,
+            "benchmarks/lsp_build_bench.py::TruthRow.caller",
+            "benchmarks/lsp_build_bench.py",
+        ));
+
+        let go = "scip-go gomod devcouncil 0.2.5 `backend/go_orchestrator/repomap`/loadBounded().";
+        assert_eq!(
+            classify(go),
+            StartQuery::Qualified {
+                file: "backend/go_orchestrator/repomap",
+                symbol: "loadBounded",
+            }
+        );
+        assert!(traversal_start_matches(
+            go,
+            "backend/go_orchestrator/repomap/repomap.go::loadBounded",
+            "backend/go_orchestrator/repomap/repomap.go",
+        ));
+
+        let ts = "scip-typescript npm devcouncil 0.2.5 `scripts/gen-benchmark-docs.mjs`/validateManifest().";
+        assert!(traversal_start_matches(
+            ts,
+            "scripts/gen-benchmark-docs.mjs::validateManifest",
+            "scripts/gen-benchmark-docs.mjs",
+        ));
+        assert!(!traversal_start_matches(
+            ts,
+            "scripts/check-pin-parity.mjs::validateManifest",
+            "scripts/check-pin-parity.mjs",
+        ));
+
+        let rs =
+            "scip-rust cargo devcouncil 0.2.5 `rust/devmap-extract/src/model.rs`/db_size_gate_bytes().";
+        assert!(traversal_start_matches(
+            rs,
+            "rust/devmap-extract/src/model.rs::db_size_gate_bytes",
+            "rust/devmap-extract/src/model.rs",
+        ));
+
+        // Bare names still classify as Symbol (never Qualified).
+        assert_eq!(classify("caller"), StartQuery::Symbol("caller"));
+        assert_eq!(
+            classify("validateManifest"),
+            StartQuery::Symbol("validateManifest")
+        );
     }
 }

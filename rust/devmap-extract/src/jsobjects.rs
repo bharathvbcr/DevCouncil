@@ -416,6 +416,66 @@ fn reference_text(node: Node, source: &str) -> Option<String> {
     }
 }
 
+/// Whether a `pair`'s unwrapped value is a static data expression on an owned
+/// module-level `const` object literal (or `StyleSheet.create({...})` argument)
+/// that should be indexed as a `SymbolKind::Field` symbol and `JsObjectPart::Field`.
+///
+/// Excludes:
+/// - inline functions (emitted as `SymbolKind::Method` + `JsObjectPart::Inline`),
+/// - plain identifiers (followed via `JsObjectPart::Forward`),
+/// - dynamic calls, instantiations, and awaits (`call_expression`,
+///   `new_expression`, `await_expression`), which stay `JsObjectPart::Opaque`
+///   because they may return functions or dynamic values.
+pub(crate) fn is_static_data_value(value: Node) -> bool {
+    !matches!(
+        value.kind(),
+        "arrow_function"
+            | "function_expression"
+            | "function"
+            | "generator_function"
+            | "identifier"
+            | "call_expression"
+            | "new_expression"
+            | "await_expression"
+    )
+}
+
+/// If `call` is `StyleSheet.create(<object>)`, returns the unwrapped first
+/// object-literal argument.
+pub(crate) fn stylesheet_create_object<'a>(call: Node<'a>, source: &str) -> Option<Node<'a>> {
+    let is_stylesheet_create = call
+        .child_by_field_name("function")
+        .is_some_and(|function| {
+            function.kind() == "member_expression"
+                && function
+                    .child_by_field_name("object")
+                    .is_some_and(|object| text(object, source) == "StyleSheet")
+                && function
+                    .child_by_field_name("property")
+                    .is_some_and(|property| text(property, source) == "create")
+        });
+    if !is_stylesheet_create {
+        return None;
+    }
+    call.child_by_field_name("arguments")?
+        .named_child(0)
+        .map(unwrap)
+        .filter(|arg| arg.kind() == "object")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObjectOwnership {
+    /// Direct value of a module-level `const` or `StyleSheet.create({...})`:
+    /// inline functions are `Inline`, static data pairs are `Field`.
+    ModuleConst,
+    /// Direct return object of a module-level factory function:
+    /// inline functions are `Inline`, data pairs stay `Opaque` (no `Field` symbol).
+    FactoryReturn,
+    /// Nested object literal inside a spread or `Object.assign` source:
+    /// neither functions nor data pairs belong to the outer declarator.
+    Nested,
+}
+
 fn declaration_fact(declarator: Node, source: &str) -> Option<JsObjectFact> {
     let name = declarator.child_by_field_name("name")?;
     if name.kind() != "identifier" {
@@ -431,19 +491,29 @@ fn declaration_fact(declarator: Node, source: &str) -> Option<JsObjectFact> {
     }
     let value = unwrap(declarator.child_by_field_name("value")?);
     let (parts, alias_of) = match value.kind() {
-        // The one place a function written in place is the symbol
-        // `name.key`: the literal is the declarator's own value.
-        "object" => (object_parts(value, source, true, 0), None),
+        // The one place a function or static data key written in place is the
+        // symbol `name.key`: the literal is the declarator's own value.
+        "object" => (
+            object_parts(value, source, ObjectOwnership::ModuleConst, 0),
+            None,
+        ),
         "call_expression" => {
-            let parts = assign_parts(value, source, 0)?;
-            // `Object.assign(core, …)` returns `core` itself.
-            let target = value
-                .child_by_field_name("arguments")
-                .and_then(|arguments| arguments.named_child(0))
-                .map(unwrap)
-                .filter(|target| target.kind() == "identifier")
-                .map(|target| text(target, source).to_string());
-            (parts, target)
+            if let Some(sheet_obj) = stylesheet_create_object(value, source) {
+                (
+                    object_parts(sheet_obj, source, ObjectOwnership::ModuleConst, 0),
+                    None,
+                )
+            } else {
+                let parts = assign_parts(value, source, 0)?;
+                // `Object.assign(core, …)` returns `core` itself.
+                let target = value
+                    .child_by_field_name("arguments")
+                    .and_then(|arguments| arguments.named_child(0))
+                    .map(unwrap)
+                    .filter(|target| target.kind() == "identifier")
+                    .map(|target| text(target, source).to_string());
+                (parts, target)
+            }
         }
         _ => {
             let reference = reference_text(value, source)?;
@@ -516,8 +586,8 @@ fn source_parts(argument: Node, source: &str, depth: usize) -> Vec<JsObjectPart>
             return vec![JsObjectPart::Unknown];
         }
         // A literal nested in a source is no declarator's own value, so its
-        // functions are not the symbols `name.key` — they are opaque.
-        return object_parts(expression, source, false, depth + 1);
+        // functions and data keys are not the symbols `name.key` — they are opaque.
+        return object_parts(expression, source, ObjectOwnership::Nested, depth + 1);
     }
     match reference_text(expression, source) {
         Some(reference) => vec![JsObjectPart::Spread(reference)],
@@ -525,7 +595,17 @@ fn source_parts(argument: Node, source: &str, depth: usize) -> Vec<JsObjectPart>
     }
 }
 
-fn object_parts(object: Node, source: &str, owned: bool, depth: usize) -> Vec<JsObjectPart> {
+fn object_parts(
+    object: Node,
+    source: &str,
+    ownership: ObjectOwnership,
+    depth: usize,
+) -> Vec<JsObjectPart> {
+    let owned_methods = matches!(
+        ownership,
+        ObjectOwnership::ModuleConst | ObjectOwnership::FactoryReturn
+    );
+    let owned_fields = ownership == ObjectOwnership::ModuleConst;
     let mut parts = Vec::new();
     let mut cursor = object.walk();
     for member in object.named_children(&mut cursor) {
@@ -552,7 +632,7 @@ fn object_parts(object: Node, source: &str, owned: bool, depth: usize) -> Vec<Js
                 {
                     parts.push(JsObjectPart::Opaque(key))
                 }
-                Some(key) if owned => parts.push(JsObjectPart::Inline(key)),
+                Some(key) if owned_methods => parts.push(JsObjectPart::Inline(key)),
                 Some(key) => parts.push(JsObjectPart::Opaque(key)),
                 None => parts.push(JsObjectPart::Unknown),
             },
@@ -575,7 +655,7 @@ fn object_parts(object: Node, source: &str, owned: bool, depth: usize) -> Vec<Js
                                 | "generator_function"
                         ) =>
                     {
-                        if owned {
+                        if owned_methods {
                             JsObjectPart::Inline(key)
                         } else {
                             JsObjectPart::Opaque(key)
@@ -588,6 +668,9 @@ fn object_parts(object: Node, source: &str, owned: bool, depth: usize) -> Vec<Js
                         }
                     }
                     _ if key == "__proto__" => JsObjectPart::Unknown,
+                    Some(value) if owned_fields && is_static_data_value(value) => {
+                        JsObjectPart::Field(key)
+                    }
                     _ => JsObjectPart::Opaque(key),
                 });
             }
@@ -664,7 +747,12 @@ fn const_factory_fact(declarator: Node, source: &str) -> Option<JsObjectFact> {
 fn factory_body_parts(body: Node, source: &str) -> Option<Vec<JsObjectPart>> {
     let unwrapped = unwrap(body);
     if unwrapped.kind() == "object" {
-        return Some(object_parts(unwrapped, source, true, 0));
+        return Some(object_parts(
+            unwrapped,
+            source,
+            ObjectOwnership::FactoryReturn,
+            0,
+        ));
     }
     if unwrapped.kind() != "statement_block" {
         return None;
@@ -702,7 +790,7 @@ fn factory_body_parts(body: Node, source: &str) -> Option<Vec<JsObjectPart>> {
     };
     let ret_expr = unwrap(ret_stmt.named_child(0)?);
     if ret_expr.kind() == "object" {
-        let mut parts = object_parts(ret_expr, source, true, 0);
+        let mut parts = object_parts(ret_expr, source, ObjectOwnership::FactoryReturn, 0);
         rewrite_local_factory_spreads(unwrapped, &mut parts, ret_stmt.start_byte(), source);
         return Some(parts);
     }
@@ -744,7 +832,7 @@ fn factory_body_parts(body: Node, source: &str) -> Option<Vec<JsObjectPart>> {
     }
     let decl_name_id = decl.child_by_field_name("name")?.id();
     let ret_expr_id = ret_expr.id();
-    let mut parts = object_parts(init, source, true, 0);
+    let mut parts = object_parts(init, source, ObjectOwnership::FactoryReturn, 0);
     rewrite_local_factory_spreads(unwrapped, &mut parts, init.start_byte(), source);
     // Audit every other occurrence of `local_name` inside the factory body:
     // member reads (`store.foo()`) are harmless, while writes (`store.k = v`,
@@ -801,6 +889,7 @@ fn factory_body_parts(body: Node, source: &str) -> Option<Vec<JsObjectPart>> {
             for part in write.parts {
                 parts.push(match part {
                     JsObjectPart::Inline(k)
+                    | JsObjectPart::Field(k)
                     | JsObjectPart::Forward { key: k, .. }
                     | JsObjectPart::Opaque(k) => JsObjectPart::Opaque(k),
                     JsObjectPart::Spread(_) | JsObjectPart::Unknown => JsObjectPart::Unknown,
@@ -909,7 +998,7 @@ fn rewrite_local_factory_spreads(
 }
 
 /// The static name of a property key; `None` for a computed one.
-fn key_text(key: Node, source: &str) -> Option<String> {
+pub(crate) fn key_text(key: Node, source: &str) -> Option<String> {
     match key.kind() {
         "property_identifier" | "number" => Some(text(key, source).to_string()),
         "string" => {

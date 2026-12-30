@@ -262,6 +262,13 @@ fn warm_delta_parity_body_local_and_line_moving_edits_across_languages() {
         daemon.store().latest_extraction_for_path_calls() > lookup_before,
         "warm delta path must lazily load prior changed extraction by path"
     );
+    let stage = |name: &str| {
+        let stages = body_res["timings"]["stages"].as_array().unwrap();
+        let stage = stages.iter().find(|s| s["stage"] == name).unwrap();
+        stage["seconds"].as_f64().unwrap()
+    };
+    assert!(stage("resolving") > 0.0, "{body_res}");
+    assert!(stage("analyzing") > 0.0, "{body_res}");
     ws.assert_cold_parity("body-local-py");
 
     // 2. Line-moving edits across TypeScript, Rust, Python, and Go.
@@ -495,4 +502,172 @@ fn warm_delta_parity_drain_pending_batch_line_moving_and_deletion() {
     let drained_del = daemon.drain_pending_batch().unwrap();
     assert!(drained_del > 0);
     ws.assert_cold_parity("drain-deletion");
+}
+
+/// `lib.py`, its importer and a warm daemon that has built both.
+fn warm_two_file_daemon(label: &str) -> (ParityWorkspace, Daemon) {
+    let ws = ParityWorkspace::new(label);
+    ws.write("lib.py", "def helper():\n    return 1\n");
+    ws.write(
+        "app.py",
+        "from lib import helper\n\ndef main():\n    return helper()\n",
+    );
+    let daemon = ws.daemon();
+    daemon
+        .run_incremental_build(DaemonBuildRequest { full: true })
+        .unwrap();
+    (ws, daemon)
+}
+
+/// An editor's temporary file is gone before its event is drained. The store
+/// never held it, so there is nothing to resolve and no generation to write.
+#[test]
+fn drain_of_a_missing_never_indexed_path_keeps_the_generation() {
+    let (ws, daemon) = warm_two_file_daemon("drain-missing");
+    let generation = ws.store().latest_generation_id().unwrap();
+    for missing in ["scratch.py", "scratch.py", "4913"] {
+        ws.enqueue(missing);
+        assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+        assert_eq!(
+            ws.store().latest_generation_id().unwrap(),
+            generation,
+            "[{missing}] must not write a generation"
+        );
+        let stats = daemon.warm_cache().stats();
+        assert_eq!(stats.full_fallbacks, 0, "[{missing}]");
+        assert_eq!(stats.entries, 1, "[{missing}] warm state must be kept");
+    }
+    ws.assert_cold_parity("drain-missing");
+}
+
+/// The usual shape of an atomic save: the edited file and its temporary.
+#[test]
+fn drain_of_an_edit_beside_a_missing_path_stays_on_the_delta_path() {
+    let (ws, daemon) = warm_two_file_daemon("drain-edit-missing");
+    let before = daemon.warm_cache().stats();
+    ws.write("lib.py", "def helper():\n    return 2\n");
+    ws.enqueue("lib.py");
+    ws.enqueue("lib.py.tmp");
+    assert_eq!(daemon.drain_pending_batch().unwrap(), 2);
+    let after = daemon.warm_cache().stats();
+    assert_eq!(after.delta_resolutions, before.delta_resolutions + 1);
+    assert_eq!(after.full_fallbacks, before.full_fallbacks);
+    ws.assert_cold_parity("drain-edit-missing");
+}
+
+/// A new over-limit file changes the inventory and no row: one generation
+/// records it, with every indexed file kept, and touching it again writes none.
+#[test]
+fn drain_of_an_over_limit_file_records_it_once_and_keeps_every_file() {
+    let (ws, daemon) = warm_two_file_daemon("drain-over-limit");
+    let store = ws.store();
+    let before = store.latest_generation_id().unwrap();
+    let files = store.latest_indexed_file_paths().unwrap();
+    let size = usize::try_from(devmap_extract::MAX_SOURCE_BYTES).unwrap() + 1;
+    ws.write("big.py", &"#".repeat(size));
+
+    ws.enqueue("big.py");
+    assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+    let recorded = store.latest_generation_id().unwrap();
+    assert_ne!(recorded, before, "the new inventory row needs a generation");
+    let assert_recorded = || {
+        assert_eq!(store.latest_indexed_file_paths().unwrap(), files);
+        let over_limit = store.latest_discovery_inventory().unwrap().over_limit;
+        let paths: Vec<&str> = over_limit.iter().map(|row| row.path.as_str()).collect();
+        assert_eq!(paths, ["big.py"]);
+    };
+    assert_recorded();
+    ws.assert_cold_parity("drain-over-limit");
+
+    ws.enqueue("big.py");
+    assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+    assert_eq!(store.latest_generation_id().unwrap(), recorded);
+    assert_recorded();
+}
+
+/// A Go file the index never held still decides an answer: while it is in the
+/// package directory, "the one method of this name" is not proven. Its removal
+/// changes no row and no inventory, and must still resolve again.
+fn removed_unindexed_go_file_resolves_again(label: &str, restart: bool) {
+    let ws = ParityWorkspace::new(label);
+    fs::create_dir_all(ws.root.join(".git")).unwrap();
+    ws.write(".gitignore", "api/hidden.go\n");
+    ws.write("go.mod", "module example.com/hidden\n\ngo 1.22\n");
+    ws.write(
+        "api/job.go",
+        "package api\n\ntype Job struct{}\n\nfunc (j *Job) recordEvent(e int) {}\n",
+    );
+    ws.write(
+        "api/handler.go",
+        "package api\n\nfunc Cancel(id string) {\n\tif job, ok := lookupJob(id); ok {\n\t\tjob.recordEvent(7)\n\t}\n}\n",
+    );
+    ws.write("api/hidden.go", "package api\n");
+    let mut daemon = ws.daemon();
+    daemon
+        .run_incremental_build(DaemonBuildRequest { full: true })
+        .unwrap();
+    let edges = ws.store().latest_edges_for_test().unwrap().len();
+    if restart {
+        daemon = ws.daemon();
+    }
+
+    ws.remove("api/hidden.go");
+    ws.enqueue("api/hidden.go");
+    assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+    assert!(
+        ws.store().latest_edges_for_test().unwrap().len() > edges,
+        "[{label}] the complete package proves the call"
+    );
+    ws.assert_cold_parity(label);
+
+    // Settled: the same event again has nothing left to say.
+    let generation = ws.store().latest_generation_id().unwrap();
+    ws.enqueue("api/hidden.go");
+    assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+    assert_eq!(ws.store().latest_generation_id().unwrap(), generation);
+}
+
+#[test]
+fn drain_of_a_removed_unindexed_go_file_resolves_again() {
+    removed_unindexed_go_file_resolves_again("drain-go-hidden", false);
+}
+
+/// The same with no warm state to compare the directories against.
+#[test]
+fn cold_drain_of_a_removed_unindexed_go_file_resolves_again() {
+    removed_unindexed_go_file_resolves_again("drain-go-hidden-cold", true);
+}
+
+/// One batch with an edit, a new over-limit file and a missing path, then the
+/// over-limit file shrunk to a source: every step agrees with a cold build.
+#[test]
+fn drain_of_an_edit_beside_an_over_limit_file_matches_a_cold_build() {
+    let (ws, daemon) = warm_two_file_daemon("drain-mixed");
+    let size = usize::try_from(devmap_extract::MAX_SOURCE_BYTES).unwrap() + 1;
+    ws.write("big.py", &"#".repeat(size));
+    ws.write("lib.py", "\ndef helper():\n    return 2\n");
+    for path in ["big.py", "lib.py", "gone.py"] {
+        ws.enqueue(path);
+    }
+    assert_eq!(daemon.drain_pending_batch().unwrap(), 3);
+    let over_limit = ws.store().latest_discovery_inventory().unwrap().over_limit;
+    assert_eq!(over_limit.len(), 1);
+    ws.assert_cold_parity("drain-mixed");
+
+    ws.write(
+        "big.py",
+        "from lib import helper\n\ndef big():\n    return helper()\n",
+    );
+    ws.enqueue("big.py");
+    ws.enqueue("gone.py");
+    assert_eq!(daemon.drain_pending_batch().unwrap(), 2);
+    let over_limit = ws.store().latest_discovery_inventory().unwrap().over_limit;
+    assert!(over_limit.is_empty());
+    ws.assert_cold_parity("drain-mixed-shrunk");
+
+    ws.write("big.py", &"#".repeat(size));
+    ws.enqueue("big.py");
+    assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+    assert_eq!(ws.store().latest_indexed_file_paths().unwrap().len(), 2);
+    ws.assert_cold_parity("drain-mixed-grown");
 }

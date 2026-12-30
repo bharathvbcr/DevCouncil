@@ -9,21 +9,13 @@
 //! The patterns name every field and variant, so one added later does not
 //! compile until it is counted here.
 
-#[cfg(test)]
-use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
 use devmap_resolve::resolver::ResolutionStateSnapshot;
-#[cfg(test)]
-use devmap_resolve::resolver::ReusedFileResolution;
-#[cfg(test)]
-use devmap_resolve::ResolutionResult;
 use devmap_resolve::{Resolution, ResolvedEdge, UnresolvedReference};
 
-#[cfg(test)]
-use crate::heap_size::grown_block;
 use crate::heap_size::{block, heap_bytes};
 
 /// The strong and weak counts an `Arc` keeps in front of its value.
@@ -54,47 +46,6 @@ impl ResolutionMeter {
             heap_bytes(file_index_deps),
             heap_bytes(seam_state),
         ])
-    }
-
-    /// Heap bytes of `result` that this meter has not counted yet.
-    #[cfg(test)]
-    pub fn result(&mut self, result: &ResolutionResult) -> usize {
-        let ResolutionResult {
-            edges,
-            receiver_types,
-            reexport_chains,
-            unresolved,
-        } = result;
-        total([
-            self.edges(edges),
-            heap_bytes(receiver_types),
-            heap_bytes(reexport_chains),
-            self.unresolved(unresolved),
-        ])
-    }
-
-    /// Heap bytes of `files` that this meter has not counted yet.
-    #[cfg(test)]
-    pub fn reused_files(&mut self, files: &BTreeMap<String, ReusedFileResolution>) -> usize {
-        let entry = size_of::<(String, ReusedFileResolution)>();
-        let entries = grown_block(files.len().saturating_mul(entry));
-        files.iter().fold(entries, |sum, (path, file)| {
-            let ReusedFileResolution {
-                content_hash: _,
-                edges,
-                unresolved,
-                package_groups,
-                index_deps,
-            } = file;
-            total([
-                sum,
-                block(path.len()),
-                self.edges(edges),
-                self.unresolved(unresolved),
-                heap_bytes(package_groups),
-                heap_bytes(index_deps),
-            ])
-        })
     }
 
     fn edges(&mut self, edges: &Vec<ResolvedEdge>) -> usize {
@@ -232,6 +183,8 @@ fn total<const N: usize>(parts: [usize; N]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
     use devmap_extract::model::EdgeKind;
     use devmap_resolve::model::LangFamily;
 
@@ -248,7 +201,7 @@ mod tests {
         })
     }
 
-    fn result(resolutions: &[Arc<Resolution>]) -> ResolutionResult {
+    fn snapshot(resolutions: &[Arc<Resolution>]) -> ResolutionStateSnapshot {
         let edge = |resolution: &Arc<Resolution>| {
             ResolvedEdge::resolved(
                 "a.py".into(),
@@ -260,16 +213,17 @@ mod tests {
                 None,
             )
         };
-        ResolutionResult {
+        ResolutionStateSnapshot {
             edges: resolutions.iter().map(edge).collect(),
-            receiver_types: BTreeMap::new(),
-            reexport_chains: BTreeMap::new(),
             unresolved: Vec::new(),
+            file_index_deps: BTreeMap::new(),
+            seam_state: Default::default(),
+            usage: Default::default(),
         }
     }
 
     fn measured(resolutions: &[Arc<Resolution>]) -> usize {
-        ResolutionMeter::default().result(&result(resolutions))
+        ResolutionMeter::default().state_snapshot(&snapshot(resolutions))
     }
 
     #[test]
@@ -294,22 +248,24 @@ mod tests {
     }
 
     #[test]
-    fn files_and_the_whole_result_share_one_meter() {
+    fn two_states_share_one_meter() {
         let one = ambiguous(&list());
-        let whole = result(&[Arc::clone(&one)]);
-        let file = ReusedFileResolution {
-            content_hash: 1,
-            edges: result(&[one]).edges,
-            unresolved: Vec::new(),
-            package_groups: BTreeMap::new(),
-            index_deps: Vec::new(),
-        };
-        let files = BTreeMap::from([("a.py".to_string(), file)]);
-        let alone = ResolutionMeter::default().reused_files(&files);
+        let alone = measured(&[Arc::clone(&one)]);
         let mut meter = ResolutionMeter::default();
-        meter.result(&whole);
-        let after = meter.reused_files(&files);
+        meter.state_snapshot(&snapshot(&[Arc::clone(&one)]));
+        let after = meter.state_snapshot(&snapshot(&[one]));
         assert!(after > 0 && after < alone / 2, "{alone} to {after}");
+    }
+
+    #[test]
+    fn a_state_counts_what_each_file_read_of_the_index() {
+        let one = ambiguous(&list());
+        let bare = snapshot(&[Arc::clone(&one)]);
+        let mut with_deps = snapshot(&[one]);
+        with_deps.file_index_deps = BTreeMap::from([("a.py".to_string(), vec![1, 2, 3, 4])]);
+        let bare = ResolutionMeter::default().state_snapshot(&bare);
+        let with_deps = ResolutionMeter::default().state_snapshot(&with_deps);
+        assert!(with_deps > bare, "{bare} to {with_deps}");
     }
 
     #[test]
@@ -317,27 +273,14 @@ mod tests {
         let shared = list();
         let one_list = ResolutionMeter::default().candidates(&shared);
         let one = ambiguous(&shared);
-        let two = ambiguous(&shared);
-        let snapshot = ResolutionStateSnapshot {
-            edges: result(&[Arc::clone(&one), two]).edges,
-            unresolved: Vec::new(),
-            file_index_deps: BTreeMap::from([("a.py".to_string(), vec![1, 2, 3, 4])]),
-            seam_state: Default::default(),
-            usage: Default::default(),
-        };
-        let single = ResolutionStateSnapshot {
-            edges: result(&[one]).edges,
-            unresolved: Vec::new(),
-            file_index_deps: BTreeMap::new(),
-            seam_state: Default::default(),
-            usage: Default::default(),
-        };
-        let m_single = ResolutionMeter::default().state_snapshot(&single);
-        let m_both = ResolutionMeter::default().state_snapshot(&snapshot);
-        assert!(m_both > m_single, "second edge + file_index_deps counted");
+        let mut both = snapshot(&[Arc::clone(&one), ambiguous(&shared)]);
+        both.file_index_deps = BTreeMap::from([("a.py".to_string(), vec![1, 2, 3, 4])]);
+        let single = measured(&[one]);
+        let both = ResolutionMeter::default().state_snapshot(&both);
+        assert!(both > single, "second edge + file_index_deps counted");
         assert!(
-            m_both < m_single + one_list / 2,
-            "shared Arc candidate list must not be double-counted: {m_single} vs {m_both}"
+            both < single + one_list / 2,
+            "shared Arc candidate list must not be double-counted: {single} vs {both}"
         );
     }
 }

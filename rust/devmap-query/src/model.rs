@@ -1054,9 +1054,12 @@ pub struct UnwiredReport {
     /// Number of unwired candidates shown after scope filtering and capping.
     #[serde(default)]
     pub shown: usize,
-    /// Total unwired candidates in the generation before any path scope filter.
+    /// Total in-scope unwired candidates before capping.
     pub total: usize,
-    /// Whether `total` exceeds `shown`.
+    /// Total unwired candidates in the generation before any path scope filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_total: Option<usize>,
+    /// Whether in-scope `total` exceeds `shown` due to capping.
     #[serde(default)]
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -1412,6 +1415,8 @@ pub struct ExploreReport {
     pub index_state: IndexState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_action: Option<RecoveryAction>,
+    #[serde(flatten)]
+    pub completeness: CompositeCompleteness,
     pub query: String,
     /// Ranked before truncation, and `total` is the measured match count for
     /// the whole index — not the size of the page the budget could show.
@@ -1425,6 +1430,16 @@ pub struct ExploreReport {
     /// an unscoped answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
+}
+
+impl CompletenessReport for ExploreReport {
+    fn completeness(&self) -> &CompositeCompleteness {
+        &self.completeness
+    }
+
+    fn completeness_mut(&mut self) -> &mut CompositeCompleteness {
+        &mut self.completeness
+    }
 }
 
 /// One place a string literal is written, and the symbol that encloses it.
@@ -1459,18 +1474,27 @@ pub struct LiteralReport {
     pub index_state: IndexState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_action: Option<RecoveryAction>,
+    #[serde(flatten)]
+    pub completeness: CompositeCompleteness,
     pub query: String,
     pub exact: bool,
     pub items: Vec<LiteralSite>,
     pub shown: u32,
     pub hidden: u32,
     pub total: u32,
-    pub truncated: bool,
     pub tokens_used: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub walk_incomplete: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryHint>,
+}
+
+impl CompletenessReport for LiteralReport {
+    fn completeness(&self) -> &CompositeCompleteness {
+        &self.completeness
+    }
+
+    fn completeness_mut(&mut self) -> &mut CompositeCompleteness {
+        &mut self.completeness
+    }
 }
 
 /// A test file the inbound walk reached, and how far away it was.
@@ -1484,6 +1508,9 @@ pub struct AffectedTest {
     /// exact count.
     pub symbols: Vec<String>,
     pub reached_symbols: u32,
+    /// Provenance reason when widened beyond the base inbound call-graph walk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Test files reachable through the inbound blast radius of some targets.
@@ -1499,6 +1526,24 @@ pub struct AffectedTestsReport {
     /// Ranked nearest-first, then by path, before truncation.
     pub tests: Response<AffectedTest>,
     pub blast_radius: BlastRadius,
+}
+
+impl AffectedTestsReport {
+    /// Replace the test list with `tests`, a complete list, trimmed to the share
+    /// of `token_budget` this report gives tests. For a caller that found tests
+    /// the walk could not: appending them past the budget would answer over it
+    /// while the counters still said nothing was withheld.
+    pub fn replace_tests(&mut self, mut tests: Vec<AffectedTest>, token_budget: u32) {
+        tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
+        let taken = crate::engine::take_affected_tests(tests, token_budget);
+        self.tests.items = taken.items;
+        self.tests.shown = taken.shown;
+        self.tests.hidden = taken.hidden;
+        self.tests.total = taken.total;
+        self.tests.truncated = taken.truncated;
+        self.tests.tokens_used = taken.tokens_used;
+        self.completeness.truncated = taken.truncated || self.blast_radius.layers.truncated;
+    }
 }
 
 impl CompletenessReport for AffectedTestsReport {
@@ -1835,6 +1880,8 @@ mod composite_completeness_tests {
         assert_impl::<DiagnosticsReport>();
         assert_impl::<PreviewReport>();
         assert_impl::<AffectedTestsReport>();
+        assert_impl::<ExploreReport>();
+        assert_impl::<LiteralReport>();
     }
 
     #[test]

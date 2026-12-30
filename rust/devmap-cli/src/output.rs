@@ -152,6 +152,20 @@ pub(crate) fn open_for_read(cli: &Cli) -> anyhow::Result<ReadStore> {
     Ok(ReadStore::Plain(Box::new(store)))
 }
 
+/// [`open_for_read`], for a command that asks one graph question and exits: the
+/// edges it needs are read by index rather than by decoding all of them.
+///
+/// Not for `ask --evidence`, which decodes the edges anyway for the calls
+/// between its hits.
+pub(crate) fn open_for_one_question(cli: &Cli) -> anyhow::Result<ReadStore> {
+    let store = open_for_read(cli)?;
+    match &store {
+        ReadStore::Plain(store) => store.read_edges_by_index(),
+        ReadStore::Stacked(stacked) => stacked.base_store().read_edges_by_index(),
+    }
+    Ok(store)
+}
+
 pub(crate) fn ensure_parent(path: &std::path::Path) -> anyhow::Result<()> {
     // Refuses a linked ancestor before anything is created: `create_dir_all`
     // follows links, so a build the store was about to refuse still left an

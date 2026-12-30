@@ -33,9 +33,8 @@ use crate::resolution_size::ResolutionMeter;
 
 /// Default hard cap on warm workspace state memory (6 GiB).
 ///
-/// Room for a repository of about 6,000 files, whose state measured 5.0 GiB. A
-/// build that starts from a kept state and one that reads the store each win on
-/// some edits; the kept state wins where no line moves.
+/// Room for a repository of about 6,000 files: a daemon holding the state of one
+/// rested at 3.2 to 3.5 GiB (`benchmarks/results/warm-daemon-delta/`).
 pub const DEFAULT_WARM_STATE_MEMORY_CAP_BYTES: usize = 6 * 1024 * 1024 * 1024;
 /// Default idle eviction timeout for retained warm workspace state (5 minutes).
 pub const DEFAULT_WARM_STATE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -104,8 +103,7 @@ pub struct WarmWorkspaceEntry {
     /// Pre-indexed resolver matching `project_manifests`, `go_dirs_incomplete`,
     /// and `key.package_manifest_fingerprint`.
     pub resolver: Resolver,
-    /// Delta-patchable resolution snapshot for `key.generation_id`
-    /// (including `usage`, what the whole tree has been charged).
+    /// Delta-patchable resolution snapshot for `key.generation_id`.
     pub resolution_state: ResolutionStateSnapshot,
     /// Analysis summary for `key.generation_id`.
     pub analysis: AnalysisSummary,
@@ -181,6 +179,7 @@ fn symbol_sizes_bytes(sizes: &[SymbolSizeRecord]) -> usize {
                 span_end: _,
                 is_exported: _,
                 body_nodes: _,
+                is_test_scoped: _,
             } = record;
             [file_path, symbol_name, qualified_name]
                 .into_iter()
@@ -207,6 +206,7 @@ pub fn build_symbol_sizes(extractions: &[Extraction]) -> Vec<SymbolSizeRecord> {
                 span_end: sym.span.end_byte,
                 is_exported: sym.is_exported,
                 body_nodes: sym.body_signature.map(|sig| sig.nodes),
+                is_test_scoped: sym.is_test_scoped,
             });
         }
     }
@@ -241,38 +241,12 @@ pub fn update_symbol_sizes(
                     span_end: sym.span.end_byte,
                     is_exported: sym.is_exported,
                     body_nodes: sym.body_signature.map(|sig| sig.nodes),
+                    is_test_scoped: sym.is_test_scoped,
                 });
             }
         }
     }
     sizes
-}
-
-/// Return `true` when nothing `Resolver::index_extractions` reads differs
-/// between `old` and `new`, so the warm [`Resolver`] index can be reused
-/// without calling it again.
-///
-/// Compares [`Extraction::into_index_projection`] of both, whole. That
-/// projection is the one statement of what the index passes read, a cold build
-/// indexes from nothing else, and `index_projection_parity.rs` in
-/// `devmap-resolve` checks it. A list of fields kept here instead went stale:
-/// it missed what struct fields, containers and macros are typed from, and the
-/// daemon stored edges a cold build of the same tree does not have. Comparing
-/// the serialized form means a field added to [`Extraction`] is compared from
-/// the day it exists.
-///
-/// Byte offsets are part of what the index keeps, so an edit that moves the
-/// declarations below it reindexes. Resolutions of the untouched files are
-/// still reused then, each one checked against the new index.
-pub fn extraction_index_inputs_unchanged(old: &Extraction, new: &Extraction) -> bool {
-    let index_inputs = |extraction: &Extraction| {
-        let mut projection = extraction.clone().into_index_projection();
-        // The identity of the file's bytes, which differs on every edit and
-        // which no index pass reads.
-        projection.content_hash = 0;
-        serde_json::to_vec(&projection)
-    };
-    matches!((index_inputs(old), index_inputs(new)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Observable telemetry counters for [`WarmWorkspaceCache`].
@@ -554,59 +528,6 @@ mod tests {
         });
         assert!(cache.put(dummy_entry("/large", 1, measured)));
         assert_eq!(cache.stats().entries, 1);
-    }
-
-    /// Every edit here changes what the index holds for the file; the last one
-    /// changes nothing the index reads.
-    #[test]
-    fn the_warm_index_is_kept_only_while_its_inputs_stand() {
-        let same = |path: &str, old: &str, new: &str| {
-            extraction_index_inputs_unchanged(
-                &devmap_extract::extract_file(path, old),
-                &devmap_extract::extract_file(path, new),
-            )
-        };
-        for (path, old, new) in [
-            (
-                "a.rs",
-                "pub struct H { pub a: A }\n",
-                "pub struct H { pub a: B }\n",
-            ),
-            (
-                "a.rs",
-                "pub struct H { pub a: Vec<A> }\n",
-                "pub struct H { pub a: Vec<B> }\n",
-            ),
-            (
-                "a.rs",
-                "macro_rules! m { () => { f(); } }\n",
-                "macro_rules! m { () => { fn f() {} } }\n",
-            ),
-            (
-                "a.ts",
-                "export class H { a: A }\n",
-                "export class H { a: B }\n",
-            ),
-            (
-                "a.go",
-                "package p\ntype H struct{ a A }\n",
-                "package p\ntype H struct{ a B }\n",
-            ),
-            ("a.kt", "package p\nclass H\n", "package q\nclass H\n"),
-            (
-                "a.py",
-                "__all__ = ['f']\ndef f(): pass\n",
-                "__all__ = ['g']\ndef f(): pass\n",
-            ),
-            (
-                "a.rs",
-                "fn a() {}\nfn b() {}\n",
-                "// moved\nfn a() {}\nfn b() {}\n",
-            ),
-        ] {
-            assert!(!same(path, old, new), "{old:?} -> {new:?}");
-        }
-        assert!(same("a.rs", "fn a() -> u8 { 1 }\n", "fn a() -> u8 { 2 }\n"));
     }
 
     #[test]

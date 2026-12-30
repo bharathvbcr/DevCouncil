@@ -371,6 +371,10 @@ pub struct Daemon {
     artifact_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     connect_time_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs in [`Daemon::run_incremental_build`] between reading the tree and
+    /// writing the generation.
+    #[cfg(test)]
+    build_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Stands in for the process's write counter, so a test can state what a
     /// drain wrote instead of depending on what other tests in the same
     /// process happen to be writing.
@@ -446,6 +450,7 @@ struct WarmDeltaOutput {
     symbol_sizes: Vec<devmap_analyze::SymbolSizeRecord>,
     files_resolved: usize,
     incremental_analysis: bool,
+    analyze_seconds: f64,
 }
 
 impl Daemon {
@@ -589,6 +594,7 @@ impl Daemon {
         }
 
         self.warm_cache.record_delta_resolution();
+        let analyze_started = std::time::Instant::now();
 
         let resolver_degraded_reason = entry.resolver.degraded_reason();
 
@@ -697,6 +703,7 @@ impl Daemon {
                     symbol_sizes,
                     files_resolved,
                     incremental_analysis: true,
+                    analyze_seconds: analyze_started.elapsed().as_secs_f64(),
                 }));
             }
         }
@@ -762,6 +769,7 @@ impl Daemon {
             symbol_sizes,
             files_resolved,
             incremental_analysis: false,
+            analyze_seconds: analyze_started.elapsed().as_secs_f64(),
         }))
     }
 }
@@ -1026,6 +1034,8 @@ impl Daemon {
             artifact_probe: None,
             #[cfg(test)]
             connect_time_probe: None,
+            #[cfg(test)]
+            build_probe: None,
             #[cfg(test)]
             write_meter: None,
         }
@@ -2587,6 +2597,24 @@ impl Daemon {
         let project_manifests_changed = warm_entry
             .as_ref()
             .is_some_and(|w| w.project_manifests != manifests);
+        // What this batch means to the graph: a path the store never held and
+        // this drain did not extract (an editor's temporary file, an over-limit
+        // file) changes no row. The inventory reports it, and the write below
+        // still names it: an empty scope there is a full rewrite.
+        let fresh_paths: std::collections::HashSet<&str> =
+            fresh.iter().map(|e| e.file_path.as_str()).collect();
+        let graph_affected: std::collections::BTreeSet<String> = affected
+            .iter()
+            .filter(|path| {
+                previous_hashes.contains_key(*path) || fresh_paths.contains(path.as_str())
+            })
+            .cloned()
+            .collect();
+        let graph_deleted: std::collections::BTreeSet<String> = deleted
+            .iter()
+            .filter(|path| previous_hashes.contains_key(*path))
+            .cloned()
+            .collect();
         // Prefer the CLI's identical-tree restamp before resolve/analyze: a
         // batch whose bytes still match the latest generation (touch,
         // rewrite-same-content, empty HEAD move already handled above) must not
@@ -2606,6 +2634,22 @@ impl Daemon {
                 )
             })
         {
+            // One kind of path without a row still decides an answer: a `.go`
+            // file the index lacks makes its package incomplete. With no warm
+            // state there is no earlier reading to compare, so resolve again.
+            let go_dirs_unchanged = || {
+                let names_unheld_go = affected
+                    .iter()
+                    .any(|path| path.ends_with(".go") && !graph_affected.contains(path));
+                !names_unheld_go
+                    || warm_entry.as_ref().is_some_and(|w| {
+                        w.go_dirs_incomplete
+                            == devmap_extract::go_dirs_with_unindexed_files(
+                                &self.root,
+                                previous_hashes.keys().map(String::as_str),
+                            )
+                    })
+            };
             let hashes_match = match full_extractions_opt.as_ref() {
                 Some(whole) => {
                     let batch_hashes: std::collections::BTreeMap<String, u64> = whole
@@ -2619,8 +2663,8 @@ impl Daemon {
                         .iter()
                         .map(|e| (e.file_path.as_str(), e.content_hash))
                         .collect();
-                    deleted.is_empty()
-                        && affected.iter().all(|path| {
+                    graph_deleted.is_empty()
+                        && graph_affected.iter().all(|path| {
                             matches!(
                                 (fresh_by_path.get(path.as_str()), previous_hashes.get(path)),
                                 (Some(a), Some(b)) if a == b
@@ -2629,6 +2673,7 @@ impl Daemon {
                         && fresh.iter().all(|ext| {
                             previous_hashes.get(&ext.file_path) == Some(&ext.content_hash)
                         })
+                        && go_dirs_unchanged()
                 }
             };
             let excluded_matches = match &excluded_by_policy {
@@ -2662,7 +2707,7 @@ impl Daemon {
             std::collections::BTreeSet<String>,
             std::collections::BTreeSet<String>,
         ) = match &write_scope {
-            DrainWriteScope::Batch => (affected.clone(), deleted.clone()),
+            DrainWriteScope::Batch => (graph_affected, graph_deleted),
             DrainWriteScope::Scanned {
                 affected: sa,
                 deleted: sd,
@@ -3124,6 +3169,8 @@ impl Daemon {
             );
         }
 
+        // Taken before HEAD and the tree are read: see the end of this build.
+        let queued_before = self.store.pending_watermark()?;
         let policy = PathPolicy::for_root(&root);
         let policy_rule_set = policy.rule_set_stamp();
         let head_sha =
@@ -3318,7 +3365,10 @@ impl Daemon {
         );
 
         let delta_eligible = warm_entry.as_ref().is_some_and(|w| {
+            // No language server is asked here, and an entry left by a drain that
+            // asked one holds its edges.
             !full_scope
+                && self.lsp_config.is_none()
                 && !manifest_changed
                 && w.go_dirs_incomplete == go_dirs_incomplete
                 && deleted_set.is_empty()
@@ -3370,8 +3420,8 @@ impl Daemon {
                 delta.files_resolved,
                 delta.incremental_analysis,
                 false,
-                combined_seconds,
-                0.0,
+                (combined_seconds - delta.analyze_seconds).max(0.0),
+                delta.analyze_seconds,
                 None,
             )
         } else {
@@ -3436,8 +3486,10 @@ impl Daemon {
                     std::collections::BTreeMap::new(),
                 )?;
             }
+            let files_resolved = outcome.produced.len();
+            // Written beside the store once the generation is committed, for the
+            // next build that starts cold.
             let produced = outcome.produced;
-            let files_resolved = produced.len();
             // Of the whole tree: this pass did not charge the files it reused.
             let usage = match saved_usage {
                 Some(saved) if reused_any => saved.plus(outcome.budget),
@@ -3498,6 +3550,10 @@ impl Daemon {
             )
         };
 
+        #[cfg(test)]
+        if let Some(probe) = &self.build_probe {
+            probe();
+        }
         let persist_started = std::time::Instant::now();
         let write_started = std::time::Instant::now();
         let (write_input, affected_paths, deleted_paths): (&[devmap_extract::Extraction], _, _) =
@@ -3508,10 +3564,11 @@ impl Daemon {
                     deleted_set.iter().cloned().collect(),
                 )
             } else {
-                let (slice, _, _) = reuse_persist_data
+                let slice = reuse_persist_data
                     .as_ref()
+                    .map(|(extractions, ..)| extractions.as_slice())
                     .expect("full_scope always has full extractions");
-                (slice.as_slice(), Vec::new(), Vec::new())
+                (slice, Vec::new(), Vec::new())
             };
         let resolution_for_write = take_resolution_result(&mut resolution_state);
         let save_res = self.store.save_generation_timed_with_policy(
@@ -3555,42 +3612,37 @@ impl Daemon {
         let _ = vacuum(&self.store, &self.root);
         let vacuum_seconds = vacuum_started.elapsed().as_secs_f64();
 
-        if disabled_rung {
-            let _ = unbind_reuse_cache(&self.root);
-            if reuse_persist_data.is_some() {
-                drop(reuse_persist_data);
+        // A delta pass has no per-file blobs to write, so the cache on disk now
+        // describes an older generation: it is unbound, and the next build that
+        // starts cold resolves every file.
+        match reuse_persist_data {
+            Some((extractions, produced, usage)) if !disabled_rung => {
+                let _ = persist_resolution_reuse(
+                    &self.root,
+                    &self.store,
+                    generation_id,
+                    &extractions,
+                    &produced,
+                    &limits,
+                    usage,
+                );
+                drop((extractions, produced));
                 trim_allocator_heaps();
             }
-        } else if let Some((extractions, produced, usage)) = reuse_persist_data {
-            let _ = persist_resolution_reuse(
-                &self.root,
-                &self.store,
-                generation_id,
-                &extractions,
-                &produced,
-                &limits,
-                usage,
-            );
-            drop(produced);
-            drop(extractions);
-            trim_allocator_heaps();
-        } else {
-            let _ = unbind_reuse_cache(&self.root);
+            _ => {
+                let _ = unbind_reuse_cache(&self.root);
+            }
         }
 
-        // Clear any watcher-queued paths we just committed so the background
-        // drain does not redundantly re-process them. On a `full_scope` build
-        // the entire workspace was just committed, so clear all queued paths.
-        if full_scope {
-            if let Ok(pending) = self.store.get_pending_paths() {
-                if !pending.is_empty() {
-                    let _ = self.store.clear_pending_paths(&pending);
-                }
-            }
-        } else if !affected_paths.is_empty() || !deleted_paths.is_empty() {
-            let mut cleared = affected_paths;
-            cleared.extend(deleted_paths);
-            let _ = self.store.clear_pending_paths(&cleared);
+        // The scan read the whole tree, so this generation answers what was
+        // queued before it, and nothing queued since.
+        if let Err(error) =
+            self.store
+                .clear_pending_superseded(devmap_store::PendingSupersede::WholeTreeThrough(
+                    &queued_before,
+                ))
+        {
+            warn!("could not retire the paths this build answered: {error}");
         }
 
         let _ = self.store.finalize_build_ms(generation_id, build_started);
@@ -6995,6 +7047,47 @@ mod tests {
         fs::write(root.join("src/a.py"), "def a():\n    return 1\n").unwrap();
         let daemon = Daemon::new(Store::open_in_memory().unwrap(), root.clone());
         (root, daemon)
+    }
+
+    /// A path queued while a build runs names bytes that build may not have read,
+    /// and the git HEAD marker a HEAD it did not see. Both have to outlive it; a
+    /// path queued before it started is answered by it.
+    #[test]
+    fn a_build_retires_only_what_was_queued_before_it_read_the_tree() {
+        for full in [true, false] {
+            let (root, _) = daemon_with_one_indexed_source(&format!("queued-{full}"));
+            let db = root.join(".devcouncil/codeintel/devmap.sqlite");
+            fs::create_dir_all(db.parent().unwrap()).unwrap();
+            let edited = root.join("src/a.py");
+            let mut daemon = Daemon::new(Store::open(&db).unwrap(), root.clone());
+            daemon
+                .run_incremental_build(DaemonBuildRequest { full: true })
+                .unwrap();
+
+            fs::write(root.join("src/b.py"), "def b():\n    return 1\n").unwrap();
+            fs::write(&edited, "def a():\n    return 2\n").unwrap();
+            let earlier = root.join("src").to_string_lossy().into_owned();
+            let late = vec![
+                "src/a.py".to_string(),
+                crate::watcher::GIT_HEAD_SENTINEL.to_string(),
+            ];
+            daemon.store.enqueue_pending_paths(&[earlier]).unwrap();
+            let queued = late.clone();
+            let writer = Store::open(&db).unwrap();
+            daemon.build_probe = Some(Arc::new(move || {
+                fs::write(&edited, "def a():\n    return 3\n").unwrap();
+                writer.enqueue_pending_paths(&queued).unwrap();
+            }));
+            daemon
+                .run_incremental_build(DaemonBuildRequest { full })
+                .unwrap();
+            let mut left = daemon.store.get_pending_paths().unwrap();
+            left.sort();
+            let mut late = late;
+            late.sort();
+            assert_eq!(left, late, "full={full}");
+            let _ = fs::remove_dir_all(root);
+        }
     }
 
     /// A file removed between the existence check and the read is a deletion,

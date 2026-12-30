@@ -140,3 +140,60 @@ fn trigger_routine<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::extract_file;
+
+    #[test]
+    fn extracts_call_statements_schema_qualified_and_uppercase_routine_calls() {
+        let source = "\
+CREATE PROCEDURE refresh_all() LANGUAGE sql AS $$
+  SELECT public.add_one(1);
+  SELECT ADD_ONE(3);
+$$;
+
+CREATE PROCEDURE run_job() LANGUAGE sql AS $$
+  CALL refresh_all();
+  CALL public.refresh_all();
+$$;
+";
+        let ext = extract_file("routines.sql", source);
+        assert!(
+            ext.calls.iter().any(|c| {
+                c.caller_symbol.as_deref() == Some("routines.sql::run_job")
+                    && c.callee_name == "refresh_all"
+                    && c.receiver_expr.is_none()
+            }),
+            "missing bare CALL refresh_all() attributed to run_job: {:?}",
+            ext.calls
+        );
+        assert!(
+            ext.calls.iter().any(|c| {
+                c.caller_symbol.as_deref() == Some("routines.sql::run_job")
+                    && c.callee_name == "refresh_all"
+                    && c.receiver_expr.as_deref() == Some("public")
+            }),
+            "missing schema-qualified CALL public.refresh_all() attributed to run_job: {:?}",
+            ext.calls
+        );
+        assert!(
+            ext.calls.iter().any(|c| {
+                c.caller_symbol.as_deref() == Some("routines.sql::refresh_all")
+                    && c.callee_name == "add_one"
+                    && c.receiver_expr.as_deref() == Some("public")
+            }),
+            "missing public.add_one(1) attributed to refresh_all: {:?}",
+            ext.calls
+        );
+        assert!(
+            ext.calls.iter().any(|c| {
+                c.caller_symbol.as_deref() == Some("routines.sql::refresh_all")
+                    && c.callee_name == "ADD_ONE"
+                    && c.receiver_expr.is_none()
+            }),
+            "missing uppercase ADD_ONE(3) attributed to refresh_all: {:?}",
+            ext.calls
+        );
+    }
+}

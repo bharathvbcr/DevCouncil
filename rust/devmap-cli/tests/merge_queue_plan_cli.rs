@@ -706,3 +706,182 @@ fn devmap_merge_queue_plan_cli_external_conflicts_file_splits_batches_and_valida
         "expected clear size error, got stderr={big_stderr}"
     );
 }
+
+#[test]
+fn devmap_merge_queue_plan_cli_block_on_1hop_splits_serial_batches_and_validates_budget_ms() {
+    let scratch = ScratchArea::new("block-on-1hop");
+    let repo = scratch.0.join("repo");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+
+    let callee_src = "\
+pub fn callee() -> i32 {
+    1
+}
+";
+    let caller_src = "\
+use crate::callee::callee;
+
+pub fn caller() -> i32 {
+    callee() + 1
+}
+";
+    let lib_src = "\
+pub mod callee;
+pub mod caller;
+";
+    fs::write(repo.join("src/callee.rs"), callee_src).unwrap();
+    fs::write(repo.join("src/caller.rs"), caller_src).unwrap();
+    fs::write(repo.join("src/lib.rs"), lib_src).unwrap();
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    let bin = env!("CARGO_BIN_EXE_devmap");
+    let root_str = repo.to_str().unwrap();
+
+    let build = Command::new(bin)
+        .args(["--root", root_str, "build", "--json"])
+        .output()
+        .expect("run devmap build");
+    assert!(
+        build.status.success(),
+        "devmap build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // branch-caller edits caller()'s body; branch-callee edits callee()'s body
+    // without changing its signature.
+    run_git(&repo, &["checkout", "-b", "branch-caller"]);
+    fs::write(
+        repo.join("src/caller.rs"),
+        caller_src.replace("callee() + 1", "callee() + 2"),
+    )
+    .unwrap();
+    run_git(&repo, &["commit", "-am", "edit caller body"]);
+
+    run_git(&repo, &["checkout", "main"]);
+    run_git(&repo, &["checkout", "-b", "branch-callee"]);
+    fs::write(
+        repo.join("src/callee.rs"),
+        callee_src.replace("    1\n", "    10\n"),
+    )
+    .unwrap();
+    run_git(&repo, &["commit", "-am", "edit callee body"]);
+    run_git(&repo, &["checkout", "main"]);
+
+    // Default (block_on_1hop = false): 1-hop body edit is advisory, single compatible batch.
+    let advisory = Command::new(bin)
+        .args([
+            "--root",
+            root_str,
+            "merge-queue-plan",
+            "branch-caller",
+            "branch-callee",
+            "--base-ref",
+            "main",
+            "--json",
+        ])
+        .output()
+        .expect("run default merge-queue-plan");
+    assert_eq!(
+        advisory.status.code(),
+        Some(0),
+        "expected exit 0 without --block-on-1hop, stdout={}, stderr={}",
+        String::from_utf8_lossy(&advisory.stdout),
+        String::from_utf8_lossy(&advisory.stderr)
+    );
+    let advisory_json: serde_json::Value =
+        serde_json::from_slice(&advisory.stdout).expect("parse advisory json");
+    assert_eq!(advisory_json["status"], "clean", "report={advisory_json}");
+    assert_eq!(
+        advisory_json["compatible_batches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "default mode must keep 1-hop pair in one batch: {advisory_json}"
+    );
+    assert_eq!(
+        advisory_json["advisory_links"].as_array().unwrap().len(),
+        1,
+        "default mode must record 1-hop advisory link: {advisory_json}"
+    );
+
+    // Strict (--block-on-1hop) with explicit --budget-ms: exits 1, promotes to
+    // conflict_matrix, and splits into 2 serial batches (callee before caller).
+    let strict = Command::new(bin)
+        .args([
+            "--root",
+            root_str,
+            "merge-queue-plan",
+            "branch-caller",
+            "branch-callee",
+            "--base-ref",
+            "main",
+            "--block-on-1hop",
+            "--budget-ms",
+            "60000",
+            "--json",
+        ])
+        .output()
+        .expect("run strict merge-queue-plan");
+    assert_eq!(
+        strict.status.code(),
+        Some(1),
+        "expected exit 1 with --block-on-1hop, stdout={}, stderr={}",
+        String::from_utf8_lossy(&strict.stdout),
+        String::from_utf8_lossy(&strict.stderr)
+    );
+    let strict_json: serde_json::Value =
+        serde_json::from_slice(&strict.stdout).expect("parse strict json");
+    assert_eq!(strict_json["status"], "conflicts", "report={strict_json}");
+    assert_eq!(strict_json["has_conflicts"], true, "report={strict_json}");
+    assert!(
+        strict_json["advisory_links"].as_array().unwrap().is_empty(),
+        "strict --block-on-1hop must promote 1-hop links out of advisory_links: {strict_json}"
+    );
+    let matrix = strict_json["conflict_matrix"].as_array().unwrap();
+    assert_eq!(matrix.len(), 1, "report={strict_json}");
+    assert_eq!(matrix[0]["relation"], "caller_callee_1hop");
+    let batches = strict_json["compatible_batches"].as_array().unwrap();
+    assert_eq!(
+        batches.len(),
+        2,
+        "strict --block-on-1hop must split 1-hop pair into 2 serial batches: {strict_json}"
+    );
+    assert_eq!(
+        batches[0]["targets"],
+        serde_json::json!(["branch-callee"]),
+        "callee must land before caller: {strict_json}"
+    );
+    assert_eq!(
+        batches[1]["targets"],
+        serde_json::json!(["branch-caller"]),
+        "caller must land after callee: {strict_json}"
+    );
+
+    // Out-of-range --budget-ms 0 fails validation cleanly before running the planner.
+    let bad_budget = Command::new(bin)
+        .args([
+            "--root",
+            root_str,
+            "merge-queue-plan",
+            "branch-caller",
+            "branch-callee",
+            "--budget-ms",
+            "0",
+            "--json",
+        ])
+        .output()
+        .expect("run merge-queue-plan with budget-ms 0");
+    assert!(
+        !bad_budget.status.success(),
+        "expected non-zero exit for --budget-ms 0"
+    );
+    let bad_stderr = String::from_utf8_lossy(&bad_budget.stderr);
+    assert!(
+        bad_stderr.contains("budget_ms"),
+        "expected validation error mentioning budget_ms, got stderr={bad_stderr}"
+    );
+}

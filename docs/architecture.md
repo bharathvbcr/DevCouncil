@@ -135,7 +135,7 @@ flowchart TD
 ## Code graph pipeline
 
 1. `devmap-extract` discovers files and extracts definitions, imports, calls and
-   language-specific evidence (extraction schema 159; a file's `content_hash` is FNV-1a 64
+   language-specific evidence (extraction schema 160; a file's `content_hash` is FNV-1a 64
    with its byte length folded in, `source_identity`), including bounded Lean 4
    declarations (`devmap lean-tcb`), Svelte 5 template/expression parsing,
    syntax repairs for TypeScript/Rust 2024/Shell, JS/TS factory-returned object
@@ -143,7 +143,7 @@ flowchart TD
    (`MAX_FILE_SYMBOLS`, `MAX_FILE_CALLS`, `MAX_FILE_REFERENCES`). Handles Java records, compact
    constructors, enum constants, Kotlin expression-recovery, Svelte template text
    `&`/`>` repair, and CommonJS exports. Parsing and discovery gaps remain visible.
-2. `devmap-resolve` resolves symbols and relationships (`RESOLUTION_REUSE_EPOCH = "52"`,
+2. `devmap-resolve` resolves symbols and relationships (`RESOLUTION_REUSE_EPOCH = "53"`,
    `zst2` per-file reuse cache), preserving ambiguity and
    unresolved sites rather than upgrading a name match into certainty. Supports
    Java record constructor collapse, implicit `java.lang.*` resolution, TypeScript
@@ -154,7 +154,7 @@ flowchart TD
    reached, candidate lists degrade gracefully (marking exported maps partial)
    rather than aborting the build.
 3. `devmap-analyze` computes graph analysis, lexical scoping (`scoping.rs`), normalized defect rates across the 9-class unresolved taxonomy (`resolution_rate.rs`), reachability, and liveness candidates.
-4. `devmap-store` owns SQLite persistence (schema 48, reader floor 48) with zstd
+4. `devmap-store` owns SQLite persistence (schema 49, reader floor 48) with zstd
    level-1 compressed extraction documents (`extraction_json`, `entry_wiring_json`,
    `extraction_cache`, and `symbol_details` payloads), multi-row batched FTS
    inserts (`FTS_50_SQL`; ledger rows stay one per execute, which measured faster
