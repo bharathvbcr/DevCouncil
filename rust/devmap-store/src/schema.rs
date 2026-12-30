@@ -2733,7 +2733,15 @@ pub const OPTIONAL_READ_INDEXES: &[&str] = &[
     EDGE_FACTS_TARGET_SYMBOL_INDEX,
 ];
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 48;
+/// Add `is_test_scoped` on `payload_nodes` so clone and bloat queries can
+/// distinguish inline test items (e.g. Rust `#[cfg(test)]`) from production
+/// symbols without re-parsing source files. Older v48 readers never select
+/// `is_test_scoped`, so `MIN_READER_SCHEMA_VERSION` stays at 48.
+pub const MIGRATION_V48_TO_V49: &str = r#"
+ALTER TABLE payload_nodes ADD COLUMN is_test_scoped INTEGER NOT NULL DEFAULT 0;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 49;
 
 /// Numbers below [`CURRENT_SCHEMA_VERSION`] that no release wrote.
 ///
@@ -2804,6 +2812,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (45, 30),
     (47, 30),
     (48, 48),
+    (49, 48),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -3061,6 +3070,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // v48 holds the attribution buckets and dead lists once (see `Store::migrate_to_v48`).
     V48_TABLES,
     V48_DEAD_SWAP,
+    // v49 adds `payload_nodes.is_test_scoped` for inline test-scope filtering.
+    MIGRATION_V48_TO_V49,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

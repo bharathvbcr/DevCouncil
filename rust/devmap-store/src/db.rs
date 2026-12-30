@@ -4367,6 +4367,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "body_structural",
             "body_nodes",
             "body_sketch",
+            "is_test_scoped",
         ],
     ),
     (

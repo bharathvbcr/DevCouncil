@@ -968,6 +968,7 @@ mod tests {
             span_end: 2600,
             is_exported: true,
             body_nodes: Some(180),
+            is_test_scoped: false,
         }];
         let intel = graph_intel_with_sizes(&edges, &FileChurn::default(), &BTreeSet::new(), &sizes);
         let hub = intel
@@ -1059,6 +1060,7 @@ mod tests {
                 span_end: 8000,
                 is_exported: true,
                 body_nodes: Some(1000),
+                is_test_scoped: false,
             },
             SymbolSizeRecord {
                 file_path: "src/small.rs".into(),
@@ -1069,6 +1071,7 @@ mod tests {
                 span_end: 100,
                 is_exported: false,
                 body_nodes: Some(10),
+                is_test_scoped: false,
             },
         ];
         let intel = graph_intel_with_sizes(&edges, &churn, &known, &sizes);
