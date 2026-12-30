@@ -3527,6 +3527,7 @@ pub fn handle(v: i32) -> i32 {
                 started
             }
         });
+        let asked = Instant::now();
         let outcome = plan_merge_queue_inner_with_git_program(
             &engine,
             &repo,
@@ -3538,6 +3539,7 @@ pub fn handle(v: i32) -> i32 {
             },
             hanging_git.as_os_str(),
         );
+        let waited = asked.elapsed();
         let started = caller.join().unwrap();
         let _ = std::fs::remove_dir_all(&bin_dir);
         let _ = std::fs::remove_dir_all(&repo);
@@ -3548,6 +3550,11 @@ pub fn handle(v: i32) -> i32 {
             err.downcast_ref::<crate::cancel::QueryCancelled>()
                 .is_some(),
             "{err}"
+        );
+        // A child left to run would hold the plan until the budget ends.
+        assert!(
+            waited < Duration::from_millis(budget_ms),
+            "the merge-tree child ran on for {waited:?} after its caller gave up"
         );
     }
 
