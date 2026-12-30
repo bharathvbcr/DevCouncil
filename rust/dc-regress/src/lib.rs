@@ -185,6 +185,9 @@ pub enum Unavailable {
         #[serde(default, skip_serializing_if = "is_zero")]
         omitted: usize,
     },
+    /// The symptom matched more symbols than one analysis unions, so only the
+    /// first `analysed` of `matched`, in sorted order, were traced.
+    TargetsCapped { analysed: usize, matched: usize },
     /// `git` could not be run at all.
     GitUnavailable { reason: String },
     /// Blame was refused for one file, with the reason it was refused for.
@@ -317,6 +320,10 @@ impl Unavailable {
                     shown.join(", ")
                 )
             }
+            Unavailable::TargetsCapped { analysed, matched } => format!(
+                "only {analysed} of the {matched} symbols the symptom matched were analysed; the \
+                 suspect list is a lower bound"
+            ),
             Unavailable::GitUnavailable { reason } => format!("git could not be run: {reason}"),
             Unavailable::BlameRefused { path, reason } => {
                 format!("blame refused for {path}: {reason}")

@@ -154,7 +154,13 @@ pub fn suspects_bounded<G: CodeGraph>(
             candidates,
             omitted,
         });
-        targets.truncate(MAX_AMBIGUOUS_TARGETS);
+        if total > MAX_AMBIGUOUS_TARGETS {
+            targets.truncate(MAX_AMBIGUOUS_TARGETS);
+            unavailable.push(Unavailable::TargetsCapped {
+                analysed: MAX_AMBIGUOUS_TARGETS,
+                matched: total,
+            });
+        }
     }
 
     // 2. What does it depend on? Cones from several targets are unioned by
@@ -771,6 +777,35 @@ mod tests {
             .unavailable
             .iter()
             .any(|u| matches!(u, crate::Unavailable::SymptomAmbiguous { .. })));
+    }
+
+    #[test]
+    fn a_symptom_matching_more_targets_than_are_traced_says_how_many_were() {
+        let matched = super::MAX_AMBIGUOUS_TARGETS + 8;
+        let graph = graph_of((0..matched).map(|i| format!("a.rs::s{i:02}")).collect());
+        let (dir, base_sha, head_sha, _) =
+            init_temp_git_repo("capped", &[("a.rs", "one\n")], &[("a.rs", "two\n")]);
+        let report = super::suspects_bounded(
+            std::ffi::OsStr::new("git"),
+            dir.path(),
+            &graph,
+            "s",
+            &base_sha,
+            &head_sha,
+            3,
+            &crate::Budget::default(),
+        );
+        assert_eq!(report.cone_size, super::MAX_AMBIGUOUS_TARGETS);
+        assert!(
+            report
+                .unavailable
+                .contains(&crate::Unavailable::TargetsCapped {
+                    analysed: super::MAX_AMBIGUOUS_TARGETS,
+                    matched,
+                }),
+            "{:?}",
+            report.unavailable
+        );
     }
 
     #[test]
