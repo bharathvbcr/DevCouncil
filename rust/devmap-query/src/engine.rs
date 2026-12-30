@@ -264,6 +264,17 @@ pub struct TestSelection {
     pub gaps: Vec<String>,
 }
 
+/// A caller's selection, given the walk's seeds and the tests it reached.
+type SelectTests<'w> = dyn Fn(&[String], &[AffectedTest]) -> TestSelection + 'w;
+
+/// What an `affected_tests` caller brings to the walk, each part optional.
+#[derive(Default)]
+struct AffectedExtras<'w> {
+    test_symbols: Option<&'w std::collections::HashSet<String>>,
+    cursor: Option<&'w BlastBandCursor>,
+    select: Option<&'w SelectTests<'w>>,
+}
+
 impl<'a> StoreQueryEngine<'a> {
     pub fn new(store: &'a Store) -> Self {
         Self {
@@ -3966,9 +3977,7 @@ path, or `file::symbol` for both `from` and `to`"
                 token_budget,
                 min_confidence,
                 max_depth,
-                None,
-                None,
-                None,
+                AffectedExtras::default(),
             )
         })
     }
@@ -3989,9 +3998,10 @@ path, or `file::symbol` for both `from` and `to`"
                 token_budget,
                 min_confidence,
                 max_depth,
-                None,
-                cursor,
-                None,
+                AffectedExtras {
+                    cursor,
+                    ..AffectedExtras::default()
+                },
             )
         })
     }
@@ -4007,7 +4017,7 @@ path, or `file::symbol` for both `from` and `to`"
         min_confidence: f32,
         max_depth: usize,
         cursor: Option<&BlastBandCursor>,
-        select: &dyn Fn(&[String], &[AffectedTest]) -> TestSelection,
+        select: &SelectTests<'_>,
     ) -> anyhow::Result<AffectedTestsReport> {
         self.exit(|| {
             self.affected_tests_inner(
@@ -4015,9 +4025,11 @@ path, or `file::symbol` for both `from` and `to`"
                 token_budget,
                 min_confidence,
                 max_depth,
-                None,
-                cursor,
-                Some(select),
+                AffectedExtras {
+                    cursor,
+                    select: Some(select),
+                    ..AffectedExtras::default()
+                },
             )
         })
     }
@@ -4039,9 +4051,10 @@ path, or `file::symbol` for both `from` and `to`"
                 token_budget,
                 min_confidence,
                 max_depth,
-                Some(test_symbols),
-                None,
-                None,
+                AffectedExtras {
+                    test_symbols: Some(test_symbols),
+                    ..AffectedExtras::default()
+                },
             )
         })
     }
@@ -4055,10 +4068,13 @@ path, or `file::symbol` for both `from` and `to`"
         token_budget: u32,
         min_confidence: f32,
         max_depth: usize,
-        preloaded_test_symbols: Option<&std::collections::HashSet<String>>,
-        cursor: Option<&BlastBandCursor>,
-        select: Option<&dyn Fn(&[String], &[AffectedTest]) -> TestSelection>,
+        extras: AffectedExtras<'_>,
     ) -> anyhow::Result<AffectedTestsReport> {
+        let AffectedExtras {
+            test_symbols: preloaded_test_symbols,
+            cursor,
+            select,
+        } = extras;
         devmap_store::checked_min_confidence(min_confidence)?;
         validate_blast_cursor_bounds(cursor)?;
         let layer_budget = token_budget / 2;
