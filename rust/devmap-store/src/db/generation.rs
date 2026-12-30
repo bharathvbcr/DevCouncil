@@ -3082,14 +3082,6 @@ generation {latest}; run `devmap status` to re-verify",
         self.caches = std::sync::Arc::clone(&other.caches);
     }
 
-    /// Share the in-memory source-freshness verdict cache, live-watcher flag,
-    /// and per-generation caches with `other`.
-    ///
-    /// Delegates to [`Self::share_caches_from`].
-    pub fn share_freshness_state_from(&mut self, other: &Store) {
-        self.share_caches_from(other);
-    }
-
     /// Why the latest generation's stored edges are not the ones this binary
     /// would write, or `None` when they are. The cached
     /// [`Self::latest_generation_payload_is_current`] answers whether; the reason

@@ -5042,9 +5042,18 @@ struct ReaderPoolState {
 /// For in-memory stores (`store_path == None`), or if opening a read-only
 /// handle fails (e.g. file unlinked during shutdown), checkouts fall back
 /// cleanly to sharing `primary`.
+///
+/// A reader shares the primary's caches only when it opened the primary's file.
+/// One opened after the file was replaced keeps its own until the daemon notices
+/// the replacement and retires.
 pub struct DaemonReaderPool {
     primary: Arc<Store>,
     store_path: Option<std::path::PathBuf>,
+    /// The file `primary` has open. Unix only: elsewhere the identity also
+    /// carries the size and time, which the primary's own writes change, and
+    /// Windows does not let a file SQLite holds open be replaced.
+    #[cfg(unix)]
+    primary_file: Option<crate::repo_scope::StoreFileIdentity>,
     state: Arc<std::sync::Mutex<ReaderPoolState>>,
     notify: Arc<tokio::sync::Notify>,
 }
@@ -5060,6 +5069,10 @@ impl DaemonReaderPool {
         cap: usize,
     ) -> Self {
         Self {
+            #[cfg(unix)]
+            primary_file: store_path
+                .as_deref()
+                .and_then(crate::repo_scope::StoreFileIdentity::at),
             primary,
             store_path,
             state: Arc::new(std::sync::Mutex::new(ReaderPoolState {
@@ -5076,6 +5089,20 @@ impl DaemonReaderPool {
     pub fn from_store(primary: Arc<Store>) -> Self {
         let store_path = primary.db_path().map(std::path::Path::to_path_buf);
         Self::new(primary, store_path)
+    }
+
+    /// Whether `path`, just opened, still names the file `primary` has open.
+    fn is_primary_file(&self, path: &std::path::Path) -> bool {
+        #[cfg(unix)]
+        {
+            self.primary_file.is_some()
+                && crate::repo_scope::StoreFileIdentity::at(path) == self.primary_file
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            true
+        }
     }
 
     /// Single-handle fallback pool that always serves `primary` directly.
@@ -5133,7 +5160,9 @@ impl DaemonReaderPool {
                 };
                 match Store::open_read_only_with(path, crate::repo_scope::POOLED_READER_MEMORY) {
                     Ok(mut reader) => {
-                        reader.share_caches_from(&self.primary);
+                        if self.is_primary_file(path) {
+                            reader.share_caches_from(&self.primary);
+                        }
                         Some(reservation.into_lease(Arc::new(reader)))
                     }
                     Err(error) => {

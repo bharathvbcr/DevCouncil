@@ -177,6 +177,9 @@ pub struct StoreSlot {
     full_answers: bool,
     #[cfg(test)]
     stat_probes: AtomicUsize,
+    /// Runs once, between the identity check and the open that follows it.
+    #[cfg(test)]
+    before_pooled_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl StoreSlot {
@@ -236,6 +239,8 @@ untracked registry lists, or call through an unpinned server.",
             full_answers: false,
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
+            #[cfg(test)]
+            before_pooled_open: Mutex::new(None),
         }
     }
 
@@ -277,6 +282,8 @@ untracked registry lists, or call through an unpinned server.",
             full_answers: false,
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
+            #[cfg(test)]
+            before_pooled_open: Mutex::new(None),
         }
     }
 
@@ -313,6 +320,8 @@ untracked registry lists, or call through an unpinned server.",
             full_answers: false,
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
+            #[cfg(test)]
+            before_pooled_open: Mutex::new(None),
         }
     }
 
@@ -680,6 +689,22 @@ with an absolute repository path."
         self.stat_probes.load(Ordering::SeqCst)
     }
 
+    /// Whether `path` still names the file `identity` was taken from. A path that
+    /// cannot be read does not.
+    fn still_the_file(&self, path: &Path, identity: StoreFileIdentity) -> bool {
+        self.probe_metadata(path).is_ok_and(|metadata| {
+            metadata.is_file() && StoreFileIdentity::of(&metadata, path) == identity
+        })
+    }
+
+    #[cfg(test)]
+    fn run_before_pooled_open(&self) {
+        let hook = crate::lock_recover(&self.before_pooled_open).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     fn probe_metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
         #[cfg(test)]
         self.stat_probes.fetch_add(1, Ordering::SeqCst);
@@ -856,6 +881,7 @@ with an absolute repository path."
         };
         let open_reserved = |key: PathBuf,
                              epoch: u64,
+                             identity: StoreFileIdentity,
                              shared_caches: Arc<devmap_store::SharedGenerationCaches>|
          -> Result<StoreLease, String> {
             let reservation = OpenReservation::new(
@@ -865,6 +891,8 @@ with an absolute repository path."
                 epoch,
             );
             let stamp_before = self.probe_damage_stamp(&key);
+            #[cfg(test)]
+            self.run_before_pooled_open();
             let mut store = match open_mcp_store_classified_with(store_path, POOLED_READER_MEMORY) {
                 Ok(store) => store,
                 Err(failure) => {
@@ -879,6 +907,12 @@ with an absolute repository path."
                     return Err(failure.message);
                 }
             };
+            // The path was checked before it was opened. If the file was replaced
+            // in between, this handle is on another file than the pool's: it
+            // keeps its own caches and gives the reserved place back.
+            if !self.still_the_file(store_path, identity) {
+                return Ok(StoreLease::detached(Arc::new(store)));
+            }
             store.attach_shared_caches(shared_caches);
             Ok(reservation.into_lease(Arc::new(store)))
         };
@@ -911,11 +945,12 @@ with an absolute repository path."
                 PoolCheckout::NeedOpen {
                     key,
                     epoch,
+                    identity,
                     shared_caches,
                     dropped,
                 } => {
                     drop(dropped);
-                    return open_reserved(key, epoch, shared_caches).map(Some);
+                    return open_reserved(key, epoch, identity, shared_caches).map(Some);
                 }
                 PoolCheckout::Full { dropped } => {
                     drop(dropped);
@@ -967,12 +1002,13 @@ with an absolute repository path."
                     PoolCheckout::NeedOpen {
                         key: pool_key,
                         epoch,
+                        identity,
                         shared_caches,
                         dropped,
                     } => {
                         drop(dropped);
                         self.remember_alias(store_path, candidate);
-                        return open_reserved(pool_key, epoch, shared_caches).map(Some);
+                        return open_reserved(pool_key, epoch, identity, shared_caches).map(Some);
                     }
                     PoolCheckout::Full { dropped } => {
                         drop(dropped);
@@ -992,6 +1028,8 @@ with an absolute repository path."
             _ => return Err(explain_absence(store_path)),
         };
         let stamp_before = self.probe_damage_stamp(&key);
+        #[cfg(test)]
+        self.run_before_pooled_open();
         let mut store = match open_mcp_store_classified_with(store_path, POOLED_READER_MEMORY) {
             Ok(store) => store,
             Err(failure) => {
@@ -1001,9 +1039,13 @@ with an absolute repository path."
                 return Err(failure.message);
             }
         };
-        let (lease_meta, shared_caches, evicted) = {
+        // As in `open_reserved`: a file replaced since the check is not the file
+        // the pool's entry is about, so this handle joins no entry.
+        let (lease_meta, shared_caches, evicted) = if self.still_the_file(store_path, identity) {
             let mut cache = crate::lock_recover(&self.opened);
             cache.attach_checked_out(key.clone(), identity)
+        } else {
+            (None, None, Vec::new())
         };
         drop(evicted);
         if let Some(shared) = shared_caches {
@@ -9037,6 +9079,73 @@ mod cache_open_stat_and_poison_tests {
                 .expect("unlinked pinned store must report absence");
             assert!(missing_err.contains("no devmap index"), "{missing_err}");
         }
+    }
+
+    /// Put another store, of the same generation id, in `store_path`'s place.
+    #[cfg(unix)]
+    fn replace_store(store_path: &Path, other: &Path) {
+        std::fs::rename(other, store_path).expect("replace store");
+    }
+
+    /// The file can be replaced between the identity check and the open. The
+    /// handle is then on another file than the pool's, and must not read what
+    /// was decoded from the old one, whichever path opened it.
+    #[cfg(unix)]
+    #[test]
+    fn a_handle_opened_on_a_replaced_file_does_not_join_the_old_files_caches() {
+        // A second handle of a pool that already has one.
+        let scratch_dir = scratch("swap-reserved");
+        let other_dir = scratch("swap-reserved-other");
+        let store_path = build_generations(&scratch_dir.0, 1);
+        let other = build_generations(&other_dir.0, 1);
+        let slot = StoreSlot::new(&store_path);
+        let first = slot.try_cache_checkout(&store_path).unwrap().unwrap();
+        let old_edges = first.generation_edges().unwrap().expect("edges");
+        {
+            let store_path = store_path.clone();
+            *slot.before_pooled_open.lock().unwrap() =
+                Some(Box::new(move || replace_store(&store_path, &other)));
+        }
+        let second = slot.try_cache_checkout(&store_path).unwrap().unwrap();
+        let new_edges = second.generation_edges().unwrap().expect("edges");
+        assert!(
+            !Arc::ptr_eq(&old_edges, &new_edges),
+            "a handle on the new file answered from the old file's edges"
+        );
+        drop((first, second));
+        let after = slot.try_cache_checkout(&store_path).unwrap().unwrap();
+        assert!(!Arc::ptr_eq(
+            &old_edges,
+            &after.generation_edges().unwrap().expect("edges")
+        ));
+
+        // Two first opens at once, the file replaced between them.
+        let scratch_dir = scratch("swap-cold");
+        let other_dir = scratch("swap-cold-other");
+        let store_path = build_generations(&scratch_dir.0, 1);
+        let other = build_generations(&other_dir.0, 1);
+        let slot = Arc::new(StoreSlot::new(&store_path));
+        let racer = Arc::new(std::sync::Mutex::new(None));
+        {
+            let (store_path, racer) = (store_path.clone(), Arc::clone(&racer));
+            let weak = Arc::downgrade(&slot);
+            *slot.before_pooled_open.lock().unwrap() = Some(Box::new(move || {
+                let slot = weak.upgrade().unwrap();
+                let lease = slot.try_cache_checkout(&store_path).unwrap().unwrap();
+                let edges = lease.generation_edges().unwrap().expect("edges");
+                *racer.lock().unwrap() = Some((lease, edges));
+                replace_store(&store_path, &other);
+            }));
+        }
+        let late = slot.try_cache_checkout(&store_path).unwrap().unwrap();
+        let (_lease, old_edges) = racer.lock().unwrap().take().expect("the racer opened");
+        assert!(
+            !Arc::ptr_eq(
+                &old_edges,
+                &late.generation_edges().unwrap().expect("edges")
+            ),
+            "a first open on the new file answered from the old file's edges"
+        );
     }
 
     async fn call_status(slot: &Arc<StoreSlot>) -> Option<Value> {
