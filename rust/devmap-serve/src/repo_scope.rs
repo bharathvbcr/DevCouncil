@@ -181,6 +181,15 @@ pub struct StoreFileIdentity {
 }
 
 impl StoreFileIdentity {
+    /// The identity of the regular file at `path` now, or `None` when there is
+    /// none that can be read.
+    pub fn at(path: &Path) -> Option<Self> {
+        std::fs::metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map(|metadata| Self::of(&metadata, path))
+    }
+
     /// The identity of the file at `path`, whose metadata is `metadata`.
     pub fn of(metadata: &std::fs::Metadata, path: &Path) -> Self {
         #[cfg(unix)]
@@ -252,6 +261,9 @@ pub enum PoolCheckout {
     NeedOpen {
         key: PathBuf,
         epoch: u64,
+        /// The file `shared_caches` was decoded from. The caller opens the path
+        /// after this was checked, so it must check again before it attaches.
+        identity: StoreFileIdentity,
         shared_caches: Arc<devmap_store::SharedGenerationCaches>,
         dropped: Vec<Arc<Store>>,
     },
@@ -461,7 +473,7 @@ impl StoreLru {
         let mut entry = self.entries.remove(pos);
         entry.last_used = (self.clock)();
 
-        if matches!(entry.origin, StoreOrigin::CallerOwned) {
+        let StoreOrigin::Opened(identity) = entry.origin else {
             let store = Arc::clone(&entry.idle[0]);
             self.entries.push(entry);
             return PoolCheckout::Hit {
@@ -469,7 +481,7 @@ impl StoreLru {
                 lease: None,
                 dropped: Vec::new(),
             };
-        }
+        };
 
         let mut dropped = Vec::new();
         while let Some(store) = entry.idle.pop() {
@@ -496,6 +508,7 @@ impl StoreLru {
             PoolCheckout::NeedOpen {
                 key,
                 epoch,
+                identity,
                 shared_caches,
                 dropped,
             }
@@ -2445,6 +2458,7 @@ pub(crate) mod tests {
         let super::PoolCheckout::NeedOpen {
             key,
             epoch,
+            identity: checked,
             shared_caches: shared2,
             dropped,
         } = second
@@ -2452,6 +2466,7 @@ pub(crate) mod tests {
             panic!("second checkout must request a new handle");
         };
         assert!(dropped.is_empty());
+        assert_eq!(checked, identity);
         assert!(
             Arc::ptr_eq(&shared1, &shared2),
             "sibling handle must receive the same SharedGenerationCaches"

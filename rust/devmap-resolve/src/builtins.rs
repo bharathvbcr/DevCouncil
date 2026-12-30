@@ -414,18 +414,26 @@ const HOST_GLOBALS: &[(&str, &str)] = &[
     ("Blob", "web+node"),
     ("BroadcastChannel", "web+node"),
     ("Buffer", "node"),
+    ("ClipboardEvent", "web"),
     ("CompressionStream", "web+node"),
     ("CustomEvent", "web+node"),
     ("DOMException", "web+node"),
+    ("DOMMatrixReadOnly", "web"),
     ("DOMParser", "web"),
+    ("DataTransfer", "web"),
     ("DecompressionStream", "web+node"),
     ("EventSource", "web"),
+    ("EventTarget", "web+node"),
     ("FileReader", "web"),
     ("FormData", "web+node"),
+    ("ImageData", "web"),
     ("IntersectionObserver", "web"),
+    ("KeyboardEvent", "web"),
     ("MessageChannel", "web+node"),
+    ("MouseEvent", "web"),
     ("MutationObserver", "web"),
     ("PerformanceObserver", "web+node"),
+    ("PointerEvent", "web"),
     ("ReadableStream", "web+node"),
     ("ResizeObserver", "web"),
     ("TextDecoder", "web+node"),
@@ -434,6 +442,7 @@ const HOST_GLOBALS: &[(&str, &str)] = &[
     ("URL", "web+node"),
     ("URLSearchParams", "web+node"),
     ("WebSocket", "web+node"),
+    ("WheelEvent", "web"),
     ("WritableStream", "web+node"),
     ("XMLHttpRequest", "web"),
     ("XMLSerializer", "web"),
@@ -822,6 +831,396 @@ const SQL_BUILTINS: &[&str] = &[
     "zeroblob",
 ];
 
+/// Standard ISO C (C89/C99/C11) library functions and core POSIX free
+/// functions that C, C++, Objective-C, and CUDA sources call unqualified via
+/// system headers (`<stdlib.h>`, `<stdio.h>`, `<string.h>`, `<ctype.h>`,
+/// `<math.h>`, `<time.h>`, `<unistd.h>`, `<fcntl.h>`, `<signal.h>`,
+/// `<dlfcn.h>`, `<sys/wait.h>`, `<sys/stat.h>`, `<sys/mman.h>`,
+/// `<sys/prctl.h>`).
+///
+/// Closed, specification-backed set: generic user-defined names are omitted.
+/// Sorted, not grouped by category: [`is_builtin`] uses `binary_search`.
+pub const C_BUILTINS: &[&str] = &[
+    "_Exit",
+    "_exit",
+    "abort",
+    "abs",
+    "access",
+    "acos",
+    "alarm",
+    "asctime",
+    "asin",
+    "assert",
+    "atan",
+    "atan2",
+    "atexit",
+    "atof",
+    "atoi",
+    "atol",
+    "atoll",
+    "bsearch",
+    "calloc",
+    "ceil",
+    "chdir",
+    "chmod",
+    "chown",
+    "clearerr",
+    "clock",
+    "clock_gettime",
+    "close",
+    "cos",
+    "cosh",
+    "ctime",
+    "difftime",
+    "div",
+    "dlclose",
+    "dlerror",
+    "dlopen",
+    "dlsym",
+    "dup",
+    "dup2",
+    "execl",
+    "execle",
+    "execlp",
+    "execv",
+    "execve",
+    "execvp",
+    "exit",
+    "exp",
+    "fabs",
+    "fclose",
+    "fcntl",
+    "fdopen",
+    "feof",
+    "ferror",
+    "fflush",
+    "fgetc",
+    "fgets",
+    "fileno",
+    "floor",
+    "fmod",
+    "fopen",
+    "fork",
+    "fprintf",
+    "fputc",
+    "fputs",
+    "fread",
+    "free",
+    "freopen",
+    "frexp",
+    "fscanf",
+    "fseek",
+    "fsetpos",
+    "fstat",
+    "fsync",
+    "ftell",
+    "ftruncate",
+    "fwrite",
+    "getc",
+    "getchar",
+    "getcwd",
+    "getegid",
+    "getenv",
+    "geteuid",
+    "getgid",
+    "getline",
+    "getpgid",
+    "getpgrp",
+    "getpid",
+    "getppid",
+    "getuid",
+    "gmtime",
+    "gmtime_r",
+    "hypot",
+    "ioctl",
+    "isalnum",
+    "isalpha",
+    "isatty",
+    "isblank",
+    "iscntrl",
+    "isdigit",
+    "isgraph",
+    "islower",
+    "isprint",
+    "ispunct",
+    "isspace",
+    "isupper",
+    "isxdigit",
+    "kill",
+    "labs",
+    "ldexp",
+    "ldiv",
+    "link",
+    "llabs",
+    "lldiv",
+    "localtime",
+    "localtime_r",
+    "log",
+    "log10",
+    "log2",
+    "lseek",
+    "lstat",
+    "malloc",
+    "memchr",
+    "memcmp",
+    "memcpy",
+    "memmove",
+    "memset",
+    "mkdir",
+    "mktime",
+    "mmap",
+    "modf",
+    "mprotect",
+    "munmap",
+    "nanosleep",
+    "open",
+    "openat",
+    "pause",
+    "pclose",
+    "perror",
+    "pipe",
+    "poll",
+    "popen",
+    "pow",
+    "prctl",
+    "pread",
+    "printf",
+    "putc",
+    "putchar",
+    "puts",
+    "pwrite",
+    "qsort",
+    "raise",
+    "rand",
+    "read",
+    "readlink",
+    "realloc",
+    "remove",
+    "rename",
+    "rewind",
+    "rmdir",
+    "round",
+    "scanf",
+    "select",
+    "setbuf",
+    "setenv",
+    "setgid",
+    "setpgid",
+    "setregid",
+    "setresgid",
+    "setresuid",
+    "setreuid",
+    "setsid",
+    "setuid",
+    "setvbuf",
+    "sigaction",
+    "sigaddset",
+    "sigdelset",
+    "sigemptyset",
+    "sigfillset",
+    "sigismember",
+    "signal",
+    "sigprocmask",
+    "sin",
+    "sinh",
+    "sleep",
+    "snprintf",
+    "sprintf",
+    "sqrt",
+    "srand",
+    "sscanf",
+    "stat",
+    "strcat",
+    "strchr",
+    "strcmp",
+    "strcoll",
+    "strcpy",
+    "strcspn",
+    "strdup",
+    "strerror",
+    "strftime",
+    "strlen",
+    "strncat",
+    "strncmp",
+    "strncpy",
+    "strndup",
+    "strnlen",
+    "strpbrk",
+    "strrchr",
+    "strspn",
+    "strstr",
+    "strtod",
+    "strtof",
+    "strtok",
+    "strtok_r",
+    "strtol",
+    "strtold",
+    "strtoll",
+    "strtoul",
+    "strtoull",
+    "symlink",
+    "sysconf",
+    "system",
+    "tan",
+    "tanh",
+    "time",
+    "tmpfile",
+    "tolower",
+    "toupper",
+    "trunc",
+    "umask",
+    "ungetc",
+    "unlink",
+    "unsetenv",
+    "usleep",
+    "vfprintf",
+    "vprintf",
+    "vsnprintf",
+    "vsprintf",
+    "wait",
+    "waitpid",
+    "write",
+];
+
+/// Core built-in PowerShell Verb-Noun cmdlets shipped in
+/// `Microsoft.PowerShell.Core`, `Microsoft.PowerShell.Management`,
+/// `Microsoft.PowerShell.Utility`, `Microsoft.PowerShell.Archive`, and
+/// `Microsoft.PowerShell.Security`.
+///
+/// External CLI programs (`git`, `cargo`, `go`, `curl`, etc.) are deliberately
+/// absent, following the same rule as [`SHELL_BUILTINS`].
+///
+/// Stored in lowercase ASCII and sorted for `binary_search`; [`is_builtin`]
+/// normalizes PowerShell callee names with `to_ascii_lowercase()` so
+/// `Join-Path`, `join-path`, and `JOIN-PATH` all match.
+pub const POWERSHELL_BUILTINS: &[&str] = &[
+    "add-content",
+    "add-member",
+    "add-type",
+    "clear-content",
+    "clear-host",
+    "clear-item",
+    "clear-variable",
+    "compare-object",
+    "compress-archive",
+    "convert-path",
+    "convertfrom-csv",
+    "convertfrom-json",
+    "convertfrom-stringdata",
+    "convertto-csv",
+    "convertto-html",
+    "convertto-json",
+    "convertto-securestring",
+    "convertto-xml",
+    "copy-item",
+    "copy-itemproperty",
+    "disable-psbreakpoint",
+    "enable-psbreakpoint",
+    "expand-archive",
+    "export-clixml",
+    "export-csv",
+    "export-modulemember",
+    "foreach-object",
+    "format-custom",
+    "format-list",
+    "format-table",
+    "format-wide",
+    "get-alias",
+    "get-childitem",
+    "get-command",
+    "get-content",
+    "get-culture",
+    "get-date",
+    "get-error",
+    "get-executionpolicy",
+    "get-filehash",
+    "get-help",
+    "get-history",
+    "get-host",
+    "get-item",
+    "get-itemproperty",
+    "get-itempropertyvalue",
+    "get-location",
+    "get-member",
+    "get-module",
+    "get-process",
+    "get-psdrive",
+    "get-random",
+    "get-service",
+    "get-unique",
+    "get-variable",
+    "group-object",
+    "import-clixml",
+    "import-csv",
+    "import-module",
+    "invoke-command",
+    "invoke-expression",
+    "invoke-item",
+    "invoke-restmethod",
+    "invoke-webrequest",
+    "join-path",
+    "measure-command",
+    "measure-object",
+    "move-item",
+    "new-alias",
+    "new-guid",
+    "new-item",
+    "new-itemproperty",
+    "new-object",
+    "new-psdrive",
+    "new-temporaryfile",
+    "new-timespan",
+    "new-variable",
+    "out-default",
+    "out-file",
+    "out-host",
+    "out-null",
+    "out-string",
+    "pop-location",
+    "push-location",
+    "read-host",
+    "remove-alias",
+    "remove-item",
+    "remove-itemproperty",
+    "remove-module",
+    "remove-variable",
+    "rename-item",
+    "rename-itemproperty",
+    "resolve-path",
+    "restart-service",
+    "select-object",
+    "select-string",
+    "set-alias",
+    "set-content",
+    "set-executionpolicy",
+    "set-item",
+    "set-itemproperty",
+    "set-location",
+    "set-strictmode",
+    "set-variable",
+    "sort-object",
+    "split-path",
+    "start-process",
+    "start-service",
+    "start-sleep",
+    "stop-process",
+    "stop-service",
+    "tee-object",
+    "test-connection",
+    "test-json",
+    "test-path",
+    "wait-process",
+    "where-object",
+    "write-debug",
+    "write-error",
+    "write-host",
+    "write-information",
+    "write-output",
+    "write-progress",
+    "write-verbose",
+    "write-warning",
+];
+
 /// Whether `name` is declared by the language itself for this family.
 ///
 /// Only ever consulted for a *bare* callee. A call with a receiver is library
@@ -838,18 +1237,22 @@ pub fn is_builtin(family: LangFamily, name: &str) -> bool {
         LangFamily::Ruby => RUBY_BUILTINS,
         LangFamily::Php => PHP_BUILTINS,
         LangFamily::Shell => SHELL_BUILTINS,
+        LangFamily::CStyle => C_BUILTINS,
         LangFamily::Sql => {
             let lower = name.to_ascii_lowercase();
             return SQL_BUILTINS.binary_search(&lower.as_str()).is_ok();
         }
-        // C-like, Java and C# have no free-function builtins that reach the resolver
+        LangFamily::Powershell => {
+            let lower = name.to_ascii_lowercase();
+            return POWERSHELL_BUILTINS.binary_search(&lower.as_str()).is_ok();
+        }
+        // Java and C# have no free-function builtins that reach the resolver
         // this way, and `Generic` spans languages with no curated set at all.
         //
         // Listing the remaining families explicitly rather than adding a `_` arm
         // keeps this match exhaustive, so the next language forces the same
         // decision instead of silently inheriting "no builtins".
-        LangFamily::CStyle
-        | LangFamily::Java
+        LangFamily::Java
         | LangFamily::CSharp
         | LangFamily::Scala
         | LangFamily::Lua
@@ -861,7 +1264,6 @@ pub fn is_builtin(family: LangFamily, name: &str) -> bool {
         | LangFamily::Solidity
         | LangFamily::Hcl
         | LangFamily::Protobuf
-        | LangFamily::Powershell
         | LangFamily::Generic => return false,
     };
     table.binary_search(&name).is_ok()
@@ -1308,13 +1710,16 @@ pub const JS_PRELUDE_VALUE_TYPES: &[&str] = &[
     "Buffer",
     "CSSStyleDeclaration",
     "CanvasRenderingContext2D",
+    "ClipboardEvent",
     "CompressionStream",
     "CustomEvent",
     "DOMException",
+    "DOMMatrixReadOnly",
     "DOMParser",
     "DOMRect",
     "DOMStringMap",
     "DOMTokenList",
+    "DataTransfer",
     "DataView",
     "Date",
     "DecompressionStream",
@@ -1357,6 +1762,7 @@ pub const JS_PRELUDE_VALUE_TYPES: &[&str] = &[
     "HTMLVideoElement",
     "Headers",
     "History",
+    "ImageData",
     "Int16Array",
     "Int32Array",
     "Int8Array",
@@ -1433,6 +1839,141 @@ pub const JS_PRELUDE_VALUE_TYPES: &[&str] = &[
     "symbol",
 ];
 
+/// C primitive types and standard ISO C / POSIX typedefs (`<stddef.h>`,
+/// `<stdint.h>`, `<stdbool.h>`, `<stdio.h>`, `<time.h>`, `<sys/types.h>`,
+/// `<signal.h>`, `<sys/socket.h>`).
+///
+/// Consulted by [`is_prelude_type`] for `LangFamily::CStyle` behind the
+/// `prelude_type_is_shadowed` corpus veto. Sorted for `binary_search`.
+pub const C_PRELUDE_TYPES: &[&str] = &[
+    "FILE",
+    "blkcnt_t",
+    "blksize_t",
+    "bool",
+    "char",
+    "clock_t",
+    "dev_t",
+    "double",
+    "float",
+    "gid_t",
+    "id_t",
+    "ino_t",
+    "int",
+    "int16_t",
+    "int32_t",
+    "int64_t",
+    "int8_t",
+    "intmax_t",
+    "intptr_t",
+    "long",
+    "mode_t",
+    "nlink_t",
+    "off_t",
+    "pid_t",
+    "ptrdiff_t",
+    "short",
+    "signed",
+    "sigset_t",
+    "size_t",
+    "socklen_t",
+    "ssize_t",
+    "suseconds_t",
+    "time_t",
+    "uid_t",
+    "uint16_t",
+    "uint32_t",
+    "uint64_t",
+    "uint8_t",
+    "uintmax_t",
+    "uintptr_t",
+    "unsigned",
+    "useconds_t",
+    "void",
+    "wchar_t",
+];
+
+/// Built-in PowerShell type accelerators (`[string]`, `[switch]`, `[guid]`,
+/// `[pscustomobject]`, `[hashtable]`, `[scriptblock]`, etc.).
+///
+/// Stored in lowercase ASCII and sorted for `binary_search`; [`is_prelude_type`]
+/// normalizes PowerShell type names with `to_ascii_lowercase()` so `Guid` and
+/// `guid` both match. Consulted behind the `prelude_type_is_shadowed` corpus veto.
+pub const POWERSHELL_PRELUDE_TYPES: &[&str] = &[
+    "adsi",
+    "adsisearcher",
+    "alias",
+    "allowemptycollection",
+    "allowemptystring",
+    "allownull",
+    "array",
+    "bigint",
+    "bool",
+    "byte",
+    "char",
+    "cimclass",
+    "cimconverter",
+    "ciminstance",
+    "cimsession",
+    "cimtype",
+    "cmdletbinding",
+    "cultureinfo",
+    "datetime",
+    "decimal",
+    "double",
+    "float",
+    "guid",
+    "hashtable",
+    "int",
+    "int16",
+    "int32",
+    "int64",
+    "ipaddress",
+    "long",
+    "mailaddress",
+    "nullstring",
+    "object",
+    "ordered",
+    "parameter",
+    "pscredential",
+    "pscustomobject",
+    "psdefaultvalue",
+    "pslistmodifier",
+    "psmoduleinfo",
+    "psobject",
+    "psprimitivedictionary",
+    "psscriptmethod",
+    "psscriptproperty",
+    "psvariable",
+    "ref",
+    "regex",
+    "runspace",
+    "runspacefactory",
+    "sbyte",
+    "scriptblock",
+    "securestring",
+    "semver",
+    "short",
+    "single",
+    "string",
+    "switch",
+    "timespan",
+    "type",
+    "uint",
+    "uint16",
+    "uint32",
+    "uint64",
+    "ulong",
+    "uri",
+    "ushort",
+    "version",
+    "void",
+    "wmi",
+    "wmiclass",
+    "wmisearcher",
+    "xml",
+    "xmldocument",
+];
+
 /// Whether `name`, written in **type position**, is one the language itself
 /// puts in scope with no import.
 pub fn is_prelude_type(family: LangFamily, name: &str) -> bool {
@@ -1443,6 +1984,13 @@ pub fn is_prelude_type(family: LangFamily, name: &str) -> bool {
         }
         LangFamily::Swift => SWIFT_PRELUDE_TYPES.binary_search(&name).is_ok(),
         LangFamily::JsTs => JS_PRELUDE_VALUE_TYPES.binary_search(&name).is_ok(),
+        LangFamily::CStyle => C_PRELUDE_TYPES.binary_search(&name).is_ok(),
+        LangFamily::Powershell => {
+            let lower = name.to_ascii_lowercase();
+            POWERSHELL_PRELUDE_TYPES
+                .binary_search(&lower.as_str())
+                .is_ok()
+        }
         _ => false,
     }
 }
@@ -2357,6 +2905,10 @@ mod tests {
             ("java memberless JDK types", JAVA_MEMBERLESS_JDK_FQNS),
             ("shell", SHELL_BUILTINS),
             ("sql", SQL_BUILTINS),
+            ("c", C_BUILTINS),
+            ("c prelude types", C_PRELUDE_TYPES),
+            ("powershell", POWERSHELL_BUILTINS),
+            ("powershell prelude types", POWERSHELL_PRELUDE_TYPES),
         ] {
             let mut sorted = table.to_vec();
             sorted.sort_unstable();
@@ -2367,6 +2919,18 @@ mod tests {
                 "{label} builtin table must be sorted and duplicate-free for \
                  binary_search to find its entries"
             );
+        }
+        for (label, table) in [
+            ("powershell", POWERSHELL_BUILTINS),
+            ("powershell prelude types", POWERSHELL_PRELUDE_TYPES),
+        ] {
+            for entry in table {
+                assert_eq!(
+                    *entry,
+                    entry.to_ascii_lowercase(),
+                    "{label} entry {entry:?} must be lowercase ASCII for case-insensitive lookup"
+                );
+            }
         }
         let sdk_names: Vec<&str> = SWIFT_SDK_TYPES.iter().map(|(name, _)| *name).collect();
         let mut sdk_sorted = sdk_names.clone();
@@ -2767,6 +3331,177 @@ mod tests {
         assert_eq!(swift_sdk_module(["UIKit"], "UIView"), Some("UIKit"));
         assert_eq!(swift_sdk_module(["SwiftUI"], "View"), Some("SwiftUI"));
         assert_eq!(swift_sdk_module(std::iter::empty::<&str>(), "URL"), None);
+    }
+
+    #[test]
+    fn dom_constructors_are_recognised_as_host_globals_and_prelude_types() {
+        for ctor in [
+            "ClipboardEvent",
+            "DOMMatrixReadOnly",
+            "DataTransfer",
+            "ImageData",
+            "KeyboardEvent",
+            "MouseEvent",
+            "PointerEvent",
+            "WheelEvent",
+        ] {
+            assert_eq!(
+                host_global_environment(LangFamily::JsTs, ctor),
+                Some("web"),
+                "{ctor:?} is an unambiguous browser DOM constructor"
+            );
+            assert!(
+                is_prelude_type(LangFamily::JsTs, ctor),
+                "{ctor:?} must also be in JS_PRELUDE_VALUE_TYPES for type-position parity"
+            );
+        }
+        assert_eq!(
+            host_global_environment(LangFamily::JsTs, "EventTarget"),
+            Some("web+node"),
+            "EventTarget is available in both browsers and Node.js"
+        );
+        assert!(is_prelude_type(LangFamily::JsTs, "EventTarget"));
+    }
+
+    #[test]
+    fn c_stdlib_builtins_and_prelude_types_are_recognised() {
+        for func in [
+            "_exit",
+            "abort",
+            "atoi",
+            "atol",
+            "dlsym",
+            "fork",
+            "getenv",
+            "getpid",
+            "memcpy",
+            "memset",
+            "open",
+            "prctl",
+            "printf",
+            "setresuid",
+            "sigaction",
+            "sigemptyset",
+            "sleep",
+            "snprintf",
+            "sscanf",
+            "strlen",
+            "usleep",
+            "write",
+        ] {
+            assert!(
+                is_builtin(LangFamily::CStyle, func),
+                "{func:?} is a standard ISO C or POSIX function"
+            );
+        }
+
+        for non_builtin in ["len", "custom_helper", "useState"] {
+            assert!(
+                !is_builtin(LangFamily::CStyle, non_builtin),
+                "{non_builtin:?} is not a C/POSIX standard library builtin"
+            );
+        }
+
+        for ty in [
+            "char",
+            "int",
+            "void",
+            "long",
+            "short",
+            "float",
+            "double",
+            "size_t",
+            "ssize_t",
+            "pid_t",
+            "dev_t",
+            "uint8_t",
+            "int32_t",
+            "uint64_t",
+            "uintptr_t",
+        ] {
+            assert!(
+                is_prelude_type(LangFamily::CStyle, ty),
+                "{ty:?} is a C primitive or standard POSIX typedef"
+            );
+        }
+
+        assert!(!is_prelude_type(LangFamily::CStyle, "CustomStruct"));
+    }
+
+    #[test]
+    fn powershell_builtins_and_prelude_types_match_case_insensitively() {
+        for cmdlet in [
+            "ConvertFrom-Json",
+            "convertfrom-json",
+            "Copy-Item",
+            "Expand-Archive",
+            "Format-List",
+            "Get-ChildItem",
+            "Get-Command",
+            "Get-Content",
+            "Get-FileHash",
+            "Invoke-WebRequest",
+            "Join-Path",
+            "join-path",
+            "JOIN-PATH",
+            "Move-Item",
+            "New-Item",
+            "Out-Null",
+            "Remove-Item",
+            "Select-Object",
+            "Select-String",
+            "Set-Content",
+            "Set-StrictMode",
+            "Split-Path",
+            "Test-Path",
+            "Write-Host",
+            "Write-Warning",
+        ] {
+            assert!(
+                is_builtin(LangFamily::Powershell, cmdlet),
+                "{cmdlet:?} is a core built-in PowerShell cmdlet"
+            );
+        }
+
+        // External CLI tools are never language builtins.
+        for external in [
+            "git",
+            "cargo",
+            "go",
+            "curl",
+            "python",
+            "Resolve-CheckoutRef",
+        ] {
+            assert!(
+                !is_builtin(LangFamily::Powershell, external),
+                "{external:?} is not a built-in PowerShell cmdlet"
+            );
+        }
+
+        for ty in [
+            "string",
+            "String",
+            "switch",
+            "Switch",
+            "guid",
+            "Guid",
+            "GUID",
+            "pscustomobject",
+            "PSCustomObject",
+            "int",
+            "bool",
+            "hashtable",
+            "array",
+            "scriptblock",
+            "xml",
+        ] {
+            assert!(
+                is_prelude_type(LangFamily::Powershell, ty),
+                "{ty:?} is a built-in PowerShell type accelerator"
+            );
+        }
+
+        assert!(!is_prelude_type(LangFamily::Powershell, "MyCustomType"));
     }
 }
 

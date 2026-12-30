@@ -1,4 +1,4 @@
-//! Offline SCIP index ingestion adapter for `DEVMAP_EXP_HYBRID_ENRICH=1`.
+//! Offline SCIP index ingestion adapter.
 //!
 //! Imports compiler-verified caller-to-callee edges strictly for sites still
 //! recorded as [`UnresolvedClass::UninferredReceiver`] or
@@ -22,10 +22,6 @@ use crate::model::{
     UnresolvedReference,
 };
 
-/// Environment variable gating the selective hybrid tree-sitter + SCIP/LSP
-/// build-time enrichment study. Off by default.
-pub const EXP_HYBRID_ENRICH_ENV: &str = "DEVMAP_EXP_HYBRID_ENRICH";
-
 /// Optional environment variable specifying one or more offline SCIP index
 /// files (`.scip` protobuf or `.json` SCIP dump), separated by the platform
 /// path separator (`:` on Unix, `;` on Windows) or commas.
@@ -37,7 +33,7 @@ pub const SCIP_MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// SCIP `SymbolRole.Definition` bitmask (from `sourcegraph/scip` `scip.proto`).
 const SCIP_ROLE_DEFINITION: u64 = 0x1;
 
-/// Parse a boolean experimental env var value strictly default-off.
+/// Parse a boolean env var value strictly default-off.
 pub fn parse_env_flag(value: Option<&str>) -> bool {
     match value {
         Some(raw) => matches!(
@@ -46,12 +42,6 @@ pub fn parse_env_flag(value: Option<&str>) -> bool {
         ),
         None => false,
     }
-}
-
-/// Whether `DEVMAP_EXP_HYBRID_ENRICH` is enabled in the current process
-/// environment. Always returns `false` when unset.
-pub fn hybrid_enrich_enabled() -> bool {
-    parse_env_flag(std::env::var(EXP_HYBRID_ENRICH_ENV).ok().as_deref())
 }
 
 /// Discover offline SCIP index files from `DEVMAP_SCIP_INDEX` or standard

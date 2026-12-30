@@ -96,6 +96,7 @@ impl StoreVerdict for LayeredImpact {
 
 impl StoreVerdict for ExploreReport {
     fn stamp(&mut self, verdict: &SourceFreshness) {
+        stamp_completeness(self, verdict);
         self.definitions.stamp(verdict);
         for definition in &mut self.definitions.items {
             definition.callers.stamp(verdict);
@@ -226,7 +227,9 @@ impl StoreVerdict for crate::repo_map::RepoMapReport {
 }
 
 impl StoreVerdict for LiteralReport {
-    fn stamp(&mut self, _verdict: &SourceFreshness) {}
+    fn stamp(&mut self, verdict: &SourceFreshness) {
+        stamp_completeness(self, verdict);
+    }
 
     fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
         apply_health(
@@ -303,21 +306,6 @@ impl StoreVerdict for crate::model::DiagnosticsReport {
         );
         self.dead.stamp_index_health(state, recovery);
         self.clones.stamp_index_health(state, recovery);
-    }
-}
-
-impl StoreVerdict for super::context_pack::ContextPackReport {
-    fn stamp(&mut self, verdict: &SourceFreshness) {
-        self.source_freshness = verdict.clone();
-    }
-
-    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
-        apply_health(
-            &mut self.index_state,
-            &mut self.recovery_action,
-            state,
-            recovery,
-        );
     }
 }
 

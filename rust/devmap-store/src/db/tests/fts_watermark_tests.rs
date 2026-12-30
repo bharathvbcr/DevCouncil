@@ -4,6 +4,7 @@ use devmap_analyze::analyze;
 use devmap_extract::extract_file;
 use devmap_resolve::Resolver;
 use rusqlite::Connection;
+use rusqlite::OptionalExtension;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -482,11 +483,21 @@ fn a_foreign_commit_during_a_build_is_not_vouched_for() {
 fn a_migrated_index_is_checked_and_then_stamped() {
     for damaged in [false, true] {
         let dir = TestTempDir::new("fts_wm_migrated");
-        let (_repo, db_path, _) = build_sample_store(dir.path());
-        Connection::open(&db_path)
-            .expect("raw open")
-            .execute_batch(crate::v45_shape::REDUCE_TO_V45)
-            .expect("reduce to v45");
+        let (_repo, db_path, gen_id) = build_sample_store(dir.path());
+        {
+            let raw = Connection::open(&db_path).expect("raw open");
+            raw.execute_batch(crate::v45_shape::REDUCE_TO_V45)
+                .expect("reduce to v45");
+            // Plant a stale value in `generation_analysis_meta` to prove a new
+            // stamp refreshes from `generations.analysis_json` rather than
+            // reviving stale metadata.
+            raw.execute(
+                "UPDATE generation_analysis_meta SET resolver_epoch = 'stale-epoch'
+                  WHERE generation_id = ?1",
+                rusqlite::params![gen_id],
+            )
+            .expect("plant stale epoch");
+        }
         if damaged {
             corrupt_ask_segment(&db_path);
         }
@@ -494,13 +505,59 @@ fn a_migrated_index_is_checked_and_then_stamped() {
         let (reported, deep_checks) = read_verdict(&db_path);
         assert_eq!(reported, damaged);
         assert_eq!(deep_checks == 0, !damaged, "damaged: {damaged}");
-        let meta: i64 = Connection::open(&db_path)
-            .expect("raw open")
-            .query_row("SELECT COUNT(*) FROM generation_analysis_meta", [], |row| {
-                row.get(0)
-            })
-            .expect("count");
-        assert_eq!(meta == 0, !damaged, "a new stamp must not revive it");
+        let raw = Connection::open(&db_path).expect("raw open");
+        let meta: Option<(String, String, Option<String>)> = raw
+            .query_row(
+                "SELECT status_json, resolver_epoch, resolution_rate_json
+                   FROM generation_analysis_meta
+                  WHERE generation_id = ?1",
+                rusqlite::params![gen_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .expect("meta row");
+        if !damaged {
+            let (status_json, resolver_epoch, resolution_rate_json) =
+                meta.expect("refreshed metadata row must be present");
+            let analysis_raw: String = raw
+                .query_row(
+                    "SELECT analysis_json FROM generations WHERE id = ?1",
+                    rusqlite::params![gen_id],
+                    |row| row.get(0),
+                )
+                .expect("analysis_json");
+            let analysis_val: serde_json::Value =
+                serde_json::from_str(&analysis_raw).expect("parse analysis_json");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&status_json).expect("status json"),
+                analysis_val["status"],
+                "refreshed status_json must match generations.analysis_json"
+            );
+            assert_eq!(
+                resolver_epoch,
+                analysis_val["resolver_epoch"].as_str().expect("epoch str"),
+                "refreshed resolver_epoch must match generations.analysis_json"
+            );
+            let expected_rate = match &analysis_val["resolution_rate"] {
+                serde_json::Value::Null => None,
+                other => Some(other.clone()),
+            };
+            let actual_rate = resolution_rate_json
+                .map(|raw_rate| serde_json::from_str::<serde_json::Value>(&raw_rate).unwrap());
+            assert_eq!(
+                actual_rate, expected_rate,
+                "refreshed resolution_rate_json must match generations.analysis_json"
+            );
+        } else {
+            // Damaged index is not stamped, so stale metadata is never trusted.
+            assert_eq!(
+                Store::open_read_only(&db_path)
+                    .expect("open ro")
+                    .latest_generation_resolver_stamp()
+                    .expect("stamp"),
+                ResolverStamp::Current
+            );
+        }
     }
 }
 
@@ -908,6 +965,53 @@ fn an_analysis_verdict_rewritten_by_another_connection_is_read_again() {
     );
 }
 
+/// `PRAGMA data_version` and `total_changes` are one connection's own numbers. Two
+/// handles that share their decoded caches can hold equal ones on either side of
+/// a commit, so a verdict one of them read must not answer for the other.
+#[test]
+fn a_sibling_handle_does_not_answer_from_a_verdict_read_before_a_commit() {
+    let dir = TestTempDir::new("fts_wm_sibling_verdicts");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    foreign_unrelated_write(&db_path);
+    let stamp_of = |store: &Store| {
+        let conn = lock_conn(&store.conn).expect("connection");
+        Store::connection_stamp(&conn).expect("stamp")
+    };
+
+    let first = Store::open_read_only(&db_path).expect("open first");
+    assert_eq!(degraded(&first, &db_path), None, "control: still whole");
+    assert!(matches!(
+        first.latest_analysis_status().expect("read"),
+        Some(AnalysisStatus::Ok)
+    ));
+    let before = stamp_of(&first);
+
+    foreign_partial_loss(&db_path);
+    Connection::open(&db_path)
+        .expect("raw open")
+        .execute(
+            "UPDATE generations SET analysis_json =
+                 json_set(analysis_json, '$.status', json('{\"Partial\":{\"reason\":\"cut\"}}'))",
+            [],
+        )
+        .expect("rewrite the verdict");
+
+    let mut second = Store::open_read_only(&db_path).expect("open second");
+    second.share_caches_from(&first);
+    assert_eq!(
+        stamp_of(&second),
+        before,
+        "the case under test: equal stamps on either side of a commit"
+    );
+    let verdict = second.latest_analysis_status().expect("read");
+    let reason = degraded(&second, &db_path);
+    assert!(
+        matches!(verdict, Some(AnalysisStatus::Partial { .. }))
+            && names_a_partial_loss(reason.as_deref()),
+        "analysis: {verdict:?}; index: {reason:?}"
+    );
+}
+
 /// How many times `ask` counted the whole generation through the index.
 fn counts_during(ask: impl FnOnce()) -> usize {
     use super::generation::FTS_REACHABLE_COUNTS;
@@ -1066,7 +1170,7 @@ fn a_held_count_is_never_what_a_stamp_is_written_from() {
             .expect("partial loss");
         let stamp = Store::connection_stamp(&conn).expect("stamp");
         let whole = usize::try_from(symbols).expect("count");
-        *store.caches.fts_reachable.lock().expect("memo") = Some(Keyed::new(gen_id, stamp, whole));
+        *store.fts_reachable.lock().expect("memo") = Some(Keyed::new(gen_id, stamp, whole));
     }
     let reason = degraded(&store, &db_path);
     assert!(names_a_partial_loss(reason.as_deref()), "{reason:?}");
@@ -1388,4 +1492,396 @@ fn a_repair_does_not_vouch_for_the_analysis_summary() {
         matches!(verdict, Some(AnalysisStatus::Partial { .. })),
         "{verdict:?}"
     );
+}
+
+/// FTS watermark refreshes via both `status` (`status_summary`) and
+/// `search_index_damage_at` repopulate `generation_analysis_meta` from
+/// `generations.analysis_json` so subsequent reads do not fall back to
+/// re-parsing the full analysis blob.
+#[test]
+fn fts_watermark_refresh_repopulates_generation_analysis_meta() {
+    for via_status in [false, true] {
+        let dir = TestTempDir::new(if via_status {
+            "fts_wm_repop_status"
+        } else {
+            "fts_wm_repop_damage"
+        });
+        let (repo, db_path, gen_id) = build_sample_store(dir.path());
+
+        // Delete the metadata row externally (also invalidating the FTS watermark).
+        {
+            let raw = Connection::open(&db_path).expect("raw open");
+            raw.execute(
+                "DELETE FROM generation_analysis_meta WHERE generation_id = ?1",
+                rusqlite::params![gen_id],
+            )
+            .expect("delete meta");
+        }
+
+        let store = Store::open(&db_path).expect("open writable");
+        if via_status {
+            let status = store
+                .status(&repo.to_string_lossy())
+                .expect("status refresh");
+            assert!(!status.search_index_damaged);
+        } else {
+            assert_eq!(store.search_index_damage().expect("damage refresh"), None);
+        }
+        drop(store);
+
+        let raw = Connection::open(&db_path).expect("raw open");
+        let (status_json, resolver_epoch, resolution_rate_json): (String, String, Option<String>) =
+            raw.query_row(
+                "SELECT status_json, resolver_epoch, resolution_rate_json
+                   FROM generation_analysis_meta
+                  WHERE generation_id = ?1",
+                rusqlite::params![gen_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("repopulated meta row");
+        let analysis_raw: String = raw
+            .query_row(
+                "SELECT analysis_json FROM generations WHERE id = ?1",
+                rusqlite::params![gen_id],
+                |row| row.get(0),
+            )
+            .expect("analysis_json");
+        let analysis_val: serde_json::Value =
+            serde_json::from_str(&analysis_raw).expect("parse analysis_json");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&status_json).expect("status json"),
+            analysis_val["status"]
+        );
+        assert_eq!(
+            resolver_epoch,
+            analysis_val["resolver_epoch"].as_str().expect("epoch str")
+        );
+        let expected_rate = match &analysis_val["resolution_rate"] {
+            serde_json::Value::Null => None,
+            other => Some(other.clone()),
+        };
+        let actual_rate = resolution_rate_json
+            .map(|raw_rate| serde_json::from_str::<serde_json::Value>(&raw_rate).unwrap());
+        assert_eq!(actual_rate, expected_rate);
+
+        // Fresh reader trusts the refreshed watermark without running a deep check.
+        assert_eq!(deep_checks_for_a_reader(&db_path), 0);
+    }
+}
+
+/// An external SQLite edit to `generations.analysis_json` with valid JSON is
+/// reflected in `generation_analysis_meta` when the FTS watermark refreshes.
+#[test]
+fn fts_watermark_refresh_updates_meta_after_external_valid_json_edit() {
+    let dir = TestTempDir::new("fts_wm_repop_ext_edit");
+    let (repo, db_path, gen_id) = build_sample_store(dir.path());
+
+    {
+        let raw = Connection::open(&db_path).expect("raw open");
+        raw.execute(
+            "UPDATE generations
+                SET analysis_json = json_set(
+                    analysis_json,
+                    '$.status', json('{\"Partial\":{\"reason\":\"external-edit\"}}'),
+                    '$.resolver_epoch', '999999'
+                )
+              WHERE id = ?1",
+            rusqlite::params![gen_id],
+        )
+        .expect("external edit");
+    }
+
+    let store = Store::open(&db_path).expect("open writable");
+    let status = store
+        .status(&repo.to_string_lossy())
+        .expect("status refresh");
+    assert!(!status.search_index_damaged);
+    assert_eq!(status.resolver_stamp, Ok(ResolverStamp::Newer));
+    drop(store);
+
+    let raw = Connection::open(&db_path).expect("raw open");
+    let (status_json, resolver_epoch): (String, String) = raw
+        .query_row(
+            "SELECT status_json, resolver_epoch
+               FROM generation_analysis_meta
+              WHERE generation_id = ?1",
+            rusqlite::params![gen_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("refreshed meta row");
+    assert_eq!(resolver_epoch, "999999");
+    let parsed_status: AnalysisStatus =
+        serde_json::from_str(&status_json).expect("parse status_json");
+    assert!(
+        matches!(parsed_status, AnalysisStatus::Partial { ref reason } if reason == "external-edit"),
+        "{parsed_status:?}"
+    );
+}
+
+/// If an external write corrupts `generations.analysis_json` or writes a
+/// duplicate or non-string `resolver_epoch`, FTS watermark refresh must delete
+/// `generation_analysis_meta` so readers fall back and report the error.
+#[test]
+fn fts_watermark_refresh_deletes_meta_on_corrupted_or_malformed_analysis_json() {
+    let cases: &[(&str, &str, ResolverStamp)] = &[
+        ("invalid_json", "NOT_JSON{{{", ResolverStamp::Unreadable),
+        (
+            "duplicate_epoch",
+            r#"{"dead_symbols":[],"communities":[],"status":"Ok","resolver_epoch":"1","resolver_epoch":"2"}"#,
+            ResolverStamp::Malformed,
+        ),
+        (
+            "non_string_epoch",
+            r#"{"dead_symbols":[],"communities":[],"status":"Ok","resolver_epoch":42}"#,
+            ResolverStamp::Malformed,
+        ),
+        (
+            "malformed_rate",
+            r#"{"dead_symbols":[],"communities":[],"status":"Ok","resolver_epoch":"1","resolution_rate":"bad"}"#,
+            ResolverStamp::Older,
+        ),
+    ];
+
+    for (label, bad_json, expected_stamp) in cases {
+        let dir = TestTempDir::new(&format!("fts_wm_corrupt_{label}"));
+        let (_repo, db_path, gen_id) = build_sample_store(dir.path());
+        {
+            let raw = Connection::open(&db_path).expect("raw open");
+            raw.execute(
+                "UPDATE generations SET analysis_json = ?1 WHERE id = ?2",
+                rusqlite::params![bad_json, gen_id],
+            )
+            .expect("corrupt analysis_json");
+        }
+
+        let store = Store::open(&db_path).expect("open writable");
+        assert_eq!(
+            store.search_index_damage().expect("damage refresh"),
+            None,
+            "case {label}"
+        );
+        drop(store);
+
+        let count: i64 = Connection::open(&db_path)
+            .expect("raw open")
+            .query_row(
+                "SELECT COUNT(*) FROM generation_analysis_meta WHERE generation_id = ?1",
+                rusqlite::params![gen_id],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(
+            count, 0,
+            "case {label}: malformed analysis_json must delete generation_analysis_meta"
+        );
+
+        let reader = Store::open_read_only(&db_path).expect("open ro");
+        if *label == "malformed_rate" {
+            assert!(
+                reader.latest_resolution_rate().is_err(),
+                "case {label}: reader must surface invalid resolution_rate"
+            );
+        } else {
+            assert_eq!(
+                reader
+                    .latest_generation_resolver_stamp()
+                    .expect("resolver stamp"),
+                *expected_stamp,
+                "case {label}"
+            );
+        }
+    }
+}
+
+/// The epoch a refresh copies into the summary row is as bounded as the one a
+/// reader takes from the document: the row is what `latest_generation_built_by`
+/// puts into a cache key.
+#[test]
+fn fts_watermark_refresh_keeps_an_oversized_epoch_out_of_the_summary() {
+    // Two bytes each, so a bound in bytes would refuse the first.
+    for (length, kept) in [(24, 1), (25, 0), (100_000, 0)] {
+        let dir = TestTempDir::new("fts_wm_epoch_bound");
+        let (repo, db_path, _) = build_sample_store(dir.path());
+        Connection::open(&db_path)
+            .expect("raw open")
+            .execute(
+                "UPDATE generations
+                    SET analysis_json = json_set(analysis_json, '$.resolver_epoch', ?1)",
+                ["\u{e9}".repeat(length)],
+            )
+            .expect("rewrite the epoch");
+        let built_by = || {
+            Store::open_read_only(&db_path)
+                .expect("open ro")
+                .latest_generation_built_by()
+                .expect("built by")
+        };
+        let before = built_by();
+        Store::open(&db_path)
+            .expect("open writable")
+            .status(&repo.to_string_lossy())
+            .expect("status refresh");
+        assert_eq!(built_by().len(), before.len(), "{length} characters");
+        assert_eq!(built_by(), before, "{length} characters");
+        assert_eq!(summary_rows(&db_path), kept, "{length} characters");
+    }
+}
+
+fn summary_rows(db_path: &Path) -> i64 {
+    Connection::open(db_path)
+        .expect("raw open")
+        .query_row("SELECT COUNT(*) FROM generation_analysis_meta", [], |row| {
+            row.get(0)
+        })
+        .expect("count")
+}
+
+/// A document that is not text has no summary, and says nothing about the index:
+/// the index is stamped all the same, and a repair of it succeeds.
+#[test]
+fn an_analysis_that_is_not_text_does_not_stop_the_stamp() {
+    for document in [
+        "CAST(analysis_json AS BLOB)",
+        "X'FF00FF'",
+        "CAST(X'7B22FF223A317D' AS TEXT)",
+    ] {
+        for repair in [false, true] {
+            let dir = TestTempDir::new("fts_wm_not_text");
+            let (_repo, db_path, _) = build_sample_store(dir.path());
+            Connection::open(&db_path)
+                .expect("raw open")
+                .execute(
+                    &format!("UPDATE generations SET analysis_json = {document}"),
+                    [],
+                )
+                .expect("replace the document");
+            let store = Store::open(&db_path).expect("open writable");
+            if repair {
+                store.repair_fts().expect("the index was rebuilt");
+            } else {
+                assert_eq!(store.search_index_damage().expect("damage"), None);
+            }
+            drop(store);
+            assert_eq!(summary_rows(&db_path), 0, "{document}, repair: {repair}");
+            assert_eq!(
+                deep_checks_for_a_reader(&db_path),
+                0,
+                "{document}, repair: {repair}: the index was not stamped"
+            );
+        }
+    }
+}
+
+/// `Store::analysis_excerpt_in` cuts everything from `dead_symbols` to `status`
+/// out of a document that has a summary row, so a document with another key
+/// between them, or with one of the fields the row is made from twice, must not
+/// get one.
+#[test]
+fn fts_watermark_refresh_summarises_only_a_document_the_excerpt_can_cut() {
+    let first = r#""status":{"Partial":{"reason":"first"}}"#;
+    for (label, order, kept) in [
+        (
+            "written",
+            vec!["dead_symbols", "communities", "status"],
+            true,
+        ),
+        (
+            "before status",
+            vec!["dead_symbols", "communities", "unwired", "status"],
+            false,
+        ),
+        (
+            "between the lists",
+            vec!["dead_symbols", "unwired", "communities", "status"],
+            false,
+        ),
+        (
+            "status twice",
+            vec!["dead_symbols", "communities", first, "unwired", "status"],
+            false,
+        ),
+        (
+            "all three twice",
+            [["dead_symbols", "communities", "status"]; 2].concat(),
+            false,
+        ),
+        (
+            "rate twice",
+            vec![
+                "dead_symbols",
+                "communities",
+                "status",
+                "resolution_rate",
+                "resolution_rate",
+            ],
+            false,
+        ),
+        (
+            "status first",
+            vec!["status", "dead_symbols", "communities", "unwired"],
+            false,
+        ),
+    ] {
+        let dir = TestTempDir::new("fts_wm_key_order");
+        let (_repo, db_path, gen_id) = build_sample_store(dir.path());
+        let raw = Connection::open(&db_path).expect("raw open");
+        let document: String = raw
+            .query_row("SELECT analysis_json FROM generations", [], |row| {
+                row.get(0)
+            })
+            .expect("document");
+        let document: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&document).expect("parse");
+        assert!(!document["unwired"].is_null(), "there is a scan to lose");
+        let counters = ["total_files", "total_symbols", "total_edges"];
+        let rest = document
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !counters.contains(key) && !order.contains(key));
+        let fields: Vec<String> = counters
+            .into_iter()
+            .chain(order.iter().copied())
+            .chain(rest)
+            .map(|key| match document.get(key) {
+                Some(value) => format!("\"{key}\":{value}"),
+                None => key.to_string(),
+            })
+            .collect();
+        raw.execute(
+            "UPDATE generations SET analysis_json = ?1",
+            [format!("{{{}}}", fields.join(","))],
+        )
+        .expect("rewrite the document");
+        let unwired = || {
+            let found = Store::open_read_only(&db_path)
+                .expect("open ro")
+                .unwired_for_generation(gen_id)
+                .expect("unwired");
+            format!("{found:?}")
+        };
+        let before = unwired();
+        assert!(before.starts_with("Some("), "{label}: {before}");
+        assert_eq!(
+            Store::open(&db_path)
+                .expect("open writable")
+                .search_index_damage()
+                .expect("damage refresh"),
+            None
+        );
+        assert_eq!(unwired(), before, "{label}");
+        assert_eq!(summary_rows(&db_path), i64::from(kept), "{label}");
+        let cut = Store::analysis_excerpt_in(&raw, gen_id).expect("excerpt");
+        assert_eq!(cut.is_some(), kept, "{label}");
+        if let Some(cut) = cut {
+            let stripped: String = raw
+                .query_row(
+                    "SELECT json_remove(analysis_json, '$.dead_symbols', '$.communities')
+                       FROM generations",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("json_remove");
+            assert_eq!(cut, stripped, "{label}");
+        }
+    }
 }

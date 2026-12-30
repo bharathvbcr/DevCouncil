@@ -1189,7 +1189,7 @@ fn incremental_generation_commit_keeps_wal_unchanged() {
 fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchanged() {
     use devmap_analyze::{AnalysisSummary, DeadSymbolReport, TestReachability};
 
-    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 48);
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 49);
     assert!(crate::schema::SCHEMA_READER_FLOORS.contains(&(42, 30)));
 
     let store = Store::open_in_memory().expect("store");
@@ -1269,7 +1269,7 @@ fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchan
 #[cfg(feature = "parse")]
 #[test]
 fn v44_migrates_to_v45_backfills_ask_body_fts_and_preserves_min_reader_30() {
-    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 48);
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 49);
     assert!(crate::schema::SCHEMA_READER_FLOORS.contains(&(45, 30)));
 
     let dir = std::env::temp_dir().join(format!(
@@ -1326,7 +1326,7 @@ fn v44_migrates_to_v45_backfills_ask_body_fts_and_preserves_min_reader_30() {
         let uv: i32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(uv, 48);
+        assert_eq!(uv, 49);
         let floor: i32 = conn
             .query_row(
                 "SELECT min_reader_schema FROM reader_compat WHERE singleton = 1",
@@ -1758,5 +1758,166 @@ fn a_failed_peek_is_repeated_only_while_the_file_changes() {
         Ok(calls.get())
     });
     assert_eq!(answer.unwrap(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "parse")]
+#[test]
+fn v48_migrates_to_v49_backfills_is_test_scoped_and_preserves_min_reader_48() {
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 49);
+    assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 48);
+    assert!(crate::schema::SCHEMA_READER_FLOORS.contains(&(49, 48)));
+
+    let dir = std::env::temp_dir().join(format!(
+        "devmap-v48-to-v49-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let db_path = dir.join("devmap.sqlite");
+
+    let rust_src = r#"
+pub fn prod_compute(x: i32) -> i32 {
+    let a = x + 1;
+    let b = a * 2;
+    let c = b - 3;
+    let d = c + 4;
+    let e = d * 5;
+    e - x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn helper_in_cfg_test(x: i32) -> i32 {
+        let a = x + 1;
+        let b = a * 2;
+        let c = b - 3;
+        let d = c + 4;
+        let e = d * 5;
+        e - x
+    }
+
+    #[test]
+    fn test_prod_compute() {
+        let a = prod_compute(10);
+        let b = helper_in_cfg_test(10);
+        assert_eq!(a, b);
+        assert!(a > 0);
+        assert!(b > 0);
+    }
+}
+"#;
+    let ext = devmap_extract::extract_file("src/lib.rs", rust_src);
+    assert!(
+        ext.symbols
+            .iter()
+            .any(|s| s.name == "prod_compute" && !s.is_test_scoped),
+        "prod_compute must not be test-scoped"
+    );
+    assert!(
+        ext.symbols
+            .iter()
+            .any(|s| s.name == "helper_in_cfg_test" && s.is_test_scoped),
+        "helper_in_cfg_test must be test-scoped"
+    );
+
+    let extractions = vec![ext];
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).expect("resolve");
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+
+    {
+        let store = Store::open(&db_path).expect("open fresh v49 store");
+        store
+            .save_generation(&extractions, &resolution, &analysis)
+            .expect("save generation");
+
+        let (sizes, _) = store.latest_symbol_sizes().expect("sizes");
+        let prod = sizes
+            .iter()
+            .find(|r| r.symbol_name == "prod_compute")
+            .expect("prod_compute in sizes");
+        let helper = sizes
+            .iter()
+            .find(|r| r.symbol_name == "helper_in_cfg_test")
+            .expect("helper_in_cfg_test in sizes");
+        assert!(!prod.is_test_scoped);
+        assert!(helper.is_test_scoped);
+    }
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+        conn.execute_batch(v45_shape::REDUCE_V49_TO_V48)
+            .expect("reduce to v48");
+    }
+
+    // Re-open as writer: migrates v48 -> v49 and backfills `is_test_scoped` from extraction_json.
+    let migrated = Store::open(&db_path).expect("migrate v48 -> v49");
+    let (sizes, _) = migrated.latest_symbol_sizes().expect("migrated sizes");
+    let prod = sizes
+        .iter()
+        .find(|r| r.symbol_name == "prod_compute")
+        .expect("prod_compute after migration");
+    let helper = sizes
+        .iter()
+        .find(|r| r.symbol_name == "helper_in_cfg_test")
+        .expect("helper_in_cfg_test after migration");
+    assert!(
+        !prod.is_test_scoped,
+        "prod_compute must stay non-test-scoped"
+    );
+    assert!(
+        helper.is_test_scoped,
+        "helper_in_cfg_test must be backfilled to is_test_scoped=true on v48->v49 migration"
+    );
+
+    let (candidates, _) = migrated
+        .latest_clone_candidates()
+        .expect("migrated clone candidates");
+    let prod_cand = candidates
+        .iter()
+        .find(|c| c.symbol_name == "prod_compute")
+        .expect("prod_compute candidate");
+    let helper_cand = candidates
+        .iter()
+        .find(|c| c.symbol_name == "helper_in_cfg_test")
+        .expect("helper_in_cfg_test candidate");
+    assert!(!prod_cand.is_test_scoped);
+    assert!(helper_cand.is_test_scoped);
+
+    // A document nothing can read leaves the flag at 0 and is counted, not passed over.
+    drop(migrated);
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("raw sqlite corrupt");
+        conn.execute_batch(v45_shape::REDUCE_V49_TO_V48)
+            .expect("reduce to v48");
+        conn.execute("UPDATE file_payloads SET extraction_json = X'deadbeef'", [])
+            .expect("damage the payload");
+    }
+    let recovered = Store::open(&db_path).expect("v48->v49 must tolerate corrupt extraction_json");
+    let (sizes_after, _) = recovered
+        .latest_symbol_sizes()
+        .expect("sizes after corrupt fallback");
+    assert!(
+        sizes_after.iter().all(|r| !r.is_test_scoped),
+        "corrupt extraction_json must default is_test_scoped safely to false"
+    );
+    {
+        let conn = lock_conn(&recovered.conn).unwrap();
+        let unread = Store::backfill_test_scopes(&conn)
+            .expect("backfill over a damaged document")
+            .expect("the damaged document is reported");
+        assert_eq!(
+            (unread.total, unread.paths.as_slice()),
+            (1, &["src/lib.rs".to_string()][..])
+        );
+    }
+    drop(recovered);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -71,13 +71,13 @@ flowchart TD
     end
 
     subgraph Storage["4. Canonical Store (devmap-store)"]
-        SQLiteStore[("devmap.sqlite<br/>(Schema 48: Compressed Payloads, Nodes, Edges, Evidence, Gaps)")]
+        SQLiteStore[("devmap.sqlite<br/>(Schema 49: Compressed Payloads, Nodes, Edges, Evidence, Gaps)")]
         ManifestExports["Artifact Exports<br/>(repo_map.json, code_graph.json, AGENTS.md)"]
     end
 
     subgraph Serving["5. Query & Consumer Interfaces"]
         QueryEngine["devmap-query (Composed Graph Queries)"]
-        CLI["devmap CLI (69 subcommands: explore, impact, affected, dead, blast, suspects, ...)"]
+        CLI["devmap CLI (68 subcommands: explore, impact, affected, dead, blast, suspects, ...)"]
         Daemon["devmap serve (Warm Background Watcher)"]
         MCP["devmap mcp (39-Tool Repository-Aware Stdio MCP)"]
     end
@@ -649,7 +649,7 @@ diagnostics with the panel state and its existing rotating logs.
 | `devmap deps <file>` | What this file depends on |
 | `devmap trace <a> <b>` | A path between two symbols |
 | `devmap neighbors <targets…>` | Callers and callees for several targets at once |
-| `devmap affected <targets…>` | Files holding tests the change reaches, nearest first — test-path files, and runner-invoked tests (`#[test]`, pytest `test_*`, JUnit `@Test`) beside the code |
+| `devmap affected <targets…>` | Files holding tests the change reaches, nearest first — test-path files, and runner-invoked tests (`#[test]`, pytest `test_*`, JUnit `@Test`) beside the code. For Rust, `affected` and `blast` also add a changed file's inline tests and the integration test targets of every binary built from its crate, each with a `reason` |
 | `devmap dead` | Dead-symbol candidates: confident vs unconfirmed, each with reason and site evidence, plus what was never examined |
 | `devmap clones` | Duplicated and structurally similar bodies |
 | `devmap doc-drift [PATH…]` | Markdown references to code that no longer exists or has moved — see below |
@@ -1166,6 +1166,12 @@ report's `unattributed` list is read before its `impacted` one: changed lines
 that land inside no symbol — imports, top-level constants, attributes, macro
 invocations — have no inbound edges to walk, so the impact is a lower bound and
 `complete` is false.
+
+A `suspects` answer is not always ranked from the cone alone. An ambiguous
+symptom unions the cones of up to 32 matches, and says so. When the symptom is
+ambiguous, its cone holds 8 symbols or fewer, or no commit touched the cone, the
+`git blame` recency of the symptom's own file is fused into the ranking: such a
+commit can have no `touched` symbol and then carries no `nearest_distance`.
 
 ```mermaid
 flowchart LR

@@ -462,8 +462,10 @@ pub fn slice_pr_with_program<G: CodeGraph>(
 
     // Candidate 3b: Distance-ranked callees (outbound cone from seeds).
     let mut callee_best: BTreeMap<String, (u32, String)> = BTreeMap::new();
+    let mut cone_collector = crate::WalkReasonCollector::default();
     for seed in &blast.seeds {
-        let (cone_entries, _cone_incomplete) = graph.cone(&seed.qualified_name, opts.depth);
+        let (cone_entries, cone_completeness) = graph.cone(&seed.qualified_name, opts.depth);
+        cone_collector.merge(cone_completeness);
         for entry in cone_entries {
             if entry.distance == 0
                 || seed_names.contains(&entry.qualified_name)
@@ -480,6 +482,13 @@ pub fn slice_pr_with_program<G: CodeGraph>(
                 })
                 .or_insert((entry.distance, entry.file_path));
         }
+    }
+    if let crate::WalkCompleteness::Incomplete { reason } = cone_collector.finish() {
+        unavailable.push(Unavailable::ConeIncomplete {
+            depth: opts.depth,
+            reached: callee_best.len(),
+            reason,
+        });
     }
     let mut candidate_callees: Vec<SliceContextSymbol> = Vec::new();
     for (qname, (distance, file_path)) in callee_best {
@@ -620,6 +629,7 @@ mod tests {
         by_file: HashMap<String, (Vec<GraphSymbol>, BlobIdentity)>,
         callers: Vec<ConeEntry>,
         callees: Vec<ConeEntry>,
+        cone_completeness: crate::WalkCompleteness,
     }
 
     impl CodeGraph for TestGraph {
@@ -631,7 +641,7 @@ mod tests {
         }
 
         fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, crate::WalkCompleteness) {
-            (self.callees.clone(), crate::WalkCompleteness::Complete)
+            (self.callees.clone(), self.cone_completeness.clone())
         }
 
         fn impacted(
@@ -747,6 +757,7 @@ mod tests {
                 distance: 1,
                 confidence: 1.0,
             }],
+            cone_completeness: crate::WalkCompleteness::Complete,
         };
 
         // Generous budget: everything fits.
@@ -791,6 +802,103 @@ mod tests {
         assert_eq!(tight.shown + tight.hidden, tight.total);
         assert!(tight.truncated);
         assert!(!tight.complete);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn slice_pr_records_cone_incomplete_and_marks_complete_false() {
+        let tmp = std::env::temp_dir().join(format!(
+            "dc-regress-slice-cone-incomplete-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+
+        git(&tmp, &["init", "--quiet"]);
+        let v1 = "fn helper() -> i32 {\n    1\n}\n\nfn target() -> i32 {\n    helper()\n}\n";
+        std::fs::write(tmp.join("src/lib.rs"), v1).unwrap();
+        git(&tmp, &["add", "."]);
+        git(&tmp, &["commit", "--quiet", "-m", "init"]);
+        let base = git(&tmp, &["rev-parse", "HEAD"]);
+
+        let v2 = "fn helper() -> i32 {\n    1\n}\n\nfn target() -> i32 {\n    helper() + 1\n}\n";
+        std::fs::write(tmp.join("src/lib.rs"), v2).unwrap();
+        git(&tmp, &["add", "."]);
+        git(&tmp, &["commit", "--quiet", "-m", "change target"]);
+        let head = git(&tmp, &["rev-parse", "HEAD"]);
+
+        let blob_id = git(&tmp, &["rev-parse", &format!("{head}:src/lib.rs")]);
+        let helper_start = v2.find("fn helper").unwrap();
+        let helper_end = v2.find("\n\nfn target").unwrap();
+        let target_start = v2.find("fn target").unwrap();
+        let target_end = v2.len();
+
+        let mut by_file = HashMap::new();
+        by_file.insert(
+            "src/lib.rs".to_string(),
+            (
+                vec![
+                    GraphSymbol {
+                        qualified_name: "src/lib.rs::helper".to_string(),
+                        file_path: "src/lib.rs".to_string(),
+                        span_start: helper_start,
+                        span_end: helper_end,
+                        body_exact: None,
+                    },
+                    GraphSymbol {
+                        qualified_name: "src/lib.rs::target".to_string(),
+                        file_path: "src/lib.rs".to_string(),
+                        span_start: target_start,
+                        span_end: target_end,
+                        body_exact: None,
+                    },
+                ],
+                BlobIdentity::Blob(blob_id),
+            ),
+        );
+
+        let graph = TestGraph {
+            by_file,
+            callers: Vec::new(),
+            callees: vec![ConeEntry {
+                qualified_name: "src/lib.rs::helper".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                distance: 1,
+                confidence: 1.0,
+            }],
+            cone_completeness: crate::WalkCompleteness::Incomplete {
+                reason: Some("outbound cone stopped at depth 2".to_string()),
+            },
+        };
+
+        let report = slice_pr(
+            &tmp,
+            &graph,
+            &base,
+            &head,
+            SlicePrOptions {
+                budget: 8_000,
+                depth: 2,
+                max_hunks: 64,
+            },
+        );
+        assert!(
+            !report.complete,
+            "incomplete outbound cone must mark complete=false: {report:?}"
+        );
+        assert!(
+            report.unavailable.iter().any(|u| matches!(
+                u,
+                Unavailable::ConeIncomplete {
+                    depth: 2,
+                    reached: 1,
+                    reason: Some(reason),
+                } if reason.contains("outbound cone stopped at depth 2")
+            )),
+            "incomplete outbound cone must record Unavailable::ConeIncomplete: {:?}",
+            report.unavailable
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

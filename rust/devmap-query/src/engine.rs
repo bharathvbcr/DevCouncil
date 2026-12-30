@@ -13,7 +13,7 @@ use crate::model::*;
 // defined in this file: public ones are re-exported below, and private ones are
 // `pub(super)` there and imported here, so `engine::` names are unchanged.
 mod budget;
-pub mod context_pack;
+mod cold_edges;
 mod dependencies;
 mod gaps;
 mod hits;
@@ -23,10 +23,12 @@ pub(crate) mod traversal;
 mod verdict;
 pub(crate) mod workspace;
 
+pub(crate) use self::budget::take_affected_tests;
 use self::budget::{
-    affected_test_tokens, atomic_budget_take, blast_layer_tokens, budget_page_size,
-    edges_per_direction, explore_budget, explore_definition_tokens, record_test_hit,
-    search_page_size, search_rank_pool_size, unavailable_response, unbuilt_response,
+    affected_budget_shares, affected_test_tokens, atomic_budget_take, blast_layer_tokens,
+    budget_page_size, edges_per_direction, explore_budget, explore_definition_tokens,
+    record_test_hit, search_page_size, search_rank_pool_size, unavailable_response,
+    unbuilt_response,
 };
 pub use self::budget::{
     budget_take, budget_take_with_total, is_test_path, BYTES_PER_TOKEN, SEARCH_PAGE_MAX,
@@ -537,9 +539,14 @@ impl<'a> StoreQueryEngine<'a> {
     }
 
     /// The flag this engine answers under, for the query paths that live in
-    /// other modules and run their own long loops.
-    pub(crate) fn cancel(&self) -> &Cancel {
+    /// other modules or crates and run their own long loops.
+    pub fn cancel(&self) -> &Cancel {
         &self.cancel
+    }
+
+    /// The delta overlay this engine answers over, if any.
+    pub fn stacked(&self) -> Option<&'a crate::stacked::StackedStore> {
+        self.stacked
     }
 
     /// The one exit of every public method that returns a [`Response`] or a
@@ -561,7 +568,8 @@ impl<'a> StoreQueryEngine<'a> {
         Ok(self.store.latest_generation_id()?)
     }
 
-    pub(crate) fn store(&self) -> &'a Store {
+    /// The store this engine reads.
+    pub fn store(&self) -> &'a Store {
         self.store
     }
 
@@ -1235,7 +1243,14 @@ impl<'a> StoreQueryEngine<'a> {
         req: Request<String>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         self.exit(|| {
-            let generation = self.generation_edges_with_id()?.map(|(id, _)| id);
+            let generation = match self.cold_edge_readiness()? {
+                devmap_store::ColdEdgeReadiness::NoGeneration => None,
+                devmap_store::ColdEdgeReadiness::Cached(id, _)
+                | devmap_store::ColdEdgeReadiness::Indexed { generation: id, .. } => Some(id),
+                devmap_store::ColdEdgeReadiness::Fallback => {
+                    self.generation_edges_with_id()?.map(|(id, _)| id)
+                }
+            };
             let direct = Request {
                 query: req.query.clone(),
                 token_budget: u32::MAX,
@@ -1276,7 +1291,15 @@ impl<'a> StoreQueryEngine<'a> {
             found.extend(references);
             // Two walks over two generations do not describe one set of edges,
             // so nothing can be moved between their counts.
-            if self.generation_edges_with_id()?.map(|(id, _)| id) != generation {
+            let current_generation = match self.cold_edge_readiness()? {
+                devmap_store::ColdEdgeReadiness::NoGeneration => None,
+                devmap_store::ColdEdgeReadiness::Cached(id, _)
+                | devmap_store::ColdEdgeReadiness::Indexed { generation: id, .. } => Some(id),
+                devmap_store::ColdEdgeReadiness::Fallback => {
+                    self.generation_edges_with_id()?.map(|(id, _)| id)
+                }
+            };
+            if current_generation != generation {
                 return Ok(response);
             }
             let moved = u32::try_from(found.len())
@@ -1343,33 +1366,112 @@ impl<'a> StoreQueryEngine<'a> {
             validate_blast_cursor_bounds(cursor)?;
             let layer_budget = req.token_budget / 2;
             let edge_budget = req.token_budget.saturating_sub(layer_budget);
-            let Some((generation, index)) = self.generation_edges_with_id()? else {
-                validate_blast_cursor_generation(cursor, None)?;
-                let reason = "no persisted generation is available".to_string();
-                return Ok(LayeredImpact {
-                    edges: unavailable_response(ResolutionAvailability::Unavailable {
-                        reason: reason.clone(),
-                    }),
-                    blast_radius: BlastRadius {
-                        seeds: Vec::new(),
-                        unmatched_targets: vec![req.query],
-                        layers: unavailable_response(ResolutionAvailability::Unavailable {
-                            reason,
-                        }),
-                        seeds_total: 0,
-                        seeds_omitted: 0,
-                        total_impacted: 0,
-                        nodes_omitted: 0,
-                        next_cursor: None,
-                    },
-                });
-            };
-            validate_blast_cursor_generation(cursor, Some(generation))?;
-            let direction = index.directed(true, req.min_confidence);
             let repo_root = self.latest_repo_root()?;
             let target = crate::path_norm::normalize_query_target(&req.query, repo_root.as_deref());
             let min_confidence = req.min_confidence;
-            let (mut edges, bands) = self.traverse_walked(
+            let max_depth = req.max_depth.min(MAX_TRAVERSAL_DEPTH);
+
+            let (generation, index, precomputed_starts, precomputed_opposite_starts) = match self
+                .cold_edge_readiness()?
+            {
+                devmap_store::ColdEdgeReadiness::NoGeneration => {
+                    validate_blast_cursor_generation(cursor, None)?;
+                    let reason = "no persisted generation is available".to_string();
+                    return Ok(LayeredImpact {
+                        edges: unavailable_response(ResolutionAvailability::Unavailable {
+                            reason: reason.clone(),
+                        }),
+                        blast_radius: BlastRadius {
+                            seeds: Vec::new(),
+                            unmatched_targets: vec![req.query],
+                            layers: unavailable_response(ResolutionAvailability::Unavailable {
+                                reason,
+                            }),
+                            seeds_total: 0,
+                            seeds_omitted: 0,
+                            total_impacted: 0,
+                            nodes_omitted: 0,
+                            next_cursor: None,
+                        },
+                    });
+                }
+                devmap_store::ColdEdgeReadiness::Cached(generation, index) => {
+                    validate_blast_cursor_generation(cursor, Some(generation))?;
+                    (generation, index, None, None)
+                }
+                devmap_store::ColdEdgeReadiness::Indexed {
+                    generation,
+                    analysis,
+                } => {
+                    validate_blast_cursor_generation(cursor, Some(generation))?;
+                    if let Some(cold) = self.build_cold_subgraph_for_impact(
+                        generation,
+                        analysis,
+                        &target,
+                        min_confidence,
+                        max_depth,
+                    )? {
+                        (
+                            generation,
+                            std::sync::Arc::new(cold.index),
+                            Some(cold.starts),
+                            cold.opposite_starts,
+                        )
+                    } else {
+                        let Some((generation, index)) = self.generation_edges_with_id()? else {
+                            validate_blast_cursor_generation(cursor, None)?;
+                            let reason = "no persisted generation is available".to_string();
+                            return Ok(LayeredImpact {
+                                edges: unavailable_response(ResolutionAvailability::Unavailable {
+                                    reason: reason.clone(),
+                                }),
+                                blast_radius: BlastRadius {
+                                    seeds: Vec::new(),
+                                    unmatched_targets: vec![req.query],
+                                    layers: unavailable_response(
+                                        ResolutionAvailability::Unavailable { reason },
+                                    ),
+                                    seeds_total: 0,
+                                    seeds_omitted: 0,
+                                    total_impacted: 0,
+                                    nodes_omitted: 0,
+                                    next_cursor: None,
+                                },
+                            });
+                        };
+                        validate_blast_cursor_generation(cursor, Some(generation))?;
+                        (generation, index, None, None)
+                    }
+                }
+                devmap_store::ColdEdgeReadiness::Fallback => {
+                    let Some((generation, index)) = self.generation_edges_with_id()? else {
+                        validate_blast_cursor_generation(cursor, None)?;
+                        let reason = "no persisted generation is available".to_string();
+                        return Ok(LayeredImpact {
+                            edges: unavailable_response(ResolutionAvailability::Unavailable {
+                                reason: reason.clone(),
+                            }),
+                            blast_radius: BlastRadius {
+                                seeds: Vec::new(),
+                                unmatched_targets: vec![req.query],
+                                layers: unavailable_response(ResolutionAvailability::Unavailable {
+                                    reason,
+                                }),
+                                seeds_total: 0,
+                                seeds_omitted: 0,
+                                total_impacted: 0,
+                                nodes_omitted: 0,
+                                next_cursor: None,
+                            },
+                        });
+                    };
+                    validate_blast_cursor_generation(cursor, Some(generation))?;
+                    (generation, index, None, None)
+                }
+            };
+            let direction = index.directed(true, req.min_confidence);
+            let summary = self.generation_summary(index.generation())?;
+            let (mut edges, bands, _) = self.traverse_walked_inner(
                 &index,
                 &direction,
                 Request {
@@ -1381,15 +1483,29 @@ impl<'a> StoreQueryEngine<'a> {
                 None,
                 Some(layer_budget),
                 cursor,
+                false,
+                summary.as_deref(),
+                precomputed_starts.clone(),
+                precomputed_opposite_starts.as_deref(),
+                None,
             )?;
-            let added = self.attach_unresolved_namesakes(
-                generation,
-                &index,
-                &target,
-                min_confidence,
-                edge_budget,
-                &mut edges,
-            )?;
+            let added = match precomputed_starts.as_deref() {
+                Some(starts) => self.attach_unresolved_namesakes_for_starts(
+                    generation,
+                    std::slice::from_ref(&target),
+                    starts,
+                    edge_budget,
+                    &mut edges,
+                )?,
+                None => self.attach_unresolved_namesakes(
+                    generation,
+                    &index,
+                    &target,
+                    min_confidence,
+                    edge_budget,
+                    &mut edges,
+                )?,
+            };
             // `Some` by construction: `band_budget` was `Some` on the call above,
             // and every return path of `traverse_walked` maps it.
             let mut blast_radius = bands.ok_or_else(|| {
@@ -2287,20 +2403,85 @@ path, or `file::symbol` for both `from` and `to`"
         // generation is available" to a caller who asked an unanswerable
         // question tells them about the store when the fault is in the request.
         devmap_store::checked_min_confidence(req.min_confidence)?;
-        // The store lock is released before the index is returned — the store
-        // locks, reads and drops — so nothing below this line holds it. An
-        // abandoned traversal therefore cannot block the drain loop's writes
-        // while it unwinds.
-        let Some((generation, index)) = self.generation_edges_with_id()? else {
-            return Ok(unavailable_response(ResolutionAvailability::Unavailable {
-                reason: "no persisted generation is available".to_string(),
-            }));
-        };
-        let direction = index.directed(reverse, req.min_confidence);
         let repo_root = self.latest_repo_root()?;
         let normalized_query =
             crate::path_norm::normalize_query_target(&req.query, repo_root.as_deref());
-        let component = component_note(&index, &normalized_query, reverse, &self.cancel)?;
+        let (generation, index, precomputed_starts, precomputed_opposite_starts, compute_component) =
+            if reverse {
+                match self.cold_edge_readiness()? {
+                    devmap_store::ColdEdgeReadiness::NoGeneration => {
+                        return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                            reason: "no persisted generation is available".to_string(),
+                        }));
+                    }
+                    devmap_store::ColdEdgeReadiness::Cached(generation, index) => {
+                        (generation, index, None, None, true)
+                    }
+                    devmap_store::ColdEdgeReadiness::Indexed {
+                        generation,
+                        analysis,
+                    } => {
+                        if let Some(cold) = self.build_cold_subgraph_for_impact(
+                            generation,
+                            analysis,
+                            &normalized_query,
+                            req.min_confidence,
+                            req.max_depth.min(MAX_TRAVERSAL_DEPTH),
+                        )? {
+                            if cold.has_component_stem_collision {
+                                let Some((generation, index)) = self.generation_edges_with_id()?
+                                else {
+                                    return Ok(unavailable_response(
+                                        ResolutionAvailability::Unavailable {
+                                            reason: "no persisted generation is available"
+                                                .to_string(),
+                                        },
+                                    ));
+                                };
+                                (generation, index, None, None, true)
+                            } else {
+                                (
+                                    generation,
+                                    std::sync::Arc::new(cold.index),
+                                    Some(cold.starts),
+                                    cold.opposite_starts,
+                                    false,
+                                )
+                            }
+                        } else {
+                            let Some((generation, index)) = self.generation_edges_with_id()? else {
+                                return Ok(unavailable_response(
+                                    ResolutionAvailability::Unavailable {
+                                        reason: "no persisted generation is available".to_string(),
+                                    },
+                                ));
+                            };
+                            (generation, index, None, None, true)
+                        }
+                    }
+                    devmap_store::ColdEdgeReadiness::Fallback => {
+                        let Some((generation, index)) = self.generation_edges_with_id()? else {
+                            return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                                reason: "no persisted generation is available".to_string(),
+                            }));
+                        };
+                        (generation, index, None, None, true)
+                    }
+                }
+            } else {
+                let Some((generation, index)) = self.generation_edges_with_id()? else {
+                    return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: "no persisted generation is available".to_string(),
+                    }));
+                };
+                (generation, index, None, None, true)
+            };
+        let direction = index.directed(reverse, req.min_confidence);
+        let component = if compute_component {
+            component_note(&index, &normalized_query, reverse, &self.cancel)?
+        } else {
+            None
+        };
         let normalized_req = Request {
             query: normalized_query.clone(),
             ..req
@@ -2314,8 +2495,26 @@ path, or `file::symbol` for both `from` and `to`"
         let target = normalized_query;
         let min_confidence = normalized_req.min_confidence;
         let token_budget = normalized_req.token_budget;
-        let mut response =
-            self.traverse_over(&index, &direction, normalized_req, min_rung, access_modes)?;
+        let mut response = if precomputed_starts.is_some() {
+            let summary = self.generation_summary(index.generation())?;
+            let (resp, _, _) = self.traverse_walked_inner(
+                &index,
+                &direction,
+                normalized_req,
+                min_rung,
+                access_modes,
+                None,
+                None,
+                false,
+                summary.as_deref(),
+                precomputed_starts,
+                precomputed_opposite_starts.as_deref(),
+                None,
+            )?;
+            resp
+        } else {
+            self.traverse_over(&index, &direction, normalized_req, min_rung, access_modes)?
+        };
         attach_component_note(&mut response, component);
         self.attach_unresolved_namesakes(
             generation,
@@ -3016,49 +3215,25 @@ path, or `file::symbol` for both `from` and `to`"
         Ok((response, deferred))
     }
 
-    /// [`Self::traverse_over`], optionally banding the same walk by distance.
-    ///
-    /// One body, so `impact` and `impact --layers` cannot answer from two
-    /// different walks. `band_budget` is `None` for every caller that wants only
-    /// the edge list — which is the walk unchanged, byte for byte — and `Some`
-    /// for [`Self::impact_layered`], which needs the *same* edges partitioned by
-    /// the hop the walk reached them at.
-    ///
-    /// The bands are computed here rather than by a second walk over the store
-    /// for one reason: they must describe *this* answer. [`Self::blast_walk`]
-    /// walks the generation index directly and does not apply the reverse-
-    /// direction exclusions the traversal applies — no upward containment, no
-    /// file-level imports out of a symbol node — so a radius from there names
-    /// nodes this answer's edge list does not contain. That is the right shape
-    /// for `explore` and `affected`, which ask a wider question; it is the wrong
-    /// shape for an answer whose other half is the edge list itself.
-    #[allow(clippy::too_many_arguments)]
-    fn traverse_walked(
+    /// Close matches for `target` in the whole generation. A neighborhood read
+    /// by index does not name them, so only this refusal decodes the edges.
+    fn suggest_symbols(
         &self,
         index: &GenerationEdges,
-        direction: &devmap_store::DirectedEdges<'_>,
-        req: Request<String>,
-        min_rung: Option<crate::rung::Rung>,
-        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
-        band_budget: Option<u32>,
-        band_cursor: Option<&BlastBandCursor>,
-    ) -> anyhow::Result<(Response<ResolvedEdge>, Option<BlastRadius>)> {
-        let summary = self.generation_summary(index.generation())?;
-        let (response, bands, _) = self.traverse_walked_inner(
+        target: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let whole = if index.is_subgraph() {
+            self.generation_edges_with_id()?
+                .filter(|(generation, _)| Some(*generation) == index.generation())
+        } else {
+            None
+        };
+        let index = whole.as_ref().map_or(index, |(_, whole)| whole.as_ref());
+        Ok(crate::recovery::suggest_symbols_from_edges(
             index,
-            direction,
-            req,
-            min_rung,
-            access_modes,
-            band_budget,
-            band_cursor,
-            false,
-            summary.as_deref(),
-            None,
-            None,
-            None,
-        )?;
-        Ok((response, bands))
+            target,
+            &self.cancel,
+        )?)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3247,7 +3422,7 @@ path, or `file::symbol` for both `from` and `to`"
             }
             let suggestions = match cached_suggestions {
                 Some(cached) => cached.to_vec(),
-                None => crate::recovery::suggest_symbols_from_edges(index, target, &self.cancel)?,
+                None => self.suggest_symbols(index, target)?,
             };
             let reason = match call_blind.reason() {
                 Some(blind) => format!("{target} has no indexed call edges: {blind}"),
@@ -3620,6 +3795,7 @@ path, or `file::symbol` for both `from` and `to`"
                         qualify_response(&mut definition.callers, note);
                         qualify_response(&mut definition.callees, note);
                     }
+                    report.completeness.push_legacy_reason(note);
                 },
             )
         })
@@ -3646,26 +3822,42 @@ path, or `file::symbol` for both `from` and `to`"
             validate_blast_cursor_generation(cursor, latest)?;
         }
         let budget = explore_budget(token_budget);
-        let empty = |reason: String| ExploreReport {
-            index_state: IndexState::Ready,
-            recovery_action: None,
-            query: query.to_string(),
-            definitions: unavailable_response(ResolutionAvailability::Unavailable {
+        let empty = |reason: String| {
+            let definitions = unavailable_response(ResolutionAvailability::Unavailable {
                 reason: reason.clone(),
-            }),
-            limit: u32::try_from(limit).unwrap_or(u32::MAX),
-            blast_radius: BlastRadius {
+            });
+            let blast_radius = BlastRadius {
                 seeds: Vec::new(),
                 unmatched_targets: Vec::new(),
-                layers: unavailable_response(ResolutionAvailability::Unavailable { reason }),
+                layers: unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.clone(),
+                }),
                 seeds_total: 0,
                 seeds_omitted: 0,
                 total_impacted: 0,
                 nodes_omitted: 0,
                 next_cursor: None,
-            },
-            budget,
-            scope: None,
+            };
+            let mut completeness = CompositeCompleteness::from_responses([
+                ResponseCompleteness::from(&definitions),
+                ResponseCompleteness::from(&blast_radius.layers),
+            ]);
+            completeness.push_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::CoverageGap,
+                None,
+                reason,
+            ));
+            ExploreReport {
+                index_state: IndexState::Ready,
+                recovery_action: None,
+                completeness,
+                query: query.to_string(),
+                definitions,
+                limit: u32::try_from(limit).unwrap_or(u32::MAX),
+                blast_radius,
+                budget,
+                scope: None,
+            }
         };
         if query.trim().is_empty() {
             return Ok(empty("explore requires a non-empty query".to_string()));
@@ -3764,9 +3956,48 @@ path, or `file::symbol` for both `from` and `to`"
         definitions.truncated = definitions.hidden > 0;
         definitions.walk_incomplete = coverage_gap;
         self.cancel.check()?;
-        let Some(index) = self.generation_edges()? else {
-            validate_blast_cursor_generation(cursor, None)?;
-            return Ok(empty("no persisted generation is available".to_string()));
+        let (index, precomputed_starts) = match self.cold_edge_readiness()? {
+            devmap_store::ColdEdgeReadiness::NoGeneration => {
+                validate_blast_cursor_generation(cursor, None)?;
+                return Ok(empty("no persisted generation is available".to_string()));
+            }
+            devmap_store::ColdEdgeReadiness::Cached(_, index) => (index, None),
+            devmap_store::ColdEdgeReadiness::Indexed {
+                generation,
+                analysis,
+            } => {
+                validate_blast_cursor_generation(cursor, Some(generation))?;
+                let def_ids: Vec<&str> = definitions
+                    .items
+                    .iter()
+                    .map(|definition| definition.id.as_str())
+                    .collect();
+                if let Some(cold) = self.build_cold_subgraph_for_explore(
+                    generation,
+                    analysis,
+                    &def_ids,
+                    min_confidence,
+                    max_depth.min(MAX_TRAVERSAL_DEPTH),
+                )? {
+                    (
+                        std::sync::Arc::new(cold.index),
+                        Some((cold.inbound_starts, cold.outbound_starts)),
+                    )
+                } else {
+                    let Some(index) = self.generation_edges()? else {
+                        validate_blast_cursor_generation(cursor, None)?;
+                        return Ok(empty("no persisted generation is available".to_string()));
+                    };
+                    (index, None)
+                }
+            }
+            devmap_store::ColdEdgeReadiness::Fallback => {
+                let Some(index) = self.generation_edges()? else {
+                    validate_blast_cursor_generation(cursor, None)?;
+                    return Ok(empty("no persisted generation is available".to_string()));
+                };
+                (index, None)
+            }
         };
         validate_blast_cursor_generation(cursor, index.generation())?;
         let summary = self.generation_summary(index.generation())?;
@@ -3785,15 +4016,32 @@ path, or `file::symbol` for both `from` and `to`"
         let per_direction = edges_per_direction(&budget, definitions.shown);
         let mut budget = budget;
         budget.edges_per_direction = per_direction;
-        let def_ids: Vec<&str> = definitions
-            .items
-            .iter()
-            .map(|definition| definition.id.as_str())
-            .collect();
-        let inbound_starts =
-            indexed_traversal_starts_batch(&index, &def_ids, true, min_confidence, &self.cancel)?;
-        let outbound_starts =
-            indexed_traversal_starts_batch(&index, &def_ids, false, min_confidence, &self.cancel)?;
+        let (inbound_starts, outbound_starts) = match precomputed_starts {
+            Some(pair) => pair,
+            None => {
+                let def_ids: Vec<&str> = definitions
+                    .items
+                    .iter()
+                    .map(|definition| definition.id.as_str())
+                    .collect();
+                (
+                    indexed_traversal_starts_batch(
+                        &index,
+                        &def_ids,
+                        true,
+                        min_confidence,
+                        &self.cancel,
+                    )?,
+                    indexed_traversal_starts_batch(
+                        &index,
+                        &def_ids,
+                        false,
+                        min_confidence,
+                        &self.cancel,
+                    )?,
+                )
+            }
+        };
         let mut deferred_slots: Vec<(usize, bool, DeferredAttributionGap)> = Vec::new();
         for ((idx, definition), (in_starts, out_starts)) in definitions
             .items
@@ -3896,9 +4144,18 @@ path, or `file::symbol` for both `from` and `to`"
                 definitions.shown, definitions.total,
             ));
         }
+        let mut inner_responses = Vec::with_capacity(2 + definitions.items.len() * 2);
+        inner_responses.push(ResponseCompleteness::from(&definitions));
+        inner_responses.push(ResponseCompleteness::from(&blast_radius.layers));
+        for definition in &definitions.items {
+            inner_responses.push(ResponseCompleteness::from(&definition.callers));
+            inner_responses.push(ResponseCompleteness::from(&definition.callees));
+        }
+        let completeness = CompositeCompleteness::from_responses(inner_responses);
         Ok(ExploreReport {
             index_state: IndexState::Ready,
             recovery_action: None,
+            completeness,
             query: query.to_string(),
             definitions,
             limit: u32::try_from(limit).unwrap_or(u32::MAX),
@@ -3990,8 +4247,7 @@ path, or `file::symbol` for both `from` and `to`"
     ) -> anyhow::Result<AffectedTestsReport> {
         devmap_store::checked_min_confidence(min_confidence)?;
         validate_blast_cursor_bounds(cursor)?;
-        let layer_budget = token_budget / 2;
-        let list_budget = token_budget.saturating_sub(layer_budget);
+        let (layer_budget, _) = affected_budget_shares(token_budget);
         let empty_report = |reason: String| {
             let tests = unavailable_response(ResolutionAvailability::Unavailable {
                 reason: reason.clone(),
@@ -4094,11 +4350,12 @@ path, or `file::symbol` for both `from` and `to`"
                 depth,
                 reached_symbols: u32::try_from(symbols.len()).unwrap_or(u32::MAX),
                 symbols: symbols.into_iter().take(AFFECTED_SYMBOL_SAMPLE).collect(),
+                reason: None,
             })
             .collect();
         // Nearest first, then alphabetically — ranked before the budgeter cuts.
         tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
-        let mut response = budget_take(tests, list_budget, affected_test_tokens);
+        let mut response = take_affected_tests(tests, token_budget);
         if let Some(reason) = walk.unavailable_reason() {
             if walk.unresolved_seeds || response.items.is_empty() {
                 response.resolution = ResolutionAvailability::Unavailable { reason };
@@ -4876,6 +5133,7 @@ path, or `file::symbol` for both `from` and `to`"
             if !options.include_tests {
                 candidates.retain(|candidate| {
                     !devmap_extract::languages::is_test_path(&candidate.file_path)
+                        && !candidate.is_test_scoped
                 });
             }
             self.cancel.check()?;
@@ -5113,6 +5371,7 @@ path, or `file::symbol` for both `from` and `to`"
                 if !options.include_tests {
                     base_candidates.retain(|candidate| {
                         !devmap_extract::languages::is_test_path(&candidate.file_path)
+                            && !candidate.is_test_scoped
                     });
                 }
                 // Group BASE without path scoping so an existing group that
@@ -6450,6 +6709,14 @@ path, or `file::symbol` for both `from` and `to`"
         }
         self.exit(|| {
             if self.require_built_generation()?.is_none() {
+                let envelope = crate::honesty::HonestyEnvelope::with_freshness(
+                    SourceFreshness::default(),
+                )
+                .with_coverage_gap(
+                    crate::honesty::HonestyCategory::CoverageGap,
+                    None,
+                    "no persisted generation is available",
+                );
                 return Ok(LiteralReport {
                     index_state: IndexState::Unbuilt,
                     recovery_action: Some(self.index_recovery_action()),
@@ -6459,9 +6726,13 @@ path, or `file::symbol` for both `from` and `to`"
                     shown: 0,
                     hidden: 0,
                     total: 0,
-                    truncated: false,
                     tokens_used: 0,
-                    walk_incomplete: Some("no persisted generation is available".to_string()),
+                    completeness: CompositeCompleteness {
+                        truncated: false,
+                        walk_incomplete: envelope.walk_incomplete(),
+                        honesty: envelope.honesty,
+                        source_freshness: envelope.source_freshness,
+                    },
                     recovery: None,
                 });
             }
@@ -6471,6 +6742,14 @@ path, or `file::symbol` for both `from` and `to`"
                 self.store.search_literals(query, exact, LITERAL_PAGE_CAP)?
             };
             let Some(page) = page else {
+                let envelope = crate::honesty::HonestyEnvelope::with_freshness(
+                    SourceFreshness::default(),
+                )
+                .with_coverage_gap(
+                    crate::honesty::HonestyCategory::CoverageGap,
+                    None,
+                    "no persisted generation is available",
+                );
                 return Ok(LiteralReport {
                     index_state: IndexState::Unbuilt,
                     recovery_action: Some(self.index_recovery_action()),
@@ -6480,9 +6759,13 @@ path, or `file::symbol` for both `from` and `to`"
                     shown: 0,
                     hidden: 0,
                     total: 0,
-                    truncated: false,
                     tokens_used: 0,
-                    walk_incomplete: Some("no persisted generation is available".to_string()),
+                    completeness: CompositeCompleteness {
+                        truncated: false,
+                        walk_incomplete: envelope.walk_incomplete(),
+                        honesty: envelope.honesty,
+                        source_freshness: envelope.source_freshness,
+                    },
                     recovery: None,
                 });
             };
@@ -6516,12 +6799,20 @@ path, or `file::symbol` for both `from` and `to`"
             let shown = u32::try_from(items.len()).unwrap_or(u32::MAX);
             let total = page.total;
             let hidden = total.saturating_sub(shown);
-            let walk_incomplete =
-                (shown == u32::try_from(fetched).unwrap_or(u32::MAX) && total > shown).then(|| {
-                    format!(
+            let mut envelope = crate::honesty::HonestyEnvelope::with_freshness(
+                SourceFreshness::default(),
+            )
+            .with_store_analysis_status(self.store)
+            .with_store_pattern_recovered(self.store);
+            if shown == u32::try_from(fetched).unwrap_or(u32::MAX) && total > shown {
+                envelope.push_caveat(crate::honesty::HonestyCaveat::WalkCap {
+                    category: crate::honesty::HonestyCategory::NodeLimit,
+                    count: Some(LITERAL_PAGE_CAP),
+                    message: format!(
                         "literal page cap of {LITERAL_PAGE_CAP} cut the read; {total} sites match and {fetched} were loaded"
-                    )
+                    ),
                 });
+            }
             Ok(LiteralReport {
                 index_state: IndexState::Ready,
                 recovery_action: None,
@@ -6531,9 +6822,13 @@ path, or `file::symbol` for both `from` and `to`"
                 shown,
                 hidden,
                 total,
-                truncated: hidden > 0,
                 tokens_used,
-                walk_incomplete,
+                completeness: CompositeCompleteness {
+                    truncated: hidden > 0,
+                    walk_incomplete: envelope.walk_incomplete(),
+                    honesty: envelope.honesty,
+                    source_freshness: envelope.source_freshness,
+                },
                 recovery: (total == 0).then(|| crate::recovery::literals_empty_hint(query, exact)),
             })
         })
@@ -6914,6 +7209,7 @@ path, or `file::symbol` for both `from` and `to`"
                 depth,
                 reached_symbols: u32::try_from(symbols.len()).unwrap_or(u32::MAX),
                 symbols: symbols.into_iter().take(AFFECTED_SYMBOL_SAMPLE).collect(),
+                reason: None,
             })
             .collect();
         tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
@@ -7324,18 +7620,44 @@ path, or `file::symbol` for both `from` and `to`"
             .map(|&position| symbols[position].qualified_name.clone())
             .collect();
 
-        let Some(edges) = self.generation_edges()? else {
-            return Ok((symbols, scored, total_matches, coverage_note));
-        };
-
         let (nodes, weighted_adj, any_call_touched_seed, admitted_call_touched_seed) =
-            crate::ask::call_neighborhood_weighted_adjacency(
-                &edges,
-                &seed_names,
-                scope,
-                min_confidence,
-                &self.cancel,
-            )?;
+            match self.cold_edge_readiness()? {
+                devmap_store::ColdEdgeReadiness::NoGeneration => {
+                    return Ok((symbols, scored, total_matches, coverage_note));
+                }
+                devmap_store::ColdEdgeReadiness::Cached(_, edges) => {
+                    crate::ask::call_neighborhood_weighted_adjacency(
+                        &edges,
+                        &seed_names,
+                        scope,
+                        min_confidence,
+                        &self.cancel,
+                    )?
+                }
+                devmap_store::ColdEdgeReadiness::Indexed {
+                    generation: edge_gen,
+                    ..
+                } => crate::ask::call_neighborhood_weighted_adjacency_from_store(
+                    self.store,
+                    edge_gen,
+                    &seed_names,
+                    scope,
+                    min_confidence,
+                    &self.cancel,
+                )?,
+                devmap_store::ColdEdgeReadiness::Fallback => {
+                    let Some(edges) = self.generation_edges()? else {
+                        return Ok((symbols, scored, total_matches, coverage_note));
+                    };
+                    crate::ask::call_neighborhood_weighted_adjacency(
+                        &edges,
+                        &seed_names,
+                        scope,
+                        min_confidence,
+                        &self.cancel,
+                    )?
+                }
+            };
 
         // Preserve deterministic edge provenance by excluding sub-floor edges
         // from PPR, while returning lexical seed hits with an explicit honesty
@@ -7399,14 +7721,11 @@ path, or `file::symbol` for both `from` and `to`"
         // `related_tests`) and secret paths (whose source is withheld and
         // which should only appear when matched directly by the query).
         if max_graph > 0.0 {
-            let test_symbols = self.test_symbols_once(test_cell)?;
-            let mut promoted: Vec<(&str, f32)> = nodes
+            let raw_candidates: Vec<(&str, f32)> = nodes
                 .iter()
                 .enumerate()
                 .filter_map(|(i, name)| {
-                    if seed_qualified.contains(name.as_str())
-                        || test_symbols.contains(name.as_str())
-                    {
+                    if seed_qualified.contains(name.as_str()) {
                         return None;
                     }
                     let norm_ppr = normalise(ranks[i], max_graph);
@@ -7417,53 +7736,84 @@ path, or `file::symbol` for both `from` and `to`"
                     }
                 })
                 .collect();
-            promoted.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.0.cmp(b.0))
-            });
-            promoted.truncate(crate::ask::ASK_MAX_PROMOTED_NEIGHBORS);
-
-            if !promoted.is_empty() {
-                let promoted_names: Vec<String> = promoted
-                    .iter()
-                    .map(|(name, _)| (*name).to_string())
-                    .collect();
-                let resolved_neighbors = if let Some(stacked) =
-                    self.stacked.filter(|s| s.has_delta_changes())
-                {
-                    stacked.symbols_by_qualified_names_in_generation(generation, &promoted_names)?
-                } else {
-                    self.store
-                        .symbols_by_qualified_names_in_generation(generation, &promoted_names)?
-                };
-                let mut by_qname: std::collections::HashMap<String, Vec<StoredSymbol>> =
-                    std::collections::HashMap::new();
-                for sym in resolved_neighbors {
-                    if scope.is_some_and(|s| !s.contains(&sym.path))
-                        || is_test_path(&sym.path)
-                        || devmap_extract::secret::is_secret_path(&sym.path)
-                        || test_symbols.contains(&sym.qualified_name)
+            if !raw_candidates.is_empty() {
+                let scoped_test_symbols_owned: Option<std::collections::HashSet<String>> =
+                    if test_cell.get().is_none()
+                        && self.stacked.is_none_or(|s| !s.has_delta_changes())
                     {
-                        continue;
+                        let mut candidate_paths: Vec<&str> = raw_candidates
+                            .iter()
+                            .flat_map(|(name, _)| Store::files_a_name_can_be_in(name))
+                            .collect();
+                        candidate_paths.sort_unstable();
+                        candidate_paths.dedup();
+                        Some(self.store.test_entry_symbols_for_paths_in_generation(
+                            generation,
+                            &candidate_paths,
+                        )?)
+                    } else {
+                        None
+                    };
+                let test_symbols: &std::collections::HashSet<String> =
+                    if let Some(ref scoped) = scoped_test_symbols_owned {
+                        scoped
+                    } else {
+                        self.test_symbols_once(test_cell)?
+                    };
+
+                let mut promoted: Vec<(&str, f32)> = raw_candidates
+                    .into_iter()
+                    .filter(|(name, _)| !test_symbols.contains(*name))
+                    .collect();
+                promoted.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.cmp(b.0))
+                });
+                promoted.truncate(crate::ask::ASK_MAX_PROMOTED_NEIGHBORS);
+
+                if !promoted.is_empty() {
+                    let promoted_names: Vec<String> = promoted
+                        .iter()
+                        .map(|(name, _)| (*name).to_string())
+                        .collect();
+                    let resolved_neighbors = if let Some(stacked) =
+                        self.stacked.filter(|s| s.has_delta_changes())
+                    {
+                        stacked
+                            .symbols_by_qualified_names_in_generation(generation, &promoted_names)?
+                    } else {
+                        self.store
+                            .symbols_by_qualified_names_in_generation(generation, &promoted_names)?
+                    };
+                    let mut by_qname: std::collections::HashMap<String, Vec<StoredSymbol>> =
+                        std::collections::HashMap::new();
+                    for sym in resolved_neighbors {
+                        if scope.is_some_and(|s| !s.contains(&sym.path))
+                            || is_test_path(&sym.path)
+                            || devmap_extract::secret::is_secret_path(&sym.path)
+                            || test_symbols.contains(&sym.qualified_name)
+                        {
+                            continue;
+                        }
+                        by_qname
+                            .entry(sym.qualified_name.clone())
+                            .or_default()
+                            .push(sym);
                     }
-                    by_qname
-                        .entry(sym.qualified_name.clone())
-                        .or_default()
-                        .push(sym);
-                }
-                for (name, norm_ppr) in promoted {
-                    if let Some(mut syms) = by_qname.remove(name) {
-                        syms.sort_by(|a, b| {
-                            a.path
-                                .cmp(&b.path)
-                                .then_with(|| a.span_start.cmp(&b.span_start))
-                        });
-                        let score = (1.0 - crate::ask::ASK_LEXICAL_WEIGHT) * norm_ppr;
-                        if let Some(sym) = syms.into_iter().next() {
-                            let pos = symbols.len();
-                            symbols.push(sym);
-                            ordered.push((pos, score));
+                    for (name, norm_ppr) in promoted {
+                        if let Some(mut syms) = by_qname.remove(name) {
+                            syms.sort_by(|a, b| {
+                                a.path
+                                    .cmp(&b.path)
+                                    .then_with(|| a.span_start.cmp(&b.span_start))
+                            });
+                            let score = (1.0 - crate::ask::ASK_LEXICAL_WEIGHT) * norm_ppr;
+                            if let Some(sym) = syms.into_iter().next() {
+                                let pos = symbols.len();
+                                symbols.push(sym);
+                                ordered.push((pos, score));
+                            }
                         }
                     }
                 }
@@ -8374,12 +8724,13 @@ fn build_unwired_report(
     cap: usize,
 ) -> UnwiredReport {
     let resolved = unwired_scan.resolved_candidates();
-    let total = resolved.len();
-    let candidates: Vec<devmap_analyze::UnwiredCandidate> = resolved
+    let generation_total = resolved.len();
+    let scoped: Vec<devmap_analyze::UnwiredCandidate> = resolved
         .into_iter()
         .filter(|candidate| in_scope(&candidate.path))
-        .take(cap)
         .collect();
+    let total = scoped.len();
+    let candidates: Vec<devmap_analyze::UnwiredCandidate> = scoped.into_iter().take(cap).collect();
     let shown = candidates.len();
     let paths: Vec<String> = candidates
         .iter()
@@ -8391,6 +8742,7 @@ fn build_unwired_report(
         candidates,
         shown,
         total,
+        generation_total: Some(generation_total),
         truncated,
         excluded_coverage_loss: unwired_scan.excluded_coverage_loss,
         excluded_import_blind: unwired_scan.excluded_import_blind,
@@ -9330,6 +9682,73 @@ mod conflict_and_merge_queue_verdict_tests {
         assert!(!empty.truncated);
         assert!(empty.candidates.is_empty());
         assert!(empty.paths.is_empty());
+    }
+
+    #[test]
+    fn build_unwired_report_scopes_total_and_truncation_to_in_scope_candidates() {
+        let scan = devmap_analyze::UnwiredScan {
+            paths: vec![
+                "pkg_a/one.py".to_string(),
+                "pkg_a/two.py".to_string(),
+                "pkg_b/three.py".to_string(),
+            ],
+            candidates: vec![
+                devmap_analyze::UnwiredCandidate {
+                    path: "pkg_a/one.py".to_string(),
+                    confidence: 0.90,
+                    reason: devmap_analyze::UnwiredReason::DirectZeroInbound,
+                },
+                devmap_analyze::UnwiredCandidate {
+                    path: "pkg_a/two.py".to_string(),
+                    confidence: 0.75,
+                    reason: devmap_analyze::UnwiredReason::PeeledDeadChain,
+                },
+                devmap_analyze::UnwiredCandidate {
+                    path: "pkg_b/three.py".to_string(),
+                    confidence: 0.60,
+                    reason: devmap_analyze::UnwiredReason::IsolatedImportCycle,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Zero matches in scope: not truncated, total reflects 0 in-scope candidates,
+        // generation_total preserves the full generation count.
+        let none_in_scope =
+            super::build_unwired_report(scan.clone(), |path| path.starts_with("pkg_c/"), 10);
+        assert_eq!(none_in_scope.shown, 0);
+        assert_eq!(none_in_scope.total, 0);
+        assert_eq!(none_in_scope.generation_total, Some(3));
+        assert!(!none_in_scope.truncated);
+        assert!(none_in_scope.paths.is_empty());
+        assert!(none_in_scope.candidates.is_empty());
+
+        // Partial matches under cap: not truncated, total reflects 2 in-scope candidates,
+        // generation_total preserves the full generation count.
+        let under_cap =
+            super::build_unwired_report(scan.clone(), |path| path.starts_with("pkg_a/"), 10);
+        assert_eq!(under_cap.shown, 2);
+        assert_eq!(under_cap.total, 2);
+        assert_eq!(under_cap.generation_total, Some(3));
+        assert!(!under_cap.truncated);
+        assert_eq!(under_cap.paths, vec!["pkg_a/one.py", "pkg_a/two.py"]);
+
+        // Partial matches over cap: truncated = true, total reflects 2 in-scope candidates,
+        // generation_total preserves the full generation count.
+        let over_cap = super::build_unwired_report(scan, |path| path.starts_with("pkg_a/"), 1);
+        assert_eq!(over_cap.shown, 1);
+        assert_eq!(over_cap.total, 2);
+        assert_eq!(over_cap.generation_total, Some(3));
+        assert!(over_cap.truncated);
+        assert_eq!(over_cap.paths, vec!["pkg_a/one.py"]);
+
+        // Deserializing legacy payloads without `generation_total` defaults to `None`.
+        let legacy: crate::model::UnwiredReport =
+            serde_json::from_str(r#"{"paths":["pkg_a/one.py"],"shown":1,"total":3}"#).unwrap();
+        assert_eq!(legacy.shown, 1);
+        assert_eq!(legacy.total, 3);
+        assert_eq!(legacy.generation_total, None);
+        assert!(!legacy.truncated);
     }
 }
 

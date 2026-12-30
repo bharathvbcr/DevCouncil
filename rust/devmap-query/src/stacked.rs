@@ -5960,23 +5960,9 @@ impl StackedStore {
         dirty_paths.sort();
         for path in dirty_paths {
             if let Some(ext) = self.overlay.added_extractions.get(path) {
-                for block in &ext.clone_blocks {
-                    candidates.push(devmap_analyze::CloneCandidate {
-                        repo: None,
-                        file_path: path.clone(),
-                        symbol_name: block.owner_name.clone(),
-                        qualified_name: block.owner_qualified_name.clone(),
-                        span_start: block.span.start_byte,
-                        span_end: block.span.end_byte,
-                        kind: devmap_extract::model::SymbolKind::Function,
-                        exact: block.exact,
-                        structural: block.structural,
-                        nodes: block.nodes,
-                        sketch: block.sketch,
-                        is_block: true,
-                        block_kind: Some(block.block_kind.clone()),
-                    });
-                }
+                candidates.extend(devmap_analyze::block_candidates_from_extractions(
+                    std::slice::from_ref(ext),
+                ));
             }
         }
         Ok(candidates)
@@ -6017,6 +6003,7 @@ impl StackedStore {
                         span_end: sym.span.end_byte,
                         is_exported: sym.is_exported,
                         body_nodes: sym.body_signature.map(|sig| sig.nodes),
+                        is_test_scoped: sym.is_test_scoped,
                     });
                 }
             }

@@ -63,20 +63,20 @@ pub use db::EXPORTS_ON_REQUEST;
 pub use db::{
     checked_min_confidence, current_git_head, resolve_base_branch_head_shas,
     resolver_snapshot_sidecar_path, AskFtsCandidate, AskFtsOptions, AskFtsPage, BuildHistoryRow,
-    CallersPage, CypherEdgeRow, CypherNodeRow, DeadFilter, DeadPage, DeltaGenerationPersist,
-    DeltaResolverPatchPersist, FileEdges, FileSymbolsPage, GenerationKindStats, GenerationSidecars,
-    GenerationWriteOpts, KeywordNarrowing, LiteralPage, MissingDeclaredIndexes,
-    MultiFileSymbolsPage, NoRoomForUpgrade, PageSizeConversion, PendingClaim, PendingEnqueueReport,
-    PendingReconcile, PendingSupersede, PendingWatermark, PersistFastPathStats,
-    PrecomputedIntelMeta, QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing,
-    SearchPage, SharedGenerationCaches, SourceTreeDelta, Store, StoreHealthSummary, StoreStatus,
-    StoredEdge, StoredFile, StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite,
-    StoredRouteSiteScan, StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol,
-    StoredSymbolDefinition, StreamedDeltaFileState, TempBlobFile, UnresolvedSiteRow,
-    UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome, WalCheckpointMode,
-    WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockHeld, WriterLockWait,
-    DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON,
-    RESOLVER_SNAPSHOT_SIDECAR_NAME, UNAVAILABLE_HEAD,
+    CallersPage, ColdEdgeReadiness, CypherEdgeRow, CypherNodeRow, DeadFilter, DeadPage,
+    DeltaGenerationPersist, DeltaResolverPatchPersist, FileEdges, FileSymbolsPage,
+    GenerationKindStats, GenerationSidecars, GenerationWriteOpts, KeywordNarrowing, LiteralPage,
+    MissingDeclaredIndexes, MultiFileSymbolsPage, NoRoomForUpgrade, PageSizeConversion,
+    PendingClaim, PendingEnqueueReport, PendingReconcile, PendingSupersede, PendingWatermark,
+    PersistFastPathStats, PrecomputedIntelMeta, QuerySourceFreshness, ReaderMemory, ResolverStamp,
+    SearchNarrowing, SearchPage, SharedGenerationCaches, SourceTreeDelta, Store,
+    StoreHealthSummary, StoreStatus, StoredCallEdgeIds, StoredEdge, StoredFile, StoredGraphNode,
+    StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan, StoredSnapshotFile,
+    StoredSnapshotSymbol, StoredSymbol, StoredSymbolDefinition, StreamedDeltaFileState,
+    SymbolEdgeSide, TempBlobFile, UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema,
+    VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult, WriteBreakdown,
+    WriterLock, WriterLockHeld, WriterLockWait, DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD,
+    MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, RESOLVER_SNAPSHOT_SIDECAR_NAME, UNAVAILABLE_HEAD,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use db::{count_query_reads, interruption, QueryReadCounts};
@@ -90,8 +90,8 @@ pub use devmap_analyze::ResolutionRate;
 pub use devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
 pub use edge_index::{
     edge_kind_from_stored, edge_resolution, resolution_kind_from_stored, resolution_kind_label,
-    DirectedEdges, EdgeResolution, GenerationEdges, ResolutionSource, StoredResolutionKind,
-    UnknownEdgeKind, UnknownResolutionKind,
+    DirectedEdges, EdgeReadKey, EdgeResolution, GenerationEdges, ResolutionSource,
+    StoredResolutionKind, UnknownEdgeKind, UnknownResolutionKind,
 };
 #[cfg(feature = "parse")]
 pub use extract_cache::{

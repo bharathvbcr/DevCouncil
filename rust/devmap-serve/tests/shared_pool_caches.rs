@@ -252,6 +252,41 @@ async fn daemon_reader_pool_shares_all_generation_caches_and_lazy_walk_with_prim
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A daemon retires when its store file is replaced, but queries can run before
+/// it notices. A reader opened then is on the new file, and the primary's decoded
+/// caches are the old one's.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_daemon_reader_on_a_replaced_file_keeps_its_own_caches() {
+    let (dir, db, _) = build_indexed_repo("daemon-replaced");
+    let (other_dir, other_db, _) = build_indexed_repo("daemon-replacement");
+    let primary = Arc::new(Store::open(&db).unwrap());
+    let pool = DaemonReaderPool::from_store(Arc::clone(&primary));
+    let old_edges = primary.generation_edges().unwrap().expect("edges");
+    primary.set_watcher_live(true);
+
+    std::fs::rename(&other_db, &db).unwrap();
+    let lease = pool
+        .checkout(Duration::from_secs(2), &devmap_query::Cancel::new())
+        .await
+        .expect("lease");
+    assert!(
+        !Arc::ptr_eq(
+            &old_edges,
+            &lease.generation_edges().unwrap().expect("reader edges")
+        ),
+        "a reader on the new file answered from the old file's edges"
+    );
+    assert!(
+        !lease.watcher_live(),
+        "the primary's watcher vouches for the primary's file only"
+    );
+
+    drop(lease);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other_dir);
+}
+
 #[test]
 fn store_lru_shares_caches_across_siblings_and_allocates_fresh_container_on_file_replace() {
     let (dir, db, gen_id) = build_indexed_repo("store-lru");
@@ -283,6 +318,7 @@ fn store_lru_shares_caches_across_siblings_and_allocates_fresh_container_on_file
     let PoolCheckout::NeedOpen {
         key: k2,
         epoch: e2,
+        identity: checked,
         shared_caches: shared2,
         dropped,
     } = cache
@@ -293,6 +329,7 @@ fn store_lru_shares_caches_across_siblings_and_allocates_fresh_container_on_file
         panic!("expected NeedOpen for handle 2");
     };
     assert!(dropped.is_empty());
+    assert_eq!(checked, identity1);
     assert!(Arc::ptr_eq(&shared1, &shared2));
     let mut s2 = Store::open_read_only_with(&db, POOLED_READER_MEMORY).unwrap();
     s2.enable_lazy_source_verification();
@@ -326,9 +363,17 @@ fn store_lru_shares_caches_across_siblings_and_allocates_fresh_container_on_file
     drop((lease1, lease2));
 
     // Replace the store file on disk (different inode / StoreFileIdentity).
-    let copy_path = db.with_extension("replacement.sqlite");
-    std::fs::copy(&db, &copy_path).unwrap();
-    std::fs::rename(&copy_path, &db).unwrap();
+    // Windows refuses that while a pooled handle holds the file open, and there
+    // the modification time is part of the identity.
+    if cfg!(unix) {
+        let copy_path = db.with_extension("replacement.sqlite");
+        std::fs::copy(&db, &copy_path).unwrap();
+        std::fs::rename(&copy_path, &db).unwrap();
+    } else {
+        let file = std::fs::File::options().write(true).open(&db).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        file.set_modified(later).unwrap();
+    }
 
     let evicted_checkout = cache
         .lock()

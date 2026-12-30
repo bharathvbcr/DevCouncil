@@ -685,7 +685,6 @@ impl Store {
         before_apply: &dyn Fn(),
     ) -> Result<PendingReconcile> {
         self.bind_repo_root(root)?;
-        let indexed: BTreeSet<String> = self.latest_file_hashes()?.into_keys().collect();
         let rows: Vec<(String, f64, u32, i64)> = {
             let conn = lock_conn(&self.conn)?;
             let mut stmt = conn.prepare(
@@ -698,6 +697,11 @@ impl Store {
                 .collect::<Result<Vec<_>>>()?;
             rows
         };
+        if rows.is_empty() {
+            before_apply();
+            return Ok(PendingReconcile::default());
+        }
+        let indexed: BTreeSet<String> = self.latest_file_hashes()?.into_keys().collect();
 
         let mut outcome = PendingReconcile::default();
         // One memo for the whole sweep: 51,136 rows were measured on the live
@@ -970,5 +974,39 @@ impl Store {
             tx.execute("DELETE FROM pending_paths WHERE path = ?1", params![path])?;
         }
         tx.commit()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn reconcile_pending_paths_skips_latest_file_hashes_when_empty() {
+        let store = Store::open_in_memory().expect("open in-memory store");
+        // Drop `generations` so any call to `latest_file_hashes()` fails immediately.
+        {
+            let conn = lock_conn(&store.conn).expect("lock conn");
+            conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE generations;")
+                .expect("drop generations");
+        }
+        assert!(
+            store.latest_file_hashes().is_err(),
+            "sanity check: latest_file_hashes must fail when generations table is absent"
+        );
+
+        let before_apply_called = AtomicBool::new(false);
+        let root = std::env::temp_dir();
+        let outcome = store
+            .reconcile_pending_paths_with(&root, &|| {
+                before_apply_called.store(true, Ordering::SeqCst);
+            })
+            .expect("empty pending_paths must short-circuit before latest_file_hashes");
+        assert_eq!(outcome, PendingReconcile::default());
+        assert!(
+            before_apply_called.load(Ordering::SeqCst),
+            "before_apply hook must still run on empty pending_paths"
+        );
     }
 }

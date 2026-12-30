@@ -338,9 +338,7 @@ impl Resolver {
                 let identity =
                     devmap_extract::model::cfg_canonical(sym.qualified_name.as_str(), &file_names)
                         .to_string();
-                let is_tu_static = self
-                    .unexported_symbols
-                    .contains(&(ext.file_path.clone(), identity.clone()));
+                let is_tu_static = self.unexported_symbols_contains(&ext.file_path, &identity);
 
                 let scope_opt = ext.cpp_namespace_at(sym.span.start_byte);
                 let (ns_segs, is_anon) = match scope_opt {
@@ -1075,9 +1073,7 @@ impl Resolver {
                         ),
                     };
                 }
-                if self.family_declares(LangFamily::CStyle, callee)
-                    && !crate::builtins::is_builtin(LangFamily::CStyle, callee)
-                {
+                if self.family_declares(LangFamily::CStyle, callee) {
                     return CppBareVerdict::External {
                         module: ext_ns.clone(),
                         reason: format!(
@@ -1085,8 +1081,8 @@ impl Resolver {
                         ),
                     };
                 }
-                // No in-repo namesake exists (or it's a C/C++ builtin): nothing
-                // to protect from `UniqueGlobal`.
+                // No in-repo namesake exists: nothing to protect from
+                // `UniqueGlobal`.
                 continue;
             }
 

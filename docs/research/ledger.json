@@ -7,7 +7,7 @@
       "repository": "DevCouncil",
       "flag_name": "devmap build --lsp",
       "flag_kind": "cli_flag",
-      "status": "iterate",
+      "status": "drop",
       "hypothesis_summary": "Running an opt-in language-server pass on sites left unresolved by tree-sitter syntax resolution increases call-graph edge recall without unacceptable latency or memory overhead.",
       "owning_loop": "devmap-resolve",
       "study_path": "docs/research/devmap-build-lsp.md",
@@ -15,7 +15,7 @@
       "aliases": [
         "DEVMAP_EXP_LSP"
       ],
-      "migration_notes": "Offline accuracy benchmark committed in benchmarks/results/lsp-accuracy/. Remains strictly opt-in (iterate) because rust-analyzer reduced judged precision on macro/cfg-gated probe sites (99.36% -> 94.01%) despite resolving 1/1 baseline-missed expected Rust edge."
+      "migration_notes": "Dropped after post-6dccc2c43 offline accuracy re-evaluation in benchmarks/results/lsp-accuracy/20261229-study/. Filtering macro-expanded and cfg-shadowed Rust sites in rust/devmap-resolve/src/lsp.rs eliminated 17/18 LanguageServer false positives (rust precision 94.22% -> 99.08%), but precision remained below the 99.36% baseline gate (66.67% LSP-added judged precision) at 23.9x active-LSP wall-time cost. Legacy --lsp flags remain strictly off by default and deprecated."
     },
     {
       "study_id": "lappi-verify-advisory",
@@ -37,7 +37,7 @@
       "repository": "DevCouncil",
       "flag_name": "DEVMAP_EXP_CONTEXT_PACK",
       "flag_kind": "env",
-      "status": "iterate",
+      "status": "drop",
       "hypothesis_summary": "Two-channel seeding (FTS5 symbols plus BM25 over file bodies, fused by reciprocal rank) followed by a token-budgeted call-graph ego pack retrieves the files a natural-language question is about more often than devmap ask.",
       "owning_loop": "devmap-query",
       "study_path": "docs/research/context-pack.md"
@@ -67,7 +67,7 @@
       "repository": "DevCouncil",
       "flag_name": "DEVMAP_EXP_HYBRID_ENRICH",
       "flag_kind": "env",
-      "status": "iterate",
+      "status": "drop",
       "hypothesis_summary": "Gating selective offline SCIP index ingestion and receiver-prioritized bounded LSP enrichment behind DEVMAP_EXP_HYBRID_ENRICH=1 during devmap build raises 4-language devmap impact recall above 75% (precision >= 20%) and DevCouncil SCIP caller oracle F1 above graphify CLI (0.687) with <= 3 unverified cells while keeping query median wall < 0.500s.",
       "owning_loop": "devmap-resolve",
       "study_path": "docs/research/hybrid-enrich.md"
@@ -77,7 +77,7 @@
       "repository": "DevCouncil",
       "flag_name": "DEVMAP_EXP_SUSPECTS_FUSION",
       "flag_kind": "env",
-      "status": "active",
+      "status": "adopt",
       "hypothesis_summary": "Replacing hard SymptomAmbiguous zero-candidate refusals with bounded multi-target cone union (capped at 32) and fusing static cone rank with symptom-file git blame recency via deterministic integer RRF beats the git blame recency baseline on Hit@5 and MRR across the 8-repository external corpus.",
       "owning_loop": "dc-regress",
       "study_path": "docs/research/suspects-fusion.md"
@@ -100,7 +100,7 @@
       "repository": "DevCouncil",
       "flag_name": "DEVMAP_EXP_TEST_SELECTION",
       "flag_kind": "env",
-      "status": "active",
+      "status": "adopt",
       "hypothesis_summary": "The test files devmap blast selects for a change include a failing one for at least 95% of injected faults while selecting at most half of the suite, on nine external repositories in five languages, and no import-closure, name-reachability or filename baseline does at least as well on both.",
       "owning_loop": "dc-regress",
       "study_path": "docs/research/test-selection.md"

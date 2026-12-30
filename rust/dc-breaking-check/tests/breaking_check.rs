@@ -423,9 +423,13 @@ fn a_cancelled_check_is_degraded_and_never_cached() {
         &cancel,
     );
     assert!(walk.is_err());
-    let changed = std::collections::BTreeSet::from(["src/core.rs".to_string()]);
+    let paths = std::collections::BTreeSet::from(["src/core.rs".to_string()]);
+    let changed = dc_breaking_check::routes::ChangedFiles {
+        paths: &paths,
+        before: &|_| Ok(None),
+    };
     assert!(
-        dc_breaking_check::routes::evaluate_route_contracts(&repo, &store, &changed, &cancel)
+        dc_breaking_check::routes::evaluate_route_contracts(&repo, &store, changed, &cancel)
             .is_err()
     );
     let _ = fs::remove_dir_all(&repo);

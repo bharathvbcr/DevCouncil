@@ -22,10 +22,94 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::ops::RangeBounds;
 use std::sync::Arc;
 
+use devmap_extract::intern::{CorpusInterner, PathId, SymbolStrId};
 use devmap_extract::model::SymbolKind;
 use serde::{Deserialize, Serialize};
 
 use crate::model::LangFamily;
+
+/// Slot discriminator for `declared_types` keys (`@type`, `@mod`, `@elem`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub(super) enum DeclaredSlot {
+    Type = 0,
+    Mod = 1,
+    Elem = 2,
+}
+
+impl DeclaredSlot {
+    pub(super) const MIN: Self = Self::Type;
+    pub(super) const MAX: Self = Self::Elem;
+}
+
+/// Discriminated key for `poisoned_receiver_keys`, ordered by `path` first so
+/// all entries belonging to one file are contiguous in `BTreeSet<ReceiverKey>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub(super) struct ReceiverKey {
+    pub(super) path: PathId,
+    pub(super) kind: ReceiverKeyKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub(super) enum ReceiverKeyKind {
+    File(SymbolStrId),
+    Scoped(SymbolStrId, SymbolStrId),
+    Declared(Option<SymbolStrId>, SymbolStrId, DeclaredSlot),
+    FieldInit(Option<SymbolStrId>, SymbolStrId),
+}
+
+impl ReceiverKey {
+    pub(super) const fn file(path: PathId, var: SymbolStrId) -> Self {
+        Self {
+            path,
+            kind: ReceiverKeyKind::File(var),
+        }
+    }
+
+    pub(super) const fn scoped(path: PathId, scope: SymbolStrId, var: SymbolStrId) -> Self {
+        Self {
+            path,
+            kind: ReceiverKeyKind::Scoped(scope, var),
+        }
+    }
+
+    pub(super) const fn declared(
+        path: PathId,
+        scope: Option<SymbolStrId>,
+        var: SymbolStrId,
+        slot: DeclaredSlot,
+    ) -> Self {
+        Self {
+            path,
+            kind: ReceiverKeyKind::Declared(scope, var, slot),
+        }
+    }
+
+    pub(super) const fn field_init(
+        path: PathId,
+        owner: Option<SymbolStrId>,
+        field: SymbolStrId,
+    ) -> Self {
+        Self {
+            path,
+            kind: ReceiverKeyKind::FieldInit(owner, field),
+        }
+    }
+
+    pub(super) const fn min_for_path(path: PathId) -> Self {
+        Self {
+            path,
+            kind: ReceiverKeyKind::File(SymbolStrId::MIN),
+        }
+    }
+
+    pub(super) const fn max_for_path(path: PathId) -> Self {
+        Self {
+            path,
+            kind: ReceiverKeyKind::FieldInit(Some(SymbolStrId::MAX), SymbolStrId::MAX),
+        }
+    }
+}
 
 /// Fingerprint reserved for a queried bucket that is absent from the index.
 pub(super) const ABSENT_FINGERPRINT: u64 = 0;
@@ -360,7 +444,44 @@ pub(super) enum TableId {
     StructuralTypes = 157,
     StructuralAliasesByName = 158,
     TsExportGraph = 159,
+    RustItemMacroNames = 160,
 }
+
+/// A key that hashes as the text it spells, so one name is in one bucket in
+/// every index that holds it, and in the same bucket in one that does not.
+///
+/// [`PathId`] and [`SymbolStrId`] are left out on purpose. Two indexes number
+/// a name differently, and a name no file writes has no number, so a bucket
+/// made from an id says nothing about the read. A table keyed by ids is read
+/// through `interned_tables.rs`, which records the text first; reading one
+/// with `get` or `contains_key` does not compile.
+pub(super) trait SpelledKey: Hash {}
+
+impl<T: SpelledKey + ?Sized> SpelledKey for &T {}
+impl<T: SpelledKey> SpelledKey for Option<T> {}
+impl<T: SpelledKey> SpelledKey for Vec<T> {}
+
+macro_rules! spelled_keys {
+    ($($ty:ty),+ $(,)?) => {$(impl SpelledKey for $ty {})+};
+}
+spelled_keys!(
+    str,
+    String,
+    bool,
+    u8,
+    u32,
+    usize,
+    LangFamily,
+    SymbolKind,
+    DeclaredSlot
+);
+
+macro_rules! spelled_key_tuples {
+    ($(($($field:ident),+)),+ $(,)?) => {$(
+        impl<$($field: SpelledKey),+> SpelledKey for ($($field,)+) {}
+    )+};
+}
+spelled_key_tuples!((A, B), (A, B, C), (A, B, C, D), (A, B, C, D, E));
 
 /// Bitmask bounding per-key dependency bucket IDs to a 28-bit space
 /// (`268,435,456` buckets). Collisions are sound because a bucket's
@@ -376,7 +497,7 @@ const KEY_BUCKET_MASK: u64 = (1u64 << 28) - 1;
 const WHOLE_BUCKET_BASE: u64 = 1u64 << 28;
 
 #[inline]
-pub(super) fn bucket_id<K: Hash + ?Sized>(table: TableId, key: &K) -> u64 {
+pub(super) fn bucket_id<K: SpelledKey + ?Sized>(table: TableId, key: &K) -> u64 {
     let mut h = DetHasher::new();
     0x01u8.hash(&mut h);
     (table as u16).hash(&mut h);
@@ -423,7 +544,7 @@ pub(super) fn put_fingerprint(out: &mut BucketMap, bucket: u64, fp: u64) {
 /// 64-bit identity of one entry, for what it contributes to a bucket and for
 /// what a delta update notes about it before an edit.
 #[inline]
-fn entry_key_hash<K: Hash + ?Sized>(table: TableId, key: &K) -> u64 {
+fn entry_key_hash<K: SpelledKey + ?Sized>(table: TableId, key: &K) -> u64 {
     let mut h = DetHasher::new();
     0x02u8.hash(&mut h);
     (table as u16).hash(&mut h);
@@ -443,7 +564,7 @@ const fn entry_term(key_hash: u64, value_fp: u64) -> u64 {
 }
 
 /// Add one present entry to its own bucket and to its table's.
-pub(super) fn write_entry<K: Hash + ?Sized>(
+pub(super) fn write_entry<K: SpelledKey + ?Sized>(
     out: &mut BucketMap,
     table: TableId,
     key: &K,
@@ -460,7 +581,12 @@ pub(super) struct NotedEntries(BucketMap);
 
 impl NotedEntries {
     /// Record what `key` holds, unless something is on record already.
-    fn note<K: Hash + ?Sized>(&mut self, table: TableId, key: &K, value_fp: impl FnOnce() -> u64) {
+    fn note<K: SpelledKey + ?Sized>(
+        &mut self,
+        table: TableId,
+        key: &K,
+        value_fp: impl FnOnce() -> u64,
+    ) {
         self.0
             .entry(entry_key_hash(table, key))
             .or_insert_with(value_fp);
@@ -471,7 +597,7 @@ impl NotedEntries {
     /// them in `mutated` if they changed. Only this entry's own terms move, so
     /// a second key sharing the 28-bit bucket neither makes an unchanged key
     /// look edited nor has its contribution lost.
-    fn refresh<K: Hash + ?Sized>(
+    fn refresh<K: SpelledKey + ?Sized>(
         &self,
         table: TableId,
         key: &K,
@@ -488,6 +614,337 @@ impl NotedEntries {
         for bucket in [bucket_id(table, key), whole_bucket_id(table)] {
             add_bucket_term(fps, bucket, moved);
             mutated.insert(bucket);
+        }
+    }
+
+    fn note_hashed(&mut self, key_hash: u64, value_fp: impl FnOnce() -> u64) {
+        self.0.entry(key_hash).or_insert_with(value_fp);
+    }
+
+    fn refresh_hashed(
+        &self,
+        table: TableId,
+        bucket: u64,
+        key_hash: u64,
+        new: u64,
+        fps: &mut BucketMap,
+        mutated: &mut BucketSet,
+    ) {
+        let old = self.0.get(&key_hash).copied().unwrap_or(ABSENT_FINGERPRINT);
+        if old == new {
+            return;
+        }
+        let moved = entry_term(key_hash, new).wrapping_sub(entry_term(key_hash, old));
+        for b in [bucket, whole_bucket_id(table)] {
+            add_bucket_term(fps, b, moved);
+            mutated.insert(b);
+        }
+    }
+}
+
+/// Deterministic content-based bucket/entry key hashing for interned keys.
+///
+/// Always hashes resolved `&str` slices (never raw numeric `PathId`/`SymbolStrId`
+/// values) so `BucketMap` fingerprints are identical between cold builds and
+/// incremental delta updates regardless of string interning order.
+pub(super) trait InternedKey {
+    fn interned_bucket_id(&self, table: TableId, interner: &CorpusInterner) -> u64;
+    fn interned_entry_key_hash(&self, table: TableId, interner: &CorpusInterner) -> u64;
+}
+
+impl InternedKey for PathId {
+    #[inline]
+    fn interned_bucket_id(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        bucket_id(table, interner.resolve_path(*self))
+    }
+
+    #[inline]
+    fn interned_entry_key_hash(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        entry_key_hash(table, interner.resolve_path(*self))
+    }
+}
+
+impl InternedKey for SymbolStrId {
+    #[inline]
+    fn interned_bucket_id(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        bucket_id(table, interner.resolve_str(*self))
+    }
+
+    #[inline]
+    fn interned_entry_key_hash(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        entry_key_hash(table, interner.resolve_str(*self))
+    }
+}
+
+impl InternedKey for (PathId, SymbolStrId) {
+    #[inline]
+    fn interned_bucket_id(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        let key = (interner.resolve_path(self.0), interner.resolve_str(self.1));
+        bucket_id(table, &key)
+    }
+
+    #[inline]
+    fn interned_entry_key_hash(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        let key = (interner.resolve_path(self.0), interner.resolve_str(self.1));
+        entry_key_hash(table, &key)
+    }
+}
+
+impl InternedKey for (PathId, SymbolStrId, SymbolStrId) {
+    #[inline]
+    fn interned_bucket_id(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        let key = (
+            interner.resolve_path(self.0),
+            interner.resolve_str(self.1),
+            interner.resolve_str(self.2),
+        );
+        bucket_id(table, &key)
+    }
+
+    #[inline]
+    fn interned_entry_key_hash(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        let key = (
+            interner.resolve_path(self.0),
+            interner.resolve_str(self.1),
+            interner.resolve_str(self.2),
+        );
+        entry_key_hash(table, &key)
+    }
+}
+
+impl InternedKey for (LangFamily, SymbolStrId, SymbolStrId) {
+    #[inline]
+    fn interned_bucket_id(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        let key = (
+            self.0,
+            interner.resolve_str(self.1),
+            interner.resolve_str(self.2),
+        );
+        bucket_id(table, &key)
+    }
+
+    #[inline]
+    fn interned_entry_key_hash(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        let key = (
+            self.0,
+            interner.resolve_str(self.1),
+            interner.resolve_str(self.2),
+        );
+        entry_key_hash(table, &key)
+    }
+}
+
+impl InternedKey for (PathId, Option<SymbolStrId>, SymbolStrId, DeclaredSlot) {
+    #[inline]
+    fn interned_bucket_id(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        let key = (
+            interner.resolve_path(self.0),
+            self.1.map(|s| interner.resolve_str(s)),
+            interner.resolve_str(self.2),
+            self.3,
+        );
+        bucket_id(table, &key)
+    }
+
+    #[inline]
+    fn interned_entry_key_hash(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        let key = (
+            interner.resolve_path(self.0),
+            self.1.map(|s| interner.resolve_str(s)),
+            interner.resolve_str(self.2),
+            self.3,
+        );
+        entry_key_hash(table, &key)
+    }
+}
+
+impl InternedKey for ReceiverKey {
+    #[inline]
+    fn interned_bucket_id(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        let p = interner.resolve_path(self.path);
+        match self.kind {
+            ReceiverKeyKind::File(v) => bucket_id(table, &(0u8, p, interner.resolve_str(v))),
+            ReceiverKeyKind::Scoped(s, v) => bucket_id(
+                table,
+                &(1u8, p, interner.resolve_str(s), interner.resolve_str(v)),
+            ),
+            ReceiverKeyKind::Declared(s, v, slot) => bucket_id(
+                table,
+                &(
+                    2u8,
+                    p,
+                    s.map(|id| interner.resolve_str(id)),
+                    interner.resolve_str(v),
+                    slot,
+                ),
+            ),
+            ReceiverKeyKind::FieldInit(owner, field) => bucket_id(
+                table,
+                &(
+                    3u8,
+                    p,
+                    owner.map(|id| interner.resolve_str(id)),
+                    interner.resolve_str(field),
+                ),
+            ),
+        }
+    }
+
+    #[inline]
+    fn interned_entry_key_hash(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        let p = interner.resolve_path(self.path);
+        match self.kind {
+            ReceiverKeyKind::File(v) => entry_key_hash(table, &(0u8, p, interner.resolve_str(v))),
+            ReceiverKeyKind::Scoped(s, v) => entry_key_hash(
+                table,
+                &(1u8, p, interner.resolve_str(s), interner.resolve_str(v)),
+            ),
+            ReceiverKeyKind::Declared(s, v, slot) => entry_key_hash(
+                table,
+                &(
+                    2u8,
+                    p,
+                    s.map(|id| interner.resolve_str(id)),
+                    interner.resolve_str(v),
+                    slot,
+                ),
+            ),
+            ReceiverKeyKind::FieldInit(owner, field) => entry_key_hash(
+                table,
+                &(
+                    3u8,
+                    p,
+                    owner.map(|id| interner.resolve_str(id)),
+                    interner.resolve_str(field),
+                ),
+            ),
+        }
+    }
+}
+
+/// Deterministic content fingerprint for values containing interned IDs.
+pub(super) trait InternedFingerprint {
+    fn fingerprint_interned(&self, interner: &CorpusInterner, h: &mut DetHasher);
+}
+
+pub(super) fn interned_fingerprint_of<T: InternedFingerprint + ?Sized>(
+    value: &T,
+    interner: &CorpusInterner,
+) -> u64 {
+    let mut h = DetHasher::new();
+    value.fingerprint_interned(interner, &mut h);
+    h.finish_non_zero()
+}
+
+impl InternedFingerprint for PathId {
+    #[inline]
+    fn fingerprint_interned(&self, interner: &CorpusInterner, h: &mut DetHasher) {
+        interner.resolve_path(*self).fingerprint(h);
+    }
+}
+
+impl InternedFingerprint for SymbolStrId {
+    #[inline]
+    fn fingerprint_interned(&self, interner: &CorpusInterner, h: &mut DetHasher) {
+        interner.resolve_str(*self).fingerprint(h);
+    }
+}
+
+impl InternedFingerprint for SymbolKind {
+    #[inline]
+    fn fingerprint_interned(&self, _interner: &CorpusInterner, h: &mut DetHasher) {
+        self.fingerprint(h);
+    }
+}
+
+impl InternedFingerprint for LangFamily {
+    #[inline]
+    fn fingerprint_interned(&self, _interner: &CorpusInterner, h: &mut DetHasher) {
+        self.fingerprint(h);
+    }
+}
+
+impl InternedFingerprint for usize {
+    #[inline]
+    fn fingerprint_interned(&self, _interner: &CorpusInterner, h: &mut DetHasher) {
+        self.fingerprint(h);
+    }
+}
+
+impl<T: InternedFingerprint> InternedFingerprint for Option<T> {
+    #[inline]
+    fn fingerprint_interned(&self, interner: &CorpusInterner, h: &mut DetHasher) {
+        match self {
+            None => 0u8.hash(h),
+            Some(v) => {
+                1u8.hash(h);
+                v.fingerprint_interned(interner, h);
+            }
+        }
+    }
+}
+
+impl<A: InternedFingerprint, B: InternedFingerprint> InternedFingerprint for (A, B) {
+    #[inline]
+    fn fingerprint_interned(&self, interner: &CorpusInterner, h: &mut DetHasher) {
+        self.0.fingerprint_interned(interner, h);
+        self.1.fingerprint_interned(interner, h);
+    }
+}
+
+impl<A: InternedFingerprint, B: InternedFingerprint, C: InternedFingerprint> InternedFingerprint
+    for (A, B, C)
+{
+    #[inline]
+    fn fingerprint_interned(&self, interner: &CorpusInterner, h: &mut DetHasher) {
+        self.0.fingerprint_interned(interner, h);
+        self.1.fingerprint_interned(interner, h);
+        self.2.fingerprint_interned(interner, h);
+    }
+}
+
+impl<
+        A: InternedFingerprint,
+        B: InternedFingerprint,
+        C: InternedFingerprint,
+        D: InternedFingerprint,
+    > InternedFingerprint for (A, B, C, D)
+{
+    #[inline]
+    fn fingerprint_interned(&self, interner: &CorpusInterner, h: &mut DetHasher) {
+        self.0.fingerprint_interned(interner, h);
+        self.1.fingerprint_interned(interner, h);
+        self.2.fingerprint_interned(interner, h);
+        self.3.fingerprint_interned(interner, h);
+    }
+}
+
+impl<T: InternedFingerprint> InternedFingerprint for [T] {
+    fn fingerprint_interned(&self, interner: &CorpusInterner, h: &mut DetHasher) {
+        self.len().hash(h);
+        for item in self {
+            item.fingerprint_interned(interner, h);
+        }
+    }
+}
+
+impl<T: InternedFingerprint> InternedFingerprint for Vec<T> {
+    fn fingerprint_interned(&self, interner: &CorpusInterner, h: &mut DetHasher) {
+        self.as_slice().fingerprint_interned(interner, h);
+    }
+}
+
+impl<V: InternedFingerprint> InternedFingerprint for BTreeMap<SymbolStrId, V> {
+    fn fingerprint_interned(&self, interner: &CorpusInterner, h: &mut DetHasher) {
+        self.len().hash(h);
+        let mut entries: Vec<(&str, &V)> = self
+            .iter()
+            .map(|(&k, v)| (interner.resolve_str(k), v))
+            .collect();
+        entries.sort_unstable_by_key(|(k, _)| *k);
+        for (k, v) in entries {
+            k.fingerprint(h);
+            v.fingerprint_interned(interner, h);
         }
     }
 }
@@ -723,25 +1180,16 @@ impl<K: Ord, V> TrackedMap<K, V> {
     pub(super) fn get<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
-        Q: Ord + Hash + ?Sized,
+        Q: Ord + SpelledKey + ?Sized,
     {
         record_bucket(bucket_id(self.table, key));
         self.inner.get(key)
     }
 
-    pub(super) fn get_key_value<Q>(&self, key: &Q) -> Option<(&K, &V)>
-    where
-        K: Borrow<Q>,
-        Q: Ord + Hash + ?Sized,
-    {
-        record_bucket(bucket_id(self.table, key));
-        self.inner.get_key_value(key)
-    }
-
     pub(super) fn contains_key<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
-        Q: Ord + Hash + ?Sized,
+        Q: Ord + SpelledKey + ?Sized,
     {
         record_bucket(bucket_id(self.table, key));
         self.inner.contains_key(key)
@@ -758,7 +1206,7 @@ impl<K: Ord, V> TrackedMap<K, V> {
     }
 }
 
-impl<K: Ord + Hash, V: Fingerprint> TrackedMap<K, V> {
+impl<K: Ord + SpelledKey, V: Fingerprint> TrackedMap<K, V> {
     pub(super) fn write_fingerprints(&self, out: &mut BucketMap) {
         for (k, v) in &self.inner {
             write_entry(out, self.table, k, fingerprint_of(v));
@@ -783,7 +1231,7 @@ impl<K: Ord + Hash, V: Fingerprint> TrackedMap<K, V> {
     pub(super) fn note_fingerprint<Q>(&self, key: &Q, before: &mut NotedEntries)
     where
         K: Borrow<Q>,
-        Q: Ord + Hash + ?Sized,
+        Q: Ord + SpelledKey + ?Sized,
     {
         before.note(self.table, key, || self.value_fingerprint(key));
     }
@@ -799,6 +1247,58 @@ impl<K: Ord + Hash, V: Fingerprint> TrackedMap<K, V> {
         mutated: &mut BucketSet,
     ) {
         before.refresh(self.table, key, self.value_fingerprint(key), fps, mutated);
+    }
+}
+
+impl<K: Ord + InternedKey, V: InternedFingerprint> TrackedMap<K, V> {
+    pub(super) fn write_interned_fingerprints(
+        &self,
+        interner: &CorpusInterner,
+        out: &mut BucketMap,
+    ) {
+        for (k, v) in &self.inner {
+            let key_hash = k.interned_entry_key_hash(self.table, interner);
+            let value_fp = interned_fingerprint_of(v, interner);
+            let term = entry_term(key_hash, value_fp);
+            add_bucket_term(out, k.interned_bucket_id(self.table, interner), term);
+            add_bucket_term(out, whole_bucket_id(self.table), term);
+        }
+    }
+
+    fn interned_value_fingerprint(&self, key: &K, interner: &CorpusInterner) -> u64 {
+        self.inner
+            .get(key)
+            .map_or(ABSENT_FINGERPRINT, |v| interned_fingerprint_of(v, interner))
+    }
+
+    pub(super) fn note_interned_fingerprint(
+        &self,
+        key: &K,
+        interner: &CorpusInterner,
+        before: &mut NotedEntries,
+    ) {
+        let key_hash = key.interned_entry_key_hash(self.table, interner);
+        before.note_hashed(key_hash, || self.interned_value_fingerprint(key, interner));
+    }
+
+    pub(super) fn refresh_interned_key_fingerprint(
+        &self,
+        key: &K,
+        interner: &CorpusInterner,
+        before: &NotedEntries,
+        fps: &mut BucketMap,
+        mutated: &mut BucketSet,
+    ) {
+        let bucket = key.interned_bucket_id(self.table, interner);
+        let key_hash = key.interned_entry_key_hash(self.table, interner);
+        before.refresh_hashed(
+            self.table,
+            bucket,
+            key_hash,
+            self.interned_value_fingerprint(key, interner),
+            fps,
+            mutated,
+        );
     }
 }
 
@@ -858,10 +1358,17 @@ impl<K: Ord> TrackedSet<K> {
     pub(super) fn contains<Q>(&self, value: &Q) -> bool
     where
         K: Borrow<Q>,
-        Q: Ord + Hash + ?Sized,
+        Q: Ord + SpelledKey + ?Sized,
     {
-        record_bucket(bucket_id(self.table, value));
+        self.record_read(value);
         self.inner.contains(value)
+    }
+
+    /// Record the dependency `contains` records, for a caller that already
+    /// knows the answer. `value` only has to hash as the stored key does, so a
+    /// borrowed spelling of an owned tuple needs no clone.
+    pub(super) fn record_read<Q: SpelledKey + ?Sized>(&self, value: &Q) {
+        record_bucket(bucket_id(self.table, value));
     }
 
     pub(super) fn range<T, R>(&self, range: R) -> std::collections::btree_set::Range<'_, K>
@@ -875,7 +1382,7 @@ impl<K: Ord> TrackedSet<K> {
     }
 }
 
-impl<K: Ord + Hash> TrackedSet<K> {
+impl<K: Ord + SpelledKey> TrackedSet<K> {
     pub(super) fn write_fingerprints(&self, out: &mut BucketMap) {
         for k in &self.inner {
             write_entry(out, self.table, k, PRESENT_FINGERPRINT);
@@ -898,7 +1405,7 @@ impl<K: Ord + Hash> TrackedSet<K> {
     pub(super) fn note_fingerprint<Q>(&self, key: &Q, before: &mut NotedEntries)
     where
         K: Borrow<Q>,
-        Q: Ord + Hash + ?Sized,
+        Q: Ord + SpelledKey + ?Sized,
     {
         before.note(self.table, key, || self.value_fingerprint(key));
     }
@@ -912,6 +1419,55 @@ impl<K: Ord + Hash> TrackedSet<K> {
         mutated: &mut BucketSet,
     ) {
         before.refresh(self.table, key, self.value_fingerprint(key), fps, mutated);
+    }
+}
+
+impl<K: Ord + InternedKey> TrackedSet<K> {
+    pub(super) fn write_interned_fingerprints(
+        &self,
+        interner: &CorpusInterner,
+        out: &mut BucketMap,
+    ) {
+        for k in &self.inner {
+            let key_hash = k.interned_entry_key_hash(self.table, interner);
+            let term = entry_term(key_hash, PRESENT_FINGERPRINT);
+            add_bucket_term(out, k.interned_bucket_id(self.table, interner), term);
+            add_bucket_term(out, whole_bucket_id(self.table), term);
+        }
+    }
+
+    pub(super) fn note_interned_fingerprint(
+        &self,
+        key: &K,
+        interner: &CorpusInterner,
+        before: &mut NotedEntries,
+    ) {
+        let key_hash = key.interned_entry_key_hash(self.table, interner);
+        before.note_hashed(key_hash, || {
+            if self.inner.contains(key) {
+                PRESENT_FINGERPRINT
+            } else {
+                ABSENT_FINGERPRINT
+            }
+        });
+    }
+
+    pub(super) fn refresh_interned_key_fingerprint(
+        &self,
+        key: &K,
+        interner: &CorpusInterner,
+        before: &NotedEntries,
+        fps: &mut BucketMap,
+        mutated: &mut BucketSet,
+    ) {
+        let bucket = key.interned_bucket_id(self.table, interner);
+        let key_hash = key.interned_entry_key_hash(self.table, interner);
+        let new = if self.inner.contains(key) {
+            PRESENT_FINGERPRINT
+        } else {
+            ABSENT_FINGERPRINT
+        };
+        before.refresh_hashed(self.table, bucket, key_hash, new, fps, mutated);
     }
 }
 

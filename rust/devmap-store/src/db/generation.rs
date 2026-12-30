@@ -294,6 +294,10 @@ type StampRow = (
 /// The `(language, grammar, extractor)` a payload was stored under.
 type PayloadIdentity = (String, Option<String>, Option<String>);
 
+/// Characters of a stored resolver epoch a reader takes, so that a hostile stamp
+/// costs no more to read or to keep than a real one.
+const RESOLVER_EPOCH_PREFIX_CHARS: u32 = 24;
+
 /// An epoch as an unsigned integer, only when it is plain digits (no sign, no
 /// padding) and short enough to be one; anything else is not orderable.
 fn unsigned_epoch(text: &str) -> Option<u64> {
@@ -305,14 +309,24 @@ fn unsigned_epoch(text: &str) -> Option<u64> {
 
 struct ParsedAnalysisStatusFields {
     resolver_stamp: ResolverStamp,
+    resolver_epoch: Option<String>,
     analysis_status: Option<AnalysisStatus>,
     resolution_rate: Option<Option<devmap_analyze::ResolutionRate>>,
+    /// `dead_symbols`, `communities` and `status` follow each other as the
+    /// writer puts them, and no field a summary row stands for is repeated.
+    /// `Store::analysis_excerpt_in` cuts from the first to the last without
+    /// looking at what is between them.
+    laid_out_as_written: bool,
 }
 
 /// Extract `resolver_epoch`, `status`, and `resolution_rate` from
 /// `generations.analysis_json` in a single streaming JSON pass, skipping large
 /// fields such as `dead_symbols` and `communities` without allocating them.
 fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
+    /// What a summary row stands for, besides the epoch counted on its own.
+    const SUMMARISED_FIELDS: [&str; 4] =
+        ["dead_symbols", "communities", "status", "resolution_rate"];
+
     struct TopLevelVisitor;
 
     impl<'de> serde::de::Visitor<'de> for TopLevelVisitor {
@@ -363,8 +377,20 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
             let mut epoch_non_string = false;
             let mut analysis_status: Option<AnalysisStatus> = None;
             let mut resolution_rate: Option<Option<devmap_analyze::ResolutionRate>> = Some(None);
+            let mut laid_out_as_written = true;
+            let mut previous: Option<std::borrow::Cow<'de, str>> = None;
+            let mut seen = [false; SUMMARISED_FIELDS.len()];
 
             while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                let after = previous.as_deref();
+                laid_out_as_written &= match key.as_ref() {
+                    "communities" => after == Some("dead_symbols"),
+                    "status" => after == Some("communities"),
+                    _ => !matches!(after, Some("dead_symbols" | "communities")),
+                };
+                if let Some(field) = SUMMARISED_FIELDS.iter().position(|field| *field == key) {
+                    laid_out_as_written &= !std::mem::replace(&mut seen[field], true);
+                }
                 match key.as_ref() {
                     "resolver_epoch" => {
                         epoch_count += 1;
@@ -393,33 +419,25 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
                         let _ = map.next_value::<serde::de::IgnoredAny>()?;
                     }
                 }
+                previous = Some(key);
             }
 
-            let resolver_stamp = match (epoch_count, epoch_non_string, epoch_string) {
-                (0, _, _) => ResolverStamp::Unrecorded,
-                (1, false, Some(stored)) => {
-                    let current = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
-                    if stored == current {
-                        ResolverStamp::Current
-                    } else {
-                        match (unsigned_epoch(&stored), unsigned_epoch(current)) {
-                            (Some(stored), Some(current)) if stored < current => {
-                                ResolverStamp::Older
-                            }
-                            (Some(stored), Some(current)) if stored > current => {
-                                ResolverStamp::Newer
-                            }
-                            _ => ResolverStamp::Different,
-                        }
+            let (resolver_stamp, resolver_epoch) =
+                match (epoch_count, epoch_non_string, epoch_string) {
+                    (0, _, _) => (ResolverStamp::Unrecorded, None),
+                    (1, false, Some(stored)) => {
+                        let stamp = Store::classify_resolver_epoch(&stored);
+                        (stamp, Some(stored))
                     }
-                }
-                _ => ResolverStamp::Malformed,
-            };
+                    _ => (ResolverStamp::Malformed, None),
+                };
 
             Ok(ParsedAnalysisStatusFields {
                 resolver_stamp,
+                resolver_epoch,
                 analysis_status,
                 resolution_rate,
+                laid_out_as_written,
             })
         }
     }
@@ -427,8 +445,10 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
     fn non_object_fields() -> ParsedAnalysisStatusFields {
         ParsedAnalysisStatusFields {
             resolver_stamp: ResolverStamp::Unrecorded,
+            resolver_epoch: None,
             analysis_status: None,
             resolution_rate: None,
+            laid_out_as_written: false,
         }
     }
 
@@ -446,8 +466,10 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
         Ok(Wrapper(fields)) => fields,
         Err(_) => ParsedAnalysisStatusFields {
             resolver_stamp: ResolverStamp::Unreadable,
+            resolver_epoch: None,
             analysis_status: None,
             resolution_rate: None,
+            laid_out_as_written: false,
         },
     }
 }
@@ -1261,6 +1283,74 @@ impl Store {
         }
     }
 
+    /// Repopulate `generation_analysis_meta` for `generation_id` from
+    /// `generations.analysis_json`, or delete the row when `analysis_json` is
+    /// missing or malformed so readers fall back and report the error. An epoch
+    /// longer than a reader takes from the document is not copied either, and a
+    /// document in another order than the writer's has no row: with one, a
+    /// reader would cut it by position ([`Self::analysis_excerpt_in`]).
+    pub(super) fn refresh_generation_analysis_meta_locked(
+        conn: &rusqlite::Connection,
+        generation_id: u32,
+    ) -> Result<()> {
+        if !Self::relation_is_table(conn, "generation_analysis_meta")? {
+            return Ok(());
+        }
+        // A value that is not UTF-8 text is a malformed document and not an error:
+        // the stamp this row goes with is about the index.
+        let parsed = conn
+            .query_row(
+                "SELECT analysis_json FROM generations WHERE id = ?1",
+                params![generation_id],
+                |row| {
+                    Ok(match row.get_ref(0)? {
+                        rusqlite::types::ValueRef::Text(raw) => std::str::from_utf8(raw)
+                            .ok()
+                            .map(parse_analysis_status_fields),
+                        _ => None,
+                    })
+                },
+            )
+            .optional()?
+            .flatten()
+            .filter(|parsed| parsed.laid_out_as_written);
+        if let Some(parsed) = parsed {
+            if let (Some(status), Some(resolver_epoch), Some(resolution_rate)) = (
+                parsed.analysis_status,
+                parsed
+                    .resolver_epoch
+                    .filter(|epoch| epoch.chars().count() <= RESOLVER_EPOCH_PREFIX_CHARS as usize),
+                parsed.resolution_rate,
+            ) {
+                if let Ok(status_json) = serde_json::to_string(&status) {
+                    let resolution_rate_json = match resolution_rate {
+                        Some(rate) => serde_json::to_string(&rate).ok().map(Some),
+                        None => Some(None),
+                    };
+                    if let Some(resolution_rate_json) = resolution_rate_json {
+                        conn.execute(
+                            "INSERT OR REPLACE INTO generation_analysis_meta
+                                (generation_id, status_json, resolver_epoch, resolution_rate_json)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![
+                                generation_id,
+                                status_json,
+                                resolver_epoch,
+                                resolution_rate_json,
+                            ],
+                        )?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        conn.execute(
+            "DELETE FROM generation_analysis_meta WHERE generation_id = ?1",
+            params![generation_id],
+        )?;
+        Ok(())
+    }
+
     /// The latest generation's resolver epoch from `generation_analysis_meta`,
     /// when that row can be trusted.
     fn trusted_meta_epoch(&self, conn: &rusqlite::Connection) -> Result<Option<String>> {
@@ -1293,9 +1383,9 @@ impl Store {
             None => conn
                 .query_row(
                     "SELECT CASE WHEN json_valid(analysis_json) THEN
-                            substr(json_extract(analysis_json, '$.resolver_epoch'), 1, 24) END
+                            substr(json_extract(analysis_json, '$.resolver_epoch'), 1, ?1) END
                        FROM generations WHERE id = (SELECT max(id) FROM generations)",
-                    [],
+                    [RESOLVER_EPOCH_PREFIX_CHARS],
                     |row| row.get(0),
                 )
                 .optional()?
@@ -1333,11 +1423,11 @@ impl Store {
                         CASE WHEN json_valid(analysis_json) THEN
                              json_type(analysis_json, '$.resolver_epoch') END,
                         CASE WHEN json_valid(analysis_json) THEN
-                             substr(json_extract(analysis_json, '$.resolver_epoch'), 1, 24) END,
+                             substr(json_extract(analysis_json, '$.resolver_epoch'), 1, ?1) END,
                         CASE WHEN json_valid(analysis_json) THEN
                              length(json_extract(analysis_json, '$.resolver_epoch')) END
                    FROM generations WHERE id = (SELECT max(id) FROM generations)",
-                [],
+                [RESOLVER_EPOCH_PREFIX_CHARS],
                 |row| {
                     Ok((
                         row.get(0)?,
@@ -2071,8 +2161,7 @@ impl Store {
         let memo = if can_refresh_watermark {
             None
         } else {
-            self.caches
-                .fts_reachable
+            self.fts_reachable
                 .lock()
                 .ok()
                 .and_then(|held| Keyed::holds(&held, generation, stamp).copied())
@@ -2098,7 +2187,7 @@ impl Store {
                     Err(error) => return unreadable(error),
                 };
                 if !can_refresh_watermark {
-                    if let Ok(mut held) = self.caches.fts_reachable.lock() {
+                    if let Ok(mut held) = self.fts_reachable.lock() {
                         *held = Some(Keyed::new(generation, stamp, reachable));
                     }
                 }
@@ -2363,8 +2452,12 @@ impl Store {
             #[cfg(test)]
             super::integrity::fire_stamp_interleave(super::integrity::StampStep::Checked);
             if whole {
-                let _ =
-                    self.vouch_for_fts(&conn, generation, stamp.data_version, StoredSummary::Drop);
+                let _ = self.vouch_for_fts(
+                    &conn,
+                    generation,
+                    stamp.data_version,
+                    StoredSummary::Refresh,
+                );
             } else {
                 let _ = Self::record_fts_watermark(
                     &conn,
@@ -2372,7 +2465,7 @@ impl Store {
                     generation,
                     false,
                     stamp.data_version,
-                    StoredSummary::Drop,
+                    StoredSummary::Refresh,
                 );
             }
         }
@@ -2415,7 +2508,7 @@ impl Store {
         let Some(generation) = Self::latest_generation_id_locked(&snapshot)? else {
             return Ok(None);
         };
-        if let Ok(held) = self.caches.generation_analysis_status.lock() {
+        if let Ok(held) = self.generation_analysis_status.lock() {
             if let Some(status) = Keyed::holds(&held, generation, stamp.data_version) {
                 return Ok(Some(status.clone()));
             }
@@ -2455,7 +2548,7 @@ impl Store {
                 "stored generation analysis status is invalid: {error}"
             ))
         })?;
-        if let Ok(mut held) = self.caches.generation_analysis_status.lock() {
+        if let Ok(mut held) = self.generation_analysis_status.lock() {
             *held = Some(Keyed::new(generation, stamp.data_version, status.clone()));
         }
         Ok(Some(status))
@@ -3066,8 +3159,9 @@ generation {latest}; run `devmap status` to re-verify",
 
     /// Attach this store to an existing [`SharedGenerationCaches`] container.
     ///
-    /// Connection-local `ConnectionStamp` caches (`generation_checks` and
-    /// `store_health_cache`) remain private to this handle.
+    /// Both handles must have the same file open: a container is keyed by
+    /// generation id, which says nothing about which file it was read from.
+    /// Memos keyed by a `ConnectionStamp` remain private to this handle.
     pub fn attach_shared_caches(&mut self, shared: std::sync::Arc<SharedGenerationCaches>) {
         self.caches = shared;
     }
@@ -3080,14 +3174,6 @@ generation {latest}; run `devmap status` to re-verify",
     /// and observe consistent freshness verdicts and `WatcherLive` state.
     pub fn share_caches_from(&mut self, other: &Store) {
         self.caches = std::sync::Arc::clone(&other.caches);
-    }
-
-    /// Share the in-memory source-freshness verdict cache, live-watcher flag,
-    /// and per-generation caches with `other`.
-    ///
-    /// Delegates to [`Self::share_caches_from`].
-    pub fn share_freshness_state_from(&mut self, other: &Store) {
-        self.share_caches_from(other);
     }
 
     /// Why the latest generation's stored edges are not the ones this binary
@@ -3558,7 +3644,7 @@ generation {latest}; run `devmap status` to re-verify",
                     generation,
                     true,
                     stamp.data_version,
-                    StoredSummary::Drop,
+                    StoredSummary::Refresh,
                 );
             }
         }
@@ -3659,7 +3745,7 @@ generation {latest}; run `devmap status` to re-verify",
             if let Some((status_json, resolver_epoch, rate_json)) = meta_row {
                 let analysis_status = serde_json::from_str::<AnalysisStatus>(&status_json).ok();
                 if let Some(status) = &analysis_status {
-                    if let Ok(mut held) = self.caches.generation_analysis_status.lock() {
+                    if let Ok(mut held) = self.generation_analysis_status.lock() {
                         *held = Some(Keyed::new(generation, stamp.data_version, status.clone()));
                     }
                 }
@@ -3692,7 +3778,7 @@ generation {latest}; run `devmap status` to re-verify",
         };
         let parsed = parse_analysis_status_fields(&raw);
         if let Some(status) = &parsed.analysis_status {
-            if let Ok(mut held) = self.caches.generation_analysis_status.lock() {
+            if let Ok(mut held) = self.generation_analysis_status.lock() {
                 *held = Some(Keyed::new(generation, stamp.data_version, status.clone()));
             }
         }

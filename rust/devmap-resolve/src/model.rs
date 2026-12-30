@@ -509,7 +509,7 @@ pub enum Resolution {
         target_file: String,
     },
     // Stored blobs name a variant by its position: add new ones at the end.
-    /// One target an offline SCIP index named under `DEVMAP_EXP_HYBRID_ENRICH=1`.
+    /// One target an offline SCIP index named (retained for store compatibility).
     ///
     /// `indexer` / `indexer_version` travel on the edge payload (`details` and
     /// this variant) so syntax edges, LSP edges, and SCIP edges remain
