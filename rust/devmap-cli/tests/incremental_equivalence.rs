@@ -5020,7 +5020,7 @@ fn external_reuse_dir_tampering_triggers_full_validation_and_fallback() {
 /// Old `DMRSLV02` snapshots (from before `FileIndexMeta` was removed from
 /// `Resolver`) stored in `delta_resolution_meta.resolver_snapshot_blob` must
 /// trigger a clean fallback to full indexing without errors or corrupt graphs,
-/// and the subsequent `DMRSLV06` delta build must achieve exact query parity
+/// and the subsequent `DMRSLV07` delta build must achieve exact query parity
 /// with a cold `--full` build.
 #[test]
 fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
@@ -5054,7 +5054,7 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
         .unwrap();
     }
 
-    // Edit math.ts: must fall back cleanly from DMRSLV02 and write a fresh DMRSLV06 snapshot.
+    // Edit math.ts: must fall back cleanly from DMRSLV02 and write a fresh DMRSLV07 snapshot.
     std::fs::write(
         src.join("math.ts"),
         "export function compute(x: number): number { return x + 10; }\n",
@@ -5068,7 +5068,7 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
     );
     assert_full_build_and_query_parity_with_cold(&root, "dmrslv02-fallback");
 
-    // Subsequent edit must take the DMRSLV06 delta fast path (computing prior
+    // Subsequent edit must take the DMRSLV07 delta fast path (computing prior
     // shared-table keys on demand from SQLite) and match a cold build on every query.
     std::fs::write(
         src.join("math.ts"),
@@ -5079,7 +5079,7 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
     assert_eq!(
         delta_build["delta_index_used"].as_bool(),
         Some(true),
-        "DMRSLV06 delta fast path should activate after fallback rebuild: {delta_build}"
+        "DMRSLV07 delta fast path should activate after fallback rebuild: {delta_build}"
     );
     assert_full_build_and_query_parity_with_cold(&root, "dmrslv03-delta-parity");
 

@@ -322,7 +322,10 @@ use devmap_extract::par_try_map_largest_first;
 ///
 /// Under the same number: a split-file method's `Contains` edge no longer names
 /// a parent type its own file does not declare, so stored `Contains` edges are
-/// stale.
+/// stale. The index tables are keyed by interned ids, and a receiver, declared
+/// or poisoned type is read by its file, scope and name instead of by one string
+/// joined from them, so the dependency buckets recorded for those tables name
+/// something else.
 pub const RESOLUTION_REUSE_EPOCH: &str = "53";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
