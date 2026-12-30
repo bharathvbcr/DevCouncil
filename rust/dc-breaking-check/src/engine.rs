@@ -540,8 +540,8 @@ fn check_range_source(
                         code: "route_scan_incomplete".to_string(),
                         path: None,
                         message: format!(
-                            "{} file(s) that this change concerns were not searched for API \
-                             calls: past a limit of the scan, too large or unreadable",
+                            "{} file(s) that this change concerns were not searched to the \
+                             end: past a limit of the scan, too large or unreadable",
                             check.unsearched
                         ),
                     });

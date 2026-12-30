@@ -1220,6 +1220,15 @@ func TestQualifyBlastBenignNonSymbolKindEdits(t *testing.T) {
 	})
 }
 
+// diff-check and breaking-check both report this code, and it means the same.
+func TestRouteScanIncompleteIsDescribedForBreakingCheck(t *testing.T) {
+	const code = "route_scan_incomplete"
+	got := FixedDegradedMessage(code)
+	if got != FixedDiffCheckDegradedMessage(code) || got == FixedDegradedMessage("no_such_code") {
+		t.Fatalf("FixedDegradedMessage(%q) = %q", code, got)
+	}
+}
+
 func TestEvaluatePreviewsErrFailClosedAndRedacts(t *testing.T) {
 	rawErr := errors.New("RAW_PREVIEWS_STAGE_ERR_SENTINEL /private/repo/secret.go")
 

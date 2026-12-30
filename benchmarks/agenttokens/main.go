@@ -45,6 +45,9 @@ func main() {
 		tasks := fs.String("tasks", "", "comma-separated task ids (default: all)")
 		_ = fs.Parse(args)
 		c.only = splitList(*tasks)
+		if err = c.checkArms(); err != nil {
+			break
+		}
 		switch cmd {
 		case "prepare":
 			err = cmdPrepare(c)
