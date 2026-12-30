@@ -5041,11 +5041,18 @@ struct ReaderPoolState {
 /// For in-memory stores (`store_path == None`), or if opening a read-only
 /// handle fails (e.g. file unlinked during shutdown), checkouts fall back
 /// cleanly to sharing `primary`.
+enum ReaderPoolBacking {
+    Standalone {
+        primary: Arc<Store>,
+        store_path: Option<std::path::PathBuf>,
+        state: Arc<std::sync::Mutex<ReaderPoolState>>,
+        notify: Arc<tokio::sync::Notify>,
+    },
+    Stacked(Arc<std::sync::RwLock<devmap_query::stacked::StackedStore>>),
+}
+
 pub struct DaemonReaderPool {
-    primary: Arc<Store>,
-    store_path: Option<std::path::PathBuf>,
-    state: Arc<std::sync::Mutex<ReaderPoolState>>,
-    notify: Arc<tokio::sync::Notify>,
+    backing: ReaderPoolBacking,
 }
 
 impl DaemonReaderPool {
@@ -5059,14 +5066,34 @@ impl DaemonReaderPool {
         cap: usize,
     ) -> Self {
         Self {
-            primary,
-            store_path,
-            state: Arc::new(std::sync::Mutex::new(ReaderPoolState {
-                idle: Vec::new(),
-                checked_out: 0,
-                cap: cap.max(1),
-            })),
-            notify: Arc::new(tokio::sync::Notify::new()),
+            backing: ReaderPoolBacking::Standalone {
+                primary,
+                store_path,
+                state: Arc::new(std::sync::Mutex::new(ReaderPoolState {
+                    idle: Vec::new(),
+                    checked_out: 0,
+                    cap: cap.max(1),
+                })),
+                notify: Arc::new(tokio::sync::Notify::new()),
+            },
+        }
+    }
+
+    /// Construct a reader pool backed by a Format-3 stacked worktree lane.
+    /// Queries acquire a shared read lock and dispatch through
+    /// [`dispatch_with_stacked`], merging the immutable base with `delta.sqlite`.
+    pub fn stacked(stacked: Arc<std::sync::RwLock<devmap_query::stacked::StackedStore>>) -> Self {
+        Self {
+            backing: ReaderPoolBacking::Stacked(stacked),
+        }
+    }
+
+    fn stacked_handle(
+        &self,
+    ) -> Option<Arc<std::sync::RwLock<devmap_query::stacked::StackedStore>>> {
+        match &self.backing {
+            ReaderPoolBacking::Stacked(stacked) => Some(Arc::clone(stacked)),
+            ReaderPoolBacking::Standalone { .. } => None,
         }
     }
 
@@ -5083,8 +5110,17 @@ impl DaemonReaderPool {
     }
 
     fn try_checkout(&self) -> Option<DaemonStoreLease> {
-        let Some(ref path) = self.store_path else {
-            return Some(DaemonStoreLease::shared(Arc::clone(&self.primary)));
+        let ReaderPoolBacking::Standalone {
+            primary,
+            store_path,
+            state,
+            notify,
+        } = &self.backing
+        else {
+            return None;
+        };
+        let Some(ref path) = store_path else {
+            return Some(DaemonStoreLease::shared(Arc::clone(primary)));
         };
 
         enum Action {
@@ -5094,7 +5130,7 @@ impl DaemonReaderPool {
         }
 
         let (action, dropped) = {
-            let mut state = crate::lock_recover(&self.state);
+            let mut state = crate::lock_recover(state);
             let mut dropped = Vec::new();
             let mut hit = None;
             while let Some(store) = state.idle.pop() {
@@ -5121,18 +5157,18 @@ impl DaemonReaderPool {
         match action {
             Action::Hit(store) => Some(DaemonStoreLease::pooled(
                 store,
-                Arc::downgrade(&self.state),
-                Arc::clone(&self.notify),
+                Arc::downgrade(state),
+                Arc::clone(notify),
             )),
             Action::NeedOpen => {
                 let reservation = DaemonOpenReservation {
-                    state: Arc::downgrade(&self.state),
-                    notify: Arc::clone(&self.notify),
+                    state: Arc::downgrade(state),
+                    notify: Arc::clone(notify),
                     active: true,
                 };
                 match Store::open_read_only_with(path, crate::repo_scope::POOLED_READER_MEMORY) {
                     Ok(mut reader) => {
-                        reader.share_freshness_state_from(&self.primary);
+                        reader.share_freshness_state_from(primary);
                         Some(reservation.into_lease(Arc::new(reader)))
                     }
                     Err(error) => {
@@ -5140,7 +5176,7 @@ impl DaemonReaderPool {
                             "daemon reader pool could not open {path:?} read-only, falling back to primary store: {error}"
                         );
                         drop(reservation);
-                        Some(DaemonStoreLease::shared(Arc::clone(&self.primary)))
+                        Some(DaemonStoreLease::shared(Arc::clone(primary)))
                     }
                 }
             }
@@ -5153,9 +5189,12 @@ impl DaemonReaderPool {
         limit: Duration,
         cancel: &devmap_query::Cancel,
     ) -> Result<DaemonStoreLease, String> {
+        let ReaderPoolBacking::Standalone { notify, .. } = &self.backing else {
+            return Err("stacked reader pool does not issue standalone store leases".to_string());
+        };
         let deadline = std::time::Instant::now() + limit;
         loop {
-            let notified = self.notify.notified();
+            let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
@@ -5532,6 +5571,25 @@ async fn dispatch_with_pool_timeout(
     cancel: devmap_query::Cancel,
     unapplied: &UnappliedEdits,
 ) -> Envelope {
+    if let Some(stacked) = pool.stacked_handle() {
+        let worker_cancel = cancel.clone();
+        let dropped = unapplied.snapshot();
+        let dispatched = tokio::time::timeout(
+            limit,
+            tokio::task::spawn_blocking(move || {
+                let guard = stacked.read().unwrap_or_else(|poison| poison.into_inner());
+                dispatch_with_stacked(
+                    guard.base_store(),
+                    Some(&guard),
+                    request,
+                    &worker_cancel,
+                    &dropped,
+                )
+            }),
+        )
+        .await;
+        return finish_dispatched(dispatched, limit, &cancel);
+    }
     let started = std::time::Instant::now();
     let lease = match pool.checkout(limit, &cancel).await {
         Ok(lease) => lease,
@@ -5554,6 +5612,17 @@ async fn dispatch_with_pool_timeout(
         }),
     )
     .await;
+    finish_dispatched(dispatched, limit, &cancel)
+}
+
+fn finish_dispatched(
+    dispatched: Result<
+        Result<anyhow::Result<Value>, tokio::task::JoinError>,
+        tokio::time::error::Elapsed,
+    >,
+    limit: Duration,
+    cancel: &devmap_query::Cancel,
+) -> Envelope {
     match dispatched {
         Err(_) => {
             cancel.cancel();

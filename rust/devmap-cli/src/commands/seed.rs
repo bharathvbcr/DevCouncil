@@ -3,11 +3,11 @@
 //!   main checkout's into `<db>.seed-<pid>`, runs the incremental build on the
 //!   staged store, and atomically publishes `devmap.sqlite` only once the
 //!   worktree's own generation is committed.
-//! - `devmap seed [--from <checkout>] [--stacked [--no-gc-bases]] [--sync-delta] [--gc-bases] [path]`:
-//!   sub-15ms CoW/WAL-healing standalone seeding from any registered checkout of
-//!   the same repository, or zero-copy stacked delta provisioning (`stack_lease.json`
+//! - `devmap seed [--from <checkout>] [--stacked | --standalone] [--no-gc-bases] [--sync-delta] [--gc-bases] [path]`:
+//!   defaults to zero-copy Format-3 stacked delta provisioning (`stack_lease.json`
 //!   and `delta.sqlite` over the lane's own clone of a base published to
-//!   `.git/devmap/bases/<gen>-<head12>-<src8>/`).
+//!   `.git/devmap/bases/<gen>-<head12>-<src8>/`), with `--standalone` opt-out for
+//!   sub-15ms CoW/WAL-healing standalone seeding of a writable `devmap.sqlite`.
 
 use std::path::{Path, PathBuf};
 
@@ -37,9 +37,14 @@ pub(crate) struct Args {
 
     /// Provision a zero-copy stacked worktree (`stack_lease.json` + `delta.sqlite`)
     /// over the lane's own immutable clone of a shared base snapshot instead of
-    /// a writable `devmap.sqlite`.
+    /// a writable `devmap.sqlite`. This is the default; kept for compatibility.
     #[arg(long)]
     pub(crate) stacked: bool,
+
+    /// Opt out of default stacked provisioning and materialize a full standalone
+    /// writable `devmap.sqlite` via CoW/WAL-healing copy from the donor store.
+    #[arg(long, conflicts_with = "stacked")]
+    pub(crate) standalone: bool,
 
     /// Synchronize uncommitted/diverged git paths into an existing stacked `delta.sqlite`.
     #[arg(long)]
@@ -54,15 +59,15 @@ pub(crate) struct Args {
     pub(crate) gc_bases: bool,
 
     /// Maximum total byte budget for `<common_git_dir>/devmap/bases/` during
-    /// `--gc-bases` or automatic `--stacked` GC (default: 4 GiB). Blobs pinned
+    /// `--gc-bases` or automatic stacked GC (default: 4 GiB). Blobs pinned
     /// by live worktree leases or a live donor's newest generation are exempt
     /// from over-budget eviction.
     #[arg(long, value_name = "BYTES")]
     pub(crate) bases_max_bytes: Option<u64>,
 
-    /// With `--stacked`: skip the bounded base-snapshot collection that runs
-    /// after the lane is provisioned.
-    #[arg(long, requires = "stacked")]
+    /// Skip the bounded base-snapshot collection that runs after a stacked lane
+    /// is provisioned.
+    #[arg(long, conflicts_with = "standalone")]
     pub(crate) no_gc_bases: bool,
 
     /// Target worktree root.
@@ -168,7 +173,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     };
 
     let started = std::time::Instant::now();
-    if args.stacked {
+    if !args.standalone {
         let mut gc_policy = GcBasesPolicy::automatic();
         if let Some(max_bytes) = args.bases_max_bytes {
             gc_policy.max_bytes = Some(max_bytes);

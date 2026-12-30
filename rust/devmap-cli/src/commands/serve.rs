@@ -189,17 +189,6 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    ensure_parent(&cli.db())?;
-    // Whose store this is comes before the open, which migrates and heals. The
-    // daemon is the longest-lived writer of the store, so it proves ownership
-    // the way `build` and `repair` do, from a read that writes nothing. Every
-    // other store open of the MCP server is read-only and cannot migrate.
-    Store::refuse_a_live_foreign_owner_before_open(&cli.db(), &root)?;
-    // Before the store is opened and kept until the daemon's loop runs: a stop
-    // signal that arrives while the store is created or migrated is still
-    // pending then, and tokio does not replay one to a later subscriber.
-    let mut signals = ShutdownSignals::install()?;
-    let store = open_store(cli, &mut signals).await?;
     let lsp_config = if *lsp {
         let mut config = devmap_resolve::lsp::LspEnrichmentConfig::default();
         if let Some(secs) = lsp_timeout {
@@ -217,6 +206,38 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     } else {
         None
     };
+
+    // Before creating or opening a standalone `devmap.sqlite`, check whether
+    // this worktree is a Format-3 stacked lane (`stack_lease.json` present and
+    // no standalone `devmap.sqlite`). Opening `StackedStore::open_if_leased`
+    // avoids creating an empty `devmap.sqlite` beside the lease.
+    let lease_path = devmap_extract::paths::stack_lease_path(&root);
+    if cli.db.is_none() && !cli.db().is_file() && lease_path.is_file() {
+        let signals = ShutdownSignals::install()?;
+        if let Some(stacked) = devmap_query::StackedStore::open_if_leased(&root)? {
+            let daemon = Daemon::new_stacked(stacked, root)
+                .with_shutdown_signals(signals)
+                .with_build_id(env!("DEVMAP_BUILD_ID"))
+                .with_store_path(lease_path)
+                .with_ipc_path(ipc_path)
+                .with_ipc_build_enabled(*allow_ipc_build)
+                .with_lsp_config(lsp_config);
+            daemon.run_loop().await?;
+            return Ok(());
+        }
+    }
+
+    ensure_parent(&cli.db())?;
+    // Whose store this is comes before the open, which migrates and heals. The
+    // daemon is the longest-lived writer of the store, so it proves ownership
+    // the way `build` and `repair` do, from a read that writes nothing. Every
+    // other store open of the MCP server is read-only and cannot migrate.
+    Store::refuse_a_live_foreign_owner_before_open(&cli.db(), &root)?;
+    // Before the store is opened and kept until the daemon's loop runs: a stop
+    // signal that arrives while the store is created or migrated is still
+    // pending then, and tokio does not replay one to a later subscriber.
+    let mut signals = ShutdownSignals::install()?;
+    let store = open_store(cli, &mut signals).await?;
     let daemon = Daemon::new(store, root)
         .with_shutdown_signals(signals)
         .with_build_id(env!("DEVMAP_BUILD_ID"))

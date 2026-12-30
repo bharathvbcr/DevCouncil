@@ -902,9 +902,9 @@ fn unindexed_worktree_notice_with_status(
         match opted_in.map(|main| (detach_seeded_build(executable, &root, &main), main)) {
             Some((Ok(()), main)) => (
                 format!(
-                    "{name}: no DevMap index in this working tree yet, so `devmap build --seed-from` \
-                     was started here in the background, copying this repository's main checkout ({}) \
-                     index and then updating it for this tree. Until it lands (`devmap status` reports \
+                    "{name}: no DevMap index in this working tree yet, so `devmap seed --stacked --from` \
+                     was started here in the background, provisioning a stacked index from this repository's \
+                     main checkout ({}) and syncing this tree's changes. Until it lands (`devmap status` reports \
                      it), devmap_* queries here cannot be trusted: they may answer nothing, and an \
                      empty result is not evidence that a symbol is absent. Do not query the main \
                      checkout's index for this tree: it describes a different working state.",
@@ -3665,21 +3665,29 @@ fn acquire_or_mark_dirty(root: &Path, lock_dir: &Path) -> anyhow::Result<bool> {
     try_acquire_lock_dir(lock_dir)
 }
 
-/// `build`'s argument vector; `--repo-map` keeps `repo_map.json` and
-/// `<db>.artifacts.json` current on detached hook builds, and `--seed-from`
-/// is present exactly when a main checkout was named.
+/// Argument vector for detached hook indexing:
+/// - When `seed_from` is `Some(main)` (unindexed linked worktree), provisions a
+///   Format-3 stacked lane via `seed --stacked --from <main>` instead of copying
+///   a full standalone store.
+/// - Otherwise, runs `build --repo-map` to keep `repo_map.json` and
+///   `<db>.artifacts.json` current on standalone checkouts.
 fn build_args(root: &Path, seed_from: Option<&Path>) -> Vec<std::ffi::OsString> {
-    let mut args = vec![
+    if let Some(main) = seed_from {
+        return vec![
+            "--root".into(),
+            root.as_os_str().to_owned(),
+            "seed".into(),
+            "--stacked".into(),
+            "--from".into(),
+            main.as_os_str().to_owned(),
+        ];
+    }
+    vec![
         "--root".into(),
         root.as_os_str().to_owned(),
         "build".into(),
         "--repo-map".into(),
-    ];
-    if let Some(main) = seed_from {
-        args.push("--seed-from".into());
-        args.push(main.as_os_str().to_owned());
-    }
-    args
+    ]
 }
 
 fn detach_session_report(
@@ -6004,7 +6012,7 @@ mod tests {
             outcome.stderr_line
         );
         let expected = format!(
-            "--root\n{}\nbuild\n--repo-map\n--seed-from\n{}\n",
+            "--root\n{}\nseed\n--stacked\n--from\n{}\n",
             lane.lane.display(),
             lane.main.display()
         );
@@ -6352,7 +6360,7 @@ mod tests {
     #[cfg(unix)]
     fn expected_seed_args(root: &Path, main: &Path) -> String {
         format!(
-            "--root\n{}\nbuild\n--repo-map\n--seed-from\n{}\n",
+            "--root\n{}\nseed\n--stacked\n--from\n{}\n",
             root.display(),
             main.display()
         )
@@ -10503,7 +10511,7 @@ mod tests {
             "the linked worktree's earlier window should still be open"
         );
         let expected = format!(
-            "--root\n{}\nbuild\n--repo-map\n--seed-from\n{}\n",
+            "--root\n{}\nseed\n--stacked\n--from\n{}\n",
             lane.lane.display(),
             lane.main.display()
         );
@@ -12689,16 +12697,16 @@ mod lock_tests {
             .pointer("/hookSpecificOutput/additionalContext")
             .and_then(Value::as_str)
             .expect("additionalContext");
-        assert!(text.contains("--seed-from"), "{text:?}");
+        assert!(text.contains("seed --stacked --from"), "{text:?}");
         assert!(text.contains("cannot be trusted"), "{text:?}");
         assert_eq!(
             fx.argv(),
             vec![
                 "--root".to_string(),
                 fx.lane.display().to_string(),
-                "build".to_string(),
-                "--repo-map".to_string(),
-                "--seed-from".to_string(),
+                "seed".to_string(),
+                "--stacked".to_string(),
+                "--from".to_string(),
                 fx.main.display().to_string(),
             ]
         );
@@ -12734,7 +12742,7 @@ mod lock_tests {
             .pointer("/hookSpecificOutput/additionalContext")
             .and_then(Value::as_str)
             .expect("additionalContext");
-        assert!(!text.contains("--seed-from"), "{text:?}");
+        assert!(!text.contains("seed --stacked --from"), "{text:?}");
         std::thread::sleep(Duration::from_millis(300));
         assert!(!fx.record.exists(), "a build was started without an opt-in");
     }
@@ -13521,7 +13529,7 @@ mod attack_hook_trust {
             outcome_cwd
                 .stdout
                 .as_ref()
-                .is_some_and(|v| v.to_string().contains("--seed-from")),
+                .is_some_and(|v| v.to_string().contains("seed --stacked --from")),
             "cwd auto-seed must report seeded build in stdout: {:?}",
             outcome_cwd.stdout
         );
@@ -13539,7 +13547,7 @@ mod attack_hook_trust {
             outcome_ws
                 .stdout
                 .as_ref()
-                .is_some_and(|v| v.to_string().contains("--seed-from")),
+                .is_some_and(|v| v.to_string().contains("seed --stacked --from")),
             "workspace_roots auto-seed must report seeded build in stdout: {:?}",
             outcome_ws.stdout
         );

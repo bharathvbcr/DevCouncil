@@ -240,12 +240,12 @@ fn seed_stacked_collects_an_orphaned_donor_and_a_dead_stage_unless_told_not_to()
 }
 
 #[test]
-fn no_gc_bases_requires_stacked() {
+fn no_gc_bases_conflicts_with_standalone() {
     let base = scratch_dir("flag");
-    let out = run_devmap(&base, &["seed", "--no-gc-bases"]);
+    let out = run_devmap(&base, &["seed", "--standalone", "--no-gc-bases"]);
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("--stacked"),
+        String::from_utf8_lossy(&out.stderr).contains("--standalone"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );

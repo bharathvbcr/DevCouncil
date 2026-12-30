@@ -266,9 +266,63 @@ where
     )
 }
 
+/// State for a Format-3 stacked worktree lane served by [`Daemon`].
+struct StackedLane {
+    store: Arc<std::sync::RwLock<devmap_query::StackedStore>>,
+    /// Armed by the file watcher on source edits (and initialized `true` so
+    /// startup syncs any uncommitted edits already on disk). Cleared right
+    /// before `sync_worktree()` runs so edits arriving mid-sync re-arm it.
+    pending_sync: std::sync::atomic::AtomicBool,
+    /// Set once `sync_worktree()` rebases the lane to standalone `devmap.sqlite`
+    /// or `stack_lease.json` disappears externally, telling `run_loop` to
+    /// release the IPC endpoint and exit cleanly.
+    rebased: std::sync::atomic::AtomicBool,
+    lease_path: std::path::PathBuf,
+}
+
+impl StackedLane {
+    fn new(stacked: devmap_query::StackedStore, root: &Path) -> Self {
+        Self {
+            store: Arc::new(std::sync::RwLock::new(stacked)),
+            pending_sync: std::sync::atomic::AtomicBool::new(true),
+            rebased: std::sync::atomic::AtomicBool::new(false),
+            lease_path: devmap_extract::paths::stack_lease_path(root),
+        }
+    }
+
+    fn mark_pending(&self) {
+        self.pending_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending_sync.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn take_pending(&self) -> bool {
+        self.pending_sync
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn mark_rebased(&self) {
+        self.rebased
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is_rebased(&self) -> bool {
+        self.rebased.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[derive(Clone)]
+enum DaemonBacking {
+    Standalone(Arc<Store>),
+    Stacked(Arc<StackedLane>),
+}
+
 #[derive(Clone)]
 pub struct Daemon {
-    store: Arc<Store>,
+    backing: DaemonBacking,
     root: std::path::PathBuf,
     batch_limit: usize,
     /// Where the drain's ignore verdicts come from; a test substitutes one.
@@ -617,9 +671,23 @@ fn vacuum(store: &Store, root: &Path) -> anyhow::Result<devmap_store::VacuumOutc
 
 impl Daemon {
     pub fn new(store: Store, root: std::path::PathBuf) -> Self {
+        Self::with_backing(DaemonBacking::Standalone(Arc::new(store)), root)
+    }
+
+    /// Create a daemon backed by a Format-3 stacked worktree lane
+    /// (`stack_lease.json` + `delta.sqlite` over an immutable base snapshot).
+    /// IPC queries dispatch through `protocol::dispatch_with_stacked`, watcher
+    /// edits drain via `StackedStore::sync_worktree()`, and if a sync rebases
+    /// the lane to standalone `devmap.sqlite` the daemon retires cleanly.
+    pub fn new_stacked(stacked: devmap_query::StackedStore, root: std::path::PathBuf) -> Self {
+        let lane = Arc::new(StackedLane::new(stacked, &root));
+        Self::with_backing(DaemonBacking::Stacked(lane), root)
+    }
+
+    fn with_backing(backing: DaemonBacking, root: std::path::PathBuf) -> Self {
         let ipc_path = default_ipc_path_for(&root);
         Self {
-            store: Arc::new(store),
+            backing,
             root,
             batch_limit: DEFAULT_DRAIN_BATCH_LIMIT,
             ignore_verdicts: devmap_extract::ignore_verdicts_with,
@@ -663,6 +731,37 @@ impl Daemon {
             #[cfg(test)]
             write_meter: None,
         }
+    }
+
+    fn standalone_store(&self) -> &Arc<Store> {
+        match &self.backing {
+            DaemonBacking::Standalone(store) => store,
+            DaemonBacking::Stacked(_) => {
+                unreachable!("standalone_store called on a stacked-lane Daemon")
+            }
+        }
+    }
+
+    fn standalone_store_opt(&self) -> Option<&Arc<Store>> {
+        match &self.backing {
+            DaemonBacking::Standalone(store) => Some(store),
+            DaemonBacking::Stacked(_) => None,
+        }
+    }
+
+    fn stacked_lane(&self) -> Option<&Arc<StackedLane>> {
+        match &self.backing {
+            DaemonBacking::Stacked(lane) => Some(lane),
+            DaemonBacking::Standalone(_) => None,
+        }
+    }
+
+    fn is_stacked(&self) -> bool {
+        matches!(self.backing, DaemonBacking::Stacked(_))
+    }
+
+    fn is_rebased(&self) -> bool {
+        self.stacked_lane().is_some_and(|lane| lane.is_rebased())
     }
 
     /// Pace the drain loop to `bytes_per_second` of disk writes instead of
@@ -1081,7 +1180,7 @@ impl Daemon {
         let (sources, discovery) = collect_sources_with_report(&self.root)?;
 
         let previous: std::collections::BTreeMap<_, _> = self
-            .store
+            .standalone_store()
             .latest_extractions()?
             .into_iter()
             .map(|extraction| (extraction.file_path, extraction.content_hash))
@@ -1107,7 +1206,10 @@ impl Daemon {
         // states below and settles it in one attempt; without the queue entry
         // `status` would compare a tree listing the file against a generation
         // that does not, and read stale for as long as the daemon ran.
-        let stored_over_limit = self.store.latest_discovery_inventory()?.over_limit;
+        let stored_over_limit = self
+            .standalone_store()
+            .latest_discovery_inventory()?
+            .over_limit;
         for row in devmap_store::over_limit_inventory(&discovery) {
             if !stored_over_limit.contains(&row) {
                 pending.insert(row.path);
@@ -1178,7 +1280,7 @@ impl Daemon {
         // — and that is the point: the *same* call the watcher callback makes,
         // so the two producers can no longer write two spellings of one file.
         let report = self
-            .store
+            .standalone_store()
             .enqueue_pending_paths_under_root(&self.root, &pending)?;
         for (path, reason) in &report.refused {
             warn!("connect-time sweep refused pending path {path:?}: {reason}");
@@ -1762,7 +1864,7 @@ impl Daemon {
         // checkout rewrites — only the shortcut is. Weighed against a daemon
         // that re-extracts the entire repository on every batch, which is what
         // the alternative actually did.
-        let moved = match self.store.latest_generation_head_sha() {
+        let moved = match self.standalone_store().latest_generation_head_sha() {
             // No generation yet: nothing to invalidate.
             Ok(None) => false,
             Ok(Some(stored)) => sha != stored,
@@ -1779,7 +1881,55 @@ impl Daemon {
     /// Attempts are recorded before work starts, and paths are acknowledged only
     /// after extraction, resolution, analysis, and persistence all succeed.
     pub fn drain_pending_batch(&self) -> anyhow::Result<usize> {
+        if let Some(lane) = self.stacked_lane() {
+            return self.drain_stacked_sync(lane);
+        }
         self.drain_pending_batch_with_head(&current_git_head)
+    }
+
+    /// Drain pending file-watcher edits into the stacked lane's `delta.sqlite`
+    /// via `StackedStore::sync_worktree()`. Coordinates cross-process writes
+    /// through `sync_worktree()`'s delta writer lock (`lock_delta_writer_at`)
+    /// so concurrent `PostToolUse` `devmap seed --sync-delta` processes never
+    /// deadlock or corrupt `stack_lease.json`.
+    fn drain_stacked_sync(&self, lane: &StackedLane) -> anyhow::Result<usize> {
+        if lane.is_rebased() || !lane.take_pending() {
+            return Ok(0);
+        }
+        let mut guard = lane
+            .store
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !lane.lease_path.is_file() {
+            lane.mark_rebased();
+            return Ok(0);
+        }
+        if guard.delta_store().is_none()
+            && devmap_extract::paths::stack_delta_path(&self.root).is_file()
+        {
+            match devmap_query::StackedStore::open_if_leased(&self.root)? {
+                Some(refreshed) => *guard = refreshed,
+                None => {
+                    lane.mark_rebased();
+                    return Ok(0);
+                }
+            }
+        }
+        let report = guard.sync_worktree()?;
+        if let Some(ref placed) = report.rebased_to_standalone {
+            info!(
+                "stacked lane {} rebased to standalone store {}; scheduling clean daemon retirement",
+                self.root.display(),
+                placed.display()
+            );
+            lane.mark_rebased();
+        }
+        Ok(
+            report.synced_files
+                + report.deleted_files
+                + report.cleaned_files
+                + report.refused_files,
+        )
     }
 
     /// [`Self::drain_pending_batch`] with the HEAD reading injected.
@@ -1798,7 +1948,9 @@ impl Daemon {
         // inside the watched tree or open a write transaction when there is no
         // claimable work. When work is present we acquire the writer lock and
         // re-claim below so a racing `devmap build` cannot invalidate our base.
-        let unlocked_claims = self.store.claim_pending_batch(self.batch_limit)?;
+        let unlocked_claims = self
+            .standalone_store()
+            .claim_pending_batch(self.batch_limit)?;
         if unlocked_claims.is_empty() {
             return Ok(0);
         }
@@ -1836,7 +1988,9 @@ impl Daemon {
         // Serialize the complete read/compute/publish cycle. Taking this only
         // at persistence lets a competing build replace the base generation
         // after this drain has read it, invalidating its carry-forward.
-        let _writer = self.store.lock_writer(Store::WRITER_LOCK_WAIT)?;
+        let _writer = self
+            .standalone_store()
+            .lock_writer(Store::WRITER_LOCK_WAIT)?;
         let mut verdicts = if verdicts.rules_unchanged() {
             verdicts
         } else {
@@ -1846,13 +2000,15 @@ impl Daemon {
             );
             DrainVerdicts::for_paths(self.ignore_verdicts, &root, &candidates)
         };
-        if let Some(previous) = self.store.bind_repo_root(&self.root)? {
+        if let Some(previous) = self.standalone_store().bind_repo_root(&self.root)? {
             info!(
                 "store rebound from {previous:?}, which no longer exists, to {}",
                 self.root.display()
             );
         }
-        let claims = self.store.claim_pending_batch(self.batch_limit)?;
+        let claims = self
+            .standalone_store()
+            .claim_pending_batch(self.batch_limit)?;
         if claims.is_empty() {
             return Ok(0);
         }
@@ -1889,11 +2045,11 @@ impl Daemon {
         // such failures quarantined the entire batch, which is precisely the
         // count of permanently stuck rows measured on this repository's store.
 
-        let prev_gen_id = self.store.latest_generation_id()?;
+        let prev_gen_id = self.standalone_store().latest_generation_id()?;
         let mut warm_entry = prev_gen_id.and_then(|gid| self.warm_cache.take_matching(&root, gid));
         let previous = match warm_entry.as_ref() {
             Some(entry) => entry.extractions.clone(),
-            None => self.store.latest_extractions()?,
+            None => self.standalone_store().latest_extractions()?,
         };
         let mut affected = std::collections::BTreeSet::new();
         let mut deleted = std::collections::BTreeSet::new();
@@ -2003,7 +2159,7 @@ impl Daemon {
         // Charge the attempt now, to the paths that earned it, before any
         // batch-wide step can fail and take the whole batch down with it.
         if !failed.is_empty() {
-            self.store.bump_pending_attempts(
+            self.standalone_store().bump_pending_attempts(
                 &failed.iter().map(|path| claim_of(path)).collect::<Vec<_>>(),
             )?;
         }
@@ -2037,7 +2193,9 @@ impl Daemon {
         // this build's answer. The store refuses to carry them; the daemon's
         // way out is to re-extract the tree once and write a full generation,
         // rather than replaying a batch that can never succeed.
-        let payload_is_current = self.store.latest_generation_payload_is_current()?;
+        let payload_is_current = self
+            .standalone_store()
+            .latest_generation_payload_is_current()?;
         if !payload_is_current {
             warn!(
                 "stored payloads predate this kernel; re-extracting {:?} in full before resyncing",
@@ -2079,7 +2237,7 @@ impl Daemon {
         // carried number instead of raising it. A count cannot be maintained,
         // only replaced; a set of paths can.
         let policy_stamp_matches = self
-            .store
+            .standalone_store()
             .latest_policy_rule_set()?
             .as_deref()
             .is_none_or(|stamp| stamp == policy_rule_set.as_str());
@@ -2099,7 +2257,7 @@ impl Daemon {
                 // dropped and this batch's answer stands in its place — which is
                 // how a repaired file leaves the inventory on the very drain that
                 // reads it.
-                let stored = self.store.latest_discovery_inventory()?;
+                let stored = self.standalone_store().latest_discovery_inventory()?;
                 let in_excluded_dir =
                     |path: &str| refusal_lies_in_excluded_dir(&self.root, &policy, path);
                 let mut inventory: std::collections::BTreeMap<String, String> = stored
@@ -2148,20 +2306,24 @@ impl Daemon {
                 let (scanned, previous_hashes) =
                     if payload_is_current && head_moved && policy_stamp_matches {
                         let scanned = devmap_extract::scan_tree(&self.root)?;
-                        let hashes = self.store.latest_file_hashes()?;
-                        let stored = self.store.latest_discovery_inventory()?;
+                        let hashes = self.standalone_store().latest_file_hashes()?;
+                        let stored = self.standalone_store().latest_discovery_inventory()?;
                         let excluded = devmap_store::excluded_by_policy_inventory(&scanned.report);
                         if scanned.matches_file_hashes(&hashes)
                             && devmap_store::DiscoveryInventory::of(&scanned.report, &manifests)
                                 == stored
-                            && excluded == self.store.latest_excluded_by_policy()?
-                            && self.store.latest_policy_rule_set()?.as_deref()
+                            && excluded == self.standalone_store().latest_excluded_by_policy()?
+                            && self.standalone_store().latest_policy_rule_set()?.as_deref()
                                 == Some(policy_rule_set.as_str())
-                            && self.store.latest_package_manifests()?.fingerprint
+                            && self
+                                .standalone_store()
+                                .latest_package_manifests()?
+                                .fingerprint
                                 == package_manifests.fingerprint
                         {
-                            self.store.restamp_latest_head(&head.sha)?;
-                            self.store.clear_claimed_pending_paths(&succeeded)?;
+                            self.standalone_store().restamp_latest_head(&head.sha)?;
+                            self.standalone_store()
+                                .clear_claimed_pending_paths(&succeeded)?;
                             return Ok(succeeded.len());
                         }
                         warn!(
@@ -2181,7 +2343,7 @@ impl Daemon {
                 // its next file and the drain returns `BuildCancelled` with the
                 // claimed paths still queued (nothing acknowledged or persisted).
                 let whole_tree = devmap_store::extract_scanned_for_generation(
-                    &self.store,
+                    self.standalone_store(),
                     &scanned,
                     None,
                     Some(self.build_cancel.flag()),
@@ -2222,36 +2384,45 @@ impl Daemon {
         if payload_is_current
             && policy_stamp_matches
             && !project_manifests_changed
-            && self.store.latest_generation_id()?.is_some()
+            && self.standalone_store().latest_generation_id()?.is_some()
             && Resolver::new().degraded_reason().is_none()
-            && self.store.latest_analysis_status()?.is_none_or(|status| {
-                !matches!(
-                    status,
-                    devmap_analyze::model::AnalysisStatus::Partial { reason }
-                        if reason.contains("DEVMAP_DISABLE_RUNG")
-                )
-            })
+            && self
+                .standalone_store()
+                .latest_analysis_status()?
+                .is_none_or(|status| {
+                    !matches!(
+                        status,
+                        devmap_analyze::model::AnalysisStatus::Partial { reason }
+                            if reason.contains("DEVMAP_DISABLE_RUNG")
+                    )
+                })
         {
             let batch_hashes: std::collections::BTreeMap<String, u64> = extractions
                 .iter()
                 .map(|extraction| (extraction.file_path.clone(), extraction.content_hash))
                 .collect();
-            let stored_hashes = self.store.latest_file_hashes()?;
+            let stored_hashes = self.standalone_store().latest_file_hashes()?;
             let excluded_matches = match &excluded_by_policy {
-                Some(excluded) => *excluded == self.store.latest_excluded_by_policy()?,
+                Some(excluded) => {
+                    *excluded == self.standalone_store().latest_excluded_by_policy()?
+                }
                 None => true,
             };
             if batch_hashes == stored_hashes
-                && inventory == self.store.latest_discovery_inventory()?
+                && inventory == self.standalone_store().latest_discovery_inventory()?
                 && excluded_matches
-                && self.store.latest_package_manifests()?.fingerprint
+                && self
+                    .standalone_store()
+                    .latest_package_manifests()?
+                    .fingerprint
                     == package_manifests.fingerprint
             {
-                self.store.restamp_latest_head(&head.sha)?;
+                self.standalone_store().restamp_latest_head(&head.sha)?;
                 if let Some(entry) = warm_entry.take() {
                     self.warm_cache.put(entry);
                 }
-                self.store.clear_claimed_pending_paths(&succeeded)?;
+                self.standalone_store()
+                    .clear_claimed_pending_paths(&succeeded)?;
                 return Ok(succeeded.len());
             }
         }
@@ -2357,11 +2528,11 @@ impl Daemon {
             let reuse_change_state = if force_full_resolve {
                 None
             } else {
-                Some(changed_file_state(&self.store, &extractions)?)
+                Some(changed_file_state(self.standalone_store(), &extractions)?)
             };
             let loaded = load_resolution_reuse_with_path(
                 &self.root,
-                &self.store,
+                self.standalone_store(),
                 &resolver,
                 &extractions,
                 reuse_change_state.as_ref(),
@@ -2579,7 +2750,7 @@ impl Daemon {
             };
         let manifest_fingerprint = package_manifests.fingerprint.clone();
         // Writer ownership has been held since before the base snapshot was read.
-        let (generation_id, _) = self.store.save_generation_timed_with_policy(
+        let (generation_id, _) = self.standalone_store().save_generation_timed_with_policy(
             write_input,
             &resolution,
             &analysis,
@@ -2622,7 +2793,7 @@ impl Daemon {
             }
         } else if let Err(error) = persist_resolution_reuse(
             &self.root,
-            &self.store,
+            self.standalone_store(),
             generation_id,
             &extractions,
             &produced,
@@ -2674,17 +2845,20 @@ impl Daemon {
         // maintenance loop so a watcher tick never stalls on an exclusive lock.
         let pinned_owned = devmap_store::resolve_base_branch_head_shas(&self.root);
         let pinned_refs: Vec<&str> = pinned_owned.iter().map(String::as_str).collect();
-        self.store
+        self.standalone_store()
             .prune_generations_keeping(GENERATION_RETENTION, &pinned_refs)?;
         // The watcher is where the cache leak actually bites: one row per edit
         // per file, forever (SC7). Runs after the generation prune so it sees
         // the retained set.
-        self.store.prune_extraction_cache()?;
+        self.standalone_store().prune_extraction_cache()?;
         // The history row was written inside the save transaction, so its
         // `build_ms` stops before the commit and the two prunes above. Close it
         // over them, still under the writer lock; the stored value is a true
         // lower bound, so a failure here is logged and the drain stands.
-        if let Err(error) = self.store.finalize_build_ms(generation_id, resync_started) {
+        if let Err(error) = self
+            .standalone_store()
+            .finalize_build_ms(generation_id, resync_started)
+        {
             warn!("build_history: could not extend build_ms over the prunes: {error:#}");
         }
 
@@ -2696,9 +2870,10 @@ impl Daemon {
         // The claim's `queued_at` is the guard: a watcher event that arrived
         // while this batch was resolving re-enqueued the path with a newer
         // timestamp, and that row survives the acknowledgement.
-        self.store.clear_claimed_pending_paths(&succeeded)?;
+        self.standalone_store()
+            .clear_claimed_pending_paths(&succeeded)?;
         // The drain's last write.
-        if let Err(error) = self.store.renew_fts_watermark() {
+        if let Err(error) = self.standalone_store().renew_fts_watermark() {
             warn!("search index: could not renew the integrity watermark: {error}");
         }
         Ok(succeeded.len())
@@ -2718,8 +2893,10 @@ impl Daemon {
         let root = self.root.canonicalize().map_err(|error| {
             anyhow::anyhow!("cannot canonicalize daemon root {:?}: {error}", self.root)
         })?;
-        let _writer = self.store.lock_writer(Store::WRITER_LOCK_WAIT)?;
-        if let Some(previous) = self.store.bind_repo_root(&self.root)? {
+        let _writer = self
+            .standalone_store()
+            .lock_writer(Store::WRITER_LOCK_WAIT)?;
+        if let Some(previous) = self.standalone_store().bind_repo_root(&self.root)? {
             info!(
                 "store rebound from {previous:?}, which no longer exists, to {}",
                 self.root.display()
@@ -2730,10 +2907,12 @@ impl Daemon {
         let policy_rule_set = policy.rule_set_stamp();
         let head_sha =
             current_git_head(&root).unwrap_or_else(|_| devmap_store::UNAVAILABLE_HEAD.to_string());
-        let prev_gen_id = self.store.latest_generation_id()?;
-        let payload_is_current = self.store.latest_generation_payload_is_current()?;
+        let prev_gen_id = self.standalone_store().latest_generation_id()?;
+        let payload_is_current = self
+            .standalone_store()
+            .latest_generation_payload_is_current()?;
         let policy_stamp_matches = self
-            .store
+            .standalone_store()
             .latest_policy_rule_set()?
             .as_deref()
             .is_none_or(|stamp| stamp == policy_rule_set.as_str());
@@ -2757,7 +2936,7 @@ impl Daemon {
                 .iter()
                 .map(|e| (e.file_path.clone(), e.content_hash))
                 .collect(),
-            None if prev_gen_id.is_some() => self.store.latest_file_hashes()?,
+            None if prev_gen_id.is_some() => self.standalone_store().latest_file_hashes()?,
             None => std::collections::BTreeMap::new(),
         };
 
@@ -2789,12 +2968,16 @@ impl Daemon {
         if can_reuse_unchanged
             && affected_set.is_empty()
             && deleted_set.is_empty()
-            && inventory == self.store.latest_discovery_inventory()?
-            && excluded_by_policy == self.store.latest_excluded_by_policy()?
-            && self.store.latest_package_manifests()?.fingerprint == manifest_fingerprint
+            && inventory == self.standalone_store().latest_discovery_inventory()?
+            && excluded_by_policy == self.standalone_store().latest_excluded_by_policy()?
+            && self
+                .standalone_store()
+                .latest_package_manifests()?
+                .fingerprint
+                == manifest_fingerprint
             && Resolver::new().degraded_reason().is_none()
         {
-            self.store.restamp_latest_head(&head_sha)?;
+            self.standalone_store().restamp_latest_head(&head_sha)?;
             let gen_id = prev_gen_id.unwrap();
             let (
                 files_indexed,
@@ -2822,19 +3005,22 @@ impl Daemon {
                 self.warm_cache.put(entry);
                 out
             } else {
-                let analysis = self.store.latest_analysis()?.unwrap_or_else(|| {
-                    devmap_analyze::analyze_with_packages(
-                        &[],
-                        &devmap_resolve::ResolutionResult {
-                            edges: Vec::new(),
-                            receiver_types: std::collections::BTreeMap::new(),
-                            reexport_chains: std::collections::BTreeMap::new(),
-                            unresolved: Vec::new(),
-                        },
-                        devmap_analyze::DiscoveryCoverage::none(),
-                        None,
-                    )
-                });
+                let analysis = self
+                    .standalone_store()
+                    .latest_analysis()?
+                    .unwrap_or_else(|| {
+                        devmap_analyze::analyze_with_packages(
+                            &[],
+                            &devmap_resolve::ResolutionResult {
+                                edges: Vec::new(),
+                                receiver_types: std::collections::BTreeMap::new(),
+                                reexport_chains: std::collections::BTreeMap::new(),
+                                unresolved: Vec::new(),
+                            },
+                            devmap_analyze::DiscoveryCoverage::none(),
+                            None,
+                        )
+                    });
                 (
                     analysis.total_files,
                     analysis.total_symbols,
@@ -2882,7 +3068,7 @@ impl Daemon {
         ) = if !full_scope {
             let previous_extractions = match warm_entry.as_ref() {
                 Some(entry) => entry.extractions.clone(),
-                None => self.store.latest_extractions()?,
+                None => self.standalone_store().latest_extractions()?,
             };
             let mut fresh = Vec::with_capacity(affected_set.len());
             let mut over_budget = std::collections::BTreeMap::new();
@@ -2905,7 +3091,7 @@ impl Daemon {
         } else {
             let scanned = devmap_extract::scan_tree(&self.root)?;
             let whole = devmap_store::extract_scanned_for_generation(
-                &self.store,
+                self.standalone_store(),
                 &scanned,
                 None,
                 Some(self.build_cancel.flag()),
@@ -2977,11 +3163,11 @@ impl Daemon {
         let reuse_change_state = if force_full_resolve {
             None
         } else {
-            Some(changed_file_state(&self.store, &extractions)?)
+            Some(changed_file_state(self.standalone_store(), &extractions)?)
         };
         let loaded = load_resolution_reuse_with_path(
             &self.root,
-            &self.store,
+            self.standalone_store(),
             &resolver,
             &extractions,
             reuse_change_state.as_ref(),
@@ -3134,7 +3320,7 @@ impl Daemon {
             } else {
                 (&extractions, Vec::new(), Vec::new())
             };
-        let (generation_id, _) = self.store.save_generation_timed_with_policy(
+        let (generation_id, _) = self.standalone_store().save_generation_timed_with_policy(
             write_input,
             &resolution,
             &analysis,
@@ -3161,16 +3347,16 @@ impl Daemon {
         let prune_gen_started = std::time::Instant::now();
         let pinned_owned = devmap_store::resolve_base_branch_head_shas(&self.root);
         let pinned_refs: Vec<&str> = pinned_owned.iter().map(String::as_str).collect();
-        self.store
+        self.standalone_store()
             .prune_generations_keeping(GENERATION_RETENTION, &pinned_refs)?;
         let prune_gen_seconds = prune_gen_started.elapsed().as_secs_f64();
 
         let prune_ext_started = std::time::Instant::now();
-        self.store.prune_extraction_cache()?;
+        self.standalone_store().prune_extraction_cache()?;
         let prune_ext_seconds = prune_ext_started.elapsed().as_secs_f64();
 
         let vacuum_started = std::time::Instant::now();
-        let _ = vacuum(&self.store, &self.root);
+        let _ = vacuum(self.standalone_store(), &self.root);
         let vacuum_seconds = vacuum_started.elapsed().as_secs_f64();
 
         if disabled_rung {
@@ -3178,7 +3364,7 @@ impl Daemon {
         } else {
             let _ = persist_resolution_reuse(
                 &self.root,
-                &self.store,
+                self.standalone_store(),
                 generation_id,
                 &extractions,
                 &produced,
@@ -3193,11 +3379,13 @@ impl Daemon {
         if !affected_paths.is_empty() || !deleted_paths.is_empty() {
             let mut cleared = affected_paths;
             cleared.extend(deleted_paths);
-            let _ = self.store.clear_pending_paths(&cleared);
+            let _ = self.standalone_store().clear_pending_paths(&cleared);
         }
 
-        let _ = self.store.finalize_build_ms(generation_id, build_started);
-        if let Err(error) = self.store.renew_fts_watermark() {
+        let _ = self
+            .standalone_store()
+            .finalize_build_ms(generation_id, build_started);
+        if let Err(error) = self.standalone_store().renew_fts_watermark() {
             warn!("search index: could not renew the integrity watermark: {error}");
         }
         let persist_seconds = persist_started.elapsed().as_secs_f64();
@@ -3316,7 +3504,8 @@ impl Daemon {
         if let Some(probe) = &self.freshness_probe {
             probe();
         }
-        self.store.status_cancellable("daemon", cancel)?;
+        self.standalone_store()
+            .status_cancellable("daemon", cancel)?;
         let elapsed = started.elapsed();
         tracing::debug!("post-drain freshness verification took {elapsed:?}");
         Ok(elapsed)
@@ -3335,14 +3524,18 @@ impl Daemon {
         if let Some(probe) = &self.artifact_probe {
             probe();
         }
-        let Some(db_path) = self.store_path.as_deref().or_else(|| self.store.path()) else {
+        let Some(db_path) = self
+            .store_path
+            .as_deref()
+            .or_else(|| self.standalone_store().path())
+        else {
             return Ok(None);
         };
         let output = devmap_extract::paths::repo_map_path(&self.root);
         let graph_output = devmap_extract::paths::code_graph_path(&self.root);
         let include_code_graph = graph_output.is_file();
         let outcome = devmap_query::write_consumer_artifacts_default(
-            &self.store,
+            self.standalone_store(),
             devmap_query::ConsumerArtifactRequest {
                 path: &self.root,
                 db: db_path,
@@ -3370,7 +3563,11 @@ impl Daemon {
     /// A queue that cannot be read counts as not quiet: a check that could not
     /// run must not start the expensive one.
     fn freshness_walk_blocked(&self) -> bool {
-        self.watch_backlog.is_busy() || !matches!(self.store.queued_path_count(), Ok(0))
+        if let Some(lane) = self.stacked_lane() {
+            return self.watch_backlog.is_busy() || lane.has_pending();
+        }
+        self.watch_backlog.is_busy()
+            || !matches!(self.standalone_store().queued_path_count(), Ok(0))
     }
 
     /// Discovery, hashing and SQLite work must not occupy the IPC executor.
@@ -3394,11 +3591,13 @@ impl Daemon {
     /// gave up and killed the daemon it had just spawned after three seconds,
     /// then fell back to re-doing the work through the CLI, on every call.
     pub async fn run_loop(&self) -> anyhow::Result<()> {
-        if let Some(previous) = self.store.bind_repo_root(&self.root)? {
-            info!(
-                "store rebound from {previous:?}, which no longer exists, to {}",
-                self.root.display()
-            );
+        if let Some(store) = self.standalone_store_opt() {
+            if let Some(previous) = store.bind_repo_root(&self.root)? {
+                info!(
+                    "store rebound from {previous:?}, which no longer exists, to {}",
+                    self.root.display()
+                );
+            }
         }
         // Captured *first*, before the IPC endpoint binds, because the window
         // between binding and here is not empty: `reconcile_connect_time`
@@ -3442,7 +3641,7 @@ impl Daemon {
             Arc::clone(&self.shutdown),
         );
         state_val.owner_root = Some(self.root.clone());
-        if self.ipc_build_enabled {
+        if self.ipc_build_enabled && !self.is_stacked() {
             let build_daemon = self.clone();
             state_val.build_handler =
                 Some(Arc::new(move |req| build_daemon.run_incremental_build(req)));
@@ -3467,7 +3666,7 @@ impl Daemon {
             None => ShutdownSignals::install()?,
         };
 
-        let store = Arc::clone(&self.store);
+        let backing = self.backing.clone();
         let root = self.root.clone();
         // The watcher canonicalizes its own root, so the absolute paths it
         // emits are canonical-rooted; normalise against the same form or every
@@ -3476,14 +3675,15 @@ impl Daemon {
             .root
             .canonicalize()
             .unwrap_or_else(|_| self.root.clone());
+        let stacked_state_dir = devmap_extract::paths::state_dir(&enqueue_root);
         let watcher_state = Arc::clone(&state);
         // This daemon's own socket, endpoint lock, `<db>.artifacts.json` stamp,
         // and `<db>.csr` graph sidecar (plus their atomic temp-file siblings),
         // which it creates, renames, and unlinks itself. See `DaemonOwnArtifacts`.
-        let own_store_path = self
-            .store_path
-            .clone()
-            .or_else(|| self.store.db_path().map(std::path::Path::to_path_buf));
+        let own_store_path = self.store_path.clone().or_else(|| {
+            self.standalone_store_opt()
+                .and_then(|s| s.db_path().map(std::path::Path::to_path_buf))
+        });
         let own_artifacts = Arc::new(DaemonOwnArtifacts::new(
             &self.ipc_path,
             own_store_path.as_deref(),
@@ -3503,16 +3703,33 @@ impl Daemon {
                 if crate::diag::enabled() {
                     crate::diag::event("t2c_callback", &format!("{paths:?}"));
                 }
-                watcher_state.activity.touch();
-                // K1(a): the watcher emits *absolute* paths while the connect-time
-                // sweep emits repo-relative ones, and the queue used to store both
-                // verbatim. That is how this repository's store came to hold 64
-                // rows naming a directory the checkout had moved out of, none of
-                // which any drain could process and nothing could delete. Both
-                // producers now write the same canonical, root-checked form.
-                note_watch_batch(&paths, &watcher_state.unapplied, |paths| {
-                    Ok(store.enqueue_pending_paths_under_root(&enqueue_root, paths)?)
-                });
+                match &backing {
+                    DaemonBacking::Standalone(store) => {
+                        watcher_state.activity.touch();
+                        // K1(a): the watcher emits *absolute* paths while the connect-time
+                        // sweep emits repo-relative ones, and the queue used to store both
+                        // verbatim. That is how this repository's store came to hold 64
+                        // rows naming a directory the checkout had moved out of, none of
+                        // which any drain could process and nothing could delete. Both
+                        // producers now write the same canonical, root-checked form.
+                        note_watch_batch(&paths, &watcher_state.unapplied, |paths| {
+                            Ok(store.enqueue_pending_paths_under_root(&enqueue_root, paths)?)
+                        });
+                    }
+                    DaemonBacking::Stacked(lane) => {
+                        // Exclude DevMap's own state dir (delta.sqlite, WAL/SHM,
+                        // writer lock, stack_lease.json) so sync_worktree writes
+                        // never re-trigger the drain loop.
+                        let has_worktree_edit = paths.iter().any(|path| {
+                            let p = std::path::Path::new(path);
+                            !p.starts_with(&stacked_state_dir)
+                        });
+                        if has_worktree_edit {
+                            watcher_state.activity.touch();
+                            lane.mark_pending();
+                        }
+                    }
+                }
                 if crate::diag::enabled() {
                     crate::diag::event("t2d_enqueued", &format!("{paths:?}"));
                 }
@@ -3523,19 +3740,27 @@ impl Daemon {
         // From here an edit the watcher sees queues a path and ends the
         // store's remembered freshness verdict, so verdicts remembered now are
         // not aged out. The guard clears it however this loop leaves.
-        let _watching = WatcherLive::mark(&self.store);
+        let _watching = self.standalone_store_opt().map(WatcherLive::mark);
 
         // IPC queries read through a bounded pool of read-only handles sharing
-        // `self.store`'s live-watcher and freshness state, while the watcher
-        // callback and background drain worker keep `self.store` for writes.
-        let reader_pool_path = self
-            .store_path
-            .clone()
-            .or_else(|| self.store.db_path().map(std::path::Path::to_path_buf));
-        let reader_pool = Arc::new(crate::protocol::DaemonReaderPool::new(
-            Arc::clone(&self.store),
-            reader_pool_path,
-        ));
+        // `self.standalone_store()`'s live-watcher and freshness state, while the watcher
+        // callback and background drain worker keep `self.standalone_store()` for writes.
+        // Stacked lanes dispatch through `protocol::dispatch_with_stacked`.
+        let reader_pool = match &self.backing {
+            DaemonBacking::Standalone(store) => {
+                let reader_pool_path = self
+                    .store_path
+                    .clone()
+                    .or_else(|| store.db_path().map(std::path::Path::to_path_buf));
+                Arc::new(crate::protocol::DaemonReaderPool::new(
+                    Arc::clone(store),
+                    reader_pool_path,
+                ))
+            }
+            DaemonBacking::Stacked(lane) => Arc::new(crate::protocol::DaemonReaderPool::stacked(
+                Arc::clone(&lane.store),
+            )),
+        };
 
         #[cfg(unix)]
         let mut ipc_task = AbortTaskOnDrop({
@@ -3571,66 +3796,88 @@ impl Daemon {
         // its startup sweep succeeded turned one unreadable path into a full
         // map outage.
         let sweep_watermark = state.unapplied.sweep_watermark();
-        match self.reconcile_in_background().await {
-            Ok(reconciled) => {
-                if reconciled > 0 {
-                    info!("connect-time sweep enqueued {reconciled} changed path(s)");
+        if self.is_stacked() {
+            let worker = self.clone();
+            match tokio::task::spawn_blocking(move || worker.drain_pending_batch())
+                .await
+                .map_err(|error| anyhow::anyhow!("initial stacked sync failed: {error}"))
+                .and_then(|res| res)
+            {
+                Ok(synced) => {
+                    if synced > 0 {
+                        info!("initial stacked sync updated {synced} path(s)");
+                    }
+                    state.unapplied.cleared_by_sweep(sweep_watermark);
                 }
-                // The sweep is the only pass that compares every source's
-                // content hash against the stored generation, so a completed
-                // one is the one thing entitled to retire a record of edits
-                // this daemon could not write down: whatever those batches
-                // named is now either indexed or queued by name. Nothing else
-                // clears it — a later ordinary enqueue that happens to succeed
-                // says nothing about the paths an earlier one dropped.
-                state.unapplied.cleared_by_sweep(sweep_watermark);
+                Err(err) => {
+                    warn!("initial stacked sync failed; serving base + prior delta: {err}");
+                    state.unapplied.record(0, &err);
+                }
             }
-            // The sweep is itself an enqueue, so a store that refuses writes
-            // refuses this too — and then the startup pass that would have
-            // caught up with the tree did not happen either. Recorded rather
-            // than only logged, for the same reason the watcher's failure is.
-            Err(err) => {
-                warn!("connect-time sweep failed; serving stale generation: {err}");
-                state.unapplied.record(0, &err);
+        } else {
+            match self.reconcile_in_background().await {
+                Ok(reconciled) => {
+                    if reconciled > 0 {
+                        info!("connect-time sweep enqueued {reconciled} changed path(s)");
+                    }
+                    // The sweep is the only pass that compares every source's
+                    // content hash against the stored generation, so a completed
+                    // one is the one thing entitled to retire a record of edits
+                    // this daemon could not write down: whatever those batches
+                    // named is now either indexed or queued by name. Nothing else
+                    // clears it — a later ordinary enqueue that happens to succeed
+                    // says nothing about the paths an earlier one dropped.
+                    state.unapplied.cleared_by_sweep(sweep_watermark);
+                }
+                // The sweep is itself an enqueue, so a store that refuses writes
+                // refuses this too — and then the startup pass that would have
+                // caught up with the tree did not happen either. Recorded rather
+                // than only logged, for the same reason the watcher's failure is.
+                Err(err) => {
+                    warn!("connect-time sweep failed; serving stale generation: {err}");
+                    state.unapplied.record(0, &err);
+                }
             }
         }
 
-        let maintenance_store = Arc::clone(&self.store);
-        let maintenance_root = self.root.clone();
-        let _maintenance_task = AbortTaskOnDrop(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(300));
-            // Skip the immediate t=0 tick so daemon startup does not emit a
-            // checkpoint and writer-lock write alongside initial reconcile.
-            interval.tick().await;
-            loop {
+        let _maintenance_task = self.standalone_store_opt().map(|store| {
+            let maintenance_store = Arc::clone(store);
+            let maintenance_root = self.root.clone();
+            AbortTaskOnDrop(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(300));
+                // Skip the immediate t=0 tick so daemon startup does not emit a
+                // checkpoint and writer-lock write alongside initial reconcile.
                 interval.tick().await;
-                match maintenance_store.checkpoint_wal() {
-                    Ok(result) if result.busy != 0 => warn!(
-                        "WAL checkpoint remained busy after {:?} fallback: {}/{} frames checkpointed",
-                        result.mode, result.checkpointed_frames, result.log_frames
-                    ),
-                    Ok(_) => {}
-                    Err(err) => warn!("WAL checkpoint failed: {err}"),
-                }
-                // K13: reclaim is a write. Take the same cross-process writer
-                // lock a build takes, so a maintenance vacuum and a concurrent
-                // `devmap build` queue instead of racing on SQLite's busy
-                // timeout. The wait is short and a miss is skipped rather than
-                // retried: this loop runs every five minutes, so losing one
-                // pass costs nothing, while blocking a build for a minute to
-                // reclaim pages would be the wrong trade.
-                match maintenance_store.lock_writer(Duration::from_secs(5)) {
-                    Ok(_writer) => {
-                        if let Err(err) = vacuum(&maintenance_store, &maintenance_root) {
-                            warn!("vacuum_if_needed failed: {err}");
+                loop {
+                    interval.tick().await;
+                    match maintenance_store.checkpoint_wal() {
+                        Ok(result) if result.busy != 0 => warn!(
+                            "WAL checkpoint remained busy after {:?} fallback: {}/{} frames checkpointed",
+                            result.mode, result.checkpointed_frames, result.log_frames
+                        ),
+                        Ok(_) => {}
+                        Err(err) => warn!("WAL checkpoint failed: {err}"),
+                    }
+                    // K13: reclaim is a write. Take the same cross-process writer
+                    // lock a build takes, so a maintenance vacuum and a concurrent
+                    // `devmap build` queue instead of racing on SQLite's busy
+                    // timeout. The wait is short and a miss is skipped rather than
+                    // retried: this loop runs every five minutes, so losing one
+                    // pass costs nothing, while blocking a build for a minute to
+                    // reclaim pages would be the wrong trade.
+                    match maintenance_store.lock_writer(Duration::from_secs(5)) {
+                        Ok(_writer) => {
+                            if let Err(err) = vacuum(&maintenance_store, &maintenance_root) {
+                                warn!("vacuum_if_needed failed: {err}");
+                            }
+                        }
+                        Err(err) => {
+                            info!("skipping maintenance vacuum; another writer holds the store: {err}")
                         }
                     }
-                    Err(err) => {
-                        info!("skipping maintenance vacuum; another writer holds the store: {err}")
-                    }
                 }
-            }
-        }));
+            }))
+        });
 
         let mut ticker = tokio::time::interval(self.idle_poll);
         // Far enough in the past that the first tick after a dropped batch
@@ -3847,6 +4094,13 @@ impl Daemon {
                     // no idle bound that would ever end it — the watcher keeps
                     // firing on the deletion and the drain keeps failing, so it
                     // never looks idle.
+                    if self.is_rebased() {
+                        info!(
+                            "stacked lane rebased to standalone store; releasing the IPC \
+                             endpoint and exiting"
+                        );
+                        break LoopExit::ReleaseEndpoint(Ok(()));
+                    }
                     if let Some(reason) = self.vanished_reason() {
                         info!(
                             "{reason}; releasing the IPC endpoint and exiting \
@@ -3912,7 +4166,8 @@ impl Daemon {
                     // and a store still refusing writes would turn a repair
                     // into a hot loop. Attempted only while degraded, so a
                     // healthy daemon pays nothing.
-                    if should_resweep(&state.unapplied, last_resweep, std::time::Instant::now())
+                    if !self.is_stacked()
+                        && should_resweep(&state.unapplied, last_resweep, std::time::Instant::now())
                     {
                         last_resweep = std::time::Instant::now();
                         let sweep_watermark = state.unapplied.sweep_watermark();
@@ -3955,17 +4210,30 @@ impl Daemon {
                             // A store that cannot answer is not evidence that
                             // the queue is empty, so it ends the loop through
                             // the release rather than through `?`.
-                            match self.store.get_pending_paths() {
-                                Ok(pending) if pending.is_empty() => {
-                                    info!(
-                                        "no IPC request, pending work or watcher event \
-                                         for {idle_for:?}; retiring daemon"
-                                    );
-                                    break LoopExit::ReleaseEndpoint(Ok(()));
+                            match &self.backing {
+                                DaemonBacking::Standalone(store) => {
+                                    match store.get_pending_paths() {
+                                        Ok(pending) if pending.is_empty() => {
+                                            info!(
+                                                "no IPC request, pending work or watcher event \
+                                                 for {idle_for:?}; retiring daemon"
+                                            );
+                                            break LoopExit::ReleaseEndpoint(Ok(()));
+                                        }
+                                        Ok(_) => {}
+                                        Err(error) => {
+                                            break LoopExit::ReleaseEndpoint(Err(error.into()));
+                                        }
+                                    }
                                 }
-                                Ok(_) => {}
-                                Err(error) => {
-                                    break LoopExit::ReleaseEndpoint(Err(error.into()));
+                                DaemonBacking::Stacked(lane) => {
+                                    if !lane.has_pending() {
+                                        info!(
+                                            "no IPC request, pending work or watcher event \
+                                             for {idle_for:?}; retiring stacked daemon"
+                                        );
+                                        break LoopExit::ReleaseEndpoint(Ok(()));
+                                    }
                                 }
                             }
                         }
@@ -3994,9 +4262,8 @@ impl Daemon {
                                     if let Some(creds) = state.cache_sync.credentials() {
                                         cache_push_due = None;
                                         let latest_gen = self
-                                            .store
-                                            .status("daemon")
-                                            .ok()
+                                            .standalone_store_opt()
+                                            .and_then(|s| s.status("daemon").ok())
                                             .and_then(|s| s.latest_generation);
                                         if latest_gen.is_some()
                                             && latest_gen != state.cache_sync.last_synced_generation()
@@ -4175,6 +4442,13 @@ impl Daemon {
                             );
                         }
                     }
+                    if self.is_rebased() {
+                        info!(
+                            "stacked lane rebased to standalone store during drain; releasing \
+                             the IPC endpoint and exiting"
+                        );
+                        break LoopExit::ReleaseEndpoint(Ok(()));
+                    }
                     match drain_result {
                         // The drain read the shutdown flag before this loop's
                         // own shutdown arm won the select. That is the
@@ -4190,17 +4464,20 @@ impl Daemon {
                         Ok(n) => {
                             consecutive_failures = 0;
                             info!("drained {n} pending path(s)");
-                            // Only a drain that returned `Ok` gets here: a
-                            // failed or cancelled one matched an arm above.
-                            // Arm (or push back) the deferred walk. A walk
-                            // already running describes the tree before this
-                            // drain; it was cancelled when the drain began, and
-                            // this arms the next one.
-                            let settle_at = tokio::time::Instant::now() + self.freshness_settle;
-                            verdict_due = Some(settle_at);
-                            artifact_due = Some(settle_at);
-                            cache_push_due =
-                                Some(tokio::time::Instant::now() + self.cache_push_debounce);
+                            if !self.is_stacked() {
+                                // Only a drain that returned `Ok` gets here: a
+                                // failed or cancelled one matched an arm above.
+                                // Arm (or push back) the deferred walk. A walk
+                                // already running describes the tree before this
+                                // drain; it was cancelled when the drain began, and
+                                // this arms the next one.
+                                let settle_at =
+                                    tokio::time::Instant::now() + self.freshness_settle;
+                                verdict_due = Some(settle_at);
+                                artifact_due = Some(settle_at);
+                                cache_push_due =
+                                    Some(tokio::time::Instant::now() + self.cache_push_debounce);
+                            }
                         }
                         Err(err) => {
                             // A failed drain is the loudest symptom of a
@@ -5251,7 +5528,10 @@ mod tests {
         let daemon = Daemon::new(store, ".".into()).with_batch_limit(3);
         let n = daemon.drain_pending_batch().unwrap();
         assert_eq!(n, 3);
-        assert_eq!(daemon.store.get_pending_paths().unwrap().len(), 7);
+        assert_eq!(
+            daemon.standalone_store().get_pending_paths().unwrap().len(),
+            7
+        );
     }
 
     /// SC1/SC7 on the path that runs most often.
@@ -5286,7 +5566,7 @@ mod tests {
         for round in 0..5 {
             fs::write(&churn, format!("def churn():\n    return {round}\n")).unwrap();
             daemon
-                .store
+                .standalone_store()
                 .enqueue_pending_paths(&[
                     churn.to_string_lossy().into_owned(),
                     stable.to_string_lossy().into_owned(),
@@ -5348,7 +5628,7 @@ mod tests {
 
         // A first generation, written by "the previous kernel".
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(
                 &(0..6)
                     .map(|index| {
@@ -5361,7 +5641,10 @@ mod tests {
             .unwrap();
         daemon.drain_pending_batch().unwrap();
         assert!(
-            daemon.store.latest_generation_payload_is_current().unwrap(),
+            daemon
+                .standalone_store()
+                .latest_generation_payload_is_current()
+                .unwrap(),
             "fixture precondition: the first generation is written by this kernel"
         );
 
@@ -5381,7 +5664,10 @@ mod tests {
             .unwrap();
         }
         assert!(
-            !daemon.store.latest_generation_payload_is_current().unwrap(),
+            !daemon
+                .standalone_store()
+                .latest_generation_payload_is_current()
+                .unwrap(),
             "fixture precondition: the store now looks like it predates this kernel"
         );
 
@@ -5391,7 +5677,7 @@ mod tests {
         )
         .unwrap();
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[dir.join("mod_3.py").to_string_lossy().into_owned()])
             .unwrap();
 
@@ -5400,17 +5686,24 @@ mod tests {
             .expect("an upgraded store must resync, not fail forever");
         assert_eq!(drained, 1);
         assert!(
-            daemon.store.latest_generation_payload_is_current().unwrap(),
+            daemon
+                .standalone_store()
+                .latest_generation_payload_is_current()
+                .unwrap(),
             "the resync must leave a generation this kernel could have written"
         );
         assert_eq!(
-            daemon.store.get_pending_paths().unwrap().len(),
+            daemon.standalone_store().get_pending_paths().unwrap().len(),
             0,
             "a committed resync acknowledges its batch instead of replaying it"
         );
         // The rebuild is whole-tree, not just the one pending file.
         assert_eq!(
-            daemon.store.latest_extractions().unwrap().len(),
+            daemon
+                .standalone_store()
+                .latest_extractions()
+                .unwrap()
+                .len(),
             6,
             "a full re-extraction must keep every file in the generation"
         );
@@ -5476,7 +5769,7 @@ mod tests {
             .drain_pending_batch()
             .expect("a refused sibling must not block resyncing the directory");
 
-        let persisted = daemon.store.latest_extractions().unwrap();
+        let persisted = daemon.standalone_store().latest_extractions().unwrap();
         assert!(
             persisted.iter().any(|extraction| {
                 extraction.file_path == "good.py"
@@ -5496,7 +5789,7 @@ mod tests {
              keep claiming symbols for a file outside the repository"
         );
         let status = daemon
-            .store
+            .standalone_store()
             .latest_analysis()
             .unwrap()
             .expect("the drain persisted a generation")
@@ -5548,7 +5841,7 @@ mod tests {
     #[cfg(unix)]
     fn persisted_paths(daemon: &Daemon) -> Vec<String> {
         let mut paths: Vec<String> = daemon
-            .store
+            .standalone_store()
             .latest_extractions()
             .unwrap()
             .into_iter()
@@ -5720,7 +6013,7 @@ mod tests {
         );
         assert!(
             daemon
-                .store
+                .standalone_store()
                 .latest_extractions()
                 .unwrap()
                 .iter()
@@ -5733,7 +6026,10 @@ mod tests {
                 }),
             "the edit in the same batch must land"
         );
-        assert_eq!(daemon.store.get_pending_paths().unwrap().len(), 0);
+        assert_eq!(
+            daemon.standalone_store().get_pending_paths().unwrap().len(),
+            0
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -5835,7 +6131,11 @@ mod tests {
             reconciled, 0,
             "only representable paths may enter the pending queue"
         );
-        assert!(daemon.store.get_pending_paths().unwrap().is_empty());
+        assert!(daemon
+            .standalone_store()
+            .get_pending_paths()
+            .unwrap()
+            .is_empty());
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -5876,7 +6176,10 @@ mod tests {
         let daemon = Daemon::new(store, root);
 
         assert!(daemon.drain_pending_batch().is_err());
-        assert_eq!(daemon.store.get_pending_paths().unwrap(), ["missing.py"]);
+        assert_eq!(
+            daemon.standalone_store().get_pending_paths().unwrap(),
+            ["missing.py"]
+        );
     }
 
     #[test]
@@ -5900,11 +6203,11 @@ mod tests {
         let daemon = Daemon::new(store, dir.clone()).with_batch_limit(2);
         assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
         assert_eq!(
-            daemon.store.get_pending_paths().unwrap(),
+            daemon.standalone_store().get_pending_paths().unwrap(),
             ["a_poison.py".to_string()]
         );
         assert!(daemon
-            .store
+            .standalone_store()
             .list_generation_paths(1)
             .unwrap()
             .contains(&"b_good.py".to_string()));
@@ -5937,7 +6240,7 @@ mod tests {
         let daemon = Daemon::new(store, root.clone());
         assert_eq!(daemon.reconcile_connect_time().unwrap(), 3);
         assert_eq!(
-            daemon.store.get_pending_paths().unwrap(),
+            daemon.standalone_store().get_pending_paths().unwrap(),
             ["changed.py", "deleted.py", "new.py"]
         );
 
@@ -5962,8 +6265,12 @@ mod tests {
         let daemon = Daemon::new(store, root.clone());
 
         assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
-        assert!(daemon.store.get_pending_paths().unwrap().is_empty());
-        let status = daemon.store.status(":memory:").unwrap();
+        assert!(daemon
+            .standalone_store()
+            .get_pending_paths()
+            .unwrap()
+            .is_empty());
+        let status = daemon.standalone_store().status(":memory:").unwrap();
         assert_eq!(status.latest_generation, Some(1));
         assert!(status.node_count >= 2);
 
@@ -5999,7 +6306,7 @@ mod tests {
         let daemon = Daemon::new(store, root.clone());
         assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
 
-        let persisted = daemon.store.latest_extractions().unwrap();
+        let persisted = daemon.standalone_store().latest_extractions().unwrap();
         assert!(persisted.iter().any(|ext| {
             ext.file_path == "a.py" && ext.symbols.iter().any(|symbol| symbol.name == "new_a")
         }));
@@ -6054,17 +6361,24 @@ mod tests {
         // Still reported, by the same listing `devmap status` renders as
         // `budget_refused`, and still stored as the refusal rather than as a
         // clean row beside the nodes of a file nothing parsed.
-        let listing = daemon.store.latest_budget_refusals().unwrap();
+        let listing = daemon.standalone_store().latest_budget_refusals().unwrap();
         assert_eq!(
             listing.as_ref().map(|sample| sample.total),
             Some(1),
             "the drain dropped the refusal: {listing:?}"
         );
         assert_eq!(
-            daemon.store.latest_budget_refused_paths().unwrap(),
+            daemon
+                .standalone_store()
+                .latest_budget_refused_paths()
+                .unwrap(),
             ["slow.py"]
         );
-        let stored = daemon.store.latest_file("slow.py").unwrap().unwrap();
+        let stored = daemon
+            .standalone_store()
+            .latest_file("slow.py")
+            .unwrap()
+            .unwrap();
         assert!(
             matches!(&stored.parse_outcome, devmap_extract::ParseOutcome::Failed { reason }
                 if reason.starts_with(devmap_extract::model::BUDGET_REFUSAL_PREFIX)),
@@ -6075,9 +6389,13 @@ mod tests {
         // The next build's input is exactly this path list, and a re-extraction
         // of the unchanged bytes must not come back from a cache as the refusal.
         let scanned = devmap_extract::scan_tree(root).unwrap();
-        let extractions =
-            devmap_store::extract_scanned_for_generation(&daemon.store, &scanned, None, None)
-                .unwrap();
+        let extractions = devmap_store::extract_scanned_for_generation(
+            daemon.standalone_store(),
+            &scanned,
+            None,
+            None,
+        )
+        .unwrap();
         let again = extractions
             .iter()
             .find(|extraction| extraction.file_path == "slow.py")
@@ -6088,13 +6406,16 @@ mod tests {
         let resolution = resolver.resolve_all(&extractions).unwrap();
         let analysis = analyze(&extractions, &resolution);
         daemon
-            .store
+            .standalone_store()
             .save_generation_with_metadata(
                 &extractions,
                 &resolution,
                 &analysis,
                 GenerationWriteOpts {
-                    affected_paths: daemon.store.latest_budget_refused_paths().unwrap(),
+                    affected_paths: daemon
+                        .standalone_store()
+                        .latest_budget_refused_paths()
+                        .unwrap(),
                     architecture: Some(devmap_store::derive_generation_architecture(
                         0,
                         &extractions,
@@ -6108,7 +6429,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             daemon
-                .store
+                .standalone_store()
                 .latest_budget_refusals()
                 .unwrap()
                 .map(|s| s.total),
@@ -6124,7 +6445,7 @@ mod tests {
         let (root, daemon) = budget_refused_daemon("refusal-batch");
         fs::write(root.join("a.py"), "def a():\n    return 99\n").unwrap();
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[root.join("a.py").display().to_string()])
             .unwrap();
         assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
@@ -6145,7 +6466,7 @@ mod tests {
     }
 
     fn symbols_of_a(daemon: &Daemon) -> Vec<String> {
-        let stored = daemon.store.latest_extractions().unwrap();
+        let stored = daemon.standalone_store().latest_extractions().unwrap();
         let a = stored.into_iter().find(|ext| ext.file_path == "a.py");
         let symbols = a.expect("a.py is indexed").symbols;
         symbols.into_iter().map(|symbol| symbol.name).collect()
@@ -6160,14 +6481,17 @@ mod tests {
         let (root, daemon) = stalled_daemon_with_an_edit("stalled-drain");
         for queued in ["a.py", ""] {
             daemon
-                .store
+                .standalone_store()
                 .enqueue_pending_paths(&[root.join(queued).display().to_string()])
                 .unwrap();
             assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
-            assert_eq!(daemon.store.queued_path_count().unwrap(), 0);
+            assert_eq!(daemon.standalone_store().queued_path_count().unwrap(), 0);
             let names = symbols_of_a(&daemon);
             assert!(names.iter().any(|name| name == "edited"), "{names:?}");
-            let refused = daemon.store.latest_budget_refused_paths().unwrap();
+            let refused = daemon
+                .standalone_store()
+                .latest_budget_refused_paths()
+                .unwrap();
             assert!(!refused.contains(&"a.py".to_string()), "{refused:?}");
             // For the second pass, which queues the directory instead.
             fs::write(root.join("a.py"), "def edited():\n    return 3\n").unwrap();
@@ -6221,13 +6545,13 @@ mod tests {
     fn a_retry_stopped_by_shutdown_leaves_the_edit_queued() {
         let (root, daemon) = stalled_daemon_with_an_edit("stalled-shutdown");
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[root.join("a.py").display().to_string()])
             .unwrap();
         daemon.build_cancel.cancel();
         let error = daemon.drain_pending_batch().unwrap_err();
         assert!(is_cancelled_build(&error), "{error:#}");
-        assert_eq!(daemon.store.queued_path_count().unwrap(), 1);
+        assert_eq!(daemon.standalone_store().queued_path_count().unwrap(), 1);
         assert!(!symbols_of_a(&daemon).iter().any(|name| name == "edited"));
         let _ = fs::remove_dir_all(&root);
     }
@@ -6242,7 +6566,7 @@ mod tests {
         let (root, daemon) = budget_refused_daemon("refusal-scan");
         fs::write(root.join("a.py"), "def a():\n    return 99\n").unwrap();
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[root.join("a.py").display().to_string()])
             .unwrap();
         let moved = "b".repeat(40);
@@ -6254,7 +6578,7 @@ mod tests {
         );
         assert_eq!(
             daemon
-                .store
+                .standalone_store()
                 .latest_generation_head_sha()
                 .unwrap()
                 .as_deref(),
@@ -6287,10 +6611,13 @@ mod tests {
         let (root, daemon) = budget_refused_daemon("refusal-cancel");
         fs::write(root.join("a.py"), "def a():\n    return 99\n").unwrap();
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[root.join("a.py").display().to_string()])
             .unwrap();
-        let before = daemon.store.latest_generation_head_sha().unwrap();
+        let before = daemon
+            .standalone_store()
+            .latest_generation_head_sha()
+            .unwrap();
         daemon.request_shutdown();
         let moved = "b".repeat(40);
         let error = daemon
@@ -6301,12 +6628,15 @@ mod tests {
             "wrong error: {error:#}"
         );
         assert_eq!(
-            daemon.store.latest_generation_head_sha().unwrap(),
+            daemon
+                .standalone_store()
+                .latest_generation_head_sha()
+                .unwrap(),
             before,
             "a cancelled drain must not commit a generation"
         );
         assert_eq!(
-            daemon.store.get_pending_paths().unwrap().len(),
+            daemon.standalone_store().get_pending_paths().unwrap().len(),
             1,
             "the cancelled drain's work must stay queued"
         );
@@ -6330,10 +6660,10 @@ mod tests {
             let (root, daemon) = budget_refused_daemon(&format!("atk-shut-{round}"));
             fs::write(root.join("a.py"), "def a():\n    return 99\n").unwrap();
             daemon
-                .store
+                .standalone_store()
                 .enqueue_pending_paths(&[root.join("a.py").display().to_string()])
                 .unwrap();
-            let queued = daemon.store.get_pending_paths().unwrap();
+            let queued = daemon.standalone_store().get_pending_paths().unwrap();
             let socket = std::path::PathBuf::from(format!(
                 "/tmp/devmap-atk-{}-{round}.sock",
                 std::process::id()
@@ -6361,7 +6691,7 @@ mod tests {
             assert!(outcome.is_ok(), "round {round}: {outcome:?}");
             assert!(!socket.exists(), "round {round}: socket left behind");
             assert!(!lock.exists(), "round {round}: lock left behind");
-            let pending = daemon.store.get_pending_paths().unwrap();
+            let pending = daemon.standalone_store().get_pending_paths().unwrap();
             if pending.is_empty() {
                 drained += 1;
             } else {
@@ -6369,7 +6699,7 @@ mod tests {
                 let _ = &queued;
                 for path in &pending {
                     assert_eq!(
-                        daemon.store.pending_attempts(path).unwrap(),
+                        daemon.standalone_store().pending_attempts(path).unwrap(),
                         Some(0),
                         "round {round}: a shutdown charged {path} an attempt"
                     );
@@ -6417,7 +6747,7 @@ mod tests {
 
         let daemon = Daemon::new(Store::open_in_memory().unwrap(), root.clone());
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths_under_root(&root, &["src/a.py".to_string()])
             .unwrap();
         let first = decided_at.clone();
@@ -6433,7 +6763,7 @@ mod tests {
         fs::write(root.join("src/b.py"), "def b():\n    return 2\n").unwrap();
         fs::write(root.join("src/a.py"), "def a():\n    return 99\n").unwrap();
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths_under_root(&root, &["src/a.py".to_string()])
             .unwrap();
 
@@ -6456,7 +6786,7 @@ mod tests {
 
         assert_eq!(
             daemon
-                .store
+                .standalone_store()
                 .latest_generation_head_sha()
                 .unwrap()
                 .as_deref(),
@@ -6466,7 +6796,7 @@ mod tests {
              drain believe the checkout never happened"
         );
         let mut persisted: Vec<String> = daemon
-            .store
+            .standalone_store()
             .latest_extractions()
             .unwrap()
             .into_iter()
@@ -6548,7 +6878,7 @@ mod tests {
         }
         // The one indexed source is not enqueued, so every claimed path fails.
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths_under_root(&root, &paths)
             .unwrap();
 
@@ -7126,7 +7456,7 @@ mod tests {
         let daemon = Daemon::new(store, root.clone());
         assert!(
             !daemon
-                .store
+                .standalone_store()
                 .latest_extractions()
                 .unwrap()
                 .iter()
@@ -7134,14 +7464,18 @@ mod tests {
             "precondition: the missed file must not already be indexed"
         );
         assert_eq!(
-            daemon.store.status("<memory>").unwrap().pending_count,
+            daemon
+                .standalone_store()
+                .status("<memory>")
+                .unwrap()
+                .pending_count,
             0,
             "precondition: nothing queued, so `is_fresh` currently answers true"
         );
 
         let canonical_root = root.canonicalize().unwrap();
         let report = daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths_under_root(
                 &canonical_root,
                 &crate::watcher::whole_tree_rescan(&canonical_root),
@@ -7153,7 +7487,12 @@ mod tests {
             report.refused
         );
         assert!(
-            daemon.store.status("<memory>").unwrap().pending_count > 0,
+            daemon
+                .standalone_store()
+                .status("<memory>")
+                .unwrap()
+                .pending_count
+                > 0,
             "a repository whose watcher lost coverage must not read as fresh \
              until the rescan has run"
         );
@@ -7165,7 +7504,7 @@ mod tests {
         );
         assert!(
             daemon
-                .store
+                .standalone_store()
                 .latest_extractions()
                 .unwrap()
                 .iter()
@@ -7173,7 +7512,11 @@ mod tests {
             "the rescan must pick up the file no event ever named"
         );
         assert_eq!(
-            daemon.store.status("<memory>").unwrap().pending_count,
+            daemon
+                .standalone_store()
+                .status("<memory>")
+                .unwrap()
+                .pending_count,
             0,
             "and the tree is genuinely fresh again once it has run"
         );
@@ -7221,7 +7564,7 @@ mod tests {
         // The whole tree, the subdirectory, and one file inside it: every
         // combination a rescan-plus-events batch can hold.
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths_under_root(
                 &canonical_root,
                 &[
@@ -7240,13 +7583,17 @@ mod tests {
             .expect("overlapping queue entries must not make the batch unpersistable");
         assert_eq!(drained, 3, "every claimed entry must be acknowledged");
         assert!(
-            daemon.store.get_pending_paths().unwrap().is_empty(),
+            daemon
+                .standalone_store()
+                .get_pending_paths()
+                .unwrap()
+                .is_empty(),
             "a batch that cannot drain retries forever and quarantines"
         );
 
         // The generation is correct, not merely writable: the re-read file wins
         // and nothing was lost to the deduplication.
-        let stored = daemon.store.latest_extractions().unwrap();
+        let stored = daemon.standalone_store().latest_extractions().unwrap();
         let mut paths: Vec<&str> = stored
             .iter()
             .map(|extraction| extraction.file_path.as_str())
@@ -8108,12 +8455,12 @@ mod tests {
         fs::write(root.join(".gitignore"), "secret.py\n").unwrap();
         fs::write(root.join("secret.py"), "def leaked():\n    return 1\n").unwrap();
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[root.join("secret.py").display().to_string()])
             .unwrap();
         daemon.drain_pending_batch().unwrap();
         let indexed: Vec<String> = daemon
-            .store
+            .standalone_store()
             .latest_extractions()
             .unwrap()
             .into_iter()
@@ -8145,12 +8492,12 @@ mod tests {
         )
         .unwrap();
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[root.join("build").display().to_string()])
             .unwrap();
         daemon.drain_pending_batch().unwrap();
         let indexed: Vec<String> = daemon
-            .store
+            .standalone_store()
             .latest_extractions()
             .unwrap()
             .into_iter()
@@ -8172,12 +8519,12 @@ mod tests {
         fs::write(root.join("secret.py"), "def leaked():\n    return 1\n").unwrap();
         let queue = || {
             daemon
-                .store
+                .standalone_store()
                 .enqueue_pending_paths(&[root.join("secret.py").display().to_string()])
                 .unwrap();
             daemon.drain_pending_batch().unwrap();
             daemon
-                .store
+                .standalone_store()
                 .latest_extractions()
                 .unwrap()
                 .into_iter()
@@ -8216,7 +8563,7 @@ mod tests {
             return;
         }
         let canonical_root = root.canonicalize().unwrap();
-        let previous = daemon.store.latest_extractions().unwrap();
+        let previous = daemon.standalone_store().latest_extractions().unwrap();
         let outcome = daemon.collect_pending_path(&canonical_root, &previous, "locked/a.py");
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         let error = outcome.expect_err("an ignore check that could not run must fail the path");
@@ -8242,7 +8589,7 @@ mod tests {
         });
         let main_rows = |daemon: &Daemon| {
             daemon
-                .store
+                .standalone_store()
                 .latest_extractions()
                 .unwrap()
                 .into_iter()
@@ -8257,7 +8604,7 @@ mod tests {
         )
         .unwrap();
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[root.join("main.py").display().to_string()])
             .unwrap();
         daemon.drain_pending_batch().unwrap();
@@ -8267,7 +8614,7 @@ mod tests {
             "a file with no ignore verdict was read or reconciled"
         );
         assert!(
-            matches!(daemon.store.queued_path_count(), Ok(0)),
+            matches!(daemon.standalone_store().queued_path_count(), Ok(0)),
             "the undecided path's claim must be acknowledged, not retried"
         );
         let _ = fs::remove_dir_all(&root);
@@ -8364,7 +8711,7 @@ mod tests {
         while daemon.drain_pending_batch().unwrap() > 0 {}
         let indexed = |daemon: &Daemon| -> Vec<String> {
             let mut files: Vec<String> = daemon
-                .store
+                .standalone_store()
                 .latest_extractions()
                 .unwrap()
                 .into_iter()
@@ -8378,7 +8725,7 @@ mod tests {
             fs::remove_file(root.join(name)).unwrap();
         }
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(
                 &names
                     .iter()
@@ -8438,7 +8785,7 @@ mod tests {
         // waits for the lock.
         fs::write(root.join("main.py"), "def main():\n    return 2\n").unwrap();
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[
                 root.join("main.py").display().to_string(),
                 secret.display().to_string(),
@@ -8450,7 +8797,7 @@ mod tests {
             "fixture precondition: the file was recreated"
         );
         let indexed: Vec<String> = daemon
-            .store
+            .standalone_store()
             .latest_extractions()
             .unwrap()
             .into_iter()
@@ -8491,7 +8838,7 @@ mod tests {
 
     fn indexed_paths(daemon: &Daemon) -> Vec<String> {
         let mut files: Vec<String> = daemon
-            .store
+            .standalone_store()
             .latest_extractions()
             .unwrap()
             .into_iter()
@@ -8518,7 +8865,7 @@ mod tests {
         std::os::unix::fs::symlink("build", root.join("out")).unwrap();
         for queued in ["out", "out/sub", "out/sub/gen.py"] {
             daemon
-                .store
+                .standalone_store()
                 .enqueue_pending_paths(&[root.join(queued).display().to_string()])
                 .unwrap();
             while daemon.drain_pending_batch().unwrap() > 0 {}
@@ -8549,7 +8896,7 @@ mod tests {
         fs::write(root.join("build/sub/gen.py"), "def gen():\n    return 1\n").unwrap();
         std::os::unix::fs::symlink("build/sub/gen.py", root.join("link.py")).unwrap();
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[root.join("link.py").display().to_string()])
             .unwrap();
         while daemon.drain_pending_batch().unwrap() > 0 {}
@@ -8581,7 +8928,7 @@ mod tests {
         });
         let daemon = daemon.with_ignore_verdicts(answer_between_hooks);
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[root.join("x/gen.py").display().to_string()])
             .unwrap();
         while daemon.drain_pending_batch().unwrap() > 0 {}
@@ -8615,7 +8962,7 @@ mod tests {
         });
         let daemon = daemon.with_ignore_verdicts(answer_between_hooks);
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[secret.display().to_string()])
             .unwrap();
         while daemon.drain_pending_batch().unwrap() > 0 {}
@@ -8649,7 +8996,7 @@ mod tests {
         });
         let daemon = daemon.with_ignore_verdicts(answer_between_hooks);
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[secret.display().to_string()])
             .unwrap();
         while daemon.drain_pending_batch().unwrap() > 0 {}
@@ -8683,7 +9030,7 @@ mod tests {
         });
         let daemon = daemon.with_ignore_verdicts(answer_between_hooks);
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[build.display().to_string()])
             .unwrap();
         while daemon.drain_pending_batch().unwrap() > 0 {}
@@ -8714,7 +9061,7 @@ mod tests {
         });
         let daemon = daemon.with_ignore_verdicts(answer_between_hooks);
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[secret.display().to_string()])
             .unwrap();
         while daemon.drain_pending_batch().unwrap() > 0 {}
@@ -8794,12 +9141,12 @@ mod tests {
         });
         TIMES_ASKED.with(|times| times.set(0));
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[main.display().to_string()])
             .unwrap();
         while daemon.drain_pending_batch().unwrap() > 0 {}
         let symbols: Vec<String> = daemon
-            .store
+            .standalone_store()
             .latest_extractions()
             .unwrap()
             .into_iter()
@@ -8811,7 +9158,7 @@ mod tests {
             symbols.iter().any(|name| name == "fresh_name"),
             "the edit queued after the undecided answer was acknowledged and lost: {symbols:?}, \
              queued: {:?}",
-            daemon.store.queued_path_count()
+            daemon.standalone_store().queued_path_count()
         );
         let _ = fs::remove_dir_all(&base);
     }
@@ -8861,7 +9208,7 @@ mod tests {
 
         let calls_from_run = |daemon: &Daemon| -> Vec<String> {
             let mut targets: Vec<String> = daemon
-                .store
+                .standalone_store()
                 .latest_edges_for_test()
                 .unwrap()
                 .into_iter()
@@ -8896,7 +9243,7 @@ mod tests {
 
         fs::write(root.join("tsconfig.json"), config("./legacy/src/*")).unwrap();
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[root.join("tsconfig.json").display().to_string()])
             .unwrap();
         daemon.drain_pending_batch().unwrap();
@@ -8940,7 +9287,7 @@ mod tests {
         use crate::protocol::{daemon_degraded_reason, daemon_index_is_fresh, index_is_fresh};
 
         let (root, daemon) = drained_store("unapplied");
-        let status = daemon.store.status(":memory:").unwrap();
+        let status = daemon.standalone_store().status(":memory:").unwrap();
         let unapplied = crate::protocol::UnappliedEdits::default();
         assert!(
             daemon_index_is_fresh(&status, &unapplied),
@@ -9035,7 +9382,7 @@ mod tests {
 
         let ask = |unapplied: &crate::protocol::UnappliedEdits| {
             crate::protocol::dispatch(
-                &daemon.store,
+                daemon.standalone_store(),
                 crate::protocol::IpcRequest {
                     version: crate::protocol::PROTOCOL_VERSION,
                     command: crate::protocol::IpcCommand::Status {
@@ -9366,7 +9713,7 @@ mod tests {
         // a drain that wrote none wrote nothing. Read from the store rather
         // than counted per call, so a poll that found the queue empty is not
         // charged for a generation it did not write.
-        let generations = Arc::clone(&daemon.store);
+        let generations = Arc::clone(daemon.standalone_store());
         daemon.write_meter = Some(Arc::new(move || {
             let written = generations.latest_generation_id().ok()?.unwrap_or(0);
             Some(u64::from(written) * 16 * MIB)
@@ -9375,7 +9722,7 @@ mod tests {
         let mut task = tokio::spawn(async move { daemon.run_loop().await });
         serving_or_dead(&watching, &mut task).await;
 
-        let store = Arc::clone(&watching.store);
+        let store = Arc::clone(watching.standalone_store());
         let first = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let generation = store.latest_generation_id().unwrap();
@@ -9441,27 +9788,27 @@ mod tests {
 
         let daemon = Daemon::new(Store::open_in_memory().unwrap(), root.clone());
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths_under_root(&root, std::slice::from_ref(&a))
             .unwrap();
         assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
         assert_eq!(
-            daemon.store.query_source_freshness().fresh,
+            daemon.standalone_store().query_source_freshness().fresh,
             None,
             "precondition: a drain alone leaves the envelope unverified"
         );
         daemon.refresh_freshness_verdict().unwrap();
-        let settled = daemon.store.query_source_freshness();
+        let settled = daemon.standalone_store().query_source_freshness();
         assert_eq!(settled.fresh, Some(true), "{settled:?}");
 
         // (2) An edit lands mid-drain.
         fs::write(root.join("src/a.py"), "def a():\n    return 2\n").unwrap();
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths_under_root(&root, std::slice::from_ref(&a))
             .unwrap();
         let sha = "c".repeat(40);
-        let store = daemon.store.clone();
+        let store = daemon.standalone_store().clone();
         let root_in_drain = root.clone();
         let racing = a.clone();
         let drained = daemon
@@ -9475,11 +9822,16 @@ mod tests {
             .unwrap();
         assert_eq!(drained, 1);
         assert!(
-            daemon.store.status("<memory>").unwrap().pending_count > 0,
+            daemon
+                .standalone_store()
+                .status("<memory>")
+                .unwrap()
+                .pending_count
+                > 0,
             "precondition: the mid-drain edit must survive the drain's acknowledgement"
         );
         daemon.refresh_freshness_verdict().unwrap();
-        let racing_verdict = daemon.store.query_source_freshness();
+        let racing_verdict = daemon.standalone_store().query_source_freshness();
         assert_ne!(
             racing_verdict.fresh,
             Some(true),
@@ -9489,13 +9841,13 @@ mod tests {
         // The queued edit drains; the tree is settled again and verifies.
         assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
         daemon.refresh_freshness_verdict().unwrap();
-        let after = daemon.store.query_source_freshness();
+        let after = daemon.standalone_store().query_source_freshness();
         assert_eq!(after.fresh, Some(true), "{after:?}");
 
         // (3) An edit after the drain that no event has named: the walk sees it.
         fs::write(root.join("src/a.py"), "def a():\n    return 4\n").unwrap();
         daemon.refresh_freshness_verdict().unwrap();
-        let silent = daemon.store.query_source_freshness();
+        let silent = daemon.standalone_store().query_source_freshness();
         assert_eq!(
             silent.fresh,
             Some(false),
@@ -9519,7 +9871,7 @@ mod tests {
         fs::write(root.join("a.py"), "def a():\n    return 1\n").unwrap();
         let daemon = Daemon::new(Store::open_in_memory().unwrap(), root.clone());
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths_under_root(&root, &["a.py".to_string()])
             .unwrap();
         assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
@@ -9535,7 +9887,7 @@ mod tests {
             "the error must say the walk was cancelled: {error}"
         );
         assert_eq!(
-            daemon.store.query_source_freshness().fresh,
+            daemon.standalone_store().query_source_freshness().fresh,
             None,
             "a cancelled walk recorded a verdict"
         );
@@ -9544,7 +9896,10 @@ mod tests {
             .walk_cancel
             .store(false, std::sync::atomic::Ordering::SeqCst);
         daemon.refresh_freshness_verdict().unwrap();
-        assert_eq!(daemon.store.query_source_freshness().fresh, Some(true));
+        assert_eq!(
+            daemon.standalone_store().query_source_freshness().fresh,
+            Some(true)
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -9572,7 +9927,7 @@ mod tests {
         if paced {
             // Every generation earns two seconds of budget: 16 MiB at 8 MiB/s.
             daemon = daemon.with_drain_write_budget(8 * MIB);
-            let generations = Arc::clone(&daemon.store);
+            let generations = Arc::clone(daemon.standalone_store());
             daemon.write_meter = Some(Arc::new(move || {
                 let written = generations.latest_generation_id().ok()?.unwrap_or(0);
                 Some(u64::from(written) * 16 * MIB)
@@ -9618,7 +9973,7 @@ mod tests {
         const MAX_EDITS: usize = 300;
         let (daemon, task, root) =
             freshness_fixture("storm", Duration::from_millis(600), None, false).await;
-        let store = Arc::clone(&daemon.store);
+        let store = Arc::clone(daemon.standalone_store());
         let first = wait_for_drained_generation(&store).await;
         let mut edits = 0;
         while edits < MAX_EDITS
@@ -9670,7 +10025,7 @@ mod tests {
     async fn a_running_daemon_marks_its_store_watcher_live_and_clears_it_on_exit() {
         let (daemon, task, root) =
             freshness_fixture("watcher-live", Duration::from_millis(20), None, false).await;
-        let store = Arc::clone(&daemon.store);
+        let store = Arc::clone(daemon.standalone_store());
         assert!(
             store.watcher_live(),
             "the watcher is running, so the store must say a watcher backs its verdicts"
@@ -9805,12 +10160,12 @@ mod tests {
         // An edit lands while the walk is in flight; the next tick drains it.
         fs::write(root.join("a.py"), "def a():\n    return 7\n").unwrap();
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[root.join("a.py").display().to_string()])
             .unwrap();
         let rewalked = tokio::time::timeout(Duration::from_secs(30), async {
             while daemon.freshness_walks() < 2
-                || daemon.store.query_source_freshness().fresh != Some(true)
+                || daemon.standalone_store().query_source_freshness().fresh != Some(true)
             {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -9867,7 +10222,7 @@ mod tests {
 
         fs::write(root.join("a.py"), "def a():\n    return 9\n").unwrap();
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[root.join("a.py").display().to_string()])
             .unwrap();
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -9911,7 +10266,7 @@ mod tests {
     async fn no_freshness_walk_runs_while_events_are_pending() {
         let (daemon, task, root) =
             freshness_fixture("pending-walk", Duration::from_millis(500), None, true).await;
-        let store = Arc::clone(&daemon.store);
+        let store = Arc::clone(daemon.standalone_store());
         wait_for_drained_generation(&store).await;
 
         // Queue an edit at once. The first drain's pause keeps it queued.
@@ -10091,7 +10446,7 @@ mod tests {
     async fn settled_drain_refreshes_repo_map_and_stamp_and_reports_current_status() {
         let (daemon, task, root) =
             artifact_fixture("artifact-settle", Duration::from_millis(80)).await;
-        let store = Arc::clone(&daemon.store);
+        let store = Arc::clone(daemon.standalone_store());
         wait_for_drained_generation(&store).await;
 
         let map_path = devmap_extract::paths::repo_map_path(&root);
@@ -10191,7 +10546,7 @@ mod tests {
     async fn burst_edits_coalesce_artifact_refreshes_and_converge() {
         let (daemon, task, root) =
             artifact_fixture("artifact-burst", Duration::from_millis(250)).await;
-        let store = Arc::clone(&daemon.store);
+        let store = Arc::clone(daemon.standalone_store());
         wait_for_drained_generation(&store).await;
 
         let db_path = store.path().expect("disk store path").to_path_buf();
@@ -10288,13 +10643,13 @@ mod tests {
         let api_v2 = "import { query } from '../store/db';\nimport { check } from '../auth/session';\nexport function handle() {\n  return check() + query() + 1;\n}\n";
         fs::write(root.join("api/handler.ts"), api_v2).unwrap();
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[root.join("api/handler.ts").display().to_string()])
             .unwrap();
         assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
 
         let edit_arch = daemon
-            .store
+            .standalone_store()
             .latest_architecture()
             .unwrap()
             .expect("architecture after batch edit");
@@ -10323,13 +10678,13 @@ mod tests {
         //    remaining `api` and `store` subsystems plus `api -> store` edge must survive.
         fs::remove_file(root.join("auth/session.ts")).unwrap();
         daemon
-            .store
+            .standalone_store()
             .enqueue_pending_paths(&[root.join("auth/session.ts").display().to_string()])
             .unwrap();
         assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
 
         let delete_arch = daemon
-            .store
+            .standalone_store()
             .latest_architecture()
             .unwrap()
             .expect("architecture after delete-only batch drain");

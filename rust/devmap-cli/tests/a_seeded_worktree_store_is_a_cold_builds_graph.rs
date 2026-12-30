@@ -406,24 +406,42 @@ fn devmap_seed_supports_sibling_checkouts_clones_reuse_cache_and_refuses_forgery
     assert!(!fx
         .devmap(
             &lane,
-            &["--json", "seed", "--from", other.to_str().unwrap()]
+            &[
+                "--json",
+                "seed",
+                "--standalone",
+                "--from",
+                other.to_str().unwrap()
+            ]
         )
         .status
         .success());
     assert!(!fx
         .devmap(
             &evil,
-            &["--json", "seed", "--from", fx.main().to_str().unwrap()]
+            &[
+                "--json",
+                "seed",
+                "--standalone",
+                "--from",
+                fx.main().to_str().unwrap()
+            ]
         )
         .status
         .success());
 
     // Seed `sibling` from `main` (default), then seed `lane` from `sibling`!
-    let sib_seed = fx.devmap(&sibling, &["--json", "seed"]);
+    let sib_seed = fx.devmap(&sibling, &["--json", "seed", "--standalone"]);
     assert!(sib_seed.status.success(), "{}", stderr(&sib_seed));
     let lane_seed = fx.devmap(
         &lane,
-        &["--json", "seed", "--from", sibling.to_str().unwrap()],
+        &[
+            "--json",
+            "seed",
+            "--standalone",
+            "--from",
+            sibling.to_str().unwrap(),
+        ],
     );
     assert!(lane_seed.status.success(), "{}", stderr(&lane_seed));
 
@@ -516,7 +534,7 @@ fn standalone_seed_places_the_store_last_and_nothing_after_it_can_fail() {
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("graph"), "not a directory").unwrap();
 
-    let out = fx.devmap(&lane, &["--json", "seed"]);
+    let out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
     assert!(
         out.status.success(),
         "an artifact that cannot be seeded must not fail a command that already placed the store; stderr: {}",
@@ -549,7 +567,7 @@ fn standalone_seed_from_an_unreadable_donor_leaves_no_store() {
     let donor_db = fx.main().join(".devmap/codeintel/devmap.sqlite");
     fs::write(&donor_db, b"this is not a sqlite database").unwrap();
 
-    let out = fx.devmap(&lane, &["--json", "seed"]);
+    let out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
     assert!(!out.status.success(), "a corrupt donor must fail the seed");
     assert!(
         !lane.join(".devmap/codeintel/devmap.sqlite").exists(),
@@ -642,7 +660,7 @@ fn standalone_seed_builds_lane_edits_and_stamps_lane_head_before_atomic_placemen
     .to_string();
 
     // Run standalone `devmap seed` WITHOUT running `devmap build` afterwards (`F-g`).
-    let seed_out = fx.devmap(&lane, &["--json", "seed"]);
+    let seed_out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
     assert!(seed_out.status.success(), "{}", stderr(&seed_out));
     let seed_json: Value = serde_json::from_slice(&seed_out.stdout).unwrap();
     assert_eq!(seed_json["mode"], "cow");
@@ -685,7 +703,7 @@ fn standalone_seed_builds_lane_edits_and_stamps_lane_head_before_atomic_placemen
     }
     let sibling = fx.at("sibling");
     edit(&sibling);
-    let failed_seed = fx.devmap(&sibling, &["--json", "seed"]);
+    let failed_seed = fx.devmap(&sibling, &["--json", "seed", "--standalone"]);
     assert!(
         !failed_seed.status.success(),
         "staged build failure must fail devmap seed; stdout: {}",
@@ -753,7 +771,7 @@ fn seeded_build_and_standalone_seed_guard_csr_generation_dangling_symlinks_and_o
     // must fail closed without clobbering either file's bytes!
     let db_bytes_before = fs::read(diverged.join(".devmap/codeintel/devmap.sqlite")).unwrap();
     let csr_bytes_before = fs::read(&diverged_csr).unwrap();
-    let reseed_out = fx.devmap(&diverged, &["--json", "seed"]);
+    let reseed_out = fx.devmap(&diverged, &["--json", "seed", "--standalone"]);
     assert!(
         !reseed_out.status.success(),
         "re-seeding over existing store must fail"
@@ -777,7 +795,7 @@ fn seeded_build_and_standalone_seed_guard_csr_generation_dangling_symlinks_and_o
         fs::create_dir_all(&ci_dir).unwrap();
         let sym_db = ci_dir.join("devmap.sqlite");
         std::os::unix::fs::symlink(ci_dir.join("nonexistent-target.sqlite"), &sym_db).unwrap();
-        let sym_out = fx.devmap(&symlink_lane, &["--json", "seed"]);
+        let sym_out = fx.devmap(&symlink_lane, &["--json", "seed", "--standalone"]);
         assert!(
             !sym_out.status.success(),
             "dangling symlink at target_db must be refused"
@@ -807,7 +825,7 @@ fn seeded_build_and_standalone_seed_guard_csr_generation_dangling_symlinks_and_o
     // Block final CSR placement by placing a directory at `devmap.sqlite.csr`:
     // `devmap seed` must surface the error and NOT leave a partial `devmap.sqlite`!
     fs::create_dir_all(orphan_ci.join("devmap.sqlite.csr")).unwrap();
-    let blocked_csr = fx.devmap(&orphan_lane, &["--json", "seed"]);
+    let blocked_csr = fx.devmap(&orphan_lane, &["--json", "seed", "--standalone"]);
     assert!(
         !blocked_csr.status.success(),
         "CSR placement failure must fail devmap seed"
@@ -825,7 +843,7 @@ fn seeded_build_and_standalone_seed_guard_csr_generation_dangling_symlinks_and_o
     )
     .unwrap();
     fs::write(orphan_ci.join("devmap.sqlite-shm"), b"GARBAGE_ORPHAN_SHM").unwrap();
-    let clean_seed = fx.devmap(&orphan_lane, &["--json", "seed"]);
+    let clean_seed = fx.devmap(&orphan_lane, &["--json", "seed", "--standalone"]);
     assert!(clean_seed.status.success(), "{}", stderr(&clean_seed));
     let search_clean = fx.devmap(&orphan_lane, &["--json", "search", "--", "alpha"]);
     assert!(search_clean.status.success(), "{}", stderr(&search_clean));
@@ -912,7 +930,7 @@ fn a_standalone_seed_at_another_head_stamps_the_lane_head_and_leaves_history_unt
     let lane_head = head_of(&lane);
     assert_ne!(lane_head, head_of(&main), "the fixture must move HEAD");
 
-    let out = fx.devmap(&lane, &["--json", "seed"]);
+    let out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
     assert!(out.status.success(), "{}", stderr(&out));
 
     let rows = generation_rows(&lane);
@@ -950,7 +968,7 @@ fn a_diverged_standalone_seed_writes_the_consumer_artifacts() {
     let lane = fx.at("lane");
     edit(&lane);
 
-    let out = fx.devmap(&lane, &["--json", "seed"]);
+    let out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
     assert!(out.status.success(), "{}", stderr(&out));
 
     let paths_out = fx.devmap(&lane, &["--json", "paths"]);
@@ -992,7 +1010,7 @@ fn a_staged_build_that_fails_after_taking_its_lock_leaves_no_staged_file_or_lock
     edit(&lane);
     fs::create_dir_all(lane.join(".devmap/graph/code_graph.json")).unwrap();
 
-    let out = fx.devmap(&lane, &["--json", "seed"]);
+    let out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
     assert!(
         !out.status.success(),
         "a staged build that cannot write its manifest must fail the seed"
@@ -1038,7 +1056,7 @@ fn a_diverged_standalone_seed_places_its_artifact_stamp_beside_the_store() {
     let lane = fx.at("lane");
     edit(&lane);
 
-    let out = fx.devmap(&lane, &["--json", "seed"]);
+    let out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
     assert!(out.status.success(), "{}", stderr(&out));
 
     assert_eq!(
@@ -1065,7 +1083,7 @@ fn a_seed_that_fails_at_placement_discards_the_staged_artifact_stamp() {
     let ci = lane.join(".devmap/codeintel");
     fs::create_dir_all(ci.join("devmap.sqlite.csr")).unwrap();
 
-    let out = fx.devmap(&lane, &["--json", "seed"]);
+    let out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
     assert!(
         !out.status.success(),
         "placement over a directory must fail the seed"
@@ -1478,7 +1496,7 @@ fn atk_a_donor_csr_stamped_ahead_of_the_donor_store_is_not_copied_into_the_lane(
     let donor_csr = fx.main().join(".devmap/codeintel/devmap.sqlite.csr");
     // A real CSR (from a seeded lane), restamped to generation 3.
     let cold = fx.at("cold");
-    let out = fx.devmap(&cold, &["--json", "seed"]);
+    let out = fx.devmap(&cold, &["--json", "seed", "--standalone"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let mut bytes = fs::read(cold.join(".devmap/codeintel/devmap.sqlite.csr")).unwrap();
     bytes[16..24].copy_from_slice(&3u64.to_le_bytes());
@@ -1486,7 +1504,7 @@ fn atk_a_donor_csr_stamped_ahead_of_the_donor_store_is_not_copied_into_the_lane(
     assert_eq!(latest_generation(&fx.main()), 1);
 
     let lane = fx.at("lane");
-    let out = fx.devmap(&lane, &["--json", "seed"]);
+    let out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let lane_csr = lane.join(".devmap/codeintel/devmap.sqlite.csr");
     if lane_csr.is_file() {
@@ -1515,7 +1533,7 @@ fn atk_two_concurrent_standalone_seeds_place_exactly_one_store() {
             Command::new(env!("CARGO_BIN_EXE_devmap"))
                 .arg("--root")
                 .arg(&lane)
-                .args(["--json", "seed"])
+                .args(["--json", "seed", "--standalone"])
                 .current_dir(&fx.base)
                 .env_remove("DEVMAP_HOME")
                 .env("DEVMAP_AUTOSPAWN", "0")
@@ -1574,7 +1592,7 @@ fn atk_preplanted_sidecars_of_every_kind_never_reach_the_placed_store() {
         fs::write(ci.join("devmap.sqlite.csr"), b"garbage").unwrap();
         fs::write(ci.join("devmap.sqlite.artifacts.json"), b"{\"garbage\":1}").unwrap();
 
-        let out = fx.devmap(&lane, &["--json", "seed"]);
+        let out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
         assert!(out.status.success(), "diverge={diverge}: {}", stderr(&out));
         let check: String = scalar(&lane, "PRAGMA integrity_check");
         assert_eq!(check, "ok", "diverge={diverge}");
@@ -1613,7 +1631,7 @@ fn atk_a_symlinked_final_sidecar_is_unlinked_not_followed() {
     fs::write(&victim, "VICTIM").unwrap();
     std::os::unix::fs::symlink(&victim, ci.join("devmap.sqlite.csr")).unwrap();
     std::os::unix::fs::symlink(&victim, ci.join("devmap.sqlite-wal")).unwrap();
-    let out = fx.devmap(&lane, &["--json", "seed"]);
+    let out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(fs::read_to_string(&victim).unwrap(), "VICTIM");
 }
@@ -1634,7 +1652,7 @@ fn atk_same_tree_other_head_then_a_plain_build_normalises_history() {
     let lane = fx.at("lane");
     git(&lane, &["checkout", "-q", "--detach", &head_of(&main)]);
     git(&lane, &["commit", "-q", "--allow-empty", "-m", "empty"]);
-    let out = fx.devmap(&lane, &["--json", "seed"]);
+    let out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let rows = generation_rows(&lane);
     let last = rows.last().unwrap().0;
@@ -1699,7 +1717,7 @@ fn atk_a_seeded_store_is_what_a_build_of_the_lane_tree_would_write() {
         fx.build_main();
         let lane = fx.at("lane");
         setup(&lane);
-        let out = fx.devmap(&lane, &["--json", "seed"]);
+        let out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
         assert!(out.status.success(), "{name}: {}", stderr(&out));
         let before = fs::read(store(&lane)).map(|_| ()).is_ok();
         assert!(before, "{name}: no store placed");
@@ -1746,7 +1764,7 @@ fn atk_an_unreadable_head_refuses_a_diverged_seed_like_a_matching_one() {
         let gitdir = fs::read_to_string(lane.join(".git")).unwrap();
         let gitdir = PathBuf::from(gitdir.trim().trim_start_matches("gitdir: "));
         fs::write(gitdir.join("HEAD"), "garbage\n").unwrap();
-        let out = fx.devmap(&lane, &["--json", "seed"]);
+        let out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
         assert!(
             !out.status.success(),
             "diverge={diverge}: a seed with an unreadable HEAD placed a store stamped {:?}",
@@ -1773,7 +1791,7 @@ fn a_seed_from_build_does_not_carry_a_donor_csr_stamped_for_another_generation()
     let main = fx.main();
     let donor_csr = main.join(".devmap/codeintel/devmap.sqlite.csr");
     let cold = fx.at("cold");
-    let out = fx.devmap(&cold, &["--json", "seed"]);
+    let out = fx.devmap(&cold, &["--json", "seed", "--standalone"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let mut bytes = fs::read(cold.join(".devmap/codeintel/devmap.sqlite.csr")).unwrap();
     bytes[16..24].copy_from_slice(&3u64.to_le_bytes());
@@ -1801,7 +1819,7 @@ fn the_next_manifest_build_after_a_diverged_seed_skips_the_artifact_work() {
     fx.build_main();
     let lane = fx.at("lane");
     edit(&lane);
-    let out = fx.devmap(&lane, &["--json", "seed"]);
+    let out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
     assert!(out.status.success(), "{}", stderr(&out));
 
     let out = fx.devmap(&lane, &["--json", "build", "--manifest"]);
@@ -1832,7 +1850,7 @@ fn seed_lane_over_bad_donor_csr(kind: &str, standalone: bool) -> (Fixture, PathB
     }
     let lane = fx.at("lane");
     let out = if standalone {
-        fx.devmap(&lane, &["--json", "seed"])
+        fx.devmap(&lane, &["--json", "seed", "--standalone"])
     } else {
         fx.devmap(&lane, &["build", "--seed-from", main.to_str().unwrap()])
     };
@@ -2054,7 +2072,7 @@ fn a_diverged_devmap_seed_keeps_the_donors_reuse_cache_for_the_next_edit() {
     fx.build_main();
     let lane = fx.at("lane");
     edit_b(&lane, 1);
-    let out = fx.devmap(&lane, &["--json", "seed"]);
+    let out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
     assert!(out.status.success(), "{}", stderr(&out));
     edit_b(&lane, 2);
     let next = build_text(&fx, &lane);
@@ -2071,7 +2089,7 @@ fn a_matching_devmap_seed_copies_a_binding_that_is_still_valid() {
     add_fillers(&fx);
     fx.build_main();
     let lane = fx.at("lane");
-    let out = fx.devmap(&lane, &["--json", "seed"]);
+    let out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
     assert!(out.status.success(), "{}", stderr(&out));
     edit_b(&lane, 1);
     let next = build_text(&fx, &lane);
@@ -2101,7 +2119,7 @@ fn a_drain_after_seeding_unbinds_the_copied_cache() {
     }
     let build_out = fx.devmap(&fx.main(), &["build", ".", "--lsp"]);
     assert!(build_out.status.success(), "{}", stderr(&build_out));
-    let out = fx.devmap(&lane, &["--json", "seed"]);
+    let out = fx.devmap(&lane, &["--json", "seed", "--standalone"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let binding = devmap_extract::paths::state_dir(&lane)
         .join(devmap_resolve::resolver::resolution_reuse_dir_name())
