@@ -1123,10 +1123,268 @@ impl ReaderMemory {
     }
 }
 
-type CachedDocstrings = (
-    u32,
-    std::sync::Arc<std::collections::HashMap<String, String>>,
-);
+struct SingleflightState<T> {
+    cached: Option<(u32, std::sync::Arc<T>)>,
+    /// Generation currently being decoded by a leader handle, if any.
+    in_flight: Option<u32>,
+}
+
+/// Per-generation cache slot with singleflight leader-waiter coordination.
+///
+/// Concurrent handles requesting the same generation coalesce onto one leader
+/// decode; waiters block on the `Condvar` and clone the published `Arc<T>`.
+/// Errors, cancellations, and panics clear `in_flight` via
+/// [`SingleflightLeaderGuard`]'s `Drop` impl and notify all waiters so no
+/// handle can deadlock.
+pub(crate) struct SingleflightCache<T> {
+    state: Mutex<SingleflightState<T>>,
+    cv: std::sync::Condvar,
+}
+
+pub(crate) enum SingleflightAcquire<'a, T> {
+    Hit(u32, std::sync::Arc<T>),
+    Leader(SingleflightLeaderGuard<'a, T>),
+}
+
+pub(crate) struct SingleflightLeaderGuard<'a, T> {
+    cache: &'a SingleflightCache<T>,
+    generation: u32,
+    completed: bool,
+}
+
+impl<T> SingleflightLeaderGuard<'_, T> {
+    pub(crate) fn publish(mut self, generation: u32, value: std::sync::Arc<T>) {
+        let mut state = self
+            .cache
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.cached = Some((generation, value));
+        if state.in_flight == Some(self.generation) {
+            state.in_flight = None;
+        }
+        self.completed = true;
+        drop(state);
+        self.cache.cv.notify_all();
+    }
+}
+
+impl<T> Drop for SingleflightLeaderGuard<'_, T> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let mut state = self
+            .cache
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.in_flight == Some(self.generation) {
+            state.in_flight = None;
+        }
+        drop(state);
+        self.cache.cv.notify_all();
+    }
+}
+
+impl<T> SingleflightCache<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(SingleflightState {
+                cached: None,
+                in_flight: None,
+            }),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(crate) fn get(&self, generation: u32) -> Option<std::sync::Arc<T>> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .cached
+            .as_ref()
+            .filter(|(cached_gen, _)| *cached_gen == generation)
+            .map(|(_, value)| std::sync::Arc::clone(value))
+    }
+
+    /// Return a cached value at `>= generation`, wait for an in-flight leader,
+    /// or claim leadership to decode `generation`.
+    pub(crate) fn acquire_or_wait(&self, generation: u32) -> SingleflightAcquire<'_, T> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some((cached_gen, value)) = state.cached.as_ref() {
+                if *cached_gen >= generation {
+                    return SingleflightAcquire::Hit(*cached_gen, std::sync::Arc::clone(value));
+                }
+            }
+            if state.in_flight.is_none() {
+                state.in_flight = Some(generation);
+                return SingleflightAcquire::Leader(SingleflightLeaderGuard {
+                    cache: self,
+                    generation,
+                    completed: false,
+                });
+            }
+            state = self
+                .cv
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Return a cached value matching `== generation`, wait for an in-flight
+    /// leader, or claim leadership to decode `generation`.
+    pub(crate) fn acquire_or_wait_exact(&self, generation: u32) -> SingleflightAcquire<'_, T> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some((cached_gen, value)) = state.cached.as_ref() {
+                if *cached_gen == generation {
+                    return SingleflightAcquire::Hit(*cached_gen, std::sync::Arc::clone(value));
+                }
+            }
+            if state.in_flight.is_none() {
+                state.in_flight = Some(generation);
+                return SingleflightAcquire::Leader(SingleflightLeaderGuard {
+                    cache: self,
+                    generation,
+                    completed: false,
+                });
+            }
+            state = self
+                .cv
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Like [`Self::acquire_or_wait`], polling `stop` outside the mutex while
+    /// waiting for an in-flight leader so cancelled callers never block.
+    pub(crate) fn acquire_or_wait_until(
+        &self,
+        generation: u32,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Option<SingleflightAcquire<'_, T>> {
+        loop {
+            if stop() {
+                return None;
+            }
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_gen, value)) = state.cached.as_ref() {
+                if *cached_gen >= generation {
+                    return Some(SingleflightAcquire::Hit(
+                        *cached_gen,
+                        std::sync::Arc::clone(value),
+                    ));
+                }
+            }
+            if state.in_flight.is_none() {
+                let mut state = state;
+                state.in_flight = Some(generation);
+                return Some(SingleflightAcquire::Leader(SingleflightLeaderGuard {
+                    cache: self,
+                    generation,
+                    completed: false,
+                }));
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(state, std::time::Duration::from_millis(5))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(guard);
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.cached = None;
+    }
+
+    pub(crate) fn clear_if_generation(&self, generation: u32) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .cached
+            .as_ref()
+            .is_some_and(|(cached_gen, _)| *cached_gen == generation)
+        {
+            state.cached = None;
+        }
+    }
+}
+
+/// Process-local per-generation caches shared across sibling [`Store`] handles
+/// opened on the same store file (e.g., within `StoreLru` or `DaemonReaderPool`).
+///
+/// Connection-local `ConnectionStamp` caches (`generation_checks` and
+/// `store_health_cache`) remain private to each `Store`.
+pub struct SharedGenerationCaches {
+    edge_index: SingleflightCache<GenerationEdges>,
+    summary_snapshot: SingleflightCache<crate::summary_snapshot::GenerationSummarySnapshot>,
+    scoped_attribution_cache: SingleflightCache<crate::scoped_attribution::ScopedAttributionIndex>,
+    docstrings_cache: SingleflightCache<std::collections::HashMap<String, String>>,
+    generation_counts: Mutex<Option<(u32, usize, usize)>>,
+    fts_reachable: Mutex<Option<Keyed<usize>>>,
+    generation_analysis_status: Mutex<Option<Keyed<AnalysisStatus, i64>>>,
+    source_freshness_cache: Mutex<Option<CachedSourceFreshness>>,
+    source_freshness_watcher_live: std::sync::atomic::AtomicBool,
+    lazy_walk: Mutex<LazyWalk>,
+}
+
+impl SharedGenerationCaches {
+    pub fn new() -> Self {
+        Self {
+            edge_index: SingleflightCache::new(),
+            summary_snapshot: SingleflightCache::new(),
+            scoped_attribution_cache: SingleflightCache::new(),
+            docstrings_cache: SingleflightCache::new(),
+            generation_counts: Mutex::new(None),
+            fts_reachable: Mutex::new(None),
+            generation_analysis_status: Mutex::new(None),
+            source_freshness_cache: Mutex::new(None),
+            source_freshness_watcher_live: std::sync::atomic::AtomicBool::new(false),
+            lazy_walk: Mutex::new(LazyWalk::default()),
+        }
+    }
+
+    pub(crate) fn clear_after_repair(&self) {
+        if let Ok(mut cache) = self.fts_reachable.lock() {
+            *cache = None;
+        }
+        if let Ok(mut cache) = self.generation_counts.lock() {
+            *cache = None;
+        }
+        self.edge_index.clear();
+        self.summary_snapshot.clear();
+        self.scoped_attribution_cache.clear();
+        self.docstrings_cache.clear();
+        if let Ok(mut cache) = self.generation_analysis_status.lock() {
+            *cache = None;
+        }
+    }
+}
+
+impl Default for SharedGenerationCaches {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub struct Store {
     pub(crate) conn: Mutex<Connection>,
@@ -1186,102 +1444,12 @@ pub struct Store {
     /// Number of `file_payloads.extraction_json` rows decoded by
     /// `latest_extractions_until` on this handle.
     latest_extractions_rows_decoded: std::sync::atomic::AtomicU64,
-    /// The latest generation's full edge set, kept for the life of that
-    /// generation.
+    /// Per-generation decoded graph/query caches and source-freshness state.
     ///
-    /// `latest_edges` re-ran a two-JOIN, fully-ordered scan of every edge on
-    /// **every** request. Measured on this repository (71,598 edges, warm
-    /// daemon): `impact` and `trace` cost 99.6-160 ms *regardless of `--depth`*
-    /// — depth 1, 3 and 8 all landed within noise of each other — because the
-    /// cost is the load, not the traversal.
-    ///
-    /// Caching it also *reduces* memory rather than adding to it, which is the
-    /// opposite of what it looks like. The uncached daemon allocated a fresh
-    /// 71,598-edge vector per query and did not give the memory back: RSS went
-    /// 531.6 MB after startup -> 625.2 MB after 6 queries -> 801.4 MB after 26,
-    /// about 10 MB per query of allocator churn. One retained copy replaces an
-    /// The latest generation's edges and the adjacency over them, keyed by
-    /// generation id.
-    ///
-    /// The one memo of a generation's edges. It used to sit beside a second
-    /// one holding the `Vec<StoredEdge>` it was built from, so the rows were
-    /// retained for the life of the process on top of the index — ~100 MB of
-    /// `String`s that only `latest_edges` ever read again. The index now holds
-    /// the generation's *interned* text and addresses it by rank, so the rows
-    /// are built on demand and only for the edges an answer contains, and one
-    /// memo is enough.
-    ///
-    /// Keyed by generation id, so a build that commits a new generation
-    /// invalidates it by construction — there is no separate invalidation path
-    /// to forget to call. Only the newest generation is held, so the memory is
-    /// bounded by one edge set and not by the number of generations retained.
-    /// The index is unfiltered; `min_confidence` is applied per request against
-    /// the same rounding rule the SQL used, so the answer is unchanged.
-    edge_index: Mutex<Option<(u32, std::sync::Arc<GenerationEdges>)>>,
-    /// The latest loaded per-generation symbol, file-metadata, and bounded
-    /// unattributed-site summary snapshot, keyed by generation id.
-    summary_snapshot: Mutex<
-        Option<(
-            u32,
-            std::sync::Arc<crate::summary_snapshot::GenerationSummarySnapshot>,
-        )>,
-    >,
-    /// The latest loaded per-generation scoped attribution bucket index, keyed
-    /// by generation id.
-    scoped_attribution_cache: Mutex<
-        Option<(
-            u32,
-            std::sync::Arc<crate::scoped_attribution::ScopedAttributionIndex>,
-        )>,
-    >,
-    /// The latest generation's trimmed non-empty docstrings keyed by symbol
-    /// qualified name, cached per generation id.
-    ///
-    /// Keyed by generation id and evicted on commit, so warm `ask` /
-    /// `ask_evidence` calls skip `file_payloads` decompression and JSON
-    /// decoding completely while bounding memory to one generation's
-    /// docstrings.
-    docstrings_cache: Mutex<Option<CachedDocstrings>>,
-    /// `(generation, node_count, edge_count)` for the generation last asked
-    /// about.
-    ///
-    /// `status` is the cheapest question the kernel answers and it scaled with
-    /// the corpus — two `COUNT(*)`s over the generation's whole node and edge
-    /// tables, per call, for numbers that cannot change while the generation
-    /// stands. Rows are only inserted under a *new* generation id and only
-    /// deleted a whole generation at a time, so the id is a complete key: a
-    /// memo under it cannot go stale, it can only be replaced by a newer
-    /// generation's. Only the newest asked-about generation is held, so this is
-    /// three words of memory rather than a map that grows with history.
-    generation_counts: Mutex<Option<(u32, usize, usize)>>,
-    /// Symbols reachable through the full-text index, for a handle that cannot
-    /// stamp the store: read-only, or in memory.
-    ///
-    /// The count is a join over every symbol of the generation, 6.5 ms warm and
-    /// 74 ms cold on this repository's 15,034, against a `status` that otherwise
-    /// costs ~3 ms. A handle that can stamp does not consult this: it counts, and
-    /// the watermark it then leaves on disk answers for the unchanged store. So a
-    /// held count can never be what a watermark is written from.
-    ///
-    /// Unlike `generation_counts` this is not immutable: index damage can arrive
-    /// under a standing generation, from another process. It is therefore keyed
-    /// the way `generation_checks` is, by generation *and* [`ConnectionStamp`],
-    /// and bounded in age by [`GENERATION_CHECK_MAX_AGE`].
-    fts_reachable: Mutex<Option<Keyed<usize>>>,
-    /// The analysis status of the generation last asked about.
-    ///
-    /// Reading it means going to the summary blob, which on the ScholarLM corpus
-    /// is milliseconds, and `devmap status` asks for it on every call. A health
-    /// verdict, so a commit by another connection ends it, as it ends the rest of
-    /// them (see `generation_checks`): `store_health` reads the row afresh after
-    /// one, and the two must not disagree about one store.
-    ///
-    /// This handle's own writes do not end it, so the key is the `data_version`
-    /// alone. A daemon asks on every drain, just after writing its queue, and no
-    /// method of [`Store`] rewrites the status of a generation that stands: a save
-    /// writes it under a new id, and a repair, which can replace the file, clears
-    /// this.
-    generation_analysis_status: Mutex<Option<Keyed<AnalysisStatus, i64>>>,
+    /// Standalone `Store` instances each get a fresh `Arc<SharedGenerationCaches>`.
+    /// Pooled sibling handles opened on the same store file attach to one shared
+    /// container via [`Store::share_caches_from`] or [`Store::attach_shared_caches`].
+    caches: std::sync::Arc<SharedGenerationCaches>,
     /// Whole-generation reads `status` makes on every call.
     ///
     /// Scans of the generation's rows (`generation_files` for the payload
@@ -1303,30 +1471,11 @@ pub struct Store {
     /// surfaces, keyed by `(generation_id, pending_count, ConnectionStamp)`
     /// and bounded in age by [`GENERATION_CHECK_MAX_AGE`].
     store_health_cache: Mutex<Option<CachedStoreHealth>>,
-    /// Last whole-tree source-freshness verdict from [`Store::status`].
-    ///
-    /// Query envelopes read this rather than re-walking the tree: status is the
-    /// surface that verifies; queries disclose the last known verdict for the
-    /// generation they answered from, or an explicit unverified reason when
-    /// nothing has been checked in this process.
-    source_freshness_cache: std::sync::Arc<Mutex<Option<CachedSourceFreshness>>>,
-    /// Whether a live file watcher is reporting this store's edits. Set by the
-    /// daemon for as long as its watcher runs ([`Store::set_watcher_live`]);
-    /// false for the CLI and for an MCP-only process, which nothing watches.
-    /// A verdict remembered while it was true is not aged out (see
-    /// [`SOURCE_FRESHNESS_MAX_AGE`]).
-    source_freshness_watcher_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Whether a query that finds its unwatched verdict aged out (or absent)
     /// may re-run the read-only source-freshness walk itself. Set by long-lived
     /// readers ([`Store::enable_lazy_source_verification`], the MCP server's
     /// store cache); a one-shot CLI process or hook never walks on a query.
     lazy_source_verification: std::sync::atomic::AtomicBool,
-    /// Remembers when the last lazy walk started, so a store walks at most
-    /// once per [`SOURCE_FRESHNESS_MAX_AGE`] however many queries ask. Held
-    /// only to read and write that bookkeeping, never across the walk: a
-    /// query that arrives during a walk reads the cached verdict (and is told
-    /// a walk is running) instead of waiting for it.
-    lazy_walk: Mutex<LazyWalk>,
 }
 
 /// A test's stand-in for the start of a lazy walk; see [`LazyWalk::probe`].
@@ -1344,8 +1493,7 @@ pub(crate) struct LazyWalk {
     /// window so a later query on that generation says so rather than reading
     /// as if no walk had been tried. Cleared when a walk starts.
     pub(crate) last_failure: Option<(u32, String)>,
-    /// Walks started, for tests.
-    #[cfg(test)]
+    /// Walks started on this cache container.
     pub(crate) walks: usize,
     /// Runs in the walk's thread before the walk, with its cancel flag.
     #[cfg(test)]
@@ -4409,3 +4557,7 @@ mod ledger_read_plan_tests;
 #[cfg(feature = "parse")]
 #[path = "db/tests/scoped_read_tests.rs"]
 mod scoped_read_tests;
+
+#[cfg(test)]
+#[path = "db/tests/shared_cache_tests.rs"]
+mod shared_cache_tests;

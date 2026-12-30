@@ -854,7 +854,10 @@ with an absolute repository path."
             ),
             None => StoreLease::detached(store),
         };
-        let open_reserved = |key: PathBuf, epoch: u64| -> Result<StoreLease, String> {
+        let open_reserved = |key: PathBuf,
+                             epoch: u64,
+                             shared_caches: Arc<devmap_store::SharedGenerationCaches>|
+         -> Result<StoreLease, String> {
             let reservation = OpenReservation::new(
                 Arc::downgrade(&self.opened),
                 Arc::clone(&self.pool_notify),
@@ -862,8 +865,8 @@ with an absolute repository path."
                 epoch,
             );
             let stamp_before = self.probe_damage_stamp(&key);
-            let store = match open_mcp_store_classified_with(store_path, POOLED_READER_MEMORY) {
-                Ok(store) => Arc::new(store),
+            let mut store = match open_mcp_store_classified_with(store_path, POOLED_READER_MEMORY) {
+                Ok(store) => store,
                 Err(failure) => {
                     if failure.corrupt {
                         self.remember_damage(
@@ -876,7 +879,8 @@ with an absolute repository path."
                     return Err(failure.message);
                 }
             };
-            Ok(reservation.into_lease(store))
+            store.attach_shared_caches(shared_caches);
+            Ok(reservation.into_lease(Arc::new(store)))
         };
 
         let cached_key = crate::lock_recover(&self.aliases).get(store_path).cloned();
@@ -907,10 +911,11 @@ with an absolute repository path."
                 PoolCheckout::NeedOpen {
                     key,
                     epoch,
+                    shared_caches,
                     dropped,
                 } => {
                     drop(dropped);
-                    return open_reserved(key, epoch).map(Some);
+                    return open_reserved(key, epoch, shared_caches).map(Some);
                 }
                 PoolCheckout::Full { dropped } => {
                     drop(dropped);
@@ -962,11 +967,12 @@ with an absolute repository path."
                     PoolCheckout::NeedOpen {
                         key: pool_key,
                         epoch,
+                        shared_caches,
                         dropped,
                     } => {
                         drop(dropped);
                         self.remember_alias(store_path, candidate);
-                        return open_reserved(pool_key, epoch).map(Some);
+                        return open_reserved(pool_key, epoch, shared_caches).map(Some);
                     }
                     PoolCheckout::Full { dropped } => {
                         drop(dropped);
@@ -986,8 +992,8 @@ with an absolute repository path."
             _ => return Err(explain_absence(store_path)),
         };
         let stamp_before = self.probe_damage_stamp(&key);
-        let store = match open_mcp_store_classified_with(store_path, POOLED_READER_MEMORY) {
-            Ok(store) => Arc::new(store),
+        let mut store = match open_mcp_store_classified_with(store_path, POOLED_READER_MEMORY) {
+            Ok(store) => store,
             Err(failure) => {
                 if failure.corrupt {
                     self.remember_damage(store_path, DamageKind::File, stamp_before, &failure.raw);
@@ -995,11 +1001,15 @@ with an absolute repository path."
                 return Err(failure.message);
             }
         };
-        let (lease_meta, evicted) = {
+        let (lease_meta, shared_caches, evicted) = {
             let mut cache = crate::lock_recover(&self.opened);
             cache.attach_checked_out(key.clone(), identity)
         };
         drop(evicted);
+        if let Some(shared) = shared_caches {
+            store.attach_shared_caches(shared);
+        }
+        let store = Arc::new(store);
         self.remember_alias(store_path, &key);
         self.sweeper
             .get_or_init(|| IdleSweeper::start(Arc::downgrade(&self.opened), STORE_IDLE_SWEEP));

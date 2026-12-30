@@ -5034,9 +5034,9 @@ struct ReaderPoolState {
 /// The daemon keeps its dedicated read-write `primary` `Arc<Store>` for the
 /// file watcher (`enqueue_pending_paths_under_root`), `WatcherLive`, and
 /// background `drain_pending_batch`. Concurrent IPC queries check out separate
-/// read-only WAL handles from this pool (sharing `primary`'s in-memory
-/// source-freshness verdict cache and live-watcher flag via
-/// [`Store::share_freshness_state_from`]) so reads never stall behind
+/// read-only WAL handles from this pool (sharing `primary`'s per-generation
+/// decoded caches, source-freshness verdict cache, and live-watcher flag via
+/// [`Store::share_caches_from`]) so reads never stall behind
 /// `Store::save_generation_tuned` or behind each other.
 ///
 /// For in-memory stores (`store_path == None`), or if opening a read-only
@@ -5133,7 +5133,7 @@ impl DaemonReaderPool {
                 };
                 match Store::open_read_only_with(path, crate::repo_scope::POOLED_READER_MEMORY) {
                     Ok(mut reader) => {
-                        reader.share_freshness_state_from(&self.primary);
+                        reader.share_caches_from(&self.primary);
                         Some(reservation.into_lease(Arc::new(reader)))
                     }
                     Err(error) => {

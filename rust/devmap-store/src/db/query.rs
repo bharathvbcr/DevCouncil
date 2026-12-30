@@ -4,9 +4,10 @@ use super::{
     lock_conn, refusal, sqlite_limit, stored_symbol_from_row, AskFtsCandidate, AskFtsOptions,
     AskFtsPage, CallersPage, DeadFilter, DeadPage, EdgeSide, FileEdges, GenerationKindStats,
     IndexedFiles, Keyed, KeywordNarrowing, LiteralPage, PathRanks, PrecomputedIntelMeta,
-    SearchNarrowing, SearchPage, Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol,
-    StoredSymbolDefinition, ASK_BODY_FTS_ORD_SQL, ASK_BODY_FTS_PAYLOAD_SQL, ASK_FTS_ORD_SQL,
-    ASK_FTS_PAYLOAD_SQL, FILE_PAYLOAD_IN, FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
+    SearchNarrowing, SearchPage, SingleflightAcquire, Store, StoredEdge, StoredFile, StoredLiteral,
+    StoredSymbol, StoredSymbolDefinition, ASK_BODY_FTS_ORD_SQL, ASK_BODY_FTS_PAYLOAD_SQL,
+    ASK_FTS_ORD_SQL, ASK_FTS_PAYLOAD_SQL, FILE_PAYLOAD_IN, FTS_ORD_SQL, FTS_PAYLOAD_SQL,
+    LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
 use devmap_analyze::bloat::SymbolSizeRecord;
@@ -1312,13 +1313,15 @@ impl Store {
         let Some(current) = current else {
             return Ok(Some(std::sync::Arc::new(std::collections::HashMap::new())));
         };
-        if let Ok(cache) = self.docstrings_cache.lock() {
-            if let Some((generation, docstrings)) = cache.as_ref() {
-                if *generation == current {
-                    return Ok(Some(std::sync::Arc::clone(docstrings)));
-                }
-            }
-        }
+        let leader = match self
+            .caches
+            .docstrings_cache
+            .acquire_or_wait_until(current, stop)
+        {
+            None => return Ok(None),
+            Some(SingleflightAcquire::Hit(_, docstrings)) => return Ok(Some(docstrings)),
+            Some(SingleflightAcquire::Leader(guard)) => guard,
+        };
 
         let (gen, docstrings) = {
             let conn = lock_conn(&self.conn)?;
@@ -1359,9 +1362,7 @@ impl Store {
             (gen, std::sync::Arc::new(docstrings))
         };
 
-        if let Ok(mut cache) = self.docstrings_cache.lock() {
-            *cache = Some((gen, std::sync::Arc::clone(&docstrings)));
-        }
+        leader.publish(gen, std::sync::Arc::clone(&docstrings));
         Ok(Some(docstrings))
     }
 
@@ -1882,26 +1883,22 @@ impl Store {
         let Some(current) = current else {
             return Ok(Some(Vec::new()));
         };
-        if let Ok(cache) = self.edge_index.lock() {
-            if let Some((generation, index)) = cache.as_ref() {
-                if *generation == current {
-                    let mut out = Vec::new();
-                    for eid in 0..index.len() as u32 {
-                        if eid & 1023 == 0 && cancelled() {
-                            return Ok(None);
-                        }
-                        let kind = index.kind(eid);
-                        if kinds.contains(&kind) {
-                            out.push((
-                                index.source_symbol(eid).to_string(),
-                                index.target_symbol(eid).to_string(),
-                                kind,
-                            ));
-                        }
-                    }
-                    return Ok(Some(out));
+        if let Some(index) = self.caches.edge_index.get(current) {
+            let mut out = Vec::new();
+            for eid in 0..index.len() as u32 {
+                if eid & 1023 == 0 && cancelled() {
+                    return Ok(None);
+                }
+                let kind = index.kind(eid);
+                if kinds.contains(&kind) {
+                    out.push((
+                        index.source_symbol(eid).to_string(),
+                        index.target_symbol(eid).to_string(),
+                        kind,
+                    ));
                 }
             }
+            return Ok(Some(out));
         }
         let conn = lock_conn(&self.conn)?;
         let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
@@ -1964,13 +1961,10 @@ impl Store {
         let Some(current) = current else {
             return Ok(None);
         };
-        if let Ok(cache) = self.edge_index.lock() {
-            if let Some((generation, index)) = cache.as_ref() {
-                if *generation == current {
-                    return Ok(Some((current, std::sync::Arc::clone(index))));
-                }
-            }
-        }
+        let leader = match self.caches.edge_index.acquire_or_wait(current) {
+            SingleflightAcquire::Hit(gen, index) => return Ok(Some((gen, index))),
+            SingleflightAcquire::Leader(guard) => guard,
+        };
         let loaded_pair = match self.latest_edge_snapshot_uncached()? {
             Some(pair) => Some(pair),
             None => self.latest_edge_index_uncached()?,
@@ -1979,9 +1973,7 @@ impl Store {
             return Ok(None);
         };
         let index = std::sync::Arc::new(index);
-        if let Ok(mut cache) = self.edge_index.lock() {
-            *cache = Some((loaded, std::sync::Arc::clone(&index)));
-        }
+        leader.publish(loaded, std::sync::Arc::clone(&index));
         Ok(Some((loaded, index)))
     }
 
@@ -2068,30 +2060,31 @@ impl Store {
         &self,
         generation: u32,
     ) -> Result<Option<std::sync::Arc<crate::summary_snapshot::GenerationSummarySnapshot>>> {
-        // Fast path: return cached snapshot if it matches `generation` AND
-        // `generation` still exists in `generations` (so a pruned generation
-        // never serves a stale cached summary).
-        if let Ok(cache) = self.summary_snapshot.lock() {
-            if let Some((cached_gen, snapshot)) = cache.as_ref() {
-                if *cached_gen == generation {
+        // Fast path + singleflight: clone the Arc and drop the cache mutex
+        // before acquiring `self.conn` so lock ordering is strictly
+        // `conn -> SharedGenerationCaches`.
+        let leader = match self
+            .caches
+            .summary_snapshot
+            .acquire_or_wait_exact(generation)
+        {
+            SingleflightAcquire::Hit(_, snapshot) => {
+                let exists: bool = {
                     let conn = lock_conn(&self.conn)?;
-                    let exists: bool = conn.query_row(
+                    conn.query_row(
                         "SELECT EXISTS(SELECT 1 FROM generations WHERE id = ?1)",
                         params![generation],
                         |row| row.get(0),
-                    )?;
-                    if exists {
-                        return Ok(Some(std::sync::Arc::clone(snapshot)));
-                    }
-                    drop(conn);
-                    drop(cache);
-                    if let Ok(mut cache) = self.summary_snapshot.lock() {
-                        *cache = None;
-                    }
-                    return Ok(None);
+                    )?
+                };
+                if exists {
+                    return Ok(Some(snapshot));
                 }
+                self.caches.summary_snapshot.clear_if_generation(generation);
+                return Ok(None);
             }
-        }
+            SingleflightAcquire::Leader(guard) => guard,
+        };
 
         let decoded = {
             let conn = lock_conn(&self.conn)?;
@@ -2125,9 +2118,7 @@ impl Store {
             }
         };
 
-        if let Ok(mut cache) = self.summary_snapshot.lock() {
-            *cache = Some((generation, std::sync::Arc::clone(&decoded)));
-        }
+        leader.publish(generation, std::sync::Arc::clone(&decoded));
         Ok(Some(decoded))
     }
 
@@ -2144,27 +2135,30 @@ impl Store {
         &self,
         generation: u32,
     ) -> Result<Option<std::sync::Arc<crate::scoped_attribution::ScopedAttributionIndex>>> {
-        if let Ok(cache) = self.scoped_attribution_cache.lock() {
-            if let Some((cached_gen, index)) = cache.as_ref() {
-                if *cached_gen == generation {
+        let leader = match self
+            .caches
+            .scoped_attribution_cache
+            .acquire_or_wait_exact(generation)
+        {
+            SingleflightAcquire::Hit(_, index) => {
+                let exists: bool = {
                     let conn = lock_conn(&self.conn)?;
-                    let exists: bool = conn.query_row(
+                    conn.query_row(
                         "SELECT EXISTS(SELECT 1 FROM generations WHERE id = ?1)",
                         params![generation],
                         |row| row.get(0),
-                    )?;
-                    if exists {
-                        return Ok(Some(std::sync::Arc::clone(index)));
-                    }
-                    drop(conn);
-                    drop(cache);
-                    if let Ok(mut cache) = self.scoped_attribution_cache.lock() {
-                        *cache = None;
-                    }
-                    return Ok(None);
+                    )?
+                };
+                if exists {
+                    return Ok(Some(index));
                 }
+                self.caches
+                    .scoped_attribution_cache
+                    .clear_if_generation(generation);
+                return Ok(None);
             }
-        }
+            SingleflightAcquire::Leader(guard) => guard,
+        };
 
         let loaded = {
             let conn = lock_conn(&self.conn)?;
@@ -2182,9 +2176,7 @@ impl Store {
             ))
         };
 
-        if let Ok(mut cache) = self.scoped_attribution_cache.lock() {
-            *cache = Some((generation, std::sync::Arc::clone(&loaded)));
-        }
+        leader.publish(generation, std::sync::Arc::clone(&loaded));
         Ok(Some(loaded))
     }
 
