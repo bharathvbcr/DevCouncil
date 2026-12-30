@@ -56,10 +56,15 @@ use devmap_extract::model::{Confidence, EdgeKind, Extraction};
 #[cfg(feature = "parse")]
 use devmap_resolve::interned::{
     EdgeRef, InternedResolutionResult, InternedResolvedEdge, InternedUnresolvedReference,
-    ResolutionPool, ResolutionView, UnresolvedClassRef, UnresolvedRef,
+    ResolutionPool, ResolutionView,
 };
+#[cfg(all(test, feature = "parse"))]
+use devmap_resolve::interned::{UnresolvedClassRef, UnresolvedRef};
 #[cfg(feature = "parse")]
-use devmap_resolve::model::{AccessMode, Evidence, Resolution, UnresolvedKind};
+use devmap_resolve::model::{
+    AccessMode, Evidence, LangFamily, Resolution, ResolutionKind, ResolutionSource,
+    UnresolvedClass, UnresolvedKind,
+};
 #[cfg(feature = "parse")]
 use devmap_resolve::resolver::{
     DeltaIndexOutcome, ResolutionBudgetUsage, ResolutionEdgesSnapshot, ResolutionMetaSnapshot,
@@ -205,7 +210,7 @@ impl<'a> From<EdgeRef<'a>> for WireResolvedEdge<'a> {
 
 /// Zero-copy wire wrapper matching [`devmap_resolve::model::UnresolvedClass`]
 /// variant order for byte-for-byte identical `bincodec` serialization.
-#[cfg(feature = "parse")]
+#[cfg(all(test, feature = "parse"))]
 #[derive(serde::Serialize)]
 enum WireUnresolvedClass<'a> {
     Builtin,
@@ -219,7 +224,7 @@ enum WireUnresolvedClass<'a> {
     Unresolved,
 }
 
-#[cfg(feature = "parse")]
+#[cfg(all(test, feature = "parse"))]
 impl<'a> From<UnresolvedClassRef<'a>> for WireUnresolvedClass<'a> {
     #[inline]
     fn from(class: UnresolvedClassRef<'a>) -> Self {
@@ -239,7 +244,7 @@ impl<'a> From<UnresolvedClassRef<'a>> for WireUnresolvedClass<'a> {
 
 /// Zero-copy wire wrapper matching [`UnresolvedReference`] field order
 /// (`site` is `#[serde(skip)]` on `UnresolvedReference`).
-#[cfg(feature = "parse")]
+#[cfg(all(test, feature = "parse"))]
 #[derive(serde::Serialize)]
 struct WireUnresolvedReference<'a> {
     source_file: &'a str,
@@ -251,7 +256,7 @@ struct WireUnresolvedReference<'a> {
     receiver: Option<&'a str>,
 }
 
-#[cfg(feature = "parse")]
+#[cfg(all(test, feature = "parse"))]
 impl<'a> From<UnresolvedRef<'a>> for WireUnresolvedReference<'a> {
     #[inline]
     fn from(u: UnresolvedRef<'a>) -> Self {
@@ -385,8 +390,8 @@ impl Drop for TempBlobFile {
 }
 
 /// RAII temporary zstd sidecar holding pre-encoded per-file `(file_path,
-/// deps_blob, unresolved_blob)` chunks produced by Stage 2 streaming resolution
-/// for `delta_file_state`.
+/// deps_blob)` chunks produced by Stage 2 streaming resolution for
+/// `delta_file_state`.
 ///
 /// Unlinks the backing file automatically on [`Drop`].
 #[derive(Debug)]
@@ -411,13 +416,13 @@ impl StreamedDeltaFileState {
         &self.path
     }
 
-    /// Stream framed chunks of `(file_path, deps_blob, unresolved_blob)` from
-    /// the temporary zstd sidecar without loading all rows into memory at once,
-    /// pipelining decompression on a background thread.
+    /// Stream framed chunks of `(file_path, deps_blob)` from the temporary
+    /// zstd sidecar without loading all rows into memory at once, pipelining
+    /// decompression on a background thread.
     #[cfg(feature = "parse")]
     pub(crate) fn for_each_chunk<F>(&self, mut on_chunk: F) -> Result<(), String>
     where
-        F: FnMut(Vec<(String, Vec<u8>, Vec<u8>)>) -> Result<(), String>,
+        F: FnMut(Vec<(String, Vec<u8>)>) -> Result<(), String>,
     {
         use std::io::Read;
         let file = std::fs::File::open(&self.path).map_err(|e| {
@@ -433,8 +438,7 @@ impl StreamedDeltaFileState {
             )
         })?;
         let path = &self.path;
-        let (tx, rx) =
-            std::sync::mpsc::sync_channel::<Result<Vec<(String, Vec<u8>, Vec<u8>)>, String>>(0);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<(String, Vec<u8>)>, String>>(0);
         let res = std::thread::scope(|scope| {
             scope.spawn(move || {
                 let mut decoder = decoder;
@@ -460,10 +464,9 @@ impl StreamedDeltaFileState {
                         )));
                         return;
                     }
-                    match devmap_resolve::resolver::bincodec::from_bytes::<
-                        Vec<(String, Vec<u8>, Vec<u8>)>,
-                    >(&payload)
-                    {
+                    match devmap_resolve::resolver::bincodec::from_bytes::<Vec<(String, Vec<u8>)>>(
+                        &payload,
+                    ) {
                         Ok(decoded) => {
                             if tx.send(Ok(decoded)).is_err() {
                                 return;
@@ -1712,64 +1715,31 @@ impl Store {
         }
 
         if let Some(streamed) = streamed_file_state {
-            let mut edges_by_file: std::collections::HashMap<
-                &str,
-                Vec<devmap_resolve::EdgeRef<'_>>,
-            > = std::collections::HashMap::new();
-            for edge in resolution.edges_iter() {
-                if edge.edge_kind == EdgeKind::WiredTo {
-                    continue;
-                }
-                edges_by_file
-                    .entry(edge.source_file)
-                    .or_default()
-                    .push(edge);
-            }
-
             let mut upsert_stmt = tx.prepare(
                 "INSERT INTO delta_file_state
                     (file_id, generation_id, deps_blob, edges_blob, unresolved_blob)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 VALUES (?1, ?2, ?3, x'', x'')
                  ON CONFLICT(file_id) DO UPDATE SET
                     generation_id = excluded.generation_id,
                     deps_blob = excluded.deps_blob,
-                    edges_blob = excluded.edges_blob,
-                    unresolved_blob = excluded.unresolved_blob",
+                    edges_blob = x'',
+                    unresolved_blob = x''",
             )?;
 
-            type EncodedDeltaRow = (String, Vec<u8>, Vec<u8>, Vec<u8>);
+            type EncodedDeltaRow = (String, Vec<u8>);
             let mut sql_err: Option<rusqlite::Error> = None;
             let stream_res = streamed.for_each_chunk(|chunk| {
                 let encoded: Result<Vec<EncodedDeltaRow>, String> = chunk
                     .into_par_iter()
-                    .map(|(path, raw_deps, unresolved_blob)| {
+                    .map(|(path, raw_deps)| {
                         // Spilled as raw ids, before the dictionary existed.
                         let deps_blob =
                             encode_deps_blob(&decode_raw_le_u64s(&raw_deps)?, &deps_dict_lookup)?;
-                        let file_edges = edges_by_file
-                            .get(path.as_str())
-                            .map_or(&[][..], Vec::as_slice);
-                        let owned_edges: Vec<ResolvedEdge> = file_edges
-                            .iter()
-                            .map(|e| ResolvedEdge {
-                                source_file: e.source_file.to_string(),
-                                target_file: e.target_file.to_string(),
-                                source_symbol: e.source_symbol.to_string(),
-                                target_symbol: e.target_symbol.to_string(),
-                                edge_kind: e.edge_kind,
-                                confidence: e.confidence,
-                                resolution: e.resolution.map(|r| std::sync::Arc::new(r.clone())),
-                                evidence: e.evidence,
-                                details: e.details.map(str::to_string),
-                                access_mode: e.access_mode,
-                            })
-                            .collect();
-                        let edges_blob = encode_zst_bincode(&owned_edges)?;
-                        Ok((path, deps_blob, edges_blob, unresolved_blob))
+                        Ok((path, deps_blob))
                     })
                     .collect();
                 let encoded = encoded?;
-                for (path, deps_blob, edges_blob, unresolved_blob) in encoded {
+                for (path, deps_blob) in encoded {
                     let file_id = match Self::ensure_path_id_cached(tx, path_ids, &path) {
                         Ok(id) => id,
                         Err(err) => {
@@ -1780,9 +1750,7 @@ impl Store {
                     if let Err(err) = upsert_stmt.execute(params![
                         file_id,
                         i64::from(gen_id),
-                        deps_blob.as_slice(),
-                        edges_blob.as_slice(),
-                        unresolved_blob.as_slice(),
+                        deps_blob.as_slice()
                     ]) {
                         sql_err = Some(err);
                         return Err("sqlite upsert error".to_string());
@@ -1800,30 +1768,6 @@ impl Store {
             return Ok(());
         }
 
-        // Group edge indices (excluding WiredTo) and unresolved indices by
-        // source_file only for the target files being written in this transaction.
-        let mut edges_by_file: HashMap<&str, Vec<usize>> =
-            HashMap::with_capacity(delta.affected_file_deps.len());
-        let mut unresolved_by_file: HashMap<&str, Vec<usize>> =
-            HashMap::with_capacity(delta.affected_file_deps.len());
-        for path in delta.affected_file_deps.keys() {
-            edges_by_file.insert(path.as_str(), Vec::new());
-            unresolved_by_file.insert(path.as_str(), Vec::new());
-        }
-        for (idx, edge) in resolution.edges_iter().enumerate() {
-            if edge.edge_kind == EdgeKind::WiredTo {
-                continue;
-            }
-            if let Some(bucket) = edges_by_file.get_mut(edge.source_file) {
-                bucket.push(idx);
-            }
-        }
-        for (idx, unresolved) in resolution.unresolved_iter().enumerate() {
-            if let Some(bucket) = unresolved_by_file.get_mut(unresolved.source_file) {
-                bucket.push(idx);
-            }
-        }
-
         let work: Vec<(&str, &[u64])> = delta
             .affected_file_deps
             .iter()
@@ -1833,44 +1777,26 @@ impl Store {
         let mut upsert_stmt = tx.prepare(
             "INSERT INTO delta_file_state
                 (file_id, generation_id, deps_blob, edges_blob, unresolved_blob)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+             VALUES (?1, ?2, ?3, x'', x'')
              ON CONFLICT(file_id) DO UPDATE SET
                 generation_id = excluded.generation_id,
                 deps_blob = excluded.deps_blob,
-                edges_blob = excluded.edges_blob,
-                unresolved_blob = excluded.unresolved_blob",
+                edges_blob = x'',
+                unresolved_blob = x''",
         )?;
 
-        type EncodedFileRow<'a> = (&'a str, Vec<u8>, Vec<u8>, Vec<u8>);
+        type EncodedFileRow<'a> = (&'a str, Vec<u8>);
         for batch in work.chunks(DELTA_STREAM_BATCH_FILES) {
             let encoded: Result<Vec<EncodedFileRow<'_>>, String> = batch
                 .par_iter()
                 .map(|&(path, deps)| {
                     let deps_blob = encode_deps_blob(deps, &deps_dict_lookup)?;
-                    let edge_indices = edges_by_file.get(path).map_or(&[][..], Vec::as_slice);
-                    let file_edges: Vec<WireResolvedEdge<'_>> = edge_indices
-                        .iter()
-                        .map(|&idx| WireResolvedEdge::from(resolution.edge_at(idx)))
-                        .collect();
-                    let unres_indices = unresolved_by_file.get(path).map_or(&[][..], Vec::as_slice);
-                    let file_unresolved: Vec<WireUnresolvedReference<'_>> = unres_indices
-                        .iter()
-                        .map(|&idx| WireUnresolvedReference::from(resolution.unresolved_at(idx)))
-                        .collect();
-                    let edges_blob = encode_zst_bincode(&file_edges)?;
-                    let unresolved_blob = encode_zst_bincode(&file_unresolved)?;
-                    Ok((path, deps_blob, edges_blob, unresolved_blob))
+                    Ok((path, deps_blob))
                 })
                 .collect();
-            for (path, deps_blob, edges_blob, unresolved_blob) in encoded.map_err(refusal)? {
+            for (path, deps_blob) in encoded.map_err(refusal)? {
                 let file_id = Self::ensure_path_id_cached(tx, path_ids, path)?;
-                upsert_stmt.execute(params![
-                    file_id,
-                    i64::from(gen_id),
-                    deps_blob,
-                    edges_blob,
-                    unresolved_blob,
-                ])?;
+                upsert_stmt.execute(params![file_id, i64::from(gen_id), deps_blob])?;
             }
         }
         Ok(())
@@ -2502,18 +2428,19 @@ impl Store {
 
     /// Load [`ResolutionEdgesSnapshot`] (non-`WiredTo` edges and unresolved
     /// references in deterministic `source_file` order) plus the previous
-    /// generation's `WiredTo` edges from SQLite, decoding per-file blobs in
-    /// parallel on Rayon after releasing the SQLite connection lock.
+    /// generation's `WiredTo` edges from SQLite, reconstructing live rows from
+    /// canonical `edge_facts` and `ledger_rows` when `delta_file_state` blobs
+    /// are empty (`x''`), and falling back to decoding legacy non-empty blobs.
     pub fn load_delta_resolution_edges(
         &self,
     ) -> Result<(ResolutionEdgesSnapshot, Vec<ResolvedEdge>), String> {
-        type RawEdgeBlobs = Vec<(Vec<u8>, Vec<u8>)>;
-        let (wired_to_blob, raw_rows): (Vec<u8>, RawEdgeBlobs) = {
+        type DeltaFileBlobRow = (i64, String, Vec<u8>, Vec<u8>);
+        let (wired_to_blob, file_rows): (Vec<u8>, Vec<DeltaFileBlobRow>) = {
             let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
             let wired_to_blob = Self::read_latest_wired_to_edges_blob(&conn)?;
             let mut stmt = conn
                 .prepare(
-                    "SELECT d.edges_blob, d.unresolved_blob
+                    "SELECT d.file_id, p.path, d.edges_blob, d.unresolved_blob
                        FROM delta_file_state d
                        JOIN paths p ON p.id = d.file_id
                       ORDER BY p.path",
@@ -2521,7 +2448,12 @@ impl Store {
                 .map_err(|e| format!("prepare delta_file_state edges query: {e}"))?;
             let rows = stmt
                 .query_map([], |row| {
-                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                    ))
                 })
                 .map_err(|e| format!("query delta_file_state edges: {e}"))?;
             let mut raw = Vec::new();
@@ -2532,35 +2464,64 @@ impl Store {
         };
 
         self.delta_file_state_rows_decoded
-            .fetch_add(raw_rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(file_rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
 
         let wired_to: Vec<ResolvedEdge> = decode_zst_bincode(&wired_to_blob)?;
-        type DecodedFileEdges = (Vec<ResolvedEdge>, Vec<UnresolvedReference>);
-        let decoded: Result<Vec<DecodedFileEdges>, String> = raw_rows
-            .into_par_iter()
-            .map(|(edges_blob, unresolved_blob)| {
+        if file_rows.is_empty() {
+            return Ok((
+                ResolutionEdgesSnapshot {
+                    edges: Vec::new(),
+                    unresolved: Vec::new(),
+                },
+                wired_to,
+            ));
+        }
+
+        let any_non_empty_blob = file_rows
+            .iter()
+            .any(|(_, _, eb, ub)| !eb.is_empty() || !ub.is_empty());
+
+        if !any_non_empty_blob {
+            let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
+            let mut res_cache = HashMap::new();
+            let mut text_cache = LedgerTextCache::default();
+            let edges = load_all_canonical_delta_edges(&conn, &mut res_cache)?;
+            let unresolved = load_all_canonical_delta_unresolved(&conn, &mut text_cache)?;
+            return Ok((ResolutionEdgesSnapshot { edges, unresolved }, wired_to));
+        }
+
+        let mut edges = Vec::new();
+        let mut unresolved = Vec::new();
+        let mut res_cache = HashMap::new();
+        let mut text_cache = LedgerTextCache::default();
+        let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
+        for (file_id, _path, edges_blob, unresolved_blob) in file_rows {
+            if !edges_blob.is_empty() {
                 let file_edges: Vec<ResolvedEdge> = decode_zst_bincode(&edges_blob)?;
+                edges.extend(file_edges);
+            } else {
+                load_canonical_edges_for_file_ids(&conn, &[file_id], &mut res_cache, &mut edges)?;
+            }
+            if !unresolved_blob.is_empty() {
                 let file_unresolved: Vec<UnresolvedReference> =
                     decode_zst_bincode(&unresolved_blob)?;
-                Ok((file_edges, file_unresolved))
-            })
-            .collect();
-        let decoded = decoded?;
-
-        let total_edges: usize = decoded.iter().map(|(e, _)| e.len()).sum();
-        let total_unresolved: usize = decoded.iter().map(|(_, u)| u.len()).sum();
-        let mut edges = Vec::with_capacity(total_edges);
-        let mut unresolved = Vec::with_capacity(total_unresolved);
-        for (file_edges, file_unresolved) in decoded {
-            edges.extend(file_edges);
-            unresolved.extend(file_unresolved);
+                unresolved.extend(file_unresolved);
+            } else {
+                load_canonical_unresolved_for_file_ids(
+                    &conn,
+                    &[file_id],
+                    &mut text_cache,
+                    &mut unresolved,
+                )?;
+            }
         }
         Ok((ResolutionEdgesSnapshot { edges, unresolved }, wired_to))
     }
 
-    /// Stream non-`WiredTo` edges and unresolved references from SQLite
-    /// `delta_file_state` in bounded 256-file batches, skipping any path in
-    /// `exclude_paths`, and intern them directly into an
+    /// Stream non-`WiredTo` edges and unresolved references from canonical
+    /// SQLite tables (`edge_facts` and `ledger_rows`, with legacy fallback for
+    /// non-empty `delta_file_state` blobs) in bounded 256-file batches,
+    /// skipping any path in `exclude_paths`, and intern them directly into an
     /// [`InternedResolutionResult`] so owned `Vec<ResolvedEdge>` /
     /// `Vec<UnresolvedReference>` never accumulate for the full corpus.
     pub fn load_delta_resolution_edges_interned(
@@ -2598,9 +2559,11 @@ impl Store {
         let mut pool = ResolutionPool::new();
         let mut interned_edges: Vec<InternedResolvedEdge> = Vec::new();
         let mut interned_unresolved: Vec<InternedUnresolvedReference> = Vec::new();
+        let mut res_cache = HashMap::new();
+        let mut text_cache = LedgerTextCache::default();
 
         for chunk in ordered_file_ids.chunks(DELTA_STREAM_BATCH_FILES) {
-            let raw_batch: Vec<(Vec<u8>, Vec<u8>)> = {
+            let (chunk_edges, chunk_unresolved) = {
                 let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
                 let mut stmt = conn
                     .prepare_cached(
@@ -2609,45 +2572,79 @@ impl Store {
                           WHERE file_id = ?1",
                     )
                     .map_err(|e| format!("prepare delta_file_state batch query: {e}"))?;
-                let mut out = Vec::with_capacity(chunk.len());
+                let mut raw_batch: Vec<(i64, Vec<u8>, Vec<u8>)> = Vec::with_capacity(chunk.len());
+                let mut any_non_empty = false;
                 for &file_id in chunk {
-                    let row = stmt
+                    let (eb, ub) = stmt
                         .query_row(params![file_id], |r| {
                             Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
                         })
                         .map_err(|e| format!("read delta_file_state row {file_id}: {e}"))?;
-                    out.push(row);
+                    if !eb.is_empty() || !ub.is_empty() {
+                        any_non_empty = true;
+                    }
+                    raw_batch.push((file_id, eb, ub));
                 }
-                out
+                let mut batch_edges = Vec::new();
+                let mut batch_unresolved = Vec::new();
+                if !any_non_empty {
+                    load_canonical_edges_for_file_ids(
+                        &conn,
+                        chunk,
+                        &mut res_cache,
+                        &mut batch_edges,
+                    )?;
+                    load_canonical_unresolved_for_file_ids(
+                        &conn,
+                        chunk,
+                        &mut text_cache,
+                        &mut batch_unresolved,
+                    )?;
+                } else {
+                    for (file_id, eb, ub) in raw_batch {
+                        if !eb.is_empty() {
+                            let file_edges: Vec<ResolvedEdge> = decode_zst_bincode(&eb)?;
+                            batch_edges.extend(file_edges);
+                        } else {
+                            load_canonical_edges_for_file_ids(
+                                &conn,
+                                &[file_id],
+                                &mut res_cache,
+                                &mut batch_edges,
+                            )?;
+                        }
+                        if !ub.is_empty() {
+                            let file_unresolved: Vec<UnresolvedReference> =
+                                decode_zst_bincode(&ub)?;
+                            batch_unresolved.extend(file_unresolved);
+                        } else {
+                            load_canonical_unresolved_for_file_ids(
+                                &conn,
+                                &[file_id],
+                                &mut text_cache,
+                                &mut batch_unresolved,
+                            )?;
+                        }
+                    }
+                }
+                (batch_edges, batch_unresolved)
             };
 
-            type DecodedFileEdges = (Vec<ResolvedEdge>, Vec<UnresolvedReference>);
-            let decoded: Result<Vec<DecodedFileEdges>, String> = raw_batch
-                .into_par_iter()
-                .map(|(edges_blob, unresolved_blob)| {
-                    let file_edges: Vec<ResolvedEdge> = decode_zst_bincode(&edges_blob)?;
-                    let file_unresolved: Vec<UnresolvedReference> =
-                        decode_zst_bincode(&unresolved_blob)?;
-                    Ok((file_edges, file_unresolved))
-                })
-                .collect();
-            for (file_edges, file_unresolved) in decoded? {
-                interned_edges.reserve(file_edges.len());
-                for edge in &file_edges {
-                    interned_edges.push(InternedResolvedEdge::from_resolved(
-                        edge,
-                        &mut interner,
-                        &mut pool,
-                    ));
-                }
-                interned_unresolved.reserve(file_unresolved.len());
-                for u in &file_unresolved {
-                    interned_unresolved.push(InternedUnresolvedReference::from_unresolved(
-                        u,
-                        &mut interner,
-                        &mut pool,
-                    ));
-                }
+            interned_edges.reserve(chunk_edges.len());
+            for edge in &chunk_edges {
+                interned_edges.push(InternedResolvedEdge::from_resolved(
+                    edge,
+                    &mut interner,
+                    &mut pool,
+                ));
+            }
+            interned_unresolved.reserve(chunk_unresolved.len());
+            for u in &chunk_unresolved {
+                interned_unresolved.push(InternedUnresolvedReference::from_unresolved(
+                    u,
+                    &mut interner,
+                    &mut pool,
+                ));
             }
         }
 
@@ -2663,13 +2660,14 @@ impl Store {
 
     /// Load [`ResolutionEdgesSnapshot`] ONLY for `paths` (in deterministic
     /// `source_file` order) plus the previous generation's `WiredTo` edges
-    /// from SQLite, without touching unaffected rows in `delta_file_state`.
+    /// from SQLite, reconstructing live rows from canonical `edge_facts` and
+    /// `ledger_rows` without touching unaffected files.
     pub fn load_delta_resolution_edges_for_paths(
         &self,
         paths: &BTreeSet<String>,
     ) -> Result<(ResolutionEdgesSnapshot, Vec<ResolvedEdge>), String> {
-        type RawEdgeBlobs = Vec<(String, Vec<u8>, Vec<u8>)>;
-        let (wired_to_blob, mut raw_rows): (Vec<u8>, RawEdgeBlobs) = {
+        type MatchedFileRow = (i64, String, Vec<u8>, Vec<u8>);
+        let (wired_to_blob, mut matched_rows): (Vec<u8>, Vec<MatchedFileRow>) = {
             let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
             let wired_to_blob = Self::read_latest_wired_to_edges_blob(&conn)?;
             let mut raw = Vec::with_capacity(paths.len());
@@ -2681,7 +2679,7 @@ impl Store {
                         .collect::<Vec<_>>()
                         .join(", ");
                     let sql = format!(
-                        "SELECT p.path, d.edges_blob, d.unresolved_blob
+                        "SELECT d.file_id, p.path, d.edges_blob, d.unresolved_blob
                            FROM delta_file_state d
                            JOIN paths p ON p.id = d.file_id
                           WHERE p.path IN ({placeholders})"
@@ -2692,9 +2690,10 @@ impl Store {
                     let rows = stmt
                         .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
                             Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, Vec<u8>>(1)?,
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, String>(1)?,
                                 row.get::<_, Vec<u8>>(2)?,
+                                row.get::<_, Vec<u8>>(3)?,
                             ))
                         })
                         .map_err(|e| format!("query scoped delta_file_state edges: {e}"))?;
@@ -2706,12 +2705,14 @@ impl Store {
             (wired_to_blob, raw)
         };
 
-        raw_rows.sort_by(|a, b| a.0.cmp(&b.0));
-        self.delta_file_state_rows_decoded
-            .fetch_add(raw_rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        matched_rows.sort_by(|a, b| a.1.cmp(&b.1));
+        self.delta_file_state_rows_decoded.fetch_add(
+            matched_rows.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
 
         let wired_to: Vec<ResolvedEdge> = decode_zst_bincode(&wired_to_blob)?;
-        if raw_rows.is_empty() {
+        if matched_rows.is_empty() {
             return Ok((
                 ResolutionEdgesSnapshot {
                     edges: Vec::new(),
@@ -2720,32 +2721,50 @@ impl Store {
                 wired_to,
             ));
         }
-        type DecodedFileEdges = (Vec<ResolvedEdge>, Vec<UnresolvedReference>);
-        let decoded: Result<Vec<DecodedFileEdges>, String> = if raw_rows.len() == 1 {
-            let (_, edges_blob, unresolved_blob) = raw_rows.into_iter().next().unwrap();
-            let file_edges: Vec<ResolvedEdge> = decode_zst_bincode(&edges_blob)?;
-            let file_unresolved: Vec<UnresolvedReference> = decode_zst_bincode(&unresolved_blob)?;
-            Ok(vec![(file_edges, file_unresolved)])
-        } else {
-            raw_rows
-                .into_par_iter()
-                .map(|(_, edges_blob, unresolved_blob)| {
-                    let file_edges: Vec<ResolvedEdge> = decode_zst_bincode(&edges_blob)?;
-                    let file_unresolved: Vec<UnresolvedReference> =
-                        decode_zst_bincode(&unresolved_blob)?;
-                    Ok((file_edges, file_unresolved))
-                })
-                .collect()
-        };
-        let decoded = decoded?;
 
-        let total_edges: usize = decoded.iter().map(|(e, _)| e.len()).sum();
-        let total_unresolved: usize = decoded.iter().map(|(_, u)| u.len()).sum();
-        let mut edges = Vec::with_capacity(total_edges);
-        let mut unresolved = Vec::with_capacity(total_unresolved);
-        for (file_edges, file_unresolved) in decoded {
-            edges.extend(file_edges);
-            unresolved.extend(file_unresolved);
+        let any_non_empty = matched_rows
+            .iter()
+            .any(|(_, _, eb, ub)| !eb.is_empty() || !ub.is_empty());
+
+        let mut edges = Vec::new();
+        let mut unresolved = Vec::new();
+        let mut res_cache = HashMap::new();
+        let mut text_cache = LedgerTextCache::default();
+        let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
+        if !any_non_empty {
+            let file_ids: Vec<i64> = matched_rows.iter().map(|(id, _, _, _)| *id).collect();
+            load_canonical_edges_for_file_ids(&conn, &file_ids, &mut res_cache, &mut edges)?;
+            load_canonical_unresolved_for_file_ids(
+                &conn,
+                &file_ids,
+                &mut text_cache,
+                &mut unresolved,
+            )?;
+        } else {
+            for (file_id, _path, eb, ub) in matched_rows {
+                if !eb.is_empty() {
+                    let file_edges: Vec<ResolvedEdge> = decode_zst_bincode(&eb)?;
+                    edges.extend(file_edges);
+                } else {
+                    load_canonical_edges_for_file_ids(
+                        &conn,
+                        &[file_id],
+                        &mut res_cache,
+                        &mut edges,
+                    )?;
+                }
+                if !ub.is_empty() {
+                    let file_unresolved: Vec<UnresolvedReference> = decode_zst_bincode(&ub)?;
+                    unresolved.extend(file_unresolved);
+                } else {
+                    load_canonical_unresolved_for_file_ids(
+                        &conn,
+                        &[file_id],
+                        &mut text_cache,
+                        &mut unresolved,
+                    )?;
+                }
+            }
         }
         Ok((ResolutionEdgesSnapshot { edges, unresolved }, wired_to))
     }
@@ -2922,9 +2941,635 @@ impl Store {
     }
 }
 
+#[cfg(feature = "parse")]
+type EdgeResolutionCache = HashMap<(ResolutionKind, Option<i64>), std::sync::Arc<Resolution>>;
+
+#[cfg(feature = "parse")]
+#[derive(Default)]
+struct LedgerTextCache {
+    reasons: HashMap<i64, (std::sync::Arc<Resolution>, UnresolvedKind)>,
+    classes: HashMap<i64, UnresolvedClass>,
+}
+
+#[cfg(feature = "parse")]
+impl LedgerTextCache {
+    fn resolve_text(conn: &rusqlite::Connection, id: i64) -> Result<String, String> {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT CASE WHEN t.symbol_id = 0 THEN h.head
+                             ELSE h.head
+                                  || (SELECT s.text FROM symbol_texts s WHERE s.id = t.symbol_id)
+                                  || h.mid
+                                  || (SELECT p.path FROM paths p WHERE p.id = t.file_id)
+                                  || h.tail
+                        END
+                   FROM ledger_texts t
+                   LEFT JOIN ledger_text_shapes h ON h.id = t.shape_id
+                  WHERE t.id = ?1",
+            )
+            .map_err(|e| format!("prepare ledger_texts lookup: {e}"))?;
+        stmt.query_row(params![id], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("read ledger_texts row {id}: {e}"))
+    }
+
+    fn get_reason(
+        &mut self,
+        conn: &rusqlite::Connection,
+        id: i64,
+    ) -> Result<(std::sync::Arc<Resolution>, UnresolvedKind), String> {
+        if let Some((res, kind)) = self.reasons.get(&id) {
+            return Ok((std::sync::Arc::clone(res), *kind));
+        }
+        let text = Self::resolve_text(conn, id)?;
+        let res = std::sync::Arc::new(parse_resolution_debug(&text));
+        let kind = infer_unresolved_kind(&res);
+        self.reasons.insert(id, (std::sync::Arc::clone(&res), kind));
+        Ok((res, kind))
+    }
+
+    fn get_class(
+        &mut self,
+        conn: &rusqlite::Connection,
+        id: i64,
+    ) -> Result<UnresolvedClass, String> {
+        if let Some(class) = self.classes.get(&id) {
+            return Ok(class.clone());
+        }
+        let text = Self::resolve_text(conn, id)?;
+        let class = parse_unresolved_class(&text);
+        self.classes.insert(id, class.clone());
+        Ok(class)
+    }
+}
+
+#[cfg(feature = "parse")]
+fn reconstruct_edge_resolution(
+    label: Option<&str>,
+    candidate_total: Option<i64>,
+    cache: &mut EdgeResolutionCache,
+) -> Result<(Option<std::sync::Arc<Resolution>>, Option<Evidence>), String> {
+    let Some(label) = label else {
+        return Ok((None, None));
+    };
+    let kind = crate::edge_index::resolution_kind_from_stored(label).map_err(|e| e.to_string())?;
+    let evidence = Some(Evidence {
+        kind,
+        source: ResolutionSource::Stored,
+    });
+    let key_total = match kind {
+        ResolutionKind::Dispatch
+        | ResolutionKind::AmbiguousGlobal
+        | ResolutionKind::LanguageServerDispatch => candidate_total,
+        _ => None,
+    };
+    if let Some(cached) = cache.get(&(kind, key_total)) {
+        return Ok((Some(std::sync::Arc::clone(cached)), evidence));
+    }
+    let make_candidates = || -> std::sync::Arc<[(String, String)]> {
+        let count = key_total.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        std::sync::Arc::from(vec![(String::new(), String::new()); count])
+    };
+    let res = std::sync::Arc::new(match kind {
+        ResolutionKind::SameFile => Resolution::SameFile {
+            target_symbol: String::new(),
+            target_file: String::new(),
+        },
+        ResolutionKind::SamePackage => Resolution::SamePackage {
+            target_symbol: String::new(),
+            target_file: String::new(),
+            package_name: String::new(),
+        },
+        ResolutionKind::ImportScoped => Resolution::ImportScoped {
+            target_symbol: String::new(),
+            target_file: String::new(),
+            imported_from: String::new(),
+        },
+        ResolutionKind::ReceiverType => Resolution::ReceiverType {
+            target_symbol: String::new(),
+            target_file: String::new(),
+            receiver_type: String::new(),
+        },
+        ResolutionKind::LanguageServer => Resolution::LanguageServer {
+            target_symbol: String::new(),
+            target_file: String::new(),
+            server: String::new(),
+            server_version: String::new(),
+        },
+        ResolutionKind::UniqueGlobal => Resolution::UniqueGlobal {
+            target_symbol: String::new(),
+            target_file: String::new(),
+            family: LangFamily::Generic,
+        },
+        ResolutionKind::Structural => Resolution::Structural {
+            target_symbol: String::new(),
+            target_file: String::new(),
+        },
+        ResolutionKind::Dispatch => Resolution::Dispatch {
+            candidates: make_candidates(),
+            via_file: String::new(),
+            via_symbol: String::new(),
+        },
+        ResolutionKind::AmbiguousGlobal => Resolution::AmbiguousGlobal {
+            candidates: make_candidates(),
+            family: LangFamily::Generic,
+        },
+        ResolutionKind::LanguageServerDispatch => Resolution::LanguageServerDispatch {
+            candidates: make_candidates(),
+            server: String::new(),
+            server_version: String::new(),
+        },
+        ResolutionKind::Unresolved => Resolution::Unresolved {
+            reason: String::new(),
+        },
+    });
+    cache.insert((kind, key_total), std::sync::Arc::clone(&res));
+    Ok((Some(res), evidence))
+}
+
+#[cfg(feature = "parse")]
+fn map_canonical_edge_row(
+    row: &rusqlite::Row<'_>,
+    res_cache: &mut EdgeResolutionCache,
+) -> Result<ResolvedEdge, String> {
+    let source_file: String = row.get(0).map_err(|e| e.to_string())?;
+    let target_file: String = row.get(1).map_err(|e| e.to_string())?;
+    let source_symbol: String = row.get(2).map_err(|e| e.to_string())?;
+    let target_symbol: String = row.get(3).map_err(|e| e.to_string())?;
+    let kind_str: String = row.get(4).map_err(|e| e.to_string())?;
+    let confidence: f64 = row.get(5).map_err(|e| e.to_string())?;
+    let resolution_label: Option<String> = row.get(6).map_err(|e| e.to_string())?;
+    let candidate_total: Option<i64> = row.get(7).map_err(|e| e.to_string())?;
+    let edge_kind = crate::edge_index::edge_kind_from_stored(&kind_str)
+        .map_err(|e| format!("invalid persisted edge_kind '{kind_str}': {e}"))?;
+    let (resolution, evidence) =
+        reconstruct_edge_resolution(resolution_label.as_deref(), candidate_total, res_cache)?;
+    Ok(ResolvedEdge {
+        source_file,
+        target_file,
+        source_symbol,
+        target_symbol,
+        edge_kind,
+        confidence: Confidence(confidence as f32),
+        resolution,
+        evidence,
+        details: None,
+        access_mode: None,
+    })
+}
+
+#[cfg(feature = "parse")]
+fn load_all_canonical_delta_edges(
+    conn: &rusqlite::Connection,
+    res_cache: &mut EdgeResolutionCache,
+) -> Result<Vec<ResolvedEdge>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT ps.path, pt.path, ss.text, ts.text,
+                    e.edge_kind, e.confidence, e.resolution, e.candidate_total
+               FROM edge_facts e
+               JOIN delta_file_state d ON d.file_id = e.source_file_id
+               JOIN paths ps ON ps.id = e.source_file_id
+               JOIN paths pt ON pt.id = e.target_file_id
+               JOIN symbol_texts ss ON ss.id = e.source_id
+               JOIN symbol_texts ts ON ts.id = e.target_id
+              WHERE e.valid_to IS NULL
+                AND e.edge_kind != 'WiredTo'
+              ORDER BY ps.path, e.edge_id",
+        )
+        .map_err(|e| format!("prepare canonical delta edges query: {e}"))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| format!("query canonical delta edges: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        out.push(map_canonical_edge_row(row, res_cache)?);
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "parse")]
+fn load_canonical_edges_for_file_ids(
+    conn: &rusqlite::Connection,
+    file_ids: &[i64],
+    res_cache: &mut EdgeResolutionCache,
+    out: &mut Vec<ResolvedEdge>,
+) -> Result<(), String> {
+    const CHUNK_SIZE: usize = 500;
+    for chunk in file_ids.chunks(CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT ps.path, pt.path, ss.text, ts.text,
+                    e.edge_kind, e.confidence, e.resolution, e.candidate_total
+               FROM edge_facts e
+               JOIN paths ps ON ps.id = e.source_file_id
+               JOIN paths pt ON pt.id = e.target_file_id
+               JOIN symbol_texts ss ON ss.id = e.source_id
+               JOIN symbol_texts ts ON ts.id = e.target_id
+              WHERE e.source_file_id IN ({placeholders})
+                AND e.valid_to IS NULL
+                AND e.edge_kind != 'WiredTo'
+              ORDER BY ps.path, e.edge_id"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare scoped canonical delta edges query: {e}"))?;
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(chunk.iter().copied()))
+            .map_err(|e| format!("query scoped canonical delta edges: {e}"))?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            out.push(map_canonical_edge_row(row, res_cache)?);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "parse")]
+fn load_all_canonical_delta_unresolved(
+    conn: &rusqlite::Connection,
+    text_cache: &mut LedgerTextCache,
+) -> Result<Vec<UnresolvedReference>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.path, ss.text, cs.text, rs.text,
+                    u.reason_id, u.classification_id
+               FROM ledger_rows u
+               JOIN delta_file_state d ON d.file_id = u.source_file_id
+               JOIN paths p ON p.id = u.source_file_id
+               JOIN symbol_texts ss ON ss.id = u.source_id
+               JOIN symbol_texts cs ON cs.id = u.callee_id
+               LEFT JOIN symbol_texts rs ON rs.id = u.receiver_id
+              WHERE u.valid_to IS NULL
+              ORDER BY p.path, u.unresolved_id",
+        )
+        .map_err(|e| format!("prepare canonical delta unresolved query: {e}"))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| format!("query canonical delta unresolved: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let source_file: String = row.get(0).map_err(|e| e.to_string())?;
+        let source_symbol: String = row.get(1).map_err(|e| e.to_string())?;
+        let callee_name: String = row.get(2).map_err(|e| e.to_string())?;
+        let receiver: Option<String> = row.get(3).map_err(|e| e.to_string())?;
+        let reason_id: i64 = row.get(4).map_err(|e| e.to_string())?;
+        let class_id: i64 = row.get(5).map_err(|e| e.to_string())?;
+        let (resolution, kind) = text_cache.get_reason(conn, reason_id)?;
+        let class = text_cache.get_class(conn, class_id)?;
+        out.push(UnresolvedReference {
+            source_file,
+            source_symbol,
+            callee_name,
+            kind,
+            resolution,
+            class,
+            receiver,
+            site: None,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "parse")]
+fn load_canonical_unresolved_for_file_ids(
+    conn: &rusqlite::Connection,
+    file_ids: &[i64],
+    text_cache: &mut LedgerTextCache,
+    out: &mut Vec<UnresolvedReference>,
+) -> Result<(), String> {
+    const CHUNK_SIZE: usize = 500;
+    for chunk in file_ids.chunks(CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT p.path, ss.text, cs.text, rs.text,
+                    u.reason_id, u.classification_id
+               FROM ledger_rows u
+               JOIN paths p ON p.id = u.source_file_id
+               JOIN symbol_texts ss ON ss.id = u.source_id
+               JOIN symbol_texts cs ON cs.id = u.callee_id
+               LEFT JOIN symbol_texts rs ON rs.id = u.receiver_id
+              WHERE u.source_file_id IN ({placeholders})
+                AND u.valid_to IS NULL
+              ORDER BY p.path, u.unresolved_id"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare scoped canonical delta unresolved query: {e}"))?;
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(chunk.iter().copied()))
+            .map_err(|e| format!("query scoped canonical delta unresolved: {e}"))?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let source_file: String = row.get(0).map_err(|e| e.to_string())?;
+            let source_symbol: String = row.get(1).map_err(|e| e.to_string())?;
+            let callee_name: String = row.get(2).map_err(|e| e.to_string())?;
+            let receiver: Option<String> = row.get(3).map_err(|e| e.to_string())?;
+            let reason_id: i64 = row.get(4).map_err(|e| e.to_string())?;
+            let class_id: i64 = row.get(5).map_err(|e| e.to_string())?;
+            let (resolution, kind) = text_cache.get_reason(conn, reason_id)?;
+            let class = text_cache.get_class(conn, class_id)?;
+            out.push(UnresolvedReference {
+                source_file,
+                source_symbol,
+                callee_name,
+                kind,
+                resolution,
+                class,
+                receiver,
+                site: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "parse")]
+fn parse_unresolved_class(label: &str) -> UnresolvedClass {
+    match label {
+        "builtin" => UnresolvedClass::Builtin,
+        "host_global" => UnresolvedClass::HostGlobal {
+            environment: String::new(),
+        },
+        "local_binding" => UnresolvedClass::LocalBinding,
+        "external" => UnresolvedClass::External {
+            module: String::new(),
+        },
+        "uninferred_receiver" => UnresolvedClass::UninferredReceiver,
+        "unresolved_member" => UnresolvedClass::UnresolvedMember,
+        "no_namesake" => UnresolvedClass::NoNamesake,
+        "module_path" => UnresolvedClass::ModulePath,
+        _ => UnresolvedClass::Unresolved,
+    }
+}
+
+#[cfg(feature = "parse")]
+fn infer_unresolved_kind(resolution: &Resolution) -> UnresolvedKind {
+    match resolution {
+        Resolution::Unresolved { reason } => {
+            if reason.starts_with("relative import ") {
+                UnresolvedKind::Import
+            } else if reason.starts_with("route handler ")
+                || reason.starts_with("route middleware ")
+            {
+                UnresolvedKind::Route
+            } else if reason.starts_with("no resolution rung matched ")
+                && reason.contains(" reference ")
+            {
+                UnresolvedKind::Reference
+            } else {
+                UnresolvedKind::Call
+            }
+        }
+        _ => UnresolvedKind::Call,
+    }
+}
+
+#[cfg(feature = "parse")]
+fn parse_rust_debug_str(input: &str) -> Option<(String, &str)> {
+    let mut rest = input.strip_prefix('"')?;
+    let mut out = String::new();
+    while !rest.is_empty() {
+        let mut chars = rest.chars();
+        let ch = chars.next()?;
+        rest = chars.as_str();
+        match ch {
+            '"' => return Some((out, rest)),
+            '\\' => {
+                let mut esc = rest.chars();
+                let next = esc.next()?;
+                rest = esc.as_str();
+                match next {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    '\'' => out.push('\''),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '0' => out.push('\0'),
+                    'u' => {
+                        let after_open = rest.strip_prefix('{')?;
+                        let end = after_open.find('}')?;
+                        let hex = &after_open[..end];
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        out.push(char::from_u32(code)?);
+                        rest = &after_open[end + 1..];
+                    }
+                    'x' => {
+                        if rest.len() < 2 {
+                            return None;
+                        }
+                        let code = u8::from_str_radix(&rest[..2], 16).ok()?;
+                        out.push(code as char);
+                        rest = &rest[2..];
+                    }
+                    _ => return None,
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+#[cfg(feature = "parse")]
+type CandidatePairs = std::sync::Arc<[(String, String)]>;
+
+#[cfg(feature = "parse")]
+fn parse_candidates_list(input: &str) -> Option<(CandidatePairs, &str)> {
+    let mut rest = input.strip_prefix('[')?;
+    let mut items = Vec::new();
+    if let Some(after) = rest.strip_prefix(']') {
+        return Some((std::sync::Arc::from(items), after));
+    }
+    loop {
+        rest = rest.strip_prefix('(')?;
+        let (file, after_file) = parse_rust_debug_str(rest)?;
+        rest = after_file.strip_prefix(", ")?;
+        let (sym, after_sym) = parse_rust_debug_str(rest)?;
+        rest = after_sym.strip_prefix(')')?;
+        items.push((file, sym));
+        if let Some(after_comma) = rest.strip_prefix(", ") {
+            rest = after_comma;
+        } else {
+            let after_close = rest.strip_prefix(']')?;
+            return Some((std::sync::Arc::from(items), after_close));
+        }
+    }
+}
+
+#[cfg(feature = "parse")]
+fn parse_lang_family(name: &str) -> Option<LangFamily> {
+    Some(match name {
+        "Python" => LangFamily::Python,
+        "JsTs" => LangFamily::JsTs,
+        "Go" => LangFamily::Go,
+        "Rust" => LangFamily::Rust,
+        "CStyle" => LangFamily::CStyle,
+        "Java" => LangFamily::Java,
+        "CSharp" => LangFamily::CSharp,
+        "Swift" => LangFamily::Swift,
+        "Kotlin" => LangFamily::Kotlin,
+        "Ruby" => LangFamily::Ruby,
+        "Php" => LangFamily::Php,
+        "Scala" => LangFamily::Scala,
+        "Lua" => LangFamily::Lua,
+        "R" => LangFamily::R,
+        "Dart" => LangFamily::Dart,
+        "Erlang" => LangFamily::Erlang,
+        "Nix" => LangFamily::Nix,
+        "Pascal" => LangFamily::Pascal,
+        "Shell" => LangFamily::Shell,
+        "Solidity" => LangFamily::Solidity,
+        "Sql" => LangFamily::Sql,
+        "Hcl" => LangFamily::Hcl,
+        "Protobuf" => LangFamily::Protobuf,
+        "Powershell" => LangFamily::Powershell,
+        "Generic" => LangFamily::Generic,
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "parse")]
+fn try_parse_resolution_debug(text: &str) -> Option<Resolution> {
+    if let Some(rest) = text.strip_prefix("Unresolved { reason: ") {
+        let (reason, tail) = parse_rust_debug_str(rest)?;
+        if tail == " }" {
+            return Some(Resolution::Unresolved { reason });
+        }
+    } else if let Some(rest) = text.strip_prefix("AmbiguousGlobal { candidates: ") {
+        let (candidates, tail) = parse_candidates_list(rest)?;
+        let fam_str = tail.strip_prefix(", family: ")?.strip_suffix(" }")?;
+        let family = parse_lang_family(fam_str)?;
+        return Some(Resolution::AmbiguousGlobal { candidates, family });
+    } else if let Some(rest) = text.strip_prefix("CappedGlobal { candidates: ") {
+        let (candidates, tail) = parse_candidates_list(rest)?;
+        let after_total_key = tail.strip_prefix(", total: ")?;
+        let (total, after_total) = if let Some(rem) = after_total_key.strip_prefix("None") {
+            (None, rem)
+        } else {
+            let rem = after_total_key.strip_prefix("Some(")?;
+            let end = rem.find(')')?;
+            let n = rem[..end].parse::<usize>().ok()?;
+            (Some(n), &rem[end + 1..])
+        };
+        let after_limit_key = after_total.strip_prefix(", limit: ")?;
+        let (limit, after_limit) = parse_rust_debug_str(after_limit_key)?;
+        let fam_str = after_limit.strip_prefix(", family: ")?.strip_suffix(" }")?;
+        let family = parse_lang_family(fam_str)?;
+        return Some(Resolution::CappedGlobal {
+            candidates,
+            total,
+            limit: std::sync::Arc::from(limit),
+            family,
+        });
+    } else if let Some(rest) = text.strip_prefix("Dispatch { candidates: ") {
+        let (candidates, tail) = parse_candidates_list(rest)?;
+        let after_via_file_key = tail.strip_prefix(", via_file: ")?;
+        let (via_file, after_via_file) = parse_rust_debug_str(after_via_file_key)?;
+        let after_via_sym_key = after_via_file.strip_prefix(", via_symbol: ")?;
+        let (via_symbol, end) = parse_rust_debug_str(after_via_sym_key)?;
+        if end == " }" {
+            return Some(Resolution::Dispatch {
+                candidates,
+                via_file,
+                via_symbol,
+            });
+        }
+    } else if let Some(rest) = text.strip_prefix("LanguageServerDispatch { candidates: ") {
+        let (candidates, tail) = parse_candidates_list(rest)?;
+        let after_server_key = tail.strip_prefix(", server: ")?;
+        let (server, after_server) = parse_rust_debug_str(after_server_key)?;
+        let after_ver_key = after_server.strip_prefix(", server_version: ")?;
+        let (server_version, end) = parse_rust_debug_str(after_ver_key)?;
+        if end == " }" {
+            return Some(Resolution::LanguageServerDispatch {
+                candidates,
+                server,
+                server_version,
+            });
+        }
+    } else if let Some(rest) = text.strip_prefix("ScipDispatch { candidates: ") {
+        let (candidates, tail) = parse_candidates_list(rest)?;
+        let after_idx_key = tail.strip_prefix(", indexer: ")?;
+        let (indexer, after_idx) = parse_rust_debug_str(after_idx_key)?;
+        let after_ver_key = after_idx.strip_prefix(", indexer_version: ")?;
+        let (indexer_version, end) = parse_rust_debug_str(after_ver_key)?;
+        if end == " }" {
+            return Some(Resolution::ScipDispatch {
+                candidates,
+                indexer,
+                indexer_version,
+            });
+        }
+    }
+    None
+}
+
+#[cfg(feature = "parse")]
+fn parse_resolution_debug(text: &str) -> Resolution {
+    try_parse_resolution_debug(text).unwrap_or_else(|| Resolution::Unresolved {
+        reason: text.to_string(),
+    })
+}
+
 #[cfg(all(test, feature = "parse"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_resolution_debug_round_trips_every_ledger_variant() {
+        let variants = vec![
+            Resolution::Unresolved {
+                reason: "simple reason with \"quotes\", \\slash\\, \nnewline, and \u{2026}".into(),
+            },
+            Resolution::AmbiguousGlobal {
+                candidates: std::sync::Arc::from(vec![
+                    ("src/a.ts".into(), "foo".into()),
+                    ("src/b.ts".into(), "bar::foo".into()),
+                ]),
+                family: LangFamily::JsTs,
+            },
+            Resolution::AmbiguousGlobal {
+                candidates: std::sync::Arc::from(Vec::new()),
+                family: LangFamily::Go,
+            },
+            Resolution::CappedGlobal {
+                candidates: std::sync::Arc::from(vec![("a.py".into(), "run".into())]),
+                total: Some(128),
+                limit: std::sync::Arc::from("max_ambiguous_candidates"),
+                family: LangFamily::Python,
+            },
+            Resolution::CappedGlobal {
+                candidates: std::sync::Arc::from(Vec::new()),
+                total: None,
+                limit: std::sync::Arc::from("max_total_candidates"),
+                family: LangFamily::Rust,
+            },
+            Resolution::Dispatch {
+                candidates: std::sync::Arc::from(vec![("impl.go".into(), "S.Do".into())]),
+                via_file: "iface.go".into(),
+                via_symbol: "I.Do".into(),
+            },
+            Resolution::LanguageServerDispatch {
+                candidates: std::sync::Arc::from(vec![("a.rs".into(), "f".into())]),
+                server: "rust-analyzer".into(),
+                server_version: "1.0".into(),
+            },
+            Resolution::ScipDispatch {
+                candidates: std::sync::Arc::from(vec![("a.ts".into(), "f".into())]),
+                indexer: "scip-typescript".into(),
+                indexer_version: "0.3".into(),
+            },
+        ];
+        for v in variants {
+            let debug_text = format!("{v:?}");
+            let parsed = parse_resolution_debug(&debug_text);
+            assert_eq!(parsed, v, "round-trip failed for {debug_text}");
+            assert_eq!(format!("{parsed:?}"), debug_text);
+        }
+    }
 
     #[test]
     fn dependencies_round_trip_by_fingerprint_and_a_blob_from_before_v47_still_reads() {

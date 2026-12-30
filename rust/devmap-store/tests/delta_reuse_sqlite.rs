@@ -1004,3 +1004,125 @@ fn all_delta_edge_loaders_read_patched_wired_to_edges_and_fall_back() {
     drop(store);
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
+
+#[test]
+fn delta_file_state_stores_empty_edge_and_unresolved_blobs_and_reconstructs_canonically() {
+    let db = scratch_db("canonical-reconstruction");
+    let store = Store::open(&db).unwrap();
+    let limits = ResolutionLimits::default();
+    let manifests = devmap_extract::ProjectManifests::default();
+
+    let ext_a = extract_file("src/a.py", "def fa():\n    return missing_a()\n");
+    let ext_b = extract_file("src/b.py", "def fb():\n    return fa() + missing_b()\n");
+    let exts = vec![ext_a.clone(), ext_b.clone()];
+
+    let mut resolver = Resolver::new();
+    resolver.index_project_manifests(&manifests);
+    resolver.index_extractions(&exts);
+    let res = resolver.resolve_all(&exts).unwrap();
+    let ana = analyze(&exts, &res);
+
+    assert!(
+        !res.edges.is_empty(),
+        "fixture must produce at least one resolved edge"
+    );
+    assert!(
+        !res.unresolved.is_empty(),
+        "fixture must produce at least one unresolved reference"
+    );
+
+    let deps: BTreeMap<String, Vec<u64>> = exts
+        .iter()
+        .map(|e| (e.file_path.clone(), vec![42]))
+        .collect();
+    let seam = SeamIndexState::from_extractions(&exts);
+    store
+        .save_generation_with_opts(
+            &exts,
+            &res,
+            &ana,
+            GenerationWriteOpts {
+                delta_state: Some(DeltaGenerationPersist {
+                    resolver_snapshot_blob: Some(encode_resolver_snapshot_zst(&resolver).unwrap()),
+                    resolver_patch: None,
+                    seam_state_blob: encode_seam_state_zst(&seam).unwrap(),
+                    limits_json: serialize_delta_limits_json(&limits).unwrap(),
+                    usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
+                    affected_file_deps: deps,
+                    full_replace_file_state: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Confirm edges_blob and unresolved_blob are 0 B on disk while deps_blob is populated.
+    {
+        let conn = Connection::open(&db).unwrap();
+        let (edges_bytes, unres_bytes, deps_bytes): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(edges_blob)), 0),
+                        COALESCE(SUM(LENGTH(unresolved_blob)), 0),
+                        COALESCE(SUM(LENGTH(deps_blob)), 0)
+                   FROM delta_file_state",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(edges_bytes, 0, "edges_blob must be empty x''");
+        assert_eq!(unres_bytes, 0, "unresolved_blob must be empty x''");
+        assert!(deps_bytes > 0, "deps_blob must remain populated");
+    }
+
+    let expected_non_wired = res
+        .edges
+        .iter()
+        .filter(|e| e.edge_kind != devmap_extract::model::EdgeKind::WiredTo)
+        .count();
+
+    // 1. Full loader reconstructs all non-WiredTo edges and unresolved rows in source_file order.
+    let (loaded, _wired) = store.load_delta_resolution_edges().unwrap();
+    assert_eq!(loaded.edges.len(), expected_non_wired);
+    assert_eq!(loaded.unresolved.len(), res.unresolved.len());
+    assert!(loaded
+        .edges
+        .windows(2)
+        .all(|w| w[0].source_file <= w[1].source_file));
+    assert!(loaded
+        .unresolved
+        .windows(2)
+        .all(|w| w[0].source_file <= w[1].source_file));
+
+    // 2. Interned loader reconstructs the same counts and respects exclude_paths.
+    let (interned_all, _) = store
+        .load_delta_resolution_edges_interned(&std::collections::HashSet::new())
+        .unwrap();
+    assert_eq!(interned_all.edges.len(), expected_non_wired);
+    assert_eq!(interned_all.unresolved.len(), res.unresolved.len());
+
+    let (interned_excl, _) = store
+        .load_delta_resolution_edges_interned(&std::collections::HashSet::from([
+            "src/a.py".to_string()
+        ]))
+        .unwrap();
+    let expected_b_unresolved = res
+        .unresolved
+        .iter()
+        .filter(|u| u.source_file == "src/b.py")
+        .count();
+    assert_eq!(interned_excl.unresolved.len(), expected_b_unresolved);
+
+    // 3. Scoped path loader reconstructs only the requested file's rows.
+    let (scoped_b, _) = store
+        .load_delta_resolution_edges_for_paths(&BTreeSet::from(["src/b.py".to_string()]))
+        .unwrap();
+    assert_eq!(scoped_b.unresolved.len(), expected_b_unresolved);
+    assert!(scoped_b.edges.iter().all(|e| e.source_file == "src/b.py"));
+    assert!(scoped_b
+        .unresolved
+        .iter()
+        .all(|u| u.source_file == "src/b.py"));
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(db.parent().unwrap());
+}

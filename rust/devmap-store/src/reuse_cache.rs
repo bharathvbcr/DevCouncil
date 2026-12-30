@@ -698,7 +698,7 @@ impl Drop for StreamedUnresolvedSidecar {
 /// a temporary checksummed zstd sidecar (accumulating
 /// [`devmap_resolve::UnresolvedAnalysisSummary`] online) and, when
 /// `write_delta_file_state` is enabled, pre-encodes per-file
-/// `(file_path, deps_blob, unresolved_blob)` chunks in parallel into a second
+/// `(file_path, deps_blob)` chunks in parallel into a second
 /// temporary sidecar for Stage 4 `delta_file_state`.
 ///
 /// All temporary files live beside the store and are unlinked on [`Drop`] if
@@ -716,8 +716,8 @@ pub struct Stage2SidecarWriter {
     bucket_counts: std::collections::HashMap<u64, u32>,
 }
 
-/// `(file path, deps blob, unresolved blob)`.
-type DeltaStateChunkRow = (String, Vec<u8>, Vec<u8>);
+/// `(file path, raw deps blob)`.
+type DeltaStateChunkRow = (String, Vec<u8>);
 
 /// One resolved chunk's rows on their way to the sidecars.
 struct SidecarChunk {
@@ -865,10 +865,9 @@ impl devmap_resolve::interned::ResolutionSidecarWriter for Stage2SidecarWriter {
                 .map(|file| {
                     let bucket_ids: Vec<u64> = file.index_deps.iter().map(|(b, _)| *b).collect();
                     let deps_blob = crate::db::encode_raw_deps_blob(&bucket_ids);
-                    let unresolved_blob = crate::db::encode_zst_bincode(&file.unresolved)?;
-                    Ok((file.file_path.to_string(), deps_blob, unresolved_blob))
+                    (file.file_path.to_string(), deps_blob)
                 })
-                .collect::<Result<_, String>>()?;
+                .collect();
             for file in chunk.iter() {
                 for (bucket, _) in &file.index_deps {
                     let count = self.bucket_counts.entry(*bucket).or_insert(0);

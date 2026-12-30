@@ -1,0 +1,3 @@
+generations  page_count  page_size  freelist_count  deps_blob_bytes  edges_blob_bytes  unresolved_blob_bytes  delta_file_state_rows
+-----------  ----------  ---------  --------------  ---------------  ----------------  ---------------------  ---------------------
+          2       41985      16384               0         19888480                 0                      0                   5600
