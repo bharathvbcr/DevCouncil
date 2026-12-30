@@ -618,7 +618,7 @@ fn a_warm_entry_keeps_what_the_whole_tree_was_charged() {
                 .warm_cache()
                 .take_matching(&fixture.root, generation)
                 .expect("warm entry");
-            let usage = entry.reuse_usage.expect("charge");
+            let usage = entry.resolution_state.usage;
             daemon.warm_cache().put(entry);
             [usage.visits, usage.retained_bytes, usage.evidence_bytes]
         };

@@ -11,6 +11,7 @@ use devmap_extract::{
 use devmap_resolve::lsp::{
     enrich_with_language_servers_with_reuse, site_is_lsp_eligible, LspEnrichmentConfig, LSP_SERVERS,
 };
+use devmap_resolve::resolver::{DeltaIndexOutcome, ResolutionStateSnapshot};
 use devmap_resolve::{ResolutionLimits, Resolver};
 use devmap_store::reuse_cache::{
     apply_reused_lsp_blobs, changed_file_state, load_resolution_reuse_with_path, persist_lsp_reuse,
@@ -22,8 +23,8 @@ use crate::binary_identity::{executable_identity, should_retire_for_new_binary};
 #[cfg(unix)]
 use crate::repo_scope::StoreFileIdentity;
 use crate::warm_state::{
-    build_symbol_sizes, extraction_index_inputs_unchanged, update_symbol_sizes, WarmWorkspaceCache,
-    WarmWorkspaceEntry, WarmWorkspaceKey,
+    build_symbol_sizes, update_symbol_sizes, WarmWorkspaceCache, WarmWorkspaceEntry,
+    WarmWorkspaceKey,
 };
 use crate::watcher::{start_file_watcher_observed_excluding, WatchBacklog};
 
@@ -389,6 +390,357 @@ struct DrainHead {
     moved: bool,
 }
 
+/// Release freed heap arenas back to the OS on glibc Linux after dropping
+/// large cold-build temporaries (`extractions`, `produced`), so resting daemon
+/// `VmRSS` reflects the retained thin warm state rather than stale Rayon
+/// per-thread arenas.
+#[inline]
+fn trim_allocator_heaps() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint that returns
+        // unused pages at the top of malloc arenas back to the kernel.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
+/// Output of a successful warm in-place delta resolution + analysis pass.
+struct WarmDeltaOutput {
+    resolver: Resolver,
+    resolution_state: ResolutionStateSnapshot,
+    analysis: devmap_analyze::model::AnalysisSummary,
+    architecture: devmap_store::architecture::StoredArchitecture,
+    precomputed_intel: devmap_analyze::PrecomputedGraphIntel,
+    symbol_sizes: Vec<devmap_analyze::SymbolSizeRecord>,
+    files_resolved: usize,
+    incremental_analysis: bool,
+}
+
+impl Daemon {
+    /// Attempt to patch the warm `Resolver` and `ResolutionStateSnapshot` in
+    /// place via `Resolver::update_extractions_delta` +
+    /// `Resolver::resolve_delta_with_limits`, then update `AnalysisSummary`,
+    /// `StoredArchitecture`, `symbol_sizes`, and `PrecomputedGraphIntel`
+    /// incrementally.
+    ///
+    /// Takes ownership of `entry` so that any fallback drops the prior warm
+    /// state immediately before the caller allocates a replacement `Resolver`
+    /// and full `ResolutionResult`, preventing peak RSS from doubling.
+    ///
+    /// Prior extractions for `changed_extractions` and any invalidated files
+    /// are loaded lazily from SQLite via `latest_extraction_for_path` (avoiding
+    /// a full-corpus SQLite decode on the warm delta path).
+    fn try_warm_delta_resolve_and_analyze(
+        &self,
+        mut entry: WarmWorkspaceEntry,
+        changed_extractions: &[devmap_extract::Extraction],
+        live_file_paths: &std::collections::BTreeSet<String>,
+        discovery: &devmap_analyze::DiscoveryCoverage,
+        package_manifests: &devmap_extract::PackageManifestSet,
+        limits: devmap_resolve::ResolutionLimits,
+    ) -> anyhow::Result<Option<WarmDeltaOutput>> {
+        if changed_extractions.is_empty() {
+            drop(entry);
+            return Ok(None);
+        }
+
+        // Load prior extractions lazily for the changed files only.
+        let mut prior_changed = Vec::with_capacity(changed_extractions.len());
+        let mut changed_set = std::collections::BTreeSet::new();
+        for ext in changed_extractions {
+            changed_set.insert(ext.file_path.clone());
+            match self.store.latest_extraction_for_path(&ext.file_path)? {
+                Some(prior) => prior_changed.push(prior),
+                None => {
+                    // If the file was already tracked in the prior snapshot
+                    // but its stored extraction cannot be loaded, fall back
+                    // rather than applying an incomplete delta.
+                    if entry
+                        .resolution_state
+                        .file_index_deps
+                        .contains_key(&ext.file_path)
+                    {
+                        drop(entry);
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        // 1. Patch the warm Resolver's per-file indices in place.
+        let mutated_buckets =
+            match entry
+                .resolver
+                .update_extractions_delta(changed_extractions, &prior_changed, &[])
+            {
+                DeltaIndexOutcome::Applied {
+                    mutated_buckets, ..
+                } => mutated_buckets,
+                DeltaIndexOutcome::FallbackRequired(_) => {
+                    drop(entry);
+                    return Ok(None);
+                }
+            };
+
+        // 2. Identify unchanged files invalidated by mutated resolver buckets
+        // and load only those extractions lazily from SQLite.
+        let invalidated_paths = entry
+            .resolution_state
+            .invalidated_files(&mutated_buckets, &changed_set);
+        let mut invalidated_extractions = Vec::with_capacity(invalidated_paths.len());
+        for path in &invalidated_paths {
+            match self.store.latest_extraction_for_path(path)? {
+                Some(ext) => invalidated_extractions.push(ext),
+                None => {
+                    drop(entry);
+                    return Ok(None);
+                }
+            }
+        }
+
+        let files_resolved = changed_extractions.len() + invalidated_extractions.len();
+        let mut delta_affected_set = changed_set;
+        for path in &invalidated_paths {
+            delta_affected_set.insert(path.clone());
+        }
+
+        // 3. Snapshot prior scoped edges/unresolved and incident edges BEFORE
+        // patching `entry.resolution_state` in place.
+        //
+        // `try_analyze_incremental_scoped` computes
+        // `total_edges = prev_total_edges - prev_resolution.edges.len() + new_resolution.edges.len()`,
+        // so both `prev_scoped_resolution` and `new_scoped_resolution` must use
+        // the exact same filter (`WiredTo` or `source_file ∈ delta_affected_set`).
+        let prev_scoped_edges: Vec<_> = entry
+            .resolution_state
+            .edges
+            .iter()
+            .filter(|e| {
+                e.edge_kind == devmap_extract::model::EdgeKind::WiredTo
+                    || delta_affected_set.contains(&e.source_file)
+            })
+            .cloned()
+            .collect();
+        let prev_scoped_unresolved: Vec<_> = entry
+            .resolution_state
+            .unresolved
+            .iter()
+            .filter(|u| delta_affected_set.contains(&u.source_file))
+            .cloned()
+            .collect();
+        let prev_incident_edges: Vec<_> = entry
+            .resolution_state
+            .edges
+            .iter()
+            .filter(|e| {
+                delta_affected_set.contains(&e.source_file)
+                    || delta_affected_set.contains(&e.target_file)
+            })
+            .cloned()
+            .collect();
+
+        // 4. Patch `entry.resolution_state` in place (zero second full
+        // ResolutionResult copy).
+        if entry
+            .resolver
+            .resolve_delta_with_limits(
+                changed_extractions,
+                &invalidated_extractions,
+                &[],
+                &mut entry.resolution_state,
+                limits,
+            )
+            .is_err()
+        {
+            drop(entry);
+            return Ok(None);
+        }
+
+        self.warm_cache.record_delta_resolution();
+
+        let resolver_degraded_reason = entry.resolver.degraded_reason();
+
+        // 5. Assemble the scoped prev/new extraction and resolution slices for
+        // `try_analyze_incremental_scoped` and
+        // `try_derive_generation_architecture_incremental`.
+        let mut prev_delta_extractions = prior_changed;
+        prev_delta_extractions.extend(invalidated_extractions.iter().cloned());
+        prev_delta_extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+
+        let mut new_delta_extractions = changed_extractions.to_vec();
+        new_delta_extractions.extend(invalidated_extractions);
+        new_delta_extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+
+        let new_scoped_edges: Vec<_> = entry
+            .resolution_state
+            .edges
+            .iter()
+            .filter(|e| {
+                e.edge_kind == devmap_extract::model::EdgeKind::WiredTo
+                    || delta_affected_set.contains(&e.source_file)
+            })
+            .cloned()
+            .collect();
+        let new_scoped_unresolved: Vec<_> = entry
+            .resolution_state
+            .unresolved
+            .iter()
+            .filter(|u| delta_affected_set.contains(&u.source_file))
+            .cloned()
+            .collect();
+
+        let prev_scoped_resolution = devmap_resolve::ResolutionResult {
+            edges: prev_scoped_edges,
+            receiver_types: std::collections::BTreeMap::new(),
+            reexport_chains: std::collections::BTreeMap::new(),
+            unresolved: prev_scoped_unresolved,
+        };
+        let new_scoped_resolution = devmap_resolve::ResolutionResult {
+            edges: new_scoped_edges,
+            receiver_types: std::collections::BTreeMap::new(),
+            reexport_chains: std::collections::BTreeMap::new(),
+            unresolved: new_scoped_unresolved,
+        };
+
+        let empty_deleted = std::collections::BTreeSet::new();
+        let scoped_outcome = devmap_analyze::try_analyze_incremental_scoped(
+            devmap_analyze::ScopedIncrementalAnalysisInput {
+                prev_extractions: &prev_delta_extractions,
+                prev_resolution: &prev_scoped_resolution,
+                prev_analysis: &entry.analysis,
+                new_extractions: &new_delta_extractions,
+                new_resolution: &new_scoped_resolution,
+                total_files: live_file_paths.len(),
+                discovery: discovery.clone(),
+                affected_files: &delta_affected_set,
+                deleted_files: &empty_deleted,
+                full: false,
+                manifest_changed: false,
+            },
+        );
+
+        if let Ok(mut inc) = scoped_outcome {
+            if let Some(reason) = resolver_degraded_reason.as_deref() {
+                inc.summary.qualify(reason);
+            }
+            if let Some(architecture) =
+                devmap_store::architecture::try_derive_generation_architecture_incremental(
+                    0,
+                    &entry.architecture,
+                    &prev_delta_extractions,
+                    &new_delta_extractions,
+                    &prev_scoped_resolution,
+                    &new_scoped_resolution,
+                    live_file_paths.len(),
+                    &delta_affected_set,
+                    &empty_deleted,
+                    inc.communities_changed,
+                )
+            {
+                let symbol_sizes = update_symbol_sizes(
+                    &entry.symbol_sizes,
+                    &new_delta_extractions,
+                    &delta_affected_set,
+                    &empty_deleted,
+                );
+                let live_file_refs: std::collections::BTreeSet<&str> =
+                    live_file_paths.iter().map(String::as_str).collect();
+                let precomputed_intel = devmap_analyze::update_precomputed_intel_incremental(
+                    &entry.precomputed_intel,
+                    &prev_incident_edges,
+                    &entry.resolution_state.edges,
+                    &entry.symbol_sizes,
+                    &symbol_sizes,
+                    &live_file_refs,
+                    &delta_affected_set,
+                    &empty_deleted,
+                );
+                self.warm_cache.record_incremental_analysis();
+                return Ok(Some(WarmDeltaOutput {
+                    resolver: entry.resolver,
+                    resolution_state: entry.resolution_state,
+                    analysis: inc.summary,
+                    architecture,
+                    precomputed_intel,
+                    symbol_sizes,
+                    files_resolved,
+                    incremental_analysis: true,
+                }));
+            }
+        }
+
+        // Delta resolution succeeded, but incremental analysis or architecture
+        // derivation needed a full pass. Keep the delta-patched resolver and
+        // resolution_state (zero-copy via take/restore) and load full
+        // extractions lazily from SQLite only for this fallback.
+        drop(prev_scoped_resolution);
+        drop(new_scoped_resolution);
+        drop(prev_delta_extractions);
+        drop(new_delta_extractions);
+        drop(prev_incident_edges);
+
+        let changed_paths: std::collections::BTreeSet<&str> = changed_extractions
+            .iter()
+            .map(|e| e.file_path.as_str())
+            .collect();
+        let mut all_extractions: Vec<devmap_extract::Extraction> = self
+            .store
+            .latest_extractions()?
+            .into_iter()
+            .filter(|e| !changed_paths.contains(e.file_path.as_str()))
+            .collect();
+        all_extractions.extend(changed_extractions.iter().cloned());
+        all_extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+
+        let resolution = entry.resolution_state.take_resolution_result();
+        let mut analysis = devmap_analyze::analyze_with_packages(
+            &all_extractions,
+            &resolution,
+            discovery.clone(),
+            Some(package_manifests),
+        );
+        if let Some(reason) = resolver_degraded_reason.as_deref() {
+            analysis.qualify(reason);
+        }
+        let architecture = devmap_store::architecture::derive_generation_architecture(
+            0,
+            &all_extractions,
+            &resolution,
+            &analysis,
+        );
+        let live_file_refs: std::collections::BTreeSet<&str> = all_extractions
+            .iter()
+            .map(|e| e.file_path.as_str())
+            .collect();
+        let symbol_sizes = build_symbol_sizes(&all_extractions);
+        let precomputed_intel = devmap_analyze::compute_precomputed_intel(
+            &resolution.edges,
+            &live_file_refs,
+            &symbol_sizes,
+        );
+        entry
+            .resolution_state
+            .restore_from_resolution_result(resolution);
+
+        self.warm_cache.record_full_fallback();
+        Ok(Some(WarmDeltaOutput {
+            resolver: entry.resolver,
+            resolution_state: entry.resolution_state,
+            analysis,
+            architecture,
+            precomputed_intel,
+            symbol_sizes,
+            files_resolved,
+            incremental_analysis: false,
+        }))
+    }
+}
+
 /// Which rows one drain hands the store, and which paths it names as changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DrainWriteScope {
@@ -591,17 +943,6 @@ fn refusal_lies_in_excluded_dir(root: &Path, policy: &PathPolicy, rel_path: &str
                 .is_ok_and(|metadata| metadata.is_dir()))
 }
 
-/// The files an analysis has to look at after an edit: the edited ones, and
-/// every one that was resolved again. An edit can move an edge in a file it did
-/// not touch, by changing what a function there returns.
-fn with_resolved_files(
-    mut edited: std::collections::BTreeSet<String>,
-    produced: &std::collections::BTreeMap<String, devmap_resolve::resolver::ReusedFileResolution>,
-) -> std::collections::BTreeSet<String> {
-    edited.extend(produced.keys().cloned());
-    edited
-}
-
 /// Reclaim free pages, and take out what an earlier extractor stored once the
 /// files that were exported from it are written again.
 fn vacuum(store: &Store, root: &Path) -> anyhow::Result<devmap_store::VacuumOutcome> {
@@ -700,6 +1041,11 @@ impl Daemon {
     /// Inspect the daemon's warm workspace state cache (for telemetry and tests).
     pub fn warm_cache(&self) -> &Arc<WarmWorkspaceCache> {
         &self.warm_cache
+    }
+
+    /// Borrow the daemon's underlying SQLite store (for inspection/tests).
+    pub fn store(&self) -> &Store {
+        &self.store
     }
 
     /// Override the debounce window before pushing a settled generation to the
@@ -1195,9 +1541,10 @@ impl Daemon {
     ) -> anyhow::Result<PendingDelta> {
         let policy = PathPolicy::for_root(root);
         let verdicts = DrainVerdicts::none(self.ignore_verdicts);
+        let previous_paths: Vec<&str> = previous.iter().map(|e| e.file_path.as_str()).collect();
         self.collect_pending_path_with_policy(
             root,
-            previous,
+            &previous_paths,
             pending,
             &policy,
             &verdicts,
@@ -1221,9 +1568,10 @@ impl Daemon {
     ) -> anyhow::Result<PendingDelta> {
         let policy = PathPolicy::for_root(root);
         let verdicts = DrainVerdicts::none(self.ignore_verdicts);
+        let previous_paths: Vec<&str> = previous.iter().map(|e| e.file_path.as_str()).collect();
         self.collect_pending_path_with_policy(
             root,
-            previous,
+            &previous_paths,
             pending,
             &policy,
             &verdicts,
@@ -1267,7 +1615,7 @@ impl Daemon {
     fn collect_pending_path_with_policy(
         &self,
         root: &std::path::Path,
-        previous: &[devmap_extract::Extraction],
+        previous_paths: &[&str],
         pending: &str,
         policy: &PathPolicy,
         verdicts: &DrainVerdicts,
@@ -1323,10 +1671,10 @@ impl Daemon {
             devmap_extract::CandidateKind::LinkedDirectory
             | devmap_extract::CandidateKind::NotUnderThisName => {
                 let under = format!("{relative}/");
-                for extraction in previous {
-                    if extraction.file_path.starts_with(&under) {
-                        delta.affected.insert(extraction.file_path.clone());
-                        delta.deleted.insert(extraction.file_path.clone());
+                for prev_path in previous_paths {
+                    if prev_path.starts_with(&under) {
+                        delta.affected.insert((*prev_path).to_string());
+                        delta.deleted.insert((*prev_path).to_string());
                     }
                 }
                 delta.affected.insert(relative.clone());
@@ -1387,10 +1735,10 @@ impl Daemon {
                          this tree would, rather than indexing it"
                     );
                     let under = format!("{relative}/");
-                    for extraction in previous {
-                        if extraction.file_path.starts_with(&under) {
-                            delta.affected.insert(extraction.file_path.clone());
-                            delta.deleted.insert(extraction.file_path.clone());
+                    for prev_path in previous_paths {
+                        if prev_path.starts_with(&under) {
+                            delta.affected.insert((*prev_path).to_string());
+                            delta.deleted.insert((*prev_path).to_string());
                         }
                     }
                     return Ok(delta);
@@ -1517,13 +1865,13 @@ impl Daemon {
                 delta.affected.insert(path.clone());
                 self.extract_first_pass(path, source, &mut delta.fresh, &mut delta.over_budget);
             }
-            for extraction in previous {
-                if (prefix.is_empty() || extraction.file_path.starts_with(&prefix))
-                    && !live_under_directory.contains(&extraction.file_path)
-                    && !refused.contains(&extraction.file_path)
+            for prev_path in previous_paths {
+                if (prefix.is_empty() || prev_path.starts_with(&prefix))
+                    && !live_under_directory.contains(*prev_path)
+                    && !refused.contains(*prev_path)
                 {
-                    delta.affected.insert(extraction.file_path.clone());
-                    delta.deleted.insert(extraction.file_path.clone());
+                    delta.affected.insert((*prev_path).to_string());
+                    delta.deleted.insert((*prev_path).to_string());
                 }
             }
             return Ok(delta);
@@ -1891,10 +2239,13 @@ impl Daemon {
 
         let prev_gen_id = self.store.latest_generation_id()?;
         let mut warm_entry = prev_gen_id.and_then(|gid| self.warm_cache.take_matching(&root, gid));
-        let previous = match warm_entry.as_ref() {
-            Some(entry) => entry.extractions.clone(),
-            None => self.store.latest_extractions()?,
+        let warm_cache_hit = warm_entry.is_some();
+        let previous_hashes = if prev_gen_id.is_some() {
+            self.store.latest_file_hashes()?
+        } else {
+            std::collections::BTreeMap::new()
         };
+        let previous_paths: Vec<&str> = previous_hashes.keys().map(String::as_str).collect();
         let mut affected = std::collections::BTreeSet::new();
         let mut deleted = std::collections::BTreeSet::new();
         // Paths this batch met and discovery refused, with their verdicts. A
@@ -1965,7 +2316,7 @@ impl Daemon {
             }
             match self.collect_pending_path_with_policy(
                 &root,
-                &previous,
+                &previous_paths,
                 pending,
                 &policy,
                 &verdicts,
@@ -2083,13 +2434,8 @@ impl Daemon {
             .latest_policy_rule_set()?
             .as_deref()
             .is_none_or(|stamp| stamp == policy_rule_set.as_str());
-        let (mut extractions, write_scope, inventory, excluded_by_policy) =
+        let (mut full_extractions_opt, write_scope, inventory, excluded_by_policy) =
             if payload_is_current && !head_moved && policy_stamp_matches {
-                let mut carried: Vec<_> = previous
-                    .into_iter()
-                    .filter(|extraction| !affected.contains(&extraction.file_path))
-                    .collect();
-                carried.extend(fresh.iter().cloned());
                 // This branch never re-walks discovery, so it cannot re-decide the
                 // whole tree — but it does not have to. The previous generation
                 // decided every path in it, and a path this batch did not touch is
@@ -2131,7 +2477,7 @@ impl Daemon {
                 carried_over_limit.extend(over_limit.clone());
                 let row = |(path, reason)| devmap_store::DiscoveryRefusal { path, reason };
                 (
-                    carried,
+                    None,
                     DrainWriteScope::Batch,
                     devmap_store::DiscoveryInventory {
                         refusals: inventory.into_iter().map(row).collect(),
@@ -2145,13 +2491,12 @@ impl Daemon {
             } else {
                 // `Some(hashes)` when the stored rows are reusable and only HEAD
                 // moved: the hashes the scan is diffed against below.
-                let (scanned, previous_hashes) =
+                let (scanned, previous_hashes_for_scan) =
                     if payload_is_current && head_moved && policy_stamp_matches {
                         let scanned = devmap_extract::scan_tree(&self.root)?;
-                        let hashes = self.store.latest_file_hashes()?;
                         let stored = self.store.latest_discovery_inventory()?;
                         let excluded = devmap_store::excluded_by_policy_inventory(&scanned.report);
-                        if scanned.matches_file_hashes(&hashes)
+                        if scanned.matches_file_hashes(&previous_hashes)
                             && devmap_store::DiscoveryInventory::of(&scanned.report, &manifests)
                                 == stored
                             && excluded == self.store.latest_excluded_by_policy()?
@@ -2161,6 +2506,9 @@ impl Daemon {
                                 == package_manifests.fingerprint
                         {
                             self.store.restamp_latest_head(&head.sha)?;
+                            if let Some(entry) = warm_entry.take() {
+                                self.warm_cache.put(entry);
+                            }
                             self.store.clear_claimed_pending_paths(&succeeded)?;
                             return Ok(succeeded.len());
                         }
@@ -2169,7 +2517,7 @@ impl Daemon {
                      the files whose hashes changed",
                     self.root
                 );
-                        (scanned, Some(hashes))
+                        (scanned, Some(&previous_hashes))
                     } else {
                         (devmap_extract::scan_tree(&self.root)?, None)
                     };
@@ -2180,12 +2528,13 @@ impl Daemon {
                 // `build_cancel` is the shutdown flag: a retry in flight stops at
                 // its next file and the drain returns `BuildCancelled` with the
                 // claimed paths still queued (nothing acknowledged or persisted).
-                let whole_tree = devmap_store::extract_scanned_for_generation(
+                let mut whole_tree = devmap_store::extract_scanned_for_generation(
                     &self.store,
                     &scanned,
                     None,
                     Some(self.build_cancel.flag()),
                 )?;
+                whole_tree.sort_by(|left, right| left.file_path.cmp(&right.file_path));
                 let report = scanned.report;
                 let excluded = devmap_store::excluded_by_policy_inventory(&report);
                 // A moved HEAD over current payloads is a scan, never a
@@ -2196,15 +2545,15 @@ impl Daemon {
                 // the repository back to change one file. A stale payload identity
                 // is the one case that must stay a full write, because nothing
                 // stored may be reused at all.
-                let write_scope = match previous_hashes {
-                    Some(hashes) => scanned_write_scope(&hashes, &whole_tree),
+                let write_scope = match previous_hashes_for_scan {
+                    Some(hashes) => scanned_write_scope(hashes, &whole_tree),
                     None => DrainWriteScope::Full,
                 };
                 // A full walk replaces the inventory outright rather than merging
                 // into it: it re-decided every path in the tree, so a carried row
                 // could only describe a path this walk has just answered for.
                 (
-                    whole_tree,
+                    Some(whole_tree),
                     write_scope,
                     devmap_store::DiscoveryInventory::of(&report, &manifests),
                     Some(excluded),
@@ -2222,7 +2571,7 @@ impl Daemon {
         if payload_is_current
             && policy_stamp_matches
             && !project_manifests_changed
-            && self.store.latest_generation_id()?.is_some()
+            && prev_gen_id.is_some()
             && Resolver::new().degraded_reason().is_none()
             && self.store.latest_analysis_status()?.is_none_or(|status| {
                 !matches!(
@@ -2232,16 +2581,36 @@ impl Daemon {
                 )
             })
         {
-            let batch_hashes: std::collections::BTreeMap<String, u64> = extractions
-                .iter()
-                .map(|extraction| (extraction.file_path.clone(), extraction.content_hash))
-                .collect();
-            let stored_hashes = self.store.latest_file_hashes()?;
+            let hashes_match = match full_extractions_opt.as_ref() {
+                Some(whole) => {
+                    let batch_hashes: std::collections::BTreeMap<String, u64> = whole
+                        .iter()
+                        .map(|extraction| (extraction.file_path.clone(), extraction.content_hash))
+                        .collect();
+                    batch_hashes == previous_hashes
+                }
+                None => {
+                    let fresh_by_path: std::collections::HashMap<&str, u64> = fresh
+                        .iter()
+                        .map(|e| (e.file_path.as_str(), e.content_hash))
+                        .collect();
+                    deleted.is_empty()
+                        && affected.iter().all(|path| {
+                            matches!(
+                                (fresh_by_path.get(path.as_str()), previous_hashes.get(path)),
+                                (Some(a), Some(b)) if a == b
+                            )
+                        })
+                        && fresh.iter().all(|ext| {
+                            previous_hashes.get(&ext.file_path) == Some(&ext.content_hash)
+                        })
+                }
+            };
             let excluded_matches = match &excluded_by_policy {
                 Some(excluded) => *excluded == self.store.latest_excluded_by_policy()?,
                 None => true,
             };
-            if batch_hashes == stored_hashes
+            if hashes_match
                 && inventory == self.store.latest_discovery_inventory()?
                 && excluded_matches
                 && self.store.latest_package_manifests()?.fingerprint
@@ -2256,7 +2625,6 @@ impl Daemon {
             }
         }
         let discovery = inventory.coverage();
-        extractions.sort_by(|left, right| left.file_path.cmp(&right.file_path));
         let full_resolve_scope = matches!(write_scope, DrainWriteScope::Full);
         let limits = ResolutionLimits::default();
         let lsp_enabled = self.lsp_config.is_some();
@@ -2285,74 +2653,115 @@ impl Daemon {
                 w.key.package_manifest_fingerprint != package_manifests.fingerprint
             });
 
-        // Determine if warm resolver index inputs are completely unchanged so we
-        // can skip `resolver.index_extractions` and reuse in-memory per-file
-        // resolution blobs without touching disk.
+        let live_file_paths: std::collections::BTreeSet<String> =
+            match full_extractions_opt.as_ref() {
+                Some(whole) => whole.iter().map(|e| e.file_path.clone()).collect(),
+                None => {
+                    let mut paths: std::collections::BTreeSet<String> = previous_hashes
+                        .keys()
+                        .filter(|p| !affected.contains(*p))
+                        .cloned()
+                        .collect();
+                    for ext in &fresh {
+                        paths.insert(ext.file_path.clone());
+                    }
+                    paths
+                }
+            };
         let go_dirs_incomplete = devmap_extract::go_dirs_with_unindexed_files(
             &self.root,
-            extractions.iter().map(|ext| ext.file_path.as_str()),
+            live_file_paths.iter().map(String::as_str),
         );
-        let warm_index_unchanged = warm_entry.as_ref().is_some_and(|w| {
+
+        let delta_eligible = warm_entry.as_ref().is_some_and(|w| {
             !full_resolve_scope
                 && !manifest_changed
+                && !lsp_enabled
                 && w.go_dirs_incomplete == go_dirs_incomplete
                 && scope_deleted.is_empty()
-                && w.extractions.len() == extractions.len()
-                && {
-                    let prev_by_path: std::collections::HashMap<&str, &devmap_extract::Extraction> =
-                        w.extractions
-                            .iter()
-                            .map(|e| (e.file_path.as_str(), e))
-                            .collect();
-                    let new_by_path: std::collections::HashMap<&str, &devmap_extract::Extraction> =
-                        extractions
-                            .iter()
-                            .map(|e| (e.file_path.as_str(), e))
-                            .collect();
-                    scope_affected.iter().all(|path| {
-                        matches!(
-                            (prev_by_path.get(path.as_str()), new_by_path.get(path.as_str())),
-                            (Some(old), Some(new)) if extraction_index_inputs_unchanged(old, new)
-                        )
-                    })
-                }
+                && !scope_affected.is_empty()
         });
 
-        let reindexed = || {
-            let mut r = Resolver::new();
-            r.index_project_manifests(&manifests);
-            r.index_extractions(&extractions);
-            // After `index_extractions`, which resets the set this extends.
-            r.mark_go_dirs_incomplete(go_dirs_incomplete.iter().cloned());
-            r
-        };
-        let resolver = match warm_entry.as_mut() {
-            Some(entry) if warm_index_unchanged => {
-                std::mem::replace(&mut entry.resolver, Resolver::new())
+        let delta_fresh: Vec<devmap_extract::Extraction> = if delta_eligible {
+            match full_extractions_opt.as_ref() {
+                Some(whole) => whole
+                    .iter()
+                    .filter(|e| scope_affected.contains(&e.file_path))
+                    .cloned()
+                    .collect(),
+                None => fresh.clone(),
             }
-            _ => reindexed(),
-        };
-        let resolver_degraded_reason = resolver.degraded_reason();
-        let disabled_rung = resolver_degraded_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
-
-        let (reused_files, mut reused_lsp_files, saved_usage) = if let Some(entry) =
-            warm_entry.as_mut().filter(|entry| {
-                // A build this daemon ran for the CLI retains no resolutions;
-                // the shared cache on disk has them.
-                warm_index_unchanged
-                    && !lsp_enabled
-                    && !disabled_rung
-                    && !entry.reused_files.is_empty()
-            }) {
-            let mut in_mem = std::mem::take(&mut entry.reused_files);
-            for path in &scope_affected {
-                in_mem.remove(path);
-            }
-            let usage = entry.reuse_usage;
-            (in_mem, std::collections::BTreeMap::new(), usage)
         } else {
+            Vec::new()
+        };
+
+        let warm_delta_outcome = if delta_eligible {
+            let entry = warm_entry
+                .take()
+                .expect("delta_eligible checked warm_entry");
+            self.try_warm_delta_resolve_and_analyze(
+                entry,
+                &delta_fresh,
+                &live_file_paths,
+                &discovery,
+                &package_manifests,
+                limits,
+            )?
+        } else {
+            // Drop prior warm state immediately BEFORE allocating a replacement
+            // Resolver and full ResolutionResult so peak RSS never doubles.
+            drop(warm_entry.take());
+            None
+        };
+        drop(delta_fresh);
+
+        let (
+            resolver,
+            mut resolution_state,
+            analysis,
+            architecture,
+            precomputed_intel,
+            symbol_sizes,
+            disabled_rung,
+            reuse_persist_data,
+        ) = if let Some(delta) = warm_delta_outcome {
+            (
+                delta.resolver,
+                delta.resolution_state,
+                delta.analysis,
+                delta.architecture,
+                delta.precomputed_intel,
+                delta.symbol_sizes,
+                false,
+                None,
+            )
+        } else {
+            let mut extractions = match full_extractions_opt.take() {
+                Some(whole) => whole,
+                None => {
+                    let mut carried: Vec<_> = self
+                        .store
+                        .latest_extractions()?
+                        .into_iter()
+                        .filter(|extraction| !affected.contains(&extraction.file_path))
+                        .collect();
+                    carried.extend(fresh.iter().cloned());
+                    carried
+                }
+            };
+            extractions.sort_by(|left, right| left.file_path.cmp(&right.file_path));
+
+            let mut resolver = Resolver::new();
+            resolver.index_project_manifests(&manifests);
+            resolver.index_extractions(&extractions);
+            // After `index_extractions`, which resets the set this extends.
+            resolver.mark_go_dirs_incomplete(go_dirs_incomplete.iter().cloned());
+
+            let resolver_degraded_reason = resolver.degraded_reason();
+            let disabled_rung = resolver_degraded_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
+
             let force_full_resolve = full_resolve_scope || manifest_changed;
             let reuse_change_state = if force_full_resolve {
                 None
@@ -2374,182 +2783,123 @@ impl Daemon {
             for line in &loaded.diagnostics {
                 debug!("{line}");
             }
-            (loaded.files, loaded.lsp_files, loaded.usage)
-        };
+            let (reused_files, mut reused_lsp_files, saved_usage) =
+                (loaded.files, loaded.lsp_files, loaded.usage);
 
-        let mut retained_reused_files: std::collections::BTreeMap<
-            String,
-            devmap_resolve::resolver::ReusedFileResolution,
-        > = if !disabled_rung {
-            reused_files.clone()
-        } else {
-            std::collections::BTreeMap::new()
-        };
-        let mut reused_any = !reused_files.is_empty();
-        let mut outcome =
-            resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
-        if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
-            debug!("resolution reuse: daemon drain falling back to full resolve");
-            drop(outcome);
-            reused_any = false;
-            reused_lsp_files.clear();
-            retained_reused_files.clear();
-            outcome = resolver.resolve_all_with_limits_reusing(
-                &extractions,
-                limits,
-                std::collections::BTreeMap::new(),
-            )?;
-        }
-        let produced = outcome.produced;
-        // Of the whole tree: this pass did not charge the files it reused.
-        let usage = match saved_usage {
-            Some(saved) if reused_any => saved.plus(outcome.budget),
-            _ => outcome.budget,
-        };
-        let mut resolution = outcome.result;
-        let mut lsp_file_enrichments = std::collections::BTreeMap::new();
-        if let Some(lsp_config) = &self.lsp_config {
-            let applied = apply_reused_lsp_blobs(&mut resolution, &reused_lsp_files);
-            let skip_files: std::collections::BTreeSet<String> =
-                reused_lsp_files.keys().cloned().collect();
-            drop(reused_lsp_files);
-            let needs_live_lsp = resolution.unresolved.iter().any(|site| {
-                !skip_files.contains(&site.source_file)
-                    && site_is_lsp_eligible(site)
-                    && LSP_SERVERS
-                        .iter()
-                        .any(|spec| spec.covers_path(&site.source_file))
-            });
-            if needs_live_lsp {
-                let mut sources = std::collections::BTreeMap::new();
-                for extraction in &extractions {
-                    let path = &extraction.file_path;
-                    if let Ok(source) = devmap_extract::read_listed_source(&self.root, path) {
-                        sources.insert(path.clone(), source);
-                    }
-                }
-                let lsp_outcome = enrich_with_language_servers_with_reuse(
-                    &self.root,
+            let mut reused_any = !reused_files.is_empty();
+            let mut outcome =
+                resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
+            if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
+                debug!("resolution reuse: daemon drain falling back to full resolve");
+                drop(outcome);
+                reused_any = false;
+                reused_lsp_files.clear();
+                outcome = resolver.resolve_all_with_limits_reusing(
                     &extractions,
-                    &sources,
-                    &mut resolution,
-                    lsp_config,
-                    &skip_files,
-                    self.build_cancel.flag(),
-                );
-                for line in lsp_outcome.report.status_lines() {
-                    debug!("daemon {line}");
-                }
-                if applied.edges_reused > 0 || lsp_outcome.report.edges_added > 0 {
-                    info!(
-                        "daemon lsp: {} live edge(s), {} reused edge(s) across {} reused file(s)",
-                        lsp_outcome.report.edges_added, applied.edges_reused, applied.files_reused
-                    );
-                }
-                lsp_file_enrichments = lsp_outcome.file_enrichments;
+                    limits,
+                    std::collections::BTreeMap::new(),
+                )?;
             }
-        } else {
-            drop(reused_lsp_files);
-        }
-
-        let analyzed = with_resolved_files(scope_affected, &produced);
-        let (mut analysis, architecture, precomputed_intel, symbol_sizes) =
-            if let Some(prev) = warm_entry.take() {
-                // The edited files, those resolved again, and those the edit made
-                // resolve differently: the passes below compare only what this names.
-                let mut analyzed = analyzed;
-                analyzed.extend(devmap_analyze::files_with_moved_resolution(
-                    &prev.resolution,
-                    &resolution,
-                ));
-                let inc =
-                    devmap_analyze::analyze_incremental(devmap_analyze::IncrementalAnalysisInput {
-                        prev_extractions: &prev.extractions,
-                        prev_resolution: &prev.resolution,
-                        prev_analysis: &prev.analysis,
-                        new_extractions: &extractions,
-                        new_resolution: &resolution,
-                        discovery,
-                        packages: Some(&package_manifests),
-                        affected_files: &analyzed,
-                        deleted_files: &scope_deleted,
-                        full: full_resolve_scope,
-                        manifest_changed,
-                    });
-                if inc.incremental {
-                    self.warm_cache.record_incremental_analysis();
-                } else {
-                    self.warm_cache.record_full_fallback();
-                }
-                let architecture =
-                    devmap_store::architecture::derive_generation_architecture_incremental(
-                        0,
-                        &prev.architecture,
-                        &prev.extractions,
-                        &extractions,
-                        &prev.resolution,
-                        &resolution,
-                        &inc.summary,
-                        &analyzed,
-                        &scope_deleted,
-                        inc.communities_changed || full_resolve_scope || manifest_changed,
-                    );
-                let live_files: std::collections::BTreeSet<&str> =
-                    extractions.iter().map(|e| e.file_path.as_str()).collect();
-                let symbol_sizes = if full_resolve_scope {
-                    build_symbol_sizes(&extractions)
-                } else {
-                    update_symbol_sizes(&prev.symbol_sizes, &extractions, &analyzed, &scope_deleted)
-                };
-                let precomputed_intel = if full_resolve_scope {
-                    devmap_analyze::compute_precomputed_intel(
-                        &resolution.edges,
-                        &live_files,
-                        &symbol_sizes,
-                    )
-                } else {
-                    devmap_analyze::update_precomputed_intel_incremental(
-                        &prev.precomputed_intel,
-                        &prev.resolution.edges,
-                        &resolution.edges,
-                        &prev.symbol_sizes,
-                        &symbol_sizes,
-                        &live_files,
-                        &analyzed,
-                        &scope_deleted,
-                    )
-                };
-                (inc.summary, architecture, precomputed_intel, symbol_sizes)
-            } else {
-                let analysis = devmap_analyze::analyze_with_packages(
-                    &extractions,
-                    &resolution,
-                    discovery,
-                    Some(&package_manifests),
-                );
-                let architecture = devmap_store::architecture::derive_generation_architecture(
-                    0,
-                    &extractions,
-                    &resolution,
-                    &analysis,
-                );
-                let live_files: std::collections::BTreeSet<&str> =
-                    extractions.iter().map(|e| e.file_path.as_str()).collect();
-                let symbol_sizes = build_symbol_sizes(&extractions);
-                let precomputed_intel = devmap_analyze::compute_precomputed_intel(
-                    &resolution.edges,
-                    &live_files,
-                    &symbol_sizes,
-                );
-                (analysis, architecture, precomputed_intel, symbol_sizes)
+            let produced = outcome.produced;
+            // Of the whole tree: this pass did not charge the files it reused.
+            let usage = match saved_usage {
+                Some(saved) if reused_any => saved.plus(outcome.budget),
+                _ => outcome.budget,
             };
+            let file_index_deps = outcome.file_index_deps;
+            let mut resolution = outcome.result;
+            let mut lsp_file_enrichments = std::collections::BTreeMap::new();
+            if let Some(lsp_config) = &self.lsp_config {
+                let applied = apply_reused_lsp_blobs(&mut resolution, &reused_lsp_files);
+                let skip_files: std::collections::BTreeSet<String> =
+                    reused_lsp_files.keys().cloned().collect();
+                drop(reused_lsp_files);
+                let needs_live_lsp = resolution.unresolved.iter().any(|site| {
+                    !skip_files.contains(&site.source_file)
+                        && site_is_lsp_eligible(site)
+                        && LSP_SERVERS
+                            .iter()
+                            .any(|spec| spec.covers_path(&site.source_file))
+                });
+                if needs_live_lsp {
+                    let mut sources = std::collections::BTreeMap::new();
+                    for extraction in &extractions {
+                        let path = &extraction.file_path;
+                        if let Ok(source) = devmap_extract::read_listed_source(&self.root, path) {
+                            sources.insert(path.clone(), source);
+                        }
+                    }
+                    let lsp_outcome = enrich_with_language_servers_with_reuse(
+                        &self.root,
+                        &extractions,
+                        &sources,
+                        &mut resolution,
+                        lsp_config,
+                        &skip_files,
+                        self.build_cancel.flag(),
+                    );
+                    for line in lsp_outcome.report.status_lines() {
+                        debug!("daemon {line}");
+                    }
+                    if applied.edges_reused > 0 || lsp_outcome.report.edges_added > 0 {
+                        info!(
+                            "daemon lsp: {} live edge(s), {} reused edge(s) across {} reused file(s)",
+                            lsp_outcome.report.edges_added,
+                            applied.edges_reused,
+                            applied.files_reused
+                        );
+                    }
+                    lsp_file_enrichments = lsp_outcome.file_enrichments;
+                }
+            } else {
+                drop(reused_lsp_files);
+            }
 
-        // What `devmap build` records about its own resolver run, recorded the
-        // same way: this resolver read `DEVMAP_DISABLE_RUNG` too, and meets the
-        // same old payloads.
-        if let Some(reason) = resolver_degraded_reason {
-            analysis.qualify(&reason);
-        }
+            if warm_cache_hit {
+                self.warm_cache.record_full_fallback();
+            }
+            let mut analysis = devmap_analyze::analyze_with_packages(
+                &extractions,
+                &resolution,
+                discovery,
+                Some(&package_manifests),
+            );
+            if let Some(reason) = resolver_degraded_reason {
+                analysis.qualify(&reason);
+            }
+            let architecture = devmap_store::architecture::derive_generation_architecture(
+                0,
+                &extractions,
+                &resolution,
+                &analysis,
+            );
+            let live_files: std::collections::BTreeSet<&str> =
+                extractions.iter().map(|e| e.file_path.as_str()).collect();
+            let symbol_sizes = build_symbol_sizes(&extractions);
+            let precomputed_intel = devmap_analyze::compute_precomputed_intel(
+                &resolution.edges,
+                &live_files,
+                &symbol_sizes,
+            );
+            let resolution_state = ResolutionStateSnapshot::from_full_resolve(
+                &extractions,
+                resolution.edges,
+                resolution.unresolved,
+                file_index_deps,
+                usage,
+            );
+            (
+                resolver,
+                resolution_state,
+                analysis,
+                architecture,
+                precomputed_intel,
+                symbol_sizes,
+                disabled_rung,
+                Some((extractions, produced, usage, lsp_file_enrichments)),
+            )
+        };
+
         // The reading the carry-forward decision was made against, not a fresh
         // one: a checkout that landed while the resolve above was running must
         // leave the generation stamped at the HEAD it actually describes, so
@@ -2573,18 +2923,34 @@ impl Daemon {
                 DrainWriteScope::Scanned {
                     affected: scanned_affected,
                     deleted: scanned_deleted,
-                } => (
-                    &extractions,
-                    scanned_affected.into_iter().collect(),
-                    scanned_deleted.into_iter().collect(),
-                ),
-                DrainWriteScope::Full => (&extractions, Vec::new(), Vec::new()),
+                } => {
+                    let slice = reuse_persist_data
+                        .as_ref()
+                        .map(|(exts, ..)| exts.as_slice())
+                        .or(full_extractions_opt.as_deref())
+                        .expect("scanned write scope always has whole_tree extractions");
+                    (
+                        slice,
+                        scanned_affected.into_iter().collect(),
+                        scanned_deleted.into_iter().collect(),
+                    )
+                }
+                DrainWriteScope::Full => {
+                    let slice = reuse_persist_data
+                        .as_ref()
+                        .map(|(exts, ..)| exts.as_slice())
+                        .expect("full write scope always has full extractions");
+                    (slice, Vec::new(), Vec::new())
+                }
             };
         let manifest_fingerprint = package_manifests.fingerprint.clone();
+        // Temporarily wrap `resolution_state` edges/unresolved in a
+        // `ResolutionResult` without cloning, then restore them right back.
+        let resolution_for_write = resolution_state.take_resolution_result();
         // Writer ownership has been held since before the base snapshot was read.
-        let (generation_id, _) = self.store.save_generation_timed_with_policy(
+        let save_res = self.store.save_generation_timed_with_policy(
             write_input,
-            &resolution,
+            &resolution_for_write,
             &analysis,
             GenerationWriteOpts {
                 affected_paths,
@@ -2611,39 +2977,47 @@ impl Daemon {
             &head_sha,
             excluded_by_policy.as_deref(),
             Some(&policy_rule_set),
-        )?;
+        );
+        resolution_state.restore_from_resolution_result(resolution_for_write);
+        let (generation_id, _) = save_res?;
 
         // Update the shared resolution-reuse cache so subsequent CLI builds and
         // daemon drains reuse unchanged files instead of seeing an unbound cache.
-        // The generation is already committed; a cache failure is logged and
-        // must not fail the drain.
+        // On the warm delta path we did not produce per-file reuse blobs, so we
+        // cleanly unbind any stale prior reuse cache.
         if disabled_rung {
             if let Err(error) = unbind_reuse_cache(&self.root) {
                 warn!(
                     "resolution reuse: could not unbind reuse cache during degraded drain: {error}"
                 );
             }
-        } else if let Err(error) = persist_resolution_reuse(
-            &self.root,
-            &self.store,
-            generation_id,
-            &extractions,
-            &produced,
-            &limits,
-            usage,
-        ) {
-            warn!("resolution reuse: generation {generation_id} committed but reuse cache update failed: {error}");
-        } else if lsp_enabled {
-            if let Err(error) =
-                persist_lsp_reuse(&self.root, &extractions, &produced, &lsp_file_enrichments)
-            {
-                warn!("lsp reuse: generation {generation_id} committed but LSP reuse cache update failed: {error}");
+        } else if let Some((extractions, produced, usage, lsp_file_enrichments)) =
+            reuse_persist_data
+        {
+            if let Err(error) = persist_resolution_reuse(
+                &self.root,
+                &self.store,
+                generation_id,
+                &extractions,
+                &produced,
+                &limits,
+                usage,
+            ) {
+                warn!("resolution reuse: generation {generation_id} committed but reuse cache update failed: {error}");
+            } else if lsp_enabled {
+                if let Err(error) =
+                    persist_lsp_reuse(&self.root, &extractions, &produced, &lsp_file_enrichments)
+                {
+                    warn!("lsp reuse: generation {generation_id} committed but LSP reuse cache update failed: {error}");
+                }
             }
+            drop(produced);
+            drop(extractions);
+        } else if let Err(error) = unbind_reuse_cache(&self.root) {
+            warn!("resolution reuse: could not unbind reuse cache after delta drain: {error}");
         }
+        drop(full_extractions_opt);
         if !disabled_rung {
-            for (path, blob) in produced {
-                retained_reused_files.insert(path, blob);
-            }
             let mut stamped_arch = architecture;
             stamped_arch.generation_id = generation_id;
             self.warm_cache.retain(WarmWorkspaceEntry {
@@ -2652,13 +3026,10 @@ impl Daemon {
                     generation_id,
                     package_manifest_fingerprint: manifest_fingerprint,
                 },
-                extractions,
                 project_manifests: manifests,
                 go_dirs_incomplete,
                 resolver,
-                resolution,
-                reused_files: retained_reused_files,
-                reuse_usage: Some(usage),
+                resolution_state,
                 analysis,
                 architecture: stamped_arch,
                 precomputed_intel,
@@ -2753,14 +3124,10 @@ impl Daemon {
         let excluded_by_policy =
             devmap_store::excluded_by_policy_inventory(&scanned_hm.hashes.report);
 
-        let previous_hashes: std::collections::BTreeMap<String, u64> = match warm_entry.as_ref() {
-            Some(entry) => entry
-                .extractions
-                .iter()
-                .map(|e| (e.file_path.clone(), e.content_hash))
-                .collect(),
-            None if prev_gen_id.is_some() => self.store.latest_file_hashes()?,
-            None => std::collections::BTreeMap::new(),
+        let previous_hashes: std::collections::BTreeMap<String, u64> = if prev_gen_id.is_some() {
+            self.store.latest_file_hashes()?
+        } else {
+            std::collections::BTreeMap::new()
         };
 
         let mut affected_set = std::collections::BTreeSet::new();
@@ -2878,14 +3245,10 @@ impl Daemon {
 
         let full_scope =
             req.full || !payload_is_current || !policy_stamp_matches || prev_gen_id.is_none();
-        let (mut extractions, fresh_only): (
-            Vec<devmap_extract::Extraction>,
+        let (mut full_extractions_opt, fresh_only): (
+            Option<Vec<devmap_extract::Extraction>>,
             Vec<devmap_extract::Extraction>,
         ) = if !full_scope {
-            let previous_extractions = match warm_entry.as_ref() {
-                Some(entry) => entry.extractions.clone(),
-                None => self.store.latest_extractions()?,
-            };
             let mut fresh = Vec::with_capacity(affected_set.len());
             let mut over_budget = std::collections::BTreeMap::new();
             for rel in &affected_set {
@@ -2896,25 +3259,18 @@ impl Daemon {
                 self.extract_first_pass(rel.clone(), source, &mut fresh, &mut over_budget);
             }
             self.retry_over_budget(&over_budget, &mut fresh)?;
-            let mut merged: Vec<devmap_extract::Extraction> = previous_extractions
-                .into_iter()
-                .filter(|e| {
-                    !affected_set.contains(&e.file_path) && !deleted_set.contains(&e.file_path)
-                })
-                .collect();
-            merged.extend(fresh.iter().cloned());
-            (merged, fresh)
+            (None, fresh)
         } else {
             let scanned = devmap_extract::scan_tree(&self.root)?;
-            let whole = devmap_store::extract_scanned_for_generation(
+            let mut whole = devmap_store::extract_scanned_for_generation(
                 &self.store,
                 &scanned,
                 None,
                 Some(self.build_cancel.flag()),
             )?;
-            (whole, Vec::new())
+            whole.sort_by(|left, right| left.file_path.cmp(&right.file_path));
+            (Some(whole), Vec::new())
         };
-        extractions.sort_by(|left, right| left.file_path.cmp(&right.file_path));
         let extract_seconds = extract_started.elapsed().as_secs_f64();
 
         let resolve_started = std::time::Instant::now();
@@ -2925,207 +3281,199 @@ impl Daemon {
                 .as_ref()
                 .is_some_and(|w| w.key.package_manifest_fingerprint != manifest_fingerprint);
 
+        let live_file_paths: std::collections::BTreeSet<String> = scanned_hm
+            .hashes
+            .hashes
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect();
         let go_dirs_incomplete = devmap_extract::go_dirs_with_unindexed_files(
             &self.root,
-            extractions.iter().map(|ext| ext.file_path.as_str()),
+            live_file_paths.iter().map(String::as_str),
         );
-        let warm_index_unchanged = warm_entry.as_ref().is_some_and(|w| {
+
+        let delta_eligible = warm_entry.as_ref().is_some_and(|w| {
             !full_scope
                 && !manifest_changed
                 && w.go_dirs_incomplete == go_dirs_incomplete
                 && deleted_set.is_empty()
-                && w.extractions.len() == extractions.len()
-                && {
-                    let prev_by_path: std::collections::HashMap<&str, &devmap_extract::Extraction> =
-                        w.extractions
-                            .iter()
-                            .map(|e| (e.file_path.as_str(), e))
-                            .collect();
-                    let new_by_path: std::collections::HashMap<&str, &devmap_extract::Extraction> =
-                        extractions
-                            .iter()
-                            .map(|e| (e.file_path.as_str(), e))
-                            .collect();
-                    affected_set.iter().all(|path| {
-                        matches!(
-                            (prev_by_path.get(path.as_str()), new_by_path.get(path.as_str())),
-                            (Some(old), Some(new)) if extraction_index_inputs_unchanged(old, new)
-                        )
-                    })
-                }
+                && !fresh_only.is_empty()
         });
 
-        let reindexed = || {
-            let mut r = Resolver::new();
-            r.index_project_manifests(&manifests);
-            r.index_extractions(&extractions);
-            // After `index_extractions`, which resets the set this extends.
-            r.mark_go_dirs_incomplete(go_dirs_incomplete.iter().cloned());
-            r
-        };
-        let resolver = match warm_entry.as_mut() {
-            Some(entry) if warm_index_unchanged => {
-                std::mem::replace(&mut entry.resolver, Resolver::new())
-            }
-            _ => reindexed(),
-        };
-
-        let resolver_degraded_reason = resolver.degraded_reason();
-        let disabled_rung = resolver_degraded_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
-
-        let force_full_resolve = full_scope || manifest_changed;
-        let reuse_change_state = if force_full_resolve {
-            None
-        } else {
-            Some(changed_file_state(&self.store, &extractions)?)
-        };
-        let loaded = load_resolution_reuse_with_path(
-            &self.root,
-            &self.store,
-            &resolver,
-            &extractions,
-            reuse_change_state.as_ref(),
-            force_full_resolve,
-            false,
-            None,
-            disabled_rung,
-            &limits,
-        )?;
-        let (reused_files, saved_usage) = (loaded.files, loaded.usage);
-
-        let mut reused_any = !reused_files.is_empty();
-        let mut outcome =
-            resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
-        if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
-            drop(outcome);
-            reused_any = false;
-            outcome = resolver.resolve_all_with_limits_reusing(
-                &extractions,
+        let warm_delta_outcome = if delta_eligible {
+            let entry = warm_entry
+                .take()
+                .expect("delta_eligible checked warm_entry");
+            self.try_warm_delta_resolve_and_analyze(
+                entry,
+                &fresh_only,
+                &live_file_paths,
+                &discovery,
+                &package_manifests,
                 limits,
-                std::collections::BTreeMap::new(),
-            )?;
-        }
-        let retained_reused_files = std::collections::BTreeMap::new();
-        let produced = outcome.produced;
-        let files_resolved = produced.len();
-        // Of the whole tree: this pass did not charge the files it reused.
-        let usage = match saved_usage {
-            Some(saved) if reused_any => saved.plus(outcome.budget),
-            _ => outcome.budget,
+            )?
+        } else {
+            // Drop prior warm state immediately BEFORE allocating a replacement
+            // Resolver and full ResolutionResult so peak RSS never doubles.
+            drop(warm_entry.take());
+            None
         };
-        let resolution = outcome.result;
-        let resolve_seconds = resolve_started.elapsed().as_secs_f64();
 
-        let analyze_started = std::time::Instant::now();
-        let analyzed = with_resolved_files(affected_set.clone(), &produced);
-        let (mut analysis, architecture, precomputed_intel, symbol_sizes, incremental_analysis) =
-            if let Some(prev) = warm_entry.take() {
-                // The edited files, those resolved again, and those the edit made
-                // resolve differently: the passes below compare only what this names.
-                let mut analyzed = analyzed;
-                analyzed.extend(devmap_analyze::files_with_moved_resolution(
-                    &prev.resolution,
-                    &resolution,
-                ));
-                let inc =
-                    devmap_analyze::analyze_incremental(devmap_analyze::IncrementalAnalysisInput {
-                        prev_extractions: &prev.extractions,
-                        prev_resolution: &prev.resolution,
-                        prev_analysis: &prev.analysis,
-                        new_extractions: &extractions,
-                        new_resolution: &resolution,
-                        discovery,
-                        packages: Some(&package_manifests),
-                        affected_files: &analyzed,
-                        deleted_files: &deleted_set,
-                        full: full_scope,
-                        manifest_changed,
-                    });
-                if inc.incremental {
-                    self.warm_cache.record_incremental_analysis();
-                } else {
-                    self.warm_cache.record_full_fallback();
+        let delta_resolution_used = warm_delta_outcome.is_some();
+        let (
+            resolver,
+            mut resolution_state,
+            analysis,
+            architecture,
+            precomputed_intel,
+            symbol_sizes,
+            files_resolved,
+            incremental_analysis,
+            disabled_rung,
+            resolve_seconds,
+            analyze_seconds,
+            reuse_persist_data,
+        ) = if let Some(delta) = warm_delta_outcome {
+            let combined_seconds = resolve_started.elapsed().as_secs_f64();
+            (
+                delta.resolver,
+                delta.resolution_state,
+                delta.analysis,
+                delta.architecture,
+                delta.precomputed_intel,
+                delta.symbol_sizes,
+                delta.files_resolved,
+                delta.incremental_analysis,
+                false,
+                combined_seconds,
+                0.0,
+                None,
+            )
+        } else {
+            let mut extractions = match full_extractions_opt.take() {
+                Some(whole) => whole,
+                None => {
+                    let mut merged: Vec<devmap_extract::Extraction> = self
+                        .store
+                        .latest_extractions()?
+                        .into_iter()
+                        .filter(|e| {
+                            !affected_set.contains(&e.file_path)
+                                && !deleted_set.contains(&e.file_path)
+                        })
+                        .collect();
+                    merged.extend(fresh_only.iter().cloned());
+                    merged
                 }
-                let architecture =
-                    devmap_store::architecture::derive_generation_architecture_incremental(
-                        0,
-                        &prev.architecture,
-                        &prev.extractions,
-                        &extractions,
-                        &prev.resolution,
-                        &resolution,
-                        &inc.summary,
-                        &analyzed,
-                        &deleted_set,
-                        inc.communities_changed || full_scope || manifest_changed,
-                    );
-                let live_files: std::collections::BTreeSet<&str> =
-                    extractions.iter().map(|e| e.file_path.as_str()).collect();
-                let symbol_sizes = if full_scope {
-                    build_symbol_sizes(&extractions)
-                } else {
-                    update_symbol_sizes(&prev.symbol_sizes, &extractions, &analyzed, &deleted_set)
-                };
-                let precomputed_intel = if full_scope {
-                    devmap_analyze::compute_precomputed_intel(
-                        &resolution.edges,
-                        &live_files,
-                        &symbol_sizes,
-                    )
-                } else {
-                    devmap_analyze::update_precomputed_intel_incremental(
-                        &prev.precomputed_intel,
-                        &prev.resolution.edges,
-                        &resolution.edges,
-                        &prev.symbol_sizes,
-                        &symbol_sizes,
-                        &live_files,
-                        &analyzed,
-                        &deleted_set,
-                    )
-                };
-                (
-                    inc.summary,
-                    architecture,
-                    precomputed_intel,
-                    symbol_sizes,
-                    inc.incremental,
-                )
-            } else {
-                let analysis = devmap_analyze::analyze_with_packages(
-                    &extractions,
-                    &resolution,
-                    discovery,
-                    Some(&package_manifests),
-                );
-                let architecture = devmap_store::architecture::derive_generation_architecture(
-                    0,
-                    &extractions,
-                    &resolution,
-                    &analysis,
-                );
-                let live_files: std::collections::BTreeSet<&str> =
-                    extractions.iter().map(|e| e.file_path.as_str()).collect();
-                let symbol_sizes = build_symbol_sizes(&extractions);
-                let precomputed_intel = devmap_analyze::compute_precomputed_intel(
-                    &resolution.edges,
-                    &live_files,
-                    &symbol_sizes,
-                );
-                (
-                    analysis,
-                    architecture,
-                    precomputed_intel,
-                    symbol_sizes,
-                    false,
-                )
             };
-        if let Some(reason) = resolver_degraded_reason {
-            analysis.qualify(&reason);
-        }
-        let analyze_seconds = analyze_started.elapsed().as_secs_f64();
+            extractions.sort_by(|left, right| left.file_path.cmp(&right.file_path));
+
+            let mut resolver = Resolver::new();
+            resolver.index_project_manifests(&manifests);
+            resolver.index_extractions(&extractions);
+            // After `index_extractions`, which resets the set this extends.
+            resolver.mark_go_dirs_incomplete(go_dirs_incomplete.iter().cloned());
+
+            let resolver_degraded_reason = resolver.degraded_reason();
+            let disabled_rung = resolver_degraded_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
+
+            let force_full_resolve = full_scope || manifest_changed;
+            let reuse_change_state = if force_full_resolve {
+                None
+            } else {
+                Some(changed_file_state(&self.store, &extractions)?)
+            };
+            let loaded = load_resolution_reuse_with_path(
+                &self.root,
+                &self.store,
+                &resolver,
+                &extractions,
+                reuse_change_state.as_ref(),
+                force_full_resolve,
+                false,
+                None,
+                disabled_rung,
+                &limits,
+            )?;
+            let (reused_files, saved_usage) = (loaded.files, loaded.usage);
+
+            let mut reused_any = !reused_files.is_empty();
+            let mut outcome =
+                resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
+            if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
+                drop(outcome);
+                reused_any = false;
+                outcome = resolver.resolve_all_with_limits_reusing(
+                    &extractions,
+                    limits,
+                    std::collections::BTreeMap::new(),
+                )?;
+            }
+            let files_resolved = outcome.produced.len();
+            // Written beside the store once the generation is committed, for the
+            // next build that starts cold.
+            let produced = outcome.produced;
+            // Of the whole tree: this pass did not charge the files it reused.
+            let usage = match saved_usage {
+                Some(saved) if reused_any => saved.plus(outcome.budget),
+                _ => outcome.budget,
+            };
+            let file_index_deps = outcome.file_index_deps;
+            let resolution = outcome.result;
+            let resolve_seconds = resolve_started.elapsed().as_secs_f64();
+
+            let analyze_started = std::time::Instant::now();
+            if warm_cache_hit {
+                self.warm_cache.record_full_fallback();
+            }
+            let mut analysis = devmap_analyze::analyze_with_packages(
+                &extractions,
+                &resolution,
+                discovery,
+                Some(&package_manifests),
+            );
+            if let Some(reason) = resolver_degraded_reason {
+                analysis.qualify(&reason);
+            }
+            let architecture = devmap_store::architecture::derive_generation_architecture(
+                0,
+                &extractions,
+                &resolution,
+                &analysis,
+            );
+            let live_files: std::collections::BTreeSet<&str> =
+                extractions.iter().map(|e| e.file_path.as_str()).collect();
+            let symbol_sizes = build_symbol_sizes(&extractions);
+            let precomputed_intel = devmap_analyze::compute_precomputed_intel(
+                &resolution.edges,
+                &live_files,
+                &symbol_sizes,
+            );
+            let analyze_seconds = analyze_started.elapsed().as_secs_f64();
+            let resolution_state = ResolutionStateSnapshot::from_full_resolve(
+                &extractions,
+                resolution.edges,
+                resolution.unresolved,
+                file_index_deps,
+                usage,
+            );
+            (
+                resolver,
+                resolution_state,
+                analysis,
+                architecture,
+                precomputed_intel,
+                symbol_sizes,
+                files_resolved,
+                false,
+                disabled_rung,
+                resolve_seconds,
+                analyze_seconds,
+                Some((extractions, produced, usage)),
+            )
+        };
 
         let persist_started = std::time::Instant::now();
         let write_started = std::time::Instant::now();
@@ -3137,11 +3485,16 @@ impl Daemon {
                     deleted_set.iter().cloned().collect(),
                 )
             } else {
-                (&extractions, Vec::new(), Vec::new())
+                let slice = reuse_persist_data
+                    .as_ref()
+                    .map(|(extractions, ..)| extractions.as_slice())
+                    .expect("full_scope always has full extractions");
+                (slice, Vec::new(), Vec::new())
             };
-        let (generation_id, _) = self.store.save_generation_timed_with_policy(
+        let resolution_for_write = resolution_state.take_resolution_result();
+        let save_res = self.store.save_generation_timed_with_policy(
             write_input,
-            &resolution,
+            &resolution_for_write,
             &analysis,
             GenerationWriteOpts {
                 affected_paths: affected_paths.clone(),
@@ -3160,7 +3513,9 @@ impl Daemon {
             &head_sha,
             Some(&excluded_by_policy),
             Some(&policy_rule_set),
-        )?;
+        );
+        resolution_state.restore_from_resolution_result(resolution_for_write);
+        let (generation_id, _) = save_res?;
         let write_seconds = write_started.elapsed().as_secs_f64();
 
         let prune_gen_started = std::time::Instant::now();
@@ -3178,23 +3533,38 @@ impl Daemon {
         let _ = vacuum(&self.store, &self.root);
         let vacuum_seconds = vacuum_started.elapsed().as_secs_f64();
 
-        if disabled_rung {
-            let _ = unbind_reuse_cache(&self.root);
-        } else {
-            let _ = persist_resolution_reuse(
-                &self.root,
-                &self.store,
-                generation_id,
-                &extractions,
-                &produced,
-                &limits,
-                usage,
-            );
+        // A delta pass has no per-file blobs to write, so the cache on disk now
+        // describes an older generation: it is unbound, and the next build that
+        // starts cold resolves every file.
+        match reuse_persist_data {
+            Some((extractions, produced, usage)) if !disabled_rung => {
+                let _ = persist_resolution_reuse(
+                    &self.root,
+                    &self.store,
+                    generation_id,
+                    &extractions,
+                    &produced,
+                    &limits,
+                    usage,
+                );
+                drop((extractions, produced));
+                trim_allocator_heaps();
+            }
+            _ => {
+                let _ = unbind_reuse_cache(&self.root);
+            }
         }
 
         // Clear any watcher-queued paths we just committed so the background
-        // drain does not redundantly re-process them.
-        if !affected_paths.is_empty() || !deleted_paths.is_empty() {
+        // drain does not redundantly re-process them. On a `full_scope` build
+        // the entire workspace was just committed, so clear all queued paths.
+        if full_scope {
+            if let Ok(pending) = self.store.get_pending_paths() {
+                if !pending.is_empty() {
+                    let _ = self.store.clear_pending_paths(&pending);
+                }
+            }
+        } else if !affected_paths.is_empty() || !deleted_paths.is_empty() {
             let mut cleared = affected_paths;
             cleared.extend(deleted_paths);
             let _ = self.store.clear_pending_paths(&cleared);
@@ -3219,7 +3589,6 @@ impl Daemon {
         let resolution_rate = analysis.resolution_rate.clone();
 
         if !disabled_rung {
-            drop(produced);
             let mut stamped_arch = architecture;
             stamped_arch.generation_id = generation_id;
             self.warm_cache.retain(WarmWorkspaceEntry {
@@ -3228,13 +3597,10 @@ impl Daemon {
                     generation_id,
                     package_manifest_fingerprint: manifest_fingerprint,
                 },
-                extractions,
                 project_manifests: manifests,
                 go_dirs_incomplete,
                 resolver,
-                resolution,
-                reused_files: retained_reused_files,
-                reuse_usage: Some(usage),
+                resolution_state,
                 analysis,
                 architecture: stamped_arch,
                 precomputed_intel,
@@ -3251,6 +3617,7 @@ impl Daemon {
             "generation_id": generation_id,
             "warm_daemon": true,
             "warm_cache_hit": warm_cache_hit,
+            "delta_resolution": delta_resolution_used,
             "incremental_analysis": incremental_analysis,
             "files_indexed": files_indexed,
             "files_resolved": files_resolved,

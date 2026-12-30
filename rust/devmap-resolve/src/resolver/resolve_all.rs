@@ -753,6 +753,28 @@ impl ResolutionStateSnapshot {
             unresolved: self.unresolved,
         }
     }
+
+    /// Temporarily move `edges` and `unresolved` out of this snapshot into a
+    /// [`ResolutionResult`] without cloning, to be moved back via
+    /// [`Self::restore_from_resolution_result`].
+    ///
+    /// Leaves `receiver_types` and `reexport_chains` empty because storage and
+    /// analysis passes do not read them.
+    pub fn take_resolution_result(&mut self) -> ResolutionResult {
+        ResolutionResult {
+            edges: std::mem::take(&mut self.edges),
+            receiver_types: BTreeMap::new(),
+            reexport_chains: BTreeMap::new(),
+            unresolved: std::mem::take(&mut self.unresolved),
+        }
+    }
+
+    /// Move `edges` and `unresolved` back from a [`ResolutionResult`] created
+    /// by [`Self::take_resolution_result`].
+    pub fn restore_from_resolution_result(&mut self, result: ResolutionResult) {
+        self.edges = result.edges;
+        self.unresolved = result.unresolved;
+    }
 }
 
 /// Default number of files resolved per bounded chunk during Stage 2
