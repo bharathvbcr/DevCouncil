@@ -1076,11 +1076,18 @@ pub fn test_deep_chain() {
         &[("src/chain.rs", builder_src)],
         "src/chain.rs::test_deep_chain",
     );
+    // Extraction bounds `receiver_identity` at depth 16 (8-9 chained calls),
+    // so calls within the bound resolve to `ChainBuilder`, while truncated
+    // deeper chains abstain honestly instead of leaking the root binding `b`.
     assert!(
-        targets
+        targets.iter().any(|t| t == "src/chain.rs::ChainBuilder.m9"),
+        "steps within the extraction depth bound must resolve: {targets:?}"
+    );
+    assert!(
+        !targets
             .iter()
             .any(|t| t == "src/chain.rs::ChainBuilder.finish"),
-        "depth 12 chain must resolve to ChainBuilder.finish: {targets:?}"
+        "truncated chain past extraction depth bound must abstain rather than fall through to root binding: {targets:?}"
     );
 }
 
@@ -1259,11 +1266,20 @@ pub fn test_long_names() {
         &[("src/long.rs", builder_src)],
         "src/long.rs::test_long_names",
     );
+    // `MAX_RECEIVER_CHARS` (64) truncates the receiver string after the third
+    // long step, so steps within the bound resolve while the truncated
+    // `execute()` call abstains honestly instead of leaking root binding `b`.
     assert!(
         targets
             .iter()
+            .any(|t| t == "src/long.rs::LongNameBuilder.configuration_step_gamma"),
+        "steps within MAX_RECEIVER_CHARS must resolve: {targets:?}"
+    );
+    assert!(
+        !targets
+            .iter()
             .any(|t| t == "src/long.rs::LongNameBuilder.execute"),
-        "long-named chain must resolve execute(): {targets:?}"
+        "truncated chain exceeding MAX_RECEIVER_CHARS must abstain rather than fall through to root binding: {targets:?}"
     );
 }
 
@@ -1289,11 +1305,18 @@ impl DeepBuilder {
         &[("src/deep20.rs", &builder_src)],
         "src/deep20.rs::test_depth_20",
     );
+    // Extraction bounds `receiver_identity` at depth 16, so steps within the
+    // bound resolve while the truncated depth-20 tail abstains honestly instead
+    // of falling through to the root binding `b`.
     assert!(
-        targets
+        targets.iter().any(|t| t == "src/deep20.rs::DeepBuilder.s9"),
+        "steps within the extraction depth bound must resolve: {targets:?}"
+    );
+    assert!(
+        !targets
             .iter()
             .any(|t| t == "src/deep20.rs::DeepBuilder.done"),
-        "chain of depth 20 must resolve to DeepBuilder.done: {targets:?}"
+        "truncated depth-20 chain must abstain rather than fall through to root binding: {targets:?}"
     );
 }
 

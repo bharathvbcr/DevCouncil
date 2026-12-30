@@ -1,6 +1,51 @@
 use super::inference::InferenceFrame;
 use super::*;
 
+/// Result of evaluating a chained (or `?`-unwrapped) receiver expression.
+///
+/// Unifies structured [`devmap_extract::model::ReceiverChain`] evaluation with
+/// legacy dotted/arrow/`?`-suffixed string chains so a failed intermediate hop
+/// never falls through to the root variable's binding and carries the exact
+/// failing hop for unresolved diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ChainReceiverOutcome {
+    /// The receiver chain resolved to a concrete nominal type.
+    Resolved(String),
+    /// Evaluation stopped at an intermediate or terminal hop that lacked
+    /// indexed type information (or failed a `?` unwrap).
+    UninferredHop {
+        last_type: Option<String>,
+        failed_step: String,
+    },
+}
+
+impl ChainReceiverOutcome {
+    pub(super) fn resolved(self) -> Option<String> {
+        match self {
+            Self::Resolved(ty) => Some(ty),
+            Self::UninferredHop { .. } => None,
+        }
+    }
+
+    pub(super) fn format_reason(&self, receiver: &str, callee_name: &str) -> Option<String> {
+        match self {
+            Self::Resolved(_) => None,
+            Self::UninferredHop {
+                last_type: Some(last_ty),
+                failed_step,
+            } => Some(format!(
+                "chained receiver {receiver:?} for {callee_name:?} stopped at unindexed hop {failed_step:?} on {last_ty}"
+            )),
+            Self::UninferredHop {
+                last_type: None,
+                failed_step,
+            } => Some(format!(
+                "chained receiver {receiver:?} for {callee_name:?} stopped at uninferred hop {failed_step:?}"
+            )),
+        }
+    }
+}
+
 impl Resolver {
     /// Resolve a (file, bare name) pair to its graph identity, falling back to
     /// the bare name only when the file genuinely has no such symbol.
@@ -135,6 +180,19 @@ impl Resolver {
         name: &str,
         binding: Option<&devmap_extract::model::LocalBinding>,
     ) -> Option<String> {
+        self.receiver_type_outcome(file, scope, name, binding)
+            .and_then(ChainReceiverOutcome::resolved)
+    }
+
+    /// Evaluates a receiver expression, returning either its resolved nominal
+    /// type or the exact intermediate hop where chained/try evaluation stopped.
+    pub(super) fn receiver_type_outcome(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        name: &str,
+        binding: Option<&devmap_extract::model::LocalBinding>,
+    ) -> Option<ChainReceiverOutcome> {
         // The one question every inference loop comes back to; see [`super::inference`].
         let _frame = InferenceFrame::open((
             file,
@@ -151,11 +209,18 @@ impl Resolver {
                 )
             }),
         ))?;
-        let ty = self.receiver_type_unchecked(file, scope, name, binding)?;
-        if self.family_of_file(file) == Some(LangFamily::Swift) {
-            return self.resolve_swift_type_alias(file, scope, &ty);
+        let outcome = self.receiver_type_outcome_unchecked(file, scope, name, binding)?;
+        match outcome {
+            ChainReceiverOutcome::Resolved(ty) => {
+                if self.family_of_file(file) == Some(LangFamily::Swift) {
+                    self.resolve_swift_type_alias(file, scope, &ty)
+                        .map(ChainReceiverOutcome::Resolved)
+                } else {
+                    Some(ChainReceiverOutcome::Resolved(ty))
+                }
+            }
+            hop @ ChainReceiverOutcome::UninferredHop { .. } => Some(hop),
         }
-        Some(ty)
     }
 
     /// Resolve a Swift typealias `ty` in `(file, scope)` using structured
@@ -498,13 +563,13 @@ impl Resolver {
         Some(nominal)
     }
 
-    pub(super) fn receiver_type_unchecked(
+    pub(super) fn receiver_type_outcome_unchecked(
         &self,
         file: &str,
         scope: Option<&str>,
         name: &str,
         binding: Option<&devmap_extract::model::LocalBinding>,
-    ) -> Option<String> {
+    ) -> Option<ChainReceiverOutcome> {
         // `rc.borrow_mut().m()`, `m.lock().unwrap().m()`: the method the
         // wrapper's guard hands out is the wrapped value's own, so the guard
         // chain is typed by what the root holds.
@@ -513,9 +578,9 @@ impl Resolver {
                 if let Some(held) =
                     self.rust_container_value_type(file, scope, name, binding, false)
                 {
-                    return Some(held);
+                    return Some(ChainReceiverOutcome::Resolved(held));
                 }
-                return self.receiver_type_for(
+                return self.receiver_type_outcome(
                     file,
                     scope,
                     root,
@@ -527,7 +592,9 @@ impl Resolver {
         // the `Weak<T>` slot `w`'s declaration recorded.
         if let Some(chain) = Self::rust_weak_upgrade_chain(name) {
             if self.family_of_file(file) == Some(LangFamily::Rust) {
-                return self.rust_weak_upgrade_target(file, scope, chain);
+                return self
+                    .rust_weak_upgrade_target(file, scope, chain)
+                    .map(ChainReceiverOutcome::Resolved);
             }
         }
         // A Rust `self` / `Self` is the type the call is written inside, which
@@ -540,27 +607,30 @@ impl Resolver {
             return None;
         }
         if let Some(constructed) = self.swift_constructed_receiver(file, name) {
-            return Some(constructed);
+            return Some(ChainReceiverOutcome::Resolved(constructed));
         }
         if let Some(chained) = self.swift_chained_receiver(file, scope, name, binding) {
-            return Some(chained);
+            return Some(ChainReceiverOutcome::Resolved(chained));
         }
+        let mut chain_failure: Option<ChainReceiverOutcome> = None;
         if (name.contains('.') || name.contains("->"))
             && (!name.contains("::") || self.family_of_file(file) == Some(LangFamily::Rust))
         {
-            if let Some(chained) = self.resolve_chained_receiver_type(file, scope, name, binding) {
-                return Some(chained);
+            match self.resolve_chained_receiver_type(file, scope, name, binding) {
+                Some(ChainReceiverOutcome::Resolved(chained)) => {
+                    return Some(ChainReceiverOutcome::Resolved(chained));
+                }
+                Some(hop @ ChainReceiverOutcome::UninferredHop { .. }) => {
+                    chain_failure.get_or_insert(hop);
+                }
+                None => {}
             }
         }
         if name.ends_with('?')
             && !name.contains('.')
             && self.family_of_file(file) == Some(LangFamily::Rust)
         {
-            if let Some(unwrapped) =
-                self.rust_call_or_chain_nominal_type(file, scope, name, binding)
-            {
-                return Some(unwrapped);
-            }
+            return Some(self.resolve_rust_try_receiver(file, scope, name, binding));
         }
         if name.contains("->")
             && matches!(
@@ -568,8 +638,14 @@ impl Resolver {
                 Some(LangFamily::CStyle | LangFamily::Php)
             )
         {
-            if let Some(chained) = self.resolve_arrow_receiver_chain(file, scope, name, binding) {
-                return Some(chained);
+            match self.resolve_arrow_receiver_chain(file, scope, name, binding) {
+                Some(ChainReceiverOutcome::Resolved(chained)) => {
+                    return Some(ChainReceiverOutcome::Resolved(chained));
+                }
+                Some(hop @ ChainReceiverOutcome::UninferredHop { .. }) => {
+                    chain_failure = Some(hop);
+                }
+                None => {}
             }
         }
         // A bare JS/TS destructured call receiver (`const { dispatch } = useControlPlane()`,
@@ -598,71 +674,22 @@ impl Resolver {
                 }
                 return self
                     .factory_return_type(LangFamily::JsTs, file, scope, callee)
-                    .or_else(|| self.structural_value_nominal_type(file, scope, callee));
+                    .or_else(|| self.structural_value_nominal_type(file, scope, callee))
+                    .map(ChainReceiverOutcome::Resolved);
             }
         }
         // `self.store.lock().unwrap().m()`, `self.items[0].m()`: what a standard
         // container holds, when its declaration says so.
         if self.family_of_file(file) == Some(LangFamily::Rust) {
             if let Some(held) = self.rust_container_value_type(file, scope, name, binding, false) {
-                return Some(held);
+                return Some(ChainReceiverOutcome::Resolved(held));
             }
         }
         if let Some((root, field)) = Self::one_hop_field(name) {
-            let root_binding = binding.filter(|b| b.name == root);
-            let owner = self
-                .receiver_type_for(file, scope, root, root_binding)
-                .or_else(|| {
-                    // The file-wide declared slot holds whichever scope in the
-                    // file wrote that name with a type. A Python root the
-                    // reading scope binds itself — a local assigned from a
-                    // call — is not that scope's parameter of the same name.
-                    // Any binding site of the root in the scope or the functions
-                    // around it — a parameter (typed or not), a `for`, `with`
-                    // or `except` target, a comprehension variable, a walrus,
-                    // a nested `def` — makes the name that scope's own, whose
-                    // type is the scope-keyed slot or nothing.
-                    let shadowed = scope.is_some_and(|scope| {
-                        self.family_of_file(file) == Some(LangFamily::Python)
-                            && scope != file
-                            && self.python_scope_lookup(file, scope, root, 0).is_some()
-                            && !self
-                                .declared_types
-                                .contains_key(&format!("{file}:{scope}:{root}@type"))
-                    });
-                    (!shadowed)
-                        .then(|| self.lookup_declared_type_name(file, scope, root))
-                        .flatten()
-                })
-                .or_else(|| {
-                    // `self.lease.run()`. No map records a type under the
-                    // keyword, because `self` is not a binding any declaration
-                    // wrote — it is the type the call is written inside, which
-                    // is what X42 already reads it as one rung down. Without
-                    // this the explicit spelling resolved nothing while the bare
-                    // `lease.run()` beside it resolved, which is the wrong way
-                    // round: the explicit one says strictly more.
-                    Self::receiver_is_self(root)
-                        .then(|| scope.and_then(|scope| self.declaring_type_of(file, scope)))
-                        .flatten()
-                        .map(str::to_string)
-                });
-            return match owner {
-                Some(owner) => self.field_type_through(file, scope, &owner, field),
-                // `ns.svc.run()`: the root is no typed value, but it may be an
-                // imported module whose member is a module-scope instance. A
-                // root the scope binds itself shadows the import.
-                None if root_binding.is_none()
-                    && !scope.is_some_and(|scope| self.scope_declares_local(file, scope, root)) =>
-                {
-                    self.imported_receiver_type(file, name)
-                        .or_else(|| self.swift_type_member_type(file, root, field))
-                }
-                None => None,
-            };
+            return Some(self.resolve_one_hop_field(file, scope, name, root, field, binding));
         }
 
-        if let Some(binding) = binding {
+        if let Some(binding) = binding.filter(|b| b.name == name) {
             let family = self.family_of_file(file);
             if let Some(from_facts) = Self::type_from_binding_facts_for(family, binding) {
                 if family == Some(LangFamily::Rust) && from_facts == "Self" {
@@ -671,12 +698,12 @@ impl Resolver {
                         .as_deref()
                         .or(scope)
                         .and_then(|s| self.declaring_type_of(file, s))
-                        .map(str::to_string);
+                        .map(|s| ChainReceiverOutcome::Resolved(s.to_string()));
                 }
-                return Some(from_facts);
+                return Some(ChainReceiverOutcome::Resolved(from_facts));
             }
             if let Some(from_header) = self.type_from_rust_header(file, scope, binding) {
-                return Some(from_header);
+                return Some(ChainReceiverOutcome::Resolved(from_header));
             }
             // `w := NewWorker()`: the binding's initializer is a factory, and
             // the factory's declaration says what it returns.
@@ -722,7 +749,7 @@ impl Resolver {
                     })?
                 })
             }) {
-                return Some(from_factory);
+                return Some(ChainReceiverOutcome::Resolved(from_factory));
             }
             if let Some(source_shape) = binding.element_of.as_deref() {
                 match self.family_of_file(file) {
@@ -732,7 +759,7 @@ impl Resolver {
                             binding.scope.as_deref().or(scope),
                             source_shape,
                         ) {
-                            return Some(elem);
+                            return Some(ChainReceiverOutcome::Resolved(elem));
                         }
                     }
                     Some(LangFamily::JsTs) => {
@@ -741,7 +768,7 @@ impl Resolver {
                             binding.scope.as_deref().or(scope),
                             source_shape,
                         ) {
-                            return Some(elem);
+                            return Some(ChainReceiverOutcome::Resolved(elem));
                         }
                     }
                     Some(LangFamily::Rust) => {
@@ -752,7 +779,7 @@ impl Resolver {
                             Some(binding.start_byte),
                             0,
                         ) {
-                            return Some(elem);
+                            return Some(ChainReceiverOutcome::Resolved(elem));
                         }
                     }
                     _ => {}
@@ -766,7 +793,7 @@ impl Resolver {
                         callee_shape,
                         *param_idx,
                     ) {
-                        return Some(ty);
+                        return Some(ChainReceiverOutcome::Resolved(ty));
                     }
                 }
             }
@@ -788,7 +815,7 @@ impl Resolver {
                     })
             });
             if scoped.is_some() || self.family_of_file(file) != Some(LangFamily::Kotlin) {
-                return scoped;
+                return scoped.map(ChainReceiverOutcome::Resolved);
             }
             if scope
                 .and_then(|s| self.declaring_type_of(file, s))
@@ -806,14 +833,15 @@ impl Resolver {
                 .get(&format!("{file}:{name}"))
                 .cloned()
                 .or_else(|| self.lookup_declared_type_name(file, None, name))
-                .or_else(|| self.imported_receiver_type(file, name));
+                .or_else(|| self.imported_receiver_type(file, name))
+                .map(ChainReceiverOutcome::Resolved);
         }
         if let Some(scope) = scope {
             if let Some(typed) = self
                 .scoped_receiver_types
                 .get(&format!("{file}:{scope}:{name}"))
             {
-                return Some(typed.clone());
+                return Some(ChainReceiverOutcome::Resolved(typed.clone()));
             }
             // This scope's own declaration only: the owner-less `file:name@type`
             // slot is the file-wide rung's, asked last, because it holds
@@ -822,15 +850,17 @@ impl Resolver {
                 .declared_types
                 .get(&format!("{file}:{scope}:{name}@type"))
             {
-                return Self::admissible_nominal_type_for(self.family_of_file(file), typed);
+                return Self::admissible_nominal_type_for(self.family_of_file(file), typed)
+                    .map(ChainReceiverOutcome::Resolved)
+                    .or(chain_failure);
             }
             if self.family_of_file(file) == Some(LangFamily::Python) {
                 if let Some(typed) = self.python_pyfacts_receiver_type(file, scope, name, 0) {
-                    return Some(typed);
+                    return Some(ChainReceiverOutcome::Resolved(typed));
                 }
             }
             if self.scope_declares_local(file, scope, name) {
-                return None;
+                return chain_failure;
             }
             // An implicit `self`: a bare name inside a method can be the
             // enclosing type's own member. Asked after the scope's own bindings
@@ -838,7 +868,7 @@ impl Resolver {
             // language that allows both — and before the file-wide map, which
             // knows nothing about which type a name belongs to.
             if let Some(member) = self.member_declared_type(file, Some(scope), name) {
-                return Some(member);
+                return Some(ChainReceiverOutcome::Resolved(member));
             }
             // A member the enclosing type constructs (`var engine = Other()`)
             // is typed under that type's own scope. Asked before the
@@ -852,7 +882,7 @@ impl Resolver {
                 .iter()
                 .find_map(|key| self.scoped_receiver_types.get(key))
                 {
-                    return Some(typed.clone());
+                    return Some(ChainReceiverOutcome::Resolved(typed.clone()));
                 }
             }
         }
@@ -863,7 +893,7 @@ impl Resolver {
             if self.is_sibling_type_field(file, Some(owner), name)
                 || self.has_type_field(file, owner, name)
             {
-                return None;
+                return chain_failure;
             }
         }
         self.receiver_types
@@ -894,6 +924,129 @@ impl Resolver {
             // `open(p)?.read()`. Last, because a name this file binds is a
             // value and every rung above has already looked for it.
             .or_else(|| self.rust_call_value_type(file, scope, name))
+            .map(ChainReceiverOutcome::Resolved)
+            .or(chain_failure)
+    }
+
+    fn resolve_one_hop_field(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        name: &str,
+        root: &str,
+        field: &str,
+        binding: Option<&devmap_extract::model::LocalBinding>,
+    ) -> ChainReceiverOutcome {
+        let root_binding = binding.filter(|b| b.name == root);
+        let owner = self
+            .receiver_type_for(file, scope, root, root_binding)
+            .or_else(|| {
+                // The file-wide declared slot holds whichever scope in the
+                // file wrote that name with a type. A Python root the
+                // reading scope binds itself — a local assigned from a
+                // call — is not that scope's parameter of the same name.
+                // Any binding site of the root in the scope or the functions
+                // around it — a parameter (typed or not), a `for`, `with`
+                // or `except` target, a comprehension variable, a walrus,
+                // a nested `def` — makes the name that scope's own, whose
+                // type is the scope-keyed slot or nothing.
+                let shadowed = scope.is_some_and(|scope| {
+                    self.family_of_file(file) == Some(LangFamily::Python)
+                        && scope != file
+                        && self.python_scope_lookup(file, scope, root, 0).is_some()
+                        && !self
+                            .declared_types
+                            .contains_key(&format!("{file}:{scope}:{root}@type"))
+                });
+                (!shadowed)
+                    .then(|| self.lookup_declared_type_name(file, scope, root))
+                    .flatten()
+            })
+            .or_else(|| {
+                // `self.lease.run()`. No map records a type under the
+                // keyword, because `self` is not a binding any declaration
+                // wrote — it is the type the call is written inside, which
+                // is what X42 already reads it as one rung down. Without
+                // this the explicit spelling resolved nothing while the bare
+                // `lease.run()` beside it resolved, which is the wrong way
+                // round: the explicit one says strictly more.
+                Self::receiver_is_self(root)
+                    .then(|| scope.and_then(|scope| self.declaring_type_of(file, scope)))
+                    .flatten()
+                    .map(str::to_string)
+            });
+        match owner {
+            Some(owner) => match self.field_type_through(file, scope, &owner, field) {
+                Some(ty) => ChainReceiverOutcome::Resolved(ty),
+                None => ChainReceiverOutcome::UninferredHop {
+                    last_type: Some(owner),
+                    failed_step: field.to_string(),
+                },
+            },
+            // `ns.svc.run()`: the root is no typed value, but it may be an
+            // imported module whose member is a module-scope instance. A
+            // root the scope binds itself shadows the import.
+            None if root_binding.is_none()
+                && !scope.is_some_and(|scope| self.scope_declares_local(file, scope, root)) =>
+            {
+                match self
+                    .imported_receiver_type(file, name)
+                    .or_else(|| self.swift_type_member_type(file, root, field))
+                {
+                    Some(ty) => ChainReceiverOutcome::Resolved(ty),
+                    None => ChainReceiverOutcome::UninferredHop {
+                        last_type: None,
+                        failed_step: root.to_string(),
+                    },
+                }
+            }
+            None => ChainReceiverOutcome::UninferredHop {
+                last_type: None,
+                failed_step: root.to_string(),
+            },
+        }
+    }
+
+    /// Evaluates a Rust `?`-suffixed direct or chained receiver (`val?`,
+    /// `input.kind?`, `f()?`). Returns `Resolved` when the unwrapped nominal
+    /// type is known, or `UninferredHop` naming either the failed `?` unwrap
+    /// or the earlier unindexed hop in the inner chain.
+    fn resolve_rust_try_receiver(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        expr: &str,
+        binding: Option<&devmap_extract::model::LocalBinding>,
+    ) -> ChainReceiverOutcome {
+        if let Some(unwrapped) = self.rust_call_or_chain_nominal_type(file, scope, expr, binding) {
+            return ChainReceiverOutcome::Resolved(unwrapped);
+        }
+        let inner = expr.strip_suffix('?').unwrap_or(expr);
+        if let Some(raw) = self.rust_eval_expr_raw_type(file, scope, inner, binding, 0) {
+            return ChainReceiverOutcome::UninferredHop {
+                last_type: Some(raw),
+                failed_step: "?".to_string(),
+            };
+        }
+        if inner.contains('.') {
+            return match self.receiver_type_outcome(file, scope, inner, binding) {
+                Some(ChainReceiverOutcome::Resolved(ty)) => ChainReceiverOutcome::UninferredHop {
+                    last_type: Some(ty),
+                    failed_step: "?".to_string(),
+                },
+                Some(hop @ ChainReceiverOutcome::UninferredHop { .. }) => hop,
+                None => ChainReceiverOutcome::UninferredHop {
+                    last_type: None,
+                    failed_step: "?".to_string(),
+                },
+            };
+        }
+        let inner_ty =
+            self.receiver_type_for(file, scope, inner, binding.filter(|b| b.name == inner));
+        ChainReceiverOutcome::UninferredHop {
+            last_type: inner_ty,
+            failed_step: "?".to_string(),
+        }
     }
 
     pub(super) fn index_svelte_store_payloads(&mut self, ext: &Extraction) {
@@ -2497,7 +2650,7 @@ impl Resolver {
         scope: Option<&str>,
         chain: &devmap_extract::model::ReceiverChain,
         binding: Option<&devmap_extract::model::LocalBinding>,
-    ) -> Option<String> {
+    ) -> Option<ChainReceiverOutcome> {
         use devmap_extract::model::{ReceiverChainKind, ReceiverChainStepKind};
 
         if chain.kind != ReceiverChainKind::ValueChain {
@@ -2509,15 +2662,29 @@ impl Resolver {
             let mut remaining = rest;
             let mut current = match first.kind {
                 ReceiverChainStepKind::Constructor => {
-                    Self::admissible_nominal_type_for(Some(family), &first.name)?
+                    match Self::admissible_nominal_type_for(Some(family), &first.name) {
+                        Some(ty) => ty,
+                        None => {
+                            return Some(ChainReceiverOutcome::UninferredHop {
+                                last_type: None,
+                                failed_step: first.name.clone(),
+                            });
+                        }
+                    }
                 }
                 ReceiverChainStepKind::Root => {
                     if Self::receiver_is_self(&first.name)
                         || (family == LangFamily::Php && first.name == "static")
                     {
-                        scope
-                            .and_then(|s| self.declaring_type_of(file, s))?
-                            .to_string()
+                        match scope.and_then(|s| self.declaring_type_of(file, s)) {
+                            Some(ty) => ty.to_string(),
+                            None => {
+                                return Some(ChainReceiverOutcome::UninferredHop {
+                                    last_type: None,
+                                    failed_step: first.name.clone(),
+                                });
+                            }
+                        }
                     } else if let Some(ty) = self.receiver_type_for(
                         file,
                         scope,
@@ -2531,20 +2698,43 @@ impl Resolver {
                             .is_some_and(|step| step.kind == ReceiverChainStepKind::MethodCall)
                     {
                         let shape = format!("{}.{}", first.name, rest[0].name);
-                        let (callee_file, callee) =
-                            self.resolve_factory_callee(family, file, scope, &shape)?;
-                        let written = self.return_types.get(&(callee_file, callee))?.trim();
-                        let ty = Self::admissible_nominal_type_for(Some(family), written)?;
-                        remaining = &rest[1..];
-                        ty
+                        let factory_ty = self
+                            .resolve_factory_callee(family, file, scope, &shape)
+                            .and_then(|(callee_file, callee)| {
+                                let written = self.return_types.get(&(callee_file, callee))?.trim();
+                                Self::admissible_nominal_type_for(Some(family), written)
+                            });
+                        match factory_ty {
+                            Some(ty) => {
+                                remaining = &rest[1..];
+                                ty
+                            }
+                            None => {
+                                return Some(ChainReceiverOutcome::UninferredHop {
+                                    last_type: None,
+                                    failed_step: shape,
+                                });
+                            }
+                        }
                     } else if !rest.is_empty()
                         && first.name.starts_with(|c: char| c.is_ascii_uppercase())
                     {
                         // Static type root for chains like `ServiceBuilder.create().save()`
                         // or `ServiceBuilder::create()->save()`.
-                        Self::admissible_nominal_type_for(Some(family), &first.name)?
+                        match Self::admissible_nominal_type_for(Some(family), &first.name) {
+                            Some(ty) => ty,
+                            None => {
+                                return Some(ChainReceiverOutcome::UninferredHop {
+                                    last_type: None,
+                                    failed_step: first.name.clone(),
+                                });
+                            }
+                        }
                     } else {
-                        return None;
+                        return Some(ChainReceiverOutcome::UninferredHop {
+                            last_type: None,
+                            failed_step: first.name.clone(),
+                        });
                     }
                 }
                 ReceiverChainStepKind::MethodCall => {
@@ -2556,43 +2746,94 @@ impl Resolver {
                     if let Some(ty) = from_owner {
                         ty
                     } else {
-                        let (callee_file, callee) =
-                            self.resolve_factory_callee(family, file, scope, &first.name)?;
-                        let written = self.return_types.get(&(callee_file, callee))?.trim();
-                        Self::admissible_nominal_type_for(Some(family), written)?
+                        let factory_ty = self
+                            .resolve_factory_callee(family, file, scope, &first.name)
+                            .and_then(|(callee_file, callee)| {
+                                let written = self.return_types.get(&(callee_file, callee))?.trim();
+                                Self::admissible_nominal_type_for(Some(family), written)
+                            });
+                        match factory_ty {
+                            Some(ty) => ty,
+                            None => {
+                                return Some(ChainReceiverOutcome::UninferredHop {
+                                    last_type: None,
+                                    failed_step: first.name.clone(),
+                                });
+                            }
+                        }
                     }
                 }
-                ReceiverChainStepKind::Field => return None,
+                ReceiverChainStepKind::Field => {
+                    return Some(ChainReceiverOutcome::UninferredHop {
+                        last_type: None,
+                        failed_step: first.name.clone(),
+                    });
+                }
             };
 
             for step in remaining {
                 current = match step.kind {
                     ReceiverChainStepKind::Field => {
-                        let field_ty = self.field_type_through(file, scope, &current, &step.name);
-                        if field_ty.is_some() {
-                            field_ty?
+                        if let Some(field_ty) =
+                            self.field_type_through(file, scope, &current, &step.name)
+                        {
+                            field_ty
                         } else if family == LangFamily::Ruby {
                             // Ruby zero-arg method calls share syntax with property
                             // accesses (`obj.get_store.save`). When both a field and a
                             // method share a name, `field_type_through` above wins for
                             // `Field` hops while `MethodCall` hops only consult methods.
-                            self.method_return_nominal_type(
+                            match self.method_return_nominal_type(
                                 family, file, scope, &current, &step.name,
-                            )?
+                            ) {
+                                Some(ty) => ty,
+                                None => {
+                                    return Some(ChainReceiverOutcome::UninferredHop {
+                                        last_type: Some(current),
+                                        failed_step: step.name.clone(),
+                                    });
+                                }
+                            }
                         } else {
-                            return None;
+                            return Some(ChainReceiverOutcome::UninferredHop {
+                                last_type: Some(current),
+                                failed_step: step.name.clone(),
+                            });
                         }
                     }
                     ReceiverChainStepKind::MethodCall => {
-                        self.method_return_nominal_type(family, file, scope, &current, &step.name)?
+                        match self
+                            .method_return_nominal_type(family, file, scope, &current, &step.name)
+                        {
+                            Some(ty) => ty,
+                            None => {
+                                return Some(ChainReceiverOutcome::UninferredHop {
+                                    last_type: Some(current),
+                                    failed_step: step.name.clone(),
+                                });
+                            }
+                        }
                     }
                     ReceiverChainStepKind::Constructor => {
-                        Self::admissible_nominal_type_for(Some(family), &step.name)?
+                        match Self::admissible_nominal_type_for(Some(family), &step.name) {
+                            Some(ty) => ty,
+                            None => {
+                                return Some(ChainReceiverOutcome::UninferredHop {
+                                    last_type: Some(current),
+                                    failed_step: step.name.clone(),
+                                });
+                            }
+                        }
                     }
-                    ReceiverChainStepKind::Root => return None,
+                    ReceiverChainStepKind::Root => {
+                        return Some(ChainReceiverOutcome::UninferredHop {
+                            last_type: Some(current),
+                            failed_step: step.name.clone(),
+                        });
+                    }
                 };
             }
-            return Some(current);
+            return Some(ChainReceiverOutcome::Resolved(current));
         }
 
         if chain.segments.len() < 2 {
@@ -2600,16 +2841,38 @@ impl Resolver {
         }
         let (root, fields) = chain.segments.split_first()?;
         let mut current = if Self::receiver_is_self(root) {
-            scope
-                .and_then(|s| self.declaring_type_of(file, s))?
-                .to_string()
+            match scope.and_then(|s| self.declaring_type_of(file, s)) {
+                Some(ty) => ty.to_string(),
+                None => {
+                    return Some(ChainReceiverOutcome::UninferredHop {
+                        last_type: None,
+                        failed_step: root.clone(),
+                    });
+                }
+            }
         } else {
-            self.receiver_type_for(file, scope, root, binding.filter(|b| b.name == *root))?
+            match self.receiver_type_for(file, scope, root, binding.filter(|b| b.name == *root)) {
+                Some(ty) => ty,
+                None => {
+                    return Some(ChainReceiverOutcome::UninferredHop {
+                        last_type: None,
+                        failed_step: root.clone(),
+                    });
+                }
+            }
         };
         for field in fields {
-            current = self.field_type_through(file, scope, &current, field)?;
+            match self.field_type_through(file, scope, &current, field) {
+                Some(ty) => current = ty,
+                None => {
+                    return Some(ChainReceiverOutcome::UninferredHop {
+                        last_type: Some(current),
+                        failed_step: field.clone(),
+                    });
+                }
+            }
         }
-        Some(current)
+        Some(ChainReceiverOutcome::Resolved(current))
     }
 
     /// Walks C++ (`ctx->engine`) and PHP (`$ctx->engine`, `$this?->engine`)
@@ -2620,7 +2883,7 @@ impl Resolver {
         scope: Option<&str>,
         chain: &str,
         binding: Option<&devmap_extract::model::LocalBinding>,
-    ) -> Option<String> {
+    ) -> Option<ChainReceiverOutcome> {
         let mut segments = Vec::new();
         for part in chain.split("?->") {
             for sub in part.split("->") {
@@ -2636,20 +2899,45 @@ impl Resolver {
         }
         let (root, fields) = segments.split_first()?;
         let mut current = if Self::receiver_is_self(root) {
-            scope
-                .and_then(|s| self.declaring_type_of(file, s))?
-                .to_string()
+            match scope.and_then(|s| self.declaring_type_of(file, s)) {
+                Some(ty) => ty.to_string(),
+                None => {
+                    return Some(ChainReceiverOutcome::UninferredHop {
+                        last_type: None,
+                        failed_step: (*root).to_string(),
+                    });
+                }
+            }
         } else {
-            self.receiver_type_for(file, scope, root, binding.filter(|b| b.name == *root))?
+            match self.receiver_type_for(file, scope, root, binding.filter(|b| b.name == *root)) {
+                Some(ty) => ty,
+                None => {
+                    return Some(ChainReceiverOutcome::UninferredHop {
+                        last_type: None,
+                        failed_step: (*root).to_string(),
+                    });
+                }
+            }
         };
         for field in fields {
             let member = field.trim_start_matches('$');
             if !Self::is_plain_ident(member) {
-                return None;
+                return Some(ChainReceiverOutcome::UninferredHop {
+                    last_type: Some(current),
+                    failed_step: (*field).to_string(),
+                });
             }
-            current = self.field_type_through(file, scope, &current, field)?;
+            match self.field_type_through(file, scope, &current, field) {
+                Some(ty) => current = ty,
+                None => {
+                    return Some(ChainReceiverOutcome::UninferredHop {
+                        last_type: Some(current),
+                        failed_step: (*field).to_string(),
+                    });
+                }
+            }
         }
-        Some(current)
+        Some(ChainReceiverOutcome::Resolved(current))
     }
 
     /// Evaluates the nominal receiver type of a dotted member access or method
@@ -2662,11 +2950,14 @@ impl Resolver {
         scope: Option<&str>,
         chain: &str,
         binding: Option<&devmap_extract::model::LocalBinding>,
-    ) -> Option<String> {
+    ) -> Option<ChainReceiverOutcome> {
         let family = self.family_of_file(file)?;
         if family == LangFamily::Rust {
+            if chain.ends_with('?') {
+                return Some(self.resolve_rust_try_receiver(file, scope, chain, binding));
+            }
             if let Some(ty) = self.rust_call_or_chain_nominal_type(file, scope, chain, binding) {
-                return Some(ty);
+                return Some(ChainReceiverOutcome::Resolved(ty));
             }
         }
         let (prefix, raw_member) = Self::split_last_member(chain)?;
@@ -2683,33 +2974,46 @@ impl Resolver {
             return None;
         }
         let root = Self::path_root(prefix);
-        if let Some(base_type) =
-            self.receiver_type_for(file, scope, prefix, binding.filter(|b| b.name == root))
-        {
+        let prefix_outcome =
+            self.receiver_type_outcome(file, scope, prefix, binding.filter(|b| b.name == root));
+        if let Some(ChainReceiverOutcome::Resolved(base_type)) = prefix_outcome {
             // 1. Check if member is a declared field on base_type (skipped when
             //    `()` marks an explicit call so a field cannot shadow a method).
             if !is_call {
                 if let Some(field_type) = self.field_type_through(file, scope, &base_type, member) {
-                    return Some(field_type);
+                    return Some(ChainReceiverOutcome::Resolved(field_type));
                 }
             }
             if is_tuple_index {
-                return None;
+                return Some(ChainReceiverOutcome::UninferredHop {
+                    last_type: Some(base_type),
+                    failed_step: member.to_string(),
+                });
             }
 
             // 2. Check if member is a method on base_type
             if let Some(ty) =
                 self.method_return_nominal_type(family, file, scope, &base_type, member)
             {
-                return Some(ty);
+                return Some(ChainReceiverOutcome::Resolved(ty));
             }
             if family == LangFamily::JsTs {
-                return self.evaluate_ts_fluent_chain(file, scope, chain, binding);
+                if let Some(ty) = self.evaluate_ts_fluent_chain(file, scope, chain, binding) {
+                    return Some(ChainReceiverOutcome::Resolved(ty));
+                }
             }
-            return None;
+            return Some(ChainReceiverOutcome::UninferredHop {
+                last_type: Some(base_type),
+                failed_step: member.to_string(),
+            });
         }
         if is_tuple_index {
-            return None;
+            return prefix_outcome.or_else(|| {
+                Some(ChainReceiverOutcome::UninferredHop {
+                    last_type: None,
+                    failed_step: member.to_string(),
+                })
+            });
         }
 
         // Namespace-rooted TypeScript factory chain: `z.string().regex(...)` or
@@ -2723,7 +3027,7 @@ impl Resolver {
                     if let Some(ty) =
                         Self::admissible_nominal_type_for(Some(family), written.trim())
                     {
-                        return Some(ty);
+                        return Some(ChainReceiverOutcome::Resolved(ty));
                     }
                 }
             }
@@ -2733,7 +3037,7 @@ impl Resolver {
         // `z.core.string().min()`, `z.object().nullable().refine()`).
         if family == LangFamily::JsTs {
             if let Some(ty) = self.evaluate_ts_fluent_chain(file, scope, chain, binding) {
-                return Some(ty);
+                return Some(ChainReceiverOutcome::Resolved(ty));
             }
         }
 
@@ -2754,10 +3058,23 @@ impl Resolver {
                 } else {
                     prefix.to_string()
                 };
-                return self.method_return_nominal_type(family, file, scope, &base_type, member);
+                return match self
+                    .method_return_nominal_type(family, file, scope, &base_type, member)
+                {
+                    Some(ty) => Some(ChainReceiverOutcome::Resolved(ty)),
+                    None => Some(ChainReceiverOutcome::UninferredHop {
+                        last_type: Some(base_type),
+                        failed_step: member.to_string(),
+                    }),
+                };
             }
         }
-        None
+        prefix_outcome.or_else(|| {
+            Some(ChainReceiverOutcome::UninferredHop {
+                last_type: None,
+                failed_step: prefix.to_string(),
+            })
+        })
     }
 
     /// Split the rightmost `.`, `->`, or `?->` member access off a receiver
@@ -4320,7 +4637,10 @@ impl Resolver {
         } else {
             let prefix_binding = binding.filter(|b| b.name == prefix);
             self.receiver_type_for(file, scope, prefix, prefix_binding)
-                .or_else(|| self.resolve_chained_receiver_type(file, scope, prefix, None))?
+                .or_else(|| {
+                    self.resolve_chained_receiver_type(file, scope, prefix, None)
+                        .and_then(ChainReceiverOutcome::resolved)
+                })?
         };
         let owner_file = if self
             .rust_nominal_declarations(&owner)
