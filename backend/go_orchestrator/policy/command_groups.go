@@ -240,6 +240,9 @@ func (c *clauseWords) next() {
 func (c *clauseWords) end(word []rune) {
 	const longest = 16 // more than any reserved word has
 	text := strings.ReplaceAll(string(word[:min(len(word), longest)]), "\\\n", "")
+	if strings.HasPrefix(text, "{{") && strings.Trim(text, "{") == "" {
+		text = "{" // to zsh each of them begins a list
+	}
 	switch {
 	case text == "":
 	case c.inTest:

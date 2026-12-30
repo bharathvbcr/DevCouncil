@@ -104,7 +104,8 @@ pub struct WarmWorkspaceEntry {
     /// Pre-indexed resolver matching `project_manifests`, `go_dirs_incomplete`,
     /// and `key.package_manifest_fingerprint`.
     pub resolver: Resolver,
-    /// Delta-patchable resolution snapshot for `key.generation_id`.
+    /// Delta-patchable resolution snapshot for `key.generation_id`
+    /// (including `usage`, what the whole tree has been charged).
     pub resolution_state: ResolutionStateSnapshot,
     /// Analysis summary for `key.generation_id`.
     pub analysis: AnalysisSummary,

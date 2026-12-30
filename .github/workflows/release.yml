@@ -641,10 +641,12 @@ jobs:
           cp rust/target/release/dcgrep "${STAGE_DIR}/dcgrep"
           cp rust/target/release/dcredact "${STAGE_DIR}/dcredact"
           cp rust/target/release/dc-compat "${STAGE_DIR}/dc-compat"
+          # The licences of what is compiled in have to travel with the binaries.
+          cp NOTICE LICENSE-MIT LICENSE-APACHE "${STAGE_DIR}/"
           chmod +x "${STAGE_DIR}/devcouncil" "${STAGE_DIR}/devmap" "${STAGE_DIR}/dcstore" "${STAGE_DIR}/dcverify" "${STAGE_DIR}/dcgrep" "${STAGE_DIR}/dcredact" "${STAGE_DIR}/dc-compat"
 
           ASSET="devcouncil_${RELEASE_TAG}_${BUNDLE_OS}_${BUNDLE_ARCH}.tar.gz"
-          tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" devcouncil devmap dcstore dcverify dcgrep dcredact dc-compat
+          tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" devcouncil devmap dcstore dcverify dcgrep dcredact dc-compat NOTICE LICENSE-MIT LICENSE-APACHE
           (
             cd "$OUT_DIR"
             if command -v sha256sum >/dev/null 2>&1; then

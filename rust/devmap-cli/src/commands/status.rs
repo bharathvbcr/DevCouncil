@@ -1061,6 +1061,10 @@ pub(crate) fn store_status_fields_with_options(
         // per call: a reader must not parse prose to learn that `search` will
         // fail.
         "search_index_damaged": status.search_index_damaged,
+        // Whether the index was made from this checkout's files. A reader that
+        // decides by the index, and not only answers from it, needs it: the store's
+        // other claims come from whoever made the file.
+        "index_origin": status.index_origin.to_json(),
         "delta": status.source_delta.as_ref().map(devmap_serve::source_delta_json),
         "quarantined_count": status.quarantined_count,
         // K1(g): naming the stuck paths is what makes a degraded status

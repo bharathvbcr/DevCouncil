@@ -427,6 +427,15 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
           workspaces: rust
+      # The image's TEMP is on C:, whose flushes stall for seconds while the tests
+      # run: one new store took 10.1 s there, past the 10 s a store call may take,
+      # and 0.6 s at most on D:, where the runner keeps its own temp folder.
+      - name: Put temp files on the fast disk
+        shell: bash
+        run: |
+          dir="$(cygpath -w "$RUNNER_TEMP")\\test"
+          mkdir -p "$dir"
+          { echo "TEMP=$dir"; echo "TMP=$dir"; } >> "$GITHUB_ENV"
       # testsupport builds dcstore, dcverify and dcgrep out of rust/ and the
       # tests exec them; the requirements suite also plants a row with sqlite3.
       - name: Install sqlite3

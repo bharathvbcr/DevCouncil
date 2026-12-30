@@ -64,6 +64,7 @@ func TestStateDirAgreesWithDevmapOnEveryRung(t *testing.T) {
 			var paths struct {
 				StateDir  string `json:"state_dir"`
 				CodeGraph string `json:"code_graph"`
+				RepoMap   string `json:"repo_map"`
 			}
 			if err := json.Unmarshal(out, &paths); err != nil {
 				t.Fatal(err)
@@ -76,6 +77,9 @@ func TestStateDirAgreesWithDevmapOnEveryRung(t *testing.T) {
 			}
 			if got, want := CodeGraphPath(root), devmap.PlainPath(paths.CodeGraph); got != want {
 				t.Errorf("CodeGraphPath = %s, devmap says %s", got, paths.CodeGraph)
+			}
+			if got, want := RepoMapPath(root), devmap.PlainPath(paths.RepoMap); got != want {
+				t.Errorf("RepoMapPath = %s, devmap says %s", got, paths.RepoMap)
 			}
 		})
 	}

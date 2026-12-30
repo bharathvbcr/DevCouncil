@@ -2801,8 +2801,11 @@ impl Daemon {
                 )?;
             }
             let produced = outcome.produced;
-            let full_resolve = !reused_any;
-            let usage = outcome.budget;
+            // Of the whole tree: this pass did not charge the files it reused.
+            let usage = match saved_usage {
+                Some(saved) if reused_any => saved.plus(outcome.budget),
+                _ => outcome.budget,
+            };
             let file_index_deps = outcome.file_index_deps;
             let mut resolution = outcome.result;
             let mut lsp_file_enrichments = std::collections::BTreeMap::new();
@@ -2893,13 +2896,7 @@ impl Daemon {
                 precomputed_intel,
                 symbol_sizes,
                 disabled_rung,
-                Some((
-                    extractions,
-                    produced,
-                    full_resolve,
-                    usage,
-                    lsp_file_enrichments,
-                )),
+                Some((extractions, produced, usage, lsp_file_enrichments)),
             )
         };
 
@@ -2994,7 +2991,7 @@ impl Daemon {
                     "resolution reuse: could not unbind reuse cache during degraded drain: {error}"
                 );
             }
-        } else if let Some((extractions, produced, full_resolve, usage, lsp_file_enrichments)) =
+        } else if let Some((extractions, produced, usage, lsp_file_enrichments)) =
             reuse_persist_data
         {
             if let Err(error) = persist_resolution_reuse(
@@ -3003,7 +3000,6 @@ impl Daemon {
                 generation_id,
                 &extractions,
                 &produced,
-                full_resolve,
                 &limits,
                 usage,
             ) {
@@ -3403,22 +3399,25 @@ impl Daemon {
             )?;
             let (reused_files, saved_usage) = (loaded.files, loaded.usage);
 
-            let reused_any = !reused_files.is_empty();
+            let mut reused_any = !reused_files.is_empty();
             let mut outcome =
                 resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
             if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
                 drop(outcome);
+                reused_any = false;
                 outcome = resolver.resolve_all_with_limits_reusing(
                     &extractions,
                     limits,
                     std::collections::BTreeMap::new(),
                 )?;
             }
-            let files_resolved = outcome.produced.len();
-            // Drop per-file reuse copies immediately before analysis and SQLite
-            // persistence so peak RSS never holds a second copy of every edge.
-            drop(outcome.produced);
-            let usage = outcome.budget;
+            let produced = outcome.produced;
+            let files_resolved = produced.len();
+            // Of the whole tree: this pass did not charge the files it reused.
+            let usage = match saved_usage {
+                Some(saved) if reused_any => saved.plus(outcome.budget),
+                _ => outcome.budget,
+            };
             let file_index_deps = outcome.file_index_deps;
             let resolution = outcome.result;
             let resolve_seconds = resolve_started.elapsed().as_secs_f64();
@@ -3470,7 +3469,7 @@ impl Daemon {
                 disabled_rung,
                 resolve_seconds,
                 analyze_seconds,
-                Some(extractions),
+                Some((extractions, produced, usage)),
             )
         };
 
@@ -3484,10 +3483,10 @@ impl Daemon {
                     deleted_set.iter().cloned().collect(),
                 )
             } else {
-                let slice = reuse_persist_data
-                    .as_deref()
+                let (slice, _, _) = reuse_persist_data
+                    .as_ref()
                     .expect("full_scope always has full extractions");
-                (slice, Vec::new(), Vec::new())
+                (slice.as_slice(), Vec::new(), Vec::new())
             };
         let resolution_for_write = resolution_state.take_resolution_result();
         let save_res = self.store.save_generation_timed_with_policy(
@@ -3514,10 +3513,6 @@ impl Daemon {
         );
         resolution_state.restore_from_resolution_result(resolution_for_write);
         let (generation_id, _) = save_res?;
-        if reuse_persist_data.is_some() {
-            drop(reuse_persist_data);
-            trim_allocator_heaps();
-        }
         let write_seconds = write_started.elapsed().as_secs_f64();
 
         let prune_gen_started = std::time::Instant::now();
@@ -3535,7 +3530,28 @@ impl Daemon {
         let _ = vacuum(&self.store, &self.root);
         let vacuum_seconds = vacuum_started.elapsed().as_secs_f64();
 
-        let _ = unbind_reuse_cache(&self.root);
+        if disabled_rung {
+            let _ = unbind_reuse_cache(&self.root);
+            if reuse_persist_data.is_some() {
+                drop(reuse_persist_data);
+                trim_allocator_heaps();
+            }
+        } else if let Some((extractions, produced, usage)) = reuse_persist_data {
+            let _ = persist_resolution_reuse(
+                &self.root,
+                &self.store,
+                generation_id,
+                &extractions,
+                &produced,
+                &limits,
+                usage,
+            );
+            drop(produced);
+            drop(extractions);
+            trim_allocator_heaps();
+        } else {
+            let _ = unbind_reuse_cache(&self.root);
+        }
 
         // Clear any watcher-queued paths we just committed so the background
         // drain does not redundantly re-process them. On a `full_scope` build
