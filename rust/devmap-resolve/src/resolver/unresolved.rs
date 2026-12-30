@@ -12,9 +12,7 @@ impl Resolver {
     /// filed `no_namesake` (explained, so silent) because its declaration sat
     /// inside an ERROR region of `search.go`.
     pub(super) fn bare_name_miss(&self, file_path: &str, callee_name: &str) -> UnresolvedClass {
-        if self.symbol_index.contains_key(callee_name)
-            || self.declaration_may_be_lost_for(file_path)
-        {
+        if self.symbol_index_contains(callee_name) || self.declaration_may_be_lost_for(file_path) {
             UnresolvedClass::Unresolved
         } else {
             UnresolvedClass::NoNamesake
@@ -119,7 +117,7 @@ impl Resolver {
         types_only: bool,
     ) -> Option<String> {
         // Absent everywhere: no scope can declare it.
-        let declared = self.symbol_index.get(name)?;
+        let declared = self.symbol_index_get(name)?;
         // A Kotlin `typealias` spells a type declared elsewhere: a use of its
         // name reaches that declaration, as it did before the alias was a node
         // (see `drop_kotlin_aliases_shadowing_a_declaration`), so a same-file
@@ -132,8 +130,7 @@ impl Resolver {
         let mut scope = caller.unwrap_or(file);
         for _ in 0..1024 {
             let mut candidates = self
-                .scope_children
-                .get(&(file.to_string(), scope.to_string(), name.to_string()))
+                .scope_children_get(file, scope, name)
                 .into_iter()
                 .flatten()
                 .filter(|(kind, _)| {
@@ -156,7 +153,7 @@ impl Resolver {
                             file,
                             language,
                             *kind,
-                            identity.as_ref(),
+                            self.resolve_str(*identity),
                         ))
                 })
                 .filter(|(kind, _)| !(for_a_call && Self::is_kotlin_member_property(family, *kind)))
@@ -168,9 +165,9 @@ impl Resolver {
                 .filter(|(kind, identity)| {
                     !(family == LangFamily::Kotlin
                         && *kind == SymbolKind::Struct
-                        && (alias_spells_a_class || Some(identity.as_ref()) == caller))
+                        && (alias_spells_a_class || Some(self.resolve_str(*identity)) == caller))
                 })
-                .map(|(_, identity)| identity.as_ref());
+                .map(|(_, identity)| self.resolve_str(*identity));
             if let Some(first) = candidates.next() {
                 return candidates
                     .all(|other| other == first)
@@ -179,11 +176,7 @@ impl Resolver {
             if scope == file {
                 return None;
             }
-            let next = self
-                .symbol_parents
-                .get(&(file.to_string(), scope.to_string()))
-                .map(String::as_str)
-                .unwrap_or(file);
+            let next = self.symbol_parents_get(file, scope).unwrap_or(file);
             if next == scope {
                 return None;
             }
@@ -218,28 +211,22 @@ impl Resolver {
         name: &str,
     ) -> Option<String> {
         let caller = caller?;
-        let hits = self.symbol_index.get(name)?;
+        let hits = self.symbol_index_get(name)?;
         let mut candidates = hits.iter().filter_map(|(path, kind, _, identity)| {
-            if path != file {
+            if self.resolve_path(*path) != file {
                 return None;
             }
+            let identity = self.resolve_str(*identity);
             if (family == LangFamily::Go && *kind == SymbolKind::Method)
-                || Self::is_objc_bare_call_excluded_method(
-                    file,
-                    Some(language),
-                    *kind,
-                    identity.as_ref(),
-                )
+                || Self::is_objc_bare_call_excluded_method(file, Some(language), *kind, identity)
                 || Self::never_a_call_target(family, *kind)
             {
                 return None;
             }
-            let identity = identity.as_ref();
             if identity == caller {
                 return Some(identity);
             }
-            self.symbol_parents
-                .get(&(file.to_string(), identity.to_string()))
+            self.symbol_parents_get(file, identity)
                 .is_some_and(|parent| parent == caller)
                 .then_some(identity)
         });
@@ -346,7 +333,7 @@ impl Resolver {
     /// ambiguity hidden behind a label. Any symbol kind counts — a struct, a
     /// trait and a function named `Default` are all reasons to abstain.
     pub(super) fn family_declares(&self, family: LangFamily, name: &str) -> bool {
-        self.symbol_index.get(name).is_some_and(|hits| {
+        self.symbol_index_get(name).is_some_and(|hits| {
             hits.iter()
                 .any(|(_, _, candidate_family, _)| family.admits(*candidate_family))
         })
@@ -362,11 +349,12 @@ impl Resolver {
                 .get(path)
                 .filter(|modules| !modules.is_empty())
         };
-        self.symbol_index.get(name).is_some_and(|hits| {
-            hits.iter().any(|(target, _, family, _)| {
+        self.symbol_index_get(name).is_some_and(|hits| {
+            hits.iter().any(|(target_id, _, family, _)| {
                 if !LangFamily::Swift.admits(*family) {
                     return false;
                 }
+                let target = self.resolve_path(*target_id);
                 let Some(declaring) = modules_of(target) else {
                     return true;
                 };
@@ -376,10 +364,11 @@ impl Resolver {
                 // An import of an indexed module binds that module's names.
                 target == file
                     || shares(file)
-                    || self
-                        .import_bindings
-                        .get(file)
-                        .is_some_and(|bound| bound.values().any(|(from, _)| shares(from)))
+                    || self.import_bindings_file(file).is_some_and(|bound| {
+                        bound
+                            .values()
+                            .any(|(from, _)| shares(self.resolve_path(*from)))
+                    })
             })
         })
     }
@@ -392,7 +381,7 @@ impl Resolver {
     /// on a receiver object (`foo.location`, `worker.process()`) and do not
     /// shadow the runtime's global object.
     pub(super) fn host_global_is_shadowed(&self, family: LangFamily, name: &str) -> bool {
-        self.symbol_index.get(name).is_some_and(|hits| {
+        self.symbol_index_get(name).is_some_and(|hits| {
             hits.iter().any(|(_, kind, candidate_family, _)| {
                 family.admits(*candidate_family)
                     && !matches!(kind, SymbolKind::Field | SymbolKind::Method)
@@ -407,7 +396,7 @@ impl Resolver {
     /// (`SymbolKind::Interface` with no declared `Result` methods) to remain
     /// stdlib prelude types/traits.
     fn rust_prelude_type_is_shadowed(&self, name: &str) -> bool {
-        let Some(hits) = self.symbol_index.get(name) else {
+        let Some(hits) = self.symbol_index_get(name) else {
             return false;
         };
         let rust_type_hits: Vec<_> = hits
@@ -432,10 +421,7 @@ impl Resolver {
             && rust_type_hits
                 .iter()
                 .all(|(_, kind, _, _)| *kind == SymbolKind::Interface)
-            && !self
-                .type_methods
-                .keys()
-                .any(|(fam, ty, _)| *fam == LangFamily::Rust && ty == "Result")
+            && !self.type_declares_any_method(LangFamily::Rust, "Result")
         {
             return false;
         }
@@ -469,23 +455,15 @@ impl Resolver {
     /// fail-open instead of being hidden behind a stdlib label.
     fn rust_type_has_local_method_or_extension(&self, type_name: &str, callee_name: &str) -> bool {
         let has_on = |ty: &str| {
-            if self.type_methods.contains_key(&(
-                LangFamily::Rust,
-                ty.to_string(),
-                callee_name.to_string(),
-            )) {
+            if self.type_methods_contains(LangFamily::Rust, ty, callee_name) {
                 return true;
             }
             self.supertypes
                 .get(&(LangFamily::Rust, ty.to_string()))
                 .is_some_and(|traits| {
-                    traits.iter().any(|tr| {
-                        self.type_methods.contains_key(&(
-                            LangFamily::Rust,
-                            tr.clone(),
-                            callee_name.to_string(),
-                        ))
-                    })
+                    traits
+                        .iter()
+                        .any(|tr| self.type_methods_contains(LangFamily::Rust, tr, callee_name))
                 })
         };
         let peers: &[&str] = match type_name {
@@ -659,10 +637,12 @@ impl Resolver {
     /// Whether any Java, Kotlin, Scala or Groovy file of the corpus declares a
     /// symbol of this name, of any kind.
     pub(super) fn jvm_source_declares(&self, name: &str) -> bool {
-        self.symbol_index.get(name).is_some_and(|hits| {
+        self.symbol_index_get(name).is_some_and(|hits| {
             hits.iter().any(|(file, _, _, _)| {
                 matches!(
-                    file.rsplit_once('.').map(|(_, extension)| extension),
+                    self.resolve_path(*file)
+                        .rsplit_once('.')
+                        .map(|(_, extension)| extension),
                     Some("java" | "kt" | "kts" | "scala" | "groovy")
                 )
             })
@@ -693,11 +673,11 @@ impl Resolver {
         let (target, name) = match receiver {
             None => {
                 let (target, imported) = self.import_binding_at(family, file, scope, callee)?;
-                (target.clone(), imported.clone())
+                (target.to_string(), imported.to_string())
             }
             Some(receiver) if !receiver.is_empty() && !receiver.contains(['.', '(', '[']) => {
                 let (target, _) = self.import_binding_at(family, file, scope, receiver)?;
-                (target.clone(), callee.to_string())
+                (target.to_string(), callee.to_string())
             }
             Some(_) => return None,
         };
@@ -709,11 +689,11 @@ impl Resolver {
         } else {
             name.as_str()
         };
-        if self.scope_locals.contains(&(
-            target.clone(),
-            target.clone(),
-            format!("{}{name}", devmap_extract::model::CJS_WITHHELD_PREFIX),
-        )) {
+        if self.scope_locals_contains(
+            &target,
+            &target,
+            &format!("{}{name}", devmap_extract::model::CJS_WITHHELD_PREFIX),
+        ) {
             return Some(
                 "commonjs export withheld: assigned more than once, or `module.exports` is reassigned in the file"
                     .to_string(),
@@ -744,11 +724,11 @@ impl Resolver {
 
     /// Whether the extractor saw a Java type-parameter list in `file_path`.
     pub(super) fn file_declares_type_parameters(&self, file_path: &str) -> bool {
-        self.scope_locals.contains(&(
-            file_path.to_string(),
-            file_path.to_string(),
-            devmap_extract::model::FILE_DECLARES_TYPE_PARAMETERS.to_string(),
-        ))
+        self.scope_locals_contains(
+            file_path,
+            file_path,
+            devmap_extract::model::FILE_DECLARES_TYPE_PARAMETERS,
+        )
     }
 
     /// Whether an unresolved Java type reference to `name` stayed unexplained
@@ -825,7 +805,7 @@ impl Resolver {
         if family == LangFamily::Swift
             && !callee_name.is_empty()
             && !callee_name.chars().any(|c| c.is_alphanumeric() || c == '_')
-            && !self.symbol_index.contains_key(callee_name)
+            && !self.symbol_index_contains(callee_name)
         {
             return UnresolvedClass::NoNamesake;
         }
@@ -960,7 +940,7 @@ impl Resolver {
             // A namesake that differs only in case is one where names have none.
             if self
                 .folded_call_key(family, callee_name, None)
-                .is_some_and(|key| self.symbol_index.contains_key(&key))
+                .is_some_and(|key| self.symbol_index_contains(&key))
             {
                 return UnresolvedClass::Unresolved;
             }
@@ -1120,13 +1100,20 @@ impl Resolver {
                     .map(|owner| format!("{file_path}::{owner}"));
                 owner_scope.as_deref().and_then(|field_scope| {
                     let bare_field = receiver.strip_prefix("this.")?;
-                    self.declared_types
-                        .get(&format!("{file_path}:{field_scope}:{receiver}@type"))
-                        .or_else(|| {
-                            self.declared_types
-                                .get(&format!("{file_path}:{field_scope}:{bare_field}@type"))
-                        })
-                        .map(String::as_str)
+                    self.declared_types_get(
+                        file_path,
+                        Some(field_scope),
+                        receiver,
+                        DeclaredSlot::Type,
+                    )
+                    .or_else(|| {
+                        self.declared_types_get(
+                            file_path,
+                            Some(field_scope),
+                            bare_field,
+                            DeclaredSlot::Type,
+                        )
+                    })
                 })
             } else if family == LangFamily::Rust {
                 rust_direct_type

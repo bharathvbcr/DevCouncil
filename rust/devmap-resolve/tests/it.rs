@@ -62,6 +62,8 @@ mod commonjs_member_exports;
 #[cfg(feature = "parse")]
 mod commonjs_require_bindings;
 #[cfg(feature = "parse")]
+mod compact_resolver_interned_parity;
+#[cfg(feature = "parse")]
 mod cpp_using_routing;
 #[cfg(feature = "parse")]
 mod cross_language_seams;
@@ -133,6 +135,8 @@ mod imports_stay_in_the_named_tree;
 mod index_projection_parity;
 #[cfg(feature = "parse")]
 mod interface_dispatch_and_receiver_chains;
+#[cfg(feature = "parse")]
+mod interned_reads_are_recorded;
 #[cfg(feature = "parse")]
 mod java_records_and_enum_members;
 #[cfg(feature = "parse")]
