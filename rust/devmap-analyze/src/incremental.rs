@@ -2234,6 +2234,60 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_status_is_reused_only_when_files_account_for_it() {
+        let source = "def _idle():\n    return 1\n";
+        let e1 = vec![extract_file("src/a.py", source)];
+        let e2 = vec![extract_file("src/a.py", &source.replace('1', "2"))];
+        let (r1, r2) = (resolve(&e1), resolve(&e2));
+        let refused = DiscoveryCoverage::refused;
+        let scoped = |prev: &AnalysisSummary, discovery: DiscoveryCoverage| {
+            try_analyze_incremental_scoped(ScopedIncrementalAnalysisInput {
+                prev_extractions: &e1,
+                prev_resolution: &r1,
+                prev_analysis: prev,
+                new_extractions: &e2,
+                new_resolution: &r2,
+                total_files: 1,
+                discovery,
+                affected_files: &BTreeSet::from(["src/a.py".to_string()]),
+                deleted_files: &BTreeSet::new(),
+                full: false,
+                manifest_changed: false,
+            })
+            .map(|outcome| serde_json::to_string(&outcome.summary).unwrap())
+        };
+        let prev = crate::analyze_with_packages(&e1, &r1, refused(1), None);
+        assert!(matches!(prev.status, AnalysisStatus::Partial { .. }));
+        let full = crate::analyze_with_packages(&e2, &r2, refused(1), None);
+        assert_eq!(
+            scoped(&prev, refused(1)),
+            Ok(serde_json::to_string(&full).unwrap())
+        );
+
+        let mut qualified = prev.clone();
+        qualified.qualify("a rung was off");
+        let mut uncounted = prev.clone();
+        uncounted.partial_causes = None;
+        let mut timed_out = prev.clone();
+        timed_out.status = AnalysisStatus::Timeout {
+            reason: "out of time".to_string(),
+        };
+        for (what, prev, discovery) in [
+            ("a cause no file accounts for", &qualified, refused(1)),
+            ("causes nobody counted", &uncounted, refused(1)),
+            ("a timeout", &timed_out, refused(1)),
+            ("one more file refused", &prev, refused(2)),
+            ("discovery not measured", &prev, DiscoveryCoverage::none()),
+        ] {
+            assert_eq!(
+                scoped(prev, discovery),
+                Err(IncrementalFallbackReason::CoverageOrStatusChanged),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
     fn an_edit_that_changes_a_fact_liveness_reads_matches_a_full_pass() {
         let lib = ("src/lib.py", "def helper():\n    return 1\n");
         for (name, path, was, now) in [

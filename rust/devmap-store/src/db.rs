@@ -1070,7 +1070,7 @@ fn wait_conn(
 /// fires. It then ends as a cancelled walk, and the query answers null with the
 /// reason. That fails safe, and is accepted: the walk is an optional upgrade of
 /// the answer, never a condition of it.
-fn lock_conn(
+pub(crate) fn lock_conn(
     mutex: &Mutex<Connection>,
 ) -> std::result::Result<MutexGuard<'_, Connection>, rusqlite::Error> {
     match wait_conn(mutex) {
@@ -1387,7 +1387,7 @@ impl Default for SharedGenerationCaches {
 }
 
 pub struct Store {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
     /// The file this store was opened from, when it has one.
     ///
     /// Remembered solely so [`Store::lock_writer`] can find the sibling
@@ -2002,6 +2002,8 @@ pub struct StoreStatus {
     /// snapshot (`fts_health_locked` returned `Some(_)`). Reused by CLI and
     /// MCP status handlers so status runs at most one FTS5 health check per call.
     pub search_index_damaged: bool,
+    /// Whether the index was made from this checkout's files.
+    pub index_origin: crate::index_origin::IndexOrigin,
 }
 
 impl StoreStatus {
@@ -3757,6 +3759,7 @@ struct StoredPayload<'a> {
 pub(crate) const OPTIONAL_RELATIONS: &[&str] = &[
     "reader_compat",
     "seed_rebind",
+    "index_origin",
     "fts_integrity_watermark",
     "generation_analysis_meta",
     "full_text_compaction",

@@ -69,6 +69,13 @@
       "host_contract_version": {
         "type": "integer"
       },
+      "index_origin": {
+        "description": "Where the index was made. `kind` is `built` (from this checkout's files), `seeded` (copied from the main checkout's own index, `donor`), `imported` (copied from elsewhere) or `unrecorded`. Only `devmap build --full` turns the others into `built`.",
+        "type": [
+          "object",
+          "null"
+        ]
+      },
       "index_state": {
         "type": "string"
       },
@@ -170,6 +177,7 @@
       "degraded_reason",
       "head_sha",
       "search_index_damaged",
+      "index_origin",
       "delta",
       "quarantined_count",
       "quarantined_paths",

@@ -204,13 +204,14 @@ func TestGenerateCompatManifestRefusesAnIncompleteOrAmbiguousRelease(t *testing.
 	generate(src, compatTag, compatCommit, artifacts, "cannot map")
 }
 
-// The binaries a manifest claims are the ones release.yml puts in the tarball.
+// The binaries a manifest claims are the ones release.yml puts in the tarball, with the
+// licences of what is compiled into them.
 func TestStandaloneBundleContentsMatchTheReleaseWorkflow(t *testing.T) {
 	m := regexp.MustCompile(`tar -czf "\$\{OUT_DIR\}/\$\{ASSET\}" -C "\$\{STAGE_DIR\}" (.+)`).FindStringSubmatch(readWorkflow(t, "release.yml"))
 	if m == nil {
 		t.Fatal("release.yml no longer packs the standalone bundle with the tar line this test reads")
 	}
-	mustEqual(t, append([]string{"devcouncil", "devmap"}, CompanionBinaries...), strings.Fields(m[1]))
+	mustEqual(t, slices.Concat([]string{"devcouncil", "devmap"}, CompanionBinaries, []string{"NOTICE", "LICENSE-MIT", "LICENSE-APACHE"}), strings.Fields(m[1]))
 	for _, target := range StandaloneTargets {
 		if standaloneTriples[target] == "" {
 			t.Errorf("standalone target %s has no Rust triple", target)

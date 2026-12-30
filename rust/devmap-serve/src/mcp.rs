@@ -4853,7 +4853,7 @@ pub fn tool_specs() -> Vec<Value> {
 /// The canonical DevMap MCP wire contract published to
 /// `backend/contracts/devmap.mcp.schema.json`.
 ///
-/// Generated directly from [`TOOLS`], [`describe`], and the 32-field
+/// Generated directly from [`TOOLS`], [`describe`], and the 34-field
 /// [`IpcCommand::Status`] response shape so consumers (such as Waylode) verify
 /// their advertised schemas and status payloads against the owner's live code.
 pub fn mcp_contract_json() -> Value {
@@ -4889,6 +4889,7 @@ pub fn mcp_contract_json() -> Value {
         "degraded_reason",
         "head_sha",
         "search_index_damaged",
+        "index_origin",
         "delta",
         "quarantined_count",
         "quarantined_paths",
@@ -4925,6 +4926,10 @@ pub fn mcp_contract_json() -> Value {
         "degraded_reason": {"type": ["string", "null"]},
         "head_sha": {"type": ["string", "null"]},
         "search_index_damaged": {"type": "boolean"},
+        "index_origin": {
+            "type": ["object", "null"],
+            "description": "Where the index was made. `kind` is `built` (from this checkout's files), `seeded` (copied from the main checkout's own index, `donor`), `imported` (copied from elsewhere) or `unrecorded`. Only `devmap build --full` turns the others into `built`."
+        },
         "delta": {"type": ["object", "null"]},
         "quarantined_count": {"type": "integer"},
         "quarantined_paths": {"type": "array"},
@@ -11255,7 +11260,7 @@ mod cache_open_stat_and_poison_tests {
             contract_path.display()
         );
 
-        // Verify the 32-field status_output contract matches live IpcCommand::Status output.
+        // Verify the 34-field status_output contract matches live IpcCommand::Status output.
         let scratch_dir = scratch("mcp-contract-status");
         let root = scratch_dir.0.canonicalize().unwrap();
         let db = build_generations(&root, 1);
@@ -11304,7 +11309,7 @@ mod cache_open_stat_and_poison_tests {
             live_keys, contract_keys,
             "IpcCommand::Status required keys must match devmap.mcp.schema.json status_output.required 1-to-1"
         );
-        assert_eq!(contract_keys.len(), 33);
+        assert_eq!(contract_keys.len(), 34);
     }
 
     #[test]
