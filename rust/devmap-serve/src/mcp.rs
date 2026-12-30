@@ -11714,6 +11714,28 @@ pub fn entry() -> i32 {
         }
     }
 
+    #[test]
+    fn merge_queue_plan_manifest_entry_names_every_input() {
+        let entry = super::tool_manifest()
+            .tools
+            .iter()
+            .find(|entry| entry.name == "devmap_merge_queue_plan")
+            .expect("merge_queue_plan manifest entry");
+        let (_, schema) = super::describe("merge_queue_plan");
+        let mut inputs: Vec<&str> = schema["properties"]
+            .as_object()
+            .expect("inputSchema.properties")
+            .keys()
+            .map(String::as_str)
+            // Every tool takes it, so the manifest names it for none.
+            .filter(|name| *name != "repo_path")
+            .collect();
+        inputs.sort_unstable();
+        let mut named: Vec<&str> = entry.key_params.iter().map(String::as_str).collect();
+        named.sort_unstable();
+        assert_eq!(named, inputs);
+    }
+
     #[tokio::test]
     async fn core_profile_returns_in_band_cli_fallback_for_manifest_tools_and_32602_for_unknown() {
         let scratch_dir = scratch("core-manifest-fallback");

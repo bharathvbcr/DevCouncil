@@ -2375,6 +2375,39 @@ mod tests {
     }
 
     #[test]
+    fn stdio_contract_names_every_merge_queue_plan_flag() {
+        use clap::CommandFactory;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../protocols/devmap/stdio.v4.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let contract: serde_json::Value =
+            serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+        let usage = find_key(&contract, "merge_queue_plan_result")
+            .and_then(|entry| entry["command"].as_str())
+            .expect("merge_queue_plan_result command");
+
+        let cli = Cli::command();
+        let missing: Vec<String> = cli
+            .find_subcommand("merge-queue-plan")
+            .expect("merge-queue-plan subcommand")
+            .get_arguments()
+            .filter_map(|arg| arg.get_long())
+            .map(|long| format!("--{long}"))
+            .filter(|flag| !usage.split(['[', ']', ' ']).any(|word| word == flag))
+            .collect();
+        assert!(missing.is_empty(), "{missing:?} missing from {usage:?}");
+    }
+
+    fn find_key<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        let object = value.as_object()?;
+        object
+            .get(key)
+            .or_else(|| object.values().find_map(|child| find_key(child, key)))
+    }
+
+    #[test]
     fn skill_and_manifest_devmap_invocations_parse_with_clap() {
         let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut invocations: Vec<(String, String)> = Vec::new();
