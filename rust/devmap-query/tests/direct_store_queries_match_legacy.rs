@@ -813,3 +813,72 @@ fn route_site_urls_carry_no_credentials_in_the_store_or_in_routes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A generation written before the unwired scan was recorded is answered by the
+/// scan's own owner, so its view is the one a recorded generation gives.
+#[test]
+fn a_generation_without_a_recorded_scan_has_the_same_unwired_files() {
+    let files = [
+        (
+            "cmd/app/main.go",
+            "package main\n\nfunc main() {\n\tconfigurePlatform()\n}\n",
+        ),
+        (
+            "cmd/app/platform_unix.go",
+            "//go:build unix\n\npackage main\n\nfunc configurePlatform() {}\n",
+        ),
+        (
+            "cmd/app/platform_windows.go",
+            "//go:build windows\n\npackage main\n\nfunc configurePlatform() {}\n",
+        ),
+        (
+            "dead/a.py",
+            "from dead.b import bee\n\n\ndef ay():\n    return bee()\n",
+        ),
+        ("dead/b.py", "def bee():\n    return 1\n"),
+    ];
+    let extractions: Vec<_> = files
+        .iter()
+        .map(|(path, source)| extract_file(path, source))
+        .collect();
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let recorded = analyze(&extractions, &resolution);
+    let scan = recorded.unwired.clone().expect("the scan is recorded");
+    assert_eq!(scan.paths, ["dead/a.py", "dead/b.py"]);
+    let mut unrecorded = recorded.clone();
+    unrecorded.unwired = None;
+
+    let options = VizOptions {
+        symbols: false,
+        max_nodes: 100,
+        title: "Unwired".to_string(),
+    };
+    let views: Vec<_> = [("recorded", recorded), ("unrecorded", unrecorded)]
+        .into_iter()
+        .map(|(tag, analysis)| {
+            let dir = scratch_dir(tag);
+            let store = Store::open(&dir.join("devmap.sqlite")).unwrap();
+            store
+                .save_generation_with_metadata(
+                    &extractions,
+                    &resolution,
+                    &analysis,
+                    GenerationWriteOpts::default(),
+                    "deadbeef",
+                )
+                .unwrap();
+            assert_eq!(
+                store.latest_analysis().unwrap().unwrap().unwired.is_some(),
+                tag == "recorded"
+            );
+            let payload = build_payload_from_store(&store, &options).unwrap();
+            let mut graphml = Vec::new();
+            export::export_graphml_from_store(&store, &mut graphml).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            (payload, String::from_utf8(graphml).unwrap())
+        })
+        .collect();
+    assert_eq!(views[1], views[0]);
+}
