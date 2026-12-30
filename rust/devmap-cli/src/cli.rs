@@ -1716,11 +1716,13 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             targets,
             limit,
             max_targets,
+            budget_ms,
             ..
         }) => devmap_query::contract::validate_merge_queue_plan_inputs(
             targets,
             *max_targets,
             *limit,
+            *budget_ms,
         ),
     }
 }
@@ -2233,11 +2235,41 @@ mod tests {
             "merge-queue-plan must accept 32 targets"
         );
 
+        let max_budget_str = devmap_query::MAX_MERGE_QUEUE_BUDGET_MS.to_string();
+        let over_budget_str = (devmap_query::MAX_MERGE_QUEUE_BUDGET_MS + 1).to_string();
+
+        for good_args in [
+            vec!["devmap", "merge-queue-plan", "--block-on-1hop", "HEAD"],
+            vec!["devmap", "merge-queue-plan", "--budget-ms", "1", "HEAD"],
+            vec![
+                "devmap",
+                "merge-queue-plan",
+                "--budget-ms",
+                max_budget_str.as_str(),
+                "--block-on-1hop",
+                "HEAD",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(&good_args).unwrap();
+            assert!(
+                validate_limits(&parsed.command).is_ok(),
+                "expected validation success for {good_args:?}"
+            );
+        }
+
         for bad_args in [
             vec!["devmap", "merge-queue-plan", "--max-targets", "0", "HEAD"],
             vec!["devmap", "merge-queue-plan", "--max-targets", "33", "HEAD"],
             vec!["devmap", "merge-queue-plan", "--limit", "0", "HEAD"],
             vec!["devmap", "merge-queue-plan", "--limit", "129", "HEAD"],
+            vec!["devmap", "merge-queue-plan", "--budget-ms", "0", "HEAD"],
+            vec![
+                "devmap",
+                "merge-queue-plan",
+                "--budget-ms",
+                over_budget_str.as_str(),
+                "HEAD",
+            ],
             vec![
                 "devmap",
                 "semantic-conflicts",
