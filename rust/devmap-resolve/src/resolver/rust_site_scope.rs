@@ -1248,6 +1248,18 @@ impl RustFileScope {
         Some(module)
     }
 
+    /// Whether the module `parent_module` writes a `mod name { .. }` body, once
+    /// or under several `#[cfg]`s.
+    pub(super) fn declares_inline_module(&self, parent_module: usize, name: &str) -> bool {
+        self.scopes.iter().skip(1).any(|scope| {
+            scope.module
+                && scope.name == name
+                && scope
+                    .parent
+                    .is_some_and(|parent| self.module_of(parent) == parent_module)
+        })
+    }
+
     fn child_module(&self, parent_module: usize, name: &str) -> Option<usize> {
         let mut found: Option<usize> = None;
         for i in 1..self.scopes.len() {

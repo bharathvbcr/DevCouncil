@@ -1241,3 +1241,57 @@ pub(crate) fn pin_all() {}
         );
     }
 }
+
+/// `w::x::Thing` beside an inline `mod w { pub mod x; }` is this crate's type,
+/// and a name an inline module re-exports from another crate is not.
+#[test]
+fn a_return_type_path_through_an_inline_module_reaches_its_type() {
+    let r = resolve(&[
+        (
+            "src/lib.rs",
+            "\
+mod w { pub mod x; }
+mod gen { include!(\"gen_x.rs\"); }
+mod out { pub use http::Page; }
+pub fn a() -> w::x::Thing<u8> { todo!() }
+pub fn go() { let t = a(); t.act(); }
+pub fn g() -> gen::Gen { todo!() }
+pub fn go_gen() { let t = g(); t.act(); }
+pub fn p() -> out::Page<u8> { todo!() }
+pub fn no_page() { let t = p(); t.turn(); }
+pub fn q() -> crate::out::Page<u8> { todo!() }
+pub fn no_rooted_page() { let t = q(); t.turn(); }
+",
+        ),
+        (
+            "src/w/x.rs",
+            "pub struct Thing<T>(T);\nimpl<T> Thing<T> { pub fn act(&self) {} }\n",
+        ),
+        (
+            "src/gen_x.rs",
+            "pub struct Gen;\nimpl Gen { pub fn act(&self) {} }\n",
+        ),
+        (
+            "src/page.rs",
+            "pub struct Page<T>(T);\nimpl<T> Page<T> { pub fn turn(&self) {} }\n",
+        ),
+    ]);
+    for (source, target) in [
+        ("src/lib.rs::go", "src/w/x.rs::Thing.act"),
+        ("src/lib.rs::go_gen", "src/gen_x.rs::Gen.act"),
+    ] {
+        assert!(
+            r.has(source, target),
+            "{source} -> {target}: {:?} {:?}",
+            r.edges,
+            r.reasons
+        );
+    }
+    for source in ["src/lib.rs::no_page", "src/lib.rs::no_rooted_page"] {
+        assert!(
+            !r.has(source, "src/page.rs::Page.turn"),
+            "{source} means http's Page: {:?}",
+            r.edges
+        );
+    }
+}

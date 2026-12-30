@@ -1806,16 +1806,34 @@ impl Resolver {
                         }
                         root_file
                     }
+                    // `w::x::T` beside an inline `mod w { pub mod x; }`: the
+                    // module is this file's own, which `self::` says outright.
+                    RustPathRoot::Unknown
+                        if self
+                            .rust_site_scope
+                            .get(file)
+                            .is_some_and(|scope| scope.declares_inline_module(scope_id, root)) =>
+                    {
+                        return depth < 4
+                            && self.rust_type_path_may_be_indexed(
+                                file,
+                                scope_id,
+                                &format!("self::{path}"),
+                                name,
+                                depth + 1,
+                            );
+                    }
                     RustPathRoot::Ambiguous | RustPathRoot::Unknown => return false,
                 }
             }
         };
+        // An inline module's imports are held under the file that writes it.
         let module_file = match path.rsplit_once("::") {
             None => Some(file.to_string()),
-            Some((module, _)) => match self.rust_exact_module(file, module) {
-                RustModulePlace::Unique(module_file) => Some(module_file),
-                RustModulePlace::Ambiguous | RustModulePlace::Absent => None,
-            },
+            Some((module, _)) => self
+                .rust_exact_module_target(file, module)
+                .and_then(Result::ok)
+                .map(|(module_file, _)| module_file),
         };
         if module_file.is_some_and(|module_file| {
             self.rust_type_is_external_in_caller(&module_file, name, None)
