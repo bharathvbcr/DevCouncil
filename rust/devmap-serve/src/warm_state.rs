@@ -1,11 +1,12 @@
 //! Warm in-memory workspace state retained by `devmap-serve` across consecutive
 //! incremental builds and watcher drains.
 //!
-//! Retaining the latest committed generation's `Extraction` set, indexed
-//! `Resolver`, `ResolutionResult`, per-file resolution reuse blobs,
-//! `AnalysisSummary`, `GenerationArchitecture`, and `PrecomputedGraphIntel`
-//! avoids cold SQLite extraction deserialization, full resolver index rebuilds,
-//! and full-workspace graph analysis when only a small set of files changed.
+//! Retaining the latest committed generation's indexed `Resolver`, delta-patchable
+//! `ResolutionStateSnapshot`, `AnalysisSummary`, `GenerationArchitecture`,
+//! `PrecomputedGraphIntel`, and `symbol_sizes` — without holding full
+//! `Vec<Extraction>` or duplicate `reused_files` maps — avoids full resolver
+//! index rebuilds and full-workspace graph analysis when only a small set of
+//! files changed, while keeping resting memory and peak RSS low.
 //!
 //! What is kept is bounded by [`WarmStateConfig::memory_cap_bytes`] (default
 //! 6 GiB, configurable via `DEVMAP_WARM_STATE_MAX_MB` or builder API), compared
@@ -15,7 +16,7 @@
 //! automatically after [`WarmStateConfig::idle_timeout`]
 //! (default 300 s, configurable via `DEVMAP_WARM_STATE_IDLE_SECS` or builder API).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -23,8 +24,8 @@ use std::time::{Duration, Instant};
 use devmap_analyze::model::AnalysisSummary;
 use devmap_analyze::{PrecomputedGraphIntel, SymbolSizeRecord};
 use devmap_extract::{Extraction, ProjectManifests};
-use devmap_resolve::resolver::{ResolutionBudgetUsage, ReusedFileResolution};
-use devmap_resolve::{ResolutionResult, Resolver};
+use devmap_resolve::resolver::ResolutionStateSnapshot;
+use devmap_resolve::Resolver;
 use devmap_store::architecture::StoredArchitecture;
 
 use crate::heap_size::{block, grown_block, heap_bytes};
@@ -85,11 +86,14 @@ pub struct WarmWorkspaceKey {
     pub package_manifest_fingerprint: String,
 }
 
-/// Complete warm state for one repository at a committed generation.
+/// Thin warm state for one repository at a committed generation.
+///
+/// Omits full `Vec<Extraction>` and redundant `reused_files` maps; prior
+/// extractions for affected files (or the full corpus on fallback) are loaded
+/// lazily from SQLite, and `resolution_state` is patched in place via
+/// `Resolver::resolve_delta_with_limits`.
 pub struct WarmWorkspaceEntry {
     pub key: WarmWorkspaceKey,
-    /// Sorted by `file_path`.
-    pub extractions: Vec<Extraction>,
     /// Project manifests (`tsconfig.json`, `go.mod`, `Cargo.toml`, etc.)
     /// indexed into `resolver`.
     pub project_manifests: ProjectManifests,
@@ -97,15 +101,11 @@ pub struct WarmWorkspaceEntry {
     /// ([`devmap_extract::go_dirs_with_unindexed_files`]): read from the disk,
     /// so no comparison of extractions can say that it still holds.
     pub go_dirs_incomplete: Vec<String>,
-    /// Pre-indexed resolver matching `extractions`, `project_manifests`, and
-    /// `key.package_manifest_fingerprint`.
+    /// Pre-indexed resolver matching `project_manifests`, `go_dirs_incomplete`,
+    /// and `key.package_manifest_fingerprint`.
     pub resolver: Resolver,
-    /// Complete resolution output for `key.generation_id`.
-    pub resolution: ResolutionResult,
-    /// Per-file reusable resolution blobs (avoids disk/SQLite reads on warm builds).
-    pub reused_files: BTreeMap<String, ReusedFileResolution>,
-    /// Budget usage from the generation that produced `reused_files`.
-    pub reuse_usage: Option<ResolutionBudgetUsage>,
+    /// Delta-patchable resolution snapshot for `key.generation_id`.
+    pub resolution_state: ResolutionStateSnapshot,
     /// Analysis summary for `key.generation_id`.
     pub analysis: AnalysisSummary,
     /// Derived architectural snapshot for `key.generation_id`.
@@ -131,14 +131,11 @@ impl WarmWorkspaceEntry {
     fn measure(&self) -> usize {
         let Self {
             key: _,
-            extractions,
             // A few names per manifest, against rows per call and symbol.
             project_manifests: _,
             go_dirs_incomplete,
             resolver,
-            resolution,
-            reused_files,
-            reuse_usage: _,
+            resolution_state,
             analysis,
             architecture,
             precomputed_intel,
@@ -154,11 +151,9 @@ impl WarmWorkspaceEntry {
         let mut rows = ResolutionMeter::default();
         [
             std::mem::size_of::<Self>(),
-            heap_bytes(extractions),
             heap_bytes(go_dirs_incomplete),
             heap_bytes(resolver),
-            rows.result(resolution),
-            rows.reused_files(reused_files),
+            rows.state_snapshot(resolution_state),
             heap_bytes(analysis),
             heap_bytes(architecture),
             heap_bytes(god_nodes),
@@ -286,6 +281,7 @@ pub struct WarmWorkspaceStats {
     pub misses: u64,
     pub memory_cap_evictions: u64,
     pub idle_evictions: u64,
+    pub delta_resolutions: u64,
     pub incremental_analyses: u64,
     pub full_fallbacks: u64,
     pub entries: usize,
@@ -300,6 +296,7 @@ struct CacheInner {
     misses: u64,
     memory_cap_evictions: u64,
     idle_evictions: u64,
+    delta_resolutions: u64,
     incremental_analyses: u64,
     full_fallbacks: u64,
 }
@@ -435,6 +432,11 @@ impl WarmWorkspaceCache {
         inner.total_bytes = 0;
     }
 
+    pub fn record_delta_resolution(&self) {
+        let mut inner = crate::lock_recover(&self.inner);
+        inner.delta_resolutions = inner.delta_resolutions.saturating_add(1);
+    }
+
     pub fn record_incremental_analysis(&self) {
         let mut inner = crate::lock_recover(&self.inner);
         inner.incremental_analyses = inner.incremental_analyses.saturating_add(1);
@@ -452,6 +454,7 @@ impl WarmWorkspaceCache {
             misses: inner.misses,
             memory_cap_evictions: inner.memory_cap_evictions,
             idle_evictions: inner.idle_evictions,
+            delta_resolutions: inner.delta_resolutions,
             incremental_analyses: inner.incremental_analyses,
             full_fallbacks: inner.full_fallbacks,
             entries: inner.entries.len(),
@@ -487,6 +490,10 @@ mod tests {
     use devmap_analyze::DiscoveryCoverage;
 
     fn dummy_entry(root: &str, gen_id: u32, estimated_bytes: usize) -> WarmWorkspaceEntry {
+        use devmap_resolve::resolver::ResolutionBudgetUsage;
+        use devmap_resolve::ResolutionResult;
+        use std::collections::BTreeMap;
+
         let resolver = Resolver::new();
         let resolution = ResolutionResult {
             edges: Vec::new(),
@@ -509,19 +516,23 @@ mod tests {
         let live_files = std::collections::BTreeSet::new();
         let precomputed_intel =
             devmap_analyze::compute_precomputed_intel(&resolution.edges, &live_files, &[]);
+        let resolution_state = ResolutionStateSnapshot::from_full_resolve(
+            &[],
+            resolution.edges,
+            resolution.unresolved,
+            BTreeMap::new(),
+            ResolutionBudgetUsage::default(),
+        );
         WarmWorkspaceEntry {
             key: WarmWorkspaceKey {
                 repo_root: PathBuf::from(root),
                 generation_id: gen_id,
                 package_manifest_fingerprint: "fp".to_string(),
             },
-            extractions: Vec::new(),
             project_manifests: ProjectManifests::default(),
             go_dirs_incomplete: Vec::new(),
             resolver,
-            resolution,
-            reused_files: BTreeMap::new(),
-            reuse_usage: None,
+            resolution_state,
             analysis,
             architecture,
             precomputed_intel,

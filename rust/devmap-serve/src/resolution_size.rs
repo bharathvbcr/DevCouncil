@@ -9,14 +9,22 @@
 //! The patterns name every field and variant, so one added later does not
 //! compile until it is counted here.
 
-use std::collections::{BTreeMap, HashSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
+use devmap_resolve::resolver::ResolutionStateSnapshot;
+#[cfg(test)]
 use devmap_resolve::resolver::ReusedFileResolution;
-use devmap_resolve::{Resolution, ResolutionResult, ResolvedEdge, UnresolvedReference};
+#[cfg(test)]
+use devmap_resolve::ResolutionResult;
+use devmap_resolve::{Resolution, ResolvedEdge, UnresolvedReference};
 
-use crate::heap_size::{block, grown_block, heap_bytes};
+#[cfg(test)]
+use crate::heap_size::grown_block;
+use crate::heap_size::{block, heap_bytes};
 
 /// The strong and weak counts an `Arc` keeps in front of its value.
 const ARC_COUNTS: usize = 2 * size_of::<usize>();
@@ -30,7 +38,26 @@ pub struct ResolutionMeter {
 }
 
 impl ResolutionMeter {
+    /// Heap bytes of a [`ResolutionStateSnapshot`] that this meter has not
+    /// counted yet.
+    pub fn state_snapshot(&mut self, snapshot: &ResolutionStateSnapshot) -> usize {
+        let ResolutionStateSnapshot {
+            edges,
+            unresolved,
+            file_index_deps,
+            seam_state,
+            usage: _,
+        } = snapshot;
+        total([
+            self.edges(edges),
+            self.unresolved(unresolved),
+            heap_bytes(file_index_deps),
+            heap_bytes(seam_state),
+        ])
+    }
+
     /// Heap bytes of `result` that this meter has not counted yet.
+    #[cfg(test)]
     pub fn result(&mut self, result: &ResolutionResult) -> usize {
         let ResolutionResult {
             edges,
@@ -47,6 +74,7 @@ impl ResolutionMeter {
     }
 
     /// Heap bytes of `files` that this meter has not counted yet.
+    #[cfg(test)]
     pub fn reused_files(&mut self, files: &BTreeMap<String, ReusedFileResolution>) -> usize {
         let entry = size_of::<(String, ReusedFileResolution)>();
         let entries = grown_block(files.len().saturating_mul(entry));
@@ -282,5 +310,34 @@ mod tests {
         meter.result(&whole);
         let after = meter.reused_files(&files);
         assert!(after > 0 && after < alone / 2, "{alone} to {after}");
+    }
+
+    #[test]
+    fn state_snapshot_deduplicates_shared_candidate_lists_and_counts_index_deps() {
+        let shared = list();
+        let one_list = ResolutionMeter::default().candidates(&shared);
+        let one = ambiguous(&shared);
+        let two = ambiguous(&shared);
+        let snapshot = ResolutionStateSnapshot {
+            edges: result(&[Arc::clone(&one), two]).edges,
+            unresolved: Vec::new(),
+            file_index_deps: BTreeMap::from([("a.py".to_string(), vec![1, 2, 3, 4])]),
+            seam_state: Default::default(),
+            usage: Default::default(),
+        };
+        let single = ResolutionStateSnapshot {
+            edges: result(&[one]).edges,
+            unresolved: Vec::new(),
+            file_index_deps: BTreeMap::new(),
+            seam_state: Default::default(),
+            usage: Default::default(),
+        };
+        let m_single = ResolutionMeter::default().state_snapshot(&single);
+        let m_both = ResolutionMeter::default().state_snapshot(&snapshot);
+        assert!(m_both > m_single, "second edge + file_index_deps counted");
+        assert!(
+            m_both < m_single + one_list / 2,
+            "shared Arc candidate list must not be double-counted: {m_single} vs {m_both}"
+        );
     }
 }
