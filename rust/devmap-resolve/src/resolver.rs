@@ -1756,6 +1756,7 @@ mod implicit_receiver;
 
 mod dispatch;
 mod go_variants;
+pub use go_variants::GoVariantDeclarations;
 
 mod imports;
 pub use imports::{go_import, GoImport};

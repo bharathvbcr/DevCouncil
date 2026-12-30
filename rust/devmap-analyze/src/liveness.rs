@@ -3,6 +3,7 @@ use devmap_extract::languages::{capabilities_for_language, Capability};
 use devmap_extract::model::*;
 use devmap_resolve::interned::{EdgeRef, ResolutionView, UnresolvedClassRef, UnresolvedRef};
 use devmap_resolve::model::*;
+use devmap_resolve::resolver::GoVariantDeclarations;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -96,7 +97,7 @@ fn parent_dir(path: &str) -> &str {
 }
 
 /// Go package identity of an extraction: `(directory, package clause)`.
-fn go_package_key(ext: &Extraction) -> Option<(&str, &str)> {
+pub(crate) fn go_package_key(ext: &Extraction) -> Option<(&str, &str)> {
     if ext.language != "go" {
         return None;
     }
@@ -375,8 +376,7 @@ fn go_exported_interface_specs(extractions: &[Extraction]) -> HashMap<(&str, usi
 /// variant — it is a package that does not compile, or an extraction bug, and
 /// either way it is not evidence that the symbol is alive.
 fn go_build_variant_identities(extractions: &[Extraction]) -> HashSet<(&str, &str, String)> {
-    // (package key, identity) -> (files seen, files carrying a constraint)
-    let mut seen: HashMap<(&str, &str, String), (usize, usize)> = HashMap::new();
+    let mut seen: HashMap<(&str, &str, String), GoVariantDeclarations<'_>> = HashMap::new();
     for ext in extractions {
         let Some((dir, package)) = go_package_key(ext) else {
             continue;
@@ -392,13 +392,13 @@ fn go_build_variant_identities(extractions: &[Extraction]) -> HashSet<(&str, &st
             if !in_this_file.insert(identity.clone()) {
                 continue;
             }
-            let entry = seen.entry((dir, package, identity)).or_insert((0, 0));
-            entry.0 += 1;
-            entry.1 += usize::from(ext.go_build_constrained);
+            seen.entry((dir, package, identity))
+                .or_default()
+                .declare(&ext.file_path, ext.go_build_constrained);
         }
     }
     seen.into_iter()
-        .filter(|(_, (files, constrained))| *files >= 2 && files == constrained)
+        .filter(|(_, declared)| declared.are_variants())
         .map(|(key, _)| key)
         .collect()
 }
