@@ -1181,6 +1181,429 @@ impl Resolver {
     /// auto-deref only reaches the target when the receiver's own type has no
     /// such method, and an ambiguity is the answer, not a reason to look
     /// further.
+    /// Resolve a receiver's canonical declaration identity (`DeclId`) for
+    /// modelled families (`Rust`, `JsTs`), consulting:
+    /// 1. Indexed `scoped_receiver_type_decls` / `receiver_type_decls`.
+    /// 2. `resolve_name(..., Namespace::Type)` at the call site (including any
+    ///    Rust `@mod` qualifier or written type path).
+    /// 3. Origin-file resolution for cross-file fields and factory return types
+    ///    (gated by `rust_file_is_reachable_from` for Rust).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resolve_receiver_type_decl(
+        &self,
+        ext: &Extraction,
+        family: LangFamily,
+        scope: Option<&str>,
+        receiver: &str,
+        binding: Option<&LocalBinding>,
+        class_type: &str,
+        receiver_mod_qualifier: Option<&str>,
+        site_pos: usize,
+    ) -> Option<jvm_tables::DeclId> {
+        if !matches!(family, LangFamily::Rust | LangFamily::JsTs) {
+            return None;
+        }
+        let decl_matches_bare = |decl: &jvm_tables::DeclId| {
+            let tail = decl.path.rsplit("::").next().unwrap_or(&decl.path);
+            let bare = tail.rsplit('.').next().unwrap_or(tail);
+            bare == class_type
+        };
+        let has_explicit_rust_qualifier = family == LangFamily::Rust
+            && (receiver_mod_qualifier.is_some()
+                || Self::rust_receiver_written_type_path(
+                    ext, scope, receiver, binding, class_type,
+                )
+                .is_some());
+        if !has_explicit_rust_qualifier {
+            if let Some(sc) = scope {
+                let scoped_key = format!("{}:{}:{}", ext.file_path, sc, receiver);
+                if let Some(decl) = self.scoped_receiver_type_decls.get(&scoped_key) {
+                    if decl_matches_bare(decl)
+                        && (family != LangFamily::Rust
+                            || self.rust_file_is_reachable_from(&ext.file_path, &decl.file))
+                    {
+                        return Some(decl.clone());
+                    }
+                }
+            }
+            let shadowed =
+                scope.is_some_and(|sc| self.scope_declares_local(&ext.file_path, sc, receiver));
+            if !shadowed {
+                let file_key = format!("{}:{}", ext.file_path, receiver);
+                if let Some(decl) = self.receiver_type_decls.get(&file_key) {
+                    if decl_matches_bare(decl)
+                        && (family != LangFamily::Rust
+                            || self.rust_file_is_reachable_from(&ext.file_path, &decl.file))
+                    {
+                        return Some(decl.clone());
+                    }
+                }
+            }
+        }
+
+        // Dotted field/accessor receiver (e.g. `h.engine.beta_tick()` or
+        // `self.engine.beta_tick()`): the field or accessor's type was written
+        // in the struct/impl's file (possibly with a qualifier or import there),
+        // so check `rust_receiver_type_origin_file` before consulting the
+        // caller's own bare scope.
+        if family == LangFamily::Rust && !has_explicit_rust_qualifier && receiver.contains('.') {
+            if let Some(origin_file) =
+                self.rust_receiver_type_origin_file(ext, scope, receiver, binding, class_type)
+            {
+                if self.rust_file_is_reachable_from(&ext.file_path, &origin_file) {
+                    let origin_site = names::NameSite {
+                        file: &origin_file,
+                        language: "rust",
+                        enclosing: None,
+                        byte_offset: 0,
+                        call: false,
+                    };
+                    if let names::NameVerdict::Decl(id) =
+                        self.resolve_name(&origin_site, class_type, names::Namespace::Type)
+                    {
+                        if self.rust_file_is_reachable_from(&ext.file_path, &id.file) {
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Direct call-expression receiver (e.g. `beta::engine::build().beta_tick()`,
+        // whose extractor receiver arrives as `"beta::engine::build"` or with `()`):
+        // the return type `class_type` was written in the callee's file, not the
+        // caller's, so resolve it in the callee's file before consulting the
+        // caller's own scope (which may import a same-named type from another crate).
+        if family == LangFamily::Rust
+            && !has_explicit_rust_qualifier
+            && (receiver.contains('(') || receiver.contains("::"))
+        {
+            let mut shape = receiver.trim().trim_end_matches('?').trim();
+            for suffix in [".unwrap()", ".unwrap_or_default()"] {
+                if let Some(stripped) = shape.strip_suffix(suffix) {
+                    shape = stripped.trim();
+                }
+            }
+            if let Some(idx) = shape.find('(') {
+                shape = shape[..idx].trim();
+            }
+            if !shape.is_empty() {
+                let callee_file = self
+                    .resolve_factory_callee(LangFamily::Rust, &ext.file_path, scope, shape)
+                    .map(|(f, _)| f)
+                    .or_else(|| {
+                        let (mod_path, _func) = shape.rsplit_once("::")?;
+                        match self.rust_exact_module_target_from(
+                            &ext.file_path,
+                            rust_site_scope::Site::of(site_pos),
+                            mod_path,
+                        ) {
+                            Some(Ok((f, _))) => Some(f),
+                            _ => None,
+                        }
+                    });
+                if let Some(callee_file) = callee_file {
+                    if self.rust_file_is_reachable_from(&ext.file_path, &callee_file) {
+                        let origin_site = names::NameSite {
+                            file: &callee_file,
+                            language: "rust",
+                            enclosing: None,
+                            byte_offset: 0,
+                            call: false,
+                        };
+                        if let names::NameVerdict::Decl(id) =
+                            self.resolve_name(&origin_site, class_type, names::Namespace::Type)
+                        {
+                            if self.rust_file_is_reachable_from(&ext.file_path, &id.file) {
+                                return Some(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let lookup_name = if family == LangFamily::Rust {
+            if let Some(qual) = receiver_mod_qualifier {
+                format!("{qual}::{class_type}")
+            } else if let Some(written) =
+                Self::rust_receiver_written_type_path(ext, scope, receiver, binding, class_type)
+            {
+                written
+            } else {
+                class_type.to_string()
+            }
+        } else {
+            class_type.to_string()
+        };
+
+        let site = names::NameSite {
+            file: &ext.file_path,
+            language: &ext.language,
+            enclosing: scope,
+            byte_offset: site_pos,
+            call: false,
+        };
+        match self.resolve_name(&site, &lookup_name, names::Namespace::Type) {
+            names::NameVerdict::Decl(id) => return Some(id),
+            names::NameVerdict::External(_) => return None,
+            _ => {}
+        }
+
+        // Cross-file field or factory return type: the type name `class_type`
+        // was written in the field/callee's defining file, not the caller's.
+        if family == LangFamily::Rust {
+            if has_explicit_rust_qualifier {
+                // An explicit qualified type path (e.g. `other::Repo::new()`)
+                // that did not resolve above must not fall back to an
+                // unqualified namesake.
+                return None;
+            }
+            if let Some(origin_file) =
+                self.rust_receiver_type_origin_file(ext, scope, receiver, binding, class_type)
+            {
+                if self.rust_file_is_reachable_from(&ext.file_path, &origin_file) {
+                    let origin_site = names::NameSite {
+                        file: &origin_file,
+                        language: "rust",
+                        enclosing: None,
+                        byte_offset: 0,
+                        call: false,
+                    };
+                    if let names::NameVerdict::Decl(id) =
+                        self.resolve_name(&origin_site, class_type, names::Namespace::Type)
+                    {
+                        if self.rust_file_is_reachable_from(&ext.file_path, &id.file) {
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+            let factory_expr = binding
+                .and_then(|b| b.initializer.as_deref())
+                .or_else(|| receiver.contains('(').then_some(receiver));
+            if let Some(expr) = factory_expr {
+                let mut shape = expr.trim().trim_end_matches('?').trim();
+                for suffix in [".unwrap()", ".unwrap_or_default()"] {
+                    if let Some(stripped) = shape.strip_suffix(suffix) {
+                        shape = stripped.trim();
+                    }
+                }
+                if let Some(idx) = shape.find('(') {
+                    shape = shape[..idx].trim();
+                }
+                if !shape.is_empty() {
+                    if let Some((callee_file, _)) =
+                        self.resolve_factory_callee(LangFamily::Rust, &ext.file_path, scope, shape)
+                    {
+                        if self.rust_file_is_reachable_from(&ext.file_path, &callee_file) {
+                            let origin_site = names::NameSite {
+                                file: &callee_file,
+                                language: "rust",
+                                enclosing: None,
+                                byte_offset: 0,
+                                call: false,
+                            };
+                            if let names::NameVerdict::Decl(id) =
+                                self.resolve_name(&origin_site, class_type, names::Namespace::Type)
+                            {
+                                if self.rust_file_is_reachable_from(&ext.file_path, &id.file) {
+                                    return Some(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Value-originated Rust receiver types (closure parameters,
+            // multi-hop fields/upgrades, try/unwrap chains): resolve to a
+            // unique visible declaration reachable under Cargo crate rules,
+            // preferring same-crate when multiple crates declare the name.
+            if let Some(hits) = self.symbol_index.get(class_type) {
+                let mut reachable: Vec<jvm_tables::DeclId> = hits
+                    .iter()
+                    .filter(|(path, kind, candidate_family, identity)| {
+                        LangFamily::Rust.admits(*candidate_family)
+                            && Self::rust_type_kind(*kind)
+                            && self.rust_file_is_reachable_from(&ext.file_path, path)
+                            && self.candidate_is_visible_from(
+                                LangFamily::Rust,
+                                &ext.file_path,
+                                path,
+                                identity,
+                            )
+                            && !matches!(
+                                self.rust_item_visible_at(
+                                    LangFamily::Rust,
+                                    &ext.file_path,
+                                    rust_site_scope::Site::of(site_pos),
+                                    path,
+                                    identity,
+                                ),
+                                rust_site_scope::RustVisResult::Hidden { .. }
+                            )
+                    })
+                    .map(|(path, _, _, identity)| jvm_tables::DeclId {
+                        file: Arc::from(path.as_str()),
+                        path: Arc::clone(identity),
+                    })
+                    .collect();
+                reachable.sort();
+                reachable.dedup();
+                if reachable.len() == 1 {
+                    return reachable.pop();
+                }
+                if reachable.len() > 1 {
+                    let same_crate: Vec<jvm_tables::DeclId> = reachable
+                        .into_iter()
+                        .filter(|id| {
+                            self.rust_module_graph
+                                .shares_crate_or_unowned(&ext.file_path, &id.file)
+                        })
+                        .collect();
+                    if same_crate.len() == 1 {
+                        return same_crate.into_iter().next();
+                    }
+                }
+            }
+        } else if family == LangFamily::JsTs {
+            if let Some(init) = binding.and_then(|b| b.initializer.as_deref()) {
+                let shape = init.trim().trim_end_matches("()");
+                if let Some((callee_file, _)) =
+                    self.resolve_factory_callee(LangFamily::JsTs, &ext.file_path, scope, shape)
+                {
+                    let origin_site = names::NameSite {
+                        file: &callee_file,
+                        language: &ext.language,
+                        enclosing: None,
+                        byte_offset: 0,
+                        call: false,
+                    };
+                    if let names::NameVerdict::Decl(id) =
+                        self.resolve_name(&origin_site, class_type, names::Namespace::Type)
+                    {
+                        return Some(id);
+                    }
+                }
+            }
+            // Value-originated JS/TS receiver types (imported singletons,
+            // factory/fluent return types, cross-file fields, Svelte stores,
+            // collection elements, closure parameters) may name a type that is
+            // declared in a module reachable through this file's transitive
+            // import/export graph, even when the type name itself was not
+            // directly imported in `ext.file_path`. Unimported files and
+            // classic vendor bundles are never in this closure.
+            if let Some(decl) = self.jsts_resolve_type_in_import_closure(&ext.file_path, class_type)
+            {
+                return Some(decl);
+            }
+        }
+
+        None
+    }
+
+    /// Resolve a JS/TS type name `class_type` within the transitive
+    /// `import_bindings` + `ts_export_graph` closure of `start_file`.
+    ///
+    /// Performs a deterministic breadth-first walk (bounded to 64 modules) so
+    /// value-originated types (singletons, factories, cross-file fields,
+    /// Svelte stores) resolve to their canonical `DeclId` without ever touching
+    /// unimported files or classic vendor bundles.
+    fn jsts_resolve_type_in_import_closure(
+        &self,
+        start_file: &str,
+        class_type: &str,
+    ) -> Option<jvm_tables::DeclId> {
+        let hits = self.symbol_index.get(class_type)?;
+        let is_jsts_type_kind = |kind: SymbolKind| {
+            matches!(
+                kind,
+                SymbolKind::Class | SymbolKind::Interface | SymbolKind::Struct | SymbolKind::Enum
+            )
+        };
+        let mut decls_by_file: std::collections::BTreeMap<&str, Vec<Arc<str>>> =
+            std::collections::BTreeMap::new();
+        for (path, kind, candidate_family, identity) in hits {
+            if LangFamily::JsTs.admits(*candidate_family) && is_jsts_type_kind(*kind) {
+                decls_by_file
+                    .entry(path.as_str())
+                    .or_default()
+                    .push(Arc::clone(identity));
+            }
+        }
+        if decls_by_file.is_empty() {
+            return None;
+        }
+
+        let mut visited: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        visited.insert(start_file.to_string());
+        let mut frontier: Vec<String> = vec![start_file.to_string()];
+
+        while !frontier.is_empty() && visited.len() <= 64 {
+            let mut next_frontier: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for cur in &frontier {
+                if let Some(bindings) = self.import_bindings.get(cur.as_str()) {
+                    for (target_file, _) in bindings.values() {
+                        if visited.len() + next_frontier.len() <= 64
+                            && !visited.contains(target_file.as_str())
+                        {
+                            next_frontier.insert(target_file.clone());
+                        }
+                    }
+                }
+                if let Some(export_node) = self.ts_export_graph.get(cur.as_str()) {
+                    for (target_file, _) in export_node.named_reexports.values() {
+                        if visited.len() + next_frontier.len() <= 64
+                            && !visited.contains(target_file.as_str())
+                        {
+                            next_frontier.insert(target_file.clone());
+                        }
+                    }
+                    for target_file in &export_node.wildcard_reexports {
+                        if visited.len() + next_frontier.len() <= 64
+                            && !visited.contains(target_file.as_str())
+                        {
+                            next_frontier.insert(target_file.clone());
+                        }
+                    }
+                    for target_file in export_node.namespace_reexports.values() {
+                        if visited.len() + next_frontier.len() <= 64
+                            && !visited.contains(target_file.as_str())
+                        {
+                            next_frontier.insert(target_file.clone());
+                        }
+                    }
+                }
+            }
+            if next_frontier.is_empty() {
+                break;
+            }
+            let mut level_hits: Vec<jvm_tables::DeclId> = Vec::new();
+            for f in &next_frontier {
+                visited.insert(f.clone());
+                if let Some(ids) = decls_by_file.get(f.as_str()) {
+                    for id in ids {
+                        level_hits.push(jvm_tables::DeclId {
+                            file: Arc::from(f.as_str()),
+                            path: Arc::clone(id),
+                        });
+                    }
+                }
+            }
+            level_hits.sort();
+            level_hits.dedup();
+            if level_hits.len() == 1 {
+                return level_hits.pop();
+            }
+            if level_hits.len() > 1 {
+                return None;
+            }
+            frontier = next_frontier.into_iter().collect();
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn receiver_method_through_deref(
         &self,
@@ -1190,9 +1613,87 @@ impl Resolver {
         receiver: &str,
         binding: Option<&LocalBinding>,
         class_type: &str,
+        resolved_decl: Option<&jvm_tables::DeclId>,
         method: &str,
         site_pos: usize,
     ) -> Option<(&(String, String), String)> {
+        if matches!(family, LangFamily::Rust | LangFamily::JsTs) {
+            let mut current_type = class_type.to_string();
+            let mut current_decl: Option<jvm_tables::DeclId> = resolved_decl.cloned();
+            for hop in 0..=Self::RUST_DEREF_HOPS {
+                if let Some(decl) = current_decl.as_ref() {
+                    let key = (
+                        family,
+                        decl.file.to_string(),
+                        decl.path.to_string(),
+                        method.to_string(),
+                    );
+                    if let Some(hits) = self.scoped_type_methods.get(&key) {
+                        return self
+                            .receiver_type_method(
+                                ext,
+                                scope,
+                                receiver,
+                                binding,
+                                &current_type,
+                                Some(decl),
+                                method,
+                                site_pos,
+                                hits,
+                            )
+                            .map(|hit| (hit, current_type));
+                    }
+                } else if family == LangFamily::Rust && Self::is_rust_slice_impl_key(&current_type)
+                {
+                    let key = (family, current_type.clone(), method.to_string());
+                    if let Some(hits) = self.type_methods.get(&key) {
+                        return self
+                            .receiver_type_method(
+                                ext,
+                                scope,
+                                receiver,
+                                binding,
+                                &current_type,
+                                None,
+                                method,
+                                site_pos,
+                                hits,
+                            )
+                            .map(|hit| (hit, current_type));
+                    }
+                } else if hop == 0 {
+                    // Modelled family with no resolved canonical DeclId:
+                    // never fall back to global bare-name `type_methods`.
+                    return None;
+                }
+                if family != LangFamily::Rust {
+                    return None;
+                }
+                let next_type = self.rust_deref_targets.get(&current_type)?.clone()?;
+                let origin_file = current_decl
+                    .as_ref()
+                    .map(|d| d.file.as_ref())
+                    .unwrap_or(ext.file_path.as_str());
+                let next_site = names::NameSite {
+                    file: origin_file,
+                    language: "rust",
+                    enclosing: None,
+                    byte_offset: 0,
+                    call: false,
+                };
+                current_decl =
+                    match self.resolve_name(&next_site, &next_type, names::Namespace::Type) {
+                        names::NameVerdict::Decl(id)
+                            if self.rust_file_is_reachable_from(&ext.file_path, &id.file) =>
+                        {
+                            Some(id)
+                        }
+                        _ => None,
+                    };
+                current_type = next_type;
+            }
+            return None;
+        }
         self.receiver_member_through_deref(
             &self.type_methods,
             ext,
@@ -1248,6 +1749,16 @@ impl Resolver {
         for _ in 0..=Self::RUST_DEREF_HOPS {
             let key = (family, class_type.clone(), member.to_string());
             if let Some(hits) = table.get(&key) {
+                let resolved_decl = self.resolve_receiver_type_decl(
+                    ext,
+                    family,
+                    scope,
+                    receiver,
+                    binding,
+                    &class_type,
+                    None,
+                    site_pos,
+                );
                 return self
                     .receiver_type_method(
                         ext,
@@ -1255,6 +1766,7 @@ impl Resolver {
                         receiver,
                         binding,
                         &class_type,
+                        resolved_decl.as_ref(),
                         member,
                         site_pos,
                         hits,

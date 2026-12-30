@@ -393,6 +393,16 @@ impl Resolver {
                     }
                 }
             }
+            let resolved_decl = self.resolve_receiver_type_decl(
+                ext,
+                family,
+                reference.enclosing_symbol.as_deref(),
+                receiver,
+                binding,
+                &class_type,
+                None,
+                reference.span.start_byte,
+            );
             if let Some(((target_file, target_symbol), receiver_type)) = self
                 .receiver_method_through_deref(
                     ext,
@@ -401,6 +411,7 @@ impl Resolver {
                     receiver,
                     binding,
                     &class_type,
+                    resolved_decl.as_ref(),
                     name,
                     reference.span.start_byte,
                 )

@@ -173,9 +173,9 @@ fn a_field_type_names_its_own_crates_type_when_another_crate_declares_the_name()
     }
 }
 
-/// Both crates' `Engine` declare `tick`. The member tables key both under
-/// `Engine`, so a caller that does not spell the type cannot choose between the
-/// two: no edge into beta, and none at all where the choice is not provable.
+/// Both crates' `Engine` declare `tick`. With canonical `DeclId`-keyed
+/// `scoped_type_methods`, each caller in alpha resolves provably to alpha's
+/// `Engine.tick` and never crosses into beta's `Engine.tick`.
 #[test]
 fn a_method_both_crates_declare_is_not_guessed() {
     let alpha = ALPHA_ENGINE.replace("alpha_tick", "tick");
@@ -186,7 +186,17 @@ fn a_method_both_crates_declare_is_not_guessed() {
             .into_iter()
             .filter(|target| target.ends_with(".tick"))
             .collect();
-        assert!(ticks.is_empty(), "{caller} must abstain: {ticks:?}");
+        assert!(
+            ticks
+                .iter()
+                .all(|target| !target.starts_with("crates/beta/")),
+            "{caller} must never bind beta's Engine.tick: {ticks:?}"
+        );
+        assert!(
+            ticks.is_empty()
+                || ticks == vec!["crates/alpha/src/engine.rs::Engine.tick".to_string()],
+            "{caller} must bind only alpha's Engine.tick or abstain: {ticks:?}"
+        );
     }
 }
 

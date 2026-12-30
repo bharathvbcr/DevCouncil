@@ -298,7 +298,13 @@ use super::*;
 /// longer binds to a directory its path ends with (`github.com/pkg/errors` to
 /// the module's own `pkg/errors`), so stored Go edges and unresolved classes
 /// are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "51";
+/// 52: Rust and JS/TS receiver types now resolve through canonical `DeclId`
+/// identities (`resolve_name(..., Namespace::Type)` + `scoped_type_methods`)
+/// rather than global bare type names. Unrelated Rust crates without a Cargo
+/// dependency and unimported JS classic vendor bundles no longer produce false
+/// `ReceiverType` edges or false `unresolved_member` classifications, so stored
+/// Rust and JS/TS edges, unresolved rows, and digests are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "52";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -2537,7 +2543,43 @@ impl Resolver {
                             php_namespace::PhpVerdict::PassThrough => {}
                         }
                     }
+                    let receiver_mod_qualifier = (family == LangFamily::Rust && recv == root)
+                        .then(|| {
+                            let enclosing = call.caller_symbol.as_deref().unwrap_or(&ext.file_path);
+                            self.declared_receiver_slot(
+                                &ext.file_path,
+                                enclosing,
+                                root,
+                                site_binding,
+                                "@mod",
+                            )
+                        })
+                        .flatten();
+                    let resolved_decl = self.resolve_receiver_type_decl(
+                        ext,
+                        family,
+                        call.caller_symbol.as_deref(),
+                        recv,
+                        site_binding,
+                        &class_type,
+                        receiver_mod_qualifier,
+                        call.span.start_byte,
+                    );
                     let key = (family, class_type.clone(), call.callee_name.clone());
+                    let scoped_method_exists = resolved_decl.as_ref().is_some_and(|decl| {
+                        self.scoped_type_methods.contains_key(&(
+                            family,
+                            decl.file.to_string(),
+                            decl.path.to_string(),
+                            call.callee_name.clone(),
+                        ))
+                    });
+                    let has_own_method_entry =
+                        if matches!(family, LangFamily::Rust | LangFamily::JsTs) {
+                            scoped_method_exists
+                        } else {
+                            self.type_methods.contains_key(&key)
+                        };
                     let own = self
                         .receiver_method_through_deref(
                             ext,
@@ -2546,6 +2588,7 @@ impl Resolver {
                             recv,
                             site_binding,
                             &class_type,
+                            resolved_decl.as_ref(),
                             &call.callee_name,
                             call.span.start_byte,
                         )
@@ -2559,59 +2602,49 @@ impl Resolver {
                             family,
                             LangFamily::Swift | LangFamily::Rust | LangFamily::JsTs
                         )
-                        && !self.type_methods.contains_key(&key))
-                    .then(|| {
-                        self.inherited_method(family, &class_type, &call.callee_name)
-                            .map(|(file, symbol, _)| (file, symbol))
-                    })
-                    .flatten()
-                    .filter(|(file, _)| {
-                        family != LangFamily::Rust
-                            || !self.rust_refuses_a_namesakes_member(
-                                ext,
-                                call.caller_symbol.as_deref(),
-                                recv,
-                                site_binding,
-                                &class_type,
-                                file,
-                                call.span.start_byte,
-                            )
-                    });
+                        && (family == LangFamily::Swift || resolved_decl.is_some())
+                        && !has_own_method_entry)
+                        .then(|| {
+                            self.inherited_method(family, &class_type, &call.callee_name)
+                                .map(|(file, symbol, _)| (file, symbol))
+                        })
+                        .flatten()
+                        .filter(|(file, _)| {
+                            family != LangFamily::Rust
+                                || (self.rust_file_is_reachable_from(&ext.file_path, file)
+                                    && !self.rust_refuses_a_namesakes_member(
+                                        ext,
+                                        call.caller_symbol.as_deref(),
+                                        recv,
+                                        site_binding,
+                                        &class_type,
+                                        file,
+                                        call.span.start_byte,
+                                    ))
+                        });
                     // Failing that, the one a Rust blanket impl
                     // supplies — see `rust_blanket_method` for its tier.
                     let blanket = (family == LangFamily::Rust
                         && own.is_none()
                         && inherited.is_none()
-                        && !self.type_methods.contains_key(&key))
-                    .then(|| {
-                        self.rust_blanket_method(
-                            &ext.file_path,
-                            Some(call.span.start_byte),
-                            call.caller_symbol.as_deref(),
-                            &call.callee_name,
-                        )
-                    })
-                    .flatten();
-                    // The type is known and declares nothing by that
-                    // name: a miss about the member, not the receiver.
-                    let receiver_mod_qualifier = (family == LangFamily::Rust && recv == root)
+                        && !has_own_method_entry)
                         .then(|| {
-                            let enclosing = call.caller_symbol.as_deref().unwrap_or(&ext.file_path);
-                            self.declared_receiver_slot(
+                            self.rust_blanket_method(
                                 &ext.file_path,
-                                enclosing,
-                                root,
-                                site_binding,
-                                "@mod",
+                                Some(call.span.start_byte),
+                                call.caller_symbol.as_deref(),
+                                &call.callee_name,
                             )
                         })
                         .flatten();
+                    // The type is known and declares nothing by that
+                    // name: a miss about the member, not the receiver.
                     if family == LangFamily::Rust
                         && own.is_none()
                         && inherited.is_none()
                         && blanket.is_none()
-                        && !self.type_methods.contains_key(&key)
-                        && self.declares_type(family, &class_type)
+                        && !has_own_method_entry
+                        && resolved_decl.is_some()
                         && !self.rust_type_is_external_in_caller(
                             &ext.file_path,
                             &class_type,
@@ -2748,6 +2781,7 @@ impl Resolver {
                             family,
                             &ext.file_path,
                             &class_type,
+                            resolved_decl.as_ref(),
                             receiver_mod_qualifier,
                             &call.callee_name,
                         )

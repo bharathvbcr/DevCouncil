@@ -66,6 +66,80 @@ impl Resolver {
             .unwrap_or_else(|| Self::rel_join(src_root, "lib.rs"))
     }
 
+    /// Whether `target_file` belongs to the library crate rooted in the Cargo
+    /// package at `manifest_dir` (and not an integration test, bench, example,
+    /// or separate binary crate).
+    pub(super) fn rust_file_in_library_crate(&self, manifest_dir: &str, target_file: &str) -> bool {
+        let Some(manifest) = self
+            .rust_manifest_crates
+            .iter()
+            .find(|m| m.dir == manifest_dir)
+        else {
+            return false;
+        };
+        let lib_root = match &manifest.lib_path {
+            Some(lib) => lib.clone(),
+            None => Self::rel_join(&Self::rel_join(&manifest.dir, "src"), "lib.rs"),
+        };
+        if !self.file_symbols.contains_key(&lib_root) {
+            return false;
+        }
+        target_file == lib_root
+            || self
+                .rust_module_graph
+                .shares_crate_or_unowned(&lib_root, target_file)
+    }
+
+    /// Whether a Rust declaration in `target_file` is reachable from
+    /// `caller_file` under Cargo crate-dependency rules:
+    /// - Same file: always reachable.
+    /// - Both files belong to Cargo manifests:
+    ///   - Same package: reachable if they share a crate instance in
+    ///     `rust_module_graph` or `target_file` is in that package's library
+    ///     crate (so `tests/*.rs` and `src/bin/*.rs` see `src/lib.rs`, while
+    ///     `src/lib.rs` never sees a private `tests/*.rs` type).
+    ///   - Different packages: reachable only if `target_manifest.dir` is in
+    ///     the transitive Cargo dependency closure of `caller_manifest.dir`
+    ///     AND `target_file` is in `target_manifest`'s library crate.
+    /// - When no Cargo manifests own the files (e.g. manifestless single-crate
+    ///   or synthetic tests): reachable iff `rust_module_graph` places them in
+    ///   the same crate (or unowned).
+    pub(super) fn rust_file_is_reachable_from(&self, caller_file: &str, target_file: &str) -> bool {
+        if caller_file == target_file {
+            return true;
+        }
+        let caller_manifest =
+            devmap_extract::gomod::owning_rust_crate(&self.rust_manifest_crates, caller_file);
+        let target_manifest =
+            devmap_extract::gomod::owning_rust_crate(&self.rust_manifest_crates, target_file);
+        match (caller_manifest, target_manifest) {
+            (Some(cm), Some(tm)) => {
+                if cm.dir == tm.dir {
+                    self.rust_module_graph
+                        .shares_crate_or_unowned(caller_file, target_file)
+                        || self.rust_file_in_library_crate(&tm.dir, target_file)
+                } else {
+                    self.rust_crate_transitive_deps
+                        .get(&cm.dir)
+                        .is_some_and(|deps| deps.contains(&tm.dir))
+                        && self.rust_file_in_library_crate(&tm.dir, target_file)
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => false,
+            (None, None) => {
+                self.rust_module_graph
+                    .shares_crate_or_unowned(caller_file, target_file)
+                    || {
+                        let roots = self.rust_module_graph.crate_roots_of(target_file);
+                        roots.is_empty()
+                            || roots
+                                .iter()
+                                .any(|r| r == "lib.rs" || r.ends_with("/lib.rs"))
+                    }
+            }
+        }
+    }
+
     /// The directory this file's own child modules live in.
     ///
     /// The first reading of [`Self::rust_module_dirs`]: a `mod.rs` / `lib.rs` /

@@ -40,6 +40,7 @@ impl Resolver {
         self.py_search_dirs.clear();
         self.rust_crate_roots.clear();
         self.rust_crate_dep_roots.clear();
+        self.rust_crate_transitive_deps.clear();
         self.rust_declared_roots.clear();
         self.rust_declared_libs.clear();
         self.rust_signatures.clear();
@@ -47,6 +48,7 @@ impl Resolver {
         self.unexported_symbols.clear();
         self.reexport_chains.clear();
         self.ts_export_graph.clear();
+        self.js_module_files.clear();
         self.reexport_glob_cutoff.set(None);
         self.rust_restricted_reexports.clear();
         self.rust_restricted_module_globs.clear();
@@ -65,9 +67,12 @@ impl Resolver {
         self.inert_values.clear();
         self.star_export_files.clear();
         self.receiver_types.clear();
+        self.receiver_type_decls.clear();
         self.scoped_receiver_types.clear();
+        self.scoped_receiver_type_decls.clear();
         self.poisoned_receiver_keys.clear();
         self.type_methods.clear();
+        self.scoped_type_methods.clear();
         self.type_fields.clear();
         self.supertypes.clear();
         self.python_bases.clear();
@@ -435,8 +440,53 @@ impl Resolver {
                 }
             }
         }
+        // Build transitive Cargo dependency closure per owning manifest dir
+        // (`manifest.dir -> BTreeSet<dep_manifest.dir>`) so cross-crate Rust
+        // type resolution only admits declarations from transitive Cargo
+        // dependency library crates.
+        let src_to_manifest_dir: BTreeMap<String, String> = manifest_src_by_dir
+            .iter()
+            .map(|(dir, src)| (src.clone(), dir.clone()))
+            .collect();
+        let mut direct_dep_dirs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (manifest_dir, deps_map) in &rust_crate_dep_roots {
+            let entry = direct_dep_dirs.entry(manifest_dir.clone()).or_default();
+            for target_src in deps_map.values().flatten() {
+                if let Some(target_dir) = src_to_manifest_dir.get(target_src) {
+                    if target_dir != manifest_dir {
+                        entry.insert(target_dir.clone());
+                    }
+                }
+            }
+        }
+        let mut rust_crate_transitive_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for manifest in &self.rust_manifest_crates {
+            let mut visited: BTreeSet<String> = BTreeSet::new();
+            let mut stack: Vec<String> = direct_dep_dirs
+                .get(&manifest.dir)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            while let Some(dep_dir) = stack.pop() {
+                if visited.insert(dep_dir.clone()) {
+                    if let Some(next_deps) = direct_dep_dirs.get(&dep_dir) {
+                        for next in next_deps {
+                            if next != &manifest.dir && !visited.contains(next) {
+                                stack.push(next.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if !visited.is_empty() {
+                rust_crate_transitive_deps.insert(manifest.dir.clone(), visited);
+            }
+        }
         self.rust_crate_roots.replace(rust_crate_roots);
         self.rust_crate_dep_roots.replace(rust_crate_dep_roots);
+        self.rust_crate_transitive_deps
+            .replace(rust_crate_transitive_deps);
         self.rust_declared_roots.replace(declared_roots);
         self.rust_declared_libs.replace(declared_libs);
         self.index_cpp_extractions(extractions);
@@ -718,6 +768,9 @@ impl Resolver {
         index_go_model: bool,
     ) {
         let family = LangFamily::from_lang(&ext.language);
+        if family == LangFamily::JsTs && Self::is_js_module(ext) {
+            self.js_module_files.insert(ext.file_path.clone());
+        }
         let mut file_syms = Vec::new();
         let overloads_by_signature = matches!(
             ext.language.as_str(),
@@ -2520,6 +2573,102 @@ impl Resolver {
             if is_js_builtin_slot || is_js_literal_slot {
                 continue;
             }
+            if matches!(family, LangFamily::Rust | LangFamily::JsTs) {
+                let type_site = names::NameSite {
+                    file: &ext.file_path,
+                    language: &ext.language,
+                    enclosing: reference.enclosing_symbol.as_deref(),
+                    byte_offset: reference.span.start_byte,
+                    call: reference.kind == ReferenceKind::Call,
+                };
+                let qualified_lookup = if family == LangFamily::Rust {
+                    let mod_qual = reference
+                        .enclosing_symbol
+                        .as_deref()
+                        .and_then(|sc| {
+                            self.declared_types
+                                .get(&format!("{}:{}:{}@mod", ext.file_path, sc, receiver))
+                        })
+                        .or_else(|| {
+                            self.declared_types
+                                .get(&format!("{}:{}@mod", ext.file_path, receiver))
+                        })
+                        .map(String::as_str);
+                    reference
+                        .receiver_expr
+                        .as_deref()
+                        .filter(|qual| {
+                            *qual != reference.name
+                                && matches!(
+                                    reference.kind,
+                                    ReferenceKind::Type
+                                        | ReferenceKind::Constructor
+                                        | ReferenceKind::Call
+                                )
+                        })
+                        .or(mod_qual)
+                        .or_else(|| self.type_qualifier_of(&ext.file_path, reference))
+                        .map(|qual| format!("{qual}::{}", reference.name))
+                } else {
+                    None
+                };
+                let lookup_name = qualified_lookup.as_deref().unwrap_or(&reference.name);
+                match self.resolve_name(&type_site, lookup_name, names::Namespace::Type) {
+                    names::NameVerdict::Decl(decl_id) => {
+                        let is_class_or_struct =
+                            self.file_declares_as(&decl_id.file, &decl_id.path, |kind| {
+                                matches!(kind, SymbolKind::Class | SymbolKind::Struct)
+                            });
+                        let bind_decl_only = !is_class_or_struct
+                            && matches!(
+                                reference.kind,
+                                ReferenceKind::Type | ReferenceKind::Constructor
+                            );
+                        if is_class_or_struct || bind_decl_only {
+                            if let Some(scope) = reference.enclosing_symbol.as_deref() {
+                                let scoped_key =
+                                    format!("{}:{}:{}", ext.file_path, scope, receiver);
+                                if is_class_or_struct {
+                                    Self::bind_receiver(
+                                        &mut self.scoped_receiver_types,
+                                        &mut self.poisoned_receiver_keys,
+                                        scoped_key.clone(),
+                                        &reference.name,
+                                    );
+                                }
+                                Self::bind_receiver_decl(
+                                    &mut self.scoped_receiver_type_decls,
+                                    &mut self.poisoned_receiver_keys,
+                                    scoped_key,
+                                    decl_id.clone(),
+                                );
+                            }
+                            if !is_type_scope {
+                                let file_key = format!("{}:{}", ext.file_path, receiver);
+                                if is_class_or_struct {
+                                    Self::bind_receiver(
+                                        &mut self.receiver_types,
+                                        &mut self.poisoned_receiver_keys,
+                                        file_key.clone(),
+                                        &reference.name,
+                                    );
+                                }
+                                Self::bind_receiver_decl(
+                                    &mut self.receiver_type_decls,
+                                    &mut self.poisoned_receiver_keys,
+                                    file_key,
+                                    decl_id,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    names::NameVerdict::Unmodelled => {}
+                    _ => {
+                        continue;
+                    }
+                }
+            }
             let Some(candidates) = self.symbol_index.get(&reference.name) else {
                 continue;
             };
@@ -2668,21 +2817,111 @@ impl Resolver {
             };
             let field = reference.name.as_str();
             let file = ext.file_path.as_str();
-            let field_type = [
+            let field_keys = [
                 format!("{file}:{file}::{type_name}:{field}"),
                 format!("{file}:{type_name}:{field}"),
-            ]
-            .into_iter()
-            .find_map(|key| self.scoped_receiver_types.get(&key).cloned());
+            ];
+            let field_type = field_keys
+                .iter()
+                .find_map(|key| self.scoped_receiver_types.get(key).cloned());
             let Some(field_type) = field_type else {
                 continue;
             };
+            let local_key = format!("{file}:{caller}:{local}");
             Self::bind_receiver(
                 &mut self.scoped_receiver_types,
                 &mut self.poisoned_receiver_keys,
-                format!("{file}:{caller}:{local}"),
+                local_key.clone(),
                 &field_type,
             );
+            if let Some(field_decl) = field_keys
+                .iter()
+                .find_map(|key| self.scoped_receiver_type_decls.get(key).cloned())
+            {
+                Self::bind_receiver_decl(
+                    &mut self.scoped_receiver_type_decls,
+                    &mut self.poisoned_receiver_keys,
+                    local_key,
+                    field_decl,
+                );
+            }
+        }
+        self.index_scoped_type_methods_for_file(ext, family);
+    }
+
+    /// Populate `scoped_type_methods` for modelled families (`Rust`, `JsTs`),
+    /// keying each method by the owning type's canonical `(LangFamily,
+    /// defining_file, type_identity, method)` rather than a global bare name.
+    pub(super) fn index_scoped_type_methods_for_file(
+        &mut self,
+        ext: &Extraction,
+        family: LangFamily,
+    ) {
+        if !matches!(family, LangFamily::Rust | LangFamily::JsTs) {
+            return;
+        }
+        for sym in &ext.symbols {
+            if sym.kind != SymbolKind::Method {
+                continue;
+            }
+            let Some(owner_type) = sym
+                .parent_symbol
+                .as_deref()
+                .and_then(|parent| parent.rsplit("::").next())
+                .filter(|owner| !owner.is_empty())
+            else {
+                continue;
+            };
+            let site = names::NameSite {
+                file: &ext.file_path,
+                language: &ext.language,
+                enclosing: None,
+                byte_offset: sym.span.start_byte,
+                call: false,
+            };
+            let mut resolved_decl =
+                match self.resolve_name(&site, owner_type, names::Namespace::Type) {
+                    names::NameVerdict::Decl(id) => Some(id),
+                    _ => None,
+                };
+            if resolved_decl.is_none() && family == LangFamily::Rust {
+                // Qualified `impl path::To::Type` in Rust: check for a matching
+                // Type/Heritage reference with a TypeQualifier in this file.
+                for r in &ext.references {
+                    if r.name == owner_type
+                        && matches!(r.kind, ReferenceKind::Type | ReferenceKind::Heritage)
+                    {
+                        if let Some(qual) = r
+                            .receiver_expr
+                            .as_deref()
+                            .or_else(|| self.type_qualifier_of(&ext.file_path, r))
+                        {
+                            let qname = format!("{qual}::{owner_type}");
+                            if let names::NameVerdict::Decl(id) =
+                                self.resolve_name(&site, &qname, names::Namespace::Type)
+                            {
+                                resolved_decl = Some(id);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(decl_id) = resolved_decl {
+                let entry = self
+                    .scoped_type_methods
+                    .entry((
+                        family,
+                        decl_id.file.to_string(),
+                        decl_id.path.to_string(),
+                        sym.name.clone(),
+                    ))
+                    .or_default();
+                let hit = (ext.file_path.clone(), sym.qualified_name.clone());
+                if !entry.contains(&hit) {
+                    entry.push(hit);
+                }
+            }
         }
     }
 

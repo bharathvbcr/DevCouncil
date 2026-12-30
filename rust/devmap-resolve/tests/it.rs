@@ -434,4 +434,6 @@ mod rust_compile_fail_record;
 #[cfg(feature = "parse")]
 mod rust_item_visibility;
 #[cfg(feature = "parse")]
+mod scoped_receiver_type_identities;
+#[cfg(feature = "parse")]
 mod streaming_resolution_parity;

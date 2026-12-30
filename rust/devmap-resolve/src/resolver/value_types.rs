@@ -1167,6 +1167,31 @@ impl Resolver {
             }
         }
     }
+
+    /// Companion to [`Self::bind_receiver`] storing a scope-resolved canonical
+    /// declaration identity (`DeclId`) under the same key. If the key is
+    /// poisoned or claimed by two distinct declarations, the entry is removed
+    /// and the key is poisoned.
+    pub(super) fn bind_receiver_decl(
+        map: &mut deps::TrackedMap<String, jvm_tables::DeclId>,
+        poisoned: &mut deps::TrackedSet<String>,
+        key: String,
+        decl: jvm_tables::DeclId,
+    ) {
+        if poisoned.contains(&key) {
+            map.remove(&key);
+            return;
+        }
+        match map.get(&key) {
+            Some(existing) if existing != &decl => {
+                map.remove(&key);
+                poisoned.insert(key);
+            }
+            _ => {
+                map.insert(key, decl);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

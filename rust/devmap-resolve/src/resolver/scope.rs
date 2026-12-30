@@ -586,9 +586,37 @@ impl Resolver {
         family: LangFamily,
         caller_file: &str,
         type_name: &str,
+        resolved_decl: Option<&jvm_tables::DeclId>,
         receiver_mod_qualifier: Option<&str>,
         method: &str,
     ) -> bool {
+        if matches!(family, LangFamily::Rust | LangFamily::JsTs) {
+            let Some(decl) = resolved_decl else {
+                // Modelled family with no scope-resolved canonical DeclId:
+                // never fall back to a workspace-wide bare-name scan.
+                return false;
+            };
+            if family == LangFamily::Rust
+                && (!self.rust_file_is_reachable_from(caller_file, &decl.file)
+                    || self.rust_type_is_external_in_caller(
+                        caller_file,
+                        type_name,
+                        receiver_mod_qualifier,
+                    ))
+            {
+                return false;
+            }
+            if family == LangFamily::JsTs {
+                let is_only_interface = self
+                    .file_declares_as(&decl.file, &decl.path, |kind| kind == SymbolKind::Interface);
+                if is_only_interface
+                    && !self.scoped_type_declares_any_method(family, &decl.file, &decl.path)
+                {
+                    return false;
+                }
+            }
+            return !self.scoped_member_reachable(family, decl, type_name, method);
+        }
         let mut files: BTreeSet<&str> = BTreeSet::new();
         let mut only_interfaces = true;
         for (path, kind, candidate_family, _) in
@@ -627,6 +655,89 @@ impl Resolver {
             return false;
         }
         !self.member_reachable(family, type_name, method)
+    }
+
+    pub(super) fn scoped_type_declares_any_method(
+        &self,
+        family: LangFamily,
+        defining_file: &str,
+        type_identity: &str,
+    ) -> bool {
+        self.scoped_type_methods
+            .range(
+                (
+                    family,
+                    defining_file.to_string(),
+                    type_identity.to_string(),
+                    String::new(),
+                )..,
+            )
+            .next()
+            .is_some_and(|((f, file, id, _), _)| {
+                *f == family && file == defining_file && id == type_identity
+            })
+    }
+
+    pub(super) fn scoped_member_reachable(
+        &self,
+        family: LangFamily,
+        decl: &jvm_tables::DeclId,
+        type_name: &str,
+        method: &str,
+    ) -> bool {
+        if self.scoped_type_methods.contains_key(&(
+            family,
+            decl.file.to_string(),
+            decl.path.to_string(),
+            method.to_string(),
+        )) {
+            return true;
+        }
+        // Check Rust deref chain and supertypes for the resolved type.
+        if family == LangFamily::Rust {
+            let mut current = type_name.to_string();
+            let mut origin_file = decl.file.to_string();
+            for _ in 0..Self::RUST_DEREF_HOPS {
+                let Some(next) = self.rust_deref_targets.get(&current).and_then(Clone::clone)
+                else {
+                    break;
+                };
+                let site = names::NameSite {
+                    file: &origin_file,
+                    language: "rust",
+                    enclosing: None,
+                    byte_offset: 0,
+                    call: false,
+                };
+                if let names::NameVerdict::Decl(next_decl) =
+                    self.resolve_name(&site, &next, names::Namespace::Type)
+                {
+                    if self.scoped_type_methods.contains_key(&(
+                        family,
+                        next_decl.file.to_string(),
+                        next_decl.path.to_string(),
+                        method.to_string(),
+                    )) {
+                        return true;
+                    }
+                    origin_file = next_decl.file.to_string();
+                } else if Self::is_rust_slice_impl_key(&next)
+                    && self.type_has_method(family, &next, method)
+                {
+                    return true;
+                }
+                current = next;
+            }
+        }
+        // Check supertypes (traits / base classes) if any exist.
+        if let Some(supers) = self.supertypes.get(&(family, type_name.to_string())) {
+            for sup in supers {
+                if self.member_reachable(family, sup, method) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub(super) fn type_declares_any_method(&self, family: LangFamily, type_name: &str) -> bool {

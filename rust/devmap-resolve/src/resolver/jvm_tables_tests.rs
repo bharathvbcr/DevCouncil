@@ -470,13 +470,14 @@ fn a_cleanly_parsed_package_is_not_unsure() {
 
 // ---------------------------------------------------------- the seam
 
-/// Outside Kotlin and Java (ranks in `jvm_names_tests`), every family answers
-/// `Unmodelled`, which is the caller's instruction to keep its legacy path.
+/// Outside Kotlin, Java, and Rust/JS/TS `Namespace::Type`, every family
+/// answers `Unmodelled`, which is the caller's instruction to keep its legacy
+/// path.
 #[test]
 #[cfg(feature = "parse")]
 fn resolve_name_is_unmodelled_outside_the_jvm_family() {
     let resolver = indexed(&[("a/Repo.kt", "package a\n\nclass Repo\n")]);
-    for language in ["scala", "python", "rust", "swift"] {
+    for language in ["scala", "python", "swift", "go", "cpp", "csharp", "php"] {
         for namespace in [Namespace::Type, Namespace::Value] {
             let site = NameSite {
                 file: "a/Repo.kt",
@@ -491,5 +492,19 @@ fn resolve_name_is_unmodelled_outside_the_jvm_family() {
                 "{language} {namespace:?}"
             );
         }
+    }
+    for language in ["rust", "typescript", "javascript"] {
+        let site = NameSite {
+            file: "a/Repo.kt",
+            language,
+            enclosing: None,
+            byte_offset: 0,
+            call: false,
+        };
+        assert_eq!(
+            resolver.resolve_name(&site, "Repo", Namespace::Value),
+            NameVerdict::Unmodelled,
+            "{language} Value"
+        );
     }
 }

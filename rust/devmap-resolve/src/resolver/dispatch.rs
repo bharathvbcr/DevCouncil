@@ -1080,6 +1080,7 @@ impl Resolver {
         receiver: &str,
         binding: Option<&LocalBinding>,
         class_type: &str,
+        resolved_decl: Option<&jvm_tables::DeclId>,
         method: &str,
         site_pos: usize,
         hits: &'a [(String, String)],
@@ -1102,17 +1103,21 @@ impl Resolver {
         }
         // Rust: reject receivers typed by an external/stdlib qualifier or
         // external import (without a same-file declaration), and filter hits by
-        // crate visibility before any sole-hit return runs.
+        // Cargo crate reachability and visibility before any sole-hit return runs.
         if ext.language == "rust" {
             if self.rust_receiver_is_external(ext, scope, receiver, binding, class_type) {
                 return None;
             }
             let visible: Vec<&(String, String)> = hits
                 .iter()
-                .filter(|hit| self.rust_member_hit_is_visible_from(&ext.file_path, hit, class_type))
+                .filter(|hit| {
+                    self.rust_file_is_reachable_from(&ext.file_path, &hit.0)
+                        && self.rust_member_hit_is_visible_from(&ext.file_path, hit, class_type)
+                })
                 .collect();
             let first_file = &visible.first()?.0;
-            if visible.iter().all(|(path, _)| path == first_file)
+            if resolved_decl.is_none()
+                && visible.iter().all(|(path, _)| path == first_file)
                 && self.rust_refuses_a_namesakes_member(
                     ext, scope, receiver, binding, class_type, first_file, site_pos,
                 )
@@ -1134,13 +1139,43 @@ impl Resolver {
             // Several visible hits: the written type path and the site's
             // scope (below) decide which one is meant.
         }
-        // JS/TS: the module's own scope says which namesake is meant.
-        let all: Vec<&(String, String)> = hits.iter().collect();
-        if let Some(scoped) = self.js_module_scoped_hits(&ext.file_path, class_type, &all) {
-            return scoped
-                .first()
-                .copied()
-                .filter(|first| scoped.iter().all(|hit| hit == first));
+        // JS/TS: query by canonical declaration identity; for JS/TS modules,
+        // never fall through to an unscoped global sole-hit return.
+        if self.family_of_file(&ext.file_path) == Some(LangFamily::JsTs) {
+            if let Some(decl) = resolved_decl {
+                let scoped: Vec<&(String, String)> = hits
+                    .iter()
+                    .filter(|hit| hit.0 == decl.file.as_ref())
+                    .collect();
+                return scoped
+                    .first()
+                    .copied()
+                    .filter(|first| scoped.iter().all(|hit| hit == first));
+            }
+            let all: Vec<&(String, String)> = hits.iter().collect();
+            if let Some(scoped) = self.js_module_scoped_hits(&ext.file_path, class_type, &all) {
+                return scoped
+                    .first()
+                    .copied()
+                    .filter(|first| scoped.iter().all(|hit| hit == first));
+            }
+            if self.js_module_files.contains(&ext.file_path) {
+                // JS/TS module with no canonical DeclId: only allow hits in
+                // the caller's own file or explicitly imported file.
+                let allowed_file = self
+                    .import_bindings
+                    .get(&ext.file_path)
+                    .and_then(|b| b.get(class_type))
+                    .map(|(f, _)| f.as_str());
+                let scoped: Vec<&(String, String)> = hits
+                    .iter()
+                    .filter(|hit| hit.0 == ext.file_path || allowed_file == Some(hit.0.as_str()))
+                    .collect();
+                return scoped
+                    .first()
+                    .copied()
+                    .filter(|first| scoped.iter().all(|hit| hit == first));
+            }
         }
         // Overloads of one method are several hits that name one identity
         // (`add(Int)` / `add(String)` both mint `Calc.add`): one target.

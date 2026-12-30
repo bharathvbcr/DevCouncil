@@ -946,6 +946,32 @@ impl Resolver {
         for k in self.entry_names.as_untracked().keys() {
             self.entry_names.note_fingerprint(k, &mut before);
         }
+        let changed_file_set: BTreeSet<&str> =
+            changed.iter().map(|ext| ext.file_path.as_str()).collect();
+        let incoming_scoped_method_names: BTreeSet<&str> = changed
+            .iter()
+            .filter(|ext| {
+                matches!(
+                    LangFamily::from_lang(&ext.language),
+                    LangFamily::Rust | LangFamily::JsTs
+                )
+            })
+            .flat_map(|ext| ext.symbols.iter())
+            .filter(|sym| sym.kind == SymbolKind::Method)
+            .map(|sym| sym.name.as_str())
+            .collect();
+        let mut t_scoped_type_methods: BTreeSet<(LangFamily, String, String, String)> =
+            BTreeSet::new();
+        for (k, entries) in self.scoped_type_methods.as_untracked() {
+            if entries
+                .iter()
+                .any(|e| changed_file_set.contains(e.0.as_str()))
+                || incoming_scoped_method_names.contains(k.3.as_str())
+            {
+                self.scoped_type_methods.note_fingerprint(k, &mut before);
+                t_scoped_type_methods.insert(k.clone());
+            }
+        }
 
         // What a block glob provides is held under the position of its `use`. The
         // surface hash has the file's imports in order, so the nth is the nth.
@@ -987,7 +1013,9 @@ impl Resolver {
         let mut t_go_pkg_methods: BTreeSet<(String, String, String)> = BTreeSet::new();
         let mut t_inert_values: BTreeSet<String> = BTreeSet::new();
         let mut t_receiver_types: BTreeSet<String> = BTreeSet::new();
+        let mut t_receiver_type_decls: BTreeSet<String> = BTreeSet::new();
         let mut t_scoped_receiver_types: BTreeSet<String> = BTreeSet::new();
+        let mut t_scoped_receiver_type_decls: BTreeSet<String> = BTreeSet::new();
         let mut t_poisoned_receiver_keys: BTreeSet<String> = BTreeSet::new();
         let mut t_declared_types: BTreeSet<String> = BTreeSet::new();
         let mut t_field_initializers: BTreeSet<String> = BTreeSet::new();
@@ -1133,6 +1161,8 @@ impl Resolver {
             self.py_facts_extracted.remove(file);
             self.js_objects.note_fingerprint(file, &mut before);
             self.js_objects.remove(file);
+            self.js_module_files.note_fingerprint(file, &mut before);
+            self.js_module_files.remove(file);
 
             // `{file}:`-prefixed string maps/sets.
             let colon_prefix = format!("{file}:");
@@ -1141,8 +1171,18 @@ impl Resolver {
                 &colon_prefix,
                 &mut before,
             ));
+            t_receiver_type_decls.extend(remove_map_prefix(
+                &mut self.receiver_type_decls,
+                &colon_prefix,
+                &mut before,
+            ));
             t_scoped_receiver_types.extend(remove_map_prefix(
                 &mut self.scoped_receiver_types,
+                &colon_prefix,
+                &mut before,
+            ));
+            t_scoped_receiver_type_decls.extend(remove_map_prefix(
+                &mut self.scoped_receiver_type_decls,
                 &colon_prefix,
                 &mut before,
             ));
@@ -1332,6 +1372,15 @@ impl Resolver {
 
         let t_rust_crates = self.update_parse_state(changed, &mut before);
 
+        for k in &t_scoped_type_methods {
+            if let Some(entries) = self.scoped_type_methods.as_mut_untracked().get_mut(k) {
+                entries.retain(|e| !changed_file_set.contains(e.0.as_str()));
+                if entries.is_empty() {
+                    self.scoped_type_methods.remove(k);
+                }
+            }
+        }
+
         // Phase 2: Re-index each changed file using the shared Pass 1 + Pass 2
         // helpers.
         let mut scratch_slice_types = BTreeSet::new();
@@ -1405,9 +1454,19 @@ impl Resolver {
             let colon_prefix = format!("{file}:");
             collect_map_prefix(&self.receiver_types, &colon_prefix, &mut t_receiver_types);
             collect_map_prefix(
+                &self.receiver_type_decls,
+                &colon_prefix,
+                &mut t_receiver_type_decls,
+            );
+            collect_map_prefix(
                 &self.scoped_receiver_types,
                 &colon_prefix,
                 &mut t_scoped_receiver_types,
+            );
+            collect_map_prefix(
+                &self.scoped_receiver_type_decls,
+                &colon_prefix,
+                &mut t_scoped_receiver_type_decls,
             );
             collect_set_prefix(
                 &self.poisoned_receiver_keys,
@@ -1525,6 +1584,19 @@ impl Resolver {
                 v.sort();
             }
         }
+        for (k, entries) in self.scoped_type_methods.as_untracked() {
+            if entries
+                .iter()
+                .any(|e| changed_file_set.contains(e.0.as_str()))
+            {
+                t_scoped_type_methods.insert(k.clone());
+            }
+        }
+        for k in &t_scoped_type_methods {
+            if let Some(v) = self.scoped_type_methods.as_mut_untracked().get_mut(k) {
+                stabilize_by_file(v, |e| e.0.as_str());
+            }
+        }
         for k in &t_type_methods {
             if let Some(v) = self.type_methods.as_mut_untracked().get_mut(k) {
                 stabilize_by_file(v, |e| e.0.as_str());
@@ -1581,6 +1653,20 @@ impl Resolver {
         refresh_map_keys(
             &self.type_methods,
             &t_type_methods,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &self.scoped_type_methods,
+            &t_scoped_type_methods,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_set_keys(
+            &self.js_module_files,
+            &t_file_symbols,
             &before,
             fps,
             &mut mutated,
@@ -1746,8 +1832,22 @@ impl Resolver {
             &mut mutated,
         );
         refresh_map_keys(
+            &self.receiver_type_decls,
+            &t_receiver_type_decls,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
             &self.scoped_receiver_types,
             &t_scoped_receiver_types,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &self.scoped_receiver_type_decls,
+            &t_scoped_receiver_type_decls,
             &before,
             fps,
             &mut mutated,
@@ -2511,17 +2611,17 @@ mod tests {
         assert!(!ts_graph.contains_key("leaf1.ts"));
         assert!(!ts_graph.contains_key("leaf2.ts"));
 
-        // Verify old DMRSLV05 header is cleanly rejected on load.
+        // Verify old DMRSLV06 header is cleanly rejected on load.
         let mut snap = resolver.to_snapshot_bytes().expect("snapshot bytes");
-        assert_eq!(&snap[..8], b"DMRSLV06");
-        snap[..8].copy_from_slice(b"DMRSLV05");
+        assert_eq!(&snap[..8], b"DMRSLV07");
+        snap[..8].copy_from_slice(b"DMRSLV06");
         let err = match Resolver::from_snapshot_bytes(&snap, &manifests) {
-            Ok(_) => panic!("DMRSLV05 snapshot must be rejected cleanly"),
+            Ok(_) => panic!("DMRSLV06 snapshot must be rejected cleanly"),
             Err(err) => err,
         };
         assert!(
             !err.is_empty(),
-            "rejected DMRSLV05 snapshot should return a diagnostic error"
+            "rejected DMRSLV06 snapshot should return a diagnostic error"
         );
     }
 }

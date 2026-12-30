@@ -360,6 +360,11 @@ pub(super) enum TableId {
     StructuralTypes = 157,
     StructuralAliasesByName = 158,
     TsExportGraph = 159,
+    JsModuleFiles = 160,
+    RustCrateTransitiveDeps = 161,
+    ReceiverTypeDecls = 162,
+    ScopedReceiverTypeDecls = 163,
+    ScopedTypeMethods = 164,
 }
 
 /// Bitmask bounding per-key dependency bucket IDs to a 28-bit space
@@ -573,6 +578,13 @@ impl Fingerprint for SymbolKind {
 impl Fingerprint for LangFamily {
     fn fingerprint(&self, h: &mut DetHasher) {
         self.hash(h);
+    }
+}
+
+impl Fingerprint for super::jvm_tables::DeclId {
+    fn fingerprint(&self, h: &mut DetHasher) {
+        self.file.fingerprint(h);
+        self.path.fingerprint(h);
     }
 }
 

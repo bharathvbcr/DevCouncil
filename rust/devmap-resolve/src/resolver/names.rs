@@ -304,6 +304,11 @@ impl Resolver {
         name: &str,
         namespace: Namespace,
     ) -> NameVerdict {
+        match (LangFamily::from_lang(site.language), namespace) {
+            (LangFamily::Rust, Namespace::Type) => return self.resolve_rust_type_name(site, name),
+            (LangFamily::JsTs, Namespace::Type) => return self.resolve_jsts_type_name(site, name),
+            _ => {}
+        }
         if !matches!(site.language, "kotlin" | "java") {
             return NameVerdict::Unmodelled;
         }
@@ -1766,6 +1771,396 @@ impl Resolver {
             }
         }
         NameVerdict::Decl(current)
+    }
+
+    /// Resolve a Rust type name (bare or `::`-qualified) at `site` using
+    /// `rust_site_scope`, `rust_module_graph`, `rust_type_route`,
+    /// `import_bindings`, visibility checks, and transitive Cargo dependency
+    /// reachability (`rust_crate_transitive_deps`).
+    ///
+    /// Returns `NameVerdict::Decl(DeclId)` only for visible declarations in the
+    /// same crate or a transitive Cargo dependency library crate, and
+    /// `NameVerdict::External` / `NameVerdict::Unbound` otherwise.
+    fn resolve_rust_type_name(&self, site: &NameSite<'_>, raw_name: &str) -> NameVerdict {
+        use super::rust_site_scope::{RustOrigin, RustVisResult, Site};
+
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() {
+            return NameVerdict::Unbound;
+        }
+        if trimmed == "Self" {
+            let Some(self_ty) = self.rust_self_type(site.file, site.enclosing) else {
+                return NameVerdict::Unbound;
+            };
+            if self_ty == "Self" {
+                return NameVerdict::Unbound;
+            }
+            return self.resolve_rust_type_name(site, self_ty);
+        }
+
+        let site_pos = Site::of(site.byte_offset);
+
+        // Qualified Rust path (`a::b::Type`, `crate::foo::Bar`, `std::io::Error`).
+        if let Some((raw_qual, leaf)) = trimmed.rsplit_once("::") {
+            let qual = raw_qual
+                .trim()
+                .trim_start_matches("::")
+                .trim_end_matches("::");
+            let root = qual.split("::").next().unwrap_or("");
+            if crate::builtins::is_reserved_module_root(LangFamily::Rust, root)
+                || self
+                    .external_imports
+                    .get(site.file)
+                    .is_some_and(|m| m.contains_key(qual) || m.contains_key(root))
+                || self
+                    .external_module_roots
+                    .get(site.file)
+                    .is_some_and(|r| r.contains(root))
+                || self
+                    .rust_cargo_external_roots
+                    .get(site.file)
+                    .is_some_and(|r| r.contains(root))
+            {
+                return NameVerdict::External(trimmed.to_string());
+            }
+            if let Some(decl) = self.resolve_rust_qualified_type_decl(
+                site.file,
+                site.enclosing,
+                raw_qual,
+                leaf,
+                site_pos,
+            ) {
+                return NameVerdict::Decl(decl);
+            }
+            return NameVerdict::Unbound;
+        }
+
+        let name = trimmed;
+        let origin = self.rust_origin_at(site.file, name, site_pos);
+
+        // 1. Same-file lexical declaration when not shadowed by an import.
+        let declined_by_import = matches!(
+            origin,
+            Some(RustOrigin::Named | RustOrigin::Glob | RustOrigin::Absent)
+        );
+        if !declined_by_import {
+            if let Some(identity) = self
+                .lexical_target(site.file, LangFamily::Rust, site.enclosing, name)
+                .or_else(|| self.rust_own_identity_at(site.file, name, site_pos))
+            {
+                if self.file_declares_as(site.file, &identity, Self::rust_type_kind) {
+                    return NameVerdict::Decl(DeclId {
+                        file: Arc::from(site.file),
+                        path: Arc::from(identity),
+                    });
+                }
+            }
+        }
+
+        // 2. Explicit external import in this file.
+        if self
+            .external_imports
+            .get(site.file)
+            .is_some_and(|imports| imports.contains_key(name))
+        {
+            return NameVerdict::External(name.to_string());
+        }
+
+        // 3. Import-scoped declaration (`use` / `mod` / glob in scope at `site_pos`).
+        if !self.rust_import_rung_declines(LangFamily::Rust, site.file, name, site_pos) {
+            if let Some((target_f, target_sym)) = self.import_binding_for_site(
+                LangFamily::Rust,
+                site.file,
+                site.enclosing,
+                name,
+                site_pos,
+            ) {
+                if let Some((resolved_file, resolved_sym)) =
+                    self.lookup_in_package(target_f, target_sym)
+                {
+                    let kind_ok = self
+                        .rust_symbol_kind_at(&resolved_file, &resolved_sym, 0)
+                        .map(Self::rust_type_kind)
+                        .unwrap_or_else(|| {
+                            self.file_declares_as(
+                                &resolved_file,
+                                &resolved_sym,
+                                Self::rust_type_kind,
+                            )
+                        });
+                    if !kind_ok
+                        || !self.rust_file_is_reachable_from(site.file, &resolved_file)
+                        || !self.candidate_is_visible_from(
+                            LangFamily::Rust,
+                            site.file,
+                            &resolved_file,
+                            &resolved_sym,
+                        )
+                        || matches!(
+                            self.rust_item_visible_at(
+                                LangFamily::Rust,
+                                site.file,
+                                site_pos,
+                                &resolved_file,
+                                &resolved_sym,
+                            ),
+                            RustVisResult::Hidden { .. }
+                        )
+                    {
+                        return NameVerdict::Unbound;
+                    }
+                    return NameVerdict::Decl(DeclId {
+                        file: Arc::from(resolved_file),
+                        path: Arc::from(resolved_sym),
+                    });
+                }
+                return NameVerdict::External(name.to_string());
+            }
+        }
+
+        // 4. Same-crate / reachable Cargo-dependency unique visible type when
+        //    scope facts do not prove the name absent (in manifest-backed
+        //    workspaces) and no external/builtin evidence claims it.
+        let blocked_by_absent =
+            !self.rust_manifest_crates.is_empty() && matches!(origin, Some(RustOrigin::Absent));
+        if !blocked_by_absent
+            && !self.bare_name_has_other_evidence(site.file, LangFamily::Rust, name, site.enclosing)
+        {
+            if let Some(hits) = self.symbol_index.get(name) {
+                let mut reachable: Vec<DeclId> = hits
+                    .iter()
+                    .filter(|(path, kind, candidate_family, identity)| {
+                        let declined = if !self.rust_manifest_crates.is_empty() {
+                            self.rust_type_unique_rung_declines(site.file, name, path, site_pos)
+                        } else {
+                            matches!(origin, Some(RustOrigin::Named | RustOrigin::Glob))
+                        };
+                        LangFamily::Rust.admits(*candidate_family)
+                            && Self::rust_type_kind(*kind)
+                            && self.rust_file_is_reachable_from(site.file, path)
+                            && !declined
+                            && self.candidate_is_visible_from(
+                                LangFamily::Rust,
+                                site.file,
+                                path,
+                                identity,
+                            )
+                            && !matches!(
+                                self.rust_item_visible_at(
+                                    LangFamily::Rust,
+                                    site.file,
+                                    site_pos,
+                                    path,
+                                    identity,
+                                ),
+                                RustVisResult::Hidden { .. }
+                            )
+                    })
+                    .map(|(path, _, _, identity)| DeclId {
+                        file: Arc::from(path.as_str()),
+                        path: Arc::clone(identity),
+                    })
+                    .collect();
+                reachable.sort();
+                reachable.dedup();
+                if reachable.len() == 1 {
+                    return NameVerdict::Decl(reachable.pop().unwrap());
+                }
+                if reachable.len() > 1 {
+                    let same_crate: Vec<DeclId> = reachable
+                        .iter()
+                        .filter(|id| {
+                            self.rust_module_graph
+                                .shares_crate_or_unowned(site.file, &id.file)
+                        })
+                        .cloned()
+                        .collect();
+                    if same_crate.len() == 1 {
+                        return NameVerdict::Decl(same_crate.into_iter().next().unwrap());
+                    }
+                    return NameVerdict::Ambiguous(reachable);
+                }
+            }
+        }
+
+        if crate::builtins::is_prelude_type(LangFamily::Rust, name) {
+            return NameVerdict::External(name.to_string());
+        }
+        NameVerdict::Unbound
+    }
+
+    /// Resolve a JS/TS type name (bare or namespace-dotted) at `site` using
+    /// `import_bindings`, `ts_export_graph`, and lexical declarations.
+    ///
+    /// For JS/TS modules (`js_module_files`), a bare name never resolves to an
+    /// unimported file or classic vendor bundle.
+    fn resolve_jsts_type_name(&self, site: &NameSite<'_>, raw_name: &str) -> NameVerdict {
+        let is_jsts_type_kind = |kind: SymbolKind| {
+            matches!(
+                kind,
+                SymbolKind::Class | SymbolKind::Interface | SymbolKind::Struct | SymbolKind::Enum
+            )
+        };
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() {
+            return NameVerdict::Unbound;
+        }
+
+        // Namespace-qualified type (`ns.MyClass`, `a.b.Widget`).
+        if trimmed.contains('.') {
+            let segments: Vec<&str> = trimmed.split('.').collect();
+            if segments.len() >= 2 && segments.iter().all(|s| Self::is_plain_ident(s)) {
+                let head = segments[0];
+                let leaf = *segments.last().unwrap();
+                let mid = &segments[1..segments.len() - 1];
+                if let Some((bound_file, _)) = self
+                    .import_bindings
+                    .get(site.file)
+                    .and_then(|b| b.get(head))
+                {
+                    if let Some(leaf_mod) =
+                        self.ts_export_graph_resolve_namespace_path(bound_file, mid)
+                    {
+                        if let Some((decl_file, decl_sym)) =
+                            self.ts_export_graph_resolve_member(&leaf_mod, leaf)
+                        {
+                            if self.file_declares_as(&decl_file, &decl_sym, is_jsts_type_kind) {
+                                return NameVerdict::Decl(DeclId {
+                                    file: Arc::from(decl_file),
+                                    path: Arc::from(decl_sym),
+                                });
+                            }
+                        }
+                    }
+                    return NameVerdict::Unbound;
+                }
+                if self
+                    .external_imports
+                    .get(site.file)
+                    .is_some_and(|m| m.contains_key(head))
+                    || self
+                        .unindexed_local_imports
+                        .get(site.file)
+                        .is_some_and(|m| m.contains_key(head))
+                {
+                    return NameVerdict::External(trimmed.to_string());
+                }
+            }
+            return NameVerdict::Unbound;
+        }
+
+        let name = trimmed;
+
+        // 1. Explicit import binding (checked before same-file nested classes
+        //    because a JS/TS module cannot both import and top-level declare
+        //    the same name).
+        if let Some((bound_file, bound_name)) = self
+            .import_bindings
+            .get(site.file)
+            .and_then(|b| b.get(name))
+        {
+            if let Some((decl_file, decl_sym)) =
+                self.ts_export_graph_resolve_member(bound_file, bound_name)
+            {
+                if self.file_declares_as(&decl_file, &decl_sym, is_jsts_type_kind) {
+                    return NameVerdict::Decl(DeclId {
+                        file: Arc::from(decl_file),
+                        path: Arc::from(decl_sym),
+                    });
+                }
+                return NameVerdict::Unbound;
+            }
+            if self.file_declares_as(bound_file, bound_name, is_jsts_type_kind) {
+                return NameVerdict::Decl(DeclId {
+                    file: Arc::from(bound_file.as_str()),
+                    path: Arc::from(bound_name.as_str()),
+                });
+            }
+            if !self.file_symbols.contains_key(bound_file.as_str()) {
+                return NameVerdict::External(name.to_string());
+            }
+            return NameVerdict::Unbound;
+        }
+
+        // 2. Same-file lexical declaration.
+        if let Some(hits) = self.symbol_index.get(name) {
+            let mut own: Vec<DeclId> = hits
+                .iter()
+                .filter(|(path, kind, candidate_family, _)| {
+                    path == site.file
+                        && LangFamily::JsTs.admits(*candidate_family)
+                        && is_jsts_type_kind(*kind)
+                })
+                .map(|(path, _, _, identity)| DeclId {
+                    file: Arc::from(path.as_str()),
+                    path: Arc::clone(identity),
+                })
+                .collect();
+            own.sort();
+            own.dedup();
+            if own.len() == 1 {
+                return NameVerdict::Decl(own.pop().unwrap());
+            }
+            if own.len() > 1 {
+                if let Some(identity) =
+                    self.lexical_target(site.file, LangFamily::JsTs, site.enclosing, name)
+                {
+                    if self.file_declares_as(site.file, &identity, is_jsts_type_kind) {
+                        return NameVerdict::Decl(DeclId {
+                            file: Arc::from(site.file),
+                            path: Arc::from(identity),
+                        });
+                    }
+                }
+                return NameVerdict::Ambiguous(own);
+            }
+        }
+
+        // 3. Explicit external or unindexed local import.
+        if self
+            .external_imports
+            .get(site.file)
+            .is_some_and(|m| m.contains_key(name))
+            || self
+                .unindexed_local_imports
+                .get(site.file)
+                .is_some_and(|m| m.contains_key(name))
+        {
+            return NameVerdict::External(name.to_string());
+        }
+
+        // 4. JS/TS module: never resolve a bare name to an unimported file or
+        //    classic vendor bundle.
+        if self.js_module_files.contains(site.file) {
+            return NameVerdict::Unbound;
+        }
+
+        // 5. Classic script (non-module): only other classic scripts share the
+        //    global script namespace.
+        if let Some(hits) = self.symbol_index.get(name) {
+            let mut global_scripts: Vec<DeclId> = hits
+                .iter()
+                .filter(|(path, kind, candidate_family, _)| {
+                    LangFamily::JsTs.admits(*candidate_family)
+                        && is_jsts_type_kind(*kind)
+                        && !self.js_module_files.contains(path.as_str())
+                })
+                .map(|(path, _, _, identity)| DeclId {
+                    file: Arc::from(path.as_str()),
+                    path: Arc::clone(identity),
+                })
+                .collect();
+            global_scripts.sort();
+            global_scripts.dedup();
+            if global_scripts.len() == 1 {
+                return NameVerdict::Decl(global_scripts.pop().unwrap());
+            }
+            if global_scripts.len() > 1 {
+                return NameVerdict::Ambiguous(global_scripts);
+            }
+        }
+
+        NameVerdict::Unbound
     }
 }
 

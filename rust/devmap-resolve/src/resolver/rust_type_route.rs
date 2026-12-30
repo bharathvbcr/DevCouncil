@@ -480,4 +480,233 @@ impl Resolver {
             Self::rust_module_resolution(caller, &target_file, &target_symbol, qualifier_label);
         self.reference_edge(ext, &target_file, &target_symbol, reference, resolution)
     }
+
+    /// Resolve a qualified Rust type path (`raw_qual::name`) to its canonical
+    /// [`jvm_tables::DeclId`] if it points to a visible type declaration in a
+    /// reachable crate (same crate or transitive Cargo dependency library).
+    pub(super) fn resolve_rust_qualified_type_decl(
+        &self,
+        caller: &str,
+        enclosing: Option<&str>,
+        raw_qual: &str,
+        name: &str,
+        site: Site,
+    ) -> Option<jvm_tables::DeclId> {
+        let trimmed = raw_qual.trim();
+        let leading_root = trimmed.starts_with("::");
+        let qual = if leading_root {
+            trimmed.trim_start_matches("::").trim_end_matches("::")
+        } else {
+            trimmed.trim_end_matches("::")
+        };
+        if qual.is_empty() || !Self::is_plain_ident(name) {
+            return None;
+        }
+
+        let (module_file, inline_chain) = if leading_root {
+            if !matches!(self.rust_path_root(caller, qual), RustPathRoot::Crate(_)) {
+                return None;
+            }
+            match self.rust_exact_module_target_from(caller, site, qual) {
+                Some(Ok(hit)) => hit,
+                _ => return None,
+            }
+        } else if let Some(Ok(hit)) = self.rust_exact_module_target_from(caller, site, qual) {
+            hit
+        } else {
+            let (head, tail) = match qual.split_once("::") {
+                Some((h, t)) => (h, Some(t)),
+                None => (qual, None),
+            };
+            if matches!(head, "crate" | "self" | "super") {
+                return None;
+            }
+            if self.rust_import_rung_declines(LangFamily::Rust, caller, head, site) {
+                return None;
+            }
+            let Some((bound_file, _bound_sym)) =
+                self.import_binding_for_site(LangFamily::Rust, caller, enclosing, head, site)
+            else {
+                if self.rust_manifest_crates.is_empty() {
+                    let crate_rel = format!("crate::{qual}");
+                    if let Some(Ok(hit)) =
+                        self.rust_exact_module_target_from(caller, site, &crate_rel)
+                    {
+                        let (mod_file, _) = hit;
+                        let (decl_file, decl_name) = self.declaring_site_from(
+                            LangFamily::Rust,
+                            caller,
+                            site,
+                            &mod_file,
+                            name,
+                        );
+                        if let Some((target_file, target_sym)) =
+                            self.lookup_in_package(&decl_file, &decl_name)
+                        {
+                            let kind_ok = self
+                                .rust_symbol_kind_at(&target_file, &decl_name, 0)
+                                .map(Self::rust_type_kind)
+                                .unwrap_or_else(|| {
+                                    self.file_declares_as(
+                                        &target_file,
+                                        &target_sym,
+                                        Self::rust_type_kind,
+                                    )
+                                });
+                            if kind_ok
+                                && self.rust_file_is_reachable_from(caller, &target_file)
+                                && self.candidate_is_visible_from(
+                                    LangFamily::Rust,
+                                    caller,
+                                    &target_file,
+                                    &target_sym,
+                                )
+                            {
+                                let target_symbol = self.qualified_for(&target_file, &target_sym);
+                                return Some(jvm_tables::DeclId {
+                                    file: Arc::from(target_file),
+                                    path: Arc::from(target_symbol),
+                                });
+                            }
+                        }
+                    }
+                    let dir_prefix = format!("{}/", qual.replace("::", "/"));
+                    if let Some(hits) = self.symbol_index.get(name) {
+                        let mut matched: Vec<jvm_tables::DeclId> = hits
+                            .iter()
+                            .filter(|(path, kind, candidate_family, identity)| {
+                                LangFamily::Rust.admits(*candidate_family)
+                                    && Self::rust_type_kind(*kind)
+                                    && path.starts_with(&dir_prefix)
+                                    && self.rust_file_is_reachable_from(caller, path)
+                                    && self.candidate_is_visible_from(
+                                        LangFamily::Rust,
+                                        caller,
+                                        path,
+                                        identity,
+                                    )
+                            })
+                            .map(|(path, _, _, identity)| jvm_tables::DeclId {
+                                file: Arc::from(path.as_str()),
+                                path: Arc::clone(identity),
+                            })
+                            .collect();
+                        matched.sort();
+                        matched.dedup();
+                        if matched.len() == 1 {
+                            return matched.pop();
+                        }
+                    }
+                }
+                return None;
+            };
+            match tail {
+                None => (bound_file.clone(), Vec::new()),
+                Some(rest) => {
+                    let rel_path = format!("self::{rest}");
+                    match self.rust_exact_module_target_from(bound_file, Site::of(0), &rel_path) {
+                        Some(Ok(hit)) => hit,
+                        _ => return None,
+                    }
+                }
+            }
+        };
+
+        if !inline_chain.is_empty() {
+            let scope = self.rust_site_scope.get(&module_file)?;
+            let target_scope_id = scope.module_scope_for_chain(&inline_chain)?;
+            if let Some((decl_symbol, kind)) =
+                self.rust_symbol_in_scope(&module_file, target_scope_id, name)
+            {
+                if !Self::rust_type_kind(kind)
+                    || !self.rust_file_is_reachable_from(caller, &module_file)
+                    || matches!(
+                        self.rust_item_visible_at(
+                            LangFamily::Rust,
+                            caller,
+                            site,
+                            &module_file,
+                            &decl_symbol,
+                        ),
+                        RustVisResult::Hidden { .. }
+                    )
+                {
+                    return None;
+                }
+                return Some(jvm_tables::DeclId {
+                    file: Arc::from(module_file),
+                    path: Arc::from(decl_symbol),
+                });
+            }
+            if let Some((target_file, target_name)) = self
+                .rust_item_origin(&module_file, target_scope_id, name, &Self::rust_type_kind)
+                .one()
+            {
+                let target_symbol = self.qualified_for(&target_file, &target_name);
+                if !self.rust_file_is_reachable_from(caller, &target_file)
+                    || matches!(
+                        self.rust_item_visible_at(
+                            LangFamily::Rust,
+                            caller,
+                            site,
+                            &target_file,
+                            &target_symbol,
+                        ),
+                        RustVisResult::Hidden { .. }
+                    )
+                {
+                    return None;
+                }
+                return Some(jvm_tables::DeclId {
+                    file: Arc::from(target_file),
+                    path: Arc::from(target_symbol),
+                });
+            }
+            return None;
+        }
+
+        let (mut decl_file, mut decl_name) =
+            self.declaring_site_from(LangFamily::Rust, caller, site, &module_file, name);
+        if decl_file == module_file && !self.rust_declared_file_level(&module_file, name) {
+            if self
+                .rust_restricted_hidden_reason(caller, site, &module_file, name)
+                .is_some()
+            {
+                return None;
+            }
+            if let Some((barrel_file, barrel_name)) =
+                self.rust_import_through_barrel(caller, &module_file, name)
+            {
+                decl_file = barrel_file;
+                decl_name = barrel_name;
+            } else if self
+                .rust_site_scope
+                .get(&module_file)
+                .is_some_and(|s| s.is_known())
+            {
+                return None;
+            }
+        }
+        let (target_file, target_sym) = self.lookup_in_package(&decl_file, &decl_name)?;
+        let kind_ok = self
+            .rust_symbol_kind_at(&target_file, &decl_name, 0)
+            .map(Self::rust_type_kind)
+            .unwrap_or_else(|| {
+                self.file_declares_as(&target_file, &target_sym, Self::rust_type_kind)
+            });
+        if !kind_ok || !self.rust_file_is_reachable_from(caller, &target_file) {
+            return None;
+        }
+        let target_symbol = self.qualified_for(&target_file, &target_sym);
+        if matches!(
+            self.rust_item_visible_at(LangFamily::Rust, caller, site, &target_file, &target_symbol),
+            RustVisResult::Hidden { .. }
+        ) {
+            return None;
+        }
+        Some(jvm_tables::DeclId {
+            file: Arc::from(target_file),
+            path: Arc::from(target_symbol),
+        })
+    }
 }

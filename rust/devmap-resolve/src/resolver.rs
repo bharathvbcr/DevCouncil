@@ -478,6 +478,9 @@ pub struct Resolver {
     /// `rust_crate_roots` so `package = "..."` renames and `path = "..."`
     /// targets resolve accurately without poisoning duplicate names.
     rust_crate_dep_roots: TrackedMap<String, BTreeMap<String, Option<String>>>,
+    /// Transitive closure of workspace Cargo dependency manifest directories
+    /// reachable from each owning crate manifest directory (`manifest.dir`).
+    rust_crate_transitive_deps: TrackedMap<String, BTreeSet<String>>,
     /// The `Cargo.toml` packages the manifest pass read, so a crate is also
     /// known by the names its manifest gives it — `[package] name` and `[lib]
     /// name` — and not only by its directory. Set by
@@ -522,6 +525,10 @@ pub struct Resolver {
     /// TypeScript / JavaScript module export graph: per-file outgoing named,
     /// namespace (`export * as ns`), and wildcard (`export *`) re-export edges.
     ts_export_graph: TrackedMap<String, ts_export_graph::TsModuleExportNode>,
+    /// Indexed JS/TS files that are modules (`Resolver::is_js_module`), so
+    /// bare type names in them never resolve to unimported files or classic
+    /// vendor bundles.
+    js_module_files: TrackedSet<String>,
     /// Set when the glob expansion behind `reexport_chains` or restricted
     /// Rust glob expansion stopped at `REEXPORT_GLOB_MAX_HOPS`, so the chains
     /// are a partial map. See [`Self::reexport_glob_cutoff`].
@@ -574,16 +581,24 @@ pub struct Resolver {
     /// for by the name `default`; see `default_binding`.
     default_exports: TrackedMap<String, String>,
     receiver_types: TrackedMap<String, String>, // (file_path:var_name) -> ClassType
+    /// Canonical scope-resolved declaration identity companion to `receiver_types`.
+    receiver_type_decls: TrackedMap<String, jvm_tables::DeclId>,
     /// (file_path:enclosing_symbol:var_name) -> ClassType.
     ///
     /// A receiver variable belongs to one method, not to a whole file. Keying
     /// only by file let `func (s *A)` and `func (s *B)` in one file collide
     /// (SC9). Both maps refuse to answer once a key is claimed by two types.
     scoped_receiver_types: TrackedMap<String, String>,
+    /// Canonical scope-resolved declaration identity companion to `scoped_receiver_types`.
+    scoped_receiver_type_decls: TrackedMap<String, jvm_tables::DeclId>,
     /// Keys claimed by more than one type, in either map. Never resolved:
     /// abstaining is correct, answering with the winner of a race is not.
     poisoned_receiver_keys: TrackedSet<String>,
     type_methods: TypeMemberIndex,
+    /// Canonical member index keyed by `(LangFamily, defining_file, type_identity, method)`
+    /// for modelled families (`Rust`, `JsTs`).
+    #[allow(clippy::type_complexity)]
+    scoped_type_methods: TrackedMap<(LangFamily, String, String, String), Vec<(String, String)>>,
     type_fields: TypeMemberIndex,
     /// `(family, type name)` -> the type names it declares as supertypes.
     ///
@@ -1260,6 +1275,7 @@ impl Resolver {
             py_search_dirs: TrackedMap::new(TableId::PySearchDirs),
             rust_crate_roots: TrackedMap::new(TableId::RustCrateRoots),
             rust_crate_dep_roots: TrackedMap::new(TableId::RustCrateDepRoots),
+            rust_crate_transitive_deps: TrackedMap::new(TableId::RustCrateTransitiveDeps),
             rust_manifest_crates: TrackedVec::new(TableId::RustManifestCrates),
             rust_declared_roots: TrackedMap::new(TableId::RustDeclaredRoots),
             rust_declared_libs: TrackedMap::new(TableId::RustDeclaredLibs),
@@ -1270,6 +1286,7 @@ impl Resolver {
             unexported_symbols: TrackedSet::new(TableId::UnexportedSymbols),
             reexport_chains: TrackedMap::new(TableId::ReexportChains),
             ts_export_graph: TrackedMap::new(TableId::TsExportGraph),
+            js_module_files: TrackedSet::new(TableId::JsModuleFiles),
             reexport_glob_cutoff: TrackedValue::new(TableId::ReexportGlobCutoff, None),
             rust_restricted_reexports: TrackedMap::new(TableId::RustRestrictedReexports),
             rust_restricted_module_globs: TrackedMap::new(TableId::RustRestrictedModuleGlobs),
@@ -1286,9 +1303,12 @@ impl Resolver {
             rust_scope_named: TrackedMap::new(TableId::RustScopeNamed),
             default_exports: TrackedMap::new(TableId::DefaultExports),
             receiver_types: TrackedMap::new(TableId::ReceiverTypes),
+            receiver_type_decls: TrackedMap::new(TableId::ReceiverTypeDecls),
             scoped_receiver_types: TrackedMap::new(TableId::ScopedReceiverTypes),
+            scoped_receiver_type_decls: TrackedMap::new(TableId::ScopedReceiverTypeDecls),
             poisoned_receiver_keys: TrackedSet::new(TableId::PoisonedReceiverKeys),
             type_methods: TrackedMap::new(TableId::TypeMethods),
+            scoped_type_methods: TrackedMap::new(TableId::ScopedTypeMethods),
             type_fields: TrackedMap::new(TableId::TypeFields),
             supertypes: TrackedMap::new(TableId::Supertypes),
             python_bases: TrackedMap::new(TableId::PythonBases),
@@ -1447,6 +1467,7 @@ impl Resolver {
         self.py_search_dirs.write_fingerprints(&mut out);
         self.rust_crate_roots.write_fingerprints(&mut out);
         self.rust_crate_dep_roots.write_fingerprints(&mut out);
+        self.rust_crate_transitive_deps.write_fingerprints(&mut out);
         self.rust_manifest_crates.write_debug_fingerprint(&mut out);
         self.rust_declared_roots.write_fingerprints(&mut out);
         self.rust_declared_libs.write_fingerprints(&mut out);
@@ -1457,6 +1478,7 @@ impl Resolver {
         self.unexported_symbols.write_fingerprints(&mut out);
         self.reexport_chains.write_fingerprints(&mut out);
         self.ts_export_graph.write_fingerprints(&mut out);
+        self.js_module_files.write_fingerprints(&mut out);
         self.reexport_glob_cutoff.write_debug_fingerprint(&mut out);
         self.rust_restricted_reexports.write_fingerprints(&mut out);
         self.rust_restricted_module_globs
@@ -1474,9 +1496,12 @@ impl Resolver {
         self.rust_scope_named.write_fingerprints(&mut out);
         self.default_exports.write_fingerprints(&mut out);
         self.receiver_types.write_fingerprints(&mut out);
+        self.receiver_type_decls.write_fingerprints(&mut out);
         self.scoped_receiver_types.write_fingerprints(&mut out);
+        self.scoped_receiver_type_decls.write_fingerprints(&mut out);
         self.poisoned_receiver_keys.write_fingerprints(&mut out);
         self.type_methods.write_fingerprints(&mut out);
+        self.scoped_type_methods.write_fingerprints(&mut out);
         self.type_fields.write_fingerprints(&mut out);
         self.supertypes.write_fingerprints(&mut out);
         self.python_bases.write_fingerprints(&mut out);
