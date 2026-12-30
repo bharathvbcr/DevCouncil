@@ -528,6 +528,7 @@ fn a_change_outside_every_symbol_still_selects_the_rust_tests() {
         ],
         "{report:#?}"
     );
+    assert!(!report.complete, "the change is still unattributed");
 }
 
 /// The symbol changed in one file does not speak for another file, of which only
@@ -558,9 +559,9 @@ fn a_file_changed_outside_every_symbol_is_selected_for_beside_a_seeded_one() {
     assert_eq!(
         paths,
         ["cli/src/main.rs", "cli/tests/e2e.rs"],
-        "complete: {}, {report:#?}",
-        report.complete
+        "{report:#?}"
     );
+    assert!(report.complete, "nothing is left out now: {report:#?}");
 }
 
 /// A file that a commit removes or moves away has no inline tests to miss, and
