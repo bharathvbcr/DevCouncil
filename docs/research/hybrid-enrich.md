@@ -2,7 +2,7 @@
 
 - **Study ID**: `hybrid-enrich`
 - **Repository**: `DevCouncil`
-- **Flag**: `DEVMAP_EXP_HYBRID_ENRICH` (environment variable; `1|true|yes|on` enables it; optional `DEVMAP_SCIP_INDEX` supplies offline `.scip` paths)
+- **Flag**: `DEVMAP_EXP_HYBRID_ENRICH` (removed; no binary reads it, and `DEVMAP_SCIP_INDEX` is read only by ingestion code no build calls)
 - **Code references**: `rust/devmap-resolve/src/scip.rs`, `rust/devmap-resolve/src/lsp.rs` (`LspEnrichmentConfig::selective_hybrid`, `HYBRID_LSP_SERVERS`, `site_priority_for`), `rust/devmap-resolve/src/model.rs` (`Resolution::Scip`, `Resolution::ScipDispatch`), `rust/devmap-cli/src/commands/build.rs`, `rust/devmap-resolve/tests/hybrid_enrich.rs`, `benchmarks/hybrid_enrich_study.py`
 - **Status**: `drop`
 - **Owning loop**: `devmap-resolve`
@@ -20,7 +20,7 @@ Gating selective offline SCIP index ingestion and a receiver-prioritized bounded
 
 ### Follow-up iteration hypothesis (SCIP symbol lookup fix)
 
-Supporting native SCIP symbol parsing (`parse_scip_symbol`) in `devmap-query` and querying qualified SCIP callees in `benchmarks/hybrid_enrich_study.py` — while preserving bare-name ambiguity refusal in `refuse_ambiguous_endpoint` and `MIN_READER=30` compatibility — will cut DevCouncil SCIP caller oracle unverified cells from 11 to **<= 3** (`resolution == Available`). If the verified oracle F1 still fails to exceed `graphify` CLI (**0.687**) or four-language `devmap impact` recall remains below the **65.0%** refutation floor (with TypeScript barrel/type-reference expansion and Swift `sourcekit-lsp` provisioning out of scope), the study is refuted and transitions to terminal **`drop`** with `DEVMAP_EXP_HYBRID_ENRICH` removed from code.
+Supporting native SCIP symbol parsing (`parse_scip_symbol`) in `devmap-query` and querying qualified SCIP callees in `benchmarks/hybrid_enrich_study.py` — while preserving bare-name ambiguity refusal in `refuse_ambiguous_endpoint` and the reader floor in [`protocols/schema-versions/v1.json`](../../protocols/schema-versions/v1.json) — will cut DevCouncil SCIP caller oracle unverified cells from 11 to **<= 3** (`resolution == Available`). If the verified oracle F1 still fails to exceed `graphify` CLI (**0.687**) or four-language `devmap impact` recall remains below the **65.0%** refutation floor (with TypeScript barrel/type-reference expansion and Swift `sourcekit-lsp` provisioning out of scope), the study is refuted and transitions to terminal **`drop`** with `DEVMAP_EXP_HYBRID_ENRICH` removed from code.
 
 ## Refuting result
 
@@ -48,10 +48,10 @@ Baseline: default `devmap build` (`DEVMAP_EXP_HYBRID_ENRICH=0`, tree-sitter synt
 
 **Status: `drop` (refuted; `DEVMAP_EXP_HYBRID_ENRICH` removed from code).**
 
-The follow-up study (`20261229-study`) resolved all 11 unverified DevCouncil SCIP oracle cells (`11 -> 0`, `resolution == Available` on all 27 callee symbols while preserving bare-name ambiguity refusals in `refuse_ambiguous_endpoint`) and proved that additive call-site SCIP/LSP enrichment delivers **0.0000 F1 lift** (`0.4965` vs `0.4965`, vs `0.687` `graphify` CLI gate) because oracle precision (`33.98%`) is bounded by false-positive syntax callers rather than missing call edges. Combined with the frozen `20261222-study` refutation on the 4-language blast-radius suite (`30.77%` micro recall vs `65.0%` floor / `75.0%` target, `13.48%` precision vs `20.0%` target), the study is definitively refuted. `DEVMAP_EXP_HYBRID_ENRICH` has been deleted from Rust code while preserving `Resolution::Scip` / `Resolution::ScipDispatch` deserialization and `MIN_READER=30` compatibility.
+The follow-up study (`20261229-study`) resolved all 11 unverified DevCouncil SCIP oracle cells (`11 -> 0`, `resolution == Available` on all 27 callee symbols while preserving bare-name ambiguity refusals in `refuse_ambiguous_endpoint`) and proved that additive call-site SCIP/LSP enrichment delivers **0.0000 F1 lift** (`0.4965` vs `0.4965`, vs `0.687` `graphify` CLI gate) because oracle precision (`33.98%`) is bounded by false-positive syntax callers rather than missing call edges. Combined with the frozen `20261222-study` refutation on the 4-language blast-radius suite (`30.77%` micro recall vs `65.0%` floor / `75.0%` target, `13.48%` precision vs `20.0%` target), the study is definitively refuted. `DEVMAP_EXP_HYBRID_ENRICH` and the build's hybrid pass are gone. The SCIP ingestion in `rust/devmap-resolve/src/scip.rs` and its tests remain with no production caller. The decision preserves `Resolution::Scip` / `Resolution::ScipDispatch` deserialization and the reader floor in [`protocols/schema-versions/v1.json`](../../protocols/schema-versions/v1.json).
 
 ## Owning-loop handover spec
 
 - **Owner**: `devmap-resolve` / `devmap-query` maintainers.
 - **Closure state**: Terminal `drop` recorded in `docs/research/ledger.json` and `DEVMAP_EXP_HYBRID_ENRICH` removed from code (`check-research-ledger` clean). Native SCIP symbol lookup (`parse_scip_symbol`) remains in `rust/devmap-query/src/query_match.rs` with unit tests verifying qualified SCIP resolution and bare-name ambiguity refusal.
-- **Guardrails**: Preserve bare-name ambiguity refusal in `refuse_ambiguous_endpoint`, `MIN_READER=30` compatibility, honest `did_not_run` accounting, and unmodified frozen baselines (`20261221-multirepo/`, `20261221-sixtool-accuracy/`, `20261222-study/`).
+- **Guardrails**: Preserve bare-name ambiguity refusal in `refuse_ambiguous_endpoint`, the reader floor in [`protocols/schema-versions/v1.json`](../../protocols/schema-versions/v1.json), honest `did_not_run` accounting, and unmodified frozen baselines (`20261221-multirepo/`, `20261221-sixtool-accuracy/`, `20261222-study/`).
