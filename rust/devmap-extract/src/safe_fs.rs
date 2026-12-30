@@ -1243,8 +1243,12 @@ fn windows_options() -> std::fs::OpenOptions {
 #[cfg(windows)]
 fn open_directory_root(path: &Path) -> io::Result<File> {
     let file = windows_options().read(true).open(path)?;
-    if !file.metadata()?.is_dir() || windows_information(&file)?.attributes & 0x400 != 0 {
+    if windows_information(&file)?.attributes & 0x400 != 0 {
         return Err(refused("managed directory is not an ordinary directory"));
+    }
+    // The kind that O_DIRECTORY gives on Unix, so a path below a file is absent.
+    if !file.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
     }
     Ok(file)
 }

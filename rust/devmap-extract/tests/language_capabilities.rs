@@ -530,3 +530,35 @@ fn the_import_dispatcher_and_the_registry_agree() {
          declare IMPORTS; the exemption list has rotted"
     );
 }
+
+#[test]
+fn css_capability_probe_emits_no_call_sites() {
+    let probe = probes()
+        .into_iter()
+        .find(|(name, _)| name == "probe.css")
+        .map(|(_, extraction)| extraction)
+        .expect("probe.css must exist in testdata/capabilities");
+    assert!(
+        probe.calls.is_empty(),
+        "probe.css must emit no calls: {:?}",
+        probe.calls
+    );
+    let call_refs: Vec<&str> = probe
+        .references
+        .iter()
+        .filter(|r| r.kind == ReferenceKind::Call)
+        .map(|r| r.name.as_str())
+        .collect();
+    assert!(
+        call_refs.is_empty(),
+        "CSS value functions in probe.css must not be recorded as Call references: {call_refs:?}"
+    );
+    assert!(
+        probe
+            .references
+            .iter()
+            .any(|r| r.kind == ReferenceKind::Selector && r.name == "--probe-ink"),
+        "probe.css must still extract var(--probe-ink) selector reference: {:?}",
+        probe.references
+    );
+}

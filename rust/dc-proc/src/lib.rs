@@ -155,6 +155,9 @@ pub enum Failure {
     },
     /// The child was still running at the deadline and was killed.
     Deadline { program: String, deadline: Duration },
+    /// The caller stopped waiting for the answer, so the child was killed or
+    /// never started. See [`run_bounded_with_stdin_until`].
+    Cancelled { program: String },
     /// The child could not be waited on.
     Wait {
         program: String,
@@ -172,6 +175,9 @@ impl fmt::Display for Failure {
             Failure::Spawn { program, error } => write!(f, "cannot spawn {program}: {error}"),
             Failure::Deadline { program, deadline } => {
                 write!(f, "{program} exceeded {deadline:?} and was killed")
+            }
+            Failure::Cancelled { program } => {
+                write!(f, "{program} was stopped: its caller stopped waiting")
             }
             Failure::Wait { program, error } => write!(f, "cannot wait for {program}: {error}"),
             Failure::Refused { program, reason } => write!(f, "refused to run {program}: {reason}"),
@@ -1697,7 +1703,28 @@ pub fn run_bounded_with_stdin(
     stdin_bytes: &[u8],
     bounds: Bounds,
 ) -> Result<Captured, Failure> {
+    run_bounded_with_stdin_until(command, stdin_bytes, bounds, || false)
+}
+
+/// How often [`run_bounded_with_stdin_until`] asks whether its caller gave up.
+const CANCEL_POLL: Duration = Duration::from_millis(25);
+
+/// [`run_bounded_with_stdin`] for a caller that may stop waiting before the
+/// deadline.
+///
+/// `cancelled` is asked before the child starts and then every [`CANCEL_POLL`].
+/// Once it says yes the child's process group is killed and reaped as on
+/// expiry, and the answer is [`Failure::Cancelled`].
+pub fn run_bounded_with_stdin_until(
+    command: &mut Command,
+    stdin_bytes: &[u8],
+    bounds: Bounds,
+    cancelled: impl Fn() -> bool,
+) -> Result<Captured, Failure> {
     let program = command.get_program().to_string_lossy().into_owned();
+    if cancelled() {
+        return Err(Failure::Cancelled { program });
+    }
     let started = Instant::now();
     command
         .stdin(Stdio::piped())
@@ -1732,32 +1759,31 @@ pub fn run_bounded_with_stdin(
     });
 
     let deadline = started + bounds.deadline;
-    let stdout = match stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    let stdout = match recv_drained(&stdout_rx, deadline, &cancelled) {
         Ok(drained) => drained,
-        Err(_) => {
+        Err(stop) => {
             kill_and_reap(&mut child, &stdout_rx, &stderr_rx);
             let _ = stdin_writer.join();
-            return Err(Failure::Deadline {
-                program,
-                deadline: bounds.deadline,
-            });
+            return Err(stop.failure(program, bounds.deadline));
         }
     };
-    let stderr = match stderr_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    let stderr = match recv_drained(&stderr_rx, deadline, &cancelled) {
         Ok(drained) => drained,
-        Err(_) => {
+        Err(stop) => {
             kill_and_reap(&mut child, &stdout_rx, &stderr_rx);
             let _ = stdin_writer.join();
-            return Err(Failure::Deadline {
-                program,
-                deadline: bounds.deadline,
-            });
+            return Err(stop.failure(program, bounds.deadline));
         }
     };
 
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
+            Ok(None) if cancelled() => {
+                kill_and_reap(&mut child, &stdout_rx, &stderr_rx);
+                let _ = stdin_writer.join();
+                return Err(Failure::Cancelled { program });
+            }
             Ok(None) if Instant::now() >= deadline => {
                 kill_and_reap(&mut child, &stdout_rx, &stderr_rx);
                 let _ = stdin_writer.join();
@@ -1784,6 +1810,40 @@ pub fn run_bounded_with_stdin(
         stderr_truncated: stderr.truncated,
         elapsed: started.elapsed(),
     })
+}
+
+/// Why [`recv_drained`] came back without the pipe's bytes.
+enum Stop {
+    Deadline,
+    Cancelled,
+}
+
+impl Stop {
+    fn failure(self, program: String, deadline: Duration) -> Failure {
+        match self {
+            Stop::Deadline => Failure::Deadline { program, deadline },
+            Stop::Cancelled => Failure::Cancelled { program },
+        }
+    }
+}
+
+/// Wait for a drain thread's bytes until `deadline`, or until `cancelled`.
+fn recv_drained(
+    drained: &mpsc::Receiver<Drained>,
+    deadline: Instant,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Drained, Stop> {
+    loop {
+        if cancelled() {
+            return Err(Stop::Cancelled);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        match drained.recv_timeout(left.min(CANCEL_POLL)) {
+            Ok(drained) => return Ok(drained),
+            Err(mpsc::RecvTimeoutError::Timeout) if left > CANCEL_POLL => {}
+            Err(_) => return Err(Stop::Deadline),
+        }
+    }
 }
 
 /// A long-lived child the caller converses with over its pipes: a language
@@ -3504,6 +3564,47 @@ mod tests {
         .unwrap_err();
         assert!(matches!(failure, Failure::Spawn { .. }));
         assert_eq!(attempts, 8);
+    }
+
+    /// Giving up kills the child and what it started, long before the deadline,
+    /// and a request already given up starts nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_caller_that_stops_waiting_ends_the_whole_group() {
+        let dir = std::env::temp_dir().join(format!("dc-proc-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let leader = dir.join("leader");
+        let bounds = Bounds {
+            deadline: Duration::from_secs(20),
+            stdout_cap: 1024,
+            stderr_cap: 1024,
+        };
+        let script = "sleep 60 & echo $$ > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; wait";
+        let run = |cancelled: &dyn Fn() -> bool| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script, "sh"]).arg(&leader);
+            run_bounded_with_stdin_until(&mut command, b"input", bounds, cancelled)
+        };
+
+        let refused = run(&|| true).unwrap_err();
+        assert!(matches!(refused, Failure::Cancelled { .. }), "{refused}");
+        assert!(!leader.exists(), "a cancelled request must not start");
+
+        let stopped = run(&|| leader.exists()).unwrap_err();
+        let group: u32 = std::fs::read_to_string(&leader)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(stopped, Failure::Cancelled { .. }), "{stopped}");
+        // init reaps the orphaned `sleep`; until then it is still a member.
+        let settle = Instant::now() + Duration::from_secs(10);
+        while group_has_members(group) && Instant::now() < settle {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!group_has_members(group), "the child's `sleep` survived");
     }
 
     #[test]

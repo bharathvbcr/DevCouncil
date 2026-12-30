@@ -203,6 +203,7 @@ type BlastImpact struct {
 type BlastTest struct {
 	Distance int    `json:"distance"`
 	Path     string `json:"path"`
+	Reason   string `json:"reason,omitempty"`
 }
 
 // BlastUnattributed is a changed range with no symbol to start a walk from.

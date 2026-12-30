@@ -1031,6 +1031,38 @@ func writeWarmHelperWrapperWithStatusFile(t *testing.T, mode, root, countFile, s
 	return wrapper
 }
 
+// The newest fixture stands for a host ahead of this one. It must not name a
+// store older than the one this tree writes, or it stands for a mix nobody has.
+func TestNewestStatusFixtureNamesTheStoreSchemaThisTreeWrites(t *testing.T) {
+	raw, err := os.ReadFile("../../../../protocols/schema-versions/v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var contract struct {
+		DevmapStore struct {
+			Current int `json:"current_schema_version"`
+		} `json:"devmap_store"`
+	}
+	if err := json.Unmarshal(raw, &contract); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile("testdata/status_v5.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Stored   int `json:"schema_version"`
+		Expected int `json:"expected_schema_version"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	want := contract.DevmapStore.Current
+	if want == 0 || fixture.Stored != want || fixture.Expected != want {
+		t.Fatalf("status_v5.json names store schema %d (expected %d), want %d", fixture.Stored, fixture.Expected, want)
+	}
+}
+
 func TestHostContractGoldenStatusFixtures(t *testing.T) {
 	cases := []struct {
 		name          string

@@ -16,6 +16,8 @@ dc-regress = { path = "../dc-regress" }
 # called. A host that wants them turns them on itself; `devmap-cli` does,
 # GitPulse does not.
 devmap-query = { path = "../devmap-query", default-features = false }
+# For its contained, non-blocking source reader only.
+devmap-extract = { path = "../devmap-extract", default-features = false }
 devmap-store = { path = "../devmap-store", default-features = false }
 anyhow.workspace = true
 

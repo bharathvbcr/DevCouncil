@@ -11,6 +11,10 @@ autotests = false
 [[test]]
 name = "it"
 
+[[test]]
+name = "streamed_resolution_stays_on_the_callers_pool"
+required-features = ["parse"]
+
 [dependencies]
 # Already a workspace dependency built for devmap-extract and devmap-store, so
 # no new crate enters the tree; resolution is the last serial CPU phase.

@@ -220,6 +220,42 @@ fn a_cancelled_whole_graph_view_answers_query_cancelled_not_a_full_value() {
     }
 }
 
+/// The Rust rule reads manifests below the root the index records. An index that
+/// records none gets no such tests, and the answer says so. It is no gap for a
+/// file the rule does not look at.
+#[test]
+fn an_index_without_a_root_names_the_rust_tests_it_could_not_look_for() {
+    let store = Store::open_in_memory().expect("in-memory store");
+    let sources = [
+        ("src/lib.rs", "pub fn leaf() {}\n"),
+        ("core.py", "def helper():\n    pass\n"),
+    ];
+    let extractions = sources.map(|(path, text)| devmap_extract::extract_file(path, text));
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .expect("generation");
+    assert_eq!(store.latest_generation_repo_root().unwrap(), None);
+    for (target, skipped) in [("src/lib.rs::leaf", true), ("core.py::helper", false)] {
+        let answer = dispatch(
+            &store,
+            serde_json::from_value(json!({"version": 1, "cmd": "affected", "targets": [target]}))
+                .expect("a request"),
+            &devmap_query::Cancel::new(),
+            &UnappliedEdits::default(),
+        )
+        .expect("an answer");
+        assert_eq!(
+            answer.to_string().contains("rust test widening skipped"),
+            skipped,
+            "{target}: {answer:#}"
+        );
+    }
+}
+
 // ---- the store graph's basis reads through the program it was given ----
 
 #[cfg(unix)]

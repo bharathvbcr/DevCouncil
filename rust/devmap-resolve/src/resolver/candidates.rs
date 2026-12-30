@@ -3,7 +3,7 @@ use super::*;
 impl Resolver {
     pub(super) fn global_candidates(
         &self,
-        cache: &Mutex<GlobalCandidateCache>,
+        cache: &RwLock<GlobalCandidateCache>,
         file: &str,
         family: LangFamily,
         name: &str,
@@ -14,99 +14,247 @@ impl Resolver {
         // from their directory, and a private Swift declaration, a non-exported
         // TS binding or a non-`pub` Rust item from another crate from nowhere
         // else. Exported names and the other families share one view.
-        let hits = self
-            .symbol_index
-            .get(name)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let hidden_somewhere = hits.iter().any(|(path, _, _, identity)| {
+        let hits = self.symbol_index_get(name).unwrap_or_default();
+        let listed = self
+            .interner
+            .lookup_str(name)
+            .is_some_and(|id| self.names_with_unexported.contains(&id));
+        // Every asking file records its own read of each declaration's
+        // visibility. The shared set below cannot do it for them: the file that
+        // computes it reads nothing about its own declarations, and one of
+        // those losing its export changes the answer for every other file.
+        let mut hidden_somewhere = false;
+        for &(path, _, _, identity) in hits {
             self.unexported_symbols
-                .contains(&(path.clone(), identity.to_string()))
-        });
+                .record_read(&(self.resolve_path(path), self.resolve_str(identity)));
+            if listed
+                && self
+                    .unexported_symbols
+                    .as_untracked()
+                    .contains(&(path, identity))
+            {
+                hidden_somewhere = true;
+                break;
+            }
+        }
+        let dir_buf: Cow<'_, str>;
         let view = if family == LangFamily::Go && !Self::go_name_is_exported(name) {
-            Self::parent_dir(file)
+            dir_buf = Self::parent_dir_cow(file);
+            CandidateViewRef::Path(dir_buf.as_ref())
         } else if hidden_somewhere && Self::visibility_hides_from_global_rung(family) {
             match family {
-                LangFamily::Rust => self.rust_module_graph.crate_view_key(file),
-                _ => file.to_string(),
+                LangFamily::Rust => {
+                    CandidateViewRef::RustCrateSet(self.rust_module_graph.crate_set_id(file))
+                }
+                _ => CandidateViewRef::Path(file),
             }
         } else {
-            String::new()
+            CandidateViewRef::Global
         };
-        let key = (
+        let key_ref = CandidateKeyRef {
             family,
-            name.to_string(),
-            format!("{view}|{}", u8::from(caller_in_type)),
-        );
-        let mut cache = cache
-            .lock()
+            caller_in_type,
+            name,
+            view,
+        };
+        let degrade = {
+            let guard = cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(known) = guard.sets.get(&key_ref as &dyn CandidateKeyLike) {
+                let known = Arc::clone(known);
+                drop(guard);
+                deps::record_buckets(&known.deps);
+                return Ok(known);
+            }
+            if !guard.degrade {
+                let attempted = guard.visits.saturating_add(hits.len() as u64);
+                if attempted > limits.candidate_visits {
+                    return Err(ResolutionLimitError {
+                        resource: "candidate visits",
+                        limit: limits.candidate_visits,
+                        attempted,
+                    });
+                }
+            }
+            guard.degrade
+        };
+
+        if degrade {
+            let mut guard = cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(known) = guard.sets.get(&key_ref as &dyn CandidateKeyLike) {
+                let known = Arc::clone(known);
+                drop(guard);
+                deps::record_buckets(&known.deps);
+                return Ok(known);
+            }
+            let key = key_ref.to_owned();
+            let candidate_deps = deps::DepRecordGuard::push();
+            let skipped = |cache: &mut GlobalCandidateCache,
+                           key: CandidateKey,
+                           error: ResolutionLimitError,
+                           deps: Vec<u64>|
+             -> Result<Arc<GlobalCandidates>, ResolutionLimitError> {
+                let set = Arc::new(GlobalCandidates {
+                    rows: CandidateSet::from(Vec::new()),
+                    declarations: 0,
+                    cap: Some(CandidateCap {
+                        limit: Arc::from(error.resource),
+                        looked_up: false,
+                        distinct_total: 0,
+                    }),
+                    deps,
+                });
+                cache.sets.insert(key, Arc::clone(&set));
+                Ok(set)
+            };
+            if let Err(error) = charge(
+                &mut guard.visits,
+                hits.len() as u64,
+                limits.candidate_visits,
+                "candidate visits",
+            ) {
+                let deps = candidate_deps.finish_sorted();
+                return skipped(&mut guard, key, error, deps);
+            }
+            let (mut candidates, declarations, retained) =
+                self.compute_global_candidates_inner(hits, file, family, name, caller_in_type);
+            if let Err(error) = charge(
+                &mut guard.retained_bytes,
+                retained,
+                limits.retained_candidate_bytes,
+                "retained candidate bytes",
+            ) {
+                let deps = candidate_deps.finish_sorted();
+                return skipped(&mut guard, key, error, deps);
+            }
+            let mut cap = None;
+            if declarations > 1 {
+                let evidence = evidence_bytes_of(&candidates);
+                if let Err(error) = charge(
+                    &mut guard.evidence_bytes,
+                    evidence,
+                    limits.ambiguity_evidence_bytes,
+                    "ambiguity evidence bytes",
+                ) {
+                    // Keep the sorted prefix, and charge what is kept so the
+                    // degraded lists still add up; a list this short never
+                    // refuses.
+                    //
+                    // `CappedGlobal` means candidates were dropped. A list already
+                    // within the prefix loses nothing, so it stays the complete
+                    // `AmbiguousGlobal` it was: tagging it capped would mark the
+                    // graph degraded for a loss that did not happen.
+                    let keep = limits.degraded_candidates.max(1);
+                    if candidates.len() > keep {
+                        let distinct_total = candidates.len();
+                        candidates.truncate(keep);
+                        cap = Some(CandidateCap {
+                            limit: Arc::from(error.resource),
+                            looked_up: true,
+                            distinct_total,
+                        });
+                    }
+                    guard.evidence_bytes = guard
+                        .evidence_bytes
+                        .saturating_add(evidence_bytes_of(&candidates));
+                }
+            }
+            let candidates = Arc::new(GlobalCandidates {
+                rows: candidates.into(),
+                declarations,
+                cap,
+                deps: candidate_deps.finish_sorted(),
+            });
+            guard.sets.insert(key, Arc::clone(&candidates));
+            return Ok(candidates);
+        }
+
+        // Strict parallel pass: compute candidate filtering, sorting, and
+        // deduplication outside the cache lock so Rayon workers never serialize
+        // on candidate construction.
+        let candidate_deps = deps::DepRecordGuard::push();
+        let (candidates, declarations, retained) =
+            self.compute_global_candidates_inner(hits, file, family, name, caller_in_type);
+        let evidence = if declarations > 1 {
+            evidence_bytes_of(&candidates)
+        } else {
+            0
+        };
+        let deps = candidate_deps.finish_sorted();
+
+        let mut guard = cache
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(known) = cache.sets.get(&key) {
-            deps::record_buckets(&known.deps);
+        if let Some(known) = guard.sets.get(&key_ref as &dyn CandidateKeyLike) {
+            // Another worker inserted this exact key while we computed it.
+            // Do not double-charge budgets; `finish_sorted()` already
+            // propagated the buckets this file's own computation read.
             return Ok(Arc::clone(known));
         }
-        let candidate_deps = deps::DepRecordGuard::push();
-        // A budget that is exceeded either refuses the resolution (the strict
-        // pass) or degrades this one set (the degrade pass, which runs the
-        // files in order so that *which* sets degrade is deterministic).
-        let skipped = |cache: &mut GlobalCandidateCache,
-                       key: CandidateKey,
-                       error: ResolutionLimitError,
-                       deps: Vec<u64>|
-         -> Result<Arc<GlobalCandidates>, ResolutionLimitError> {
-            if !cache.degrade {
-                return Err(error);
-            }
-            let set = Arc::new(GlobalCandidates {
-                rows: CandidateSet::from(Vec::new()),
-                declarations: 0,
-                cap: Some(CandidateCap {
-                    limit: Arc::from(error.resource),
-                    looked_up: false,
-                    distinct_total: 0,
-                }),
-                deps,
-            });
-            cache.sets.insert(key, Arc::clone(&set));
-            Ok(set)
-        };
-        if let Err(error) = charge(
-            &mut cache.visits,
+        charge(
+            &mut guard.visits,
             hits.len() as u64,
             limits.candidate_visits,
             "candidate visits",
-        ) {
-            let deps = candidate_deps.finish_sorted();
-            return skipped(&mut cache, key, error, deps);
+        )?;
+        charge(
+            &mut guard.retained_bytes,
+            retained,
+            limits.retained_candidate_bytes,
+            "retained candidate bytes",
+        )?;
+        if declarations > 1 {
+            charge(
+                &mut guard.evidence_bytes,
+                evidence,
+                limits.ambiguity_evidence_bytes,
+                "ambiguity evidence bytes",
+            )?;
         }
+        let candidates = Arc::new(GlobalCandidates {
+            rows: candidates.into(),
+            declarations,
+            cap: None,
+            deps,
+        });
+        guard
+            .sets
+            .insert(key_ref.to_owned(), Arc::clone(&candidates));
+        Ok(candidates)
+    }
+
+    fn compute_global_candidates_inner(
+        &self,
+        hits: &[IndexedSymbol],
+        file: &str,
+        family: LangFamily,
+        name: &str,
+        caller_in_type: bool,
+    ) -> (Vec<(String, String)>, usize, u64) {
         let mut raw_candidates = Vec::new();
         let mut retained = 0u64;
-        for (path, kind, candidate_family, identity) in hits {
-            if family.admits(*candidate_family)
-                && !Self::never_a_call_target(family, *kind)
-                && (*candidate_family != LangFamily::Go
+        for &(pid, kind, candidate_family, sym_id) in hits {
+            let path = self.resolve_path(pid);
+            let identity = self.resolve_str(sym_id);
+            if family.admits(candidate_family)
+                && !Self::never_a_call_target(family, kind)
+                && (candidate_family != LangFamily::Go
                     || Self::go_symbol_visible_from(file, path, name))
                 && (!Self::family_needs_explicit_receiver(family)
                     || self.declared_at_file_level(path, identity))
                 && self.candidate_is_visible_from(family, file, path, identity)
                 && (caller_in_type
-                    || *kind != SymbolKind::Method
+                    || kind != SymbolKind::Method
                     || !Self::method_needs_a_type_scope(family))
             {
                 retained = retained.saturating_add(
                     (std::mem::size_of::<(String, String)>() + path.len() + identity.len()) as u64,
                 );
-                raw_candidates.push((path.clone(), *kind, identity.to_string()));
+                raw_candidates.push((path.to_string(), kind, identity.to_string()));
             }
-        }
-        if let Err(error) = charge(
-            &mut cache.retained_bytes,
-            retained,
-            limits.retained_candidate_bytes,
-            "retained candidate bytes",
-        ) {
-            let deps = candidate_deps.finish_sorted();
-            return skipped(&mut cache, key, error, deps);
         }
         if family == LangFamily::CStyle && raw_candidates.len() > 1 {
             if let Some(unique_impl) = Self::collapse_cstyle_header_and_unique_impl(&raw_candidates)
@@ -121,52 +269,7 @@ impl Resolver {
         let declarations = candidates.len();
         candidates.sort();
         candidates.dedup();
-        let mut cap = None;
-        if declarations > 1 {
-            // Charged once per distinct list — the unit the memory (one shared
-            // `Arc`) and the store (one interned text) actually hold — and not
-            // once per site that names it.
-            let evidence = evidence_bytes_of(&candidates);
-            if let Err(error) = charge(
-                &mut cache.evidence_bytes,
-                evidence,
-                limits.ambiguity_evidence_bytes,
-                "ambiguity evidence bytes",
-            ) {
-                if !cache.degrade {
-                    return Err(error);
-                }
-                // Keep the sorted prefix, and charge what is kept so the
-                // degraded lists still add up; a list this short never
-                // refuses.
-                //
-                // `CappedGlobal` means candidates were dropped. A list already
-                // within the prefix loses nothing, so it stays the complete
-                // `AmbiguousGlobal` it was: tagging it capped would mark the
-                // graph degraded for a loss that did not happen.
-                let keep = limits.degraded_candidates.max(1);
-                if candidates.len() > keep {
-                    let distinct_total = candidates.len();
-                    candidates.truncate(keep);
-                    cap = Some(CandidateCap {
-                        limit: Arc::from(error.resource),
-                        looked_up: true,
-                        distinct_total,
-                    });
-                }
-                cache.evidence_bytes = cache
-                    .evidence_bytes
-                    .saturating_add(evidence_bytes_of(&candidates));
-            }
-        }
-        let candidates = Arc::new(GlobalCandidates {
-            rows: candidates.into(),
-            declarations,
-            cap,
-            deps: candidate_deps.finish_sorted(),
-        });
-        cache.sets.insert(key, Arc::clone(&candidates));
-        Ok(candidates)
+        (candidates, declarations, retained)
     }
 
     /// Within `global_candidates` for `LangFamily::CStyle`, when surviving
@@ -295,10 +398,7 @@ impl Resolver {
                 return false;
             }
         }
-        if !self
-            .unexported_symbols
-            .contains(&(path.to_string(), identity.to_string()))
-        {
+        if !self.unexported_symbols_contains(path, identity) {
             return true;
         }
         family == LangFamily::Rust && self.rust_module_graph.shares_crate_or_unowned(file, path)
@@ -318,20 +418,19 @@ impl Resolver {
     pub(super) fn swift_member_hit_is_visible_from(
         &self,
         file: &str,
-        hit: &(String, String),
+        hit: (&str, &str),
         type_name: &str,
     ) -> bool {
-        if !self.candidate_is_visible_from(LangFamily::Swift, file, &hit.0, &hit.1) {
+        if !self.candidate_is_visible_from(LangFamily::Swift, file, hit.0, hit.1) {
             return false;
         }
         let mut declared = self
-            .symbol_index
-            .get(type_name)
+            .symbol_index_get(type_name)
             .into_iter()
             .flatten()
-            .filter(|(path, kind, family, _)| {
-                *path == hit.0
-                    && *family == LangFamily::Swift
+            .filter(|&&(pid, kind, family, _)| {
+                self.resolve_path(pid) == hit.0
+                    && family == LangFamily::Swift
                     && matches!(
                         kind,
                         SymbolKind::Class
@@ -342,8 +441,13 @@ impl Resolver {
             })
             .peekable();
         declared.peek().is_none()
-            || declared.any(|(path, _, _, identity)| {
-                self.candidate_is_visible_from(LangFamily::Swift, file, path, identity)
+            || declared.any(|&(pid, _, _, sym_id)| {
+                self.candidate_is_visible_from(
+                    LangFamily::Swift,
+                    file,
+                    self.resolve_path(pid),
+                    self.resolve_str(sym_id),
+                )
             })
     }
 
@@ -361,22 +465,21 @@ impl Resolver {
     pub(super) fn rust_member_hit_is_visible_from(
         &self,
         file: &str,
-        hit: &(String, String),
+        hit: (&str, &str),
         type_name: &str,
     ) -> bool {
-        if !self.candidate_is_visible_from(LangFamily::Rust, file, &hit.0, &hit.1)
+        if !self.candidate_is_visible_from(LangFamily::Rust, file, hit.0, hit.1)
             && !self.rust_trait_member_is_visible_from(file, hit)
         {
             return false;
         }
         let mut declared = self
-            .symbol_index
-            .get(type_name)
+            .symbol_index_get(type_name)
             .into_iter()
             .flatten()
-            .filter(|(path, kind, family, _)| {
-                *path == hit.0
-                    && *family == LangFamily::Rust
+            .filter(|&&(pid, kind, family, _)| {
+                self.resolve_path(pid) == hit.0
+                    && family == LangFamily::Rust
                     && matches!(
                         kind,
                         SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Trait
@@ -384,8 +487,13 @@ impl Resolver {
             })
             .peekable();
         declared.peek().is_none()
-            || declared.any(|(path, _, _, identity)| {
-                self.candidate_is_visible_from(LangFamily::Rust, file, path, identity)
+            || declared.any(|&(pid, _, _, sym_id)| {
+                self.candidate_is_visible_from(
+                    LangFamily::Rust,
+                    file,
+                    self.resolve_path(pid),
+                    self.resolve_str(sym_id),
+                )
             })
     }
 
@@ -400,7 +508,7 @@ impl Resolver {
     /// for an impl item (an external trait the corpus does not index, such as
     /// `Display`, is public by construction). Whether the trait is in scope at
     /// the call site is decided separately by the method pick.
-    fn rust_trait_member_is_visible_from(&self, file: &str, hit: &(String, String)) -> bool {
+    fn rust_trait_member_is_visible_from(&self, file: &str, hit: (&str, &str)) -> bool {
         let Some(local) = hit.1.strip_prefix(&format!("{}::", hit.0)) else {
             return false;
         };
@@ -416,21 +524,23 @@ impl Resolver {
             .collect::<BTreeSet<&str>>()
             .into_iter()
             .filter_map(|key| {
-                self.rust_method_impls
-                    .get(&(hit.0.clone(), key.to_string(), method.to_string()))
+                self.rust_method_impls.get(&(
+                    hit.0.to_string(),
+                    key.to_string(),
+                    method.to_string(),
+                ))
             })
             .flatten()
             .collect();
         let trait_is_visible = |trait_name: &str, in_file: Option<&str>| {
             let mut traits = self
-                .symbol_index
-                .get(trait_name)
+                .symbol_index_get(trait_name)
                 .into_iter()
                 .flatten()
-                .filter(|(path, kind, family, _)| {
-                    *family == LangFamily::Rust
-                        && *kind == SymbolKind::Trait
-                        && in_file.is_none_or(|in_file| path == in_file)
+                .filter(|&&(pid, kind, family, _)| {
+                    family == LangFamily::Rust
+                        && kind == SymbolKind::Trait
+                        && in_file.is_none_or(|in_file| self.resolve_path(pid) == in_file)
                 })
                 .peekable();
             if traits.peek().is_none() {
@@ -438,8 +548,13 @@ impl Resolver {
                 // external trait's items are public.
                 return in_file.is_none();
             }
-            traits.any(|(path, _, _, identity)| {
-                self.candidate_is_visible_from(LangFamily::Rust, file, path, identity)
+            traits.any(|&(pid, _, _, sym_id)| {
+                self.candidate_is_visible_from(
+                    LangFamily::Rust,
+                    file,
+                    self.resolve_path(pid),
+                    self.resolve_str(sym_id),
+                )
             })
         };
         records
@@ -448,7 +563,7 @@ impl Resolver {
             .any(|record| match &record.kind {
                 devmap_extract::model::RustImplKind::Inherent => false,
                 devmap_extract::model::RustImplKind::TraitDecl => {
-                    trait_is_visible(owner_last, Some(hit.0.as_str()))
+                    trait_is_visible(owner_last, Some(hit.0))
                 }
                 devmap_extract::model::RustImplKind::TraitImpl { trait_path } => {
                     let name = trait_path.rsplit("::").next().unwrap_or(trait_path);
@@ -480,10 +595,10 @@ impl Resolver {
             if scope == file {
                 return false;
             }
-            let is_type = self.symbol_index.get(&scope).is_some_and(|hits| {
-                hits.iter().any(|(path, kind, _, identity)| {
-                    path == file
-                        && identity.as_ref() == scope
+            let is_type = self.symbol_index_get(&scope).is_some_and(|hits| {
+                hits.iter().any(|&(pid, kind, _, sym_id)| {
+                    self.resolve_path(pid) == file
+                        && self.resolve_str(sym_id) == scope
                         && matches!(
                             kind,
                             SymbolKind::Class
@@ -498,8 +613,8 @@ impl Resolver {
             if is_type {
                 return true;
             }
-            match self.symbol_parents.get(&(file.to_string(), scope.clone())) {
-                Some(parent) => scope = parent.clone(),
+            match self.symbol_parents_get(file, &scope) {
+                Some(parent) => scope = parent.to_string(),
                 None => return false,
             }
         }
@@ -551,12 +666,13 @@ impl Resolver {
             return false;
         }
         let mut kinds = self
-            .symbol_index
-            .get(name)
+            .symbol_index_get(name)
             .into_iter()
             .flatten()
-            .filter(|(path, _, _, identity)| path == target_file && &**identity == target_identity)
-            .map(|(_, kind, _, _)| *kind);
+            .filter(|&&(pid, _, _, sym_id)| {
+                self.resolve_path(pid) == target_file && self.resolve_str(sym_id) == target_identity
+            })
+            .map(|&(_, kind, _, _)| kind);
         kinds.next().is_some_and(|first| {
             first == SymbolKind::Method && kinds.all(|kind| kind == SymbolKind::Method)
         })
@@ -631,11 +747,149 @@ impl Resolver {
         self.file_scope_declares(file, name)
             || caller_symbol.is_some_and(|scope| self.scope_declares_local(file, scope, name))
             || self.names_a_non_local_import(file, name)
-            || crate::builtins::is_builtin(family, name)
+            || self.names_a_builtin(family, name)
             || crate::builtins::host_global_environment(family, name).is_some()
             || (Self::family_has_implicit_this(family)
                 && self.has_external_supertype(file, family, caller_symbol)
                 && !self.package_scope_declares(file, name))
+    }
+
+    /// Whether `name` is a builtin of the language that this repository does not
+    /// declare itself.
+    ///
+    /// The veto is for C and PowerShell. A C function reached through
+    /// `#include` and a PowerShell one loaded with `Import-Module` leave no
+    /// import that binds the name, so the only rung that finds a repository's
+    /// own `log`, `poll` or `Get-Service` is the global one, and a table hit
+    /// would close it. A repository that declares the name is the authority on
+    /// it: C links to its own definition, and a PowerShell function takes
+    /// precedence over a cmdlet of the same name. The other families' tables
+    /// hold names an import or the scope walk finds first.
+    pub(super) fn names_a_builtin(&self, family: LangFamily, name: &str) -> bool {
+        crate::builtins::is_builtin(family, name)
+            && !match family {
+                LangFamily::CStyle => self.family_declares(family, name),
+                // Asked the way the table is: a command name has no letter case.
+                LangFamily::Powershell => {
+                    self.symbol_index_contains(&Self::powershell_function_key(name))
+                }
+                _ => false,
+            }
+    }
+
+    /// The key a PowerShell function is indexed under besides its written name,
+    /// for the reason [`Self::sql_routine_key`] has one.
+    fn powershell_function_key(name: &str) -> String {
+        format!("\0powershell\0{}", name.to_ascii_lowercase())
+    }
+
+    /// The key a SQL routine is indexed under besides its written name. SQL
+    /// folds the case of a name, and a call may write its schema, so the folded
+    /// spellings have keys of their own: a NUL marks them, so no name in any
+    /// language is one.
+    ///
+    /// `None` is the name whatever its schema, `Some("")` a routine declared
+    /// without a schema.
+    fn sql_routine_key(schema: Option<&str>, name: &str) -> String {
+        let name = name.to_ascii_lowercase();
+        match schema {
+            None => format!("\0sql\0{name}"),
+            Some(schema) => format!("\0sql\0{}\0{name}", schema.to_ascii_lowercase()),
+        }
+    }
+
+    /// Every extra index key of `sym`: none unless it is a PowerShell function or
+    /// a SQL routine, whose names have no letter case, and none for a SQL
+    /// trigger, which a call therefore never reaches. The one statement
+    /// of them, read by the full index and by the delta updater, so the two cannot
+    /// come to disagree about what a routine is filed under.
+    pub(super) fn folded_routine_keys(ext: &Extraction, sym: &ExtractedSymbol) -> Vec<String> {
+        if sym.kind != SymbolKind::Function {
+            return Vec::new();
+        }
+        match LangFamily::from_lang(&ext.language) {
+            LangFamily::Sql => {}
+            LangFamily::Powershell => return vec![Self::powershell_function_key(&sym.name)],
+            _ => return Vec::new(),
+        }
+        let written = ext
+            .sql_routine_schemas
+            .binary_search_by_key(&sym.span.start_byte, |entry| entry.start_byte)
+            .ok()
+            .map(|at| &ext.sql_routine_schemas[at]);
+        if written.is_some_and(|entry| entry.is_trigger) {
+            return Vec::new();
+        }
+        let schema = written.map_or("", |entry| entry.schema.as_str());
+        vec![
+            Self::sql_routine_key(None, Self::sql_unquoted(&sym.name)),
+            Self::sql_routine_key(Some(schema), Self::sql_unquoted(&sym.name)),
+        ]
+    }
+
+    /// The index key a call binds through in a family whose routine names have no
+    /// letter case, SQL and PowerShell; `None` in any other.
+    pub(super) fn folded_call_key(
+        &self,
+        family: LangFamily,
+        callee: &str,
+        receiver: Option<&str>,
+    ) -> Option<String> {
+        match family {
+            LangFamily::Sql => self.sql_call_key(callee, receiver),
+            LangFamily::Powershell if receiver.is_none() => {
+                Some(Self::powershell_function_key(callee))
+            }
+            _ => None,
+        }
+    }
+
+    /// The index key a SQL call binds through: always a folded one, because a
+    /// routine found by its exact spelling would hide a namesake that differs
+    /// from it only in letter case. `None` is a call no repository routine can
+    /// answer.
+    ///
+    /// A bare call names a routine in any schema: the search path is not in the
+    /// source. A call that writes a schema names the routine declared in that
+    /// one; only when no declaration states that schema may it be one declared
+    /// without any, and never for a schema the database owns
+    /// (`pg_catalog.lower`). A routine declared in another schema is not
+    /// offered at all.
+    fn sql_call_key(&self, callee: &str, receiver: Option<&str>) -> Option<String> {
+        let bare = Self::sql_unquoted(callee);
+        let Some(receiver) = receiver else {
+            return Some(Self::sql_routine_key(None, bare));
+        };
+        let schema = Self::sql_unquoted(receiver.rsplit('.').next().unwrap_or(receiver));
+        let stated = Self::sql_routine_key(Some(schema), bare);
+        if self.symbol_index_contains(&stated) {
+            Some(stated)
+        } else if schema.is_empty() || Self::is_sql_system_schema(schema) {
+            None
+        } else {
+            Some(Self::sql_routine_key(Some(""), bare))
+        }
+    }
+
+    fn sql_unquoted(name: &str) -> &str {
+        let name = name.trim();
+        [('"', '"'), ('`', '`'), ('[', ']')]
+            .iter()
+            .find_map(|&(open, close)| name.strip_prefix(open)?.strip_suffix(close))
+            .unwrap_or(name)
+    }
+
+    /// Schemas and packages a database ships, where a user's routine is not:
+    /// PostgreSQL reserves `pg_` (its `pg_temp` holds the session's own), and
+    /// Oracle's packages are `DBMS_` and `UTL_`.
+    fn is_sql_system_schema(schema: &str) -> bool {
+        let schema = schema.to_ascii_lowercase();
+        matches!(
+            schema.as_str(),
+            "information_schema" | "sys" | "mysql" | "performance_schema"
+        ) || schema.starts_with("dbms_")
+            || schema.starts_with("utl_")
+            || (schema.starts_with("pg_") && !schema.starts_with("pg_temp"))
     }
 
     /// Whether a declaration of `kind` can never be what a bare call in
@@ -679,6 +933,10 @@ impl Resolver {
                     family,
                     LangFamily::Rust | LangFamily::Python | LangFamily::JsTs
                 ))
+            // SQL tables, views, types (`Struct`) and schemas (`Module`) are
+            // never invoked as routines; only `Function` (functions and
+            // procedures; a trigger has no key a call looks up) can be called.
+            || (family == LangFamily::Sql && kind != SymbolKind::Function)
     }
 
     /// Whether a symbol of `kind` in `family` is a member the language reaches
@@ -718,11 +976,11 @@ impl Resolver {
             })
             .filter(|edge| {
                 !self
-                    .symbol_index
-                    .get(&edge.target_symbol)
+                    .symbol_index_get(&edge.target_symbol)
                     .is_some_and(|hits| {
-                        hits.iter().any(|(path, _, _, identity)| {
-                            *path == edge.target_file && **identity == *edge.target_symbol
+                        hits.iter().any(|&(pid, _, _, sym_id)| {
+                            self.resolve_path(pid) == edge.target_file
+                                && self.resolve_str(sym_id) == edge.target_symbol
                         })
                     })
             })
@@ -736,40 +994,20 @@ impl Resolver {
         self.dangling_swift_targets(&result.edges)
     }
 
-    /// `Contains` edges whose `source_symbol` is neither `source_file` nor an
-    /// indexed symbol declared in `source_file`.
-    ///
-    /// Checked in debug builds by resolution passes and by tests through
-    /// [`Self::dangling_contains_sources`].
-    pub(super) fn dangling_contains_sources_in_edges(&self, edges: &[ResolvedEdge]) -> Vec<String> {
-        edges
-            .iter()
-            .filter(|edge| {
-                edge.edge_kind == EdgeKind::Contains && edge.source_symbol != edge.source_file
-            })
-            .filter(|edge| {
-                !self
-                    .symbol_index
-                    .get(&edge.source_symbol)
-                    .is_some_and(|hits| {
-                        hits.iter().any(|(path, _, _, identity)| {
-                            *path == edge.source_file
-                                && (**identity == *edge.source_symbol
-                                    || edge
-                                        .source_symbol
-                                        .strip_prefix(identity.as_ref())
-                                        .is_some_and(|suffix| suffix.starts_with('@')))
-                        })
-                    })
-            })
-            .map(|edge| format!("{} -> {}", edge.source_symbol, edge.target_symbol))
-            .collect()
-    }
-
-    /// The `Contains` edges of `result` that [`Self::dangling_contains_sources_in_edges`]
-    /// rejects, for tests that assert the invariant on a resolution's output.
-    pub fn dangling_contains_sources(&self, result: &ResolutionResult) -> Vec<String> {
-        self.dangling_contains_sources_in_edges(&result.edges)
+    pub(super) fn parent_dir_cow(current_file: &str) -> Cow<'_, str> {
+        if !current_file.contains('\\')
+            && !current_file.starts_with('/')
+            && !current_file.ends_with('/')
+            && !current_file.contains("//")
+        {
+            let dir = current_file
+                .rsplit_once('/')
+                .map(|(parent, _)| parent)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".");
+            return Cow::Borrowed(dir);
+        }
+        Cow::Owned(Self::parent_dir(current_file))
     }
 
     pub(super) fn parent_dir(current_file: &str) -> String {
@@ -863,13 +1101,9 @@ impl Resolver {
         name: &str,
         qualifier: Option<&str>,
     ) -> Result<(String, Resolution), usize> {
-        let hits = self.symbol_index.get(name).map(Vec::as_slice);
+        let hits = self.symbol_index_get(name);
         if let Some(q) = qualifier {
-            if let Some((target_f, _)) = self
-                .import_bindings
-                .get(&ext.file_path)
-                .and_then(|bindings| bindings.get(q))
-            {
+            if let Some((target_f, _)) = self.import_bindings_get(&ext.file_path, q) {
                 if let Some((resolved_file, resolved_sym)) = self.lookup_module_member_from(
                     family,
                     &ext.file_path,
@@ -912,21 +1146,21 @@ impl Resolver {
             }
         } else {
             if let Some(hits) = hits {
-                let mut same_file = hits.iter().filter(|(path, ..)| path == &ext.file_path);
-                if let (Some((target_f, ..)), None) = (same_file.next(), same_file.next()) {
+                let mut same_file = hits
+                    .iter()
+                    .filter(|&&(pid, ..)| self.resolve_path(pid) == ext.file_path);
+                if let (Some(&(target_pid, ..)), None) = (same_file.next(), same_file.next()) {
+                    let target_f = self.resolve_path(target_pid);
                     return Ok((
-                        target_f.clone(),
+                        target_f.to_string(),
                         Resolution::SameFile {
                             target_symbol: name.to_string(),
-                            target_file: target_f.clone(),
+                            target_file: target_f.to_string(),
                         },
                     ));
                 }
             }
-            if let Some((target_f, target_symbol)) = self
-                .import_bindings
-                .get(&ext.file_path)
-                .and_then(|bindings| bindings.get(name))
+            if let Some((target_f, target_symbol)) = self.import_bindings_get(&ext.file_path, name)
             {
                 let target_identity = self.qualified_for(target_f, target_symbol);
                 if family != LangFamily::CStyle
@@ -938,10 +1172,10 @@ impl Resolver {
                     )
                 {
                     return Ok((
-                        target_f.clone(),
+                        target_f.to_string(),
                         Resolution::ImportScoped {
-                            target_symbol: target_symbol.clone(),
-                            target_file: target_f.clone(),
+                            target_symbol: target_symbol.to_string(),
+                            target_file: target_f.to_string(),
                             imported_from: name.to_string(),
                         },
                     ));
@@ -954,13 +1188,15 @@ impl Resolver {
             // members of modules imported by this file before falling through
             // to the global rung (which abstains cross-file for Python).
             if family == LangFamily::Python {
-                if let Some(bindings) = self.import_bindings.get(&ext.file_path) {
+                if let Some(bindings) = self.import_bindings_file(&ext.file_path) {
                     let mut found: Option<(String, String, String)> = None;
                     let mut ambiguous = false;
-                    for (local, (target_f, _)) in bindings {
-                        if target_f == &ext.file_path {
+                    for (&local_id, &(target_pid, _)) in bindings {
+                        let target_f = self.resolve_path(target_pid);
+                        if target_f == ext.file_path {
                             continue;
                         }
+                        let local = self.resolve_str(local_id);
                         if let Some((resolved_file, resolved_sym)) = self.lookup_module_member_from(
                             family,
                             &ext.file_path,
@@ -968,12 +1204,16 @@ impl Resolver {
                             target_f,
                             name,
                         ) {
-                            match &found {
+                            match &mut found {
                                 None => {
-                                    found = Some((resolved_file, resolved_sym, local.clone()));
+                                    found = Some((resolved_file, resolved_sym, local.to_string()));
                                 }
-                                Some((prev_file, prev_sym, _))
-                                    if prev_file == &resolved_file && prev_sym == &resolved_sym => {
+                                Some((prev_file, prev_sym, prev_local))
+                                    if *prev_file == resolved_file && *prev_sym == resolved_sym =>
+                                {
+                                    if local < prev_local.as_str() {
+                                        *prev_local = local.to_string();
+                                    }
                                 }
                                 Some(_) => {
                                     ambiguous = true;
@@ -1000,13 +1240,15 @@ impl Resolver {
         let Some(hits) = hits else {
             return Err(0);
         };
-        let family_hits: Vec<_> = hits
+        let family_hits: Vec<&str> = hits
             .iter()
-            .filter(|(path, _, candidate_family, identity)| {
-                family.admits(*candidate_family)
-                    && (*candidate_family != LangFamily::Go
+            .filter_map(|&(pid, _, candidate_family, sym_id)| {
+                let path = self.resolve_path(pid);
+                let identity = self.resolve_str(sym_id);
+                (family.admits(candidate_family)
+                    && (candidate_family != LangFamily::Go
                         || Self::go_symbol_visible_from(&ext.file_path, path, name))
-                    && (*candidate_family != LangFamily::CStyle
+                    && (candidate_family != LangFamily::CStyle
                         || self.candidate_is_visible_from(family, &ext.file_path, path, identity))
                     && !self.unique_global_is_out_of_scope(
                         ext,
@@ -1024,15 +1266,16 @@ impl Resolver {
                             .and_then(|file| file.split('.').next())
                             .unwrap_or_default();
                         dir.rsplit('/').next() == Some(qualifier) || stem == qualifier
-                    })
+                    }))
+                .then_some(path)
             })
             .collect();
         match family_hits.as_slice() {
-            [(target_f, ..)] => Ok((
-                target_f.clone(),
+            [target_f] => Ok((
+                (*target_f).to_string(),
                 Resolution::UniqueGlobal {
                     target_symbol: name.to_string(),
-                    target_file: target_f.clone(),
+                    target_file: (*target_f).to_string(),
                     family,
                 },
             )),
@@ -1066,13 +1309,12 @@ mod tests {
     #[test]
     fn has_external_supertype_detects_unindexed_base() {
         let mut resolver = Resolver::new();
-        resolver.symbol_parents.insert(
-            (
-                "src/Service.kt".to_string(),
-                "src/Service.kt::PollService.label".to_string(),
-            ),
-            "src/Service.kt::PollService".to_string(),
-        );
+        let pid = resolver.interner.intern_path("src/Service.kt");
+        let child = resolver
+            .interner
+            .intern_str("src/Service.kt::PollService.label");
+        let parent = resolver.interner.intern_str("src/Service.kt::PollService");
+        resolver.symbol_parents.insert((pid, child), parent);
         resolver.supertypes.insert(
             (LangFamily::Kotlin, "PollService".to_string()),
             BTreeSet::from(["Service".to_string()]),
@@ -1087,25 +1329,22 @@ mod tests {
     #[test]
     fn has_external_supertype_returns_false_for_indexed_base() {
         let mut resolver = Resolver::new();
-        resolver.symbol_parents.insert(
-            (
-                "src/Service.kt".to_string(),
-                "src/Service.kt::PollService.label".to_string(),
-            ),
-            "src/Service.kt::PollService".to_string(),
-        );
+        let pid = resolver.interner.intern_path("src/Service.kt");
+        let child = resolver
+            .interner
+            .intern_str("src/Service.kt::PollService.label");
+        let parent = resolver.interner.intern_str("src/Service.kt::PollService");
+        resolver.symbol_parents.insert((pid, child), parent);
         resolver.supertypes.insert(
             (LangFamily::Kotlin, "PollService".to_string()),
             BTreeSet::from(["BaseService".to_string()]),
         );
+        let base_name = resolver.interner.intern_str("BaseService");
+        let base_pid = resolver.interner.intern_path("src/Base.kt");
+        let base_qname = resolver.interner.intern_str("src/Base.kt::BaseService");
         resolver.symbol_index.insert(
-            "BaseService".to_string(),
-            vec![(
-                "src/Base.kt".to_string(),
-                SymbolKind::Class,
-                LangFamily::Kotlin,
-                Arc::from("src/Base.kt::BaseService"),
-            )],
+            base_name,
+            vec![(base_pid, SymbolKind::Class, LangFamily::Kotlin, base_qname)],
         );
         assert!(!resolver.has_external_supertype(
             "src/Service.kt",
@@ -1117,10 +1356,10 @@ mod tests {
     #[test]
     fn has_external_supertype_walks_deep_hierarchy() {
         let mut resolver = Resolver::new();
-        resolver.symbol_parents.insert(
-            ("src/A.kt".to_string(), "src/A.kt::ClassA.m".to_string()),
-            "src/A.kt::ClassA".to_string(),
-        );
+        let pid = resolver.interner.intern_path("src/A.kt");
+        let child = resolver.interner.intern_str("src/A.kt::ClassA.m");
+        let parent = resolver.interner.intern_str("src/A.kt::ClassA");
+        resolver.symbol_parents.insert((pid, child), parent);
         // A -> B -> C -> D -> ExternalBase
         resolver.supertypes.insert(
             (LangFamily::Kotlin, "ClassA".to_string()),
@@ -1139,15 +1378,13 @@ mod tests {
             BTreeSet::from(["ExternalBase".to_string()]),
         );
 
+        let lib_pid = resolver.interner.intern_path("src/Lib.kt");
         for name in ["ClassB", "ClassC", "ClassD"] {
+            let nid = resolver.interner.intern_str(name);
+            let qid = resolver.interner.intern_str(&format!("src/Lib.kt::{name}"));
             resolver.symbol_index.insert(
-                name.to_string(),
-                vec![(
-                    "src/Lib.kt".to_string(),
-                    SymbolKind::Class,
-                    LangFamily::Kotlin,
-                    Arc::from(format!("src/Lib.kt::{name}")),
-                )],
+                nid,
+                vec![(lib_pid, SymbolKind::Class, LangFamily::Kotlin, qid)],
             );
         }
 
@@ -1161,10 +1398,10 @@ mod tests {
     #[test]
     fn has_external_supertype_handles_cycles_without_overflow() {
         let mut resolver = Resolver::new();
-        resolver.symbol_parents.insert(
-            ("src/A.kt".to_string(), "src/A.kt::ClassA.m".to_string()),
-            "src/A.kt::ClassA".to_string(),
-        );
+        let pid = resolver.interner.intern_path("src/A.kt");
+        let child = resolver.interner.intern_str("src/A.kt::ClassA.m");
+        let parent = resolver.interner.intern_str("src/A.kt::ClassA");
+        resolver.symbol_parents.insert((pid, child), parent);
         // Circular: A -> B -> C -> A
         resolver.supertypes.insert(
             (LangFamily::Kotlin, "ClassA".to_string()),
@@ -1179,15 +1416,13 @@ mod tests {
             BTreeSet::from(["ClassA".to_string()]),
         );
 
+        let lib_pid = resolver.interner.intern_path("src/Lib.kt");
         for name in ["ClassA", "ClassB", "ClassC"] {
+            let nid = resolver.interner.intern_str(name);
+            let qid = resolver.interner.intern_str(&format!("src/Lib.kt::{name}"));
             resolver.symbol_index.insert(
-                name.to_string(),
-                vec![(
-                    "src/Lib.kt".to_string(),
-                    SymbolKind::Class,
-                    LangFamily::Kotlin,
-                    Arc::from(format!("src/Lib.kt::{name}")),
-                )],
+                nid,
+                vec![(lib_pid, SymbolKind::Class, LangFamily::Kotlin, qid)],
             );
         }
 
@@ -1196,5 +1431,415 @@ mod tests {
             LangFamily::Kotlin,
             Some("src/A.kt::ClassA.m"),
         ));
+    }
+}
+
+#[cfg(all(test, feature = "parse"))]
+mod unexported_and_candidate_cache_tests {
+    use super::*;
+    use crate::resolver::{ChunkFileOutput, ResolutionChunkSink, SeamIndexState};
+    use crate::{LimitPolicy, ResolutionLimits};
+    use devmap_extract::extract_file;
+
+    fn expected_names_with_unexported(resolver: &Resolver) -> BTreeSet<String> {
+        let unexported = resolver.unexported_symbols.as_untracked();
+        resolver
+            .symbol_index
+            .as_untracked()
+            .iter()
+            .filter_map(|(name, hits)| {
+                let any_hidden = hits
+                    .iter()
+                    .any(|(path, _, _, identity)| unexported.contains(&(*path, *identity)));
+                any_hidden.then(|| resolver.resolve_str(*name).to_string())
+            })
+            .collect()
+    }
+
+    fn actual_names_with_unexported(resolver: &Resolver) -> BTreeSet<String> {
+        resolver
+            .names_with_unexported
+            .iter()
+            .map(|name| resolver.resolve_str(*name).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn names_with_unexported_matches_full_delta_and_snapshot() {
+        let manifests = devmap_extract::ProjectManifests::default();
+        let initial_a = extract_file(
+            "src/a.ts",
+            "export function flipToPriv() { return 1; }\n\
+             function flipToPub() { return 2; }\n\
+             function sharedName() { return 3; }\n\
+             export function alwaysPub() { return flipToPub() + sharedName(); }\n",
+        );
+        let initial_b = extract_file(
+            "src/b.ts",
+            "function sharedName() { return 4; }\n\
+             export function callerB() { return flipToPriv() + alwaysPub() + sharedName(); }\n",
+        );
+        let initial_rs = extract_file(
+            "src/lib.rs",
+            "fn rust_priv() -> i32 { 1 }\n\
+             pub fn rust_pub() -> i32 { rust_priv() }\n",
+        );
+        let initial = vec![initial_a.clone(), initial_b.clone(), initial_rs.clone()];
+
+        let mut resolver = Resolver::new();
+        resolver.index_project_manifests(&manifests);
+        resolver.index_extractions(&initial);
+
+        assert_eq!(
+            actual_names_with_unexported(&resolver),
+            expected_names_with_unexported(&resolver),
+            "full index names_with_unexported must match exact symbol_index/unexported_symbols scan"
+        );
+        assert!(actual_names_with_unexported(&resolver).contains("flipToPub"));
+        assert!(actual_names_with_unexported(&resolver).contains("sharedName"));
+        assert!(actual_names_with_unexported(&resolver).contains("rust_priv"));
+        assert!(!actual_names_with_unexported(&resolver).contains("flipToPriv"));
+        assert!(!actual_names_with_unexported(&resolver).contains("alwaysPub"));
+        assert!(!actual_names_with_unexported(&resolver).contains("rust_pub"));
+
+        // Snapshot round-trip rehydrates `names_with_unexported`.
+        let snap = resolver.to_snapshot_bytes().expect("snapshot");
+        let mut reloaded =
+            Resolver::from_snapshot_bytes(&snap, &manifests).expect("reload snapshot");
+        assert_eq!(
+            actual_names_with_unexported(&reloaded),
+            expected_names_with_unexported(&reloaded),
+            "rehydrated snapshot names_with_unexported must match full index"
+        );
+
+        // Delta edit: flip `flipToPriv` -> unexported, `flipToPub` -> exported,
+        // and `sharedName` in `a.ts` -> exported (while `b.ts` keeps it unexported).
+        let updated_a = extract_file(
+            "src/a.ts",
+            "function flipToPriv() { return 1; }\n\
+             export function flipToPub() { return 2; }\n\
+             export function sharedName() { return 3; }\n\
+             export function alwaysPub() { return flipToPub() + sharedName(); }\n",
+        );
+        let outcome = reloaded.update_extractions_delta(
+            std::slice::from_ref(&updated_a),
+            std::slice::from_ref(&initial_a),
+            &[],
+        );
+        assert!(
+            matches!(outcome, DeltaIndexOutcome::Applied { .. }),
+            "expected delta apply, got {outcome:?}"
+        );
+
+        let mut cold = Resolver::new();
+        cold.index_project_manifests(&manifests);
+        cold.index_extractions(&[updated_a, initial_b, initial_rs]);
+
+        assert_eq!(
+            actual_names_with_unexported(&reloaded),
+            actual_names_with_unexported(&cold),
+            "delta names_with_unexported must match cold full index"
+        );
+        assert!(actual_names_with_unexported(&reloaded).contains("flipToPriv"));
+        assert!(!actual_names_with_unexported(&reloaded).contains("flipToPub"));
+        assert!(
+            actual_names_with_unexported(&reloaded).contains("sharedName"),
+            "sharedName remains unexported in src/b.ts"
+        );
+    }
+
+    struct RecordingSink {
+        file_order: Vec<String>,
+        edges: Vec<ResolvedEdge>,
+        unresolved: Vec<UnresolvedReference>,
+        deps: BTreeMap<String, Vec<u64>>,
+    }
+
+    impl RecordingSink {
+        fn new() -> Self {
+            Self {
+                file_order: Vec::new(),
+                edges: Vec::new(),
+                unresolved: Vec::new(),
+                deps: BTreeMap::new(),
+            }
+        }
+    }
+
+    impl ResolutionChunkSink for RecordingSink {
+        fn reset_for_retry(&mut self) -> Result<(), String> {
+            self.file_order.clear();
+            self.edges.clear();
+            self.unresolved.clear();
+            self.deps.clear();
+            Ok(())
+        }
+
+        fn accept_chunk(&mut self, chunk: Vec<ChunkFileOutput<'_>>) -> Result<(), String> {
+            for item in chunk {
+                self.file_order.push(item.file_path.to_string());
+                self.deps.insert(
+                    item.file_path.to_string(),
+                    item.index_deps.iter().map(|(b, _)| *b).collect(),
+                );
+                self.edges.extend(item.edges);
+                self.unresolved.extend(item.unresolved);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn streamed_chunk_resolution_matches_serial_candidates_order_and_budget() {
+        // Build 16 files with heterogeneous sizes (to exercise LPT reordering
+        // within chunks) across 4 chunks of 4 files (to exercise overlapped
+        // next-chunk loading) with shared exported, ambiguous, and unexported
+        // symbols.
+        let mut exts = Vec::new();
+        exts.push(extract_file(
+            "src/defs_a.ts",
+            "export function uniqueHelper() { return 1; }\n\
+             export function ambigHelper() { return 2; }\n\
+             function secretHelper() { return 3; }\n\
+             export function useSecret() { return secretHelper(); }\n",
+        ));
+        exts.push(extract_file(
+            "src/defs_b.ts",
+            "export function ambigHelper() { return 4; }\n\
+             function secretHelper() { return 5; }\n\
+             export function useSecretB() { return secretHelper(); }\n",
+        ));
+        for i in 0..14 {
+            // Alternate tiny and large files so LPT visibly reorders every chunk.
+            let body = if i % 3 == 0 {
+                let mut s = String::new();
+                for j in 0..20 {
+                    s.push_str(&format!(
+                        "export function big_{i}_{j}() {{ return uniqueHelper() + ambigHelper() + secretHelper(); }}\n"
+                    ));
+                }
+                s
+            } else {
+                format!(
+                    "export function small_{i}() {{ return uniqueHelper() + ambigHelper() + secretHelper(); }}\n"
+                )
+            };
+            exts.push(extract_file(&format!("src/caller_{i:02}.ts"), &body));
+        }
+
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&exts);
+        let mut seam_state = SeamIndexState::default();
+        for ext in &exts {
+            seam_state.insert_file(ext);
+        }
+
+        let limits = ResolutionLimits::default();
+        let serial_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("1-thread pool");
+        let serial = serial_pool
+            .install(|| resolver.resolve_all_with_limits_reusing(&exts, limits, BTreeMap::new()))
+            .expect("serial resolve");
+
+        let parallel_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("4-thread pool");
+        let reused = BTreeMap::new();
+        let mut sink = RecordingSink::new();
+        let summary = parallel_pool
+            .install(|| {
+                resolver.resolve_all_streaming_from_chunks_with_limits_reusing(
+                    exts.len(),
+                    &seam_state,
+                    limits,
+                    &reused,
+                    4,
+                    |start, count| Ok(exts[start..(start + count).min(exts.len())].to_vec()),
+                    &mut sink,
+                )
+            })
+            .expect("parallel streamed resolve");
+
+        let budget_tuple =
+            |b: ResolutionBudgetUsage| (b.visits, b.retained_bytes, b.evidence_bytes);
+        let assert_edges_eq = |actual: &[ResolvedEdge], expected: &[ResolvedEdge]| {
+            assert_eq!(actual.len(), expected.len(), "edge count mismatch");
+            for (a, e) in actual.iter().zip(expected.iter()) {
+                assert_eq!(
+                    (
+                        a.source_file.as_str(),
+                        a.source_symbol.as_str(),
+                        a.target_file.as_str(),
+                        a.target_symbol.as_str(),
+                        a.edge_kind,
+                        a.resolution.as_ref(),
+                        a.confidence.0.to_bits(),
+                    ),
+                    (
+                        e.source_file.as_str(),
+                        e.source_symbol.as_str(),
+                        e.target_file.as_str(),
+                        e.target_symbol.as_str(),
+                        e.edge_kind,
+                        e.resolution.as_ref(),
+                        e.confidence.0.to_bits(),
+                    )
+                );
+            }
+        };
+
+        let expected_order: Vec<String> = exts.iter().map(|e| e.file_path.clone()).collect();
+        assert_eq!(
+            sink.file_order, expected_order,
+            "LPT chunk execution must restore original chunk output order before sink.accept_chunk"
+        );
+        assert_eq!(
+            budget_tuple(summary.budget),
+            budget_tuple(serial.budget),
+            "multi-threaded GlobalCandidateCache budget must match serial exactly"
+        );
+        assert_eq!(
+            sink.deps, serial.file_index_deps,
+            "recorded dependency buckets must match serial exactly"
+        );
+        let parallel_result = summary.finalize(sink.edges, sink.unresolved);
+        assert_edges_eq(&parallel_result.edges, &serial.result.edges);
+        assert_eq!(parallel_result.unresolved, serial.result.unresolved);
+
+        // Verify deterministic Degrade fallback when candidate_visits cap is hit.
+        let tight_limits = ResolutionLimits {
+            candidate_visits: 2,
+            on_exceed: LimitPolicy::Degrade,
+            ..ResolutionLimits::default()
+        };
+        let serial_degraded = serial_pool
+            .install(|| {
+                resolver.resolve_all_with_limits_reusing(&exts, tight_limits, BTreeMap::new())
+            })
+            .expect("serial degrade");
+        let mut degraded_sink = RecordingSink::new();
+        let degraded_summary = parallel_pool
+            .install(|| {
+                resolver.resolve_all_streaming_from_chunks_with_limits_reusing(
+                    exts.len(),
+                    &seam_state,
+                    tight_limits,
+                    &reused,
+                    4,
+                    |start, count| Ok(exts[start..(start + count).min(exts.len())].to_vec()),
+                    &mut degraded_sink,
+                )
+            })
+            .expect("parallel degrade");
+        assert!(degraded_summary.has_budget_gaps);
+        assert_eq!(degraded_sink.file_order, expected_order);
+        assert_eq!(
+            budget_tuple(degraded_summary.budget),
+            budget_tuple(serial_degraded.budget)
+        );
+        let parallel_degraded =
+            degraded_summary.finalize(degraded_sink.edges, degraded_sink.unresolved);
+        assert_edges_eq(&parallel_degraded.edges, &serial_degraded.result.edges);
+        assert_eq!(
+            parallel_degraded.unresolved,
+            serial_degraded.result.unresolved
+        );
+    }
+
+    #[derive(Default)]
+    struct ReuseSink(BTreeMap<String, crate::resolver::ReusedFileResolution>);
+
+    impl ResolutionChunkSink for ReuseSink {
+        fn reset_for_retry(&mut self) -> Result<(), String> {
+            self.0.clear();
+            Ok(())
+        }
+
+        fn accept_chunk(&mut self, chunk: Vec<ChunkFileOutput<'_>>) -> Result<(), String> {
+            for item in chunk {
+                self.0.insert(
+                    item.file_path.to_string(),
+                    crate::resolver::ReusedFileResolution {
+                        content_hash: item.content_hash,
+                        edges: item.edges,
+                        unresolved: item.unresolved,
+                        package_groups: item.package_groups,
+                        index_deps: item.index_deps,
+                    },
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// A shared candidate set is computed by whichever file asks first. A
+    /// declaring file needs no visibility answer about its own declaration, so
+    /// the set it leaves behind must still name that dependency for the files
+    /// that do.
+    #[test]
+    fn a_reused_caller_is_invalidated_when_a_declaration_loses_its_export() {
+        let caller = extract_file("src/Caller.swift", "class D { func baz() { foo() } }\n");
+        let declaring = |access: &str| {
+            extract_file(
+                "src/Declaring.swift",
+                &format!(
+                    "class C {{ {access}func foo() {{}} }}\nclass E {{ func bar() {{ foo() }} }}\n"
+                ),
+            )
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("1-thread pool");
+        let run =
+            |exts: &[devmap_extract::model::Extraction],
+             reused: &BTreeMap<String, crate::resolver::ReusedFileResolution>| {
+                let mut resolver = Resolver::new();
+                resolver.index_extractions(exts);
+                let mut seam_state = SeamIndexState::default();
+                for ext in exts {
+                    seam_state.insert_file(ext);
+                }
+                let mut sink = ReuseSink::default();
+                pool.install(|| {
+                    resolver.resolve_all_streaming_from_chunks_with_limits_reusing(
+                        exts.len(),
+                        &seam_state,
+                        ResolutionLimits::default(),
+                        reused,
+                        // One file per chunk, so the declaring file, listed
+                        // first, is the one that computes the shared set.
+                        1,
+                        |start, count| Ok(exts[start..(start + count).min(exts.len())].to_vec()),
+                        &mut sink,
+                    )
+                })
+                .expect("streamed resolve");
+                sink.0
+            };
+        let targets = |file: &crate::resolver::ReusedFileResolution| {
+            format!("{:?} {:?}", file.edges, file.unresolved)
+        };
+        let free = extract_file("src/Free.swift", "func foo() {}\n");
+
+        let before = run(
+            &[declaring(""), caller.clone(), free.clone()],
+            &BTreeMap::new(),
+        );
+        let after = [declaring("private "), caller.clone(), free];
+        let cold = run(&after, &BTreeMap::new());
+        assert_ne!(
+            targets(&before["src/Caller.swift"]),
+            targets(&cold["src/Caller.swift"]),
+            "the edit must change the caller's answer for this to test anything"
+        );
+        let warm = run(&after, &before);
+        assert_eq!(
+            targets(&warm["src/Caller.swift"]),
+            targets(&cold["src/Caller.swift"])
+        );
     }
 }

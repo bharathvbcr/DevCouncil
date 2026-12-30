@@ -179,12 +179,33 @@ def score_edges_against_truth(
     # over HIGH edges, so only those may count against it.
     false_positive_edges: set[tuple[str, str, str]] = set()
     high_false_positives: set[tuple[str, str, str]] = set()
+    fp_detail_map: dict[tuple[str, str, str, str], dict] = {}
+    lower_tier_detail_map: dict[tuple[str, str, str, str], dict] = {}
 
-    def charge(edge: EdgeRecord) -> None:
+    def charge(edge: EdgeRecord, rule_kind: str, row_id: str | None = None) -> None:
         key = (edge.source, edge.target, edge.resolution)
         false_positive_edges.add(key)
-        if edge.confidence >= HIGH_CONFIDENCE:
+        is_high = edge.confidence >= HIGH_CONFIDENCE
+        detail_key = (edge.source, edge.target, edge.resolution, rule_kind)
+        record = {
+            "source": edge.source,
+            "target": edge.target,
+            "edge_kind": edge.kind,
+            "confidence": round(edge.confidence, 4),
+            "resolution": edge.resolution,
+            "rule_kind": rule_kind,
+            "row_id": row_id,
+            "is_lsp": edge.resolution in LSP_RESOLUTIONS,
+        }
+        if is_high:
             high_false_positives.add(key)
+            prev = fp_detail_map.get(detail_key)
+            if prev is None or record["confidence"] > prev["confidence"]:
+                fp_detail_map[detail_key] = record
+        else:
+            prev = lower_tier_detail_map.get(detail_key)
+            if prev is None or record["confidence"] > prev["confidence"]:
+                lower_tier_detail_map[detail_key] = record
 
     for row in forbid_rows:
         caller_edges = by_caller.get(row.caller, [])
@@ -193,19 +214,19 @@ def score_edges_against_truth(
         for e in caller_edges:
             if row.kind == "forbid":
                 if e.confidence >= HIGH_CONFIDENCE and e.target in forbidden_targets:
-                    charge(e)
+                    charge(e, "forbid", row.row_id)
             elif row.kind == "forbid_any_tier":
                 if _is_use_edge(e) and e.target in forbidden_targets:
-                    charge(e)
+                    charge(e, "forbid_any_tier", row.row_id)
             elif row.kind == "external":
                 if _is_use_edge(e) and bare_name(e.target) in forbidden_bares:
-                    charge(e)
+                    charge(e, "external", row.row_id)
 
     for (caller, bname), accepted in accepted_by_caller_bare.items():
         for e in by_caller.get(caller, []):
             if _is_use_edge(e) and e.confidence >= HIGH_CONFIDENCE:
                 if bare_name(e.target) == bname and e.target not in accepted:
-                    charge(e)
+                    charge(e, "wrong_namesake", None)
 
     # Count judged HIGH use edges from labelled callers.
     labelled_callers = {r.caller for r in rows}
@@ -233,6 +254,19 @@ def score_edges_against_truth(
         (len(lsp_judged) - len(lsp_fp)) / len(lsp_judged) if lsp_judged else None
     )
 
+    false_positive_details = sorted(
+        fp_detail_map.values(),
+        key=lambda r: (r["source"], r["target"], r["resolution"], r["rule_kind"]),
+    )
+    lower_tier_violation_details = sorted(
+        (
+            r
+            for k, r in lower_tier_detail_map.items()
+            if (r["source"], r["target"], r["resolution"]) not in high_false_positives
+        ),
+        key=lambda r: (r["source"], r["target"], r["resolution"], r["rule_kind"]),
+    )
+
     return {
         "expected_total": len(expected_rows),
         "expected_found": len(expected_found_ids),
@@ -246,6 +280,8 @@ def score_edges_against_truth(
         "judged_high_edges": len(judged_high_edges),
         "false_positives": fp_high_count,
         "lower_tier_violations": len(false_positive_edges - high_false_positives),
+        "false_positive_details": false_positive_details,
+        "lower_tier_violation_details": lower_tier_violation_details,
         "precision": precision,
         "lsp_edges_total": len(lsp_edges),
         "lsp_edges_judged": len(lsp_judged),
@@ -415,6 +451,9 @@ def benchmark_fixture(
             "must_total": base_score["must_total"],
             "must_recall": base_score["must_recall"],
             "false_positives": base_score["false_positives"],
+            "lower_tier_violations": base_score["lower_tier_violations"],
+            "false_positive_details": base_score["false_positive_details"],
+            "lower_tier_violation_details": base_score["lower_tier_violation_details"],
             "judged_high_edges": base_score["judged_high_edges"],
         },
         "lsp": {
@@ -429,6 +468,9 @@ def benchmark_fixture(
             "must_total": lsp_score["must_total"],
             "must_recall": lsp_score["must_recall"],
             "false_positives": lsp_score["false_positives"],
+            "lower_tier_violations": lsp_score["lower_tier_violations"],
+            "false_positive_details": lsp_score["false_positive_details"],
+            "lower_tier_violation_details": lsp_score["lower_tier_violation_details"],
             "judged_high_edges": lsp_score["judged_high_edges"],
             "lsp_edges_added": int(lsp_report.get("edges_added", 0)),
             "lsp_sites_resolved": int(lsp_report.get("sites_resolved", 0)),
@@ -621,6 +663,25 @@ def render_markdown_report(summary: dict) -> str:
             f"| {b['median_rss_mb']:.1f} | {l['median_rss_mb']:.1f} "
             f"| {l['servers_ran']} / {l['did_not_run_total']} |"
         )
+    fp_rows: list[tuple[str, str, dict]] = []
+    for f in summary["fixtures"]:
+        for arm in ("baseline", "lsp"):
+            for detail in f[arm].get("false_positive_details") or []:
+                fp_rows.append((f["fixture"], arm, detail))
+    lines.append("")
+    lines.append("## False-Positive Edge Diagnostics (HIGH Confidence)")
+    lines.append("")
+    if fp_rows:
+        lines.append("| Fixture | Arm | Source | Target | Confidence | Resolution | Rule Kind | Row ID |")
+        lines.append("|---|---|---|---|---:|---|---|---|")
+        for fixture_name, arm, detail in fp_rows:
+            row_id = detail.get("row_id") or "—"
+            lines.append(
+                f"| `{fixture_name}` | `{arm}` | `{detail['source']}` | `{detail['target']}` "
+                f"| {detail['confidence']:.2f} | `{detail['resolution']}` | `{detail['rule_kind']}` | `{row_id}` |"
+            )
+    else:
+        lines.append("No HIGH-confidence false-positive edges recorded.")
     lines.append("")
     return "\n".join(lines)
 

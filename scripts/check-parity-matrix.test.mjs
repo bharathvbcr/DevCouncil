@@ -17,6 +17,7 @@ const {
   SCHEMA_VERSION,
   VERIFICATION_PATHS,
   ageInDays,
+  computeUnverifiedSummary,
   escapeCell,
   findStaleCells,
   isValidIsoDate,
@@ -781,4 +782,42 @@ test("validation reads accuracy-harness manifests and refuses the SCIP run witho
   );
   assert.equal(relevant.length, 1);
   assert.match(relevant[0], /20261218-scip-accuracy.*indexer digest/);
+});
+
+test("non-applicable peer cells are classified as not_applicable and only runnable local impact gaps remain under accuracy_harness", () => {
+  const nonApplicablePairs = [
+    ["sourcegraph-scip", "symbol_reference_accuracy"],
+    ["sourcegraph-scip", "impact_affected_test_recall"],
+    ["semgrep", "symbol_reference_accuracy"],
+    ["aider-repo-map", "symbol_reference_accuracy"],
+    ["aider-repo-map", "impact_affected_test_recall"],
+  ];
+
+  for (const [toolId, dimId] of nonApplicablePairs) {
+    const cell = checkedInData.cells.find(
+      (c) => c.tool_id === toolId && c.dimension_id === dimId
+    );
+    assert.ok(cell, `expected cell ${toolId} x ${dimId}`);
+    assert.equal(cell.status, "unverified", `expected ${toolId} x ${dimId} to be unverified`);
+    assert.equal(
+      cell.verification_path,
+      "not_applicable",
+      `expected ${toolId} x ${dimId} to use not_applicable, got ${cell.verification_path}`
+    );
+  }
+
+  const accuracyHarnessCells = checkedInData.cells
+    .filter((c) => c.status === "unverified" && c.verification_path === "accuracy_harness")
+    .map((c) => `${c.tool_id}::${c.dimension_id}`)
+    .sort();
+  assert.deepEqual(accuracyHarnessCells, [
+    "github-codeql::impact_affected_test_recall",
+    "serena::impact_affected_test_recall",
+  ]);
+
+  const summary = computeUnverifiedSummary(checkedInData);
+  assert.equal(summary.total, 11);
+  assert.equal(summary.byPath.accuracy_harness, 2);
+  assert.equal(summary.byPath.not_applicable, 9);
+  assert.equal(summary.byPath.competition_bench ?? 0, 0);
 });

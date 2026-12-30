@@ -219,7 +219,7 @@ impl Resolver {
         let indexed = |base: &str| {
             Self::js_module_candidates(base)
                 .into_iter()
-                .find(|candidate| self.file_symbols.contains_key(candidate))
+                .find(|candidate| self.file_symbols_contains(candidate))
         };
         if let Some(hit) = self
             .ts_paths_bases(file, specifier)
@@ -377,13 +377,13 @@ impl Resolver {
         for base in bases {
             if let Some(found) = Self::nodenext_source_siblings(&base)
                 .into_iter()
-                .find(|candidate| self.file_symbols.contains_key(candidate))
+                .find(|candidate| self.file_symbols_contains(candidate))
             {
                 return Some(found);
             }
             if let Some(found) = Self::js_module_candidates(&base)
                 .into_iter()
-                .find(|candidate| self.file_symbols.contains_key(candidate))
+                .find(|candidate| self.file_symbols_contains(candidate))
             {
                 return Some(found);
             }

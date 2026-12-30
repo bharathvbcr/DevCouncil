@@ -69,14 +69,15 @@ pub mod change;
 pub mod history;
 pub mod join;
 pub mod rank;
+pub mod rust_tests;
 pub mod slice;
 pub mod suspects;
 
 pub use blame::{BlameLine, BlameRefusal, FileBlame};
 pub use blast::{
-    blast, AffectedTestFile, BlastReport, ImpactedFile, ImpactedModule, ImpactedSymbol,
-    NonSymbolKind, Owner, SeedSymbol, TestSignal, UnattributedChange, UnattributedReason,
-    DEFAULT_BLAST_DEPTH,
+    blast, AffectedTestFile, AffectedTestReason, BlastReport, ImpactedFile, ImpactedModule,
+    ImpactedSymbol, NonSymbolKind, Owner, SeedSymbol, TestSignal, UnattributedChange,
+    UnattributedReason, DEFAULT_BLAST_DEPTH,
 };
 pub use blob::BlobReader;
 pub use budget::{Budget, Exhausted};
@@ -185,6 +186,9 @@ pub enum Unavailable {
         #[serde(default, skip_serializing_if = "is_zero")]
         omitted: usize,
     },
+    /// The symptom matched more symbols than one analysis unions, so only the
+    /// first `analysed` of `matched`, in sorted order, were traced.
+    TargetsCapped { analysed: usize, matched: usize },
     /// `git` could not be run at all.
     GitUnavailable { reason: String },
     /// Blame was refused for one file, with the reason it was refused for.
@@ -317,6 +321,10 @@ impl Unavailable {
                     shown.join(", ")
                 )
             }
+            Unavailable::TargetsCapped { analysed, matched } => format!(
+                "only {analysed} of the {matched} symbols the symptom matched were analysed; the \
+                 suspect list is a lower bound"
+            ),
             Unavailable::GitUnavailable { reason } => format!("git could not be run: {reason}"),
             Unavailable::BlameRefused { path, reason } => {
                 format!("blame refused for {path}: {reason}")
@@ -749,6 +757,24 @@ pub trait CodeGraph {
         seeds: &[String],
         depth: u32,
     ) -> (Vec<blast::AffectedTestFile>, WalkCompleteness);
+
+    /// [`CodeGraph::affected_tests`] for a change, naming the files it touched
+    /// as well as its seeds: a graph with a selection rule over files applies it
+    /// to a file the change landed in no symbol of. The default has no such
+    /// rule and answers from the seeds alone.
+    fn affected_tests_of_change(
+        &self,
+        seeds: &[String],
+        changed: &[change::FileChange],
+        depth: u32,
+    ) -> (Vec<blast::AffectedTestFile>, WalkCompleteness) {
+        let _ = changed;
+        if seeds.is_empty() {
+            (Vec::new(), WalkCompleteness::Complete)
+        } else {
+            self.affected_tests(seeds, depth)
+        }
+    }
 
     /// The reader this graph resolves its spans' basis through, if it has
     /// one. An analysis handed a graph that reads the same repository through

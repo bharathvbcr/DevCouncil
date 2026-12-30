@@ -297,6 +297,7 @@ pub struct CloneCandidate {
     pub sketch: Option<[u32; SHINGLE_SKETCH_LEN]>,
     pub is_block: bool,
     pub block_kind: Option<String>,
+    pub is_test_scoped: bool,
 }
 
 /// Whether a kind's shape means anything under renaming or near-clone LSH.
@@ -354,6 +355,7 @@ pub fn candidates_from_extractions(extractions: &[Extraction]) -> Vec<CloneCandi
                 sketch: signature.sketch,
                 is_block: false,
                 block_kind: None,
+                is_test_scoped: symbol.is_test_scoped,
             });
         }
     }
@@ -364,6 +366,13 @@ pub fn candidates_from_extractions(extractions: &[Extraction]) -> Vec<CloneCandi
 pub fn block_candidates_from_extractions(extractions: &[Extraction]) -> Vec<CloneCandidate> {
     let mut candidates = Vec::new();
     for extraction in extractions {
+        // By span: a test and a production function can share the owner name.
+        let test_spans: Vec<_> = extraction
+            .symbols
+            .iter()
+            .filter(|s| s.is_test_scoped)
+            .map(|s| &s.span)
+            .collect();
         for block in &extraction.clone_blocks {
             candidates.push(CloneCandidate {
                 repo: None,
@@ -379,6 +388,9 @@ pub fn block_candidates_from_extractions(extractions: &[Extraction]) -> Vec<Clon
                 sketch: block.sketch,
                 is_block: true,
                 block_kind: Some(block.block_kind.clone()),
+                is_test_scoped: test_spans.iter().any(|s| {
+                    s.start_byte <= block.span.start_byte && block.span.end_byte <= s.end_byte
+                }),
             });
         }
     }
@@ -1565,6 +1577,7 @@ mod ranking_regressions {
                     sketch: None,
                     is_block: false,
                     block_kind: None,
+                    is_test_scoped: false,
                 });
             }
         }
@@ -1607,6 +1620,7 @@ mod ranking_regressions {
                 sketch: None,
                 is_block: false,
                 block_kind: None,
+                is_test_scoped: false,
             })
             .collect();
         let report = group_clones(&candidates, 0);
@@ -1634,6 +1648,7 @@ mod ranking_regressions {
                 sketch: None,
                 is_block: false,
                 block_kind: None,
+                is_test_scoped: false,
             });
         }
         // Sorts after all `repo-a` entries, so these two are truncated past MAX_GROUP_MEMBERS.
@@ -1652,6 +1667,7 @@ mod ranking_regressions {
                 sketch: None,
                 is_block: false,
                 block_kind: None,
+                is_test_scoped: false,
             });
         }
         let report = group_clones(&candidates, 0);
@@ -1693,6 +1709,7 @@ mod ranking_regressions {
                 sketch: Some(sketch_a),
                 is_block: false,
                 block_kind: None,
+                is_test_scoped: false,
             },
             CloneCandidate {
                 repo: Some("repo-b".into()),
@@ -1708,6 +1725,7 @@ mod ranking_regressions {
                 sketch: Some(sketch_b),
                 is_block: false,
                 block_kind: None,
+                is_test_scoped: false,
             },
         ];
         let near_report = group_clones(&near_candidates, 0);
@@ -1737,6 +1755,7 @@ mod ranking_regressions {
                 sketch: None,
                 is_block: false,
                 block_kind: None,
+                is_test_scoped: false,
             },
             CloneCandidate {
                 repo: Some("repo-c".into()),
@@ -1752,6 +1771,7 @@ mod ranking_regressions {
                 sketch: None,
                 is_block: false,
                 block_kind: None,
+                is_test_scoped: false,
             },
             CloneCandidate {
                 repo: Some("repo-a".into()),
@@ -1767,6 +1787,7 @@ mod ranking_regressions {
                 sketch: None,
                 is_block: true,
                 block_kind: Some("for_statement".into()),
+                is_test_scoped: false,
             },
             CloneCandidate {
                 repo: Some("repo-b".into()),
@@ -1782,6 +1803,7 @@ mod ranking_regressions {
                 sketch: None,
                 is_block: true,
                 block_kind: Some("for_statement".into()),
+                is_test_scoped: false,
             },
         ];
         let sub_report = group_clones(&subsumption_candidates, 0);
@@ -1812,6 +1834,7 @@ mod ranking_regressions {
                 sketch: None,
                 is_block: false,
                 block_kind: None,
+                is_test_scoped: false,
             })
             .collect();
         let report = group_clones(&candidates, 0);
@@ -2139,6 +2162,7 @@ def process_invoices(orders, tax_rate, discount):
             sketch: None,
             is_block: false,
             block_kind: None,
+            is_test_scoped: false,
         };
         let candidates = vec![
             mk("src/a/one.py", "f1", 100),
@@ -2207,6 +2231,7 @@ def process_invoices(orders, tax_rate, discount):
             sketch: Some(sketch),
             is_block: false,
             block_kind: None,
+            is_test_scoped: false,
         };
 
         let candidates = vec![
@@ -2269,6 +2294,7 @@ def process_invoices(orders, tax_rate, discount):
                 sketch: Some(shared_sketch),
                 is_block: false,
                 block_kind: None,
+                is_test_scoped: false,
             })
             .collect();
         let summary = group_clones_with_options(
@@ -2321,6 +2347,7 @@ def process_invoices(orders, tax_rate, discount):
                 sketch,
                 is_block: false,
                 block_kind: None,
+                is_test_scoped: false,
             }
         };
         let candidates = vec![

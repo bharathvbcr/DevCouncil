@@ -56,9 +56,13 @@ mod calls_target_callables_only;
 #[cfg(feature = "parse")]
 mod captured_receiver_attribution;
 #[cfg(feature = "parse")]
+mod chained_receiver_diagnostics;
+#[cfg(feature = "parse")]
 mod commonjs_member_exports;
 #[cfg(feature = "parse")]
 mod commonjs_require_bindings;
+#[cfg(feature = "parse")]
+mod compact_resolver_interned_parity;
 #[cfg(feature = "parse")]
 mod cpp_using_routing;
 #[cfg(feature = "parse")]
@@ -131,6 +135,8 @@ mod imports_stay_in_the_named_tree;
 mod index_projection_parity;
 #[cfg(feature = "parse")]
 mod interface_dispatch_and_receiver_chains;
+#[cfg(feature = "parse")]
+mod interned_reads_are_recorded;
 #[cfg(feature = "parse")]
 mod java_records_and_enum_members;
 #[cfg(feature = "parse")]
@@ -227,6 +233,8 @@ mod receiver_metadata_dom_and_sql_builtins;
 mod reexport_chains;
 #[cfg(feature = "parse")]
 mod reexported_module_surfaces;
+#[cfg(feature = "parse")]
+mod repository_names_outrank_builtin_tables;
 #[cfg(feature = "parse")]
 mod resolution_honesty;
 mod resolution_kind_is_one_owner;
@@ -350,7 +358,7 @@ mod unique_global_scope_guards;
 mod unresolved_member;
 
 /// Files that keep a process of their own, and why (see the file's header).
-const ISOLATED: &[&str] = &[];
+const ISOLATED: &[&str] = &["streamed_resolution_stays_on_the_callers_pool"];
 
 mod every_test_file_is_a_module {
     use std::collections::BTreeSet;
@@ -433,5 +441,7 @@ mod java_route_verdict;
 mod rust_compile_fail_record;
 #[cfg(feature = "parse")]
 mod rust_item_visibility;
+#[cfg(feature = "parse")]
+mod sql_schema_qualified_calls;
 #[cfg(feature = "parse")]
 mod streaming_resolution_parity;

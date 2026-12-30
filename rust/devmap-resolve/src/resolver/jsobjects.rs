@@ -46,6 +46,8 @@ pub(super) struct FileObjects {
     /// Locals this file binds with a default import (`import lg from './m'`):
     /// a value, not a module, whose members are the default export's.
     default_imports: BTreeSet<String>,
+    /// Consts the module exports under their own name.
+    published: BTreeSet<String>,
 }
 
 impl FileObjects {
@@ -88,6 +90,17 @@ impl FileObjects {
                     .push(fact.clone());
             }
         }
+        index.published = ext
+            .exports
+            .iter()
+            .filter(|export| {
+                let name = &export.exported_name;
+                export.module_specifier.is_none()
+                    && export.local_name.as_ref().is_none_or(|local| local == name)
+                    && index.declarations.contains_key(name)
+            })
+            .map(|export| export.exported_name.clone())
+            .collect();
         index
     }
 
@@ -163,6 +176,23 @@ impl Resolver {
         if self.declared_object(module_file, name) {
             return ObjectRef::Object(module_file.to_string(), name.to_string());
         }
+        self.reexported_object(module_file, name)
+    }
+
+    /// The object `ns.name` reads, `ns` being the whole module `module_file`: a
+    /// const the module keeps to itself is not one of its members.
+    fn namespace_object(&self, module_file: &str, name: &str) -> ObjectRef {
+        let published = self
+            .js_objects
+            .get(module_file)
+            .is_some_and(|objects| objects.published.contains(name));
+        if published {
+            return ObjectRef::Object(module_file.to_string(), name.to_string());
+        }
+        self.reexported_object(module_file, name)
+    }
+
+    fn reexported_object(&self, module_file: &str, name: &str) -> ObjectRef {
         if let Some((file, declared)) = self
             .reexport_chains
             .get(&format!("{module_file}::{name}"))
@@ -184,9 +214,10 @@ impl Resolver {
             if self.is_value_import(file, root) {
                 return ObjectRef::Unknown;
             }
-            return match self.import_bindings.get(file).and_then(|b| b.get(root)) {
-                Some((module_file, _)) => self.object_in_module(module_file, member),
-                None => ObjectRef::Unknown,
+            return match self.import_bindings_get(file, root) {
+                Some((module_file, "*")) => self.namespace_object(module_file, member),
+                // `theme.colors` of any other import is a property of a value.
+                _ => ObjectRef::Unknown,
             };
         }
         if self.declared_object(file, reference) {
@@ -198,22 +229,18 @@ impl Resolver {
         {
             return self.object_in_module(declaring_file, declared);
         }
-        let Some((module_file, imported)) = self
-            .import_bindings
-            .get(file)
-            .and_then(|bindings| bindings.get(reference))
-        else {
+        let Some((module_file, imported)) = self.import_bindings_get(file, reference) else {
             return ObjectRef::Unknown;
         };
         if imported == "*" {
-            return ObjectRef::Namespace(module_file.clone());
+            return ObjectRef::Namespace(module_file.to_string());
         }
         let is_default = self
             .js_objects
             .get(file)
             .is_some_and(|objects| objects.default_imports.contains(reference));
         if !is_default {
-            return ObjectRef::Namespace(module_file.clone());
+            return ObjectRef::Namespace(module_file.to_string());
         }
         // A default import names the module's default export, which is an
         // object only when `export default name` points at a const the file
@@ -225,14 +252,35 @@ impl Resolver {
         }
     }
 
+    /// The const object whose method reads `this.key`, and the key's symbol. The
+    /// keys of a const object are in no type's table, so they are read here.
+    pub(super) fn js_own_object_key(
+        &self,
+        ext: &Extraction,
+        read: &ExtractedReference,
+        receiver: &str,
+    ) -> Option<(&str, String)> {
+        if receiver != "this" {
+            return None;
+        }
+        let owner = self.declaring_type_of(&ext.file_path, read.enclosing_symbol.as_deref()?)?;
+        let object = format!("{}::{owner}", ext.file_path);
+        let key = format!("{object}.{}", read.name);
+        let declares = |identity: &str, wanted: SymbolKind| {
+            self.symbol_index_get(identity).is_some_and(|hits| {
+                hits.iter().any(|(path, kind, ..)| {
+                    self.resolve_path(*path) == ext.file_path && *kind == wanted
+                })
+            })
+        };
+        (declares(&object, SymbolKind::Variable) && declares(&key, SymbolKind::Field))
+            .then_some((owner, key))
+    }
+
     /// The declaration a forwarded identifier names in `file`: a named import,
     /// or a top-level declaration of the file itself.
     fn forwarded_declaration(&self, file: &str, identifier: &str) -> ObjectMember {
-        let named = match self
-            .import_bindings
-            .get(file)
-            .and_then(|bindings| bindings.get(identifier))
-        {
+        let named = match self.import_bindings_get(file, identifier) {
             Some((target_file, target_symbol)) => {
                 self.lookup_in_package(target_file, target_symbol)
             }
@@ -250,6 +298,7 @@ impl Resolver {
         value: &str,
         member: &str,
         limit: Option<usize>,
+        allow_data_fields: bool,
         trail: &mut Vec<(String, String)>,
     ) -> ObjectMember {
         let key = (file.to_string(), value.to_string());
@@ -286,6 +335,7 @@ impl Resolver {
                     &target_value,
                     member,
                     if same_file { limit } else { None },
+                    allow_data_fields,
                     trail,
                 );
                 trail.pop();
@@ -347,7 +397,7 @@ impl Resolver {
             }));
         }
         trail.push(key);
-        let answer = self.apply_steps(file, member, &steps, trail);
+        let answer = self.apply_steps(file, member, &steps, allow_data_fields, trail);
         trail.pop();
         answer
     }
@@ -357,6 +407,7 @@ impl Resolver {
         file: &str,
         member: &str,
         steps: &[Step],
+        allow_data_fields: bool,
         trail: &mut Vec<(String, String)>,
     ) -> ObjectMember {
         for step in steps.iter().rev() {
@@ -368,7 +419,13 @@ impl Resolver {
                     // The extractor files a member under its owner's own
                     // identity, which is the file-qualified name; the owner is
                     // the declaration this step belongs to.
-                    return self.inline_member(file, member, trail);
+                    return self.inline_member(file, member, trail, false);
+                }
+                JsObjectPart::Field(key) if key == member => {
+                    if !allow_data_fields || step.conditional {
+                        return ObjectMember::Abstain;
+                    }
+                    return self.inline_member(file, member, trail, true);
                 }
                 JsObjectPart::Forward {
                     key,
@@ -384,7 +441,14 @@ impl Resolver {
                     let answer = match self.object_ref(file, reference) {
                         ObjectRef::Object(source_file, source) => {
                             let limit = (source_file == file).then_some(step.at);
-                            self.object_member_walk(&source_file, &source, member, limit, trail)
+                            self.object_member_walk(
+                                &source_file,
+                                &source,
+                                member,
+                                limit,
+                                allow_data_fields,
+                                trail,
+                            )
                         }
                         ObjectRef::Namespace(module_file) => {
                             match self.lookup_in_package(&module_file, member) {
@@ -412,14 +476,27 @@ impl Resolver {
 
     /// The symbol a member written in place is: `file::owner.member`, where
     /// `owner` is the innermost object on the walk's trail.
-    fn inline_member(&self, file: &str, member: &str, trail: &[(String, String)]) -> ObjectMember {
+    fn inline_member(
+        &self,
+        file: &str,
+        member: &str,
+        trail: &[(String, String)],
+        require_field: bool,
+    ) -> ObjectMember {
         let Some((_, owner)) = trail.last() else {
             return ObjectMember::Abstain;
         };
         let qualified = format!("{file}::{owner}.{member}");
-        let declared = self.symbol_index.get(&qualified).and_then(|hits| {
-            hits.iter()
-                .find(|(path, _, _, identity)| path == file && **identity == *qualified)
+        let declared = self.symbol_index_get(&qualified).and_then(|hits| {
+            hits.iter().find(|(path, kind, _, identity)| {
+                self.resolve_path(*path) == file
+                    && self.resolve_str(*identity) == qualified
+                    && if require_field {
+                        *kind == SymbolKind::Field
+                    } else {
+                        *kind != SymbolKind::Field
+                    }
+            })
         });
         match declared {
             Some(_) => ObjectMember::Bound(file.to_string(), qualified),
@@ -433,7 +510,7 @@ impl Resolver {
             .get(&(factory_file.to_string(), factory_qname.to_string()))
         {
             if let Some(nominal) = Self::admissible_nominal_type(written) {
-                let names_indexed_nominal = self.symbol_index.get(&nominal).is_some_and(|hits| {
+                let names_indexed_nominal = self.symbol_index_get(&nominal).is_some_and(|hits| {
                     hits.iter().any(|(_, kind, family, _)| {
                         LangFamily::JsTs.admits(*family)
                             && matches!(
@@ -515,9 +592,10 @@ impl Resolver {
             match part {
                 JsObjectPart::Inline(key) if key == member => {
                     let qualified = format!("{factory_qname}.{member}");
-                    let declared = self.symbol_index.get(&qualified).and_then(|hits| {
+                    let declared = self.symbol_index_get(&qualified).and_then(|hits| {
                         hits.iter().find(|(path, _, _, identity)| {
-                            path == factory_file && **identity == *qualified
+                            self.resolve_path(*path) == factory_file
+                                && self.resolve_str(*identity) == qualified
                         })
                     });
                     return match declared {
@@ -531,17 +609,15 @@ impl Resolver {
                 } if key == member => {
                     // 1. Inner function/method declared inside the factory
                     //    (e.g. `function add() {} ... return { add }`).
-                    if let Some(children) = self.scope_children.get(&(
-                        factory_file.to_string(),
-                        factory_qname.to_string(),
-                        forwarded.clone(),
-                    )) {
-                        let callables: Vec<&Arc<str>> = children
+                    if let Some(children) =
+                        self.scope_children_get(factory_file, factory_qname, forwarded)
+                    {
+                        let callables: Vec<&str> = children
                             .iter()
                             .filter(|(kind, _)| {
                                 matches!(kind, SymbolKind::Function | SymbolKind::Method)
                             })
-                            .map(|(_, id)| id)
+                            .map(|(_, id)| self.resolve_str(*id))
                             .collect();
                         if let [only] = callables.as_slice() {
                             return ObjectMember::Bound(factory_file.to_string(), only.to_string());
@@ -558,7 +634,9 @@ impl Resolver {
                     // 3. Module-level or imported declaration in `factory_file`.
                     return self.forwarded_declaration(factory_file, forwarded);
                 }
-                JsObjectPart::Opaque(key) if key == member => return ObjectMember::Abstain,
+                JsObjectPart::Field(key) | JsObjectPart::Opaque(key) if key == member => {
+                    return ObjectMember::Abstain;
+                }
                 JsObjectPart::Spread(reference) => {
                     if let Some(callee) = reference.strip_suffix("()") {
                         let answer = match self.resolve_factory_callee(
@@ -588,7 +666,14 @@ impl Resolver {
                     let answer = match self.object_ref(factory_file, reference) {
                         ObjectRef::Object(source_file, source) => {
                             let limit = (source_file == factory_file).then_some(at);
-                            self.object_member_walk(&source_file, &source, member, limit, trail)
+                            self.object_member_walk(
+                                &source_file,
+                                &source,
+                                member,
+                                limit,
+                                false,
+                                trail,
+                            )
                         }
                         ObjectRef::Namespace(module_file) => {
                             match self.lookup_in_package(&module_file, member) {
@@ -646,12 +731,20 @@ impl Resolver {
         receiver: &str,
         member: &str,
         use_at: Option<usize>,
+        allow_data_fields: bool,
     ) -> ObjectMember {
         let ObjectRef::Object(object_file, object) = self.object_ref(file, receiver) else {
             return ObjectMember::Absent;
         };
         let limit = if object_file == file { use_at } else { None };
-        self.object_member_walk(&object_file, &object, member, limit, &mut Vec::new())
+        self.object_member_walk(
+            &object_file,
+            &object,
+            member,
+            limit,
+            allow_data_fields,
+            &mut Vec::new(),
+        )
     }
 
     /// A receiver the extractor wrote as a call's result, and the callee it

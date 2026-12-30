@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
@@ -58,12 +60,34 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         DaemonQueryOutcome::Fallback => {}
     }
     let store = open_for_read(cli)?;
-    let report = store.engine().affected_tests_with_cursor(
+    let engine = store.engine();
+    let mut report = engine.affected_tests_with_cursor(
         targets,
         *budget,
         *min_confidence,
         *depth,
         parsed_cursor.as_ref(),
+    )?;
+    let root = match &store {
+        ReadStore::Plain(plain) => {
+            // `--db` can name another directory's store, so where this command
+            // runs says nothing about where its sources are.
+            let recorded = plain.latest_generation_repo_root()?.map(PathBuf::from);
+            match (&cli.root, recorded) {
+                (None, Some(recorded)) => recorded,
+                _ => std::path::absolute(cli.root_hint())
+                    .unwrap_or_else(|_| cli.root_hint().to_path_buf()),
+            }
+        }
+        ReadStore::Stacked(stacked) => stacked.worktree_root().to_path_buf(),
+    };
+    dc_regress_store::widen_affected_tests_report(
+        &engine,
+        Some(&root),
+        *budget,
+        *depth,
+        *min_confidence,
+        &mut report,
     )?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;

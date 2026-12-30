@@ -204,6 +204,9 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // `Store::migrate_to_v49`: `payload_nodes.is_test_scoped`, and god-node lists
+        // shared with their symbol IDs interned.
+        49 => v45_shape::REDUCE_V49_TO_V48,
         // `Store::migrate_to_v48`: dead lists and attribution buckets held once.
         48 => v45_shape::REDUCE_V48_TO_V47,
         // `Store::migrate_to_v47`: row text moved into dictionaries.
@@ -639,8 +642,8 @@ fn a_store_missing_a_declared_index_two_rungs_down_heals_at_open() {
     seed_current_store(&db_path);
     {
         let conn = Connection::open(&db_path).unwrap();
-        // Three rungs: 48 to 47, 47 to 45 (46 is only a number), then 45 to 44.
-        for version in [48, 47, 46, 45] {
+        // Four rungs: 49 to 48, 48 to 47, 47 to 45 (46 is only a number), then 45 to 44.
+        for version in [49, 48, 47, 46, 45] {
             reduce_one_rung(&conn, version);
         }
         conn.execute_batch("DROP INDEX idx_file_payloads_cache_identity;")

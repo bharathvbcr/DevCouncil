@@ -1,6 +1,6 @@
 use super::{
-    integrity::FtsVouch, refusal, sidecar_links, GenerationChecks, LazyWalk, ReaderMemory,
-    SidecarLinks, Store, WriterLock, WriterLockWait,
+    integrity::FtsVouch, refusal, sidecar_links, GenerationChecks, ReaderMemory,
+    SharedGenerationCaches, SidecarLinks, Store, WriterLock, WriterLockWait,
 };
 use crate::schema::CURRENT_SCHEMA_VERSION;
 use rusqlite::{Connection, Result, TransactionBehavior};
@@ -368,21 +368,12 @@ impl Store {
         };
         Ok(Self {
             conn: Mutex::new(conn),
-            edge_index: Mutex::new(None),
-            summary_snapshot: Mutex::new(None),
-            scoped_attribution_cache: Mutex::new(None),
-            docstrings_cache: Mutex::new(None),
-            generation_counts: Mutex::new(None),
+            caches: std::sync::Arc::new(SharedGenerationCaches::new()),
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
             store_health_cache: Mutex::new(None),
-            source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
-            source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                false,
-            )),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
-            lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: Some(path.to_path_buf()),
             read_only: true,
             full_text_damage,
@@ -396,6 +387,8 @@ impl Store {
             scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
+            edge_snapshot_decode_calls: std::sync::atomic::AtomicU64::new(0),
+            edges_by_index: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -455,6 +448,13 @@ impl Store {
     /// `latest_extractions_until` on this handle.
     pub fn latest_extractions_rows_decoded(&self) -> u64 {
         self.latest_extractions_rows_decoded
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Number of times `latest_edge_snapshot_in_tx` decoded a full
+    /// `generation_edge_snapshots` blob on this handle.
+    pub fn edge_snapshot_decode_calls(&self) -> u64 {
+        self.edge_snapshot_decode_calls
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -663,21 +663,12 @@ impl Store {
         };
         let store = Self {
             conn: Mutex::new(conn),
-            edge_index: Mutex::new(None),
-            summary_snapshot: Mutex::new(None),
-            scoped_attribution_cache: Mutex::new(None),
-            docstrings_cache: Mutex::new(None),
-            generation_counts: Mutex::new(None),
+            caches: std::sync::Arc::new(SharedGenerationCaches::new()),
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
             store_health_cache: Mutex::new(None),
-            source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
-            source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                false,
-            )),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
-            lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: Some(path.to_path_buf()),
             read_only,
             full_text_damage,
@@ -691,6 +682,8 @@ impl Store {
             scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
+            edge_snapshot_decode_calls: std::sync::atomic::AtomicU64::new(0),
+            edges_by_index: std::sync::atomic::AtomicBool::new(false),
         };
         if !read_only && stamped != 0 && stamped != CURRENT_SCHEMA_VERSION {
             // The migration has committed. A check that could not run leaves the
@@ -1682,21 +1675,12 @@ impl Store {
 
         Ok(Self {
             conn: Mutex::new(conn),
-            edge_index: Mutex::new(None),
-            summary_snapshot: Mutex::new(None),
-            scoped_attribution_cache: Mutex::new(None),
-            docstrings_cache: Mutex::new(None),
-            generation_counts: Mutex::new(None),
+            caches: std::sync::Arc::new(SharedGenerationCaches::new()),
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
             store_health_cache: Mutex::new(None),
-            source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
-            source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                false,
-            )),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
-            lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: Some(path.to_path_buf()),
             read_only: true,
             full_text_damage: None,
@@ -1710,6 +1694,8 @@ impl Store {
             scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
+            edge_snapshot_decode_calls: std::sync::atomic::AtomicU64::new(0),
+            edges_by_index: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1720,21 +1706,12 @@ impl Store {
         Self::migrate(&mut conn, ":memory:")?;
         Ok(Self {
             conn: Mutex::new(conn),
-            edge_index: Mutex::new(None),
-            summary_snapshot: Mutex::new(None),
-            scoped_attribution_cache: Mutex::new(None),
-            docstrings_cache: Mutex::new(None),
-            generation_counts: Mutex::new(None),
+            caches: std::sync::Arc::new(SharedGenerationCaches::new()),
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
             store_health_cache: Mutex::new(None),
-            source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
-            source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                false,
-            )),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
-            lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: None,
             read_only: false,
             full_text_damage: None,
@@ -1748,6 +1725,8 @@ impl Store {
             scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
+            edge_snapshot_decode_calls: std::sync::atomic::AtomicU64::new(0),
+            edges_by_index: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }

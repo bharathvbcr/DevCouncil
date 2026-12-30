@@ -547,3 +547,118 @@ fn a_component_passed_over_or_missed_by_case_is_named() {
         "a path is not a bare name"
     );
 }
+
+#[test]
+fn qualified_scip_oracle_callees_resolve_while_ambiguous_bare_names_refuse() {
+    let rows = vec![
+        stored(
+            "benchmarks/ground_truth.py::truth",
+            "benchmarks/ground_truth.py",
+            "benchmarks/ground_truth.py::caller",
+            "benchmarks/ground_truth.py",
+            EdgeKind::Calls,
+            1.0,
+        ),
+        stored(
+            "benchmarks/lsp_build_bench.py::score_edges_against_truth",
+            "benchmarks/lsp_build_bench.py",
+            "benchmarks/lsp_build_bench.py::TruthRow.caller",
+            "benchmarks/lsp_build_bench.py",
+            EdgeKind::Calls,
+            1.0,
+        ),
+        stored(
+            "backend/go_orchestrator/repomap/repomap.go::Load",
+            "backend/go_orchestrator/repomap/repomap.go",
+            "backend/go_orchestrator/repomap/repomap.go::loadBounded",
+            "backend/go_orchestrator/repomap/repomap.go",
+            EdgeKind::Calls,
+            1.0,
+        ),
+        stored(
+            "scripts/gen-benchmark-docs.mjs::run",
+            "scripts/gen-benchmark-docs.mjs",
+            "scripts/gen-benchmark-docs.mjs::validateManifest",
+            "scripts/gen-benchmark-docs.mjs",
+            EdgeKind::Calls,
+            1.0,
+        ),
+        stored(
+            "scripts/check-pin-parity.mjs::main",
+            "scripts/check-pin-parity.mjs",
+            "scripts/check-pin-parity.mjs::validateManifest",
+            "scripts/check-pin-parity.mjs",
+            EdgeKind::Calls,
+            1.0,
+        ),
+    ];
+    let index = GenerationEdges::build(std::sync::Arc::new(rows), None).expect("index");
+    let cancel = Cancel::new();
+
+    // Bare ambiguous names must still fail closed.
+    let bare_caller_err = indexed_traversal_starts(&index, "caller", true, 0.0, &cancel)
+        .expect_err("bare ambiguous 'caller' must fail closed");
+    assert!(
+        bare_caller_err.to_string().contains("ambiguous"),
+        "{bare_caller_err}"
+    );
+
+    let bare_validate_err = refuse_ambiguous_endpoint(&index, "validateManifest", 0.0, &cancel)
+        .expect_err("refuse_ambiguous_endpoint must still refuse bare 'validateManifest'");
+    assert!(
+        bare_validate_err.to_string().contains("ambiguous"),
+        "{bare_validate_err}"
+    );
+
+    // Qualified `file::symbol` and SCIP symbol strings resolve cleanly.
+    let py_scip = "scip-python local devcouncil 0.2.5 `benchmarks/ground_truth.py`/caller().";
+    let go_scip = "scip-go gomod devcouncil 0.2.5 `backend/go_orchestrator/repomap`/loadBounded().";
+    let ts_scip =
+        "scip-typescript npm devcouncil 0.2.5 `scripts/gen-benchmark-docs.mjs`/validateManifest().";
+
+    for (query, expected_sym, expected_file) in [
+        (
+            "benchmarks/ground_truth.py::caller",
+            "benchmarks/ground_truth.py::caller",
+            "benchmarks/ground_truth.py",
+        ),
+        (
+            py_scip,
+            "benchmarks/ground_truth.py::caller",
+            "benchmarks/ground_truth.py",
+        ),
+        (
+            go_scip,
+            "backend/go_orchestrator/repomap/repomap.go::loadBounded",
+            "backend/go_orchestrator/repomap/repomap.go",
+        ),
+        (
+            ts_scip,
+            "scripts/gen-benchmark-docs.mjs::validateManifest",
+            "scripts/gen-benchmark-docs.mjs",
+        ),
+    ] {
+        let starts = indexed_traversal_starts(&index, query, true, 0.0, &cancel)
+            .unwrap_or_else(|e| panic!("expected {query:?} to resolve, got {e}"));
+        assert_eq!(
+            starts,
+            vec![(expected_sym.to_string(), expected_file.to_string())],
+            "query {query:?}"
+        );
+    }
+
+    // Batch resolution agrees with single-target lookup.
+    let batch =
+        indexed_traversal_starts_batch(&index, &[py_scip, go_scip, ts_scip], true, 0.0, &cancel)
+            .expect("batch SCIP starts");
+    assert_eq!(batch.len(), 3);
+    assert_eq!(batch[0][0].0, "benchmarks/ground_truth.py::caller");
+    assert_eq!(
+        batch[1][0].0,
+        "backend/go_orchestrator/repomap/repomap.go::loadBounded"
+    );
+    assert_eq!(
+        batch[2][0].0,
+        "scripts/gen-benchmark-docs.mjs::validateManifest"
+    );
+}

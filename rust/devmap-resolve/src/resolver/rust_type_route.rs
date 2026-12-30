@@ -201,7 +201,7 @@ impl Resolver {
             return None;
         }
 
-        let hits = self.symbol_index.get(name)?;
+        let hits = self.symbol_index_get(name)?;
         let family_hits: Vec<_> = hits
             .iter()
             .filter(|(_, kind, candidate_family, _)| {
@@ -214,7 +214,9 @@ impl Resolver {
                 .all(|hit| hit.0 == family_hits[0].0 && hit.3 == family_hits[0].3))
         .then(|| family_hits[0])?;
 
-        let (target_f, _, _, target_identity) = single_target;
+        let &(target_f_id, _, _, target_identity_id) = single_target;
+        let target_f = self.resolve_path(target_f_id);
+        let target_identity = self.resolve_str(target_identity_id);
         if self.rust_type_unique_rung_declines(&ext.file_path, name, target_f, site)
             || !self.candidate_is_visible_from(
                 LangFamily::Rust,
@@ -243,7 +245,7 @@ impl Resolver {
             reference,
             Resolution::UniqueGlobal {
                 target_symbol: target_identity.to_string(),
-                target_file: target_f.clone(),
+                target_file: target_f.to_string(),
                 family: LangFamily::Rust,
             },
         )
