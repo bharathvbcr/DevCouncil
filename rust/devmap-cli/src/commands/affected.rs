@@ -58,13 +58,37 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         DaemonQueryOutcome::Fallback => {}
     }
     let store = open_for_read(cli)?;
-    let report = store.engine().affected_tests_with_cursor(
+    let mut report = store.engine().affected_tests_with_cursor(
         targets,
         *budget,
         *min_confidence,
         *depth,
         parsed_cursor.as_ref(),
     )?;
+    match &store {
+        ReadStore::Plain(plain) => {
+            let root = std::path::absolute(cli.root_hint())
+                .unwrap_or_else(|_| cli.root_hint().to_path_buf());
+            dc_regress_store::widen_affected_tests_report(
+                plain,
+                None,
+                &root,
+                *depth,
+                *min_confidence,
+                &mut report,
+            );
+        }
+        ReadStore::Stacked(stacked) => {
+            dc_regress_store::widen_affected_tests_report(
+                stacked.base_store(),
+                Some(stacked),
+                stacked.worktree_root(),
+                *depth,
+                *min_confidence,
+                &mut report,
+            );
+        }
+    }
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {

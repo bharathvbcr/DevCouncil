@@ -69,14 +69,15 @@ pub mod change;
 pub mod history;
 pub mod join;
 pub mod rank;
+pub mod rust_tests;
 pub mod slice;
 pub mod suspects;
 
 pub use blame::{BlameLine, BlameRefusal, FileBlame};
 pub use blast::{
-    blast, AffectedTestFile, BlastReport, ImpactedFile, ImpactedModule, ImpactedSymbol,
-    NonSymbolKind, Owner, SeedSymbol, TestSignal, UnattributedChange, UnattributedReason,
-    DEFAULT_BLAST_DEPTH,
+    blast, AffectedTestFile, AffectedTestReason, BlastReport, ImpactedFile, ImpactedModule,
+    ImpactedSymbol, NonSymbolKind, Owner, SeedSymbol, TestSignal, UnattributedChange,
+    UnattributedReason, DEFAULT_BLAST_DEPTH,
 };
 pub use blob::BlobReader;
 pub use budget::{Budget, Exhausted};

@@ -43,4 +43,4 @@ Every `docs/research/<topic>.md` file must include these headings:
 | `hybrid-enrich` | `DEVMAP_EXP_HYBRID_ENRICH` | `env` | `iterate` | `devmap-resolve` | [hybrid-enrich.md](hybrid-enrich.md) |
 | `suspects-fusion` | `DEVMAP_EXP_SUSPECTS_FUSION` | `env` | `active` | `dc-regress` | [suspects-fusion.md](suspects-fusion.md) |
 | `impact-resolver` | `DEVMAP_EXP_IMPACT_RESOLVER` | `env` | `drop` | `devmap-resolve` | [impact-resolver.md](impact-resolver.md) |
-| `test-selection` | `DEVMAP_EXP_TEST_SELECTION` | `env` | `active` | `dc-regress` | [test-selection.md](test-selection.md) |
+| `test-selection` | `DEVMAP_EXP_TEST_SELECTION` | `env` | `adopt` | `dc-regress` | [test-selection.md](test-selection.md) |
