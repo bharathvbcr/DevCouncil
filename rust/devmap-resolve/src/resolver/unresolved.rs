@@ -913,7 +913,11 @@ impl Resolver {
             // Written imports outrank the language/prelude table. In
             // particular, `from .missing import len` is an index gap rather
             // than a builtin merely because its spelling matches one.
-            if crate::builtins::is_builtin(family, callee_name) {
+            // The C table names functions. `struct link` is a type, and what
+            // the C library declares as one is in the prelude table above.
+            let a_c_type =
+                family == LangFamily::CStyle && matches!(position, UsePosition::Type { .. });
+            if !a_c_type && self.names_a_builtin(family, callee_name) {
                 return UnresolvedClass::Builtin;
             }
             if family == LangFamily::Swift && !self.swift_can_name(file_path, callee_name) {
