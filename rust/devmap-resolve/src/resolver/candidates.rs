@@ -19,7 +19,25 @@ impl Resolver {
             .get(name)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let hidden_somewhere = self.names_with_unexported.contains(name);
+        let listed = self.names_with_unexported.contains(name);
+        // Every asking file records its own read of each declaration's
+        // visibility. The shared set below cannot do it for them: the file that
+        // computes it reads nothing about its own declarations, and one of
+        // those losing its export changes the answer for every other file.
+        let mut hidden_somewhere = false;
+        for (path, _, _, identity) in hits {
+            self.unexported_symbols
+                .record_read(&(path.as_str(), identity.as_ref()));
+            if listed
+                && self
+                    .unexported_symbols
+                    .as_untracked()
+                    .contains(&(path.clone(), identity.to_string()))
+            {
+                hidden_somewhere = true;
+                break;
+            }
+        }
         let dir_buf: Cow<'_, str>;
         let view = if family == LangFamily::Go && !Self::go_name_is_exported(name) {
             dir_buf = Self::parent_dir_cow(file);
@@ -174,7 +192,7 @@ impl Resolver {
         if let Some(known) = guard.sets.get(&key_ref as &dyn CandidateKeyLike) {
             // Another worker inserted this exact key while we computed it.
             // Do not double-charge budgets; `finish_sorted()` already
-            // propagated the identical dependency buckets into our frame.
+            // propagated the buckets this file's own computation read.
             return Ok(Arc::clone(known));
         }
         charge(
@@ -1571,6 +1589,99 @@ mod unexported_and_candidate_cache_tests {
         assert_eq!(
             parallel_degraded.unresolved,
             serial_degraded.result.unresolved
+        );
+    }
+
+    #[derive(Default)]
+    struct ReuseSink(BTreeMap<String, crate::resolver::ReusedFileResolution>);
+
+    impl ResolutionChunkSink for ReuseSink {
+        fn reset_for_retry(&mut self) -> Result<(), String> {
+            self.0.clear();
+            Ok(())
+        }
+
+        fn accept_chunk(&mut self, chunk: Vec<ChunkFileOutput<'_>>) -> Result<(), String> {
+            for item in chunk {
+                self.0.insert(
+                    item.file_path.to_string(),
+                    crate::resolver::ReusedFileResolution {
+                        content_hash: item.content_hash,
+                        edges: item.edges,
+                        unresolved: item.unresolved,
+                        package_groups: item.package_groups,
+                        index_deps: item.index_deps,
+                    },
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// A shared candidate set is computed by whichever file asks first. A
+    /// declaring file needs no visibility answer about its own declaration, so
+    /// the set it leaves behind must still name that dependency for the files
+    /// that do.
+    #[test]
+    fn a_reused_caller_is_invalidated_when_a_declaration_loses_its_export() {
+        let caller = extract_file("src/Caller.swift", "class D { func baz() { foo() } }\n");
+        let declaring = |access: &str| {
+            extract_file(
+                "src/Declaring.swift",
+                &format!(
+                    "class C {{ {access}func foo() {{}} }}\n\
+                     class E {{ func bar() {{ foo() }} func a() {{}} func b() {{}} \
+                     func c() {{}} func d() {{}} }}\n"
+                ),
+            )
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("1-thread pool");
+        let run = |exts: &[devmap_extract::model::Extraction],
+                   reused: &BTreeMap<String, crate::resolver::ReusedFileResolution>| {
+            let mut resolver = Resolver::new();
+            resolver.index_extractions(exts);
+            let mut seam_state = SeamIndexState::default();
+            for ext in exts {
+                seam_state.insert_file(ext);
+            }
+            let mut sink = ReuseSink::default();
+            pool.install(|| {
+                resolver.resolve_all_streaming_from_chunks_with_limits_reusing(
+                    exts.len(),
+                    &seam_state,
+                    ResolutionLimits::default(),
+                    reused,
+                    4,
+                    |start, count| Ok(exts[start..(start + count).min(exts.len())].to_vec()),
+                    &mut sink,
+                )
+            })
+            .expect("streamed resolve");
+            sink.0
+        };
+        let targets = |file: &crate::resolver::ReusedFileResolution| {
+            format!("{:?} {:?}", file.edges, file.unresolved)
+        };
+        let free = extract_file("src/Free.swift", "func foo() {}\n");
+
+        let before = run(
+            &[declaring(""), caller.clone(), free.clone()],
+            &BTreeMap::new(),
+        );
+        let after = [declaring("private "), caller.clone(), free];
+        let cold = run(&after, &BTreeMap::new());
+        assert_ne!(
+            targets(&before["src/Caller.swift"]),
+            targets(&cold["src/Caller.swift"]),
+            "the edit must change the caller's answer for this to test anything"
+        );
+        let warm = run(&after, &before);
+        assert_eq!(
+            targets(&warm["src/Caller.swift"]),
+            targets(&cold["src/Caller.swift"])
         );
     }
 }
