@@ -799,6 +799,169 @@ fn a_field_that_was_already_missing_does_not_block() {
     assert_eq!(verdict("a new client that reads it"), "blocking");
 }
 
+/// Builds `base` and then `head` over it, and says what breaking-check finds:
+/// the verdict and the codes. A file without text is deleted.
+fn verdict_of(tag: &str, base: &[(&str, &str)], head: &[(&str, &str)]) -> String {
+    let repo = ScratchRepo::new(tag);
+    for (what, files) in [("base", base), ("head", head)] {
+        for (path, text) in files {
+            if text.is_empty() {
+                fs::remove_file(repo.root.join(path)).unwrap();
+            } else {
+                write(&repo, path, text);
+            }
+        }
+        repo.commit(what);
+    }
+    repo.build();
+    let report = json_report(&repo, &["breaking-check", "--base", "HEAD~1"]);
+    let codes = report["degraded"].as_array().unwrap().iter();
+    let codes = codes.map(|reason| reason["code"].as_str().unwrap());
+    let verdict = report["verdict"].as_str().unwrap();
+    Vec::from_iter([verdict].into_iter().chain(codes)).join(" ")
+}
+
+const UNPROVEN: &str = "degraded route_shape_unproven";
+
+/// The handlers stay as they are and the route is given to another one. What the
+/// earlier one returned and the present one does not is in doubt.
+#[test]
+fn an_express_route_that_names_another_handler_is_compared_with_the_earlier_one() {
+    let handlers = "export function getMe() {\n  return { name: 1, age: 2 };\n}\n\
+                    export function getAll() {\n  return { id: 0, name: 1, age: 2 };\n}\n\
+                    export function getMeV2() {\n  return { name: 1 };\n}\n";
+    let app = |import: &str, handler: &str| {
+        format!(
+            "import express from 'express';\n{import}\nconst app = express();\n\
+             app.get('/api/me', {handler});\n"
+        )
+    };
+    let here = |handler: &str| app(handlers, handler);
+    let there = |handler: &str| app("import { getMe, getAll, getMeV2 } from './h';", handler);
+    let (age, size) = (web_client("age"), web_client("size"));
+    let check = |tag: &str, base: &str, head: &str, client: &str| {
+        let base = [("s.ts", base), ("h.ts", handlers), ("web.ts", client)];
+        verdict_of(tag, &base, &[("s.ts", head)])
+    };
+    for (n, file) in [&here as &dyn Fn(&str) -> String, &there]
+        .into_iter()
+        .enumerate()
+    {
+        let to = |what: &str, handler: &str, client: &str| {
+            let tag = format!("express-{what}-{n}");
+            check(&tag, &file("getMe"), &file(handler), client)
+        };
+        assert_eq!(to("lost", "getMeV2", &age), UNPROVEN, "{n}");
+        assert_eq!(to("kept", "getAll", &age), "pass", "{n}");
+        assert_eq!(to("never", "getMeV2", &size), "pass", "{n}");
+        assert_eq!(to("wrapped", "wrap(getMe)", &age), "pass", "{n}");
+        assert_eq!(to("other", "wrap(getMeV2)", &age), UNPROVEN, "{n}");
+        assert_eq!(to("same", "auth, getMe", &size), "pass", "{n}");
+    }
+    let inline = here("(req, res) => res.json({ name: 1, age: 2 })");
+    assert_eq!(check("express-in", &here("getMe"), &inline, &age), "pass");
+    let out = check("express-out", &inline, &here("getMeV2"), &age);
+    assert_eq!(out, UNPROVEN);
+
+    // The name stays, and comes from another module.
+    let v2 = "export function getMe() {\n  return { name: 1 };\n}\n";
+    let from = |module: &str| app(&format!("import {{ getMe }} from '{module}';"), "getMe");
+    let (old, new) = (from("./h"), from("./v2"));
+    for (client, found) in [(&age, UNPROVEN), (&size, "pass")] {
+        let base = [("h.ts", handlers), ("v2.ts", v2), ("web.ts", client)];
+        let base = [&base[..], &[("s.ts", &old)]].concat();
+        assert_eq!(
+            verdict_of("express-module", &base, &[("s.ts", &new)]),
+            found
+        );
+    }
+}
+
+/// As above, for a decorator that moves.
+#[test]
+fn a_flask_route_that_moves_to_another_handler_is_compared_with_the_earlier_one() {
+    let app = "from flask import Flask\napp = Flask(__name__)\n";
+    let handler = |bound: bool, name: &str, body: &str| {
+        let route = if bound { "@app.route('/api/me')\n" } else { "" };
+        format!("{route}def {name}():\n    return {body}\n")
+    };
+    let me = |bound: bool| handler(bound, "me", "{'name': 1, 'age': 2}");
+    let v2 = |bound: bool| handler(bound, "me_v2", "{'name': 1}");
+    let all = |bound: bool| handler(bound, "everyone", "{'age': 2, 'name': 1}");
+    let file = |handlers: &[String]| format!("{app}{}", handlers.concat());
+    let (age, size) = (web_client("age"), web_client("size"));
+
+    // In one file: a switch, and a route that loses one of its two handlers.
+    for (tag, base, head) in [
+        ("switch", [me(true), v2(false)], [me(false), v2(true)]),
+        ("one-of-two", [me(true), v2(true)], [me(false), v2(true)]),
+    ] {
+        let (base, head) = (file(&base), file(&head));
+        for (client, found) in [(&age, UNPROVEN), (&size, "pass")] {
+            let base = [("s.py", base.as_str()), ("web.ts", client)];
+            assert_eq!(verdict_of(tag, &base, &[("s.py", &head)]), found, "{tag}");
+        }
+        // A client that goes on reading what the earlier handler wrote out breaks.
+        let base = [("s.py", base.as_str()), ("web.ts", &age)];
+        let client = web_client("age + 1");
+        let head = [("s.py", head.as_str()), ("web.ts", &client)];
+        assert_eq!(verdict_of(tag, &base, &head), "blocking", "{tag}");
+    }
+    let base = file(&[me(true), all(false)]);
+    let base = [("s.py", base.as_str()), ("web.ts", &age)];
+    let head = file(&[me(false), all(true)]);
+    assert_eq!(verdict_of("kept", &base, &[("s.py", &head)]), "pass");
+
+    // To a handler in another file.
+    let (from, to) = (file(&[me(true)]), file(&[me(false)]));
+    let other = |bound: bool| file(&[v2(bound)]);
+    for (client, found) in [(&age, UNPROVEN), (&size, "pass")] {
+        let base = [
+            ("s.py", from.as_str()),
+            ("t.py", &other(false)),
+            ("web.ts", client),
+        ];
+        let head = [("s.py", to.as_str()), ("t.py", &other(true))];
+        assert_eq!(verdict_of("across", &base, &head), found);
+    }
+
+    // Two services have the path. An edit of one says nothing about the other.
+    let one = file(&[me(true), all(false)]);
+    let base = [
+        ("s.py", one.as_str()),
+        ("t.py", &other(true)),
+        ("web.ts", &age),
+    ];
+    let head = file(&[me(false), all(true)]);
+    assert_eq!(verdict_of("two", &base, &[("s.py", &head)]), "pass");
+}
+
+/// `b.ts` starts to read a field that was missing all along. `a.ts` stops reading
+/// it and still calls the route, so a part of it may have moved to `b.ts`.
+#[test]
+fn a_new_reader_is_not_hidden_by_a_client_that_stops_reading() {
+    let (missing, name) = (flask_app("{'name': 1}"), web_client("name"));
+    let age = web_client("age");
+    let base = [("app.py", missing.as_str()), ("a.ts", &age)];
+    let stops = [("a.ts", name.as_str()), ("b.ts", &age)];
+    assert_eq!(verdict_of("stops", &base, &stops), UNPROVEN);
+    // It no longer calls the route, or is gone.
+    let moved = [("a.ts", "export const n = 1;\n"), ("b.ts", &age)];
+    assert_eq!(verdict_of("moved", &base, &moved), "pass");
+    assert_eq!(
+        verdict_of("deleted", &base, &[("a.ts", ""), ("b.ts", &age)]),
+        "pass"
+    );
+    // More start to read it than can have moved.
+    let two = [&stops[..], &[("c.ts", &age)]].concat();
+    assert_eq!(verdict_of("two-start", &base, &two), "blocking");
+    // The field was there before, so a client that moved breaks as well.
+    let aged = flask_app("{'name': 1, 'age': 2}");
+    let base = [("app.py", aged.as_str()), ("a.ts", &age)];
+    let head = [&stops[..], &[("app.py", &missing)]].concat();
+    assert_eq!(verdict_of("both", &base, &head), "blocking");
+}
+
 /// The change takes a key out of the response and leaves the client that reads
 /// it as it was. That is no proven break, and never a pass.
 #[test]

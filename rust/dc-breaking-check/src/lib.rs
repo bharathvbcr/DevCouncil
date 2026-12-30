@@ -5,6 +5,7 @@
 //! with updated-in-diff separation, and API route contract checks (`api_impact`
 //! and `shape_check`) over arbitrary git commit ranges and in-memory buffers.
 
+mod bindings;
 mod cache;
 pub mod callers;
 pub mod engine;

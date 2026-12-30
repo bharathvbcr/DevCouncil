@@ -16,6 +16,7 @@ use devmap_query::{Cancel, StackedStore};
 use devmap_store::Store;
 use serde_json::{json, Value};
 
+use crate::bindings::{bindings, Binding};
 use crate::git::normalize_path;
 use crate::model::{CachedSymbolDecl, DegradedReason, RouteContractFinding};
 use crate::returns::HandlerText;
@@ -169,7 +170,14 @@ fn evaluate_route_contracts_over_graph(
     // it no longer returns.
     let mut concerned: BTreeSet<&str> = changed_files.iter().map(String::as_str).collect();
     let mut unproven = BTreeSet::new();
-    let mut versions = Versions::new(repo_root, changed, &budget.cancel);
+    let mut versions = Versions::new(repo_root, graph, changed, &budget.cancel);
+    // Without a client that reads a key there is nothing to lose.
+    let mut routes = mapped["routes"].as_array().into_iter().flatten();
+    let rebound_files = if routes.any(|row| !keys_read(row).is_empty()) {
+        versions.bindings()
+    } else {
+        Vec::new()
+    };
     let mut findings = Vec::new();
     // One check per route, in the order of the map.
     let rows = mapped["routes"].as_array().into_iter().flatten();
@@ -209,10 +217,12 @@ fn evaluate_route_contracts_over_graph(
                 .unwrap_or(false)
         });
 
-        if !handler_touched && !consumer_touched {
+        let rebound = Rebound::of(row, &rebound_files);
+        let is_rebound = rebound.unreadable || !rebound.dropped.is_empty();
+        if !handler_touched && !consumer_touched && !is_rebound {
             continue;
         }
-        if handler_touched {
+        if handler_touched || is_rebound {
             concerned.extend(unsearched.iter().map(String::as_str));
         }
         // Without a client there is nothing to compare the keys with.
@@ -222,14 +232,8 @@ fn evaluate_route_contracts_over_graph(
 
         // Read by pattern, a handler can seem to have lost a key that it still
         // returns, so what it lost is a reason to look and not a proven break.
-        let read: BTreeSet<&str> = row["consumers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|client| client["accessed_keys"].as_array().into_iter().flatten())
-            .filter_map(Value::as_str)
-            .collect();
-        let edit = versions.edit_of(&handlers);
+        let read = keys_read(row);
+        let edit = versions.edit_of(&handlers, &rebound);
         let mut unsure = edit.keys_in_doubt(&read);
 
         // A client that starts to read a key no handler writes out is a break,
@@ -243,10 +247,11 @@ fn evaluate_route_contracts_over_graph(
             let missing = check["missing_in_handler"].as_array().into_iter().flatten();
             for key in missing.filter_map(Value::as_str) {
                 let readers = readers_of(row, key);
-                let route = (row["path"].as_str().unwrap_or(""), verb.as_str());
-                let starts = versions.reading_starts(key, &readers, route, handler_touched);
+                let wrote_out = edit.wrote_out.contains(key);
+                let starts =
+                    versions.reading_starts(key, &readers, row, handler_touched, wrote_out);
                 let changed_reader = readers.iter().any(|path| changed_files.contains(*path));
-                if starts == Some(false) && !(changed_reader && edit.wrote_out.contains(key)) {
+                if starts == Some(false) && !(changed_reader && wrote_out) {
                     continue;
                 }
                 if starts.is_some() && writes_keys_out && !mentioned.contains(key) {
@@ -296,6 +301,15 @@ fn evaluate_route_contracts_over_graph(
     }))
 }
 
+/// The keys that clients read from the route of `row`.
+fn keys_read(row: &Value) -> BTreeSet<&str> {
+    let clients = row["consumers"].as_array().into_iter().flatten();
+    clients
+        .flat_map(|client| client["accessed_keys"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect()
+}
+
 /// The files that read `key` from the route of `row`.
 fn readers_of<'a>(row: &'a Value, key: &str) -> BTreeSet<&'a str> {
     let clients = row["consumers"].as_array().into_iter().flatten();
@@ -317,7 +331,7 @@ struct HandlerEdit {
     /// What a handler named or wrote out before and none does now.
     lost: BTreeSet<String>,
     /// The handlers now, when one of them has no earlier version: it is new, or it
-    /// was moved or renamed.
+    /// was moved or renamed. Also when the one it replaced was not found.
     appeared: Option<HandlerText>,
     /// The fields that the changed handlers wrote out before.
     wrote_out: BTreeSet<String>,
@@ -325,6 +339,13 @@ struct HandlerEdit {
 }
 
 impl HandlerEdit {
+    /// Adds what `old` could return and `now` cannot.
+    fn lose(&mut self, old: &HandlerText, now: &HandlerText) {
+        let unnamed = old.words.difference(&now.words);
+        let unwritten = old.returned.iter().filter(|field| !now.can_return(field));
+        self.lost.extend(unnamed.chain(unwritten).cloned());
+    }
+
     /// Which of the keys that clients `read` this change may have taken away.
     fn keys_in_doubt(&self, read: &BTreeSet<&str>) -> BTreeSet<String> {
         let gone = |key: &str| {
@@ -340,9 +361,71 @@ impl HandlerEdit {
     }
 }
 
+/// The routes that one changed file registers.
+struct FileBindings {
+    path: String,
+    /// `None` when the earlier version could not be read.
+    before: Option<Vec<Binding>>,
+    now: Vec<Binding>,
+}
+
+/// A handler that a file bound to a route before the change and does not now.
+struct Dropped<'a> {
+    path: &'a str,
+    binding: &'a Binding,
+    /// Whether the route is the one it served, and not another one of the same
+    /// path that was there before as well.
+    replaced: bool,
+}
+
+/// How a change bound one route to other handlers.
+#[derive(Default)]
+struct Rebound<'a> {
+    dropped: Vec<Dropped<'a>>,
+    /// The present registrations in the file of the route, when that changed.
+    now: Vec<&'a Binding>,
+    /// The earlier registrations in the file of the route could not be read.
+    unreadable: bool,
+}
+
+impl<'a> Rebound<'a> {
+    fn of(row: &Value, files: &'a [FileBindings]) -> Self {
+        let mut rebound = Self::default();
+        let is_home = |file: &FileBindings| row["file"] == file.path.as_str();
+        let home = files.iter().find(|file| is_home(file));
+        let home_before = home.and_then(|file| file.before.as_ref());
+        let is_new = home_before.is_some_and(|all| !all.iter().any(|b| b.is_for(row)));
+        for file in files {
+            let now = file.now.iter().filter(|binding| binding.is_for(row));
+            let now: Vec<&Binding> = now.collect();
+            let own = is_home(file);
+            // A route of the same path in another file is another route, unless
+            // that file gave it up.
+            if own || now.is_empty() {
+                let before = file.before.iter().flatten().filter(|b| b.is_for(row));
+                let gone = before.filter(|old| !now.iter().any(|b| b.same_handler(old)));
+                rebound.dropped.extend(gone.map(|binding| Dropped {
+                    path: &file.path,
+                    binding,
+                    replaced: own || is_new,
+                }));
+            }
+            if own {
+                rebound.unreadable = file.before.is_none();
+                rebound.now = now;
+            }
+        }
+        rebound
+    }
+}
+
+/// How many files are searched for a handler that a route no longer names.
+const MAX_HANDLER_FILES: usize = 16;
+
 /// Reads files as they are and as they were, each one once.
 struct Versions<'a> {
     repo_root: &'a Path,
+    graph: &'a Value,
     changed: ChangedFiles<'a>,
     cancel: &'a Cancel,
     now: BTreeMap<String, Option<String>>,
@@ -352,9 +435,15 @@ struct Versions<'a> {
 }
 
 impl<'a> Versions<'a> {
-    fn new(repo_root: &'a Path, changed: ChangedFiles<'a>, cancel: &'a Cancel) -> Self {
+    fn new(
+        repo_root: &'a Path,
+        graph: &'a Value,
+        changed: ChangedFiles<'a>,
+        cancel: &'a Cancel,
+    ) -> Self {
         Self {
             repo_root,
+            graph,
             changed,
             cancel,
             now: BTreeMap::new(),
@@ -363,22 +452,29 @@ impl<'a> Versions<'a> {
         }
     }
 
-    /// Whether more files read `key` from `route` (its path and verb) than before
-    /// the change. `readers` are those that do now, as they are in the worktree.
-    /// They are counted, because a change can move a client to another file. `None`
-    /// when it cannot be told: a file could not be read, or the files read the key
-    /// from another path and `route_can_have_moved`.
+    /// Whether more files read `key` from the route of `row` than before the
+    /// change. `readers` are those that do now, as they are in the worktree. They
+    /// are counted, because a change can move a client to another file. `None` when
+    /// it cannot be told: a file could not be read, the files read the key from
+    /// another path and `route_can_have_moved`, or an earlier reader still calls the
+    /// route. One of its clients may have moved, or it stopped reading the key. When
+    /// the handler `wrote_out` the key before, that makes no difference.
     fn reading_starts(
         &mut self,
         key: &str,
         readers: &BTreeSet<&str>,
-        route: (&str, &str),
+        row: &Value,
         route_can_have_moved: bool,
+        wrote_out: bool,
     ) -> Option<bool> {
+        let part = |name: &str| row[name].as_str().unwrap_or("");
+        let (route, verb) = (part("path"), part("verb"));
+        let clients = row["consumers"].as_array().into_iter().flatten();
+        let clients: BTreeSet<&str> = clients.filter_map(|c| c["path"].as_str()).collect();
         let paths = self.changed.paths.iter().map(String::as_str);
         let others = paths.filter(|path| !readers.contains(path));
         let others = others.filter(|path| devmap_extract::is_indexable_source(path));
-        let (mut from_route, mut from_any) = (0, 0);
+        let (mut from_route, mut from_any, mut in_doubt) = (0, 0, 0);
         for path in readers.iter().copied().chain(others) {
             if from_route == readers.len() {
                 break;
@@ -387,12 +483,18 @@ impl<'a> Versions<'a> {
             let reads = calls.filter(|call| call.accessed_keys.iter().any(|read| read == key));
             let mut reads = reads.peekable();
             from_any += usize::from(reads.peek().is_some());
-            let here = reads.any(|call| site_calls_route(&call.url, &call.verb, route.0, route.1));
-            from_route += usize::from(here);
+            let here = reads.any(|call| site_calls_route(&call.url, &call.verb, route, verb));
+            if here && !wrote_out && !readers.contains(path) && clients.contains(path) {
+                in_doubt += 1;
+            } else {
+                from_route += usize::from(here);
+            }
         }
         if from_route == readers.len() {
             Some(false)
-        } else if route_can_have_moved && from_any >= readers.len() {
+        } else if from_route + in_doubt >= readers.len()
+            || (route_can_have_moved && from_any >= readers.len())
+        {
             None
         } else {
             Some(true)
@@ -404,26 +506,104 @@ impl<'a> Versions<'a> {
             if self.cancel.is_cancelled() {
                 return None;
             }
-            let calls = match (self.changed.before)(path) {
-                Err(_) => None,
-                Ok(None) => Some(Vec::new()),
-                Ok(Some(file)) => Some(scan_file(&file.path, &file.source).rows),
-            };
+            let scan = |file: &FileBefore| scan_file(&file.path, &file.source).rows;
+            let before = self.file_before(path);
+            let calls = before.map(|file| file.map(scan).unwrap_or_default());
             self.calls_before.insert(path.to_string(), calls);
         }
         self.calls_before.get(path)?.as_deref()
+    }
+
+    /// A file before the change. `None` when it could not be read.
+    fn file_before(&mut self, path: &str) -> Option<Option<&FileBefore>> {
+        if !self.before.contains_key(path) {
+            let before = (self.changed.before)(path).map_err(|_| ());
+            self.before.insert(path.to_string(), before);
+        }
+        self.before.get(path)?.as_ref().ok().map(Option::as_ref)
+    }
+
+    fn source_now(&mut self, path: &str) -> Option<&str> {
+        let root = self.repo_root;
+        let source = self.now.entry(path.to_string()).or_insert_with(|| {
+            let limit = devmap_extract::MAX_SOURCE_BYTES;
+            devmap_extract::safe_fs::read_repo_source(Some(root), path, limit).ok()
+        });
+        source.as_deref()
+    }
+
+    /// The changed files that register a route, or that may have done so.
+    fn bindings(&mut self) -> Vec<FileBindings> {
+        let mut files = Vec::new();
+        for path in self.changed.paths {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            if !devmap_extract::is_indexable_source(path) {
+                continue;
+            }
+            let read = |file: &FileBefore| bindings(&file.path, &file.source);
+            let before = self.file_before(path);
+            let before = before.map(|file| file.map(read).unwrap_or_default());
+            let now = self.source_now(path).map(|source| bindings(path, source));
+            let now = now.unwrap_or_default();
+            if !now.is_empty() || before.as_ref().is_none_or(|before| !before.is_empty()) {
+                let path = path.clone();
+                files.push(FileBindings { path, before, now });
+            }
+        }
+        files
+    }
+
+    /// The declarations of `name` in one file before the change. `None` when they
+    /// could not be read.
+    fn declared_before(&mut self, path: &str, name: &str) -> Option<Vec<HandlerText>> {
+        let Some(file) = self.file_before(path)? else {
+            return Some(Vec::new());
+        };
+        let decls = file.decls.iter().filter(|decl| decl.name == name);
+        decls.map(|decl| text_of_decl(file, decl)).collect()
+    }
+
+    /// What a handler that a file no longer binds was before the change: one text
+    /// for each declaration that it can be, and none when it cannot be told.
+    fn handler_before(&mut self, dropped: &Dropped<'_>, now: &[&Binding]) -> Vec<HandlerText> {
+        let (path, binding) = (dropped.path, dropped.binding);
+        let name = binding.handler.as_str();
+        if name.is_empty() {
+            // It is a function, or it wraps one that is written elsewhere.
+            let stays = now.iter().any(|now| binding.wraps(&now.handler));
+            let known = stays || binding.is_inline;
+            let text = known.then(|| binding.arguments.clone());
+            return text.into_iter().collect();
+        }
+        if !binding.is_imported() {
+            match self.declared_before(path, name) {
+                Some(found) if found.is_empty() => {}
+                found => return found.unwrap_or_default(),
+            }
+        }
+        let graph = self.graph;
+        let nodes = graph["nodes"].as_array().into_iter().flatten();
+        let named = nodes.filter(|node| node["name"] == name && node["kind"] != "file");
+        let mut files: BTreeSet<&str> = named.filter_map(|node| node["path"].as_str()).collect();
+        if files.len() > MAX_HANDLER_FILES {
+            return Vec::new();
+        }
+        let changed = self.changed.paths.iter().map(String::as_str);
+        files.extend(changed.filter(|path| devmap_extract::is_indexable_source(path)));
+        let found = files
+            .into_iter()
+            .map(|path| self.declared_before(path, name))
+            .collect::<Option<Vec<_>>>();
+        found.unwrap_or_default().concat()
     }
 
     /// One handler. `None` when its lines are not known, as in an index that is
     /// older than the file.
     fn text_now(&mut self, handler: &Value) -> Option<HandlerText> {
         let path = handler["path"].as_str()?;
-        let root = self.repo_root;
-        let source = self.now.entry(path.to_string()).or_insert_with(|| {
-            let limit = devmap_extract::MAX_SOURCE_BYTES;
-            devmap_extract::safe_fs::read_repo_source(Some(root), path, limit).ok()
-        });
-        let text = handler_text(source.as_deref()?, handler)?;
+        let text = handler_text(self.source_now(path)?, handler)?;
         Some(HandlerText::read(path, &text))
     }
 
@@ -432,9 +612,15 @@ impl<'a> Versions<'a> {
         HandlerText::join(handlers.iter().filter_map(|handler| self.text_now(handler)))
     }
 
-    fn edit_of(&mut self, handlers: &[&Value]) -> HandlerEdit {
+    fn edit_of(&mut self, handlers: &[&Value], rebound: &Rebound<'_>) -> HandlerEdit {
         let mut edit = HandlerEdit::default();
-        let now = self.text_of(handlers);
+        let mut now = self.text_of(handlers);
+        // The graph has no handler for a registration that does not name one.
+        if !rebound.dropped.is_empty() {
+            let unnamed = rebound.now.iter().filter(|b| b.handler.is_empty());
+            let unnamed = unnamed.map(|b| b.arguments.clone());
+            now = HandlerText::join(unnamed.chain([now]));
+        }
         for handler in handlers {
             let path = handler["path"].as_str().unwrap_or_default();
             // The keys of a secret file are not read, here or by the shape check.
@@ -445,21 +631,36 @@ impl<'a> Versions<'a> {
                 edit.unreadable = true;
                 continue;
             }
-            let read = self.changed.before;
-            let before = self.before.entry(path.to_string());
-            match before.or_insert_with(|| read(path).map_err(|_| ())) {
-                Err(()) => edit.unreadable = true,
-                Ok(before) => {
-                    let old = before.as_ref();
-                    let Some(old) = old.and_then(|file| text_before(file, path, handler)) else {
-                        edit.appeared = Some(now.clone());
-                        continue;
-                    };
-                    let unnamed = old.words.difference(&now.words);
-                    let unwritten = old.returned.iter().filter(|field| !now.can_return(field));
-                    edit.lost.extend(unnamed.chain(unwritten).cloned());
-                    edit.wrote_out.extend(old.returned);
-                }
+            let Some(before) = self.file_before(path) else {
+                edit.unreadable = true;
+                continue;
+            };
+            let Some(old) = before.and_then(|file| text_before(file, path, handler)) else {
+                edit.appeared = Some(now.clone());
+                continue;
+            };
+            edit.lose(&old, &now);
+            edit.wrote_out.extend(old.returned);
+        }
+        if rebound.unreadable {
+            edit.appeared = Some(now.clone());
+        }
+        for dropped in &rebound.dropped {
+            // A registration that now wraps the handler still binds it.
+            let name = &dropped.binding.handler;
+            if rebound.now.iter().any(|b| b.wraps(name)) {
+                continue;
+            }
+            let old = self.handler_before(dropped, &rebound.now);
+            if old.is_empty() {
+                edit.appeared = Some(now.clone());
+                continue;
+            }
+            let is_known = old.len() == 1 && dropped.replaced;
+            let old = HandlerText::join(old);
+            edit.lose(&old, &now);
+            if is_known {
+                edit.wrote_out.extend(old.returned);
             }
         }
         edit
@@ -475,9 +676,13 @@ fn text_before(before: &FileBefore, path: &str, handler: &Value) -> Option<Handl
         let own = decl.qualified_name.as_str();
         own.strip_prefix(before.path.as_str()).unwrap_or(own) == name
     })?;
-    let span = json!({"path": before.path, "line": decl.start_line, "end_line": decl.end_line});
-    let text = handler_text(&before.source, &span)?;
-    Some(HandlerText::read(&before.path, &text))
+    text_of_decl(before, decl)
+}
+
+fn text_of_decl(file: &FileBefore, decl: &CachedSymbolDecl) -> Option<HandlerText> {
+    let span = json!({"path": file.path, "line": decl.start_line, "end_line": decl.end_line});
+    let text = handler_text(&file.source, &span)?;
+    Some(HandlerText::read(&file.path, &text))
 }
 
 #[cfg(test)]
