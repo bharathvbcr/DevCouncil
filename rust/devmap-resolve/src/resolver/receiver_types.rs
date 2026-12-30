@@ -4723,7 +4723,7 @@ impl Resolver {
     /// Whether a file belongs to the crate `file` belongs to: they share a
     /// crate root, or, when the module graph places either in none, the same
     /// manifest. A file neither can place shares a crate with nothing.
-    pub(super) fn rust_same_crate_as(&self, file: &str) -> impl Fn(&str) -> bool + '_ {
+    fn rust_same_crate_as(&self, file: &str) -> impl Fn(&str) -> bool + '_ {
         let file_roots = self.rust_module_graph.crate_roots_of(file);
         let file_crate_key = self.rust_crate_key(file);
         move |other| {

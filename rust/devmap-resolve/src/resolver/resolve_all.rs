@@ -597,22 +597,6 @@ pub struct ResolutionEdgesSnapshot {
     pub unresolved: Vec<UnresolvedReference>,
 }
 
-/// The file whose `resolve_single_file` owns and emits `edge`.
-///
-/// Most edges are emitted while resolving `source_file`. Cross-file `Contains`
-/// edges (e.g. a split-file Go receiver method or Rust `impl` method linked to
-/// its declaring type in another file) are emitted while resolving `target_file`
-/// (the file declaring the method), so delta retention keys `Contains` edges by
-/// `target_file`.
-#[inline]
-fn edge_owner_file(edge: &ResolvedEdge) -> &str {
-    if edge.edge_kind == EdgeKind::Contains {
-        edge.target_file.as_str()
-    } else {
-        edge.source_file.as_str()
-    }
-}
-
 impl ResolutionEdgesSnapshot {
     pub fn write_borrowed<W: std::io::Write>(
         mut writer: W,
@@ -644,7 +628,7 @@ impl ResolutionEdgesSnapshot {
     pub fn apply_delta(&mut self, patch: DeltaResolutionPatch) -> ResolutionResult {
         let old_edges = std::mem::take(&mut self.edges);
         let retained_edges = old_edges.into_iter().filter(|e| {
-            !patch.removed_or_target.contains(edge_owner_file(e))
+            !patch.removed_or_target.contains(e.source_file.as_str())
                 && e.edge_kind != EdgeKind::WiredTo
         });
         self.edges = merge_sorted_edges(retained_edges, patch.new_edges.into_iter());
@@ -1928,7 +1912,7 @@ impl Resolver {
 
         let old_edges = std::mem::take(&mut prior_state.edges);
         let retained_edges = old_edges.into_iter().filter(|e| {
-            !removed_or_target.contains(edge_owner_file(e)) && e.edge_kind != EdgeKind::WiredTo
+            !removed_or_target.contains(e.source_file.as_str()) && e.edge_kind != EdgeKind::WiredTo
         });
         prior_state.edges = merge_sorted_edges(retained_edges, new_edges.into_iter());
 
@@ -1951,261 +1935,6 @@ impl Resolver {
             self.dangling_contains_sources_in_edges(&prior_state.edges)
         );
         Ok(prior_state.usage)
-    }
-
-    fn resolve_cross_file_parent_type(
-        &self,
-        ext: &Extraction,
-        family: LangFamily,
-        parent: &str,
-        target_symbol: &str,
-    ) -> Option<(String, String, Resolution)> {
-        fn is_declaring_type(kind: SymbolKind) -> bool {
-            matches!(
-                kind,
-                SymbolKind::Struct
-                    | SymbolKind::Class
-                    | SymbolKind::Enum
-                    | SymbolKind::Interface
-                    | SymbolKind::Trait
-            )
-        }
-
-        let (_, raw_tail) = parent.rsplit_once("::")?;
-        let bare_name = raw_tail.split(['<', '[']).next().unwrap_or(raw_tail).trim();
-        if bare_name.is_empty() {
-            return None;
-        }
-
-        // If the parent was unqualified after `{file_path}::` and this file
-        // declares a unique type with that bare name (e.g. inside an inline
-        // module with a qualified name), link directly to it as SameFile.
-        if let Some(after_file) = parent
-            .strip_prefix(ext.file_path.as_str())
-            .and_then(|rest| rest.strip_prefix("::"))
-        {
-            if !after_file.contains("::") {
-                let mut same_file_types = ext
-                    .symbols
-                    .iter()
-                    .filter(|s| s.name == bare_name && is_declaring_type(s.kind))
-                    .map(|s| s.qualified_name.as_str());
-                if let (Some(decl_qname), None) = (same_file_types.next(), same_file_types.next()) {
-                    return Some((
-                        ext.file_path.clone(),
-                        decl_qname.to_string(),
-                        Resolution::SameFile {
-                            target_symbol: target_symbol.to_string(),
-                            target_file: ext.file_path.clone(),
-                        },
-                    ));
-                }
-            }
-        }
-
-        let lookup_imported_type = |name: &str| -> Option<(String, String, Resolution)> {
-            let (target_file, original) = self
-                .import_bindings
-                .get(&ext.file_path)
-                .and_then(|bindings| bindings.get(name))?;
-            if target_file == &ext.file_path {
-                return None;
-            }
-            let lookup_name = if !original.is_empty() && original != "*" && original != "default" {
-                original.as_str()
-            } else {
-                name
-            };
-            let mut hits: Vec<(&str, &str)> = self
-                .symbol_index
-                .get(lookup_name)?
-                .iter()
-                .filter(|(path, kind, cand_family, _)| {
-                    path == target_file && family.admits(*cand_family) && is_declaring_type(*kind)
-                })
-                .map(|(path, _, _, identity)| (path.as_str(), identity.as_ref()))
-                .collect();
-            hits.sort_unstable();
-            hits.dedup();
-            (hits.len() == 1).then(|| {
-                let (decl_file, decl_qname) = hits[0];
-                (
-                    decl_file.to_string(),
-                    decl_qname.to_string(),
-                    Resolution::ImportScoped {
-                        target_symbol: target_symbol.to_string(),
-                        target_file: ext.file_path.clone(),
-                        imported_from: target_file.clone(),
-                    },
-                )
-            })
-        };
-
-        match family {
-            LangFamily::Go => {
-                let pkg_name = self
-                    .go_package_by_file
-                    .get(&ext.file_path)
-                    .cloned()
-                    .or_else(|| go_package_name_of(ext))?;
-                let dir = Self::parent_dir(&ext.file_path);
-                let mut hits: Vec<(&str, &str)> = self
-                    .go_package_symbols
-                    .get(&(dir, pkg_name.clone(), bare_name.to_string()))?
-                    .iter()
-                    .filter(|(file, _, kind)| file != &ext.file_path && is_declaring_type(*kind))
-                    .map(|(file, qname, _)| (file.as_str(), qname.as_str()))
-                    .collect();
-                hits.sort_unstable();
-                hits.dedup();
-                (hits.len() == 1).then(|| {
-                    let (decl_file, decl_qname) = hits[0];
-                    (
-                        decl_file.to_string(),
-                        decl_qname.to_string(),
-                        Resolution::SamePackage {
-                            target_symbol: target_symbol.to_string(),
-                            target_file: ext.file_path.clone(),
-                            package_name: pkg_name,
-                        },
-                    )
-                })
-            }
-            LangFamily::Swift => {
-                let modules = self.swift_module_by_file.get(&ext.file_path)?;
-                let mut hits: Vec<(String, String, String)> = Vec::new();
-                for module in modules {
-                    if let Some(entries) = self
-                        .swift_module_symbols
-                        .get(&(module.clone(), bare_name.to_string()))
-                    {
-                        for (file, qname, kind) in entries {
-                            if file != &ext.file_path && is_declaring_type(*kind) {
-                                hits.push((file.clone(), qname.clone(), module.clone()));
-                            }
-                        }
-                    }
-                }
-                hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                hits.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-                (hits.len() == 1).then(|| {
-                    let (decl_file, decl_qname, module) = hits.into_iter().next().unwrap();
-                    (
-                        decl_file,
-                        decl_qname,
-                        Resolution::SamePackage {
-                            target_symbol: target_symbol.to_string(),
-                            target_file: ext.file_path.clone(),
-                            package_name: module,
-                        },
-                    )
-                })
-            }
-            LangFamily::Rust => {
-                if let Some(resolved) = lookup_imported_type(bare_name) {
-                    return Some(resolved);
-                }
-                if self.names_a_non_local_import(&ext.file_path, bare_name) {
-                    return None;
-                }
-                let candidates: Vec<(&str, &str)> = self
-                    .symbol_index
-                    .get(bare_name)?
-                    .iter()
-                    .filter(|(path, kind, cand_family, _)| {
-                        path != &ext.file_path
-                            && family.admits(*cand_family)
-                            && is_declaring_type(*kind)
-                    })
-                    .map(|(path, _, _, identity)| (path.as_str(), identity.as_ref()))
-                    .collect();
-                if candidates.is_empty() {
-                    return None;
-                }
-                let crate_name = self.rust_crate_key(&ext.file_path).to_string();
-                let parents = self.rust_module_graph.parent_files_of(&ext.file_path);
-                if !parents.is_empty() {
-                    let mut parent_hits: Vec<(&str, &str)> = candidates
-                        .iter()
-                        .copied()
-                        .filter(|(path, _)| parents.iter().any(|p| p == path))
-                        .collect();
-                    parent_hits.sort_unstable();
-                    parent_hits.dedup();
-                    if parent_hits.len() == 1 {
-                        let (decl_file, decl_qname) = parent_hits[0];
-                        return Some((
-                            decl_file.to_string(),
-                            decl_qname.to_string(),
-                            Resolution::SamePackage {
-                                target_symbol: target_symbol.to_string(),
-                                target_file: ext.file_path.clone(),
-                                package_name: crate_name,
-                            },
-                        ));
-                    }
-                    if parent_hits.len() > 1 {
-                        return None;
-                    }
-                }
-                let in_crate = self.rust_same_crate_as(&ext.file_path);
-                let mut same_crate_hits: Vec<(&str, &str)> = candidates
-                    .iter()
-                    .copied()
-                    .filter(|(path, _)| in_crate(path))
-                    .collect();
-                same_crate_hits.sort_unstable();
-                same_crate_hits.dedup();
-                (same_crate_hits.len() == 1).then(|| {
-                    let (decl_file, decl_qname) = same_crate_hits[0];
-                    (
-                        decl_file.to_string(),
-                        decl_qname.to_string(),
-                        Resolution::SamePackage {
-                            target_symbol: target_symbol.to_string(),
-                            target_file: ext.file_path.clone(),
-                            package_name: crate_name,
-                        },
-                    )
-                })
-            }
-            LangFamily::Java | LangFamily::Kotlin | LangFamily::Scala => {
-                if let Some(resolved) = lookup_imported_type(bare_name) {
-                    return Some(resolved);
-                }
-                let pkg = self.jvm_package_by_file.get(&ext.file_path)?;
-                let pkg_files = self
-                    .jvm_package_symbols
-                    .get(&(pkg.clone(), bare_name.to_string()))?;
-                let mut hits: Vec<(&str, &str)> = self
-                    .symbol_index
-                    .get(bare_name)?
-                    .iter()
-                    .filter(|(path, kind, cand_family, _)| {
-                        path != &ext.file_path
-                            && family.admits(*cand_family)
-                            && is_declaring_type(*kind)
-                            && pkg_files.iter().any(|f| f == path)
-                    })
-                    .map(|(path, _, _, identity)| (path.as_str(), identity.as_ref()))
-                    .collect();
-                hits.sort_unstable();
-                hits.dedup();
-                (hits.len() == 1).then(|| {
-                    let (decl_file, decl_qname) = hits[0];
-                    (
-                        decl_file.to_string(),
-                        decl_qname.to_string(),
-                        Resolution::SamePackage {
-                            target_symbol: target_symbol.to_string(),
-                            target_file: ext.file_path.clone(),
-                            package_name: pkg.clone(),
-                        },
-                    )
-                })
-            }
-            _ => lookup_imported_type(bare_name),
-        }
     }
 
     fn resolve_single_file(
@@ -2239,10 +1968,12 @@ impl Resolver {
 
         // Lexical containment. The file owns every symbol declared in it —
         // including nested methods — and a type additionally owns its own
-        // methods. When a method's extracted `parent_symbol` is not declared in
-        // this file (e.g. Go split-file receiver methods or Rust split-file
-        // `impl` blocks), resolve it to the unique declaring type in scope or
-        // omit the type `Contains` edge so no phantom parent is emitted.
+        // methods. A method of a type another file declares (a Go receiver
+        // method, a Rust `impl` block) names a parent this file does not have:
+        // only the file contains it. The edge from the type is left out rather
+        // than written under the declaring file, because the store groups,
+        // compares and replaces edges by source file, so an edit of this file
+        // would leave the old row there.
         let local_symbols: std::collections::HashSet<&str> = ext
             .symbols
             .iter()
@@ -2283,18 +2014,6 @@ impl Resolver {
                             target_symbol: sym.qualified_name.clone(),
                             target_file: ext.file_path.clone(),
                         }),
-                        None,
-                    ));
-                } else if let Some((decl_file, decl_symbol, resolution)) =
-                    self.resolve_cross_file_parent_type(ext, family, parent, &sym.qualified_name)
-                {
-                    edges.push(ResolvedEdge::resolved(
-                        decl_file,
-                        ext.file_path.clone(),
-                        decl_symbol,
-                        sym.qualified_name.clone(),
-                        EdgeKind::Contains,
-                        Arc::new(resolution),
                         None,
                     ));
                 }
