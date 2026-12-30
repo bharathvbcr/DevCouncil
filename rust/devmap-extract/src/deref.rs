@@ -36,6 +36,17 @@
 /// Rust wrappers that are `Deref<Target = T>`.
 pub const RUST_DEREF_TRANSPARENT: &[&str] = &["Arc", "Rc", "Box"];
 
+/// Non-nominal Rust container wrappers that own their own methods and must
+/// never be unwrapped to an inner type without an explicit unwrap nor treated
+/// as a nominal user type by stripping outer generic arguments.
+///
+/// Kept here alongside [`RUST_DEREF_TRANSPARENT`] so `devmap-extract` and
+/// `devmap-resolve` share a single source of truth and cannot drift.
+pub const RUST_NON_NOMINAL_CONTAINERS: &[&str] = &[
+    "Vec", "Option", "Result", "Mutex", "RwLock", "RefCell", "Cell", "Weak", "VecDeque", "HashMap",
+    "BTreeMap", "HashSet", "BTreeSet",
+];
+
 /// The methods a Rust deref-transparent wrapper answers itself when called
 /// with method syntax, and the standard-library module that declares it.
 ///
@@ -247,6 +258,12 @@ mod tests {
             assert!(
                 RUST_DEREF_TRANSPARENT.contains(wrapper),
                 "{wrapper} owns methods but is not transparent"
+            );
+        }
+        for container in RUST_NON_NOMINAL_CONTAINERS {
+            assert!(
+                !RUST_DEREF_TRANSPARENT.contains(container),
+                "{container} cannot be both deref-transparent and a non-nominal container"
             );
         }
     }

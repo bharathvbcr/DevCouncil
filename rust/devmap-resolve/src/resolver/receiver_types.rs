@@ -3213,18 +3213,12 @@ impl Resolver {
             return None;
         }
         let bare = head.rsplit("::").next()?.rsplit('.').next()?.trim();
-        // Container wrappers own their own methods and must never unwrap to T
-        // (see `devmap_extract::deref`) nor resolve parameterized stdlib
-        // collections as nominal user types.
-        const CONTAINER_WRAPPERS: &[&str] = &[
-            "Vec",
-            "Option",
-            "Result",
-            "Mutex",
-            "RwLock",
-            "RefCell",
-            "Cell",
-            "Weak",
+        // Non-Rust container wrappers own their own methods and must never
+        // resolve parameterized stdlib collections as nominal user types.
+        // Rust container wrappers live in
+        // `devmap_extract::deref::RUST_NON_NOMINAL_CONTAINERS` so extractor
+        // and resolver cannot drift.
+        const NON_RUST_CONTAINER_WRAPPERS: &[&str] = &[
             "weak_ptr",
             "List",
             "MutableList",
@@ -3233,7 +3227,9 @@ impl Resolver {
             "Set",
             "MutableSet",
         ];
-        if CONTAINER_WRAPPERS.contains(&bare) {
+        if devmap_extract::deref::RUST_NON_NOMINAL_CONTAINERS.contains(&bare)
+            || NON_RUST_CONTAINER_WRAPPERS.contains(&bare)
+        {
             return None;
         }
         Some(head)

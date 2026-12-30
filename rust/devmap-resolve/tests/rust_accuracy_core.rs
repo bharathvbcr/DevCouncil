@@ -835,3 +835,138 @@ pub fn check_literals(s: String) {
         r.reasons
     );
 }
+
+#[test]
+fn rust_generic_and_lifetime_constructor_and_free_fn_returns_resolve_while_containers_stay_refused()
+{
+    let sub_rs = "\
+pub struct Item;
+pub struct Rt;
+pub struct App<R>(std::marker::PhantomData<R>);
+impl<R> App<R> {
+    pub fn run(&self) {}
+}
+";
+    let main_rs = "\
+pub struct LineBufferReader<'b, R> {
+    _marker: std::marker::PhantomData<(&'b (), R)>,
+}
+impl<'b, R> LineBufferReader<'b, R> {
+    pub fn new() -> LineBufferReader<'b, R> {
+        todo!()
+    }
+    pub fn bstr(&self) -> &[u8] { &[] }
+}
+
+pub struct EventLoop<T>(std::marker::PhantomData<T>);
+impl EventLoop<()> {
+    pub fn new() -> EventLoop<()> { todo!() }
+    pub fn run(&self) {}
+}
+
+pub struct EventName<S>(std::marker::PhantomData<S>);
+impl<S> EventName<S> {
+    pub fn new() -> crate::Result<EventName<S>> { todo!() }
+    pub fn as_str(&self) -> &str { \"\" }
+}
+
+pub struct Harness<'a>(&'a str);
+impl<'a> Harness<'a> {
+    pub fn query(&self) {}
+}
+pub fn open_harness<'a>() -> Harness<'a> { todo!() }
+
+pub struct Response<T>(std::marker::PhantomData<T>);
+impl<T> Response<T> {
+    pub fn status(&self) {}
+}
+pub fn fetch_response() -> Response<sub::Item> { todo!() }
+
+pub fn mock_app() -> sub::App<sub::Rt> { todo!() }
+
+pub struct Node<'a>(&'a str);
+impl<'a> Node<'a> {
+    pub fn kind(&self) {}
+}
+pub fn bounded_parent<'a>() -> Option<Node<'a>> { None }
+
+pub struct Outcome;
+impl Outcome {
+    pub fn finish(&self) {}
+}
+pub fn list_outcomes() -> Vec<Outcome> { Vec::new() }
+pub fn fallible_outcome() -> Result<Outcome, String> { Err(String::new()) }
+pub fn locked_outcome() -> std::sync::Mutex<Outcome> { todo!() }
+
+pub fn exercise() -> Result<(), String> {
+    let reader = LineBufferReader::new();
+    let _ = reader.bstr();
+
+    let el = EventLoop::new();
+    el.run();
+
+    let ev = EventName::new().unwrap();
+    let _ = ev.as_str();
+
+    let h = open_harness();
+    h.query();
+
+    let resp = fetch_response();
+    resp.status();
+
+    let app = mock_app();
+    app.run();
+
+    let node = bounded_parent().unwrap();
+    node.kind();
+
+    let v = list_outcomes();
+    v.finish();
+
+    let res = fallible_outcome();
+    res.finish();
+
+    let m = locked_outcome();
+    m.finish();
+
+    Ok(())
+}
+";
+    let r = resolve(&[("src/sub.rs", sub_rs), ("src/main.rs", main_rs)]);
+    for (target, label) in [
+        (
+            "src/main.rs::LineBufferReader.bstr",
+            "LineBufferReader<'b, R> constructor",
+        ),
+        ("src/main.rs::EventLoop.run", "EventLoop<()> constructor"),
+        (
+            "src/main.rs::EventName.as_str",
+            "unwrapped crate::Result<EventName<S>> constructor",
+        ),
+        ("src/main.rs::Harness.query", "Harness<'a> free fn"),
+        (
+            "src/main.rs::Response.status",
+            "Response<sub::Item> free fn",
+        ),
+        (
+            "src/sub.rs::App.run",
+            "sub::App<sub::Rt> module-qualified free fn",
+        ),
+        (
+            "src/main.rs::Node.kind",
+            "unwrapped Option<Node<'a>> free fn",
+        ),
+    ] {
+        assert!(
+            r.has("src/main.rs::exercise", target),
+            "{label} must resolve to {target}, got edges {:?} unresolved {:?}",
+            r.edges,
+            r.reasons
+        );
+    }
+    assert!(
+        !r.has("src/main.rs::exercise", "src/main.rs::Outcome.finish"),
+        "container wrappers (Vec, un-unwrapped Result, Mutex) must not resolve to Outcome.finish: {:?}",
+        r.edges
+    );
+}
