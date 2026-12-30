@@ -46,6 +46,8 @@ pub(super) struct FileObjects {
     /// Locals this file binds with a default import (`import lg from './m'`):
     /// a value, not a module, whose members are the default export's.
     default_imports: BTreeSet<String>,
+    /// Consts the module exports under their own name.
+    published: BTreeSet<String>,
 }
 
 impl FileObjects {
@@ -88,6 +90,17 @@ impl FileObjects {
                     .push(fact.clone());
             }
         }
+        index.published = ext
+            .exports
+            .iter()
+            .filter(|export| {
+                let name = &export.exported_name;
+                export.module_specifier.is_none()
+                    && export.local_name.as_ref().is_none_or(|local| local == name)
+                    && index.declarations.contains_key(name)
+            })
+            .map(|export| export.exported_name.clone())
+            .collect();
         index
     }
 
@@ -163,6 +176,23 @@ impl Resolver {
         if self.declared_object(module_file, name) {
             return ObjectRef::Object(module_file.to_string(), name.to_string());
         }
+        self.reexported_object(module_file, name)
+    }
+
+    /// The object `ns.name` reads, `ns` being the whole module `module_file`: a
+    /// const the module keeps to itself is not one of its members.
+    fn namespace_object(&self, module_file: &str, name: &str) -> ObjectRef {
+        let published = self
+            .js_objects
+            .get(module_file)
+            .is_some_and(|objects| objects.published.contains(name));
+        if published {
+            return ObjectRef::Object(module_file.to_string(), name.to_string());
+        }
+        self.reexported_object(module_file, name)
+    }
+
+    fn reexported_object(&self, module_file: &str, name: &str) -> ObjectRef {
         if let Some((file, declared)) = self
             .reexport_chains
             .get(&format!("{module_file}::{name}"))
@@ -185,8 +215,11 @@ impl Resolver {
                 return ObjectRef::Unknown;
             }
             return match self.import_bindings_get(file, root) {
-                Some((module_file, _)) => self.object_in_module(module_file, member),
-                None => ObjectRef::Unknown,
+                Some((module_file, "*")) => {
+                    self.namespace_object(module_file, member)
+                }
+                // `theme.colors` of any other import is a property of a value.
+                _ => ObjectRef::Unknown,
             };
         }
         if self.declared_object(file, reference) {

@@ -30,7 +30,7 @@ use devmap_extract::model::{
 
 use super::deps::{
     self, BucketSet, DeclaredSlot, DetHasher, Fingerprint, InternedFingerprint, InternedKey,
-    NotedEntries, ReceiverKey, SpelledKey, TrackedMap, TrackedSet,
+    NotedEntries, ReceiverKey, SpelledKey, TableId, TrackedMap, TrackedSet,
 };
 use super::snapshot::{DeltaIndexOutcome, FileSurfaceDigest};
 use super::{LangFamily, Resolver};
@@ -726,35 +726,20 @@ impl Resolver {
         let mut go_package_symbol_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
         let mut go_package_method_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
 
+        let value_names = Self::js_value_names(ext);
         for sym in &ext.symbols {
             symbol_index_keys.insert(sym.name.clone());
             symbol_index_keys.insert(sym.qualified_name.clone());
             symbol_index_keys.extend(Self::folded_routine_keys(ext, sym));
 
-            let is_swift_enum_case = family == LangFamily::Swift
-                && sym.kind == SymbolKind::Field
-                && !sym.is_member_property();
-            if sym.kind == SymbolKind::Method || is_swift_enum_case || sym.kind == SymbolKind::Field
-            {
-                if let Some(type_name) = sym
-                    .parent_symbol
-                    .as_deref()
-                    .and_then(|parent| parent.rsplit("::").next())
-                    .map(|tail| {
-                        if family == LangFamily::CStyle {
-                            tail.rsplit('.').next().unwrap_or(tail)
-                        } else {
-                            tail
-                        }
-                    })
-                {
-                    let key = (family, type_name.to_string(), sym.name.clone());
-                    if sym.kind == SymbolKind::Field && !is_swift_enum_case {
-                        type_field_keys.insert(key);
-                    } else {
-                        type_method_keys.insert(key);
-                    }
+            match Self::type_member_key(family, sym, &value_names) {
+                Some((TableId::TypeFields, key)) => {
+                    type_field_keys.insert(key);
                 }
+                Some((_, key)) => {
+                    type_method_keys.insert(key);
+                }
+                None => {}
             }
             if matches!(sym.kind, SymbolKind::MarkupAnchor | SymbolKind::StyleRule) {
                 selector_keys.insert(sym.name.clone());
@@ -3182,6 +3167,20 @@ mod tests {
         after: &str,
         rest: &[(&str, &str)],
     ) -> Vec<String> {
+        delta_edges_match_cold(edited, before, after, rest)
+            .into_iter()
+            .filter(|(kind, _)| *kind == devmap_extract::model::EdgeKind::Calls)
+            .map(|(_, edge)| edge)
+            .collect()
+    }
+
+    /// As [`delta_matches_cold`], with every edge and its kind.
+    fn delta_edges_match_cold(
+        edited: &str,
+        before: &str,
+        after: &str,
+        rest: &[(&str, &str)],
+    ) -> Vec<(devmap_extract::model::EdgeKind, String)> {
         let tree = |first: &str| -> Vec<Extraction> {
             std::iter::once((edited, first))
                 .chain(rest.iter().copied())
@@ -3244,9 +3243,43 @@ mod tests {
         );
         want.edges
             .iter()
-            .filter(|edge| edge.edge_kind == devmap_extract::model::EdgeKind::Calls)
-            .map(|edge| format!("{} -> {}", edge.source_symbol, edge.target_symbol))
+            .map(|edge| {
+                let ends = format!("{} -> {}", edge.source_symbol, edge.target_symbol);
+                (edge.edge_kind, ends)
+            })
             .collect()
+    }
+
+    /// The keys of a const object are not fields of the type that shares its
+    /// name, in the index an edit leaves as in a cold one.
+    #[test]
+    fn a_const_object_edit_leaves_the_index_a_cold_build_makes() {
+        let rest = [
+            (
+                "one.ts",
+                "export interface Theme { text: string }\n\
+                 export function useTheme(): Theme { return null as any; }\n",
+            ),
+            (
+                "three.ts",
+                "import { useTheme } from './one';\n\
+                 export function r() { const t = useTheme(); return t.text; }\n",
+            ),
+        ];
+        let without = "export const Theme = { bg: '#fff' };\n";
+        let with = "export const Theme = { text: '#fff' };\n";
+        for (before, after) in [(without, with), (with, without), (with, with)] {
+            let bound: Vec<String> = delta_edges_match_cold("a.ts", before, after, &rest)
+                .into_iter()
+                .map(|(_, edge)| edge)
+                .filter(|edge| edge.starts_with("three.ts::r ->") && edge.ends_with("Theme.text"))
+                .collect();
+            assert_eq!(
+                bound,
+                ["three.ts::r -> one.ts::Theme.text"],
+                "{before} -> {after}"
+            );
+        }
     }
 
     #[test]

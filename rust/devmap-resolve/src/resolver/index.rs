@@ -760,6 +760,47 @@ impl Resolver {
         self.index_file_pass1_inner(ext, rust_slice_impl_types, true);
     }
 
+    /// The JS/TS variables of `ext`, by qualified name. A const object's keys are
+    /// members of a value, not of a type that happens to share its name.
+    pub(super) fn js_value_names(ext: &Extraction) -> BTreeSet<&str> {
+        if LangFamily::from_lang(&ext.language) != LangFamily::JsTs {
+            return BTreeSet::new();
+        }
+        ext.symbols
+            .iter()
+            .filter(|sym| sym.kind == SymbolKind::Variable)
+            .map(|sym| sym.qualified_name.as_str())
+            .collect()
+    }
+
+    /// The type-member table `sym` is filed in (`TypeFields` or `TypeMethods`)
+    /// and its key there. The full index and the delta both read this, so they
+    /// file a member alike. `value_names` is [`Self::js_value_names`].
+    pub(super) fn type_member_key(
+        family: LangFamily,
+        sym: &ExtractedSymbol,
+        value_names: &BTreeSet<&str>,
+    ) -> Option<(TableId, (LangFamily, String, String))> {
+        let table = match sym.kind {
+            SymbolKind::Method => TableId::TypeMethods,
+            // A Swift enum case is constructed like a method.
+            SymbolKind::Field if family == LangFamily::Swift && !sym.is_member_property() => {
+                TableId::TypeMethods
+            }
+            SymbolKind::Field => TableId::TypeFields,
+            _ => return None,
+        };
+        let parent = sym.parent_symbol.as_deref()?;
+        if table == TableId::TypeFields && value_names.contains(parent) {
+            return None;
+        }
+        let mut type_name = parent.rsplit("::").next()?;
+        if family == LangFamily::CStyle {
+            type_name = type_name.rsplit('.').next().unwrap_or(type_name);
+        }
+        Some((table, (family, type_name.to_string(), sym.name.clone())))
+    }
+
     pub(super) fn index_file_pass1_inner(
         &mut self,
         ext: &Extraction,
@@ -805,6 +846,7 @@ impl Resolver {
                     .collect()
             })
             .unwrap_or_default();
+        let value_names = Self::js_value_names(ext);
         for sym in &ext.symbols {
             let name_id = self.interner.intern_str(&sym.name);
             let qname_id = self.interner.intern_str(&sym.qualified_name);
@@ -850,40 +892,23 @@ impl Resolver {
                 family,
                 identity_id,
             ));
-            let is_swift_enum_case = family == LangFamily::Swift
-                && sym.kind == SymbolKind::Field
-                && !sym.is_member_property();
-            if sym.kind == SymbolKind::Method || is_swift_enum_case || sym.kind == SymbolKind::Field
-            {
-                if let Some(type_name) = sym
-                    .parent_symbol
-                    .as_deref()
-                    .and_then(|parent| parent.rsplit("::").next())
-                    .map(|tail| {
-                        if family == LangFamily::CStyle {
-                            tail.rsplit('.').next().unwrap_or(tail)
-                        } else {
-                            tail
-                        }
-                    })
-                {
-                    let type_id = self.interner.intern_str(type_name);
-                    let target_map = if sym.kind == SymbolKind::Field && !is_swift_enum_case {
-                        &mut self.type_fields
-                    } else {
-                        &mut self.type_methods
-                    };
-                    if family == LangFamily::Rust && sym.kind == SymbolKind::Method {
-                        self.rust_declared_method_names.insert(sym.name.clone());
-                        if Self::is_rust_slice_impl_key(type_name) {
-                            rust_slice_impl_types.insert(type_name.to_string());
-                        }
+            if let Some((table, key)) = Self::type_member_key(family, sym, &value_names) {
+                if family == LangFamily::Rust && sym.kind == SymbolKind::Method {
+                    self.rust_declared_method_names.insert(sym.name.clone());
+                    if Self::is_rust_slice_impl_key(&key.1) {
+                        rust_slice_impl_types.insert(key.1.clone());
                     }
-                    target_map
-                        .entry((family, type_id, name_id))
-                        .or_default()
-                        .push((file_id, qname_id));
                 }
+                let target_map = if table == TableId::TypeFields {
+                    &mut self.type_fields
+                } else {
+                    &mut self.type_methods
+                };
+                let type_id = self.interner.intern_str(&key.1);
+                target_map
+                    .entry((family, type_id, name_id))
+                    .or_default()
+                    .push((file_id, qname_id));
             }
             if let Some(written) = &sym.return_type {
                 self.return_types.insert(
