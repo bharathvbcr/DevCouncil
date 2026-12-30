@@ -1209,11 +1209,10 @@ impl Resolver {
                 offset += next.len();
                 (res, next)
             } else {
-                let res = par_try_map_largest_first(
-                    &current_chunk,
-                    file_resolution_weight,
-                    |_, ext| resolve_one(ext),
-                )?;
+                let res =
+                    par_try_map_largest_first(&current_chunk, file_resolution_weight, |_, ext| {
+                        resolve_one(ext)
+                    })?;
                 (res, Vec::new())
             };
 

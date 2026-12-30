@@ -1639,29 +1639,30 @@ mod unexported_and_candidate_cache_tests {
             .num_threads(1)
             .build()
             .expect("1-thread pool");
-        let run = |exts: &[devmap_extract::model::Extraction],
-                   reused: &BTreeMap<String, crate::resolver::ReusedFileResolution>| {
-            let mut resolver = Resolver::new();
-            resolver.index_extractions(exts);
-            let mut seam_state = SeamIndexState::default();
-            for ext in exts {
-                seam_state.insert_file(ext);
-            }
-            let mut sink = ReuseSink::default();
-            pool.install(|| {
-                resolver.resolve_all_streaming_from_chunks_with_limits_reusing(
-                    exts.len(),
-                    &seam_state,
-                    ResolutionLimits::default(),
-                    reused,
-                    4,
-                    |start, count| Ok(exts[start..(start + count).min(exts.len())].to_vec()),
-                    &mut sink,
-                )
-            })
-            .expect("streamed resolve");
-            sink.0
-        };
+        let run =
+            |exts: &[devmap_extract::model::Extraction],
+             reused: &BTreeMap<String, crate::resolver::ReusedFileResolution>| {
+                let mut resolver = Resolver::new();
+                resolver.index_extractions(exts);
+                let mut seam_state = SeamIndexState::default();
+                for ext in exts {
+                    seam_state.insert_file(ext);
+                }
+                let mut sink = ReuseSink::default();
+                pool.install(|| {
+                    resolver.resolve_all_streaming_from_chunks_with_limits_reusing(
+                        exts.len(),
+                        &seam_state,
+                        ResolutionLimits::default(),
+                        reused,
+                        4,
+                        |start, count| Ok(exts[start..(start + count).min(exts.len())].to_vec()),
+                        &mut sink,
+                    )
+                })
+                .expect("streamed resolve");
+                sink.0
+            };
         let targets = |file: &crate::resolver::ReusedFileResolution| {
             format!("{:?} {:?}", file.edges, file.unresolved)
         };
