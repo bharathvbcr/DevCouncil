@@ -388,6 +388,7 @@ impl Store {
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             edge_snapshot_decode_calls: std::sync::atomic::AtomicU64::new(0),
+            edges_by_index: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -682,6 +683,7 @@ impl Store {
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             edge_snapshot_decode_calls: std::sync::atomic::AtomicU64::new(0),
+            edges_by_index: std::sync::atomic::AtomicBool::new(false),
         };
         if !read_only && stamped != 0 && stamped != CURRENT_SCHEMA_VERSION {
             // The migration has committed. A check that could not run leaves the
@@ -1693,6 +1695,7 @@ impl Store {
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             edge_snapshot_decode_calls: std::sync::atomic::AtomicU64::new(0),
+            edges_by_index: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1723,6 +1726,7 @@ impl Store {
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             edge_snapshot_decode_calls: std::sync::atomic::AtomicU64::new(0),
+            edges_by_index: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }

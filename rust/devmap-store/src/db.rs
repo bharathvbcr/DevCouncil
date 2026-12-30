@@ -1441,6 +1441,10 @@ pub struct Store {
     /// Number of times `latest_edge_snapshot_in_tx` decoded a
     /// `generation_edge_snapshots` blob on this handle.
     edge_snapshot_decode_calls: std::sync::atomic::AtomicU64,
+    /// Whether `explore`, `impact` and `ask` may read a neighbourhood from
+    /// `edge_facts` instead of decoding the generation's edges. See
+    /// [`Store::read_edges_by_index`].
+    edges_by_index: std::sync::atomic::AtomicBool,
     /// Per-generation decoded graph/query caches and source-freshness state.
     ///
     /// Standalone `Store` instances each get a fresh `Arc<SharedGenerationCaches>`.
@@ -2305,7 +2309,8 @@ pub enum ColdEdgeReadiness {
         analysis: Option<devmap_analyze::model::AnalysisDisclosure>,
     },
     /// Must fall back to `generation_edges` / `generation_edges_with_id`
-    /// (e.g. missing symbol indexes or live edge anomaly).
+    /// (the handle did not ask for indexed reads, a symbol index is missing, or
+    /// there is a live edge anomaly).
     Fallback,
 }
 

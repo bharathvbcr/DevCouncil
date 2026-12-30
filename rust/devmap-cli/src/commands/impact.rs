@@ -7,7 +7,7 @@ use crate::commands::BlastCursorArgs;
 use crate::daemon_client::{daemon_answer_honored_access_modes, try_query, DaemonQueryOutcome};
 use crate::output::{
     emit_blast_radius, emit_daemon_answer, emit_edges, emit_edges_section, emit_text_footer,
-    open_for_read, TextFooter,
+    open_for_one_question, TextFooter,
 };
 
 #[derive(clap::Args)]
@@ -236,7 +236,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             DaemonQueryOutcome::Fallback => {}
         }
     }
-    let store = open_for_read(cli)?;
+    let store = open_for_one_question(cli)?;
     let engine = store.engine();
     let req = Request {
         query: target.clone(),

@@ -1773,10 +1773,30 @@ impl Store {
         Self::edges_for_file_in(&snapshot, gen, path, min_confidence, EdgeSide::Either)
     }
 
-    /// Return whether cold uncached graph queries can serve symbol
+    /// Let `explore`, `impact` and `ask` on this handle read the edges around
+    /// their target by index, without decoding the generation's edges.
+    ///
+    /// For a handle opened to answer one question. Such a read is cheaper than
+    /// one decode, but it leaves nothing behind: it goes through every symbol
+    /// name for a bare one and runs a query per hop, each time. A handle that
+    /// answers many questions decodes once and answers the rest from memory, so
+    /// this is off until it is called.
+    pub fn read_edges_by_index(&self) {
+        self.edges_by_index
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Return whether a graph query on this handle can serve symbol
     /// neighborhoods via indexed `edge_facts` lookups without decoding the
-    /// full `generation_edge_snapshots` blob.
+    /// full `generation_edge_snapshots` blob. Always `Fallback` unless
+    /// [`Self::read_edges_by_index`] was called.
     pub fn cold_edge_readiness(&self) -> Result<ColdEdgeReadiness> {
+        if !self
+            .edges_by_index
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(ColdEdgeReadiness::Fallback);
+        }
         let conn = lock_conn(&self.conn)?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(ColdEdgeReadiness::NoGeneration);

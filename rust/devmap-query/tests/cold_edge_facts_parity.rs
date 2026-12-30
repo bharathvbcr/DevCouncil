@@ -79,7 +79,7 @@ fn cold_explore_impact_and_ask_skip_snapshot_decode_and_match_warm_json() {
             "src/core.py::leaf_helper",
             "handle_request",
         ] {
-            let cold_store = Store::open_read_only(&db_path).unwrap();
+            let cold_store = one_question_store(&db_path);
             let cold_engine = StoreQueryEngine::new(&cold_store);
             let cold_report = cold_engine
                 .explore(query, 5, 4_000, min_confidence, 3)
@@ -114,7 +114,7 @@ fn cold_explore_impact_and_ask_skip_snapshot_decode_and_match_warm_json() {
             "shared_kernel",
             "src/service.py::handle_request",
         ] {
-            let cold_store = Store::open_read_only(&db_path).unwrap();
+            let cold_store = one_question_store(&db_path);
             let cold_engine = StoreQueryEngine::new(&cold_store);
             let req = Request {
                 query: target.to_string(),
@@ -143,7 +143,7 @@ fn cold_explore_impact_and_ask_skip_snapshot_decode_and_match_warm_json() {
             );
 
             // Plain `impact` (non-layered) must also skip snapshot decode and match warm JSON.
-            let cold_plain_store = Store::open_read_only(&db_path).unwrap();
+            let cold_plain_store = one_question_store(&db_path);
             let cold_plain = StoreQueryEngine::new(&cold_plain_store)
                 .impact(Request {
                     query: target.to_string(),
@@ -189,7 +189,7 @@ fn cold_explore_impact_and_ask_skip_snapshot_decode_and_match_warm_json() {
             min_confidence: 0.0,
             max_depth: 3,
         };
-        let cold_store = Store::open_read_only(&db_path).unwrap();
+        let cold_store = one_question_store(&db_path);
         let cold_page = StoreQueryEngine::new(&cold_store)
             .impact_layered_with_cursor(req.clone(), Some(&cursor))
             .unwrap();
@@ -209,7 +209,7 @@ fn cold_explore_impact_and_ask_skip_snapshot_decode_and_match_warm_json() {
 
     // --- 3. ask across confidence floors ---
     for min_confidence in [0.0f32, 0.5, 1.0] {
-        let cold_store = Store::open_read_only(&db_path).unwrap();
+        let cold_store = one_question_store(&db_path);
         let cold_ask = StoreQueryEngine::new(&cold_store)
             .ask(
                 "core kernel pipeline service request",
@@ -248,7 +248,7 @@ fn cold_queries_fall_back_cleanly_when_symbol_indexes_are_absent() {
     let (dir, db_path, _) = build_two_gen_store("fallback");
 
     // Capture indexed baseline JSON before dropping the optional indexes.
-    let baseline_store = Store::open_read_only(&db_path).unwrap();
+    let baseline_store = one_question_store(&db_path);
     let baseline_impact = StoreQueryEngine::new(&baseline_store)
         .impact_layered_with_cursor(
             Request {
@@ -272,7 +272,7 @@ fn cold_queries_fall_back_cleanly_when_symbol_indexes_are_absent() {
     .unwrap();
     drop(raw);
 
-    let fallback_store = Store::open_read_only(&db_path).unwrap();
+    let fallback_store = one_question_store(&db_path);
     let fallback_impact = StoreQueryEngine::new(&fallback_store)
         .impact_layered_with_cursor(
             Request {
@@ -400,6 +400,14 @@ fn first_difference(by_index: &str, decoded: &str) -> String {
     )
 }
 
+/// A handle opened for one question, as the `explore`, `impact` and `ask`
+/// commands open theirs.
+fn one_question_store(db_path: &Path) -> Store {
+    let store = Store::open_read_only(db_path).unwrap();
+    store.read_edges_by_index();
+    store
+}
+
 fn warm_store(db_path: &Path) -> Store {
     let store = Store::open_read_only(db_path).unwrap();
     store.generation_edges().unwrap().unwrap();
@@ -423,7 +431,7 @@ fn compare_every_way(db_path: &Path, targets: &BTreeSet<String>) -> usize {
                 max_depth: 3,
             };
             let mut check = |what: &str, ask: &dyn Fn(&StoreQueryEngine) -> String| {
-                let cold = Store::open_read_only(db_path).unwrap();
+                let cold = one_question_store(db_path);
                 let cold_answer = ask(&StoreQueryEngine::new(&cold));
                 let warm_answer = ask(&warm_engine);
                 by_index += usize::from(cold.edge_snapshot_decode_calls() == 0);
@@ -563,7 +571,7 @@ fn ask_answers_the_same_by_index_and_decoded_in_a_scope_and_at_the_node_cap() {
     ] {
         for min_confidence in [0.0f32, 0.6, 1.0] {
             let scope = scope(paths);
-            let cold = Store::open_read_only(&db_path).unwrap();
+            let cold = one_question_store(&db_path);
             let by_index = shown(StoreQueryEngine::new(&cold).ask_scoped(
                 question,
                 8_000,
@@ -622,7 +630,7 @@ fn an_unreadable_edge_row_is_reported_and_not_worked_around() {
     drop(raw);
 
     let refused = |what: &str, ask: &dyn Fn(&StoreQueryEngine) -> anyhow::Result<()>| {
-        let store = Store::open_read_only(&db_path).unwrap();
+        let store = one_question_store(&db_path);
         let answer = ask(&StoreQueryEngine::new(&store));
         assert!(
             answer.is_err() && store.edge_snapshot_decode_calls() == 0,
@@ -646,5 +654,36 @@ fn an_unreadable_edge_row_is_reported_and_not_worked_around() {
     refused("explore", &|engine| {
         engine.explore(unsure, 5, 4_000, 1.0, 3).map(drop)
     });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Reading by index is for a handle that answers one question. A server's handle
+/// decodes the edges for its first question and answers the rest from memory;
+/// reading by index, it would go through every symbol name in the store and run
+/// a query per hop for every one of them.
+#[test]
+fn a_handle_that_answers_many_questions_decodes_the_edges_once() {
+    let (dir, db_path) = build_store("many-questions", &[mixed_corpus()]);
+    let store = Store::open_read_only(&db_path).unwrap();
+    let engine = StoreQueryEngine::new(&store);
+    let mut decodes = Vec::new();
+    for _ in 0..2 {
+        engine.explore("format", 5, 4_000, 0.0, 3).unwrap();
+        decodes.push(store.edge_snapshot_decode_calls());
+        engine
+            .impact(Request {
+                query: "web/format.ts::pad".to_string(),
+                token_budget: 4_000,
+                min_confidence: 0.0,
+                max_depth: 3,
+            })
+            .unwrap();
+        decodes.push(store.edge_snapshot_decode_calls());
+        engine.ask("format badge render", 4_000, 0.0).unwrap();
+        decodes.push(store.edge_snapshot_decode_calls());
+    }
+    assert_eq!(decodes, [1; 6]);
+    drop(engine);
+    drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
