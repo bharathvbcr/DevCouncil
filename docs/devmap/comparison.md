@@ -590,7 +590,8 @@ The query row matters for anyone reading across reports: raw cross-report number
   82.5% `walk_incomplete`; `devmap blast` 48.6% recall / 100.0% `complete: false`
   vs `rg` 82.4% recall, on a truth selected by name, which favours `rg`), and `devmap suspects` is also **refuted** against
   `git blame` recency (52.5% vs 50.0% Hit@1; 72.5% vs 90.0% Hit@5; 0.606 vs
-  0.660 MRR; 0.0% fatal refusal, 82.5% `complete: false`).
+  0.660 MRR; 0.0% fatal refusal, 82.5% `complete: false`). Those `suspects`
+  figures were measured before symptom-file blame fusion became its default.
 - **Latency is not analysis.** Output scopes differ: DevMap `explore` returns a
   broader neighbourhood, GitNexus returns source, CodeGraph and Gortex return
   narrower traversals. Equal milliseconds are not equal answers.

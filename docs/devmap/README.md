@@ -1167,6 +1167,12 @@ that land inside no symbol — imports, top-level constants, attributes, macro
 invocations — have no inbound edges to walk, so the impact is a lower bound and
 `complete` is false.
 
+A `suspects` answer is not always ranked from the cone alone. An ambiguous
+symptom unions the cones of up to 32 matches, and says so. When the symptom is
+ambiguous, its cone holds 8 symbols or fewer, or no commit touched the cone, the
+`git blame` recency of the symptom's own file is fused into the ranking: such a
+commit can have no `touched` symbol and then carries no `nearest_distance`.
+
 ```mermaid
 flowchart LR
     subgraph BlastZone["FORWARD ANALYSIS: devmap blast"]

@@ -133,7 +133,7 @@
       "tool_id": "devmap",
       "dimension_id": "impact_affected_test_recall",
       "status": "verified",
-      "summary": "Found 51.3% of affected files (precision 17.1%) and 34 of 55 affected test files over 80 breaking changes in 8 repositories; the truth is selected by name; devmap suspects 72.5% Hit@5, refuted vs 90.0% for git blame recency",
+      "summary": "Found 51.3% of affected files (precision 17.1%) and 34 of 55 affected test files over 80 breaking changes in 8 repositories; the truth is selected by name; devmap suspects 72.5% Hit@5, refuted vs 90.0% for git blame recency (measured before blame fusion became the default)",
       "pinned_version": "0.2.5",
       "verified_date": "2026-12-25",
       "source_type": "reproduced_run",

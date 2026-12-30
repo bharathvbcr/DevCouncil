@@ -2,7 +2,7 @@
 
 - **Study ID**: `suspects-fusion`
 - **Repository**: `DevCouncil`
-- **Flag**: `DEVMAP_EXP_SUSPECTS_FUSION` (environment variable; `1` enables it, off by default)
+- **Flag**: `DEVMAP_EXP_SUSPECTS_FUSION` (removed: fusion is the default and no binary reads the variable any more)
 - **Code references**: `rust/dc-regress/src/suspects.rs`, `rust/dc-regress/src/rank.rs`, `benchmarks/accuracy/run_accuracy.py`
 - **Status**: `adopt` (graduated to default-on in `dc-regress`; `DEVMAP_EXP_SUSPECTS_FUSION` removed from production code)
 - **Owning loop**: `dc-regress`
@@ -25,6 +25,8 @@ Across 40 `git bisect`-verified regressions in 8 external repositories (3 repeat
 | `devmap suspects` (default) | 52.5% (21/40) | 72.5% (29/40) | 0.606 | 6 | 0.651 |
 | `git blame` recency (symptom file) | 50.0% (20/40) | 90.0% (36/40) | 0.660 | 0 | 0.065 |
 | `devmap suspects` (`DEVMAP_EXP_SUSPECTS_FUSION=1`) | **62.5% (25/40)** | **95.0% (38/40)** | **0.752** | **0** | **0.847** |
+
+The fused row was measured on the flag-gated binary. The code that shipped as the default differs: it fuses symptom-file blame only where the index spans match the blamed file, and it has not been re-benchmarked.
 
 Default behavior with `DEVMAP_EXP_SUSPECTS_FUSION` unset reproduced the exact `20261221-multirepo` baseline (`72.5%` Hit@5, `0.606` MRR).
 
