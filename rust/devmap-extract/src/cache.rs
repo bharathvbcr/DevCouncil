@@ -1338,7 +1338,9 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 160 also indexes static, non-computed data property keys of module-level `const`
 /// object literals and `StyleSheet.create({...})` calls in JS/JSX/TS/TSX as
 /// `SymbolKind::Field` nodes and `JsObjectPart::Field` entries. An earlier
-/// payload lacks those field symbols and `JsObjectPart::Field` facts.
+/// payload lacks those field symbols and `JsObjectPart::Field` facts. The keys
+/// take the room a file's declarations leave under `MAX_FILE_SYMBOLS`; past it
+/// the file is `Partial` over the dropped ones.
 pub const EXTRACTION_SCHEMA_VERSION: &str = "160";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
