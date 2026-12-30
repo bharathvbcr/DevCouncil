@@ -5,19 +5,24 @@
 - **Arms**:
   - `a` (baseline): `DevCouncil@464a545aa` (release build, sha256 `7dbc337f...`)
   - `b` (candidate): branch `stitch/preindex-unexported-decouple-candidate-lock-jm0-cfdeb29d-f3d3-4251-9f17-616c9b994062` (release build, sha256 `fea0f679...`)
-- **Historical reference**: `DevCouncil@b568b74c6` (`phase1-metrics-b568b74c6.json`, `n=4` A/A noise floor `-1.11%`, spread `1.39%`, `163.52 s` min total wall, `54.14 s` med `resolve`, `2,352.72 MiB` med peak RSS)
 
 ## Results (`n = 4` per arm)
 
 | Metric | Baseline (`a`) min / med / max | Candidate (`b`) min / med / max | Delta (min) | Delta (med) |
 | --- | --- | --- | --- | --- |
-| Total wall (`wall_s`) | `162.43 s` / `165.83 s` / `167.97 s` (spread `3.41%`) | **`157.48 s`** / **`162.09 s`** / `163.80 s` (spread `4.02%`) | **`-4.96 s` (`-3.05%`)** | **`-3.74 s` (`-2.25%`)** |
+| Total wall (`wall_s`) | `162.43 s` / `165.83 s` / `167.97 s` (spread `3.41%`) | `157.48 s` / `162.09 s` / `163.80 s` (spread `4.02%`) | `-4.96 s` (`-3.05%`) | `-3.74 s` (`-2.25%`) |
 | Resolve (`resolve_s`) | `57.61 s` / `58.13 s` / `59.30 s` | **`51.62 s`** / **`52.82 s`** / `53.45 s` | **`-5.98 s` (`-10.39%`)** | **`-5.31 s` (`-9.13%`)** |
 | Resolver index (`resolver_index_s`) | `11.03 s` / `11.33 s` / `12.63 s` | `11.34 s` / `11.58 s` / `13.32 s` | `+0.31 s` | `+0.25 s` |
 | Peak RSS (`peak_rss_kib`) | `2,358.04` / `2,362.55` / `2,371.65 MiB` | `2,406.38` / `2,408.81` / `2,417.76 MiB` | `+48.34 MiB` (`+2.05%`) | `+46.26 MiB` (`+1.96%`) |
 | Store size (`store_bytes`) | `769,507,328 B` (`733.86 MiB`) | `769,507,328 B` (`733.86 MiB`) | `0 B` | `0 B` |
 
-Compared against `DevCouncil@b568b74c6` (`163.52 s` min total wall, `54.14 s` med `resolve`), candidate achieves **`-6.04 s` (`-3.70%`)** on min total wall time (more than `3.3x` the `1.11%` A/A noise floor) and **`-1.32 s` (`-2.44%`)** on median `resolve` (`-5.31 s` / `-9.13%` vs same-commit baseline `464a545aa`).
+## Findings
+
+- **Resolve is faster**: median -5.31 s (-9.13%). The two arms' ranges do not overlap (57.61-59.30 s against 51.62-53.45 s), and the candidate was lower in all four rounds.
+- **Peak RSS is higher**: median +46.26 MiB (+1.96%), higher in all four rounds.
+- **Total wall is within noise**: the median difference (-3.74 s, -2.25%) is smaller than the spread of either arm (3.41% and 4.02%), and the arms' ranges overlap. No wall-time saving is claimed.
+
+These figures are for the two binaries above. Changes made to the candidate after it was measured (each file's visibility reads recorded before the shared candidate set, the overlapped resolve kept on the caller's rayon pool) have not been re-measured.
 
 ## Graph Parity (`benchmarks/devmap_graph_parity.sh`)
 
@@ -31,7 +36,9 @@ Zero diff across all five dumps between baseline and candidate on frozen `GitPul
 
 ## Schema & Reuse Compatibility
 
+At the measured commits:
+
 - `CURRENT_SCHEMA_VERSION = 48` (unchanged)
 - `MIN_READER_SCHEMA_VERSION = 48` (unchanged)
-- `RESOLUTION_REUSE_EPOCH = 51` (unchanged from `HEAD` `464a545aa`)
+- `RESOLUTION_REUSE_EPOCH = 51` (unchanged from the baseline `464a545aa`)
 - `DEFAULT_RESOLUTION_CHUNK_SIZE = 128` (`<= 512`, unchanged)

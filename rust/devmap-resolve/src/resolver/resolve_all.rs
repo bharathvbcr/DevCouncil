@@ -1069,6 +1069,10 @@ impl Resolver {
     ///
     /// Uses pre-collected [`SeamIndexState`] for cross-language seam edges and
     /// emits per-file contract edges while each chunk is resident.
+    ///
+    /// Under the strict pass the next chunk is loaded while the current one
+    /// resolves, so two chunks are resident at once. The degrade pass loads
+    /// after resolving.
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_all_streaming_from_chunks_with_limits_reusing<F>(
         &self,
@@ -1432,8 +1436,8 @@ impl Resolver {
         //
         // Sound because `resolve_single_file` reads only `self` — the symbol
         // and type indexes, both immutable and fully built before this point —
-        // and writes only its own file's output. `par_iter().map().collect()`
-        // into a chunk `Vec` preserves input order, and iterating
+        // and writes only its own file's output. `par_try_map_largest_first`
+        // returns a chunk's results in input order, and iterating
         // `extractions.chunks(chunk_size)` in order preserves exact corpus
         // ordering across chunks. Under `LimitPolicy::Degrade` serial retry,
         // the caller installs a 1-thread Rayon pool so `global_candidates` is
