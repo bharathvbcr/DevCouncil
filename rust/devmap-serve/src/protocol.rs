@@ -3925,13 +3925,6 @@ pub(crate) fn dispatch_with_stacked(
             cursor,
         } => {
             let effective_min_conf = min_confidence.max(rung_floor(&min_rung));
-            let mut report = engine.affected_tests_with_cursor(
-                &targets,
-                budget,
-                effective_min_conf,
-                depth,
-                cursor.as_ref(),
-            )?;
             let repo_root = match stacked {
                 Some(stacked) => Some(stacked.worktree_root().to_path_buf()),
                 None => store
@@ -3940,16 +3933,17 @@ pub(crate) fn dispatch_with_stacked(
                     .flatten()
                     .map(std::path::PathBuf::from),
             };
-            if let Some(root) = repo_root {
-                dc_regress_store::widen_affected_tests_report(
-                    store,
-                    stacked,
-                    &root,
-                    depth,
-                    effective_min_conf,
-                    &mut report,
-                );
-            }
+            let report = dc_regress_store::affected_tests_with_rust_selection(
+                &engine,
+                store,
+                stacked,
+                repo_root.as_deref(),
+                &targets,
+                budget,
+                effective_min_conf,
+                depth,
+                cursor.as_ref(),
+            )?;
             Ok(serde_json::to_value(report)?)
         }
         IpcCommand::Suspects {

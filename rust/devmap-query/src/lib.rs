@@ -134,6 +134,7 @@ pub use diff_fingerprint::{
     compute_working_tree_diff_fingerprint, extract_file_symbol_signatures,
 };
 pub use doc_drift::{DocDriftFinding, DocDriftReport, DriftKind};
+pub use engine::TestSelection;
 pub use engine::{
     budget_take, clone_group_tokens, clone_path_scope, god_file_tokens, god_node_tokens,
     graph_core_for_stacked, graph_core_for_stacked_cancellable, graph_core_for_store,
