@@ -553,9 +553,14 @@ fn a_v45_store_with_reasons_and_no_rows_migrates_with_its_symbol_index() {
         .unwrap();
     assert_eq!(kept, reasons);
     assert_eq!(
-        count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_symbol_texts_text'"),
+        count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_symbol_texts_hash'"),
         1,
-        "the migration kept the index that makes a symbol one row"
+        "the migration installed the hash index on symbol_texts"
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_symbol_texts_text'"),
+        0,
+        "v49 replaced idx_symbol_texts_text with idx_symbol_texts_hash"
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1285,23 +1290,33 @@ fn a_symbol_is_looked_up_by_itself() {
     assert_eq!(exported(0, "prose.rs"), None);
 }
 
-/// A schema-45 reader asks the `payload_literals` view for one symbol's
-/// literals, once per symbol an `explore` reaches. Each must be a seek.
+/// Schema 49 replaced `idx_symbol_texts_text` with `idx_symbol_texts_hash`
+/// and raised `MIN_READER_SCHEMA_VERSION` to 49, so a symbol's literals are
+/// looked up via `(text_hash, text)` and `idx_literal_rows_owner` without a scan.
 #[test]
 fn an_older_reader_finds_a_symbols_literals_without_a_scan() {
     let dir = scratch("old-reader-plan");
     let db = dir.join("store.sqlite");
     commit(&Store::open(&db).unwrap(), &extractions(0));
     let conn = Connection::open(&db).unwrap();
+    let hash = devmap_store::symbol_text_hash("app.py::helper");
     let plan = rows(
         &conn,
-        "EXPLAIN QUERY PLAN
-         SELECT l.value FROM payload_literals l
-           JOIN file_rows r ON r.payload_id = l.payload_id
-           JOIN generations g
-             ON g.id = 1 AND g.id >= r.valid_from
-            AND (r.valid_to IS NULL OR g.id < r.valid_to)
-          WHERE l.qualified_name = 'app.py::helper'",
+        &format!(
+            "EXPLAIN QUERY PLAN
+             SELECT v.text FROM literal_rows l
+               LEFT JOIN literal_values v ON v.id = l.value_id
+               JOIN file_rows r ON r.payload_id = l.payload_id
+               JOIN generations g
+                 ON g.id = 1 AND g.id >= r.valid_from
+                AND (r.valid_to IS NULL OR g.id < r.valid_to)
+              WHERE l.owner_id = (SELECT id FROM symbol_texts WHERE text_hash = {hash} AND text = 'app.py::helper')"
+        ),
+    );
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("idx_symbol_texts_hash")),
+        "{plan:#?}"
     );
     assert!(
         plan.iter()

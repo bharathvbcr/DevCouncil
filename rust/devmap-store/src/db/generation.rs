@@ -140,11 +140,37 @@ pub(super) enum LedgerReceiverFilter {
     ReceiverNullOnly,
 }
 
-/// Placeholder order, which the caller binds in: the `key_count` keys, the
-/// generation once (`valid_from`) when `is_latest` or twice (`valid_from`,
-/// `valid_to`) when `!is_latest`, then — only when `unattributed_only` — the
-/// [`devmap_resolve::UNATTRIBUTED_LABELS`], and finally (only when
-/// `apply_row_cap`) the per-key cap.
+/// Bind the leading key parameters expected by [`keyed_ledger_sql`].
+///
+/// `Callee` and `SourceSymbol` bind the 64-bit `text_hash` values followed by
+/// the exact `text` strings so `symbol_texts` is probed via
+/// `idx_symbol_texts_hash` with collision-safe text equality. `SourceFile`
+/// binds only the file paths.
+pub(super) fn bind_keyed_ledger_keys(key: LedgerKey, keys: &[&str]) -> Vec<rusqlite::types::Value> {
+    match key {
+        LedgerKey::Callee | LedgerKey::SourceSymbol => {
+            let mut values = Vec::with_capacity(keys.len() * 2);
+            values.extend(keys.iter().map(|name| {
+                rusqlite::types::Value::Integer(super::interned::symbol_text_hash(name))
+            }));
+            values.extend(
+                keys.iter()
+                    .map(|name| rusqlite::types::Value::Text((*name).to_string())),
+            );
+            values
+        }
+        LedgerKey::SourceFile => keys
+            .iter()
+            .map(|name| rusqlite::types::Value::Text((*name).to_string()))
+            .collect(),
+    }
+}
+
+/// Placeholder order, which the caller binds in: the key parameters from
+/// [`bind_keyed_ledger_keys`], the generation once (`valid_from`) when
+/// `is_latest` or twice (`valid_from`, `valid_to`) when `!is_latest`, then —
+/// only when `unattributed_only` — the [`devmap_resolve::UNATTRIBUTED_LABELS`],
+/// and finally (only when `apply_row_cap`) the per-key cap.
 pub(super) fn keyed_ledger_sql(
     key: LedgerKey,
     key_count: usize,
@@ -156,12 +182,16 @@ pub(super) fn keyed_ledger_sql(
     let placeholders = vec!["?"; key_count].join(", ");
     let (column, key_filter) = match key {
         LedgerKey::Callee => (
-            "u.callee_name",
-            format!("u.callee_name IN ({placeholders})"),
+            "c.text",
+            format!(
+                "u.callee_id IN (SELECT id FROM symbol_texts WHERE text_hash IN ({placeholders}) AND text IN ({placeholders}))"
+            ),
         ),
         LedgerKey::SourceSymbol => (
-            "u.source_symbol",
-            format!("u.source_symbol IN ({placeholders})"),
+            "s.text",
+            format!(
+                "u.source_id IN (SELECT id FROM symbol_texts WHERE text_hash IN ({placeholders}) AND text IN ({placeholders}))"
+            ),
         ),
         LedgerKey::SourceFile => (
             "p.path",
@@ -179,7 +209,9 @@ pub(super) fn keyed_ledger_sql(
     let class_filter = if unattributed_only {
         let recv_clause = match receiver_filter {
             LedgerReceiverFilter::Any => "",
-            LedgerReceiverFilter::ReceiverNullOnly => "\n                   AND u.receiver IS NULL",
+            LedgerReceiverFilter::ReceiverNullOnly => {
+                "\n                   AND u.receiver_id IS NULL"
+            }
         };
         format!(
             // Straight to the label rows: `unresolved_texts` is a view, and a
@@ -198,15 +230,18 @@ pub(super) fn keyed_ledger_sql(
         format!(
             "SELECT key, path, source_symbol, receiver, class, rn, callee_name FROM (
                  SELECT {column} AS key, p.path AS path,
-                        u.source_symbol AS source_symbol, u.receiver AS receiver,
-                        c.text AS class, u.callee_name AS callee_name,
+                        s.text AS source_symbol,
+                        (SELECT r.text FROM symbol_texts r WHERE r.id = u.receiver_id) AS receiver,
+                        cls.text AS class, c.text AS callee_name,
                         ROW_NUMBER() OVER (
                             PARTITION BY {column}
-                            ORDER BY p.path, u.source_symbol, u.unresolved_id
+                            ORDER BY p.path, s.text, u.unresolved_id
                         ) AS rn
-                 FROM unresolved_rows u
-                 JOIN paths p            ON p.id = u.source_file_id
-                 JOIN unresolved_texts c ON c.id = u.classification_id
+                 FROM ledger_rows u
+                 LEFT JOIN symbol_texts s ON s.id = u.source_id
+                 LEFT JOIN symbol_texts c ON c.id = u.callee_id
+                 JOIN paths p             ON p.id = u.source_file_id
+                 JOIN unresolved_texts cls ON cls.id = u.classification_id
                  WHERE {key_filter}
                    {validity_filter}
                    {class_filter}
@@ -217,15 +252,18 @@ pub(super) fn keyed_ledger_sql(
     } else {
         format!(
             "SELECT {column} AS key, p.path AS path,
-                    u.source_symbol AS source_symbol, u.receiver AS receiver,
-                    c.text AS class, u.callee_name AS callee_name
-             FROM unresolved_rows u
-             JOIN paths p            ON p.id = u.source_file_id
-             JOIN unresolved_texts c ON c.id = u.classification_id
+                    s.text AS source_symbol,
+                    (SELECT r.text FROM symbol_texts r WHERE r.id = u.receiver_id) AS receiver,
+                    cls.text AS class, c.text AS callee_name
+             FROM ledger_rows u
+             LEFT JOIN symbol_texts s ON s.id = u.source_id
+             LEFT JOIN symbol_texts c ON c.id = u.callee_id
+             JOIN paths p             ON p.id = u.source_file_id
+             JOIN unresolved_texts cls ON cls.id = u.classification_id
              WHERE {key_filter}
                {validity_filter}
                {class_filter}
-             ORDER BY key, p.path, u.source_symbol, u.unresolved_id"
+             ORDER BY key, p.path, s.text, u.unresolved_id"
         )
     }
 }
@@ -846,10 +884,8 @@ impl Store {
                     true,
                 );
                 let mut stmt = snapshot.prepare(&sql)?;
-                let mut values: Vec<rusqlite::types::Value> = chunk
-                    .iter()
-                    .map(|name| rusqlite::types::Value::Text((*name).clone()))
-                    .collect();
+                let chunk_strs: Vec<&str> = chunk.iter().map(|name| name.as_str()).collect();
+                let mut values = bind_keyed_ledger_keys(key, &chunk_strs);
                 values.push(rusqlite::types::Value::Integer(generation));
                 if !is_latest {
                     values.push(rusqlite::types::Value::Integer(generation));
@@ -931,10 +967,8 @@ impl Store {
                     false,
                 );
                 let mut stmt = snapshot.prepare(&sql)?;
-                let mut values: Vec<rusqlite::types::Value> = chunk
-                    .iter()
-                    .map(|name| rusqlite::types::Value::Text((*name).clone()))
-                    .collect();
+                let chunk_strs: Vec<&str> = chunk.iter().map(|name| name.as_str()).collect();
+                let mut values = bind_keyed_ledger_keys(key, &chunk_strs);
                 values.push(rusqlite::types::Value::Integer(generation));
                 if !is_latest {
                     values.push(rusqlite::types::Value::Integer(generation));
@@ -4465,11 +4499,12 @@ generation {latest}; run `devmap status` to re-verify",
         let mut stmt = snapshot.prepare(&format!(
             "SELECT v.text FROM {}
                LEFT JOIN literal_values v ON v.id = l.value_id
-              WHERE l.owner_id = (SELECT id FROM symbol_texts WHERE text = ?2)",
+              WHERE l.owner_id = (SELECT id FROM symbol_texts WHERE text_hash = ?2 AND text = ?3)",
             crate::db::LITERAL_SITES
         ))?;
         for name in qualified_names {
-            let mut rows = stmt.query(params![i64::from(generation), name])?;
+            let hash = super::interned::symbol_text_hash(name);
+            let mut rows = stmt.query(params![i64::from(generation), hash, name])?;
             while let Some(row) = rows.next()? {
                 let value: String = row.get(0)?;
                 let mut chars = value.chars();

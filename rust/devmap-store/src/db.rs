@@ -39,6 +39,7 @@ mod generation;
 pub use generation::{ResolverStamp, RESOLVER_NEWER_REASON};
 mod integrity;
 mod interned;
+pub use interned::symbol_text_hash;
 mod maintenance;
 pub(crate) use maintenance::RETIRE_DEAD_LABELS;
 mod migrate;
@@ -3826,8 +3827,8 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     // built the pool with the wrong columns would pass the gate and fail at the
     // first write.
     ("unresolved_texts", &["id", "text"]),
-    // v47's base tables, for the same reason.
-    ("symbol_texts", &["id", "text"]),
+    // v47's base tables, for the same reason (symbol_texts gained text_hash in v49).
+    ("symbol_texts", &["id", "text", "text_hash"]),
     ("symbol_text_sweep", &["singleton", "swept_at"]),
     ("ledger_text_shapes", &["id", "head", "mid", "tail"]),
     ("ledger_texts", &["id", "shape_id", "symbol_id", "file_id"]),

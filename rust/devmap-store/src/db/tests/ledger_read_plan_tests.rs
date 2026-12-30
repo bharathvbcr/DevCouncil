@@ -9,7 +9,7 @@
 //! scans it once. These tests pin both halves: the rewrite changed no answer,
 //! and the plan stays a single scan.
 
-use super::generation::{keyed_ledger_sql, LedgerReceiverFilter};
+use super::generation::{bind_keyed_ledger_keys, keyed_ledger_sql, LedgerReceiverFilter};
 use super::*;
 use devmap_analyze::analyze;
 use devmap_extract::extract_file;
@@ -346,7 +346,8 @@ fn a_keyed_ledger_read_scans_the_ledger_once_and_not_per_key_and_label() {
                 apply_row_cap,
             );
             let keys: Vec<String> = (0..key_count).map(|i| format!("k{i}")).collect();
-            let mut bound: Vec<Value> = keys.iter().map(|k| Value::Text(k.clone())).collect();
+            let key_strs: Vec<&str> = keys.iter().map(String::as_str).collect();
+            let mut bound = bind_keyed_ledger_keys(key, &key_strs);
             bound.push(Value::Integer(i64::from(generation)));
             if unattributed_only {
                 bound.extend(
@@ -422,7 +423,8 @@ fn latest_generation_source_symbol_read_uses_partial_source_symbol_index() {
         LedgerReceiverFilter::Any,
         false,
     );
-    let mut bound: Vec<Value> = keys.iter().map(|k| Value::Text(k.clone())).collect();
+    let key_strs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let mut bound = bind_keyed_ledger_keys(LedgerKey::SourceSymbol, &key_strs);
     bound.push(Value::Integer(i64::from(latest)));
     bound.extend(
         devmap_resolve::UNATTRIBUTED_LABELS
@@ -456,7 +458,8 @@ fn latest_generation_callee_read_uses_the_callee_index() {
             LedgerReceiverFilter::Any,
             true,
         );
-        let mut bound: Vec<Value> = keys.iter().map(|k| Value::Text(k.clone())).collect();
+        let key_strs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let mut bound = bind_keyed_ledger_keys(LedgerKey::Callee, &key_strs);
         bound.push(Value::Integer(i64::from(latest)));
         if unattributed_only {
             bound.extend(

@@ -18,9 +18,12 @@ BEGIN
 END;
 CREATE TEMP TRIGGER plant_unresolved_rows INSTEAD OF INSERT ON main.unresolved_rows
 BEGIN
-    INSERT OR IGNORE INTO symbol_texts (text)
-        SELECT NEW.source_symbol UNION SELECT NEW.callee_name
-         UNION SELECT NEW.receiver WHERE NEW.receiver IS NOT NULL;
+    INSERT INTO symbol_texts (text)
+        SELECT v FROM (
+            SELECT NEW.source_symbol AS v
+            UNION SELECT NEW.callee_name
+            UNION SELECT NEW.receiver WHERE NEW.receiver IS NOT NULL
+        ) WHERE NOT EXISTS (SELECT 1 FROM symbol_texts s WHERE s.text = v);
     INSERT INTO ledger_rows
         (unresolved_id, source_file_id, source_id, callee_id, reason_id, classification_id,
          receiver_id, valid_from, valid_to)
@@ -33,8 +36,10 @@ BEGIN
 END;
 CREATE TEMP TRIGGER plant_edge_rows INSTEAD OF INSERT ON main.edge_rows
 BEGIN
-    INSERT OR IGNORE INTO symbol_texts (text)
-        SELECT NEW.source_symbol UNION SELECT NEW.target_symbol;
+    INSERT INTO symbol_texts (text)
+        SELECT v FROM (
+            SELECT NEW.source_symbol AS v UNION SELECT NEW.target_symbol
+        ) WHERE NOT EXISTS (SELECT 1 FROM symbol_texts s WHERE s.text = v);
     INSERT INTO edge_facts
         (edge_id, source_file_id, target_file_id, source_id, target_id, edge_kind, confidence,
          resolution, candidate_total, valid_from, valid_to)
@@ -46,9 +51,12 @@ BEGIN
 END;
 CREATE TEMP TRIGGER plant_payload_literals INSTEAD OF INSERT ON main.payload_literals
 BEGIN
-    INSERT OR IGNORE INTO literal_values (text) VALUES (NEW.value);
-    INSERT OR IGNORE INTO symbol_texts (text)
-        SELECT NEW.qualified_name UNION SELECT NEW.symbol_name;
+    INSERT INTO literal_values (text)
+        SELECT NEW.value WHERE NOT EXISTS (SELECT 1 FROM literal_values lv WHERE lv.text = NEW.value);
+    INSERT INTO symbol_texts (text)
+        SELECT v FROM (
+            SELECT NEW.qualified_name AS v UNION SELECT NEW.symbol_name
+        ) WHERE NOT EXISTS (SELECT 1 FROM symbol_texts s WHERE s.text = v);
     INSERT INTO literal_rows (payload_id, span_start, value_id, owner_id, name_id, line)
     VALUES (NEW.payload_id, NEW.span_start,
             (SELECT id FROM literal_values WHERE text = NEW.value),
@@ -73,6 +81,18 @@ BEGIN
             NEW.test_caller_count);
 END;
 ";
+
+macro_rules! v49_to_v48 {
+    () => {
+        "
+        DROP INDEX IF EXISTS idx_symbol_texts_hash;
+        ALTER TABLE symbol_texts DROP COLUMN text_hash;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_symbol_texts_text ON symbol_texts(text);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_literal_values_text ON literal_values(text);
+        PRAGMA user_version = 48;
+"
+    };
+}
 
 macro_rules! v48_to_v47 {
     () => {
@@ -273,6 +293,11 @@ PRAGMA user_version = 45;
     };
 }
 
+/// Undo `Store::migrate_to_v49`: drop `symbol_texts.text_hash` and
+/// `idx_symbol_texts_hash`, and restore the v47 full-text unique indexes.
+#[allow(dead_code)]
+pub const REDUCE_V49_TO_V48: &str = v49_to_v48!();
+
 /// Undo `Store::migrate_to_v48`, except for the attribution buckets: SQL cannot
 /// open a compressed run, so the v47 table stays empty, as it is in a store that
 /// has none.
@@ -284,6 +309,6 @@ pub const REDUCE_V48_TO_V47: &str = v48_to_v47!();
 #[allow(dead_code)]
 pub const REDUCE_V47_TO_V45: &str = v47_to_v45!();
 
-/// Both of the above, for a store at the current schema.
+/// All of the above, for a store at the current schema.
 #[allow(dead_code)]
-pub const REDUCE_TO_V45: &str = concat!(v48_to_v47!(), v47_to_v45!());
+pub const REDUCE_TO_V45: &str = concat!(v49_to_v48!(), v48_to_v47!(), v47_to_v45!());

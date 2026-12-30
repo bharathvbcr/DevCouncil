@@ -23,7 +23,7 @@ use crate::schema::{
     V47_EDGE_SWAP, V47_EDGE_TABLES, V47_LEDGER_INDEXES, V47_LEDGER_SWAP, V47_LEDGER_TABLES,
     V47_LITERAL_INDEXES, V47_PAYLOAD_BACKFILL, V47_PAYLOAD_SWAP, V47_PAYLOAD_TABLES,
     V47_PAYLOAD_VERSION_INDEX, V47_SYMBOL_TEXTS, V48_DEAD_BACKFILL, V48_DEAD_SWAP, V48_TABLES,
-    VALIDITY_RANGE_TABLES,
+    V49_INDEX_SWAP, V49_SYMBOL_TEXT_HASH_COLUMN, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -684,6 +684,19 @@ impl Store {
                 row.get(0)
             })?;
         Self::drop_dead_lists_before(conn, newest)
+    }
+
+    /// The v49 rung: add `symbol_texts.text_hash`, backfill deterministic 64-bit
+    /// hashes for all existing rows, replace `idx_symbol_texts_text` with the
+    /// non-unique hash index `idx_symbol_texts_hash`, and drop
+    /// `idx_literal_values_text` with no replacement index.
+    fn migrate_to_v49(conn: &Connection) -> Result<()> {
+        if !Self::has_column(conn, "symbol_texts", "text_hash")? {
+            conn.execute_batch(V49_SYMBOL_TEXT_HASH_COLUMN)?;
+        }
+        super::interned::backfill_symbol_text_hashes(conn)?;
+        conn.execute_batch(V49_INDEX_SWAP)?;
+        Ok(())
     }
 
     /// Take the dead-symbol list out of the analysis document of every
@@ -1538,6 +1551,7 @@ impl Store {
             Self::migrate_to_v45(tx)?;
             Self::migrate_to_v47(tx)?;
             Self::migrate_to_v48(tx)?;
+            Self::migrate_to_v49(tx)?;
             // v28 drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -2056,6 +2070,11 @@ impl Store {
             Self::migrate_to_v48(conn)?;
             conn.execute("PRAGMA user_version = 48", [])?;
             version = 48;
+        }
+        if version == 48 {
+            Self::migrate_to_v49(conn)?;
+            conn.execute("PRAGMA user_version = 49", [])?;
+            version = 49;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

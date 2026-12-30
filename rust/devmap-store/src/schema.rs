@@ -2435,6 +2435,28 @@ CREATE INDEX IF NOT EXISTS idx_payload_literals_value ON literal_rows(value_id);
 CREATE INDEX IF NOT EXISTS idx_literal_rows_owner ON literal_rows(owner_id);
 "#;
 
+/// The literal indexes after schema v49 dropped `idx_literal_values_text`.
+pub const V49_LITERAL_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_payload_literals_value ON literal_rows(value_id);
+CREATE INDEX IF NOT EXISTS idx_literal_rows_owner ON literal_rows(owner_id);
+"#;
+
+/// Schema v49: add a deterministic 64-bit `text_hash` column to `symbol_texts`.
+pub const V49_SYMBOL_TEXT_HASH_COLUMN: &str =
+    "ALTER TABLE symbol_texts ADD COLUMN text_hash INTEGER NOT NULL DEFAULT 0;";
+
+/// Schema v49: replace the full-text unique index `idx_symbol_texts_text` with
+/// a non-unique 64-bit hash index `idx_symbol_texts_hash`, and drop
+/// `idx_literal_values_text` with no replacement index.
+pub const V49_INDEX_SWAP: &str = r#"
+DROP INDEX IF EXISTS idx_symbol_texts_text;
+DROP INDEX IF EXISTS idx_literal_values_text;
+CREATE INDEX IF NOT EXISTS idx_symbol_texts_hash ON symbol_texts(text_hash);
+"#;
+
+/// Indexes created by v47 batches that v49 drops permanently.
+pub const INDEXES_REMOVED_BY_V49: &[&str] = &["idx_symbol_texts_text", "idx_literal_values_text"];
+
 /// Replace the v28 literal table and the v37 clone-block table with views.
 pub const V47_PAYLOAD_SWAP: &str = r#"
 DROP VIEW IF EXISTS generation_literals;
@@ -2717,7 +2739,7 @@ SELECT l.generation_id     AS generation_id,
 /// is declared again on the table that replaced it.
 pub const RELATIONS_MOVED_BY_V47: &[&str] = &["unresolved_rows", "payload_literals", "edge_rows"];
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 48;
+pub const CURRENT_SCHEMA_VERSION: i32 = 49;
 
 /// Numbers below [`CURRENT_SCHEMA_VERSION`] that no release wrote.
 ///
@@ -2759,7 +2781,7 @@ pub const SKIPPED_SCHEMA_VERSIONS: &[i32] = &[46];
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 48;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 49;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
@@ -2788,6 +2810,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (45, 30),
     (47, 30),
     (48, 48),
+    (49, 49),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -3045,6 +3068,9 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // v48 holds the attribution buckets and dead lists once (see `Store::migrate_to_v48`).
     V48_TABLES,
     V48_DEAD_SWAP,
+    // v49 hash-indexes `symbol_texts` and drops `idx_literal_values_text` (see `Store::migrate_to_v49`).
+    V49_SYMBOL_TEXT_HASH_COLUMN,
+    V49_INDEX_SWAP,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
@@ -3160,6 +3186,7 @@ pub fn declared_index_statements() -> Vec<String> {
             let statement = format!("CREATE {};", chunk[..end].trim());
             if INDEXES_REMOVED_BY_V28.contains(&index_name_of(body))
                 || RELATIONS_MOVED_BY_V47.contains(&indexed_relation_of(body))
+                || INDEXES_REMOVED_BY_V49.contains(&index_name_of(body))
             {
                 continue;
             }

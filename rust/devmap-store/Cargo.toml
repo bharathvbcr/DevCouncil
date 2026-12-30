@@ -284,5 +284,9 @@ required-features = ["parse"]
 name = "raw_opens_keep_sqlite_locks"
 required-features = ["parse"]
 
+[[test]]
+name = "v49_hash_indexed_dictionaries"
+required-features = ["parse"]
+
 [lints.clippy]
 all = "warn"

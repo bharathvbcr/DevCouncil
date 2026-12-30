@@ -8,7 +8,46 @@
 
 use super::{refusal, Store};
 use rusqlite::{params, Connection, OptionalExtension, Result};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+
+/// Deterministic 64-bit hash of a `symbol_texts.text` value (first 8 bytes of
+/// SHA-256 interpreted as little-endian `i64`).
+///
+/// Indexed non-uniquely by `idx_symbol_texts_hash`; every lookup MUST also
+/// compare `text = ?` so 64-bit collisions can never conflate distinct strings.
+pub fn symbol_text_hash(text: &str) -> i64 {
+    let digest = Sha256::digest(text.as_bytes());
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    i64::from_le_bytes(bytes)
+}
+
+/// Populate `symbol_texts.text_hash` for any existing rows whose stored hash
+/// does not match [`symbol_text_hash`] (schema v49 migration).
+pub(super) fn backfill_symbol_text_hashes(conn: &Connection) -> Result<()> {
+    let mut to_update: Vec<(i64, i64)> = Vec::new();
+    {
+        let mut stmt = conn.prepare("SELECT id, text, text_hash FROM symbol_texts")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let text = row.get_ref(1)?.as_str()?;
+            let stored: i64 = row.get(2)?;
+            let expected = symbol_text_hash(text);
+            if stored != expected {
+                to_update.push((expected, id));
+            }
+        }
+    }
+    if !to_update.is_empty() {
+        let mut update = conn.prepare("UPDATE symbol_texts SET text_hash = ?1 WHERE id = ?2")?;
+        for (hash, id) in to_update {
+            update.execute(params![hash, id])?;
+        }
+    }
+    Ok(())
+}
 
 /// One SQLite statement bound without rusqlite's per-row `ToSql` copy.
 ///
@@ -136,17 +175,49 @@ impl BoundStmt {
     }
 }
 
+/// How [`TextIds`] probes and inserts rows for a dictionary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LookupMode {
+    /// Non-unique 64-bit hash index `idx_symbol_texts_hash` on `(text_hash)`
+    /// with collision-safe `WHERE text_hash = ?1 AND text = ?2` probes.
+    #[cfg(any(feature = "parse", test))]
+    HashIndex,
+    /// Unindexed dictionary (`literal_values`): load all existing `(text, id)`
+    /// pairs once via [`TextIds::load`] on the first miss instead of running
+    /// per-row unindexed `WHERE text = ?1` probes.
+    #[cfg(feature = "parse")]
+    Preload,
+    /// Pre-v49 migration only (`backfill_ledger` during `migrate_to_v47`),
+    /// where `symbol_texts` still carries `idx_symbol_texts_text` and has no
+    /// `text_hash` column yet.
+    TextIndex,
+}
+
 /// A text dictionary and the indexes a bulk load builds after its rows.
 pub(super) struct Dictionary {
     table: &'static str,
+    lookup: LookupMode,
     #[cfg(feature = "parse")]
     drop_indexes: &'static str,
     #[cfg(feature = "parse")]
     create_indexes: &'static str,
 }
 
+#[cfg(any(feature = "parse", test))]
 pub(super) const SYMBOL_TEXTS: Dictionary = Dictionary {
     table: "symbol_texts",
+    lookup: LookupMode::HashIndex,
+    #[cfg(feature = "parse")]
+    drop_indexes: "DROP INDEX IF EXISTS idx_symbol_texts_hash;",
+    #[cfg(feature = "parse")]
+    create_indexes: "CREATE INDEX IF NOT EXISTS idx_symbol_texts_hash ON symbol_texts(text_hash);",
+};
+
+/// `symbol_texts` shape during `migrate_to_v47`, before `migrate_to_v49` adds
+/// `text_hash` and swaps the index.
+const V47_SYMBOL_TEXTS_MIGRATION: Dictionary = Dictionary {
+    table: "symbol_texts",
+    lookup: LookupMode::TextIndex,
     #[cfg(feature = "parse")]
     drop_indexes: "DROP INDEX IF EXISTS idx_symbol_texts_text;",
     #[cfg(feature = "parse")]
@@ -158,10 +229,10 @@ pub(super) const SYMBOL_TEXTS: Dictionary = Dictionary {
 #[cfg(feature = "parse")]
 pub(super) const LITERAL_VALUES: Dictionary = Dictionary {
     table: "literal_values",
-    drop_indexes: "DROP INDEX IF EXISTS idx_literal_values_text;
-                   DROP INDEX IF EXISTS idx_payload_literals_value;
+    lookup: LookupMode::Preload,
+    drop_indexes: "DROP INDEX IF EXISTS idx_payload_literals_value;
                    DROP INDEX IF EXISTS idx_literal_rows_owner;",
-    create_indexes: crate::schema::V47_LITERAL_INDEXES,
+    create_indexes: crate::schema::V49_LITERAL_INDEXES,
 };
 
 /// The ids of one text dictionary for one write.
@@ -249,21 +320,46 @@ impl TextIds {
         if self.complete {
             return Ok(None);
         }
-        let id: Option<i64> = tx
-            .prepare_cached(&format!(
-                "SELECT id FROM {} WHERE text = ?1",
-                self.dictionary.table
-            ))?
-            .query_row(params![text], |row| row.get(0))
-            .optional()?;
-        if let Some(id) = id {
-            self.ids.insert(text.into(), id);
+        match self.dictionary.lookup {
+            #[cfg(feature = "parse")]
+            LookupMode::Preload => {
+                // `literal_values` has no text index since v49; load the whole
+                // dictionary once instead of running O(M * N) per-literal scans.
+                self.load(tx)?;
+                Ok(self.ids.get(text).copied())
+            }
+            #[cfg(any(feature = "parse", test))]
+            LookupMode::HashIndex => {
+                let hash = symbol_text_hash(text);
+                let id: Option<i64> = tx
+                    .prepare_cached(&format!(
+                        "SELECT id FROM {} WHERE text_hash = ?1 AND text = ?2",
+                        self.dictionary.table
+                    ))?
+                    .query_row(params![hash, text], |row| row.get(0))
+                    .optional()?;
+                if let Some(id) = id {
+                    self.ids.insert(text.into(), id);
+                }
+                Ok(id)
+            }
+            LookupMode::TextIndex => {
+                let id: Option<i64> = tx
+                    .prepare_cached(&format!(
+                        "SELECT id FROM {} WHERE text = ?1",
+                        self.dictionary.table
+                    ))?
+                    .query_row(params![text], |row| row.get(0))
+                    .optional()?;
+                if let Some(id) = id {
+                    self.ids.insert(text.into(), id);
+                }
+                Ok(id)
+            }
         }
-        Ok(id)
     }
 
-    /// Give every text an id. New ones are inserted in text order, which is the
-    /// order the `UNIQUE(text)` index appends in.
+    /// Give every text an id. New ones are inserted in deterministic order.
     pub(super) fn intern_all<'a>(
         &mut self,
         tx: &Connection,
@@ -292,14 +388,46 @@ impl TextIds {
         }
         let mut fresh: Vec<&str> = fresh.into_iter().collect();
         fresh.sort_unstable();
-        let insert = BoundStmt::prepare(
-            tx,
-            &format!("INSERT INTO {} (text) VALUES (?1)", self.dictionary.table),
-        )?;
-        for text in fresh {
-            insert.bind_text(1, text)?;
-            insert.step_done()?;
-            self.ids.insert(text.into(), insert.last_insert_rowid());
+        match self.dictionary.lookup {
+            #[cfg(any(feature = "parse", test))]
+            LookupMode::HashIndex => {
+                let insert = BoundStmt::prepare(
+                    tx,
+                    &format!(
+                        "INSERT INTO {} (text, text_hash) VALUES (?1, ?2)",
+                        self.dictionary.table
+                    ),
+                )?;
+                for text in fresh {
+                    insert.bind_text(1, text)?;
+                    insert.bind_i64(2, symbol_text_hash(text))?;
+                    insert.step_done()?;
+                    self.ids.insert(text.into(), insert.last_insert_rowid());
+                }
+            }
+            #[cfg(feature = "parse")]
+            LookupMode::Preload => {
+                let insert = BoundStmt::prepare(
+                    tx,
+                    &format!("INSERT INTO {} (text) VALUES (?1)", self.dictionary.table),
+                )?;
+                for text in fresh {
+                    insert.bind_text(1, text)?;
+                    insert.step_done()?;
+                    self.ids.insert(text.into(), insert.last_insert_rowid());
+                }
+            }
+            LookupMode::TextIndex => {
+                let insert = BoundStmt::prepare(
+                    tx,
+                    &format!("INSERT INTO {} (text) VALUES (?1)", self.dictionary.table),
+                )?;
+                for text in fresh {
+                    insert.bind_text(1, text)?;
+                    insert.step_done()?;
+                    self.ids.insert(text.into(), insert.last_insert_rowid());
+                }
+            }
         }
         Ok(())
     }
@@ -561,7 +689,7 @@ pub(super) fn backfill_ledger(conn: &Connection) -> Result<()> {
         [],
     )?;
     {
-        let mut symbols = TextIds::open(conn, SYMBOL_TEXTS)?;
+        let mut symbols = TextIds::open(conn, V47_SYMBOL_TEXTS_MIGRATION)?;
         symbols.load(conn)?;
         let mut pool = LedgerTexts::open(conn)?;
         let mut path_id = conn.prepare("SELECT id FROM paths WHERE path = ?1")?;
@@ -1083,6 +1211,9 @@ mod tests {
     fn an_id_found_by_address_is_the_id_of_the_text() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::schema::V47_SYMBOL_TEXTS).unwrap();
+        conn.execute_batch(crate::schema::V49_SYMBOL_TEXT_HASH_COLUMN)
+            .unwrap();
+        conn.execute_batch(crate::schema::V49_INDEX_SWAP).unwrap();
         let mut texts: Vec<String> = (0..500).map(|n| format!("pkg::name_{}", n % 200)).collect();
         texts.push(String::new());
         let joined = String::from("abab");
@@ -1119,5 +1250,87 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM symbol_texts", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 203);
+    }
+
+    #[test]
+    fn symbol_texts_find_and_intern_handle_forced_hash_collisions() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::V47_SYMBOL_TEXTS).unwrap();
+        conn.execute_batch(crate::schema::V49_SYMBOL_TEXT_HASH_COLUMN)
+            .unwrap();
+        conn.execute_batch(crate::schema::V49_INDEX_SWAP).unwrap();
+
+        let shared_hash = super::symbol_text_hash("alpha::sym");
+        conn.execute(
+            "INSERT INTO symbol_texts (text, text_hash) VALUES (?1, ?2)",
+            rusqlite::params!["alpha::sym", shared_hash],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO symbol_texts (text, text_hash) VALUES (?1, ?2)",
+            rusqlite::params!["beta::colliding", shared_hash],
+        )
+        .unwrap();
+
+        let mut symbols = super::TextIds::open(&conn, super::SYMBOL_TEXTS).unwrap();
+        let id_alpha = symbols.find(&conn, "alpha::sym").unwrap().unwrap();
+        let id_beta_miss = symbols.find(&conn, "gamma::missing").unwrap();
+        assert_eq!(id_beta_miss, None);
+
+        // Interning a third string whose real hash differs still works, and
+        // re-interning `alpha::sym` returns its existing id without duplicating.
+        symbols
+            .intern_all(&conn, ["alpha::sym", "gamma::fresh"].into_iter())
+            .unwrap();
+        assert_eq!(symbols.id("alpha::sym").unwrap(), id_alpha);
+        let id_gamma = symbols.id("gamma::fresh").unwrap();
+        assert_ne!(id_alpha, id_gamma);
+
+        // Direct SQL probe on the colliding row finds `beta::colliding` distinctly.
+        let id_beta: i64 = conn
+            .query_row(
+                "SELECT id FROM symbol_texts WHERE text_hash = ?1 AND text = ?2",
+                rusqlite::params![shared_hash, "beta::colliding"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_ne!(id_alpha, id_beta);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn literal_values_preloads_once_and_deduplicates_on_incremental_intern() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::V47_PAYLOAD_TABLES)
+            .unwrap();
+        conn.execute_batch(crate::schema::V49_LITERAL_INDEXES)
+            .unwrap();
+        conn.execute(
+            "INSERT INTO literal_values (text) VALUES ('existing-a')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO literal_values (text) VALUES ('existing-b')",
+            [],
+        )
+        .unwrap();
+
+        let mut values = super::TextIds::open(&conn, super::LITERAL_VALUES).unwrap();
+        assert!(!values.complete);
+        values
+            .intern_all(
+                &conn,
+                ["existing-a", "new-c", "existing-b", "new-c"].into_iter(),
+            )
+            .unwrap();
+        assert!(
+            values.complete,
+            "LITERAL_VALUES must preload all existing ids once on first incremental miss"
+        );
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM literal_values", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 3);
     }
 }

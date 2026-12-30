@@ -549,15 +549,16 @@ fn rewrite_ledger_reasons(conn: &Connection) -> Result<usize> {
 
 /// The dictionary's id for `text`, added if it is new.
 fn symbol_id(conn: &Connection, text: &str) -> rusqlite::Result<i64> {
+    let hash = crate::db::symbol_text_hash(text);
     let known = conn
-        .prepare_cached("SELECT id FROM symbol_texts WHERE text = ?1")?
-        .query_row([text], |row| row.get(0))
+        .prepare_cached("SELECT id FROM symbol_texts WHERE text_hash = ?1 AND text = ?2")?
+        .query_row(params![hash, text], |row| row.get(0))
         .optional()?;
     match known {
         Some(id) => Ok(id),
         None => conn
-            .prepare_cached("INSERT INTO symbol_texts (text) VALUES (?1)")?
-            .insert([text]),
+            .prepare_cached("INSERT INTO symbol_texts (text, text_hash) VALUES (?1, ?2)")?
+            .insert(params![text, hash]),
     }
 }
 
