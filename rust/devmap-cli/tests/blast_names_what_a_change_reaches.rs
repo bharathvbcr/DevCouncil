@@ -620,6 +620,7 @@ fn a_test_that_runs_the_binary_is_selected_by_blast_and_affected() {
         serde_json::from_slice::<serde_json::Value>(&blast_out.stdout).expect("blast JSON");
     assert_eq!(blast_json["tests"][0]["path"], "tests/cli.rs");
     assert_eq!(blast_json["tests"][0]["reason"], "cargo_binary_integration");
+    assert_eq!(blast_json["complete"], true, "{blast_json:#}");
 
     let affected_out = Command::new(env!("CARGO_BIN_EXE_devmap"))
         .args(["--json", "affected", "src/main.rs", "--root"])
