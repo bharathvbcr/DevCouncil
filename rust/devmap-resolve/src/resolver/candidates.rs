@@ -954,6 +954,42 @@ impl Resolver {
         Cow::Owned(Self::parent_dir(current_file))
     }
 
+    /// `Contains` edges whose `source_symbol` is neither `source_file` nor an
+    /// indexed symbol declared in `source_file`.
+    ///
+    /// Checked in debug builds by resolution passes and by tests through
+    /// [`Self::dangling_contains_sources`].
+    pub(super) fn dangling_contains_sources_in_edges(&self, edges: &[ResolvedEdge]) -> Vec<String> {
+        edges
+            .iter()
+            .filter(|edge| {
+                edge.edge_kind == EdgeKind::Contains && edge.source_symbol != edge.source_file
+            })
+            .filter(|edge| {
+                !self
+                    .symbol_index
+                    .get(&edge.source_symbol)
+                    .is_some_and(|hits| {
+                        hits.iter().any(|(path, _, _, identity)| {
+                            *path == edge.source_file
+                                && (**identity == *edge.source_symbol
+                                    || edge
+                                        .source_symbol
+                                        .strip_prefix(identity.as_ref())
+                                        .is_some_and(|suffix| suffix.starts_with('@')))
+                        })
+                    })
+            })
+            .map(|edge| format!("{} -> {}", edge.source_symbol, edge.target_symbol))
+            .collect()
+    }
+
+    /// The `Contains` edges of `result` that [`Self::dangling_contains_sources_in_edges`]
+    /// rejects, for tests that assert the invariant on a resolution's output.
+    pub fn dangling_contains_sources(&self, result: &ResolutionResult) -> Vec<String> {
+        self.dangling_contains_sources_in_edges(&result.edges)
+    }
+
     pub(super) fn parent_dir(current_file: &str) -> String {
         // `Path` splits on `/` only on Unix, so `a\b.go` would have no parent
         // (`.`). A repo-relative path may be spelled with either separator, and
