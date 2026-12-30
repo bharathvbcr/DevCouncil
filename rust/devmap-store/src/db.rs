@@ -3262,12 +3262,6 @@ pub(crate) const FTS_PAYLOAD_SQL: &str = "(nodes_fts.rowid >> 24)";
 /// [`FTS_PAYLOAD_SQL`].
 pub(crate) const FTS_ORD_SQL: &str = "(nodes_fts.rowid & 16777215)";
 
-/// The payload an `ask_fts` rowid names, as SQL.
-pub(crate) const ASK_FTS_PAYLOAD_SQL: &str = "(ask_fts.rowid >> 24)";
-
-/// The symbol's place in its payload for `ask_fts`, as SQL.
-pub(crate) const ASK_FTS_ORD_SQL: &str = "(ask_fts.rowid & 16777215)";
-
 /// The payload an `ask_body_fts` rowid names, as SQL.
 pub(crate) const ASK_BODY_FTS_PAYLOAD_SQL: &str = "(ask_body_fts.rowid >> 24)";
 
@@ -3486,54 +3480,141 @@ fn fts_match_query(query: &str) -> Result<String> {
              can carry one through"
         )));
     }
-    // Each *word* is its own quoted prefix term, joined by AND — not the whole
-    // input as one quoted phrase.
+    // Split on every non-alphanumeric separator (including `_`, `/`, `.`, `-`,
+    // `::`, `:`, whitespace, and punctuation) into single-token quoted prefix
+    // clauses joined by `AND`.
     //
-    // A quoted FTS5 phrase requires its tokens to appear **adjacently and in
-    // order** inside a single indexed column, and the indexed columns are
-    // `name`, `qualified_name` and `path`. So `"optimizer AdamW step"*` asked
-    // for a symbol literally *named* `optimizer AdamW step…`, which nothing is,
-    // and the store answered `total: 0, truncated: false, hidden: 0` — a shape
-    // indistinguishable from "this repository contains no such thing".
-    //
-    // Measured on this repository: `devmap_search "dead_symbols"` returned 8
-    // rows and `devmap_search "dead symbols"` returned 0. Same corpus, same
-    // generation, one space.
-    //
-    // A single-word query still produces exactly `"word"*`, byte for byte, so
-    // every query that worked before produces the identical MATCH expression
-    // and the identical rows.
-    //
-    // The quoting rule this function exists to enforce is untouched: each term
-    // is quoted individually, so FTS5 operators, column filters, parentheses,
-    // wildcards and hyphens inside a term stay data rather than becoming
-    // syntax. `AND` is the only thing this function adds as syntax, and it adds
-    // it *between* quoted terms where no user text can reach.
-    // Each whitespace-separated word — and each `::`-delimited segment of a
-    // qualified query (`webcontent::snapshot`, `sysload::webcontent::snapshot`,
-    // `Ring::dump`) — is its own quoted prefix term, joined by AND.
-    //
-    // A quoted FTS5 phrase requires its tokens to appear adjacently and in
-    // order inside a single column. For `"webcontent::snapshot"*`, unicode61
-    // treats `:` as a separator, so it demanded `webcontent` immediately before
-    // `snapshot`, missing `src-tauri/src/sysload/webcontent.rs::snapshot`
-    // because the `rs` extension token sits between them. Splitting on `::`
-    // turns that into `"webcontent"* AND "snapshot"*` while keeping single `:`
-    // (e.g. hostile column filters like `name:Trainer`) quoted as plain data.
+    // Under `detail=column`, SQLite FTS5 rejects any quoted multi-token phrase
+    // (such as `"foo_bar"*` or `"src/auth/mod.rs"*`) with:
+    // `fts5: phrase queries are not supported (detail!=full)`.
+    // Because `unicode61` splits on all non-alphanumeric characters, splitting
+    // here guarantees every quoted term is a single FTS5 token while keeping
+    // FTS5 operators (`AND`, `OR`, `NOT`, `NEAR`), column filters (`path:foo`),
+    // parentheses, and wildcards safely quoted as plain data.
     let mut terms = query
-        .split_whitespace()
-        .flat_map(|word| word.split("::"))
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|term| !term.is_empty())
         .map(|term| format!("\"{}\"*", term.replace('"', "\"\"")))
         .peekable();
     if terms.peek().is_none() {
-        // Whitespace-only (or empty / bare `::`). No term to join, and an
-        // empty MATCH expression is a syntax error rather than an empty result
-        // — so this keeps the exact expression the single-phrase form produced,
-        // and with it whatever SQLite already did about it.
+        // Whitespace-only or punctuation-only (e.g. empty, `::`, `___`, `/`).
+        // Produces zero unicode61 tokens inside quotes, which FTS5 evaluates as
+        // zero matches without triggering a phrase-query error.
         return Ok(format!("\"{}\"*", query.replace('"', "\"\"")));
     }
     Ok(terms.collect::<Vec<_>>().join(" AND "))
+}
+
+/// Restrict [`fts_match_query`] to the symbol-search columns of unified
+/// `nodes_fts` (`name`, `qualified_name`, `path`), excluding `docstring`.
+///
+/// Each whitespace-delimited query word that splits across non-alphanumeric
+/// separators (such as `foo.go`, `Config.ts`, `foo_bar`, or `src/auth/mod.rs`)
+/// requires all of its sub-tokens to match within the *same* column
+/// (`name`, `qualified_name`, or `path`) so that a qualified name like
+/// `Config.ts` does not falsely match a symbol named `Config` inside file
+/// `c.ts`, while still using only single-token `AND` clauses compatible with
+/// `detail=column`.
+pub(crate) fn fts_symbol_match_query(query: &str) -> Result<String> {
+    if let Some(offset) = query.find('\0') {
+        return Err(refusal(format!(
+            "search query contains a NUL byte at offset {offset}; SQLite's \
+             full-text parser reads the query as a C string, so no escaping \
+             can carry one through"
+        )));
+    }
+    let mut clauses = Vec::new();
+    for word in query.split_whitespace() {
+        let tokens: Vec<String> = word
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|term| !term.is_empty())
+            .map(|term| format!("\"{}\"*", term.replace('"', "\"\"")))
+            .collect();
+        match tokens.as_slice() {
+            [] => {}
+            [single] => {
+                clauses.push(format!("{{name qualified_name path}} : {single}"));
+            }
+            many => {
+                let expr = many.join(" AND ");
+                clauses.push(format!(
+                    "(name : ({expr}) OR qualified_name : ({expr}) OR path : ({expr}))"
+                ));
+            }
+        }
+    }
+    if clauses.is_empty() {
+        let inner = fts_match_query(query)?;
+        return Ok(format!("{{name qualified_name path}} : ({inner})"));
+    }
+    Ok(clauses.join(" AND "))
+}
+
+/// Multi-token contiguous prefix phrases present in `query` (terms containing
+/// non-alphanumeric separators other than whitespace and `::`, such as
+/// `Config.ts`, `foo.go`, `foo_bar`, or `src/auth/mod.rs`).
+///
+/// Under `detail=column`, SQLite FTS5 omits token positions, so
+/// [`fts_symbol_match_query`] uses single-token `AND` clauses to fetch a
+/// candidate set and callers filter candidates with [`symbol_matches_phrases`]
+/// whenever this returns a non-empty list.
+pub(crate) fn fts_symbol_phrases(query: &str) -> Vec<Vec<String>> {
+    query
+        .split_whitespace()
+        .flat_map(|word| word.split("::"))
+        .filter(|term| !term.is_empty())
+        .map(|term| {
+            term.split(|c: char| !c.is_alphanumeric())
+                .filter(|tok| !tok.is_empty())
+                .map(str::to_lowercase)
+                .collect::<Vec<String>>()
+        })
+        .filter(|tokens| tokens.len() > 1)
+        .collect()
+}
+
+fn unicode61_alnum_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn tokens_match_prefix_phrase(haystack: &[String], phrase: &[String]) -> bool {
+    let Some((last, prefix)) = phrase.split_last() else {
+        return false;
+    };
+    if haystack.len() < phrase.len() {
+        return false;
+    }
+    haystack.windows(phrase.len()).any(|window| {
+        window[..prefix.len()]
+            .iter()
+            .zip(prefix.iter())
+            .all(|(h, p)| h == p)
+            && window[prefix.len()].starts_with(last.as_str())
+    })
+}
+
+/// Return `true` iff every multi-token phrase in `phrases` appears as a
+/// contiguous prefix sequence in `name`, `qualified_name`, or `path`.
+pub(crate) fn symbol_matches_phrases(
+    name: &str,
+    qualified_name: &str,
+    path: &str,
+    phrases: &[Vec<String>],
+) -> bool {
+    if phrases.is_empty() {
+        return true;
+    }
+    let name_tokens = unicode61_alnum_tokens(name);
+    let qual_tokens = unicode61_alnum_tokens(qualified_name);
+    let path_tokens = unicode61_alnum_tokens(path);
+    phrases.iter().all(|phrase| {
+        tokens_match_prefix_phrase(&name_tokens, phrase)
+            || tokens_match_prefix_phrase(&qual_tokens, phrase)
+            || tokens_match_prefix_phrase(&path_tokens, phrase)
+    })
 }
 
 pub fn checked_min_confidence(value: f32) -> Result<f32> {
@@ -4268,9 +4349,15 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "verdict_json",
         ],
     ),
-    ("nodes_fts", &["name", "qualified_name", "path"]),
+    (
+        "payload_docstrings",
+        &["payload_id", "ord_in_file", "docstring"],
+    ),
+    (
+        "nodes_fts",
+        &["name", "qualified_name", "path", "docstring"],
+    ),
     ("nodes_fts_map", &["rowid_ref", "generation_id"]),
-    ("ask_fts", &["name", "qualified_name", "docstring"]),
     ("ask_body_fts", &["body"]),
     (
         "build_history",

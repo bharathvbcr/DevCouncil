@@ -111,7 +111,7 @@ fn external_wal_write_and_close_invalidates_watermark_and_catches_fts_corruption
     let (_repo, db_path, _gen_id) = build_sample_store(dir.path());
     let db_str = db_path.to_string_lossy().to_string();
 
-    // Corrupt an `ask_fts_data` segment block (`id > 10`) outside a verified
+    // Corrupt an `ask_body_fts_data` segment block (`id > 10`) outside a verified
     // devmap commit using a separate SQLite connection that commits in WAL mode
     // and closes cleanly (checkpointing back into the main DB file). Because
     // the O(1) readability probe only queries `nodes_fts`, ONLY watermark
@@ -120,14 +120,14 @@ fn external_wal_write_and_close_invalidates_watermark_and_catches_fts_corruption
         let raw = Connection::open(&db_path).expect("raw open");
         let corrupted = raw
             .execute(
-                "UPDATE ask_fts_data SET block = X'DEADBEEFCAFEBABE'
-                  WHERE id = (SELECT id FROM ask_fts_data WHERE id > 10 LIMIT 1)",
+                "UPDATE ask_body_fts_data SET block = X'DEADBEEFCAFEBABE'
+                  WHERE id = (SELECT id FROM ask_body_fts_data WHERE id > 10 LIMIT 1)",
                 [],
             )
             .expect("corrupt segment block");
         assert_eq!(
             corrupted, 1,
-            "expected at least one ask_fts segment block row"
+            "expected at least one ask_body_fts segment block row"
         );
     }
 
@@ -401,8 +401,8 @@ fn corrupt_ask_segment(db_path: &Path) {
     let raw = Connection::open(db_path).expect("raw open");
     let corrupted = raw
         .execute(
-            "UPDATE ask_fts_data SET block = X'DEADBEEFCAFEBABE'
-              WHERE id = (SELECT id FROM ask_fts_data WHERE id > 10 LIMIT 1)",
+            "UPDATE ask_body_fts_data SET block = X'DEADBEEFCAFEBABE'
+              WHERE id = (SELECT id FROM ask_body_fts_data WHERE id > 10 LIMIT 1)",
             [],
         )
         .expect("corrupt segment block");
@@ -510,7 +510,7 @@ fn a_first_load_leaves_each_index_its_posting_buffer() {
     let dir = TestTempDir::new("fts_wm_buffer");
     let (_repo, db_path, _) = build_sample_store(dir.path());
     let raw = Connection::open(&db_path).expect("raw open");
-    for index in ["nodes_fts", "ask_fts", "ask_body_fts"] {
+    for index in ["nodes_fts", "ask_body_fts"] {
         let bytes: i64 = raw
             .query_row(
                 &format!("SELECT v FROM {index}_config WHERE k = 'hashsize'"),

@@ -1,12 +1,13 @@
 use super::{
     append_kinds, append_languages, append_narrowing, append_paths, checked_min_confidence,
-    checked_span, decode_stored_outcome, distinct_kinds, fts_match_query, literal_predicate,
-    lock_conn, refusal, sqlite_limit, stored_symbol_from_row, AskFtsCandidate, AskFtsOptions,
-    AskFtsPage, CallersPage, DeadFilter, DeadPage, EdgeSide, FileEdges, GenerationKindStats,
-    IndexedFiles, Keyed, KeywordNarrowing, LiteralPage, PathRanks, PrecomputedIntelMeta,
-    SearchNarrowing, SearchPage, Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol,
-    StoredSymbolDefinition, ASK_BODY_FTS_ORD_SQL, ASK_BODY_FTS_PAYLOAD_SQL, ASK_FTS_ORD_SQL,
-    ASK_FTS_PAYLOAD_SQL, FILE_PAYLOAD_IN, FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
+    checked_span, decode_stored_outcome, distinct_kinds, fts_symbol_match_query,
+    fts_symbol_phrases, literal_predicate, lock_conn, refusal, sqlite_limit,
+    stored_symbol_from_row, symbol_matches_phrases, AskFtsCandidate, AskFtsOptions, AskFtsPage,
+    CallersPage, DeadFilter, DeadPage, EdgeSide, FileEdges, GenerationKindStats, IndexedFiles,
+    Keyed, KeywordNarrowing, LiteralPage, PathRanks, PrecomputedIntelMeta, SearchNarrowing,
+    SearchPage, Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol, StoredSymbolDefinition,
+    ASK_BODY_FTS_ORD_SQL, ASK_BODY_FTS_PAYLOAD_SQL, FILE_PAYLOAD_IN, FTS_ORD_SQL, FTS_PAYLOAD_SQL,
+    LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
 use devmap_analyze::bloat::SymbolSizeRecord;
@@ -56,20 +57,22 @@ impl Store {
         };
         let read = || -> Result<Vec<(String, String, String)>> {
             let mut stmt = snapshot.prepare(&format!(
-                "SELECT name, qualified_name, path
+                "SELECT n.name, n.qualified_name, p.path
                      FROM nodes_fts
-                     WHERE {FTS_PAYLOAD_SQL} IN (
-                               SELECT r.payload_id
-                                 FROM generations g
-                                 JOIN file_rows r
-                                   ON g.id >= r.valid_from
-                                  AND (r.valid_to IS NULL OR g.id < r.valid_to)
-                                WHERE g.id = ?1)
-                       AND nodes_fts MATCH ?2
-                     ORDER BY rowid
+                     CROSS JOIN payload_nodes n
+                       ON n.payload_id = {FTS_PAYLOAD_SQL} AND n.ord_in_file = {FTS_ORD_SQL}
+                     JOIN file_rows r ON r.payload_id = n.payload_id
+                     JOIN generations g
+                       ON g.id = ?1
+                      AND g.id >= r.valid_from
+                      AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                     JOIN file_payloads f ON f.payload_id = r.payload_id
+                     JOIN paths p ON p.id = r.file_id
+                     WHERE nodes_fts MATCH ?2
+                     ORDER BY nodes_fts.rowid
                      LIMIT ?3"
             ))?;
-            let match_q = fts_match_query(query)?;
+            let match_q = fts_symbol_match_query(query)?;
             let rows = stmt.query_map(params![gen, match_q, sqlite_limit(limit)], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -398,44 +401,94 @@ impl Store {
         if query.trim().is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let match_query = fts_match_query(query)?;
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT n.name, n.qualified_name, n.kind, p.path,
-                    n.span_start, n.span_end, n.is_exported, f.content_hash
-             FROM nodes_fts
-             CROSS JOIN payload_nodes n
-               ON n.payload_id = {FTS_PAYLOAD_SQL} AND n.ord_in_file = {FTS_ORD_SQL}
-             JOIN file_rows r ON r.payload_id = n.payload_id
-             JOIN generations g
-               ON g.id = ?1 AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
-             JOIN paths p ON p.id = r.file_id
-             JOIN file_payloads f ON f.payload_id = r.payload_id
-             WHERE nodes_fts MATCH ?2
-             ORDER BY bm25(nodes_fts), p.path, n.name, n.span_start
-             LIMIT ?3",
-            ))
-            .map_err(|error| Self::fts_verdict(conn, error))?;
-        let rows = stmt
-            .query_map(params![gen, match_query, sqlite_limit(limit)], |row| {
+        let match_query = fts_symbol_match_query(query)?;
+        let phrases = fts_symbol_phrases(query);
+        let page = if phrases.is_empty() {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT n.name, n.qualified_name, n.kind, p.path,
+                        n.span_start, n.span_end, n.is_exported, f.content_hash
+                 FROM nodes_fts
+                 CROSS JOIN payload_nodes n
+                   ON n.payload_id = {FTS_PAYLOAD_SQL} AND n.ord_in_file = {FTS_ORD_SQL}
+                 JOIN file_rows r ON r.payload_id = n.payload_id
+                 JOIN generations g
+                   ON g.id = ?1 AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                 JOIN paths p ON p.id = r.file_id
+                 JOIN file_payloads f ON f.payload_id = r.payload_id
+                 WHERE nodes_fts MATCH ?2
+                 ORDER BY bm25(nodes_fts, 1.0, 1.0, 1.0, 0.0), p.path, n.name, n.span_start
+                 LIMIT ?3",
+                ))
+                .map_err(|error| Self::fts_verdict(conn, error))?;
+            let rows = stmt
+                .query_map(params![gen, match_query, sqlite_limit(limit)], |row| {
+                    let name: String = row.get(0)?;
+                    let path: String = row.get(3)?;
+                    let (span_start, span_end) =
+                        checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
+                    Ok(StoredSymbol {
+                        name,
+                        qualified_name: row.get(1)?,
+                        kind: row.get(2)?,
+                        path,
+                        span_start,
+                        span_end,
+                        is_exported: row.get::<_, i64>(6)? != 0,
+                        content_hash: row.get::<_, i64>(7)? as u64,
+                    })
+                })
+                .map_err(|error| Self::fts_verdict(conn, error))?;
+            rows.collect::<Result<Vec<_>>>()
+                .map_err(|error| Self::fts_verdict(conn, error))?
+        } else {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT n.name, n.qualified_name, n.kind, p.path,
+                        n.span_start, n.span_end, n.is_exported, f.content_hash
+                 FROM nodes_fts
+                 CROSS JOIN payload_nodes n
+                   ON n.payload_id = {FTS_PAYLOAD_SQL} AND n.ord_in_file = {FTS_ORD_SQL}
+                 JOIN file_rows r ON r.payload_id = n.payload_id
+                 JOIN generations g
+                   ON g.id = ?1 AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                 JOIN paths p ON p.id = r.file_id
+                 JOIN file_payloads f ON f.payload_id = r.payload_id
+                 WHERE nodes_fts MATCH ?2
+                 ORDER BY bm25(nodes_fts, 1.0, 1.0, 1.0, 0.0), p.path, n.name, n.span_start",
+                ))
+                .map_err(|error| Self::fts_verdict(conn, error))?;
+            let mut rows = stmt
+                .query(params![gen, match_query])
+                .map_err(|error| Self::fts_verdict(conn, error))?;
+            let mut out = Vec::new();
+            while let Some(row) = rows
+                .next()
+                .map_err(|error| Self::fts_verdict(conn, error))?
+            {
                 let name: String = row.get(0)?;
+                let qualified_name: String = row.get(1)?;
                 let path: String = row.get(3)?;
+                if !symbol_matches_phrases(&name, &qualified_name, &path, &phrases) {
+                    continue;
+                }
                 let (span_start, span_end) = checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
-                Ok(StoredSymbol {
+                out.push(StoredSymbol {
                     name,
-                    qualified_name: row.get(1)?,
+                    qualified_name,
                     kind: row.get(2)?,
                     path,
                     span_start,
                     span_end,
                     is_exported: row.get::<_, i64>(6)? != 0,
                     content_hash: row.get::<_, i64>(7)? as u64,
-                })
-            })
-            .map_err(|error| Self::fts_verdict(conn, error))?;
-        let page = rows
-            .collect::<Result<Vec<_>>>()
-            .map_err(|error| Self::fts_verdict(conn, error))?;
+                });
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            out
+        };
         if page.is_empty() {
             Self::require_searchable_index(conn, gen)
                 .map_err(|error| Self::fts_verdict(conn, error))?;
@@ -455,15 +508,16 @@ impl Store {
         if query.trim().is_empty() {
             return Ok(0);
         }
-        let match_query = fts_match_query(query)?;
+        let match_query = fts_symbol_match_query(query)?;
+        let phrases = fts_symbol_phrases(query);
         // CROSS JOIN pins the FTS table as the outer loop. As a plain JOIN,
         // SQLite 3.45 (the bundled version) leads with the membership table on
         // `generation_id` and re-scans full-text storage once per member row:
         // 12.7s at 200k rows, against 1.7ms for the match alone. A subquery
         // does not help because the planner flattens it. `search_symbols`
         // avoids this only by accident, via `ORDER BY bm25(...)`.
-        let count: i64 = conn
-            .query_row(
+        let count: i64 = if phrases.is_empty() {
+            conn.query_row(
                 &format!(
                     "SELECT COUNT(*)
              FROM nodes_fts
@@ -475,7 +529,38 @@ impl Store {
                 params![gen, match_query],
                 |row| row.get(0),
             )
-            .map_err(|error| Self::fts_verdict(conn, error))?;
+            .map_err(|error| Self::fts_verdict(conn, error))?
+        } else {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT n.name, n.qualified_name, p.path
+             FROM nodes_fts
+             CROSS JOIN payload_nodes n
+               ON n.payload_id = {FTS_PAYLOAD_SQL} AND n.ord_in_file = {FTS_ORD_SQL}
+             JOIN file_rows r ON r.payload_id = n.payload_id
+             JOIN generations g
+               ON g.id = ?1 AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+             JOIN paths p ON p.id = r.file_id
+             WHERE nodes_fts MATCH ?2"
+                ))
+                .map_err(|error| Self::fts_verdict(conn, error))?;
+            let mut rows = stmt
+                .query(params![gen, match_query])
+                .map_err(|error| Self::fts_verdict(conn, error))?;
+            let mut matched = 0i64;
+            while let Some(row) = rows
+                .next()
+                .map_err(|error| Self::fts_verdict(conn, error))?
+            {
+                let name: String = row.get(0)?;
+                let qualified_name: String = row.get(1)?;
+                let path: String = row.get(2)?;
+                if symbol_matches_phrases(&name, &qualified_name, &path, &phrases) {
+                    matched += 1;
+                }
+            }
+            matched
+        };
         if count == 0 {
             Self::require_searchable_index(conn, gen)
                 .map_err(|error| Self::fts_verdict(conn, error))?;
@@ -650,69 +735,124 @@ impl Store {
             let narrowing = Self::narrowing_counts(conn, generation, filter)?;
             return Ok((0, Vec::new(), Some(narrowing)));
         }
-        let match_query = fts_match_query(query)?;
-        let mut count_sql = format!(
-            "SELECT COUNT(*)
-             FROM nodes_fts
-             CROSS JOIN payload_nodes n
-               ON n.payload_id = {FTS_PAYLOAD_SQL} AND n.ord_in_file = {FTS_ORD_SQL}
-             JOIN file_rows r ON r.payload_id = n.payload_id
-             JOIN generations g
-               ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
-             JOIN paths p ON p.id = r.file_id
-             JOIN file_payloads f ON f.payload_id = r.payload_id
-             WHERE nodes_fts MATCH ?",
-        );
-        let mut count_params: Vec<Box<dyn ToSql>> = vec![
-            Box::new(i64::from(generation)),
-            Box::new(match_query.clone()),
-        ];
-        append_narrowing(&mut count_sql, &mut count_params, filter);
-        let count: i64 = conn
-            .query_row(&count_sql, params_from_iter(count_params.iter()), |row| {
-                row.get(0)
-            })
-            .map_err(|error| Self::fts_verdict(conn, error))?;
-        if count == 0 {
-            Self::require_searchable_index(conn, generation)
+        let match_query = fts_symbol_match_query(query)?;
+        let phrases = fts_symbol_phrases(query);
+        let (total, rows) = if phrases.is_empty() {
+            let mut count_sql = format!(
+                "SELECT COUNT(*)
+                 FROM nodes_fts
+                 CROSS JOIN payload_nodes n
+                   ON n.payload_id = {FTS_PAYLOAD_SQL} AND n.ord_in_file = {FTS_ORD_SQL}
+                 JOIN file_rows r ON r.payload_id = n.payload_id
+                 JOIN generations g
+                   ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                 JOIN paths p ON p.id = r.file_id
+                 JOIN file_payloads f ON f.payload_id = r.payload_id
+                 WHERE nodes_fts MATCH ?",
+            );
+            let mut count_params: Vec<Box<dyn ToSql>> = vec![
+                Box::new(i64::from(generation)),
+                Box::new(match_query.clone()),
+            ];
+            append_narrowing(&mut count_sql, &mut count_params, filter);
+            let count: i64 = conn
+                .query_row(&count_sql, params_from_iter(count_params.iter()), |row| {
+                    row.get(0)
+                })
                 .map_err(|error| Self::fts_verdict(conn, error))?;
-        }
-        let total =
-            u32::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))?;
-        let mut page_sql = format!(
-            "SELECT n.name, n.qualified_name, n.kind, p.path,
-                    n.span_start, n.span_end, n.is_exported, f.content_hash
-             FROM nodes_fts
-             CROSS JOIN payload_nodes n
-               ON n.payload_id = {FTS_PAYLOAD_SQL} AND n.ord_in_file = {FTS_ORD_SQL}
-             JOIN file_rows r ON r.payload_id = n.payload_id
-             JOIN generations g
-               ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
-             JOIN paths p ON p.id = r.file_id
-             JOIN file_payloads f ON f.payload_id = r.payload_id
-             WHERE nodes_fts MATCH ?",
-        );
-        let mut page_params: Vec<Box<dyn ToSql>> =
-            vec![Box::new(i64::from(generation)), Box::new(match_query)];
-        append_narrowing(&mut page_sql, &mut page_params, filter);
-        page_sql.push_str(" ORDER BY bm25(nodes_fts), p.path, n.name, n.span_start LIMIT ?");
-        page_params.push(Box::new(sqlite_limit(limit)));
-        let mut stmt = conn
-            .prepare(&page_sql)
-            .map_err(|error| Self::fts_verdict(conn, error))?;
-        let mapped = stmt
-            .query_map(params_from_iter(page_params.iter()), |row| {
-                stored_symbol_from_row(row)
-            })
-            .map_err(|error| Self::fts_verdict(conn, error))?;
-        let mut rows = Vec::new();
-        for row in mapped {
-            rows.push(row.map_err(|error| Self::fts_verdict(conn, error))?);
-        }
-        if rows.is_empty() {
-            Self::require_searchable_index(conn, generation)
+            if count == 0 {
+                Self::require_searchable_index(conn, generation)
+                    .map_err(|error| Self::fts_verdict(conn, error))?;
+            }
+            let total = u32::try_from(count)
+                .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))?;
+            let mut page_sql = format!(
+                "SELECT n.name, n.qualified_name, n.kind, p.path,
+                        n.span_start, n.span_end, n.is_exported, f.content_hash
+                 FROM nodes_fts
+                 CROSS JOIN payload_nodes n
+                   ON n.payload_id = {FTS_PAYLOAD_SQL} AND n.ord_in_file = {FTS_ORD_SQL}
+                 JOIN file_rows r ON r.payload_id = n.payload_id
+                 JOIN generations g
+                   ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                 JOIN paths p ON p.id = r.file_id
+                 JOIN file_payloads f ON f.payload_id = r.payload_id
+                 WHERE nodes_fts MATCH ?",
+            );
+            let mut page_params: Vec<Box<dyn ToSql>> =
+                vec![Box::new(i64::from(generation)), Box::new(match_query)];
+            append_narrowing(&mut page_sql, &mut page_params, filter);
+            page_sql.push_str(
+                " ORDER BY bm25(nodes_fts, 1.0, 1.0, 1.0, 0.0), p.path, n.name, n.span_start LIMIT ?",
+            );
+            page_params.push(Box::new(sqlite_limit(limit)));
+            let mut stmt = conn
+                .prepare(&page_sql)
                 .map_err(|error| Self::fts_verdict(conn, error))?;
-        }
+            let mapped = stmt
+                .query_map(params_from_iter(page_params.iter()), |row| {
+                    stored_symbol_from_row(row)
+                })
+                .map_err(|error| Self::fts_verdict(conn, error))?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row.map_err(|error| Self::fts_verdict(conn, error))?);
+            }
+            if rows.is_empty() {
+                Self::require_searchable_index(conn, generation)
+                    .map_err(|error| Self::fts_verdict(conn, error))?;
+            }
+            (total, rows)
+        } else {
+            let mut page_sql = format!(
+                "SELECT n.name, n.qualified_name, n.kind, p.path,
+                        n.span_start, n.span_end, n.is_exported, f.content_hash
+                 FROM nodes_fts
+                 CROSS JOIN payload_nodes n
+                   ON n.payload_id = {FTS_PAYLOAD_SQL} AND n.ord_in_file = {FTS_ORD_SQL}
+                 JOIN file_rows r ON r.payload_id = n.payload_id
+                 JOIN generations g
+                   ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                 JOIN paths p ON p.id = r.file_id
+                 JOIN file_payloads f ON f.payload_id = r.payload_id
+                 WHERE nodes_fts MATCH ?",
+            );
+            let mut page_params: Vec<Box<dyn ToSql>> =
+                vec![Box::new(i64::from(generation)), Box::new(match_query)];
+            append_narrowing(&mut page_sql, &mut page_params, filter);
+            page_sql.push_str(
+                " ORDER BY bm25(nodes_fts, 1.0, 1.0, 1.0, 0.0), p.path, n.name, n.span_start",
+            );
+            let mut stmt = conn
+                .prepare(&page_sql)
+                .map_err(|error| Self::fts_verdict(conn, error))?;
+            let mut iter = stmt
+                .query(params_from_iter(page_params.iter()))
+                .map_err(|error| Self::fts_verdict(conn, error))?;
+            let mut count = 0i64;
+            let mut rows = Vec::new();
+            while let Some(row) = iter
+                .next()
+                .map_err(|error| Self::fts_verdict(conn, error))?
+            {
+                let sym =
+                    stored_symbol_from_row(row).map_err(|error| Self::fts_verdict(conn, error))?;
+                if !symbol_matches_phrases(&sym.name, &sym.qualified_name, &sym.path, &phrases) {
+                    continue;
+                }
+                count += 1;
+                if rows.len() < limit {
+                    rows.push(sym);
+                }
+            }
+            if count == 0 {
+                Self::require_searchable_index(conn, generation)
+                    .map_err(|error| Self::fts_verdict(conn, error))?;
+            }
+            let total = u32::try_from(count)
+                .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))?;
+            (total, rows)
+        };
         let narrowing = Self::narrowing_counts(conn, generation, filter)?;
         Ok((total, rows, Some(narrowing)))
     }
@@ -1202,7 +1342,7 @@ impl Store {
             .chars()
             .any(char::is_alphanumeric)
         {
-            match fts_match_query(bare) {
+            match fts_symbol_match_query(bare) {
                 Ok(match_query) => {
                     let sql = format!(
                             "SELECT DISTINCT p.path, f.language, n.name, n.qualified_name,
@@ -4318,9 +4458,11 @@ impl Store {
     ) -> Result<Option<AskFtsPage>> {
         use crate::ask_fts::{
             bm25_score_columns_with_body, build_ask_match_query, build_ask_names_only_match_query,
-            build_single_term_match_query, build_single_term_names_only_match_query,
-            positive_bm25_score, ASK_FTS_BM25_WEIGHT_BODY, ASK_FTS_BM25_WEIGHT_DOCSTRING,
-            ASK_FTS_BM25_WEIGHT_NAME, ASK_FTS_BM25_WEIGHT_QUALIFIED_NAME,
+            build_ask_symbol_match_query, build_single_term_match_query,
+            build_single_term_names_only_match_query, build_single_term_symbol_match_query,
+            positive_bm25_score, tokenize_for_fts, ASK_FTS_BM25_WEIGHT_BODY,
+            ASK_FTS_BM25_WEIGHT_DOCSTRING, ASK_FTS_BM25_WEIGHT_NAME,
+            ASK_FTS_BM25_WEIGHT_QUALIFIED_NAME,
         };
         use std::collections::HashMap;
 
@@ -4422,7 +4564,7 @@ impl Store {
         let match_query = if names_only {
             build_ask_names_only_match_query(query_terms)
         } else {
-            build_ask_match_query(query_terms)
+            build_ask_symbol_match_query(query_terms)
         };
         let Some(match_query) = match_query else {
             return Ok(Some(AskFtsPage {
@@ -4443,7 +4585,7 @@ impl Store {
             if names_only {
                 build_single_term_names_only_match_query(term)
             } else {
-                build_single_term_match_query(term)
+                build_single_term_symbol_match_query(term)
             }
         };
 
@@ -4459,38 +4601,51 @@ impl Store {
             };
 
             if let Some(paths) = allowed_paths {
-                // Scoped path: stream matching ask_fts (and ask_body_fts when
-                // enabled) rows in the generation, filter to `paths` (and
-                // `allowed_kinds` if set), compute scoped document frequencies
-                // so IDF reflects the scoped corpus, then score with BM25.
+                // Scoped path: stream matching unified `nodes_fts` (and
+                // `ask_body_fts` when enabled) rows in the generation, filter
+                // to `paths` (and `allowed_kinds` if set), compute scoped
+                // document frequencies so IDF reflects the scoped corpus, then
+                // score with BM25.
                 let body_col_select = if use_body_fts {
                     "COALESCE(ask_body_fts.body, '')"
                 } else {
                     "''"
                 };
                 let body_left_join = if use_body_fts {
-                    "LEFT JOIN ask_body_fts ON ask_body_fts.rowid = ask_fts.rowid"
+                    "LEFT JOIN ask_body_fts ON ask_body_fts.rowid = nodes_fts.rowid"
                 } else {
                     ""
                 };
+                let doc_col_select = if names_only {
+                    "''"
+                } else {
+                    "COALESCE(pd.docstring, '')"
+                };
+                let doc_left_join = if names_only {
+                    ""
+                } else {
+                    "LEFT JOIN payload_docstrings pd
+                       ON pd.payload_id = n.payload_id AND pd.ord_in_file = n.ord_in_file"
+                };
                 let mut stmt = snapshot.prepare(&format!(
-                    "SELECT ask_fts.rowid, n.name, n.qualified_name, n.kind, p.path,
+                    "SELECT nodes_fts.rowid, n.name, n.qualified_name, n.kind, p.path,
                             n.span_start, n.span_end, n.is_exported, fp.content_hash,
-                            ask_fts.name, ask_fts.qualified_name, ask_fts.docstring,
+                            {doc_col_select},
                             {body_col_select}
-                       FROM ask_fts
+                       FROM nodes_fts
                        CROSS JOIN file_rows r
-                         ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                         ON r.payload_id = {FTS_PAYLOAD_SQL}
                         AND ?1 >= r.valid_from
                         AND (r.valid_to IS NULL OR ?1 < r.valid_to)
                        JOIN payload_nodes n
-                         ON n.payload_id = {ASK_FTS_PAYLOAD_SQL}
-                        AND n.ord_in_file = {ASK_FTS_ORD_SQL}
+                         ON n.payload_id = {FTS_PAYLOAD_SQL}
+                        AND n.ord_in_file = {FTS_ORD_SQL}
                        JOIN file_payloads fp ON fp.payload_id = r.payload_id
                        JOIN paths p ON p.id = r.file_id
+                       {doc_left_join}
                        {body_left_join}
-                      WHERE ask_fts MATCH ?2
-                      ORDER BY ask_fts.rowid ASC"
+                      WHERE nodes_fts MATCH ?2
+                      ORDER BY nodes_fts.rowid ASC"
                 ))?;
 
                 let mut unique_query_terms: Vec<&str> =
@@ -4578,15 +4733,15 @@ impl Store {
                         is_exported: row.get::<_, i64>(7)? != 0,
                         content_hash: row.get::<_, i64>(8)? as u64,
                     };
-                    let name_tokens: String = row.get(9)?;
-                    let qualified_name_tokens: String = row.get(10)?;
+                    let name_tokens = tokenize_for_fts(&symbol.name, None);
+                    let qualified_name_tokens = tokenize_for_fts(&symbol.qualified_name, None);
                     let docstring_tokens: String = if names_only {
                         String::new()
                     } else {
-                        row.get(11)?
+                        row.get(9)?
                     };
                     let body_tokens: String = if use_body_fts {
-                        row.get(12)?
+                        row.get(10)?
                     } else {
                         String::new()
                     };
@@ -4606,9 +4761,7 @@ impl Store {
                     let mut body_stmt = snapshot.prepare(&format!(
                         "SELECT ask_body_fts.rowid, n.name, n.qualified_name, n.kind, p.path,
                                 n.span_start, n.span_end, n.is_exported, fp.content_hash,
-                                COALESCE(ask_fts.name, ''),
-                                COALESCE(ask_fts.qualified_name, ''),
-                                COALESCE(ask_fts.docstring, ''),
+                                COALESCE(pd.docstring, ''),
                                 ask_body_fts.body
                            FROM ask_body_fts
                            CROSS JOIN file_rows r
@@ -4620,7 +4773,8 @@ impl Store {
                             AND n.ord_in_file = {ASK_BODY_FTS_ORD_SQL}
                            JOIN file_payloads fp ON fp.payload_id = r.payload_id
                            JOIN paths p ON p.id = r.file_id
-                           LEFT JOIN ask_fts ON ask_fts.rowid = ask_body_fts.rowid
+                           LEFT JOIN payload_docstrings pd
+                             ON pd.payload_id = n.payload_id AND pd.ord_in_file = n.ord_in_file
                           WHERE ask_body_fts MATCH ?2
                           ORDER BY ask_body_fts.rowid ASC"
                     ))?;
@@ -4650,13 +4804,15 @@ impl Store {
                             is_exported: row.get::<_, i64>(7)? != 0,
                             content_hash: row.get::<_, i64>(8)? as u64,
                         };
+                        let name_tokens = tokenize_for_fts(&symbol.name, None);
+                        let qualified_name_tokens = tokenize_for_fts(&symbol.qualified_name, None);
                         ingest_row(
                             rowid,
                             symbol,
+                            name_tokens,
+                            qualified_name_tokens,
                             row.get(9)?,
                             row.get(10)?,
-                            row.get(11)?,
-                            row.get(12)?,
                         );
                     }
                 }
@@ -4669,16 +4825,16 @@ impl Store {
                 if let Some(kinds) = allowed_kinds {
                     let mut probe_stmt = snapshot.prepare(&format!(
                         "SELECT p.path, n.kind
-                           FROM ask_fts
+                           FROM nodes_fts
                            CROSS JOIN file_rows r
-                             ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                             ON r.payload_id = {FTS_PAYLOAD_SQL}
                             AND ?1 >= r.valid_from
                             AND (r.valid_to IS NULL OR ?1 < r.valid_to)
                            JOIN payload_nodes n
-                             ON n.payload_id = {ASK_FTS_PAYLOAD_SQL}
-                            AND n.ord_in_file = {ASK_FTS_ORD_SQL}
+                             ON n.payload_id = {FTS_PAYLOAD_SQL}
+                            AND n.ord_in_file = {FTS_ORD_SQL}
                            JOIN paths p ON p.id = r.file_id
-                          WHERE ask_fts MATCH ?2"
+                          WHERE nodes_fts MATCH ?2"
                     ))?;
                     let mut body_probe_stmt = if use_body_fts {
                         Some(snapshot.prepare(&format!(
@@ -4731,13 +4887,13 @@ impl Store {
                 } else {
                     let mut probe_stmt = snapshot.prepare(&format!(
                         "SELECT p.path
-                           FROM ask_fts
+                           FROM nodes_fts
                            CROSS JOIN file_rows r
-                             ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                             ON r.payload_id = {FTS_PAYLOAD_SQL}
                             AND ?1 >= r.valid_from
                             AND (r.valid_to IS NULL OR ?1 < r.valid_to)
                            JOIN paths p ON p.id = r.file_id
-                          WHERE ask_fts MATCH ?2"
+                          WHERE nodes_fts MATCH ?2"
                     ))?;
                     let mut body_probe_stmt = if use_body_fts {
                         Some(snapshot.prepare(&format!(
@@ -4866,8 +5022,8 @@ impl Store {
             let kind_join = if sorted_kinds.is_some() {
                 format!(
                     " JOIN payload_nodes n
-                         ON n.payload_id = {ASK_FTS_PAYLOAD_SQL}
-                        AND n.ord_in_file = {ASK_FTS_ORD_SQL}"
+                         ON n.payload_id = {FTS_PAYLOAD_SQL}
+                        AND n.ord_in_file = {FTS_ORD_SQL}"
                 )
             } else {
                 String::new()
@@ -4894,38 +5050,55 @@ impl Store {
                 "''"
             };
             let body_left_join = if use_body_fts {
-                "LEFT JOIN ask_body_fts ON ask_body_fts.rowid = ask_fts.rowid"
+                "LEFT JOIN ask_body_fts ON ask_body_fts.rowid = nodes_fts.rowid"
             } else {
                 ""
             };
+            let doc_col_select = if names_only {
+                "''"
+            } else {
+                "COALESCE(pd.docstring, '')"
+            };
+            let doc_left_join = if names_only {
+                ""
+            } else {
+                "LEFT JOIN payload_docstrings pd
+                   ON pd.payload_id = n.payload_id AND pd.ord_in_file = n.ord_in_file"
+            };
             let mut stmt = snapshot.prepare(&format!(
-                "SELECT ask_fts.rowid, n.name, n.qualified_name, n.kind, p.path,
+                "SELECT nodes_fts.rowid, n.name, n.qualified_name, n.kind, p.path,
                         n.span_start, n.span_end, n.is_exported, fp.content_hash,
-                        bm25(ask_fts, ?3, ?4, ?5) AS rank,
-                        ask_fts.name, ask_fts.qualified_name, ask_fts.docstring,
+                        bm25(nodes_fts, ?3, ?4, 0.0, ?5) AS rank,
+                        {doc_col_select},
                         {body_col_select}
-                   FROM ask_fts
+                   FROM nodes_fts
                    CROSS JOIN file_rows r
-                     ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                     ON r.payload_id = {FTS_PAYLOAD_SQL}
                     AND ?1 >= r.valid_from
                     AND (r.valid_to IS NULL OR ?1 < r.valid_to)
                    JOIN payload_nodes n
-                     ON n.payload_id = {ASK_FTS_PAYLOAD_SQL}
-                    AND n.ord_in_file = {ASK_FTS_ORD_SQL}
+                     ON n.payload_id = {FTS_PAYLOAD_SQL}
+                    AND n.ord_in_file = {FTS_ORD_SQL}
                    JOIN file_payloads fp ON fp.payload_id = r.payload_id
                    JOIN paths p ON p.id = r.file_id
+                   {doc_left_join}
                    {body_left_join}
-                  WHERE ask_fts MATCH ?2{main_kind_clause}
-                  ORDER BY rank ASC, ask_fts.rowid ASC
+                  WHERE nodes_fts MATCH ?2{main_kind_clause}
+                  ORDER BY rank ASC, p.path ASC, n.qualified_name ASC, nodes_fts.rowid ASC
                   LIMIT ?6"
             ))?;
+            let fetch_limit = if body_match_query.is_some() {
+                limit.max(64)
+            } else {
+                limit
+            };
             let mut main_params: Vec<Box<dyn ToSql>> = vec![
                 Box::new(i64::from(generation)),
                 Box::new(match_query.clone()),
                 Box::new(ASK_FTS_BM25_WEIGHT_NAME),
                 Box::new(ASK_FTS_BM25_WEIGHT_QUALIFIED_NAME),
                 Box::new(doc_weight),
-                Box::new(sqlite_limit(limit)),
+                Box::new(sqlite_limit(fetch_limit)),
             ];
             if let Some(ref list) = sorted_kinds {
                 for &k in list {
@@ -4937,16 +5110,19 @@ impl Store {
                 |row| {
                     let rowid: i64 = row.get(0)?;
                     let name: String = row.get(1)?;
+                    let qualified_name: String = row.get(2)?;
                     let path: String = row.get(4)?;
                     let (span_start, span_end) =
                         checked_span(&path, &name, row.get(5)?, row.get(6)?)?;
                     let raw_bm25: f64 = row.get(9)?;
+                    let name_tokens = tokenize_for_fts(&name, None);
+                    let qualified_name_tokens = tokenize_for_fts(&qualified_name, None);
                     Ok((
                         rowid,
                         AskFtsCandidate {
                             symbol: StoredSymbol {
                                 name,
-                                qualified_name: row.get(2)?,
+                                qualified_name,
                                 kind: row.get(3)?,
                                 path,
                                 span_start,
@@ -4955,15 +5131,15 @@ impl Store {
                                 content_hash: row.get::<_, i64>(8)? as u64,
                             },
                             score: positive_bm25_score(raw_bm25),
-                            name_tokens: row.get(10)?,
-                            qualified_name_tokens: row.get(11)?,
+                            name_tokens,
+                            qualified_name_tokens,
                             docstring_tokens: if names_only {
                                 String::new()
                             } else {
-                                row.get(12)?
+                                row.get(10)?
                             },
                             body_tokens: if use_body_fts {
-                                row.get(13)?
+                                row.get(11)?
                             } else {
                                 String::new()
                             },
@@ -4987,9 +5163,7 @@ impl Store {
                     "SELECT ask_body_fts.rowid, n.name, n.qualified_name, n.kind, p.path,
                             n.span_start, n.span_end, n.is_exported, fp.content_hash,
                             bm25(ask_body_fts, ?3) AS rank,
-                            COALESCE(ask_fts.name, ''),
-                            COALESCE(ask_fts.qualified_name, ''),
-                            COALESCE(ask_fts.docstring, ''),
+                            COALESCE(pd.docstring, ''),
                             ask_body_fts.body
                        FROM ask_body_fts
                        CROSS JOIN file_rows r
@@ -5001,9 +5175,10 @@ impl Store {
                         AND n.ord_in_file = {ASK_BODY_FTS_ORD_SQL}
                        JOIN file_payloads fp ON fp.payload_id = r.payload_id
                        JOIN paths p ON p.id = r.file_id
-                       LEFT JOIN ask_fts ON ask_fts.rowid = ask_body_fts.rowid
+                       LEFT JOIN payload_docstrings pd
+                         ON pd.payload_id = n.payload_id AND pd.ord_in_file = n.ord_in_file
                       WHERE ask_body_fts MATCH ?2{body_kind_clause}
-                      ORDER BY rank ASC, ask_body_fts.rowid ASC
+                      ORDER BY rank ASC, p.path ASC, n.qualified_name ASC, ask_body_fts.rowid ASC
                       LIMIT ?4"
                 ))?;
                 let mut body_params: Vec<Box<dyn ToSql>> = vec![
@@ -5022,16 +5197,19 @@ impl Store {
                     |row| {
                         let rowid: i64 = row.get(0)?;
                         let name: String = row.get(1)?;
+                        let qualified_name: String = row.get(2)?;
                         let path: String = row.get(4)?;
                         let (span_start, span_end) =
                             checked_span(&path, &name, row.get(5)?, row.get(6)?)?;
                         let raw_bm25: f64 = row.get(9)?;
+                        let name_tokens = tokenize_for_fts(&name, None);
+                        let qualified_name_tokens = tokenize_for_fts(&qualified_name, None);
                         Ok((
                             rowid,
                             AskFtsCandidate {
                                 symbol: StoredSymbol {
                                     name,
-                                    qualified_name: row.get(2)?,
+                                    qualified_name,
                                     kind: row.get(3)?,
                                     path,
                                     span_start,
@@ -5040,10 +5218,10 @@ impl Store {
                                     content_hash: row.get::<_, i64>(8)? as u64,
                                 },
                                 score: positive_bm25_score(raw_bm25),
-                                name_tokens: row.get(10)?,
-                                qualified_name_tokens: row.get(11)?,
-                                docstring_tokens: row.get(12)?,
-                                body_tokens: row.get(13)?,
+                                name_tokens,
+                                qualified_name_tokens,
+                                docstring_tokens: row.get(10)?,
+                                body_tokens: row.get(11)?,
                             },
                         ))
                     },
@@ -5119,13 +5297,13 @@ impl Store {
                 let ask_count: i64 = snapshot.query_row(
                     &format!(
                         "SELECT COUNT(*)
-                           FROM ask_fts
+                           FROM nodes_fts
                            CROSS JOIN file_rows r
-                             ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                             ON r.payload_id = {FTS_PAYLOAD_SQL}
                             AND ?1 >= r.valid_from
                             AND (r.valid_to IS NULL OR ?1 < r.valid_to)
                           {kind_join}
-                          WHERE ask_fts MATCH ?2{aux_kind_clause}"
+                          WHERE nodes_fts MATCH ?2{aux_kind_clause}"
                     ),
                     params_from_iter(count_params.iter().map(|p| p.as_ref())),
                     |row| row.get(0),
@@ -5162,13 +5340,13 @@ impl Store {
             // Fast term-presence probes for `coverage_note`.
             let mut probe_stmt = snapshot.prepare(&format!(
                 "SELECT 1
-                   FROM ask_fts
+                   FROM nodes_fts
                    CROSS JOIN file_rows r
-                     ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                     ON r.payload_id = {FTS_PAYLOAD_SQL}
                     AND ?1 >= r.valid_from
                     AND (r.valid_to IS NULL OR ?1 < r.valid_to)
                   {kind_join}
-                  WHERE ask_fts MATCH ?2{aux_kind_clause}
+                  WHERE nodes_fts MATCH ?2{aux_kind_clause}
                   LIMIT 1"
             ))?;
             let mut body_probe_stmt = if use_body_fts {
@@ -5237,13 +5415,13 @@ impl Store {
             if need_bm25_stats {
                 let mut df_stmt = snapshot.prepare(&format!(
                     "SELECT COUNT(*)
-                       FROM ask_fts
+                       FROM nodes_fts
                        CROSS JOIN file_rows r
-                         ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                         ON r.payload_id = {FTS_PAYLOAD_SQL}
                         AND ?1 >= r.valid_from
                         AND (r.valid_to IS NULL OR ?1 < r.valid_to)
                       {kind_join}
-                      WHERE ask_fts MATCH ?2{aux_kind_clause}"
+                      WHERE nodes_fts MATCH ?2{aux_kind_clause}"
                 ))?;
                 let mut body_df_stmt = if use_body_fts {
                     Some(snapshot.prepare(&format!(

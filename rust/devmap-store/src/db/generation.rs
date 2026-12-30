@@ -1,6 +1,6 @@
 use super::integrity::StoredSummary;
 use super::{
-    checked_span, fts_damage_reason, fts_match_query, lock_conn, refusal, sqlite_limit,
+    checked_span, fts_damage_reason, fts_symbol_match_query, lock_conn, refusal, sqlite_limit,
     stored_symbol_from_row, validate_head_sha, BuildHistoryRow, CachedSourceFreshness,
     CachedStoreHealth, ConnectionStamp, FileSymbolsPage, Keyed, LedgerKey, MultiFileSymbolsPage,
     QuerySourceFreshness, SourceTreeDelta, Store, StoreHealthSummary, StoreStatus, StoredSymbol,
@@ -1980,7 +1980,7 @@ impl Store {
         // catching unreadable postings and zero-hit symbol regressions.
         let probe_hits = match &probe {
             Some(name) => {
-                let match_query = fts_match_query(name)?;
+                let match_query = fts_symbol_match_query(name)?;
                 match snapshot.query_row(
                     &format!(
                         "SELECT COUNT(*)

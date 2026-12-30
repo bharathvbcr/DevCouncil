@@ -204,6 +204,32 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // `Store::migrate_to_v49`: unified contentless `nodes_fts` + sparse `payload_docstrings`.
+        49 => {
+            "DROP TABLE IF EXISTS nodes_fts;
+             CREATE VIRTUAL TABLE nodes_fts USING fts5(name, qualified_name, path, tokenize='unicode61');
+             INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+             SELECT (n.payload_id << 24) | n.ord_in_file, n.name, n.qualified_name, p.path
+               FROM payload_nodes n
+               JOIN file_payloads f ON f.payload_id = n.payload_id
+               JOIN paths p ON p.id = f.file_id;
+             CREATE VIRTUAL TABLE IF NOT EXISTS ask_fts USING fts5(
+                 name,
+                 qualified_name,
+                 docstring,
+                 tokenize='unicode61',
+                 detail=column
+             );
+             INSERT INTO ask_fts (rowid, name, qualified_name, docstring)
+             SELECT (n.payload_id << 24) | n.ord_in_file,
+                    n.name,
+                    n.qualified_name,
+                    COALESCE(pd.docstring, '')
+               FROM payload_nodes n
+               LEFT JOIN payload_docstrings pd
+                 ON pd.payload_id = n.payload_id AND pd.ord_in_file = n.ord_in_file;
+             DROP TABLE IF EXISTS payload_docstrings;"
+        }
         // `Store::migrate_to_v48`: dead lists and attribution buckets held once.
         48 => v45_shape::REDUCE_V48_TO_V47,
         // `Store::migrate_to_v47`: row text moved into dictionaries.

@@ -96,7 +96,14 @@ fn test_fts5_chunked_batching_boundary_counts() {
         if count > 0 {
             let mut stmt = conn
                 .prepare(
-                    "SELECT rowid, name, qualified_name, path FROM nodes_fts ORDER BY rowid ASC",
+                    "SELECT nf.rowid, n.name, n.qualified_name, p.path
+                       FROM nodes_fts nf
+                       JOIN payload_nodes n
+                         ON n.payload_id = (nf.rowid >> 24)
+                        AND n.ord_in_file = (nf.rowid & 16777215)
+                       JOIN file_payloads fp ON fp.payload_id = n.payload_id
+                       JOIN paths p ON p.id = fp.file_id
+                      ORDER BY nf.rowid ASC",
                 )
                 .unwrap();
             let mut rows = stmt.query([]).unwrap();

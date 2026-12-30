@@ -875,7 +875,8 @@ impl Store {
         )
     }
 
-    /// The exact five FTS5 shadow tables backing `nodes_fts`.
+    /// The FTS5 shadow tables backing `nodes_fts` (`nodes_fts_content` is
+    /// absent on contentless v49+ stores and skipped when absent).
     ///
     /// Shared by integrity probing and clean-clone repair so neither can drift
     /// or accidentally match the `nodes_fts_map` view/table.

@@ -2717,7 +2717,54 @@ SELECT l.generation_id     AS generation_id,
 /// is declared again on the table that replaced it.
 pub const RELATIONS_MOVED_BY_V47: &[&str] = &["unresolved_rows", "payload_literals", "edge_rows"];
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 48;
+/// v49: consolidate `nodes_fts` and `ask_fts` into one shared contentless
+/// `detail=column` FTS5 table over `(name, qualified_name, path, docstring)`
+/// plus a sparse `payload_docstrings` table (`WITHOUT ROWID`) storing only
+/// non-empty pre-tokenized docstrings.
+///
+/// `ask_body_fts` is left completely untouched.
+pub const V49_PAYLOAD_DOCSTRINGS_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS payload_docstrings (
+    payload_id  INTEGER NOT NULL,
+    ord_in_file INTEGER NOT NULL,
+    docstring   TEXT NOT NULL,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+"#;
+
+/// The v49 unified symbol FTS5 virtual table definition. Shared by fresh
+/// creation, v48→v49 migration, and contentless rebuilds.
+pub const V49_NODES_FTS_DDL: &str = r#"
+CREATE VIRTUAL TABLE nodes_fts USING fts5(
+    name,
+    qualified_name,
+    path,
+    docstring,
+    tokenize='unicode61',
+    detail=column,
+    content='',
+    contentless_delete=1
+);
+"#;
+
+/// Drop the separate v28 `nodes_fts` and v32 `ask_fts` tables and replace them
+/// with the unified v49 `nodes_fts` table.
+pub const V49_UNIFIED_NODES_FTS: &str = r#"
+DROP TABLE IF EXISTS ask_fts;
+DROP TABLE IF EXISTS nodes_fts;
+CREATE VIRTUAL TABLE nodes_fts USING fts5(
+    name,
+    qualified_name,
+    path,
+    docstring,
+    tokenize='unicode61',
+    detail=column,
+    content='',
+    contentless_delete=1
+);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 49;
 
 /// Numbers below [`CURRENT_SCHEMA_VERSION`] that no release wrote.
 ///
@@ -2759,7 +2806,7 @@ pub const SKIPPED_SCHEMA_VERSIONS: &[i32] = &[46];
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 48;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 49;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
@@ -2788,6 +2835,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (45, 30),
     (47, 30),
     (48, 48),
+    (49, 49),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -3031,6 +3079,10 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // v48 holds the attribution buckets and dead lists once (see `Store::migrate_to_v48`).
     V48_TABLES,
     V48_DEAD_SWAP,
+    // v49 consolidates `nodes_fts` and `ask_fts` into one contentless `detail=column`
+    // symbol FTS5 table plus sparse `payload_docstrings` (see `Store::migrate_to_v49`).
+    V49_PAYLOAD_DOCSTRINGS_TABLE,
+    V49_UNIFIED_NODES_FTS,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

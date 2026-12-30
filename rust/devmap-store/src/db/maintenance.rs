@@ -25,6 +25,7 @@ struct FtsSourceRow {
     name: String,
     qualified_name: String,
     path: String,
+    docstring: String,
 }
 
 /// The store's connection with `foreign_keys` switched off, switched back on
@@ -633,21 +634,26 @@ impl Store {
         checkpoint
     }
 
-    /// Populate `nodes_fts` from every retained payload's symbols in `tx`.
+    /// Populate unified `nodes_fts` from every retained payload's symbols and
+    /// `payload_docstrings` in `tx`.
     ///
-    /// Separated so in-place repair and the clean-clone fallback share the
-    /// exact same symbol query and rowid encoding.
-    fn populate_fts_in_tx(tx: &Connection) -> Result<()> {
+    /// Separated so in-place repair, the clean-clone fallback, v49 migration,
+    /// and `full_text::rebuild` share the exact same symbol query,
+    /// pre-tokenization, and rowid encoding.
+    pub(crate) fn populate_fts_in_tx(tx: &Connection) -> Result<()> {
         let collected = Self::read_fts_source_rows(tx)?;
         Self::insert_fts_rows(tx, &collected)
     }
 
     fn read_fts_source_rows(conn: &Connection) -> Result<Vec<FtsSourceRow>> {
         let mut stmt = conn.prepare(
-            "SELECT n.payload_id, n.ord_in_file, n.name, n.qualified_name, p.path
+            "SELECT n.payload_id, n.ord_in_file, n.name, n.qualified_name, p.path,
+                    COALESCE(pd.docstring, '')
              FROM payload_nodes n
              JOIN file_payloads fp ON fp.payload_id = n.payload_id
              JOIN paths p ON p.id = fp.file_id
+             LEFT JOIN payload_docstrings pd
+               ON pd.payload_id = n.payload_id AND pd.ord_in_file = n.ord_in_file
              ORDER BY n.payload_id, n.ord_in_file",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -657,18 +663,28 @@ impl Store {
                 name: row.get::<_, String>(2)?,
                 qualified_name: row.get::<_, String>(3)?,
                 path: row.get::<_, String>(4)?,
+                docstring: row.get::<_, String>(5)?,
             })
         })?;
         rows.collect::<Result<Vec<_>>>()
     }
 
     fn insert_fts_rows(tx: &Connection, rows: &[FtsSourceRow]) -> Result<()> {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO nodes_fts (rowid, name, qualified_name, path, docstring)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
         for row in rows {
             let fts_rowid = Self::fts_rowid(row.payload_id, row.ord)?;
-            tx.prepare_cached(
-                "INSERT INTO nodes_fts (rowid, name, qualified_name, path) VALUES (?1, ?2, ?3, ?4)",
-            )?
-            .execute(params![fts_rowid, row.name, row.qualified_name, row.path])?;
+            let name_tok = crate::ask_fts::tokenize_symbol_for_fts(&row.name);
+            let qname_tok = crate::ask_fts::tokenize_symbol_for_fts(&row.qualified_name);
+            stmt.execute(params![
+                fts_rowid,
+                name_tok,
+                qname_tok,
+                row.path,
+                row.docstring
+            ])?;
         }
         Ok(())
     }
@@ -1113,10 +1129,10 @@ impl Store {
         let fts = tx
             .prepare_cached("DELETE FROM nodes_fts WHERE rowid >= ?1 AND rowid < ?2")?
             .execute(params![low, high])?;
-        tx.prepare_cached("DELETE FROM ask_fts WHERE rowid >= ?1 AND rowid < ?2")?
-            .execute(params![low, high])?;
         tx.prepare_cached("DELETE FROM ask_body_fts WHERE rowid >= ?1 AND rowid < ?2")?
             .execute(params![low, high])?;
+        tx.prepare_cached("DELETE FROM payload_docstrings WHERE payload_id = ?1")?
+            .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_nodes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM clone_block_rows WHERE payload_id = ?1")?
@@ -1614,7 +1630,7 @@ impl Store {
     ///
     /// `nodes_fts` is counted for all three, which are keyed alike.
     fn compact_full_text(tx: &Connection, removed: usize) -> Result<()> {
-        const INDEXES: [&str; 3] = ["nodes_fts", "ask_fts", "ask_body_fts"];
+        const INDEXES: [&str; 2] = ["nodes_fts", "ask_body_fts"];
         let held: i64 = tx.query_row("SELECT COUNT(*) FROM nodes_fts_docsize", [], |row| {
             row.get(0)
         })?;

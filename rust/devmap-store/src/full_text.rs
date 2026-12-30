@@ -12,17 +12,24 @@ use rusqlite::{Connection, Result};
 use std::collections::BTreeSet;
 use std::ops::Bound;
 
-/// The full-text indexes of a store. Each holds its own rows.
-pub const INDEXES: [&str; 3] = ["nodes_fts", "ask_fts", "ask_body_fts"];
+/// The full-text indexes of a store.
+pub const INDEXES: [&str; 2] = ["nodes_fts", "ask_body_fts"];
 
-/// Make every index anew from the rows it has, without a word of any other.
+/// Make every index anew from its canonical rows, without a word of any deleted
+/// row.
+///
+/// `nodes_fts` is contentless (`content=''`, `contentless_delete=1`), so SQLite
+/// rejects `VALUES('rebuild')` on it; instead it is dropped, recreated, and
+/// repopulated from `payload_nodes`, `file_payloads`, `paths`, and
+/// `payload_docstrings`. `ask_body_fts` keeps its own content table and uses
+/// FTS5 `VALUES('rebuild')`.
 pub(crate) fn rebuild(conn: &Connection) -> Result<()> {
-    for index in INDEXES {
-        conn.execute(
-            &format!("INSERT INTO {index}({index}) VALUES('rebuild')"),
-            [],
-        )?;
-    }
+    conn.execute_batch(crate::schema::V49_UNIFIED_NODES_FTS)?;
+    crate::db::Store::populate_fts_in_tx(conn)?;
+    conn.execute(
+        "INSERT INTO ask_body_fts(ask_body_fts) VALUES('rebuild')",
+        [],
+    )?;
     // Nothing deleted is left in them for a prune to compact. The table came
     // without a version of its own, so a snapshot of a store that no writer has
     // opened since may lack it.
@@ -161,15 +168,51 @@ mod tests {
 
     fn index(rows: &[&str]) -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        for index in INDEXES {
-            conn.execute_batch(&format!(
-                "CREATE VIRTUAL TABLE {index} USING fts5(body, tokenize='unicode61')"
-            ))
+        conn.execute_batch(
+            "CREATE TABLE paths (id INTEGER PRIMARY KEY, path TEXT NOT NULL);
+             CREATE TABLE file_payloads (payload_id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL);
+             CREATE TABLE payload_nodes (
+                 payload_id INTEGER NOT NULL,
+                 ord_in_file INTEGER NOT NULL,
+                 name TEXT NOT NULL,
+                 qualified_name TEXT NOT NULL,
+                 PRIMARY KEY (payload_id, ord_in_file)
+             );
+             CREATE TABLE payload_docstrings (
+                 payload_id INTEGER NOT NULL,
+                 ord_in_file INTEGER NOT NULL,
+                 docstring TEXT NOT NULL,
+                 PRIMARY KEY (payload_id, ord_in_file)
+             ) WITHOUT ROWID;
+             INSERT INTO paths (id, path) VALUES (1, 'src/lib.rs');
+             INSERT INTO file_payloads (payload_id, file_id) VALUES (1, 1);",
+        )
+        .unwrap();
+        conn.execute_batch(crate::schema::V49_UNIFIED_NODES_FTS)
             .unwrap();
-            for row in rows {
-                conn.execute(&format!("INSERT INTO {index}(body) VALUES (?1)"), [row])
-                    .unwrap();
-            }
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE ask_body_fts USING fts5(body, tokenize='unicode61', detail=column)",
+        )
+        .unwrap();
+        for (ord, row) in rows.iter().enumerate() {
+            let rowid = (1i64 << crate::schema::NODE_ORD_BITS) | (ord as i64);
+            conn.execute(
+                "INSERT INTO payload_nodes (payload_id, ord_in_file, name, qualified_name)
+                 VALUES (1, ?1, ?2, ?2)",
+                rusqlite::params![ord as i64, row],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, path, docstring)
+                 VALUES (?1, ?2, ?2, 'src/lib.rs', '')",
+                rusqlite::params![rowid, row],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ask_body_fts (rowid, body) VALUES (?1, ?2)",
+                rusqlite::params![rowid, row],
+            )
+            .unwrap();
         }
         conn
     }
@@ -185,7 +228,9 @@ mod tests {
         let conn = index(&rows);
         let mut read = BTreeSet::new();
         let mut pages = conn
-            .prepare("SELECT block FROM ask_fts_data WHERE id >= (1 << 37) AND (id >> 31) & 63 = 0")
+            .prepare(
+                "SELECT block FROM ask_body_fts_data WHERE id >= (1 << 37) AND (id >> 31) & 63 = 0",
+            )
             .unwrap();
         let mut pages = pages.query([]).unwrap();
         while let Some(page) = pages.next().unwrap() {
@@ -207,7 +252,9 @@ mod tests {
         ] {
             assert!(read.contains(word), "{word}");
         }
-        assert!(words_of_deleted_rows(&conn, "ask_fts").unwrap().is_empty());
+        assert!(words_of_deleted_rows(&conn, "ask_body_fts")
+            .unwrap()
+            .is_empty());
     }
 
     /// Why nothing here relies on `optimize`.
@@ -215,13 +262,19 @@ mod tests {
     fn a_rebuild_drops_what_a_merge_keeps() {
         let conn = index(&["kept"]);
         leave_words_of_deleted_rows(&conn, "gone").unwrap();
-        for index in INDEXES {
-            assert_eq!(
-                words_of_deleted_rows(&conn, index).unwrap().len(),
-                300,
-                "{index}"
-            );
-        }
+        // `nodes_fts` uses `content='', contentless_delete=1`, so `DELETE` +
+        // `optimize` already drops deleted postings (0 leftover words), while
+        // content-bearing `ask_body_fts` retains all 300 until `rebuild`.
+        assert_eq!(
+            words_of_deleted_rows(&conn, "nodes_fts").unwrap().len(),
+            0,
+            "nodes_fts"
+        );
+        assert_eq!(
+            words_of_deleted_rows(&conn, "ask_body_fts").unwrap().len(),
+            300,
+            "ask_body_fts"
+        );
         rebuild(&conn).unwrap();
         for index in INDEXES {
             assert_eq!(
@@ -255,11 +308,11 @@ mod tests {
     fn a_page_of_another_layout_is_refused() {
         let conn = index(&["kept"]);
         conn.execute(
-            "UPDATE ask_fts_data SET block = x'0000000901' WHERE id >= (1 << 37)",
+            "UPDATE ask_body_fts_data SET block = x'0000000901' WHERE id >= (1 << 37)",
             [],
         )
         .unwrap();
-        assert!(words_of_deleted_rows(&conn, "ask_fts").is_err());
+        assert!(words_of_deleted_rows(&conn, "ask_body_fts").is_err());
         for page in [&[][..], &[0, 0, 0], &[0, 0, 0, 9, 1], &[0, 0, 0, 5, 9, 4]] {
             assert_eq!(words_of_page(page), None, "{page:?}");
         }

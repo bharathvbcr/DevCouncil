@@ -59,13 +59,29 @@ pub fn tokenize(text: &str) -> Vec<String> {
 
 /// Hand `visit` the first `limit` terms of `text` in order, not yet lowercased.
 /// Reading stops with the term that reaches the limit.
-fn visit_terms(text: &str, limit: usize, mut visit: impl FnMut(&str)) {
+fn visit_terms(text: &str, limit: usize, visit: impl FnMut(&str)) {
+    visit_terms_bounded(
+        text,
+        limit,
+        MIN_ASK_FTS_TERM_CHARS,
+        MAX_ASK_FTS_TERM_BYTES,
+        visit,
+    );
+}
+
+/// Shared implementation for [`visit_terms`] and [`tokenize_symbol_for_fts`].
+fn visit_terms_bounded(
+    text: &str,
+    limit: usize,
+    min_chars: usize,
+    max_bytes: usize,
+    mut visit: impl FnMut(&str),
+) {
     let mut left = limit;
     let mut push = |raw: &str| {
         if left == 0
-            || raw.len() > MAX_ASK_FTS_TERM_BYTES
-            || (raw.len() < 4 * MIN_ASK_FTS_TERM_CHARS
-                && raw.chars().count() < MIN_ASK_FTS_TERM_CHARS)
+            || raw.len() > max_bytes
+            || (min_chars > 1 && raw.len() < 4 * min_chars && raw.chars().count() < min_chars)
         {
             return left > 0;
         }
@@ -172,11 +188,35 @@ fn split_identifier(run: &str, emit: &mut impl FnMut(&str)) {
 }
 
 /// Pre-tokenize `text` into space-separated lowercase terms suitable for
-/// insertion into `ask_fts` or `ask_body_fts`, optionally truncating to
-/// `max_tokens`.
+/// insertion into `nodes_fts.docstring` or `ask_body_fts`, optionally
+/// truncating to `max_tokens`.
 pub fn tokenize_for_fts(text: &str, max_tokens: Option<usize>) -> String {
     let mut joined = String::new();
     visit_terms(text, max_tokens.unwrap_or(usize::MAX), |term| {
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        if term.is_ascii() {
+            let from = joined.len();
+            joined.push_str(term);
+            joined[from..].make_ascii_lowercase();
+        } else {
+            joined.push_str(&term.to_lowercase());
+        }
+    });
+    joined
+}
+
+/// Pre-tokenize a symbol `name` or `qualified_name` for insertion into the
+/// unified `nodes_fts` table.
+///
+/// Unlike [`tokenize_for_fts`], this preserves single-character alphanumeric
+/// runs (e.g., `x`, `f`, `T`) and does not drop long identifiers so `nodes_fts`
+/// prefix queries for one-character or long symbol names still match while
+/// keeping camelCase/acronym/digit splitting for `devmap ask`.
+pub fn tokenize_symbol_for_fts(text: &str) -> String {
+    let mut joined = String::new();
+    visit_terms_bounded(text, usize::MAX, 1, usize::MAX, |term| {
         if !joined.is_empty() {
             joined.push(' ');
         }
@@ -245,7 +285,15 @@ pub fn build_ask_match_query(terms: &[String]) -> Option<String> {
 }
 
 /// Build an FTS5 `MATCH` expression restricting `build_ask_match_query` to
-/// the `name` and `qualified_name` columns (excluding `docstring`).
+/// the `name`, `qualified_name`, and `docstring` columns of unified `nodes_fts`
+/// (excluding `path`).
+pub fn build_ask_symbol_match_query(terms: &[String]) -> Option<String> {
+    let inner = build_ask_match_query(terms)?;
+    Some(format!("{{name qualified_name docstring}} : ({inner})"))
+}
+
+/// Build an FTS5 `MATCH` expression restricting `build_ask_match_query` to
+/// the `name` and `qualified_name` columns (excluding `path` and `docstring`).
 pub fn build_ask_names_only_match_query(terms: &[String]) -> Option<String> {
     let inner = build_ask_match_query(terms)?;
     Some(format!("{{name qualified_name}} : ({inner})"))
@@ -261,7 +309,15 @@ pub fn build_single_term_match_query(term: &str) -> Option<String> {
 }
 
 /// Build an FTS5 `MATCH` expression for a single term probe restricted to
-/// the `name` and `qualified_name` columns (excluding `docstring`).
+/// the `name`, `qualified_name`, and `docstring` columns of unified `nodes_fts`
+/// (excluding `path`).
+pub fn build_single_term_symbol_match_query(term: &str) -> Option<String> {
+    let inner = build_single_term_match_query(term)?;
+    Some(format!("{{name qualified_name docstring}} : {inner}"))
+}
+
+/// Build an FTS5 `MATCH` expression for a single term probe restricted to
+/// the `name` and `qualified_name` columns (excluding `path` and `docstring`).
 pub fn build_single_term_names_only_match_query(term: &str) -> Option<String> {
     let inner = build_single_term_match_query(term)?;
     Some(format!("{{name qualified_name}} : {inner}"))

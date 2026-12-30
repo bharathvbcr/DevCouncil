@@ -64,16 +64,17 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_the_reader_floor() {
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(v45_shape::REDUCE_TO_V45).unwrap();
         conn.execute_batch(
-            "DROP TABLE ask_fts;
+            "DROP TABLE IF EXISTS ask_fts;
+             DROP TABLE IF EXISTS payload_docstrings;
              UPDATE reader_compat SET min_reader_schema = 30;
              PRAGMA user_version = 31;",
         )
         .unwrap();
     }
 
-    // Re-opening as writer runs migrate_to_v32 (backfilling ask_fts) and every rung through migrate_to_v45.
+    // Re-opening as writer runs migrate_to_v32 and every rung through migrate_to_v49.
     let store = Store::open(&db).unwrap();
-    assert_eq!(CURRENT_SCHEMA_VERSION, 48);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 49);
     assert!(SCHEMA_READER_FLOORS.contains(&(32, 30)));
 
     let conn = rusqlite::Connection::open(&db).unwrap();
@@ -197,7 +198,7 @@ fn ask_fts_rootpage_damage_tolerates_degraded_open() {
         let mut stmt = conn
             .prepare(
                 "SELECT rootpage FROM sqlite_master
-                  WHERE name LIKE 'ask_fts_%' AND rootpage > 1",
+                  WHERE name LIKE 'nodes_fts_%' AND rootpage > 1",
             )
             .unwrap();
         stmt.query_map([], |row| row.get(0))
@@ -253,11 +254,11 @@ fn ask_fts_unreadable_structure_is_repaired_by_repair_fts() {
         let conn = rusqlite::Connection::open(&db).unwrap();
         let changed = conn
             .execute(
-                "UPDATE ask_fts_data SET block = X'FFFFFFFFFFFFFFFF' WHERE id = 10",
+                "UPDATE nodes_fts_data SET block = X'FFFFFFFFFFFFFFFF' WHERE id = 10",
                 [],
             )
             .unwrap();
-        assert_eq!(changed, 1, "ask_fts_data structure record exists");
+        assert_eq!(changed, 1, "nodes_fts_data structure record exists");
     }
 
     let reader = Store::open_read_only(&db).unwrap();
@@ -307,7 +308,11 @@ fn docstring_tokens_in_ask_fts_are_bounded() {
     let conn = rusqlite::Connection::open(&db).unwrap();
     let stored_doc: String = conn
         .query_row(
-            "SELECT docstring FROM ask_fts WHERE name LIKE '%http%'",
+            "SELECT pd.docstring
+               FROM payload_docstrings pd
+               JOIN payload_nodes pn
+                 ON pn.payload_id = pd.payload_id AND pn.ord_in_file = pd.ord_in_file
+              WHERE pn.name LIKE '%HTTP%'",
             [],
             |row| row.get(0),
         )

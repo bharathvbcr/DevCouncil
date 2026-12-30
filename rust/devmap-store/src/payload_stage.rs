@@ -187,8 +187,8 @@ fn prepare_staged_file(ord: usize, extraction: &Extraction) -> Result<PreparedSt
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         let span_end = i64::try_from(sym.span.end_byte)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        let ask_name = tokenize_for_fts(&sym.name, None);
-        let ask_qname = tokenize_for_fts(&sym.qualified_name, None);
+        let ask_name = crate::ask_fts::tokenize_symbol_for_fts(&sym.name);
+        let ask_qname = crate::ask_fts::tokenize_symbol_for_fts(&sym.qualified_name);
         let ask_doc = sym
             .docstring
             .as_deref()

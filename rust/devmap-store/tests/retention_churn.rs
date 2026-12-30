@@ -237,7 +237,7 @@ fn edge_only_paths_live_until_their_last_retained_edge_range_ends() {
     fixture.assert_integrity();
 }
 
-const FULL_TEXT_INDEXES: [&str; 3] = ["nodes_fts", "ask_fts", "ask_body_fts"];
+const FULL_TEXT_INDEXES: [&str; 2] = ["nodes_fts", "ask_body_fts"];
 
 /// `files` sources of twenty documented functions. A file's version is in every
 /// name and body, always at the same length.
@@ -286,7 +286,7 @@ fn full_text_indexes_stay_near_the_size_of_what_they_hold() {
     let fixture = Fixture::new();
     let mut versions = vec![0usize; 40];
     commit_owned(&fixture, &full_text_sources(40, &versions));
-    let mut largest = [0i64; 3];
+    let mut largest = [0i64; 2];
     for round in 1..=80 {
         for slot in [round * 2 % 40, (round * 2 + 1) % 40] {
             versions[slot] = round;

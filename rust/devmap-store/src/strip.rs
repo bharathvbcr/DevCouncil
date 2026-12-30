@@ -57,7 +57,6 @@ use Past::{Follows, Names, Outlives};
 /// table; SQLite's own shadow tables follow it.
 const TABLES: &[(&str, Fate, Past)] = &[
     ("ask_body_fts", Emptied, Follows),
-    ("ask_fts", Rewritten, Follows),
     ("attribution_chunks", Emptied, Follows),
     ("breaking_file_decl_cache", Emptied, Outlives),
     ("breaking_range_verdict_cache", Emptied, Outlives),
@@ -105,6 +104,7 @@ const TABLES: &[(&str, Fate, Past)] = &[
     ("nodes_fts", Kept, Follows),
     ("nodes_fts_map", Kept, Follows),
     ("paths", Kept, Names),
+    ("payload_docstrings", Emptied, Follows),
     ("payload_nodes", Kept, Follows),
     ("payload_route_sites", Rewritten, Follows),
     ("payload_routes", Rewritten, Follows),
@@ -251,11 +251,6 @@ fn rewrite(
     // Emptied by value: a symbol without a row here reads as a damaged index.
     let bodies = conn.execute("UPDATE ask_body_fts SET body = '' WHERE body <> ''", [])?;
     count("ask_body_fts.body", bodies);
-    let docstrings = conn.execute(
-        "UPDATE ask_fts SET docstring = '' WHERE docstring <> ''",
-        [],
-    )?;
-    count("ask_fts.docstring", docstrings);
     let identities = conn.execute(
         "UPDATE file_payloads SET analyzer_version = analyzer_version || ?1
           WHERE substr(analyzer_version, -length(?1)) <> ?1",

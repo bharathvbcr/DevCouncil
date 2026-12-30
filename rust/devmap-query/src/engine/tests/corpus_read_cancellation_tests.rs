@@ -71,11 +71,11 @@ fn corrupt_extraction(root: &Path, path: &str) {
     assert!(changed > 0, "the fixture holds a payload for {path}");
 }
 
-/// Drop `ask_fts` so any store read by `ask` / `ask_evidence` fails unless
+/// Drop `nodes_fts` so any store read by `ask` / `ask_evidence` fails unless
 /// cancellation stopped it before the FTS5 query ran.
 fn corrupt_ask_fts(root: &Path) {
     let conn = rusqlite::Connection::open(root.join("devmap.sqlite")).unwrap();
-    conn.execute("DROP TABLE ask_fts", []).unwrap();
+    conn.execute("DROP TABLE nodes_fts", []).unwrap();
 }
 
 /// A flag that trips on its `trip_at`-th check (1-based), counting every check.

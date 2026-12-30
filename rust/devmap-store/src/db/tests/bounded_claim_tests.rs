@@ -194,8 +194,12 @@ fn fts_match_query_splits_double_colon_qualifiers_and_preserves_safety() {
         fts_match_query("sysload::webcontent::Ring::dump").unwrap(),
         "\"sysload\"* AND \"webcontent\"* AND \"Ring\"* AND \"dump\"*"
     );
-    // Single colons stay inside the quoted FTS literal so column syntax cannot leak.
-    assert_eq!(fts_match_query("path:foo").unwrap(), "\"path:foo\"*");
+    // Single colons split into quoted single-token prefix clauses so column syntax
+    // cannot leak and SQLite never rejects the query as a phrase under detail=column.
+    assert_eq!(
+        fts_match_query("path:foo").unwrap(),
+        "\"path\"* AND \"foo\"*"
+    );
     // Degenerate or empty inputs stay valid quoted FTS literals, and NUL is refused.
     assert_eq!(fts_match_query("::").unwrap(), "\"::\"*");
     assert_eq!(fts_match_query("   ").unwrap(), "\"   \"*");

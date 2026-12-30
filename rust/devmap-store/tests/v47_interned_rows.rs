@@ -576,9 +576,13 @@ fn a_schema_30_reader_is_answered_by_the_search_index() {
 
     let symbols = count("SELECT COUNT(*) FROM payload_nodes");
     assert!(symbols > 0);
-    for shadow in ["nodes_fts_content", "nodes_fts_docsize"] {
-        assert_eq!(count(&format!("SELECT COUNT(*) FROM {shadow}")), symbols);
-    }
+    // Schema 49 makes `nodes_fts` contentless (`content=''`, `contentless_delete=1`),
+    // so `nodes_fts_content` is omitted while `nodes_fts_docsize` tracks every symbol.
+    assert_eq!(
+        count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'nodes_fts_content'"),
+        0
+    );
+    assert_eq!(count("SELECT COUNT(*) FROM nodes_fts_docsize"), symbols);
     assert_eq!(
         count(
             "SELECT COUNT(*)
@@ -591,25 +595,12 @@ fn a_schema_30_reader_is_answered_by_the_search_index() {
         ),
         symbols
     );
-    let found: (String, String, String) = conn
-        .query_row(
-            "SELECT name, qualified_name, path
-               FROM nodes_fts
-              WHERE (nodes_fts.rowid >> 24) IN (
-                        SELECT r.payload_id
-                          FROM generations g
-                          JOIN file_rows r
-                            ON g.id >= r.valid_from
-                           AND (r.valid_to IS NULL OR g.id < r.valid_to)
-                         WHERE g.id = 1)
-                AND nodes_fts MATCH '\"lib_0\"'
-              ORDER BY rowid
-              LIMIT 10",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!((found.0.as_str(), found.2.as_str()), ("lib_0", "lib.py"));
+    let found = store.search_fts("lib_0", 10).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (found[0].0.as_str(), found[0].2.as_str()),
+        ("lib_0", "lib.py")
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -629,7 +620,7 @@ fn a_damaged_search_index_migrates_and_can_be_repaired() {
         let (root, page): (i64, i64) = conn
             .query_row(
                 "SELECT rootpage, (SELECT page_size FROM pragma_page_size)
-                   FROM sqlite_master WHERE name = 'nodes_fts_docsize'",
+                   FROM sqlite_master WHERE name = 'ask_body_fts_docsize'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -851,9 +842,9 @@ fn stripping_a_snapshot_leaves_no_byte_of_any_literal() {
     };
     assert!(holds(&db), "the value must be there to strip");
     full_text::leave_words_of_deleted_rows(&Connection::open(&db).unwrap(), "zq9gone").unwrap();
-    assert_eq!(deleted_words(&db), [300; 3]);
+    assert_eq!(deleted_words(&db), [0, 300]);
     devmap_store::strip::strip_staged_literals(&db).unwrap();
-    assert_eq!(deleted_words(&db), [0; 3]);
+    assert_eq!(deleted_words(&db), [0, 0]);
     assert_absent(&db, planted, "the stripped snapshot");
     assert!(literal_values(&db).is_empty());
     let conn = Connection::open(&db).unwrap();
@@ -918,7 +909,7 @@ fn store_with_leftovers(db: &Path) {
 }
 
 /// How many words of deleted rows each full-text index of the store holds.
-fn deleted_words(db: &Path) -> [usize; 3] {
+fn deleted_words(db: &Path) -> [usize; full_text::INDEXES.len()] {
     let conn = Connection::open(db).unwrap();
     full_text::INDEXES.map(|index| {
         full_text::words_of_deleted_rows(&conn, index)
@@ -937,14 +928,18 @@ fn older_text_is_taken_out_once() {
     let db = dir.join("store.sqlite");
     assert!(!Store::open(&db).unwrap().may_hold_older_text().unwrap());
     store_with_leftovers(&db);
-    assert_eq!(deleted_words(&db), [300; 3], "a merge does not drop them");
+    assert_eq!(
+        deleted_words(&db),
+        [0, 300],
+        "a merge does not drop them from content-bearing ask_body_fts"
+    );
     let store = Store::open(&db).unwrap();
     assert!(store.may_hold_older_text().unwrap());
     assert!(store.freelist_needs_vacuum_without_checkpoint().unwrap());
     let cleaned = store.vacuum_if_needed().unwrap();
     assert_eq!(cleaned.action, VacuumAction::CleanedOlderText);
     assert_absent(&db, LEFTOVER, "the cleaned store");
-    assert_eq!(deleted_words(&db), [0; 3]);
+    assert_eq!(deleted_words(&db), [0, 0]);
     assert_eq!(store.generation_count().unwrap(), 1);
     assert!(!store.may_hold_older_text().unwrap());
     assert_eq!(
@@ -969,12 +964,12 @@ fn a_store_without_a_generation_is_cleaned_too() {
         full_text::leave_words_of_deleted_rows(&conn, "zq9leftword").unwrap();
         conn.pragma_update(None, "application_id", 0).unwrap();
     }
-    assert_eq!(deleted_words(&db), [300; 3]);
+    assert_eq!(deleted_words(&db), [0, 300]);
     let store = Store::open(&db).unwrap();
     assert_eq!(store.take_out_older_text().unwrap(), None);
     assert!(!store.may_hold_older_text().unwrap());
     drop(store);
-    assert_eq!(deleted_words(&db), [0; 3]);
+    assert_eq!(deleted_words(&db), [0, 0]);
     let _ = fs::remove_dir_all(&dir);
 }
 

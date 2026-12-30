@@ -4902,9 +4902,10 @@ impl StackedStore {
         if trimmed.is_empty() {
             page.rows.clear();
         } else {
-            // Mirror `Store::search_page` (`nodes_fts` using FTS5 `unicode61` over
-            // `name`, `qualified_name`, and `path` with `fts_match_query` splitting
-            // on whitespace and `::` into AND-ed quoted prefix phrases).
+            // Mirror `Store::search_page` (`nodes_fts` using FTS5 `unicode61` with
+            // `detail=column` over pre-tokenized `name` and `qualified_name` and raw
+            // `path`, plus contiguous prefix-phrase verification for separator-joined
+            // terms such as `Config.ts`, `foo_bar`, and `src/auth/mod.rs`).
             let phrases: Vec<Vec<String>> = trimmed
                 .split_whitespace()
                 .flat_map(|word| word.split("::"))
@@ -4915,13 +4916,25 @@ impl StackedStore {
                 page.rows.clear();
             } else {
                 page.rows.retain(|sym| {
-                    let name_tokens = fts_unicode61_tokens(&sym.name);
-                    let qual_tokens = fts_unicode61_tokens(&sym.qualified_name);
+                    let raw_name_tokens = fts_unicode61_tokens(&sym.name);
+                    let raw_qual_tokens = fts_unicode61_tokens(&sym.qualified_name);
+                    let fts_name_tokens = fts_unicode61_tokens(
+                        &devmap_store::ask_fts::tokenize_symbol_for_fts(&sym.name),
+                    );
+                    let fts_qual_tokens = fts_unicode61_tokens(
+                        &devmap_store::ask_fts::tokenize_symbol_for_fts(&sym.qualified_name),
+                    );
                     let path_tokens = fts_unicode61_tokens(&sym.path);
                     phrases.iter().all(|phrase| {
-                        phrase_matches_tokens(&name_tokens, phrase)
-                            || phrase_matches_tokens(&qual_tokens, phrase)
-                            || phrase_matches_tokens(&path_tokens, phrase)
+                        if phrase.len() > 1 {
+                            phrase_matches_tokens(&raw_name_tokens, phrase)
+                                || phrase_matches_tokens(&raw_qual_tokens, phrase)
+                                || phrase_matches_tokens(&path_tokens, phrase)
+                        } else {
+                            phrase_matches_tokens(&fts_name_tokens, phrase)
+                                || phrase_matches_tokens(&fts_qual_tokens, phrase)
+                                || phrase_matches_tokens(&path_tokens, phrase)
+                        }
                     })
                 });
             }

@@ -78,15 +78,23 @@ fn without_source_to_fold_the_pack_holds_exactly_the_ask_hits() {
         (pack.shown, pack.hidden, pack.total, pack.truncated),
         (ask.shown, ask.hidden, ask.total, ask.truncated)
     );
-    // Files appear in the order of their first hit in `ask`.
+    // Files appear in the order of their first hit in `ask`, with
+    // implementation files ordered ahead of test files.
     let mut first_seen: Vec<&str> = Vec::new();
     for hit in &ask.items {
         if !first_seen.contains(&hit.file_path.as_str()) {
             first_seen.push(&hit.file_path);
         }
     }
+    let is_test_path = |path: &str| path.starts_with("tests/");
+    let expected_order: Vec<&str> = first_seen
+        .iter()
+        .copied()
+        .filter(|p| !is_test_path(p))
+        .chain(first_seen.iter().copied().filter(|p| is_test_path(p)))
+        .collect();
     let order: Vec<&str> = pack.files.iter().map(|f| f.file_path.as_str()).collect();
-    assert_eq!(order, first_seen);
+    assert_eq!(order, expected_order);
 }
 
 #[test]

@@ -22,7 +22,8 @@ use crate::schema::{
     SEED_REBIND_TABLE, SKIPPED_SCHEMA_VERSIONS, V47_EDGE_BACKFILL, V47_EDGE_SWAP, V47_EDGE_TABLES,
     V47_LEDGER_INDEXES, V47_LEDGER_SWAP, V47_LEDGER_TABLES, V47_LITERAL_INDEXES,
     V47_PAYLOAD_BACKFILL, V47_PAYLOAD_SWAP, V47_PAYLOAD_TABLES, V47_PAYLOAD_VERSION_INDEX,
-    V47_SYMBOL_TEXTS, V48_DEAD_BACKFILL, V48_DEAD_SWAP, V48_TABLES, VALIDITY_RANGE_TABLES,
+    V47_SYMBOL_TEXTS, V48_DEAD_BACKFILL, V48_DEAD_SWAP, V48_TABLES, V49_PAYLOAD_DOCSTRINGS_TABLE,
+    V49_UNIFIED_NODES_FTS, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -336,6 +337,9 @@ impl Store {
     /// time so migration and `repair_fts` never hold the whole corpus's
     /// extractions in memory.
     pub(super) fn backfill_ask_fts(conn: &Connection) -> Result<()> {
+        if !Self::relation_exists(conn, "ask_fts")? {
+            return Ok(());
+        }
         use crate::ask_fts::{tokenize_for_fts, MAX_ASK_FTS_DOCSTRING_TOKENS};
         use crate::payload_codec::decode_value;
 
@@ -683,6 +687,34 @@ impl Store {
                 row.get(0)
             })?;
         Self::drop_dead_lists_before(conn, newest)
+    }
+
+    /// The v49 rung: consolidate `nodes_fts` and `ask_fts` into one unified
+    /// contentless `detail=column` `nodes_fts` index and a sparse
+    /// `payload_docstrings` table.
+    ///
+    /// Any non-empty pre-tokenized docstrings stored in `ask_fts` are copied
+    /// into `payload_docstrings` before `ask_fts` is dropped, then the unified
+    /// `nodes_fts` is rebuilt from `payload_nodes`, `paths`, and
+    /// `payload_docstrings`. `ask_body_fts` is left untouched.
+    fn migrate_to_v49(conn: &Connection) -> Result<()> {
+        conn.execute_batch(V49_PAYLOAD_DOCSTRINGS_TABLE)?;
+        if Self::relation_exists(conn, "ask_fts")? {
+            conn.execute(
+                "INSERT OR REPLACE INTO payload_docstrings (payload_id, ord_in_file, docstring)
+                 SELECT a.rowid >> 24, a.rowid & 16777215, a.docstring
+                   FROM ask_fts a
+                  WHERE a.docstring <> ''
+                    AND EXISTS (
+                        SELECT 1 FROM payload_nodes pn
+                         WHERE pn.payload_id = (a.rowid >> 24)
+                           AND pn.ord_in_file = (a.rowid & 16777215)
+                    )",
+                [],
+            )?;
+        }
+        conn.execute_batch(V49_UNIFIED_NODES_FTS)?;
+        Self::populate_fts_in_tx(conn)
     }
 
     /// Take the dead-symbol list out of the analysis document of every
@@ -1140,7 +1172,7 @@ impl Store {
     /// and so fails on a damaged index. Everything else is checked as usual;
     /// this is how an open decides that the index is the only thing wrong.
     pub(super) fn validate_schema_without_full_text(conn: &Connection) -> Result<()> {
-        Self::validate_schema_skipping(conn, &["nodes_fts", "ask_fts", "ask_body_fts"])
+        Self::validate_schema_skipping(conn, &["nodes_fts", "ask_body_fts"])
     }
 
     fn validate_schema_skipping(conn: &Connection, skip: &[&str]) -> Result<()> {
@@ -1531,6 +1563,7 @@ impl Store {
             Self::migrate_to_v45(tx)?;
             Self::migrate_to_v47(tx)?;
             Self::migrate_to_v48(tx)?;
+            Self::migrate_to_v49(tx)?;
             // v28 drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -2046,6 +2079,11 @@ impl Store {
             Self::migrate_to_v48(conn)?;
             conn.execute("PRAGMA user_version = 48", [])?;
             version = 48;
+        }
+        if version == 48 {
+            Self::migrate_to_v49(conn)?;
+            conn.execute("PRAGMA user_version = 49", [])?;
+            version = 49;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));
