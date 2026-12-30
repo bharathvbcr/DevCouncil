@@ -560,10 +560,23 @@ fn generation_id(root: &Path) -> Option<u64> {
     value.get("generation_id")?.as_u64()
 }
 
-/// Wait until no further generations appear, so the count below is final.
+/// Whether a hook's detached build holds its lock. The hook takes it before it
+/// returns, and it goes when the build is over.
+fn build_lock_is_held(root: &Path) -> bool {
+    [".devmap", ".devcouncil"].iter().any(|state| {
+        root.join(state)
+            .join("codeintel/hook-build.running")
+            .exists()
+    })
+}
+
+/// Wait until no build runs and no further generations appear, so the count
+/// below is final.
 ///
-/// Builds are detached: the hooks return long before their children do. Bounded
-/// so a wedged child fails this test rather than hanging the suite.
+/// Builds are detached: the hooks return long before their children do. An
+/// unchanged generation alone does not say they are done, because on a busy
+/// machine the first build takes longer than any short wait. Bounded so a wedged
+/// child fails this test rather than hanging the suite.
 fn wait_for_quiescence(root: &Path) -> u64 {
     let overall = Instant::now();
     let mut last = generation_id(root).unwrap_or(0);
@@ -571,7 +584,7 @@ fn wait_for_quiescence(root: &Path) -> u64 {
     while overall.elapsed() < Duration::from_secs(90) {
         thread::sleep(Duration::from_millis(200));
         let now = generation_id(root).unwrap_or(last);
-        if now != last {
+        if now != last || build_lock_is_held(root) {
             last = now;
             stable_since = Instant::now();
         } else if stable_since.elapsed() >= Duration::from_secs(2) {
@@ -635,9 +648,8 @@ fn concurrent_post_tool_use_coalesces_to_one_build() {
         "{builds} builds from a 20-hook burst: the lock is not coalescing them"
     );
 
-    let lock = root.join(".devcouncil/codeintel/hook-build.running");
     assert!(
-        !lock.exists(),
+        !build_lock_is_held(root.as_path()),
         "the build lock outlived every child that could remove it"
     );
     let _ = std::fs::remove_dir_all(root.as_path());

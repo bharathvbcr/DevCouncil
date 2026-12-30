@@ -184,14 +184,21 @@ corrected `config.yaml` recovers without a restart, a broken or weakening edit
 fails closed (`not_initialized`), and every build/reload prints `WeakenedFlags`
 to stderr.
 
-### Ed25519 PR-write approval tickets (`policy/approval_ticket.go`)
+### PR writes and approval tickets (`policy/approval_ticket.go`)
 
-Remote PR mutations (`create`, `review`, `ready`, `merge`, `close`, `reopen`)
-are gated by v1 Ed25519-signed, single-use `ApprovalTicket` records bound to a
-specific `repo`, `plan_digest` SHA-256, `head_oid`, and optional `method`,
-`delete_branch`, and `comment` fields (`DefaultMaxTicketTTL = 1h`,
-`DefaultClockSkew = 30s`). Ticket verification binds only the exact signed
-fields and rejects tampered, expired, or mismatched mutations.
+In the strict and dev postures the command gate refuses
+`gh pr merge|close|ready|reopen` and mutating `gh api` calls on pull requests;
+yolo allows them. It does not refuse `gh pr create`, `review`, `edit` or
+`comment` once a task allows the command.
+
+The gate does not read tickets. `policy/approval_ticket.go` is a library with
+which a host can check a v1 Ed25519-signed, single-use `ApprovalTicket` before
+it runs `create`, `review`, `ready`, `merge`, `close` or `reopen` itself. A
+ticket is bound to its `repo` and, through the `plan_digest` SHA-256, to the
+action, PR number, `head_oid`, `method` and `delete_branch`
+(`DefaultMaxTicketTTL = 1h`, `DefaultClockSkew = 30s`). The `comment` text is
+carried but neither signed nor compared, and for actions other than `merge` the
+head is compared only when the caller supplies the current one.
 
 ## Filesystem operations
 

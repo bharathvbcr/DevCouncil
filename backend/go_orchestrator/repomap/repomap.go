@@ -49,13 +49,12 @@
 package repomap
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -247,11 +246,8 @@ type Map struct {
 	// for freshness digests, so Degraded can catch a stamp that claims both
 	// computed and unavailable at once.
 	stampUnavailable map[string]string
-	// declaredSubsystems holds authoritative production subsystem area prefixes
-	// from repo_map.json sorted longest-first for deterministic prefix resolution.
-	declaredSubsystems []string
-	// declaredAuxiliary holds non-production auxiliary area prefixes from
-	// repo_map.json sorted longest-first, kept separate from declaredSubsystems.
+	// declaredAuxiliary holds the non-production auxiliary areas repo_map.json
+	// lists, longest first.
 	declaredAuxiliary []string
 	// auxiliaryCategoryOf maps each declared auxiliary area to its category label.
 	auxiliaryCategoryOf map[string]string
@@ -262,6 +258,10 @@ type Map struct {
 	manifestDegraded []string
 }
 
+// repoMapManifest is what this package reads of repo_map.json. The first two
+// lists are samples: DevMap writes at most 64 entries of each. Files is not, and
+// each of its rows names the file's area whether or not that area was listed, so
+// Files decides which area a file is in and the lists only describe areas.
 type repoMapManifest struct {
 	Subsystems     []repoMapSubsystem     `json:"subsystems"`
 	AuxiliaryAreas []repoMapAuxiliaryArea `json:"auxiliary_areas,omitempty"`
@@ -388,9 +388,13 @@ func (m *Map) Stats() Stats { return m.stats }
 // take the memory of the process that was about to report it.
 const MaxGraphBytes int64 = 256 << 20
 
-// Load reads a code graph artifact and, when a sibling repo_map.json is present
-// in the same directory, overlays its authoritative subsystem hierarchy while
-// retaining uncapped edge adjacency from code_graph.json.
+// Load reads a code graph artifact, and nothing else.
+//
+// It takes a graph's path and does not guess where a manifest might be. It used
+// to look for a repo_map.json beside the graph, which is not where DevMap puts
+// one (RepoMapRelPath), so the lookup never found a real build's manifest. A
+// caller with a repository root wants LoadForRoot, and one holding both paths
+// LoadWithManifest.
 //
 // An empty graph is an error rather than an empty map. A Map with no files
 // answers "unknown area" to every question, which the policy layer records as a
@@ -399,36 +403,94 @@ const MaxGraphBytes int64 = 256 << 20
 // that knows it is blind and one that reports blindness on every decision.
 func Load(graphPath string) (*Map, error) { return loadBounded(graphPath, MaxGraphBytes) }
 
-// LoadWithManifest reads code_graph.json and overlays DevMap's authoritative
-// subsystem hierarchy from repoMapPath while computing uncapped adjacency from
-// code_graph.json edges.
+// LoadWithManifest reads a code graph and overlays the subsystems the manifest
+// at repoMapPath declares, with adjacency still computed from the graph's
+// edges. A manifest that cannot be read, or whose stamp does not show that it
+// came from the same build as the graph, is an error: the caller named the pair.
+// Whether the pair describes a working tree as it is now is not asked here,
+// because no tree was named; LoadForRoot asks it.
 func LoadWithManifest(graphPath, repoMapPath string) (*Map, error) {
-	return loadBoundedWithManifest(graphPath, repoMapPath, MaxGraphBytes, true)
+	g, err := readGraph(graphPath, MaxGraphBytes)
+	if err != nil {
+		return nil, err
+	}
+	manifest, stamp, err := readRepoMapManifest(repoMapPath, MaxGraphBytes)
+	if err != nil {
+		return nil, err
+	}
+	if reasons := manifestMismatch(manifest, stamp, g); len(reasons) > 0 {
+		return nil, fmt.Errorf("repomap: %s was not written with %s: %s", repoMapPath, graphPath, strings.Join(reasons, "; "))
+	}
+	return overlayManifest(g, manifest, stamp), nil
 }
 
-// LoadForRoot loads the repository's unified DevMap subsystem map if present.
+// LoadForRoot loads root's code graph and the subsystems its manifest declares,
+// both from the resolved state directory (CodeGraphPath, RepoMapPath).
+//
+// The four states of the two files, each with its own answer:
+//
+//   - neither exists: nil and no error, the index was never built;
+//   - only the manifest exists: nil and an error wrapping ErrNotBuilt, because
+//     subsystems without couplings are not a map;
+//   - only the graph exists, or the manifest is unreadable, oversized, linked, or
+//     not shown to be DevMap's current account of root's files: the map the
+//     graph alone gives, with the reason in Degraded;
+//   - both, from one build and current: the graph with the declared subsystems
+//     applied.
+//
+// The third is why a bad manifest never widens the write gate. Whether the pair
+// is current is DevMap's to say, so this runs `devmap status` once (see
+// indexStatus.currentFor) when there is a manifest to ask about, and a DevMap that cannot be
+// asked, or has not answered after StatusTimeout, leaves the manifest out. The map
+// is not checked again after it is loaded.
 func LoadForRoot(root string) (*Map, error) {
-	return LoadIfPresent(CodeGraphPath(root))
+	return LoadForRootContext(context.Background(), root, nil)
+}
+
+// LoadForRootContext is LoadForRoot for a caller with a deadline, which then
+// replaces StatusTimeout, or that judges an agent by the map.
+//
+// agentMayWrite, when it is not nil, says whether the judged agent could write a file.
+// Then the code graph too must be shown to be the one root's own store wrote, from an
+// index made of root's files. The agent can have DevMap replace the graph or the store
+// without a lease, and every coupling in the graph opens a directory to it. A graph that
+// is only out of date passes; any other gives no map and an error wrapping ErrUnvouched,
+// and so does a DevMap that cannot be asked, does not say, or has not answered when ctx
+// ends. A file, a store or a devmap that the agent could write vouches for nothing.
+//
+// With a nil agentMayWrite the graph is used whoever wrote it, for labels and reports.
+func LoadForRootContext(ctx context.Context, root string, agentMayWrite func(path string) bool) (*Map, error) {
+	return loadForRoot(root, MaxGraphBytes, checksFor(ctx, root, agentMayWrite))
 }
 
 // loadBounded is Load with the bound as an argument, so a test can drive the
 // refusal without producing a quarter of a gigabyte to reach it.
 func loadBounded(graphPath string, max int64) (*Map, error) {
-	sibling := filepath.Join(filepath.Dir(graphPath), "repo_map.json")
-	return loadBoundedWithManifest(graphPath, sibling, max, false)
+	g, err := readGraph(graphPath, max)
+	if err != nil {
+		return nil, err
+	}
+	return build(g), nil
 }
 
-func loadBoundedWithManifest(graphPath, repoMapPath string, max int64, requireManifest bool) (*Map, error) {
+// readGraph reads and decodes a code graph that holds at least one node.
+func readGraph(graphPath string, max int64) (graph, error) {
 	file, err := os.Open(graphPath)
 	if err != nil {
-		return nil, fmt.Errorf("repomap: reading %s: %w", graphPath, err)
+		return graph{}, fmt.Errorf("repomap: reading %s: %w", graphPath, err)
 	}
 	defer file.Close()
 
 	raw, err := readBounded(file, max)
 	if err != nil {
-		return nil, fmt.Errorf("repomap: reading %s: %w", graphPath, err)
+		return graph{}, fmt.Errorf("repomap: reading %s: %w", graphPath, err)
 	}
+	return parseGraph(raw, graphPath)
+}
+
+// parseGraph decodes the bytes of the code graph at graphPath, which must hold at
+// least one node.
+func parseGraph(raw []byte, graphPath string) (graph, error) {
 	g, err := decodeGraph(raw)
 	if err != nil {
 		// A layout this build cannot read is a different report from a file it
@@ -436,51 +498,14 @@ func loadBoundedWithManifest(graphPath, repoMapPath string, max int64, requireMa
 		// producer moved ahead of this harness" and "the artifact is damaged".
 		// They send an operator to different places.
 		if errors.Is(err, ErrUnknownCompactLayout) {
-			return nil, fmt.Errorf("repomap: %s: %w", graphPath, err)
+			return graph{}, fmt.Errorf("repomap: %s: %w", graphPath, err)
 		}
-		return nil, fmt.Errorf("repomap: %s is not a code graph: %w", graphPath, err)
+		return graph{}, fmt.Errorf("repomap: %s is not a code graph: %w", graphPath, err)
 	}
 	if len(g.Nodes) == 0 {
-		return nil, fmt.Errorf("repomap: %s holds no nodes; the index has not been built", graphPath)
+		return graph{}, fmt.Errorf("repomap: %s holds no nodes; the index has not been built", graphPath)
 	}
-
-	var manifest *repoMapManifest
-	var manifestNote string
-	if repoMapPath != "" {
-		m, mErr := readRepoMapManifest(repoMapPath, max)
-		if mErr != nil {
-			if requireManifest {
-				return nil, mErr
-			}
-			if !os.IsNotExist(mErr) {
-				manifestNote = fmt.Sprintf("sibling repo_map.json at %s could not be read (%v); using code_graph.json areas only", repoMapPath, mErr)
-			}
-		} else {
-			manifest = m
-		}
-	}
-	res := buildWithManifest(g, manifest)
-	if manifestNote != "" {
-		res.manifestDegraded = append(res.manifestDegraded, manifestNote)
-	}
-	return res, nil
-}
-
-func readRepoMapManifest(repoMapPath string, max int64) (*repoMapManifest, error) {
-	f, err := os.Open(repoMapPath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	raw, err := readBounded(f, max)
-	if err != nil {
-		return nil, fmt.Errorf("repomap: reading %s: %w", repoMapPath, err)
-	}
-	var m repoMapManifest
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, fmt.Errorf("repomap: %s is not a valid repo_map manifest: %w", repoMapPath, err)
-	}
-	return &m, nil
+	return g, nil
 }
 
 // readBounded reads a source whole, or refuses it for being larger than max.
@@ -606,92 +631,63 @@ func buildWithManifest(g graph, manifest *repoMapManifest) *Map {
 		m.prov.InventoryCappedFrom = &capped
 	}
 
-	// Prepare authoritative subsystem hierarchy from repo_map.json when present.
-	// Longest prefix wins, matching rust/devmap-query/src/manifest.rs.
-	var manifestFileArea map[string]string
+	// What repo_map.json says of the areas it lists, and which area it puts each
+	// file in.
+	manifestFileArea := map[string]string{}
+	var declared []string
 	if manifest != nil {
-		seenSub := make(map[string]bool, len(manifest.Subsystems))
-		for _, sub := range manifest.Subsystems {
-			a := normalize(sub.Area)
-			if a == "" || a == "." || seenSub[a] {
-				continue
+		seen := make(map[string]bool, len(manifest.Subsystems)+len(manifest.AuxiliaryAreas))
+		declare := func(area, layer string) (string, bool) {
+			a := normalize(area)
+			if a == "" || a == "." || seen[a] {
+				return "", false
 			}
-			seenSub[a] = true
-			m.declaredSubsystems = append(m.declaredSubsystems, a)
-			if layer := strings.TrimSpace(sub.Layer); layer != "" {
-				m.layerOf[a] = layer
-			} else {
+			seen[a] = true
+			declared = append(declared, a)
+			if m.layerOf[a] = strings.TrimSpace(layer); m.layerOf[a] == "" {
 				m.layerOf[a] = InferLayer(a)
 			}
+			return a, true
 		}
-		sort.Slice(m.declaredSubsystems, func(i, j int) bool {
-			if len(m.declaredSubsystems[i]) != len(m.declaredSubsystems[j]) {
-				return len(m.declaredSubsystems[i]) > len(m.declaredSubsystems[j])
+		for _, sub := range manifest.Subsystems {
+			declare(sub.Area, sub.Layer)
+		}
+		m.auxiliaryCategoryOf = make(map[string]string, len(manifest.AuxiliaryAreas))
+		for _, aux := range manifest.AuxiliaryAreas {
+			a, ok := declare(aux.Area, aux.Layer)
+			if !ok {
+				continue
 			}
-			return m.declaredSubsystems[i] < m.declaredSubsystems[j]
+			m.declaredAuxiliary = append(m.declaredAuxiliary, a)
+			if cat := strings.TrimSpace(aux.Category); cat != "" {
+				m.auxiliaryCategoryOf[a] = cat
+			}
+		}
+		sort.Slice(m.declaredAuxiliary, func(i, j int) bool {
+			if len(m.declaredAuxiliary[i]) != len(m.declaredAuxiliary[j]) {
+				return len(m.declaredAuxiliary[i]) > len(m.declaredAuxiliary[j])
+			}
+			return m.declaredAuxiliary[i] < m.declaredAuxiliary[j]
 		})
-		if len(manifest.AuxiliaryAreas) > 0 {
-			m.auxiliaryCategoryOf = make(map[string]string, len(manifest.AuxiliaryAreas))
-			seenAux := make(map[string]bool, len(manifest.AuxiliaryAreas))
-			for _, aux := range manifest.AuxiliaryAreas {
-				a := normalize(aux.Area)
-				if a == "" || a == "." || seenSub[a] || seenAux[a] {
-					continue
-				}
-				seenAux[a] = true
-				m.declaredAuxiliary = append(m.declaredAuxiliary, a)
-				if cat := strings.TrimSpace(aux.Category); cat != "" {
-					m.auxiliaryCategoryOf[a] = cat
-				}
-				if layer := strings.TrimSpace(aux.Layer); layer != "" {
-					m.layerOf[a] = layer
-				} else {
-					m.layerOf[a] = InferLayer(a)
-				}
-			}
-			sort.Slice(m.declaredAuxiliary, func(i, j int) bool {
-				if len(m.declaredAuxiliary[i]) != len(m.declaredAuxiliary[j]) {
-					return len(m.declaredAuxiliary[i]) > len(m.declaredAuxiliary[j])
-				}
-				return m.declaredAuxiliary[i] < m.declaredAuxiliary[j]
-			})
-		}
-		if len(manifest.Files) > 0 {
-			manifestFileArea = make(map[string]string, len(manifest.Files))
-			for _, f := range manifest.Files {
-				fp := normalize(f.Path)
-				fa := normalize(f.Area)
-				if fp != "" && fa != "" {
-					manifestFileArea[fp] = fa
-				}
+		for _, f := range manifest.Files {
+			fp := normalize(f.Path)
+			fa := normalize(f.Area)
+			if fp != "" && fa != "" {
+				manifestFileArea[fp] = fa
 			}
 		}
 	}
 
+	// The file's own row, else the graph's directory. A path with neither is not
+	// matched against the listed areas: with the lists cut at 64, the longest
+	// match can be an area around the right one.
 	resolveAuthoritativeArea := func(p, graphArea string) string {
-		if p != "" && len(m.declaredSubsystems) > 0 {
-			for _, sub := range m.declaredSubsystems {
-				if p == sub || strings.HasPrefix(p, sub+"/") {
-					return sub
-				}
-			}
-		}
-		if p != "" && len(m.declaredAuxiliary) > 0 {
-			for _, aux := range m.declaredAuxiliary {
-				if p == aux || strings.HasPrefix(p, aux+"/") {
-					return aux
-				}
-			}
-		}
-		if p != "" && manifestFileArea != nil {
-			if fa := manifestFileArea[p]; fa != "" {
-				return fa
-			}
-		}
-		if graphArea != "" {
+		switch {
+		case p != "" && manifestFileArea[p] != "":
+			return manifestFileArea[p]
+		case graphArea != "":
 			return graphArea
-		}
-		if p != "" {
+		case p != "":
 			return path.Dir(p)
 		}
 		return ""
@@ -723,11 +719,9 @@ func buildWithManifest(g graph, manifest *repoMapManifest) *Map {
 			}
 		}
 	}
-	if manifestFileArea != nil {
-		for fp := range manifestFileArea {
-			if m.areaOf[fp] == "" {
-				m.areaOf[fp] = resolveAuthoritativeArea(fp, "")
-			}
+	for fp, area := range manifestFileArea {
+		if m.areaOf[fp] == "" {
+			m.areaOf[fp] = area
 		}
 	}
 
@@ -741,11 +735,8 @@ func buildWithManifest(g graph, manifest *repoMapManifest) *Map {
 			m.layerOf[area] = InferLayer(area)
 		}
 	}
-	for _, sub := range m.declaredSubsystems {
-		m.areas[sub] = true
-	}
-	for _, aux := range m.declaredAuxiliary {
-		m.areas[aux] = true
+	for _, area := range declared {
+		m.areas[area] = true
 	}
 
 	for _, e := range g.Edges {
@@ -809,11 +800,13 @@ func (m *Map) link(from, to string) {
 
 // AreaForPath returns the subsystem owning a path.
 //
-// An exact hit is preferred; otherwise the deepest indexed ancestor directory
-// answers, so a file created during this turn — which by definition is not in
-// the index — still resolves to the area it was created in. Without that
+// An exact hit is preferred; otherwise the deepest ancestor directory that is an
+// area answers, so a file created during this turn — which by definition is not
+// in the index — still resolves to the area it was created in. Without that
 // fallback the neighbour rung would degrade on precisely the writes it exists
-// to judge.
+// to judge. With a manifest applied this is DevMap's own rule, the longest area
+// over every tier (resolved_area in rust/devmap-query/src/manifest.rs), asked of
+// all the areas its files are in and not only of the ones it lists.
 func (m *Map) AreaForPath(p string) (string, bool) {
 	p = normalize(p)
 	if p == "" {
@@ -821,16 +814,6 @@ func (m *Map) AreaForPath(p string) (string, bool) {
 	}
 	if area, ok := m.areaOf[p]; ok {
 		return area, true
-	}
-	for _, sub := range m.declaredSubsystems {
-		if p == sub || strings.HasPrefix(p, sub+"/") {
-			return sub, true
-		}
-	}
-	for _, aux := range m.declaredAuxiliary {
-		if p == aux || strings.HasPrefix(p, aux+"/") {
-			return aux, true
-		}
 	}
 	for dir := path.Dir(p); dir != "." && dir != "/" && dir != ""; dir = path.Dir(dir) {
 		if _, known := m.adjacent[dir]; known {
@@ -1274,6 +1257,10 @@ func (m *Map) DisagreementsWith(indexGeneration, indexNodes int) []string {
 
 // ErrNotBuilt reports that no artifact exists yet.
 var ErrNotBuilt = errors.New("repomap: no code graph artifact")
+
+// ErrUnvouched reports a code graph that nothing shows to be the one this checkout's own
+// DevMap store wrote. See LoadForRootContext.
+var ErrUnvouched = errors.New("repomap: the code graph is not shown to be this checkout's own, so it is not used")
 
 // LoadIfPresent returns a map, or nil with no error when the artifact is
 // absent.
