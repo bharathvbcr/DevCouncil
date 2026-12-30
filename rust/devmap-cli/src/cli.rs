@@ -1589,12 +1589,37 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             cursor.parse().map(|_| ())
         }
         Commands::Affected(commands::affected::Args {
+            targets,
+            since,
+            until,
             budget,
             depth,
             min_confidence,
             cursor,
             ..
         }) => {
+            if until.is_some() && since.is_none() {
+                return Err("--until requires --since".to_string());
+            }
+            if !targets.is_empty() && since.is_some() {
+                return Err("pass either explicit targets or --since, not both".to_string());
+            }
+            if targets.is_empty() && since.is_none() {
+                return Err("affected requires either explicit targets or --since".to_string());
+            }
+            if let Some(since_rev) = since {
+                devmap_query::test_plan::validate_git_revision("since", since_rev)?;
+            }
+            if let Some(until_rev) = until {
+                devmap_query::test_plan::validate_git_revision("until", until_rev)?;
+            }
+            if targets.len() > devmap_query::MAX_AFFECTED_BATCH_TARGETS {
+                return Err(format!(
+                    "affected accepts at most {} targets, got {}",
+                    devmap_query::MAX_AFFECTED_BATCH_TARGETS,
+                    targets.len()
+                ));
+            }
             check_budget(*budget)?;
             check_depth(*depth)?;
             check_confidence(*min_confidence)?;

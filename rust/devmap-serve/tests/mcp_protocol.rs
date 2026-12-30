@@ -1653,3 +1653,153 @@ async fn unbuilt_store_ipc_and_mcp_emit_index_state_recovery_and_is_error() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn mcp_affected_tests_supports_unindexed_commit_range_plan_and_fail_closed_manifest() {
+    use std::process::Command;
+
+    let root =
+        std::env::temp_dir().join(format!("devmap-mcp-affected-plan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .expect("git must be available");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    git(&["init"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+
+    let write = |rel: &str, body: &str| {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(p, body).unwrap();
+    };
+
+    write("Cargo.toml", "[workspace]\nmembers = [\"crates/lib\"]\n");
+    write(
+        "crates/lib/Cargo.toml",
+        "[package]\nname = \"mcp-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write("crates/lib/src/lib.rs", "pub fn answer() -> i32 { 41 }\n");
+    write("go_mod/go.mod", "module example.com/mcpdemo\n\ngo 1.22\n");
+    write(
+        "go_mod/svc/svc.go",
+        "package svc\n\nfunc Ping() int { return 1 }\n",
+    );
+    write(
+        "go_mod/svc/svc_test.go",
+        "package svc\n\nimport \"testing\"\n\nfunc TestPing(t *testing.T) { _ = Ping() }\n",
+    );
+
+    git(&["add", "."]);
+    git(&["commit", "-m", "base"]);
+    let base_sha = git(&["rev-parse", "HEAD"]);
+
+    // Index only base_sha (store outside the git working tree so commit 2's
+    // `git add .` does not commit the sqlite database itself).
+    let db = root.with_extension("sqlite");
+    let _ = std::fs::remove_file(&db);
+    let extractions = vec![
+        devmap_extract::extract_file("crates/lib/src/lib.rs", "pub fn answer() -> i32 { 41 }\n"),
+        devmap_extract::extract_file(
+            "go_mod/svc/svc.go",
+            "package svc\n\nfunc Ping() int { return 1 }\n",
+        ),
+        devmap_extract::extract_file(
+            "go_mod/svc/svc_test.go",
+            "package svc\n\nimport \"testing\"\n\nfunc TestPing(t *testing.T) { _ = Ping() }\n",
+        ),
+    ];
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolved = resolver.resolve_all(&extractions).unwrap();
+    let analyzed = devmap_analyze::analyze(&extractions, &resolved);
+    let store = devmap_store::Store::open(&db).unwrap();
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolved,
+            &analyzed,
+            devmap_store::GenerationWriteOpts {
+                repo_root: Some(root.to_string_lossy().into_owned()),
+                ..devmap_store::GenerationWriteOpts::default()
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    // Unindexed commit editing both Rust and Go sources.
+    write("crates/lib/src/lib.rs", "pub fn answer() -> i32 { 42 }\n");
+    write(
+        "go_mod/svc/svc.go",
+        "package svc\n\nfunc Ping() int { return 2 }\n",
+    );
+    git(&["add", "."]);
+    git(&["commit", "-m", "unindexed merge"]);
+    let head_sha = git(&["rev-parse", "HEAD"]);
+
+    let slot = Arc::new(StoreSlot::new(&db).with_tool_set(ToolSet::All));
+    let reply = call(
+        &slot,
+        "devmap_affected_tests",
+        json!({
+            "since": base_sha,
+            "until": head_sha,
+            "plan": true,
+        }),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], json!(false), "reply: {reply}");
+    let sc = &reply["result"]["structuredContent"];
+    assert!(
+        devmap_serve::mcp::structured_content_violation("devmap_affected_tests", sc).is_none(),
+        "devmap_affected_tests output violated outputSchema: {sc}"
+    );
+    assert_eq!(sc["full_suite_required"], json!(false));
+    let cmds = sc["commands"].as_array().expect("commands array");
+    assert!(
+        cmds.iter()
+            .any(|c| c["argv"] == json!(["cargo", "test", "-p", "mcp-lib"])),
+        "expected cargo test -p mcp-lib in {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| c["argv"] == json!(["go", "test", "example.com/mcpdemo/svc"])),
+        "expected go test example.com/mcpdemo/svc in {cmds:?}"
+    );
+
+    // Mixed manifest + source must fail closed.
+    let mixed = call(
+        &slot,
+        "devmap_affected_tests",
+        json!({
+            "targets": ["Cargo.toml", "crates/lib/src/lib.rs"],
+            "plan": true,
+        }),
+    )
+    .await;
+    let msc = &mixed["result"]["structuredContent"];
+    assert_eq!(msc["full_suite_required"], json!(true));
+    assert!(msc["full_suite_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r.as_str().unwrap_or("").contains("Cargo.toml")));
+    assert_eq!(msc["commands"], json!([]));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

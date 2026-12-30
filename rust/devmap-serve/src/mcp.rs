@@ -2972,7 +2972,7 @@ or line range.",
             }),
         ),
         "affected" => (
-            "Test files reachable through the inbound blast radius of some symbols — which tests to run for a change. Ranked nearest-first, so a budget-trimmed list keeps the tests closest to the change. Targets that match nothing are named in the response rather than dropped, because a target that resolved to nothing and a target with no tests are different facts.",
+            "Test files reachable through the inbound blast radius of some symbols or a git commit range (`since`..`until`) — which tests to run for a change. Ranked nearest-first, so a budget-trimmed list keeps the tests closest to the change. Pass either `targets` or `since` (with optional `until`, defaulting to `HEAD` without requiring it to be indexed). Set `plan: true` to return deterministic runnable `cargo test -p`, `go test`, and JS/TS test commands plus fail-closed `full_suite_required` detection.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2982,9 +2982,23 @@ or line range.",
                         "minItems": 1,
                         // Declared because it is enforced: `validate_request`
                         // refuses a longer list rather than trimming it.
-                        "maxItems": devmap_query::MAX_NEIGHBOR_TARGETS,
-                        "description": "Symbols, file paths, or `file::symbol` IDs the change touches. More than the \
-            maximum is refused, never silently trimmed."
+                        "maxItems": devmap_query::MAX_AFFECTED_BATCH_TARGETS,
+                        "description": "Symbols, file paths, or `file::symbol` IDs the change touches (mutually exclusive with `since`). More than the maximum is refused, never silently trimmed."
+                    },
+                    "since": {
+                        "type": "string",
+                        "maxLength": 4096,
+                        "description": "Base git revision to diff from (mutually exclusive with `targets`)."
+                    },
+                    "until": {
+                        "type": "string",
+                        "maxLength": 4096,
+                        "description": "Post-image git revision for `since` (defaults to `HEAD`, without requiring it to be indexed)."
+                    },
+                    "plan": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, map affected files and changed packages to runnable `cargo test -p`, `go test`, and JS/TS commands and signal fail-closed full-suite fallbacks."
                     },
                     "budget": budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
                     "depth": depth_prop(devmap_query::params::DEFAULT_WALK_DEPTH as u32),
@@ -2994,7 +3008,6 @@ or line range.",
                         "Optional pagination cursor returned in `blast_radius.next_cursor` to fetch the next page of depth-band symbols."
                     )
                 },
-                "required": ["targets"],
                 "additionalProperties": false
             }),
         ),
@@ -3995,7 +4008,15 @@ Candidate list to verify, not a delete list.",
         `resolution`, `walk_incomplete`, and `truncated` before treating the list as the complete \
         set to run."},
                 "blast_radius": {"type": "object",
-                    "description": "The inbound walk the test list was derived from."}
+                    "description": "The inbound walk the test list was derived from."},
+                "full_suite_required": {"type": "boolean",
+                    "description": "Present when fail-closed trigger detection or command planning ran: true when the full test suite must run instead of a selective subset."},
+                "full_suite_reasons": {"type": "array", "items": {"type": "string"},
+                    "description": "Specific build manifest, workflow, fixture, or unmapped-file reasons that triggered `full_suite_required: true`."},
+                "commands": {"type": "array",
+                    "description": "Deterministic runnable test commands (`cargo test -p`, `go test`, JS/TS) planned when `plan: true`."},
+                "unindexed_targets": {"type": "array", "items": {"type": "string"},
+                    "description": "Post-image changed files absent from the indexed generation when evaluating a commit range."}
             },
             "required": ["index_state", "targets", "tests", "blast_radius"],
             "additionalProperties": true

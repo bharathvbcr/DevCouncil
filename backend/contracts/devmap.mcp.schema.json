@@ -1804,6 +1804,11 @@
             ],
             "type": "string"
           },
+          "plan": {
+            "default": false,
+            "description": "When true, map affected files and changed packages to runnable `cargo test -p`, `go test`, and JS/TS commands and signal fail-closed full-suite fallbacks.",
+            "type": "boolean"
+          },
           "repo_path": {
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
@@ -1813,20 +1818,27 @@
               "null"
             ]
           },
+          "since": {
+            "description": "Base git revision to diff from (mutually exclusive with `targets`).",
+            "maxLength": 4096,
+            "type": "string"
+          },
           "targets": {
-            "description": "Symbols, file paths, or `file::symbol` IDs the change touches. More than the maximum is refused, never silently trimmed.",
+            "description": "Symbols, file paths, or `file::symbol` IDs the change touches (mutually exclusive with `since`). More than the maximum is refused, never silently trimmed.",
             "items": {
               "maxLength": 4096,
               "type": "string"
             },
-            "maxItems": 16,
+            "maxItems": 512,
             "minItems": 1,
             "type": "array"
+          },
+          "until": {
+            "description": "Post-image git revision for `since` (defaults to `HEAD`, without requiring it to be indexed).",
+            "maxLength": 4096,
+            "type": "string"
           }
         },
-        "required": [
-          "targets"
-        ],
         "type": "object"
       },
       "name": "devmap_affected_tests"

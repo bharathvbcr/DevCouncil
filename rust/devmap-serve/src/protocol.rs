@@ -884,9 +884,18 @@ pub enum IpcCommand {
         #[serde(default)]
         budget: Option<u32>,
     },
-    /// Test files reachable through the inbound blast radius of some targets.
+    /// Test files reachable through the inbound blast radius of some targets
+    /// or a git commit range (`since`..`until`), with optional native
+    /// test-command planning (`plan`).
     Affected {
+        #[serde(default)]
         targets: Vec<String>,
+        #[serde(default)]
+        since: Option<String>,
+        #[serde(default)]
+        until: Option<String>,
+        #[serde(default)]
+        plan: bool,
         #[serde(default = "default_budget")]
         budget: u32,
         #[serde(default = "default_depth")]
@@ -2141,15 +2150,44 @@ trace or pass a symbol name, file path, or `file::symbol`"
         }
         IpcCommand::Affected {
             targets,
+            since,
+            until,
             budget,
             depth,
             min_confidence,
             ..
         } => {
-            if targets.len() > devmap_query::MAX_NEIGHBOR_TARGETS {
+            if until.is_some() && since.is_none() {
+                return Err("`until` requires `since`".to_string());
+            }
+            if !targets.is_empty() && since.is_some() {
+                return Err("pass either explicit `targets` or `since`, not both".to_string());
+            }
+            if targets.is_empty() && since.is_none() {
+                return Err("affected requires either `targets` or `since`".to_string());
+            }
+            if let Some(since_rev) = since {
+                check_since(since_rev)?;
+                if since_rev.len() > MAX_QUERY_BYTES {
+                    return Err(format!(
+                        "affected `since` exceeds {MAX_QUERY_BYTES} bytes: {} bytes",
+                        since_rev.len()
+                    ));
+                }
+            }
+            if let Some(until_rev) = until {
+                devmap_query::test_plan::validate_git_revision("until", until_rev)?;
+                if until_rev.len() > MAX_QUERY_BYTES {
+                    return Err(format!(
+                        "affected `until` exceeds {MAX_QUERY_BYTES} bytes: {} bytes",
+                        until_rev.len()
+                    ));
+                }
+            }
+            if targets.len() > devmap_query::MAX_AFFECTED_BATCH_TARGETS {
                 return Err(format!(
                     "affected accepts at most {} targets, got {}",
-                    devmap_query::MAX_NEIGHBOR_TARGETS,
+                    devmap_query::MAX_AFFECTED_BATCH_TARGETS,
                     targets.len()
                 ));
             }
@@ -3918,17 +3956,26 @@ pub(crate) fn dispatch_with_stacked(
         }
         IpcCommand::Affected {
             targets,
+            since,
+            until,
+            plan,
             budget,
             depth,
             min_confidence,
             min_rung,
             cursor,
-        } => Ok(serde_json::to_value(engine.affected_tests_with_cursor(
-            &targets,
-            budget,
-            min_confidence.max(rung_floor(&min_rung)),
-            depth,
-            cursor.as_ref(),
+        } => Ok(serde_json::to_value(engine.affected_tests_with_options(
+            &devmap_query::AffectedQueryOptions {
+                targets,
+                since,
+                until,
+                plan,
+                token_budget: budget,
+                min_confidence: min_confidence.max(rung_floor(&min_rung)),
+                max_depth: depth,
+                cursor,
+                repo_root: stacked.map(|s| s.worktree_root().to_path_buf()),
+            },
         )?)?),
         IpcCommand::Suspects {
             symptom,
@@ -6457,6 +6504,9 @@ mod tests {
             version: 1,
             command: IpcCommand::Affected {
                 targets: vec!["things.py::widget_00001".to_string()],
+                since: None,
+                until: None,
+                plan: false,
                 budget: 2_000,
                 depth: 2,
                 min_confidence: 0.0,
@@ -6516,6 +6566,9 @@ mod tests {
             version: 1,
             command: IpcCommand::Affected {
                 targets: (0..count).map(|index| format!("t{index}")).collect(),
+                since: None,
+                until: None,
+                plan: false,
                 budget: 2_000,
                 depth: 1,
                 min_confidence: 0.0,
@@ -6523,8 +6576,8 @@ mod tests {
                 cursor: None,
             },
         };
-        assert!(validate_request(&affected(devmap_query::MAX_NEIGHBOR_TARGETS)).is_ok());
-        assert!(validate_request(&affected(devmap_query::MAX_NEIGHBOR_TARGETS + 1)).is_err());
+        assert!(validate_request(&affected(devmap_query::MAX_AFFECTED_BATCH_TARGETS)).is_ok());
+        assert!(validate_request(&affected(devmap_query::MAX_AFFECTED_BATCH_TARGETS + 1)).is_err());
 
         // An over-long entry buried in the list must not ride in because the
         // first entry was short.
@@ -6532,6 +6585,9 @@ mod tests {
             version: 1,
             command: IpcCommand::Affected {
                 targets: vec!["ok".to_string(), "t".repeat(MAX_QUERY_BYTES + 1)],
+                since: None,
+                until: None,
+                plan: false,
                 budget: 2_000,
                 depth: 1,
                 min_confidence: 0.0,

@@ -412,3 +412,90 @@ fn generation_build_does_not_write_a_disposable_copy_of_every_extraction() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn cli_affected_since_until_plan_evaluates_unindexed_merge_and_preserves_legacy_schema() {
+    let root = temp_root();
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .expect("git must be available");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    git(&["init"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/app\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("crates/app/src")).unwrap();
+    fs::write(
+        root.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"cli-demo-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/app/src/lib.rs"),
+        "pub fn greet() -> &'static str { \"hi\" }\n",
+    )
+    .unwrap();
+
+    git(&["add", "."]);
+    git(&["commit", "-m", "base"]);
+    let base_sha = git(&["rev-parse", "HEAD"]);
+
+    // Build index ONLY at base_sha.
+    staleness_query(&root, &["build", "."]);
+
+    // Legacy caller without --plan or --since keeps exact existing schema.
+    let legacy = staleness_query(&root, &["affected", "crates/app/src/lib.rs"]);
+    assert!(legacy.get("tests").is_some());
+    assert!(legacy.get("blast_radius").is_some());
+    assert!(
+        legacy.get("full_suite_required").is_none(),
+        "legacy affected must omit full_suite_required: {legacy}"
+    );
+    assert!(
+        legacy.get("commands").is_none(),
+        "legacy affected must omit commands: {legacy}"
+    );
+
+    // Create an unindexed speculative commit (do NOT run `devmap build` again).
+    fs::write(
+        root.join("crates/app/src/lib.rs"),
+        "pub fn greet() -> &'static str { \"hello\" }\n",
+    )
+    .unwrap();
+    git(&["add", "crates/app/src/lib.rs"]);
+    git(&["commit", "-m", "unindexed speculative merge"]);
+    let merge_sha = git(&["rev-parse", "HEAD"]);
+
+    let planned = staleness_query(
+        &root,
+        &[
+            "affected", "--since", &base_sha, "--until", &merge_sha, "--plan",
+        ],
+    );
+    assert_eq!(planned["full_suite_required"], serde_json::json!(false));
+    let cmds = planned["commands"]
+        .as_array()
+        .expect("commands must be an array");
+    assert!(
+        cmds.iter()
+            .any(|c| c["argv"] == serde_json::json!(["cargo", "test", "-p", "cli-demo-app"])),
+        "expected cargo test -p cli-demo-app in {cmds:?}"
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}

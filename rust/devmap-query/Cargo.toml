@@ -72,6 +72,9 @@ libc.workspace = true
 # Already a workspace dependency built for devmap-store, so no new crate enters
 # the tree.
 rusqlite.workspace = true
+# Workspace Cargo.toml manifest discovery for native test-command planning.
+# Already a workspace dependency in `rust/Cargo.toml`, so no new crate enters the tree.
+toml.workspace = true
 
 [dev-dependencies]
 # The pause seam (`set_generation_read_pause`) the pruned-generation tests race.

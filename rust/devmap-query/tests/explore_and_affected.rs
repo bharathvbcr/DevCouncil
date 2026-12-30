@@ -502,7 +502,7 @@ fn too_many_affected_targets_are_refused() {
     let store = fixture(&root);
     let engine = StoreQueryEngine::new(&store);
 
-    let targets: Vec<String> = (0..devmap_query::MAX_NEIGHBOR_TARGETS + 1)
+    let targets: Vec<String> = (0..devmap_query::MAX_AFFECTED_BATCH_TARGETS + 1)
         .map(|index| format!("target_{index}"))
         .collect();
     let error = engine
@@ -1184,4 +1184,351 @@ fn affected_tests_with_symbols_matches_affected_tests() {
         hoisted.blast_radius.total_impacted,
         direct.blast_radius.total_impacted
     );
+}
+
+/// A batch query with 25 changed files (> MAX_NEIGHBOR_TARGETS = 16) succeeds
+/// in one call and returns the exact deduplicated union of `AffectedTest`
+/// entries sorted by shortest depth and path.
+#[test]
+fn batch_affected_query_with_25_targets_chunks_and_merges_by_shortest_depth() {
+    let root = scratch("affected-batch-25");
+    let mut files: Vec<(String, String)> = Vec::new();
+    for i in 0..25 {
+        files.push((
+            format!("src/mod_{i:02}.py"),
+            format!("def fn_{i:02}():\n    return {i}\n"),
+        ));
+    }
+    // Bridge module so test_shared reaches mod_00 at depth 2 and mod_20 at depth 1.
+    files.push((
+        "src/bridge.py".to_string(),
+        "from src.mod_00 import fn_00\n\ndef wrap_00():\n    return fn_00()\n".to_string(),
+    ));
+    files.push((
+        "tests/test_shared.py".to_string(),
+        "from src.bridge import wrap_00\nfrom src.mod_20 import fn_20\n\ndef test_shared():\n    assert wrap_00() + fn_20() >= 0\n".to_string(),
+    ));
+    files.push((
+        "tests/test_tail.py".to_string(),
+        "from src.mod_24 import fn_24\n\ndef test_tail():\n    assert fn_24() == 24\n".to_string(),
+    ));
+
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let store = build_parity_store(&root, &refs);
+    let engine = StoreQueryEngine::new(&store);
+
+    let targets: Vec<String> = (0..25).map(|i| format!("src/mod_{i:02}.py")).collect();
+    let report = engine
+        .affected_tests(&targets, 60_000, 0.0, 4)
+        .expect("25-target batch query must succeed via internal chunking");
+
+    assert!(matches!(
+        report.tests.resolution,
+        devmap_query::ResolutionAvailability::Available
+    ));
+    // Backwards-compatible: optional planning fields stay omitted when not requested.
+    let val = serde_json::to_value(&report).unwrap();
+    assert!(val.get("full_suite_required").is_none());
+    assert!(val.get("full_suite_reasons").is_none());
+    assert!(val.get("commands").is_none());
+
+    let got: Vec<(&str, usize)> = report
+        .tests
+        .items
+        .iter()
+        .map(|t| (t.path.as_str(), t.depth))
+        .collect();
+    // Both tests are at shortest depth 1 (test_shared reached mod_00 at depth 2
+    // in chunk 0 and mod_20 at depth 1 in chunk 1 -> merged to shortest depth 1),
+    // sorted alphabetically by path.
+    assert_eq!(
+        got,
+        vec![("tests/test_shared.py", 1), ("tests/test_tail.py", 1)]
+    );
+}
+
+/// Editing a build manifest or workflow alongside a matched source file must
+/// fail closed with `full_suite_required: true` and list the triggering path
+/// instead of returning partial `Available` coverage.
+#[test]
+fn mixed_manifest_and_source_batch_fails_closed() {
+    let root = scratch("affected-mixed-manifest");
+    let store = build_parity_store(
+        &root,
+        &[
+            ("src/lib.rs", "pub fn compute() -> i32 { 42 }\n"),
+            (
+                "tests/lib_test.rs",
+                "use crate::compute;\n#[test]\nfn t() { assert_eq!(compute(), 42); }\n",
+            ),
+        ],
+    );
+    let engine = StoreQueryEngine::new(&store);
+
+    for trigger in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "go.mod",
+        ".github/workflows/ci.yml",
+    ] {
+        let report = engine
+            .affected_tests(
+                &[trigger.to_string(), "src/lib.rs".to_string()],
+                10_000,
+                0.0,
+                3,
+            )
+            .expect("mixed batch must return a structured fail-closed report");
+
+        assert_eq!(
+            report.full_suite_required,
+            Some(true),
+            "{trigger} + src/lib.rs must require full suite"
+        );
+        let reasons = report
+            .full_suite_reasons
+            .as_ref()
+            .expect("full_suite_reasons must be populated");
+        assert!(
+            reasons.iter().any(|r| r.contains(trigger)),
+            "reasons {reasons:?} must name triggering path {trigger}"
+        );
+        assert!(
+            matches!(
+                report.tests.resolution,
+                devmap_query::ResolutionAvailability::Unavailable { .. }
+            ),
+            "mixed manifest + source must not return Available coverage for {trigger}"
+        );
+    }
+}
+
+/// Evaluates an unindexed speculative merge commit via `since` + `until` +
+/// `plan: true` without running `devmap build` on `until`:
+/// - Rust lib change plans `cargo test -p <lib> -p <dependent_bin>`
+/// - Go pkg change plans `go test <pkg> <importer>`
+/// - JS/TS change plans package-level test command
+/// - Newly added `.rs` file absent from the indexed generation is reported in
+///   `unindexed_targets` and still mapped to its owning crate + dependents
+/// - Newly added unmapped file triggers `full_suite_required: true`.
+#[test]
+fn unindexed_commit_range_with_plan_maps_rust_go_js_and_new_files() {
+    use std::process::Command;
+
+    let root = scratch("affected-unindexed-plan");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .expect("git must be available");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    git(&["init"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+
+    let write = |rel: &str, body: &str| {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(p, body).unwrap();
+    };
+
+    // Rust workspace with a library crate and a binary crate depending on it.
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/core\", \"crates/cli\"]\n",
+    );
+    write(
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write("crates/core/src/lib.rs", "pub fn val() -> i32 { 1 }\n");
+    write(
+        "crates/cli/Cargo.toml",
+        "[package]\nname = \"demo-cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+    );
+    write(
+        "crates/cli/src/main.rs",
+        "fn main() { println!(\"{}\", demo_core::val()); }\n",
+    );
+    write(
+        "crates/cli/tests/e2e.rs",
+        "#[test]\nfn runs() { assert_eq!(demo_core::val(), 1); }\n",
+    );
+
+    // Go module with a core package and an importing app package with tests.
+    write("go_mod/go.mod", "module example.com/demo\n\ngo 1.22\n");
+    write(
+        "go_mod/core/core.go",
+        "package core\n\nfunc Value() int { return 1 }\n",
+    );
+    write(
+        "go_mod/app/app_test.go",
+        "package app\n\nimport (\n\t\"testing\"\n\t\"example.com/demo/core\"\n)\n\nfunc TestValue(t *testing.T) { _ = core.Value() }\n",
+    );
+
+    // JS/TS package with package.json.
+    write(
+        "web/package.json",
+        "{\"name\":\"demo-web\",\"scripts\":{\"test\":\"vitest run\"}}\n",
+    );
+    write("web/src/util.ts", "export const x = 1;\n");
+
+    git(&["add", "."]);
+    git(&["commit", "-m", "base"]);
+    let base_sha = git(&["rev-parse", "HEAD"]);
+
+    // Index ONLY the base commit!
+    let indexed_files = [
+        ("crates/core/src/lib.rs", "pub fn val() -> i32 { 1 }\n"),
+        (
+            "crates/cli/src/main.rs",
+            "fn main() { println!(\"{}\", demo_core::val()); }\n",
+        ),
+        (
+            "crates/cli/tests/e2e.rs",
+            "#[test]\nfn runs() { assert_eq!(demo_core::val(), 1); }\n",
+        ),
+        (
+            "go_mod/core/core.go",
+            "package core\n\nfunc Value() int { return 1 }\n",
+        ),
+        (
+            "go_mod/app/app_test.go",
+            "package app\n\nimport (\n\t\"testing\"\n\t\"example.com/demo/core\"\n)\n\nfunc TestValue(t *testing.T) { _ = core.Value() }\n",
+        ),
+        ("web/src/util.ts", "export const x = 1;\n"),
+    ];
+    let extractions: Vec<_> = indexed_files
+        .iter()
+        .map(|(p, b)| extract_file(p, b))
+        .collect();
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolved = resolver.resolve_all(&extractions).unwrap();
+    let analyzed = devmap_analyze::analyze(&extractions, &resolved);
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolved,
+            &analyzed,
+            GenerationWriteOpts {
+                repo_root: Some(root.to_string_lossy().into_owned()),
+                ..GenerationWriteOpts::default()
+            },
+        )
+        .unwrap();
+
+    // Commit 2 (UNINDEXED): edits Rust core, Go core, TS util, AND adds a brand
+    // new Rust file `crates/core/src/extra.rs` absent from the index.
+    write("crates/core/src/lib.rs", "pub fn val() -> i32 { 2 }\n");
+    write("crates/core/src/extra.rs", "pub fn extra() -> i32 { 3 }\n");
+    write(
+        "go_mod/core/core.go",
+        "package core\n\nfunc Value() int { return 2 }\n",
+    );
+    write("web/src/util.ts", "export const x = 2;\n");
+    git(&["add", "."]);
+    git(&["commit", "-m", "speculative merge commit"]);
+    let merge_sha = git(&["rev-parse", "HEAD"]);
+
+    // Commit 3 (UNINDEXED): adds an unmapped file outside any package.
+    write("scripts/deploy.sh", "#!/bin/sh\necho hi\n");
+    git(&["add", "."]);
+    git(&["commit", "-m", "unmapped script"]);
+    let unmapped_sha = git(&["rev-parse", "HEAD"]);
+
+    // Move HEAD back to base_sha so merge_sha is NOT even checked out!
+    git(&["checkout", &base_sha]);
+
+    let engine = StoreQueryEngine::new(&store);
+    let report = engine
+        .affected_tests_with_options(&devmap_query::AffectedQueryOptions {
+            targets: Vec::new(),
+            since: Some(base_sha.clone()),
+            until: Some(merge_sha.clone()),
+            plan: true,
+            token_budget: 20_000,
+            min_confidence: 0.0,
+            max_depth: 3,
+            cursor: None,
+            repo_root: Some(root.clone()),
+        })
+        .expect("unindexed commit-range plan must succeed");
+
+    assert_eq!(report.full_suite_required, Some(false));
+    let unindexed = report
+        .unindexed_targets
+        .as_ref()
+        .expect("new file in unindexed commit must be reported in unindexed_targets");
+    assert!(
+        unindexed.iter().any(|p| p == "crates/core/src/extra.rs"),
+        "expected crates/core/src/extra.rs in unindexed_targets, got {unindexed:?}"
+    );
+
+    let commands = report
+        .commands
+        .as_ref()
+        .expect("commands must be populated");
+    let rust_cmd = commands
+        .iter()
+        .find(|c| c.kind == "rust")
+        .expect("rust command must be planned");
+    assert_eq!(rust_cmd.work_dir, ".");
+    assert_eq!(
+        rust_cmd.argv,
+        vec!["cargo", "test", "-p", "demo-cli", "-p", "demo-core"]
+    );
+
+    let go_cmd = commands
+        .iter()
+        .find(|c| c.kind == "go")
+        .expect("go command must be planned");
+    assert_eq!(go_cmd.work_dir, "go_mod");
+    assert_eq!(go_cmd.argv, vec!["go", "test", "example.com/demo/app"]);
+
+    let ts_cmd = commands
+        .iter()
+        .find(|c| c.kind == "typescript")
+        .expect("typescript command must be planned");
+    assert_eq!(ts_cmd.work_dir, "web");
+    assert_eq!(ts_cmd.argv, vec!["npm", "test"]);
+
+    // Commit 3 with unmapped file must fail closed to full_suite_required: true.
+    let fallback = engine
+        .affected_tests_with_options(&devmap_query::AffectedQueryOptions {
+            targets: Vec::new(),
+            since: Some(merge_sha),
+            until: Some(unmapped_sha),
+            plan: true,
+            token_budget: 20_000,
+            min_confidence: 0.0,
+            max_depth: 3,
+            cursor: None,
+            repo_root: Some(root.clone()),
+        })
+        .expect("unmapped commit must return fail-closed report");
+    assert_eq!(fallback.full_suite_required, Some(true));
+    assert!(fallback
+        .full_suite_reasons
+        .as_ref()
+        .unwrap()
+        .iter()
+        .any(|r| r.contains("scripts/deploy.sh")));
+    assert_eq!(fallback.commands, Some(Vec::new()));
 }

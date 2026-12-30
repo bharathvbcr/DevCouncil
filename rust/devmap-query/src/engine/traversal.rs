@@ -958,6 +958,123 @@ pub(super) struct BlastWalk {
 /// resolved to an indexed traversal start.
 pub(super) const NO_TARGET_MATCHED_REASON: &str = "no target matched an indexed traversal start";
 
+/// Merge multiple chunked [`BlastWalk`]s into a single walk, deduplicating
+/// seeds and bands by shortest distance from any seed.
+pub(super) fn merge_blast_walks(walks: Vec<BlastWalk>, depth_cap: usize) -> BlastWalk {
+    let mut seed_set: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut unmatched_seen: BTreeSet<String> = BTreeSet::new();
+    let mut unmatched: Vec<String> = Vec::new();
+    let mut stop = TraversalStop::default();
+    let mut coverage_gap: Option<String> = None;
+    let mut attribution_gap: Option<String> = None;
+    let mut call_blind_caveat: Option<crate::honesty::HonestyCaveat> = None;
+    let mut call_blind_refusal: Option<String> = None;
+    let every_start_is_blind = !walks.is_empty() && walks.iter().all(|w| w.every_start_is_blind);
+
+    // symbol -> (shortest_depth, file, confidence)
+    let mut best_band_node: BTreeMap<String, (usize, String, Option<f32>)> = BTreeMap::new();
+
+    for walk in walks {
+        seed_set.extend(walk.seeds);
+        for item in walk.unmatched {
+            if unmatched_seen.insert(item.clone()) {
+                unmatched.push(item);
+            }
+        }
+        stop.starts_dropped = stop.starts_dropped.saturating_add(walk.stop.starts_dropped);
+        stop.depth_capped |= walk.stop.depth_capped;
+        stop.node_capped |= walk.stop.node_capped;
+        stop.edges_unrecorded = stop
+            .edges_unrecorded
+            .saturating_add(walk.stop.edges_unrecorded);
+        if coverage_gap.is_none() {
+            coverage_gap = walk.coverage_gap;
+        }
+        if attribution_gap.is_none() {
+            attribution_gap = walk.attribution_gap;
+        }
+        if call_blind_caveat.is_none() {
+            call_blind_caveat = walk.call_blind_caveat;
+        }
+        if call_blind_refusal.is_none() {
+            call_blind_refusal = walk.call_blind_refusal;
+        }
+        for band in walk.bands {
+            for (symbol, file) in band.members {
+                let conf = band.node_confidences.get(&symbol).copied();
+                best_band_node
+                    .entry(symbol)
+                    .and_modify(|(cur_depth, cur_file, cur_conf)| {
+                        if band.depth < *cur_depth {
+                            *cur_depth = band.depth;
+                            *cur_file = file.clone();
+                            *cur_conf = conf;
+                        } else if band.depth == *cur_depth {
+                            if let Some(c) = conf {
+                                *cur_conf = Some(cur_conf.map_or(c, |prev| prev.min(c)));
+                            }
+                        }
+                    })
+                    .or_insert((band.depth, file, conf));
+            }
+        }
+    }
+
+    let extra_starts_dropped = seed_set.len().saturating_sub(TRAVERSAL_MAX_NODES);
+    stop.starts_dropped = stop.starts_dropped.saturating_add(extra_starts_dropped);
+    let seeds: Vec<(String, String)> = seed_set.into_iter().take(TRAVERSAL_MAX_NODES).collect();
+    let seed_symbols: BTreeSet<&str> = seeds.iter().map(|(s, _)| s.as_str()).collect();
+
+    let mut by_depth: BTreeMap<usize, BlastBand> = BTreeMap::new();
+    for (symbol, (depth, file, conf)) in best_band_node {
+        if seed_symbols.contains(symbol.as_str()) {
+            continue;
+        }
+        let band = by_depth.entry(depth).or_insert_with(|| BlastBand {
+            depth,
+            members: BTreeSet::new(),
+            node_confidences: BTreeMap::new(),
+            lowest_confidence: None,
+            node_count: 0,
+        });
+        band.members.insert((symbol.clone(), file));
+        if let Some(c) = conf {
+            band.node_confidences.insert(symbol, c);
+            band.lowest_confidence = Some(band.lowest_confidence.map_or(c, |prev| prev.min(c)));
+        }
+    }
+
+    let mut total_impacted: u32 = 0;
+    let bands: Vec<BlastBand> = by_depth
+        .into_values()
+        .map(|mut band| {
+            band.node_count = u32::try_from(band.members.len()).unwrap_or(u32::MAX);
+            total_impacted = total_impacted.saturating_add(band.node_count);
+            band
+        })
+        .collect();
+
+    let unresolved_seeds = seeds.is_empty();
+    if !unresolved_seeds || !every_start_is_blind {
+        call_blind_refusal = None;
+    }
+
+    BlastWalk {
+        seeds,
+        unmatched,
+        bands,
+        total_impacted,
+        stop,
+        depth_cap,
+        unresolved_seeds,
+        coverage_gap,
+        attribution_gap,
+        call_blind_caveat,
+        call_blind_refusal,
+        every_start_is_blind,
+    }
+}
+
 impl BlastWalk {
     /// Typed honesty caveats for this walk, distinguishing depth-only stops,
     /// walk caps, corpus/unmatched coverage gaps, and radius attribution gaps.

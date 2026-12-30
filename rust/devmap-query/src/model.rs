@@ -1486,6 +1486,25 @@ pub struct AffectedTest {
     pub reached_symbols: u32,
 }
 
+/// A runnable test command planned from affected test files and changed packages.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlannedTestCommand {
+    /// Ecosystem kind (`"rust"`, `"go"`, `"typescript"`, or `"javascript"`).
+    pub kind: String,
+    /// Runner executable name (e.g. `"cargo"`, `"go"`, `"vitest"`, `"jest"`, `"node"`, `"npm"`).
+    pub runner: String,
+    /// Repository-relative working directory (`"."` for repository root).
+    pub work_dir: String,
+    /// Command argv with bare executable name in `argv[0]`.
+    pub argv: Vec<String>,
+    /// Logical test targets (Rust crate names, Go package import paths, or JS/TS package names).
+    pub targets: Vec<String>,
+    /// Repository-relative files that contributed to selecting this command.
+    pub files: Vec<String>,
+    /// Short explanation of why this command was selected.
+    pub reason: String,
+}
+
 /// Test files reachable through the inbound blast radius of some targets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AffectedTestsReport {
@@ -1499,6 +1518,22 @@ pub struct AffectedTestsReport {
     /// Ranked nearest-first, then by path, before truncation.
     pub tests: Response<AffectedTest>,
     pub blast_radius: BlastRadius,
+    /// Set when fail-closed trigger detection or command planning determined
+    /// whether the full test suite must run instead of a selective subset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_suite_required: Option<bool>,
+    /// Specific build manifest, workflow, fixture, or unmapped-file reasons
+    /// that triggered `full_suite_required: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_suite_reasons: Option<Vec<String>>,
+    /// Deterministic runnable test commands (`cargo test -p`, `go test`, JS/TS)
+    /// planned when `--plan` is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commands: Option<Vec<PlannedTestCommand>>,
+    /// Post-image changed files absent from the indexed generation (e.g., new
+    /// files in an unindexed speculative merge commit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unindexed_targets: Option<Vec<String>>,
 }
 
 impl CompletenessReport for AffectedTestsReport {

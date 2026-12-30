@@ -59,7 +59,7 @@ pub(crate) use self::trace::PathSearch;
 use self::traversal::{
     bare_callee_name, blast_radius_from_edges, blast_radius_from_edges_paginated, component_note,
     compute_node_depths, family_of_path, indexed_traversal_starts, indexed_traversal_starts_batch,
-    indexed_traversed_edges, node_id_of, reached_by, refuse_ambiguous_endpoint,
+    indexed_traversed_edges, merge_blast_walks, node_id_of, reached_by, refuse_ambiguous_endpoint,
     sort_traversed_edges_by_hop_depth, stratify_edges_by_depth, symbol_not_indexed_reason,
     BlastBand, BlastWalk, NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS,
     EXPLORE_DEFINITION_OVERHEAD_TOKENS, MAX_NEAR_MATCH_CANDIDATES, TRAVERSAL_MAX_NODES,
@@ -150,6 +150,15 @@ pub(crate) use self::hits::{SOURCE_SPAN_BYTES, SOURCE_SPAN_READS};
 /// as separate calls. It adds no reach the client did not have — it makes that
 /// reach cost one round trip instead of thirty-two.
 pub const MAX_NEIGHBOR_TARGETS: usize = 16;
+
+/// Most targets one batched `affected` query may evaluate.
+///
+/// Single low-level `neighbors` calls keep [`MAX_NEIGHBOR_TARGETS`] (16) so
+/// interactive daemon requests remain tightly bounded. Multi-PR merge batches
+/// routinely modify more than 16 files, so `affected` chunks internally at
+/// [`MAX_NEIGHBOR_TARGETS`] with cancellation checks between chunks up to this
+/// cap.
+pub const MAX_AFFECTED_BATCH_TARGETS: usize = 512;
 
 /// Largest token budget any request may ask for.
 ///
@@ -3952,7 +3961,230 @@ path, or `file::symbol` for both `from` and `to`"
             )
         })
     }
+}
 
+/// Options for [`StoreQueryEngine::affected_tests_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct AffectedQueryOptions {
+    /// Explicit symbols, file paths, or `file::symbol` IDs (mutually exclusive
+    /// with `since`).
+    pub targets: Vec<String>,
+    /// Base git revision to diff from (mutually exclusive with non-empty
+    /// `targets`).
+    pub since: Option<String>,
+    /// Post-image git revision for `since` (defaults to `"HEAD"`, without
+    /// requiring it to be indexed).
+    pub until: Option<String>,
+    /// When true, run the native test-command planner to produce deterministic
+    /// runnable `cargo test -p`, `go test`, and JS/TS commands plus fail-closed
+    /// full-suite fallback detection.
+    pub plan: bool,
+    pub token_budget: u32,
+    pub min_confidence: f32,
+    pub max_depth: usize,
+    pub cursor: Option<BlastBandCursor>,
+    /// Optional repository root override (defaults to `latest_repo_root()`).
+    pub repo_root: Option<std::path::PathBuf>,
+}
+
+impl<'a> StoreQueryEngine<'a> {
+    /// [`Self::affected_tests`] with commit-range diffing (`since`/`until`),
+    /// internal chunking past [`MAX_NEIGHBOR_TARGETS`], fail-closed manifest
+    /// detection, and optional native test-command planning (`plan`).
+    pub fn affected_tests_with_options(
+        &self,
+        opts: &AffectedQueryOptions,
+    ) -> anyhow::Result<AffectedTestsReport> {
+        self.exit(|| self.affected_tests_options_inner(opts))
+    }
+
+    fn affected_tests_options_inner(
+        &self,
+        opts: &AffectedQueryOptions,
+    ) -> anyhow::Result<AffectedTestsReport> {
+        if opts.until.is_some() && opts.since.is_none() {
+            anyhow::bail!("`until` requires `since`");
+        }
+        if !opts.targets.is_empty() && opts.since.is_some() {
+            anyhow::bail!("pass either explicit `targets` or `since`, not both");
+        }
+
+        let resolved_repo_root = match &opts.repo_root {
+            Some(root) => Some(root.clone()),
+            None => self.latest_repo_root()?.map(std::path::PathBuf::from),
+        };
+
+        let (effective_targets, diff_git_ref): (Vec<String>, Option<String>) = if let Some(since) =
+            opts.since.as_deref()
+        {
+            let until = opts.until.as_deref().unwrap_or("HEAD");
+            crate::test_plan::validate_git_revision("since", since).map_err(anyhow::Error::msg)?;
+            crate::test_plan::validate_git_revision("until", until).map_err(anyhow::Error::msg)?;
+            let repo_root = resolved_repo_root.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot diff `{since}..{until}`: store has no recorded repository root"
+                )
+            })?;
+            let changed = crate::test_plan::git_diff_names(repo_root, since, until)?;
+            (changed, Some(until.to_string()))
+        } else {
+            (opts.targets.clone(), None)
+        };
+
+        // Empty diff between `since` and `until`: no files changed, so no tests
+        // are required.
+        if opts.since.is_some() && effective_targets.is_empty() {
+            let tests: Response<AffectedTest> = budget_take(Vec::new(), 0, affected_test_tokens);
+            let layers: Response<BlastLayer> = budget_take(Vec::new(), 0, |_| 1);
+            let blast_radius = BlastRadius {
+                seeds: Vec::new(),
+                unmatched_targets: Vec::new(),
+                layers,
+                seeds_total: 0,
+                seeds_omitted: 0,
+                total_impacted: 0,
+                nodes_omitted: 0,
+                next_cursor: None,
+            };
+            let completeness = CompositeCompleteness::from_responses([
+                ResponseCompleteness::from(&tests),
+                ResponseCompleteness::from(&blast_radius.layers),
+            ]);
+            return Ok(AffectedTestsReport {
+                index_state: IndexState::Ready,
+                recovery_action: None,
+                completeness,
+                targets: Vec::new(),
+                tests,
+                blast_radius,
+                full_suite_required: opts.plan.then_some(false),
+                full_suite_reasons: None,
+                commands: opts.plan.then_some(Vec::new()),
+                unindexed_targets: None,
+            });
+        }
+
+        let mut report = self.affected_tests_inner(
+            &effective_targets,
+            opts.token_budget,
+            opts.min_confidence,
+            opts.max_depth,
+            None,
+            opts.cursor.as_ref(),
+        )?;
+
+        // When evaluating a commit range (`since`/`until`), report any
+        // post-image changed files absent from the indexed generation so
+        // callers never mistake an unindexed speculative commit for complete
+        // graph coverage.
+        if opts.since.is_some() {
+            if let Some(index) = self.generation_edges()? {
+                if let Some(summary) = self.generation_summary(index.generation())? {
+                    let unindexed: Vec<String> = effective_targets
+                        .iter()
+                        .filter(|path| summary.file_meta(path).is_none())
+                        .cloned()
+                        .collect();
+                    if !unindexed.is_empty() {
+                        report.completeness.push_caveat(
+                            crate::honesty::HonestyCaveat::coverage_gap(
+                                crate::honesty::HonestyCategory::CoverageGap,
+                                Some(unindexed.len()),
+                                format!(
+                                    "{} changed file(s) from the post-image commit are absent \
+                                     from the indexed generation",
+                                    unindexed.len()
+                                ),
+                            ),
+                        );
+                        report.unindexed_targets = Some(unindexed);
+                    }
+                }
+            }
+        }
+
+        if opts.plan {
+            if report.full_suite_required == Some(true) {
+                report.commands = Some(Vec::new());
+                return Ok(report);
+            }
+            let Some(repo_root) = resolved_repo_root.as_deref() else {
+                let reason =
+                    "cannot plan test commands: repository root is unavailable".to_string();
+                report.full_suite_required = Some(true);
+                report.full_suite_reasons = Some(vec![reason.clone()]);
+                report.commands = Some(Vec::new());
+                if matches!(report.tests.resolution, ResolutionAvailability::Available) {
+                    report.tests.resolution = ResolutionAvailability::Unavailable {
+                        reason: format!("full test suite required: {reason}"),
+                    };
+                    report.completeness = CompositeCompleteness::from_responses([
+                        ResponseCompleteness::from(&report.tests),
+                        ResponseCompleteness::from(&report.blast_radius.layers),
+                    ]);
+                }
+                return Ok(report);
+            };
+
+            // Determine the changed file paths for planning: for commit-range
+            // diffs use the exact diffed paths; for explicit targets use any
+            // file-like target paths plus resolved seed files (for bare symbol
+            // targets).
+            let mut plan_changed: BTreeSet<String> = BTreeSet::new();
+            if opts.since.is_some() {
+                plan_changed.extend(effective_targets.iter().cloned());
+            } else {
+                let root_str = repo_root.to_str();
+                for target in &effective_targets {
+                    let norm = crate::path_norm::normalize_query_target(target, root_str);
+                    let file_part = crate::test_plan::target_file_path(&norm);
+                    if file_part.contains('/') || file_part.contains('.') {
+                        plan_changed.insert(file_part.to_string());
+                    }
+                }
+                for seed in &report.blast_radius.seeds {
+                    if let Some((file, _)) = seed.split_once("::") {
+                        plan_changed.insert(file.to_string());
+                    }
+                }
+            }
+            let changed_vec: Vec<String> = plan_changed.into_iter().collect();
+            let affected_test_paths: Vec<String> =
+                report.tests.items.iter().map(|t| t.path.clone()).collect();
+
+            let cmd_plan = crate::test_plan::plan_test_commands(
+                repo_root,
+                diff_git_ref.as_deref(),
+                &changed_vec,
+                &affected_test_paths,
+            )?;
+
+            if cmd_plan.full_suite_required {
+                let reason = format!(
+                    "full test suite required: {}",
+                    cmd_plan.full_suite_reasons.join("; ")
+                );
+                report.full_suite_required = Some(true);
+                report.full_suite_reasons = Some(cmd_plan.full_suite_reasons);
+                report.commands = Some(Vec::new());
+                if matches!(report.tests.resolution, ResolutionAvailability::Available) {
+                    report.tests.resolution = ResolutionAvailability::Unavailable { reason };
+                    report.completeness = CompositeCompleteness::from_responses([
+                        ResponseCompleteness::from(&report.tests),
+                        ResponseCompleteness::from(&report.blast_radius.layers),
+                    ]);
+                }
+            } else {
+                report.full_suite_required = Some(false);
+                report.commands = Some(cmd_plan.commands);
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+impl<'a> StoreQueryEngine<'a> {
     /// [`Self::affected_tests`] with a caller-preloaded set from
     /// [`Self::latest_test_entry_symbols`], avoiding repeated store reads when
     /// chunking large target sets.
@@ -4024,6 +4256,10 @@ path, or `file::symbol` for both `from` and `to`"
                 targets: targets.to_vec(),
                 tests,
                 blast_radius,
+                full_suite_required: None,
+                full_suite_reasons: None,
+                commands: None,
+                unindexed_targets: None,
             }
         };
         let latest_gen = self.store.latest_generation_id()?;
@@ -4039,10 +4275,10 @@ path, or `file::symbol` for both `from` and `to`"
                 "affected_tests requires at least one target".to_string(),
             ));
         }
-        if targets.len() > MAX_NEIGHBOR_TARGETS {
+        if targets.len() > MAX_AFFECTED_BATCH_TARGETS {
             anyhow::bail!(
                 "affected accepts at most {} targets, got {}",
-                MAX_NEIGHBOR_TARGETS,
+                MAX_AFFECTED_BATCH_TARGETS,
                 targets.len()
             );
         }
@@ -4054,10 +4290,10 @@ path, or `file::symbol` for both `from` and `to`"
             ));
         };
         validate_blast_cursor_generation(cursor, index.generation())?;
-        let walk = self.blast_walk(&index, targets, max_depth, min_confidence)?;
+
         // A test is a symbol in a test file or one a test runner invokes, so a
         // `#[test] fn` beside the code it tests is named too; its file is the
-        // entry's `path`, like any other test's.
+        // entry's `path`, like any other test's. Preload once across chunks.
         let loaded_test_symbols;
         let test_symbols = match preloaded_test_symbols {
             Some(preloaded) => preloaded,
@@ -4065,6 +4301,29 @@ path, or `file::symbol` for both `from` and `to`"
                 loaded_test_symbols = self.latest_test_entry_symbols()?;
                 &loaded_test_symbols
             }
+        };
+
+        // Internal chunking path: single walks stay bounded by
+        // `MAX_NEIGHBOR_TARGETS` (16), while multi-PR batch target lists are
+        // split into chunks of `MAX_NEIGHBOR_TARGETS`, checked for cancellation
+        // between chunks, and merged by shortest depth.
+        let walk = if targets.len() <= MAX_NEIGHBOR_TARGETS {
+            self.blast_walk(&index, targets, max_depth, min_confidence)?
+        } else {
+            let summary = self.generation_summary(index.generation())?;
+            let mut chunk_walks = Vec::with_capacity(targets.len().div_ceil(MAX_NEIGHBOR_TARGETS));
+            for chunk in targets.chunks(MAX_NEIGHBOR_TARGETS) {
+                self.cancel.check()?;
+                chunk_walks.push(self.blast_walk_with_summary(
+                    &index,
+                    chunk,
+                    max_depth,
+                    min_confidence,
+                    summary.as_deref(),
+                    None,
+                )?);
+            }
+            merge_blast_walks(chunk_walks, max_depth.min(MAX_TRAVERSAL_DEPTH))
         };
 
         // Derived from the *complete* walk, never from the budgeted layers.
@@ -4099,26 +4358,44 @@ path, or `file::symbol` for both `from` and `to`"
         // Nearest first, then alphabetically — ranked before the budgeter cuts.
         tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
         let mut response = budget_take(tests, list_budget, affected_test_tokens);
-        if let Some(reason) = walk.unavailable_reason() {
-            if walk.unresolved_seeds || response.items.is_empty() {
-                response.resolution = ResolutionAvailability::Unavailable { reason };
+
+        // Fail-closed trigger detection: if any target is a build manifest,
+        // workflow, or fixture harness (even alongside matched source files),
+        // refuse to return partial `Available` coverage and signal a full-suite
+        // fallback with the exact triggering path(s).
+        let repo_root = self.latest_repo_root()?;
+        let normalized_targets: Vec<String> = targets
+            .iter()
+            .map(|t| crate::path_norm::normalize_query_target(t, repo_root.as_deref()))
+            .collect();
+        let trigger_reasons = crate::test_plan::detect_full_suite_triggers(&normalized_targets);
+        let (full_suite_required, full_suite_reasons) = if !trigger_reasons.is_empty() {
+            let reason = format!("full test suite required: {}", trigger_reasons.join("; "));
+            response.resolution = ResolutionAvailability::Unavailable { reason };
+            (Some(true), Some(trigger_reasons))
+        } else {
+            if let Some(reason) = walk.unavailable_reason() {
+                if walk.unresolved_seeds || response.items.is_empty() {
+                    response.resolution = ResolutionAvailability::Unavailable { reason };
+                }
+            } else if walk.every_start_is_blind && response.items.is_empty() {
+                let detail = walk
+                    .call_blind_caveat
+                    .as_ref()
+                    .map(|caveat| caveat.message())
+                    .unwrap_or("target is in a language with no call extractor");
+                response.resolution = ResolutionAvailability::Unavailable {
+                    reason: format!(
+                        "{} has no measured affected tests: {detail}",
+                        targets.join(", ")
+                    ),
+                };
             }
-        } else if walk.every_start_is_blind && response.items.is_empty() {
-            let detail = walk
-                .call_blind_caveat
-                .as_ref()
-                .map(|caveat| caveat.message())
-                .unwrap_or("target is in a language with no call extractor");
-            response.resolution = ResolutionAvailability::Unavailable {
-                reason: format!(
-                    "{} has no measured affected tests: {detail}",
-                    targets.join(", ")
-                ),
-            };
-        }
+            (None, None)
+        };
         // Nothing matched: the same next step `impact` gives for a miss, so a
         // typo comes back with the names it was closest to.
-        if walk.unresolved_seeds && !walk.every_start_is_blind {
+        if walk.unresolved_seeds && !walk.every_start_is_blind && full_suite_required.is_none() {
             let label = walk.unmatched.first().or(targets.first());
             if let Some(label) = label {
                 let suggestions =
@@ -4142,6 +4419,10 @@ path, or `file::symbol` for both `from` and `to`"
             targets: targets.to_vec(),
             tests: response,
             blast_radius,
+            full_suite_required,
+            full_suite_reasons,
+            commands: None,
+            unindexed_targets: None,
         })
     }
 
