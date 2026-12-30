@@ -1710,10 +1710,11 @@ impl Resolver {
                 ..
             } => {
                 let symbol = format!("{file}::{}.{field_name}", key.name);
-                let indexed = self
-                    .symbol_index
-                    .get(&symbol)
-                    .is_some_and(|entries| entries.iter().any(|(f, _, _, _)| f == &file));
+                let indexed = self.symbol_index_get(&symbol).is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|&(f, _, _, _)| self.resolve_path(f) == file)
+                });
                 if !indexed {
                     return GoMemberRef::Pass;
                 }
@@ -1736,10 +1737,11 @@ impl Resolver {
                 key, file, method, ..
             } => {
                 let symbol = format!("{file}::{}.{}", key.name, method.name);
-                let indexed = self
-                    .symbol_index
-                    .get(&symbol)
-                    .is_some_and(|entries| entries.iter().any(|(f, _, _, _)| f == &file));
+                let indexed = self.symbol_index_get(&symbol).is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|&(f, _, _, _)| self.resolve_path(f) == file)
+                });
                 if !indexed {
                     return GoMemberRef::Pass;
                 }

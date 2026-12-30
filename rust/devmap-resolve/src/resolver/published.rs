@@ -408,10 +408,11 @@ impl Resolver {
                     let edited_target = edited.iter().find(|ext| ext.file_path == *target);
                     let declares = match edited_target {
                         Some(ext) => ext.symbols.iter().any(|sym| sym.name == *name),
-                        None => self
-                            .file_symbols
-                            .get(target)
-                            .is_some_and(|names| names.contains(name)),
+                        None => self.file_symbols_get(target).is_some_and(|names| {
+                            self.interner
+                                .lookup_str(name)
+                                .is_some_and(|nid| names.contains(&nid))
+                        }),
                     };
                     let end = format!("{target}::{name}");
                     if !declares
@@ -468,19 +469,19 @@ impl Resolver {
                     return false;
                 }
                 let mut elsewhere = Held::default();
-                for (path, kind, candidate, _) in self
-                    .symbol_index
-                    .as_untracked()
-                    .get(*name)
+                for &(path, kind, candidate, _) in self
+                    .interner
+                    .lookup_str(name)
+                    .and_then(|id| self.symbol_index.as_untracked().get(&id))
                     .into_iter()
                     .flatten()
                 {
-                    if edited.contains(path.as_str()) {
+                    if edited.contains(self.resolve_path(path)) {
                         continue;
                     }
-                    elsewhere.any[0] += usize::from(is_type(*kind));
+                    elsewhere.any[0] += usize::from(is_type(kind));
                     elsewhere.nominal[0] +=
-                        usize::from(is_nominal(*kind) && family.admits(*candidate));
+                        usize::from(is_nominal(kind) && family.admits(candidate));
                 }
                 let unique = |side: usize| elsewhere.nominal[0] + held.nominal[side] == 1;
                 let exists = |side: usize| elsewhere.any[0] + held.any[side] > 0;

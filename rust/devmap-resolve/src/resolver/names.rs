@@ -552,17 +552,12 @@ impl Resolver {
             let Some(current) = scope else {
                 return Local::Nothing;
             };
-            if self.scope_locals.contains(&(
-                site.file.to_string(),
-                current.clone(),
-                name.to_string(),
-            )) {
+            if self.scope_locals_contains(site.file, &current, name) {
                 return Local::Variable;
             }
             scope = self
-                .symbol_parents
-                .get(&(site.file.to_string(), current))
-                .cloned();
+                .symbol_parents_get(site.file, &current)
+                .map(str::to_string);
         }
         Local::Nothing
     }

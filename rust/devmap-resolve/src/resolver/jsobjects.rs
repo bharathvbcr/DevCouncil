@@ -184,7 +184,7 @@ impl Resolver {
             if self.is_value_import(file, root) {
                 return ObjectRef::Unknown;
             }
-            return match self.import_bindings.get(file).and_then(|b| b.get(root)) {
+            return match self.import_bindings_get(file, root) {
                 Some((module_file, _)) => self.object_in_module(module_file, member),
                 None => ObjectRef::Unknown,
             };
@@ -198,22 +198,18 @@ impl Resolver {
         {
             return self.object_in_module(declaring_file, declared);
         }
-        let Some((module_file, imported)) = self
-            .import_bindings
-            .get(file)
-            .and_then(|bindings| bindings.get(reference))
-        else {
+        let Some((module_file, imported)) = self.import_bindings_get(file, reference) else {
             return ObjectRef::Unknown;
         };
         if imported == "*" {
-            return ObjectRef::Namespace(module_file.clone());
+            return ObjectRef::Namespace(module_file.to_string());
         }
         let is_default = self
             .js_objects
             .get(file)
             .is_some_and(|objects| objects.default_imports.contains(reference));
         if !is_default {
-            return ObjectRef::Namespace(module_file.clone());
+            return ObjectRef::Namespace(module_file.to_string());
         }
         // A default import names the module's default export, which is an
         // object only when `export default name` points at a const the file
@@ -228,11 +224,7 @@ impl Resolver {
     /// The declaration a forwarded identifier names in `file`: a named import,
     /// or a top-level declaration of the file itself.
     fn forwarded_declaration(&self, file: &str, identifier: &str) -> ObjectMember {
-        let named = match self
-            .import_bindings
-            .get(file)
-            .and_then(|bindings| bindings.get(identifier))
-        {
+        let named = match self.import_bindings_get(file, identifier) {
             Some((target_file, target_symbol)) => {
                 self.lookup_in_package(target_file, target_symbol)
             }
@@ -417,9 +409,10 @@ impl Resolver {
             return ObjectMember::Abstain;
         };
         let qualified = format!("{file}::{owner}.{member}");
-        let declared = self.symbol_index.get(&qualified).and_then(|hits| {
-            hits.iter()
-                .find(|(path, _, _, identity)| path == file && **identity == *qualified)
+        let declared = self.symbol_index_get(&qualified).and_then(|hits| {
+            hits.iter().find(|(path, _, _, identity)| {
+                self.resolve_path(*path) == file && self.resolve_str(*identity) == qualified
+            })
         });
         match declared {
             Some(_) => ObjectMember::Bound(file.to_string(), qualified),
@@ -433,7 +426,7 @@ impl Resolver {
             .get(&(factory_file.to_string(), factory_qname.to_string()))
         {
             if let Some(nominal) = Self::admissible_nominal_type(written) {
-                let names_indexed_nominal = self.symbol_index.get(&nominal).is_some_and(|hits| {
+                let names_indexed_nominal = self.symbol_index_get(&nominal).is_some_and(|hits| {
                     hits.iter().any(|(_, kind, family, _)| {
                         LangFamily::JsTs.admits(*family)
                             && matches!(
@@ -515,9 +508,10 @@ impl Resolver {
             match part {
                 JsObjectPart::Inline(key) if key == member => {
                     let qualified = format!("{factory_qname}.{member}");
-                    let declared = self.symbol_index.get(&qualified).and_then(|hits| {
+                    let declared = self.symbol_index_get(&qualified).and_then(|hits| {
                         hits.iter().find(|(path, _, _, identity)| {
-                            path == factory_file && **identity == *qualified
+                            self.resolve_path(*path) == factory_file
+                                && self.resolve_str(*identity) == qualified
                         })
                     });
                     return match declared {
@@ -531,17 +525,15 @@ impl Resolver {
                 } if key == member => {
                     // 1. Inner function/method declared inside the factory
                     //    (e.g. `function add() {} ... return { add }`).
-                    if let Some(children) = self.scope_children.get(&(
-                        factory_file.to_string(),
-                        factory_qname.to_string(),
-                        forwarded.clone(),
-                    )) {
-                        let callables: Vec<&Arc<str>> = children
+                    if let Some(children) =
+                        self.scope_children_get(factory_file, factory_qname, forwarded)
+                    {
+                        let callables: Vec<&str> = children
                             .iter()
                             .filter(|(kind, _)| {
                                 matches!(kind, SymbolKind::Function | SymbolKind::Method)
                             })
-                            .map(|(_, id)| id)
+                            .map(|(_, id)| self.resolve_str(*id))
                             .collect();
                         if let [only] = callables.as_slice() {
                             return ObjectMember::Bound(factory_file.to_string(), only.to_string());

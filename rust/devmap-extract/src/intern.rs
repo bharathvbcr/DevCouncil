@@ -22,6 +22,9 @@ use std::num::NonZeroU32;
 pub struct PathId(NonZeroU32);
 
 impl PathId {
+    pub const MIN: Self = Self(NonZeroU32::MIN);
+    pub const MAX: Self = Self(NonZeroU32::MAX);
+
     #[inline]
     pub fn from_index(index: u32) -> Self {
         let raw = index
@@ -48,6 +51,9 @@ impl PathId {
 pub struct SymbolStrId(NonZeroU32);
 
 impl SymbolStrId {
+    pub const MIN: Self = Self(NonZeroU32::MIN);
+    pub const MAX: Self = Self(NonZeroU32::MAX);
+
     #[inline]
     pub fn from_index(index: u32) -> Self {
         let raw = index
@@ -216,11 +222,60 @@ impl StringArena {
     }
 }
 
+impl Serialize for StringArena {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (&self.data, &self.offsets).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for StringArena {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (data, offsets): (String, Vec<u32>) = Deserialize::deserialize(deserializer)?;
+        if offsets.is_empty() || offsets[0] != 0 {
+            return Err(serde::de::Error::custom(
+                "StringArena offsets must be non-empty and start at 0",
+            ));
+        }
+        let data_len = data.len();
+        let mut prev = 0u32;
+        for &off in &offsets {
+            if off < prev {
+                return Err(serde::de::Error::custom(
+                    "StringArena offsets must be non-decreasing",
+                ));
+            }
+            let off_usize = off as usize;
+            if off_usize > data_len || !data.is_char_boundary(off_usize) {
+                return Err(serde::de::Error::custom(
+                    "StringArena offset out of bounds or not on UTF-8 char boundary",
+                ));
+            }
+            prev = off;
+        }
+        if prev as usize != data_len {
+            return Err(serde::de::Error::custom(
+                "StringArena final offset must equal data byte length",
+            ));
+        }
+        let count = offsets.len() - 1;
+        let mut arena = Self {
+            data,
+            offsets,
+            buckets: Vec::new(),
+        };
+        if count > 0 {
+            let cap = (count.saturating_mul(2)).next_power_of_two().max(64);
+            arena.rehash(cap);
+        }
+        Ok(arena)
+    }
+}
+
 /// Build-scoped string interner shared across Stages 1–4.
 ///
 /// Separates file paths (`PathId`) from symbol/callee/receiver strings
 /// (`SymbolStrId`) for type safety and cache locality.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CorpusInterner {
     paths: StringArena,
     strings: StringArena,
@@ -350,5 +405,45 @@ mod tests {
             assert_eq!(arena.intern(expected), *id);
         }
         assert_eq!(arena.len(), 2000);
+    }
+
+    #[test]
+    fn corpus_interner_serde_round_trip_preserves_ids_and_lookup() {
+        let mut interner = CorpusInterner::new();
+        let p1 = interner.intern_path("src/main.rs");
+        let p2 = interner.intern_path("src/lib.rs");
+        let s1 = interner.intern_str("Resolver");
+        let s2 = interner.intern_str("src/main.rs::main");
+
+        let json = serde_json::to_string(&interner).expect("serialize interner");
+        let mut restored: CorpusInterner =
+            serde_json::from_str(&json).expect("deserialize interner");
+        assert_eq!(restored.resolve_path(p1), "src/main.rs");
+        assert_eq!(restored.resolve_path(p2), "src/lib.rs");
+        assert_eq!(restored.lookup_path("src/main.rs"), Some(p1));
+        assert_eq!(restored.lookup_path("src/lib.rs"), Some(p2));
+        assert_eq!(restored.resolve_str(s1), "Resolver");
+        assert_eq!(restored.resolve_str(s2), "src/main.rs::main");
+        assert_eq!(restored.lookup_str("Resolver"), Some(s1));
+        assert_eq!(restored.intern_str("Resolver"), s1);
+        let s3 = restored.intern_str("new_sym");
+        assert_ne!(s3, s1);
+        assert_eq!(restored.resolve_str(s3), "new_sym");
+    }
+
+    #[test]
+    fn string_arena_deserialize_rejects_corrupt_offsets() {
+        let bad_cases = [
+            r#"["abc",[]]"#,
+            r#"["abc",[1,3]]"#,
+            r#"["abc",[0,2]]"#,
+            r#"["abc",[0,3,2,3]]"#,
+            r#"["abc",[0,4]]"#,
+            r#"["é",[0,1,2]]"#,
+        ];
+        for raw in bad_cases {
+            let res: Result<StringArena, _> = serde_json::from_str(raw);
+            assert!(res.is_err(), "expected error for {raw}");
+        }
     }
 }

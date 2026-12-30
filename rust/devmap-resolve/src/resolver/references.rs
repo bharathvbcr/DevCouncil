@@ -196,7 +196,7 @@ impl Resolver {
                         reference,
                         Resolution::ReceiverType {
                             target_symbol: self.qualified_for(target_file, target_symbol),
-                            target_file: target_file.clone(),
+                            target_file: target_file.to_string(),
                             receiver_type,
                         },
                     );
@@ -277,7 +277,7 @@ impl Resolver {
                         reference,
                         Resolution::ReceiverType {
                             target_symbol: self.qualified_for(target_file, target_symbol),
-                            target_file: target_file.clone(),
+                            target_file: target_file.to_string(),
                             receiver_type,
                         },
                     );
@@ -362,7 +362,7 @@ impl Resolver {
                         reference,
                         Resolution::ReceiverType {
                             target_symbol: self.qualified_for(target_file, target_symbol),
-                            target_file: target_file.clone(),
+                            target_file: target_file.to_string(),
                             receiver_type,
                         },
                     );
@@ -371,9 +371,7 @@ impl Resolver {
             if matches!(
                 family,
                 LangFamily::Swift | LangFamily::Go | LangFamily::JsTs
-            ) && !self
-                .type_fields
-                .contains_key(&(family, class_type.clone(), name.to_string()))
+            ) && !self.type_fields_contains(family, &class_type, name)
             {
                 if let Some((target_file, target_symbol, receiver_type)) =
                     self.inherited_field(family, &class_type, name)
@@ -412,7 +410,7 @@ impl Resolver {
                     reference,
                     Resolution::ReceiverType {
                         target_symbol: self.qualified_for(target_file, target_symbol),
-                        target_file: target_file.clone(),
+                        target_file: target_file.to_string(),
                         receiver_type,
                     },
                 );
@@ -420,9 +418,7 @@ impl Resolver {
             // Swift and JS/TS: a member the type does not write is the one a
             // superclass supplies, as it is for a call.
             if matches!(family, LangFamily::Swift | LangFamily::JsTs)
-                && !self
-                    .type_methods
-                    .contains_key(&(family, class_type.clone(), name.to_string()))
+                && !self.type_methods_contains(family, &class_type, name)
             {
                 if let Some((target_file, target_symbol, receiver_type)) =
                     self.inherited_method(family, &class_type, name)
@@ -457,9 +453,7 @@ impl Resolver {
             let picked = if self.rung_enabled(super::RUST_TYPE_PATH_RUNG) {
                 self.rust_type_value_target(&ext.file_path, receiver, name, site)
             } else {
-                let key = (family, receiver.to_string(), name.to_string());
-                self.type_methods
-                    .get(&key)
+                self.type_methods_get(family, receiver, name)
                     .and_then(|hits| self.type_method_target(&ext.file_path, receiver, hits, site))
                     .map(|(f, s)| (f.to_string(), s.to_string()))
             };
@@ -500,16 +494,19 @@ impl Resolver {
             && Self::is_plain_ident(receiver)
             && receiver.chars().next().is_some_and(char::is_uppercase)
         {
-            let key = (family, receiver.to_string(), name.to_string());
-            for table in [&self.type_fields, &self.type_methods] {
-                if let Some((target_file, target_symbol)) = table.get(&key).and_then(|hits| {
-                    self.type_method_target(
-                        &ext.file_path,
-                        receiver,
-                        hits,
-                        Site::of(reference.span.start_byte),
-                    )
-                }) {
+            for hits in [
+                self.type_fields_get(family, receiver, name),
+                self.type_methods_get(family, receiver, name),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some((target_file, target_symbol)) = self.type_method_target(
+                    &ext.file_path,
+                    receiver,
+                    hits,
+                    Site::of(reference.span.start_byte),
+                ) {
                     return self.reference_edge(
                         ext,
                         target_file,
@@ -862,11 +859,8 @@ impl Resolver {
         scope: Option<&str>,
         typed: &str,
     ) -> Option<&str> {
-        let key = match scope.filter(|scope| !scope.is_empty()) {
-            Some(scope) => format!("{file}:{scope}:{typed}@mod"),
-            None => format!("{file}:{typed}@mod"),
-        };
-        self.declared_types.get(&key).map(String::as_str)
+        let scope = scope.filter(|scope| !scope.is_empty());
+        self.declared_types_get(file, scope, typed, DeclaredSlot::Mod)
     }
 
     /// X46. The type `Self` names in a Rust type annotation, or `None` where
@@ -905,9 +899,7 @@ impl Resolver {
     /// The same three maps [`Self::classify_unresolved`] consults, asked here
     /// as one question: does this file state where that module comes from?
     pub(super) fn qualifier_is_bound(&self, file: &str, qualifier: &str) -> bool {
-        self.import_bindings
-            .get(file)
-            .is_some_and(|bindings| bindings.contains_key(qualifier))
+        self.import_bindings_get(file, qualifier).is_some()
             || self
                 .external_imports
                 .get(file)
@@ -1463,10 +1455,12 @@ impl Resolver {
         {
             return None;
         }
-        if let Some(hits) = self.symbol_index.get(name) {
+        if let Some(hits) = self.symbol_index_get(name) {
             let family_hits: Vec<_> = hits
                 .iter()
                 .filter(|(path, kind, candidate_family, identity)| {
+                    let path_str = self.resolve_path(*path);
+                    let ident_str = self.resolve_str(*identity);
                     family.admits(*candidate_family)
                         && (!prefer_types || is_type(*kind))
                         // X47, the same restriction X42 put on the call
@@ -1475,13 +1469,13 @@ impl Resolver {
                         // not one.
                         && (!implicit_receiver || matches!(kind, SymbolKind::Method))
                         && (*candidate_family != LangFamily::Go
-                            || Self::go_symbol_visible_from(&ext.file_path, path, name))
+                            || Self::go_symbol_visible_from(&ext.file_path, path_str, name))
                         && (*candidate_family != LangFamily::CStyle
                             || self.candidate_is_visible_from(
                                 family,
                                 &ext.file_path,
-                                path,
-                                identity,
+                                path_str,
+                                ident_str,
                             ))
                 })
                 .collect();
@@ -1501,7 +1495,9 @@ impl Resolver {
             } else {
                 None
             };
-            if let Some((target_f, _, _, target_identity)) = single_target {
+            if let Some((target_f_id, _, _, target_identity_id)) = single_target {
+                let target_f = self.resolve_path(*target_f_id);
+                let target_identity = self.resolve_str(*target_identity_id);
                 // `A.Inner` arrives as a `Type` reference for `A` and one for
                 // `Inner`, the second starting one byte (the dot) after the
                 // first ends. A qualified spelling names its outer type, so
@@ -1549,7 +1545,7 @@ impl Resolver {
                     reference,
                     Resolution::UniqueGlobal {
                         target_symbol: target_identity.to_string(),
-                        target_file: target_f.clone(),
+                        target_file: target_f.to_string(),
                         family,
                     },
                 );
@@ -1602,15 +1598,17 @@ impl Resolver {
         let tail = identity.rsplit("::").next().unwrap_or(&identity);
         let bare = tail.rsplit('.').next().unwrap_or(tail);
         let Some(hits) = self
-            .symbol_index
-            .get(symbol)
-            .or_else(|| self.symbol_index.get(bare))
+            .symbol_index_get(symbol)
+            .or_else(|| self.symbol_index_get(bare))
         else {
             return false;
         };
         let mut seen = false;
         for (path, kind, _, declared) in hits {
-            if path != file || (declared.as_ref() != identity && declared.as_ref() != symbol) {
+            let declared_str = self.resolve_str(*declared);
+            if self.resolve_path(*path) != file
+                || (declared_str != identity && declared_str != symbol)
+            {
                 continue;
             }
             if !matches!(
@@ -1634,10 +1632,10 @@ impl Resolver {
     /// and the crash was a build abort rather than a wrong answer. `then` takes
     /// a closure and is evaluated only on the true branch.
     pub(super) fn symbol_kind_in(&self, file: &str, name: &str) -> Option<SymbolKind> {
-        self.symbol_index.get(name).and_then(|hits| {
+        self.symbol_index_get(name).and_then(|hits| {
             let file_hits: Vec<_> = hits
                 .iter()
-                .filter(|(path, _, _, _)| path == file)
+                .filter(|(path, _, _, _)| self.resolve_path(*path) == file)
                 .map(|(_, kind, _, _)| *kind)
                 .collect();
             // Two `#[cfg]` variants of one fn share an identity. `len == 1`
@@ -1673,9 +1671,9 @@ impl Resolver {
         identity: &str,
         admits: impl Fn(SymbolKind) -> bool,
     ) -> bool {
-        self.symbol_index.get(identity).is_some_and(|hits| {
+        self.symbol_index_get(identity).is_some_and(|hits| {
             hits.iter()
-                .any(|(path, kind, _, _)| path == file && admits(*kind))
+                .any(|(path, kind, _, _)| self.resolve_path(*path) == file && admits(*kind))
         })
     }
 
@@ -1866,11 +1864,12 @@ impl Resolver {
     /// Whether `symbol` in `file` is an interface (protocol, trait) declaration.
     pub(super) fn declares_interface(&self, file: &str, symbol: &str) -> bool {
         let bare = symbol.rsplit("::").next().unwrap_or(symbol);
-        self.symbol_index.get(bare).is_some_and(|hits| {
+        self.symbol_index_get(bare).is_some_and(|hits| {
             hits.iter().any(|(path, kind, _, identity)| {
-                path == file
+                let ident_str = self.resolve_str(*identity);
+                self.resolve_path(*path) == file
                     && *kind == SymbolKind::Interface
-                    && (identity.as_ref() == symbol || identity.rsplit("::").next() == Some(bare))
+                    && (ident_str == symbol || ident_str.rsplit("::").next() == Some(bare))
             })
         })
     }
@@ -1922,8 +1921,7 @@ impl Resolver {
             return Some(self.qualified_for(&decl_file, &decl_symbol));
         }
         let hits: Vec<_> = self
-            .symbol_index
-            .get(bare)?
+            .symbol_index_get(bare)?
             .iter()
             .filter(|(path, kind, candidate_family, identity)| {
                 *candidate_family == LangFamily::Swift
@@ -1931,14 +1929,14 @@ impl Resolver {
                     && self.candidate_is_visible_from(
                         LangFamily::Swift,
                         &ext.file_path,
-                        path,
-                        identity,
+                        self.resolve_path(*path),
+                        self.resolve_str(*identity),
                     )
             })
             .collect();
         let first = hits.first()?;
         if hits.iter().all(|hit| hit.0 == first.0 && hit.3 == first.3) {
-            Some(self.qualified_for(&first.0, &first.3))
+            Some(self.qualified_for(self.resolve_path(first.0), self.resolve_str(first.3)))
         } else {
             None
         }

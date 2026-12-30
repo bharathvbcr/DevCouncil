@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 
+use devmap_extract::intern::{CorpusInterner, PathId, SymbolStrId};
 use devmap_extract::model::*;
 
 use crate::model::*;
@@ -11,10 +12,14 @@ use crate::model::*;
 pub mod bincodec;
 mod delta;
 mod deps;
-use deps::{Fingerprint, TableId, TrackedMap, TrackedSet, TrackedValue, TrackedVec};
+use deps::{
+    DeclaredSlot, Fingerprint, ReceiverKey, TableId, TrackedMap, TrackedSet, TrackedValue,
+    TrackedVec,
+};
 mod glob_memo;
 mod gotypes;
 mod inference;
+mod interned_tables;
 mod jsobjects;
 mod parse_state;
 mod published;
@@ -44,7 +49,7 @@ const STAR_IMPORT: &str = "*";
 type PackageDecl = (String, String, SymbolKind);
 
 /// Candidate file, kind, language family, and stable qualified identity.
-type IndexedSymbol = (String, SymbolKind, LangFamily, Arc<str>);
+type IndexedSymbol = (PathId, SymbolKind, LangFamily, SymbolStrId);
 
 type CandidateSet = Arc<[(String, String)]>;
 
@@ -236,7 +241,8 @@ impl<'a> UsePosition<'a> {
 }
 
 /// Member index keyed by `(LangFamily, type_name, member_name)` -> `(file, qualified_name)`.
-type TypeMemberIndex = TrackedMap<(LangFamily, String, String), Vec<(String, String)>>;
+type TypeMemberIndex =
+    TrackedMap<(LangFamily, SymbolStrId, SymbolStrId), Vec<(PathId, SymbolStrId)>>;
 
 /// Whether a file's stylesheet applies to the whole document.
 ///
@@ -297,7 +303,7 @@ type ScopedImportBindings =
     TrackedMap<(String, String), BTreeMap<String, Option<(String, String)>>>;
 
 /// `(file, parent scope, bare name)` → what that scope declares by that name.
-type ScopeChildren = TrackedMap<(String, String, String), Vec<(SymbolKind, Arc<str>)>>;
+type ScopeChildren = TrackedMap<(PathId, SymbolStrId, SymbolStrId), Vec<(SymbolKind, SymbolStrId)>>;
 
 impl Fingerprint for SelectorDeclaration {
     fn fingerprint(&self, h: &mut deps::DetHasher) {
@@ -386,12 +392,20 @@ impl Fingerprint for rust_site_scope::RustImplRecord {
     }
 }
 
-type RustLocalSummary = (Option<String>, Option<String>, Option<String>);
+type RustLocalSummary = (
+    Option<SymbolStrId>,
+    Option<SymbolStrId>,
+    Option<SymbolStrId>,
+);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Resolver {
-    symbol_index: TrackedMap<String, Vec<IndexedSymbol>>,
-    file_symbols: TrackedMap<String, Vec<String>>, // file_path -> symbol_names
+    /// Deterministic string interner deduplicating repeated file paths (`PathId`)
+    /// and symbol/scope/type names (`SymbolStrId`) across the high-cardinality
+    /// index tables below.
+    interner: CorpusInterner,
+    symbol_index: TrackedMap<SymbolStrId, Vec<IndexedSymbol>>,
+    file_symbols: TrackedMap<PathId, Vec<SymbolStrId>>, // file_path -> symbol_names
     /// Markup and stylesheet declarations, by their selector-form name:
     /// `[data-add-repo]`, `.nav-heading`, `#repo-heading`, `--gap-x` -> the
     /// files that declare them, deduplicated and sorted.
@@ -515,7 +529,7 @@ pub struct Resolver {
     /// other files: a Swift `private`/`fileprivate`, a non-exported binding of
     /// a TS/JS module, a non-`pub` Rust item. Read by the bare-name rung so
     /// it never binds a name its caller cannot see (S2).
-    unexported_symbols: TrackedSet<(String, String)>,
+    unexported_symbols: TrackedSet<(PathId, SymbolStrId)>,
     /// `<file>::<exported name>` -> the file that declares it, for
     /// `export { x } from './m'`. See `compute_reexport_chains`.
     reexport_chains: TrackedMap<String, String>,
@@ -573,16 +587,16 @@ pub struct Resolver {
     /// importer's `import X from` and a barrel's `export { default } from` ask
     /// for by the name `default`; see `default_binding`.
     default_exports: TrackedMap<String, String>,
-    receiver_types: TrackedMap<String, String>, // (file_path:var_name) -> ClassType
-    /// (file_path:enclosing_symbol:var_name) -> ClassType.
+    receiver_types: TrackedMap<(PathId, SymbolStrId), SymbolStrId>, // (file_path, var_name) -> ClassType
+    /// (file_path, enclosing_symbol, var_name) -> ClassType.
     ///
     /// A receiver variable belongs to one method, not to a whole file. Keying
     /// only by file let `func (s *A)` and `func (s *B)` in one file collide
     /// (SC9). Both maps refuse to answer once a key is claimed by two types.
-    scoped_receiver_types: TrackedMap<String, String>,
+    scoped_receiver_types: TrackedMap<(PathId, SymbolStrId, SymbolStrId), SymbolStrId>,
     /// Keys claimed by more than one type, in either map. Never resolved:
     /// abstaining is correct, answering with the winner of a race is not.
-    poisoned_receiver_keys: TrackedSet<String>,
+    poisoned_receiver_keys: TrackedSet<ReceiverKey>,
     type_methods: TypeMemberIndex,
     type_fields: TypeMemberIndex,
     /// `(family, type name)` -> the type names it declares as supertypes.
@@ -676,7 +690,7 @@ pub struct Resolver {
     /// `module name` → indexed classes/modules that include or prepend it.
     ruby_mixin_includers: TrackedMap<String, BTreeSet<String>>,
     /// Per-file local import name → (target file, exported symbol) for import-scoped calls (G6).
-    import_bindings: TrackedMap<String, BTreeMap<String, (String, String)>>,
+    import_bindings: TrackedMap<PathId, BTreeMap<SymbolStrId, (PathId, SymbolStrId)>>,
     /// Indexed files each C-family file directly `#include`s / `#import`s.
     /// Unlike named-import languages, `#include "s.hpp"` imports every
     /// declaration in `s.hpp` rather than binding each type name in
@@ -770,7 +784,8 @@ pub struct Resolver {
     /// no use to it. This map answers the opposite question: *what did the
     /// author write*, so a receiver typed by an external package can be
     /// recognised even though nothing about it is indexable.
-    declared_types: TrackedMap<String, String>,
+    declared_types:
+        TrackedMap<(PathId, Option<SymbolStrId>, SymbolStrId, DeclaredSlot), SymbolStrId>,
     /// Per-file local import name → module specifier, for imports whose module
     /// resolved to **no indexed file** (SC18).
     ///
@@ -823,7 +838,7 @@ pub struct Resolver {
     /// (file, bare symbol name) → qualified name. Edge endpoints are graph
     /// identities, not bare words: emitting `open` instead of `app.py::open`
     /// makes an edge unjoinable to the node it names.
-    qualified_names: TrackedMap<(String, String), Option<Arc<str>>>,
+    qualified_names: TrackedMap<(PathId, SymbolStrId), Option<SymbolStrId>>,
     /// `(file, qualified name)` identities that more than one callable of one
     /// container declares in that file: Kotlin, Swift, Java, C# and Scala
     /// overloads (`add(Int)` / `add(String)`), whose ids the extractor mints
@@ -841,7 +856,7 @@ pub struct Resolver {
     /// `NameError` — at DETERMINISTIC, and handed `C.run` a fabricated caller
     /// that shields it from the dead-code pass. Answering "what declares this"
     /// is what makes the scope test possible.
-    symbol_parents: TrackedMap<(String, String), String>,
+    symbol_parents: TrackedMap<(PathId, SymbolStrId), SymbolStrId>,
     /// `(file, parent scope, bare name)` → what that scope declares by that name.
     ///
     /// The inverse of `symbol_parents`, keyed so the lexical walk asks one
@@ -1056,7 +1071,7 @@ pub struct Resolver {
     /// A set rather than a map, because the question is membership: this scope
     /// binds this name. Nothing here claims to know the value's *type*, so it
     /// can never feed dispatch, and no confidently-wrong edge can come out of it.
-    scope_locals: TrackedSet<(String, String, String)>,
+    scope_locals: TrackedSet<(PathId, SymbolStrId, SymbolStrId)>,
     /// Per Rust file, the names of the inline `mod name { … }` blocks it
     /// declares. See `Extraction::rust_inline_modules`.
     rust_inline_modules: TrackedMap<String, BTreeSet<String>>,
@@ -1123,7 +1138,8 @@ pub struct Resolver {
     /// Keeping byte positions avoids poisoning an earlier typed binding when a
     /// later loop or block in the same function rebinds the same name (such as
     /// `for (ext, per) in extractions.iter().zip(...)` in `Resolver::resolve_pass`).
-    rust_local_bindings: TrackedMap<(String, String, String), Vec<(usize, RustLocalSummary)>>,
+    rust_local_bindings:
+        TrackedMap<(PathId, SymbolStrId, SymbolStrId), Vec<(usize, RustLocalSummary)>>,
     /// File basename -> the one indexed file with that basename, or `None`
     /// when two or more share it.
     ///
@@ -1250,6 +1266,7 @@ impl Resolver {
 
     pub fn new() -> Self {
         Self {
+            interner: CorpusInterner::new(),
             symbol_index: TrackedMap::new(TableId::SymbolIndex),
             file_symbols: TrackedMap::new(TableId::FileSymbols),
             selector_symbols: TrackedMap::new(TableId::SelectorSymbols),
@@ -1437,8 +1454,10 @@ impl Resolver {
     /// index table in this resolver.
     pub(super) fn refresh_bucket_fingerprints(&mut self) {
         let mut out = deps::BucketMap::default();
-        self.symbol_index.write_fingerprints(&mut out);
-        self.file_symbols.write_fingerprints(&mut out);
+        self.symbol_index
+            .write_interned_fingerprints(&self.interner, &mut out);
+        self.file_symbols
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.selector_symbols.write_fingerprints(&mut out);
         self.entry_names.write_fingerprints(&mut out);
         self.files_by_dir.write_fingerprints(&mut out);
@@ -1454,7 +1473,8 @@ impl Resolver {
         self.py_package_parents.write_fingerprints(&mut out);
         self.swift_targets.write_debug_fingerprint(&mut out);
         self.rust_signatures.write_fingerprints(&mut out);
-        self.unexported_symbols.write_fingerprints(&mut out);
+        self.unexported_symbols
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.reexport_chains.write_fingerprints(&mut out);
         self.ts_export_graph.write_fingerprints(&mut out);
         self.reexport_glob_cutoff.write_debug_fingerprint(&mut out);
@@ -1473,11 +1493,16 @@ impl Resolver {
         self.rust_scope_globs.write_fingerprints(&mut out);
         self.rust_scope_named.write_fingerprints(&mut out);
         self.default_exports.write_fingerprints(&mut out);
-        self.receiver_types.write_fingerprints(&mut out);
-        self.scoped_receiver_types.write_fingerprints(&mut out);
-        self.poisoned_receiver_keys.write_fingerprints(&mut out);
-        self.type_methods.write_fingerprints(&mut out);
-        self.type_fields.write_fingerprints(&mut out);
+        self.receiver_types
+            .write_interned_fingerprints(&self.interner, &mut out);
+        self.scoped_receiver_types
+            .write_interned_fingerprints(&self.interner, &mut out);
+        self.poisoned_receiver_keys
+            .write_interned_fingerprints(&self.interner, &mut out);
+        self.type_methods
+            .write_interned_fingerprints(&self.interner, &mut out);
+        self.type_fields
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.supertypes.write_fingerprints(&mut out);
         self.python_bases.write_fingerprints(&mut out);
         self.python_import_binds.write_fingerprints(&mut out);
@@ -1500,7 +1525,8 @@ impl Resolver {
         self.py_parametrized_params.write_fingerprints(&mut out);
         self.subtypes.write_fingerprints(&mut out);
         self.ruby_mixin_includers.write_fingerprints(&mut out);
-        self.import_bindings.write_fingerprints(&mut out);
+        self.import_bindings
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.cstyle_included_files.write_fingerprints(&mut out);
         self.value_imports.write_fingerprints(&mut out);
         self.module_value_types.write_fingerprints(&mut out);
@@ -1514,17 +1540,21 @@ impl Resolver {
         self.svelte_store_factories.write_fingerprints(&mut out);
         self.return_types.write_fingerprints(&mut out);
         self.module_value_factories.write_fingerprints(&mut out);
-        self.declared_types.write_fingerprints(&mut out);
+        self.declared_types
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.external_imports.write_fingerprints(&mut out);
         self.unindexed_local_imports.write_fingerprints(&mut out);
         self.external_module_roots.write_fingerprints(&mut out);
         self.rust_cargo_external_roots.write_fingerprints(&mut out);
         self.rust_declared_method_names.write_fingerprints(&mut out);
         self.local_module_roots.write_fingerprints(&mut out);
-        self.qualified_names.write_fingerprints(&mut out);
+        self.qualified_names
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.shared_identities.write_fingerprints(&mut out);
-        self.symbol_parents.write_fingerprints(&mut out);
-        self.scope_children.write_fingerprints(&mut out);
+        self.symbol_parents
+            .write_interned_fingerprints(&self.interner, &mut out);
+        self.scope_children
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.go_modules.write_debug_fingerprint(&mut out);
         self.ts_projects.write_debug_fingerprint(&mut out);
         self.ts_workspaces.write_debug_fingerprint(&mut out);
@@ -1556,7 +1586,8 @@ impl Resolver {
         self.contracts.write_debug_fingerprint(&mut out);
         self.swift_module_files.write_fingerprints(&mut out);
         self.swift_module_symbols.write_fingerprints(&mut out);
-        self.scope_locals.write_fingerprints(&mut out);
+        self.scope_locals
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.rust_inline_modules.write_fingerprints(&mut out);
         self.rust_site_scope.write_fingerprints(&mut out);
         self.rust_import_targets.write_fingerprints(&mut out);
@@ -1571,7 +1602,8 @@ impl Resolver {
         self.max_indexed_path_depth
             .write_debug_fingerprint(&mut out);
         self.rust_slice_impl_types.write_debug_fingerprint(&mut out);
-        self.rust_local_bindings.write_fingerprints(&mut out);
+        self.rust_local_bindings
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.unique_basename.write_fingerprints(&mut out);
         self.structural_types.write_fingerprints(&mut out);
         self.structural_aliases_by_name.write_fingerprints(&mut out);
@@ -1691,19 +1723,6 @@ impl Resolver {
 /// when the extractor read none.
 pub fn go_package_name_of(ext: &Extraction) -> Option<String> {
     ext.go_package.clone().filter(|pkg| !pkg.is_empty())
-}
-
-/// Whether `bindings` imports the member a symbol names (`Type.member` or a
-/// bare `member`) from `target_file`.
-fn hits_import_binding(
-    bindings: Option<&BTreeMap<String, (String, String)>>,
-    symbol: &str,
-    target_file: &str,
-) -> bool {
-    let member = symbol.rsplit('.').next().unwrap_or(symbol);
-    bindings
-        .and_then(|bindings| bindings.get(member))
-        .is_some_and(|(file, _)| file == target_file)
 }
 
 mod contracts;

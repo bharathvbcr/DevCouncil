@@ -29,6 +29,7 @@ impl Resolver {
         // The resolver indexes a complete snapshot. Resetting prevents stale
         // candidates and duplicate bindings when a caller reuses the object
         // for a rebuild.
+        self.interner = CorpusInterner::new();
         self.file_surface_digests.clear();
         self.symbol_index.clear();
         self.file_symbols.clear();
@@ -252,8 +253,16 @@ impl Resolver {
         // and the push preserves that — but the sort is explicit rather than
         // inherited, so the ordering `go_files_in_dir` and
         // `files_in_dir_with_extensions` promise survives a change of source.
+        let mut all_paths: Vec<String> = self
+            .file_symbols
+            .as_untracked()
+            .keys()
+            .map(|&pid| self.resolve_path(pid).to_string())
+            .collect();
+        all_paths.sort();
+
         let mut files_by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for path in self.file_symbols.keys() {
+        for path in &all_paths {
             files_by_dir
                 .entry(Self::parent_dir(path))
                 .or_default()
@@ -271,11 +280,7 @@ impl Resolver {
             }
         }
         let mut py_files_by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for path in self
-            .file_symbols
-            .keys()
-            .filter(|path| path.ends_with(".py"))
-        {
+        for path in all_paths.iter().filter(|path| path.ends_with(".py")) {
             let name = path.rsplit('/').next().unwrap_or(path);
             py_files_by_name
                 .entry(name.to_string())
@@ -284,15 +289,13 @@ impl Resolver {
         }
         self.py_files_by_name.replace(py_files_by_name);
         let mut py_package_parents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for path in self.file_symbols.keys() {
+        for path in &all_paths {
             let Some(package_dir) = path.strip_suffix("/__init__.py") else {
                 continue;
             };
             let parent = Self::parent_dir(package_dir);
-            let is_top_level = !self
-                .file_symbols
-                .contains_key(&format!("{parent}/__init__.py"))
-                && !(parent.is_empty() && self.file_symbols.contains_key("__init__.py"));
+            let is_top_level = !self.file_symbols_contains(&format!("{parent}/__init__.py"))
+                && !(parent.is_empty() && self.file_symbols_contains("__init__.py"));
             if let (true, Some(name)) = (is_top_level, package_dir.rsplit('/').next()) {
                 py_package_parents
                     .entry(name.to_string())
@@ -307,7 +310,7 @@ impl Resolver {
         // reason `files_by_dir` is: `file_symbols` is complete and pass two is
         // about to start asking.
         let mut rust_crate_roots: BTreeMap<String, Option<String>> = BTreeMap::new();
-        for path in self.file_symbols.keys() {
+        for path in &all_paths {
             let Some(src_root) = path
                 .strip_suffix("/lib.rs")
                 .or_else(|| path.strip_suffix("/main.rs"))
@@ -333,7 +336,7 @@ impl Resolver {
         let mut shared_lib_dirs: BTreeSet<String> = BTreeSet::new();
         for manifest in &self.rust_manifest_crates {
             for file in manifest.lib_path.iter().chain(&manifest.bin_paths) {
-                if self.file_symbols.contains_key(file) {
+                if self.file_symbols_contains(file) {
                     declared_roots
                         .entry(Self::parent_dir(file))
                         .or_default()
@@ -343,7 +346,7 @@ impl Resolver {
             if let Some(lib) = manifest
                 .lib_path
                 .as_ref()
-                .filter(|lib| self.file_symbols.contains_key(*lib))
+                .filter(|lib| self.file_symbols_contains(lib))
             {
                 let dir = Self::parent_dir(lib);
                 if declared_libs.get(&dir).is_some_and(|held| held != lib) {
@@ -365,17 +368,16 @@ impl Resolver {
         for manifest in &self.rust_manifest_crates {
             let src_root = match &manifest.lib_path {
                 Some(lib) => {
-                    if !self.file_symbols.contains_key(lib) {
+                    if !self.file_symbols_contains(lib) {
                         continue;
                     }
                     Self::parent_dir(lib)
                 }
                 None => {
                     let src_root = Self::rel_join(&manifest.dir, "src");
-                    let indexed = ["lib.rs", "main.rs"].iter().any(|file| {
-                        self.file_symbols
-                            .contains_key(&format!("{src_root}/{file}"))
-                    });
+                    let indexed = ["lib.rs", "main.rs"]
+                        .iter()
+                        .any(|file| self.file_symbols_contains(&format!("{src_root}/{file}")));
                     if !indexed {
                         continue;
                     }
@@ -583,13 +585,13 @@ impl Resolver {
             let Some(scope) = reference.enclosing_symbol.as_deref() else {
                 continue;
             };
-            let Some(type_hits) = self.symbol_index.get(recv) else {
+            let Some(type_hits) = self.symbol_index_get(recv) else {
                 continue;
             };
             let mut owner_files: Vec<&str> = type_hits
                 .iter()
-                .filter(|(path, kind, family, identity)| {
-                    *family == LangFamily::Swift
+                .filter(|&&(path, kind, family, identity)| {
+                    family == LangFamily::Swift
                         && matches!(
                             kind,
                             SymbolKind::Class
@@ -600,41 +602,38 @@ impl Resolver {
                         && self.candidate_is_visible_from(
                             LangFamily::Swift,
                             &ext.file_path,
-                            path,
-                            identity,
+                            self.resolve_path(path),
+                            self.resolve_str(identity),
                         )
                 })
-                .map(|(path, _, _, _)| path.as_str())
+                .map(|&(path, _, _, _)| self.resolve_path(path))
                 .collect();
             owner_files.sort_unstable();
             owner_files.dedup();
             if owner_files.len() != 1 {
                 continue;
             }
-            let owner_file = owner_files[0];
+            let owner_file = owner_files[0].to_string();
             let prop = reference.name.as_str();
-            let prop_type = [
-                format!("{owner_file}:{owner_file}::{recv}:{prop}"),
-                format!("{owner_file}:{recv}:{prop}"),
-            ]
-            .into_iter()
-            .find_map(|key| self.scoped_receiver_types.get(&key).cloned())
-            .or_else(|| {
-                [
-                    format!("{owner_file}:{owner_file}::{recv}:{prop}@type"),
-                    format!("{owner_file}:{recv}:{prop}@type"),
-                ]
-                .into_iter()
-                .find_map(|key| self.declared_types.get(&key))
-                .and_then(|t| Self::admissible_nominal_type(t))
-            });
+            let owner_scope = format!("{owner_file}::{recv}");
+            let prop_type = self
+                .scoped_receiver_types_get(&owner_file, &owner_scope, prop)
+                .or_else(|| self.scoped_receiver_types_get(&owner_file, recv, prop))
+                .map(str::to_string)
+                .or_else(|| {
+                    self.declared_types_get(
+                        &owner_file,
+                        Some(&owner_scope),
+                        prop,
+                        DeclaredSlot::Type,
+                    )
+                    .or_else(|| {
+                        self.declared_types_get(&owner_file, Some(recv), prop, DeclaredSlot::Type)
+                    })
+                    .and_then(Self::admissible_nominal_type)
+                });
             if let Some(prop_type) = prop_type {
-                Self::bind_receiver(
-                    &mut self.scoped_receiver_types,
-                    &mut self.poisoned_receiver_keys,
-                    format!("{}:{}:{}", ext.file_path, scope, local),
-                    &prop_type,
-                );
+                self.bind_scoped_receiver(&ext.file_path, scope, local, &prop_type);
             }
         }
     }
@@ -644,7 +643,8 @@ impl Resolver {
             .file_symbols
             .as_untracked()
             .keys()
-            .filter_map(|path| {
+            .filter_map(|&pid| {
+                let path = self.resolve_path(pid);
                 let dir = path.strip_suffix("/__init__.py")?;
                 dir.rsplit('/').next().map(str::to_string)
             })
@@ -659,6 +659,7 @@ impl Resolver {
             .file_symbols
             .as_untracked()
             .keys()
+            .map(|&pid| self.resolve_path(pid))
             .filter(|path| {
                 matches!(
                     path.rsplit('.').next(),
@@ -675,6 +676,7 @@ impl Resolver {
             .file_symbols
             .as_untracked()
             .keys()
+            .map(|&pid| self.resolve_path(pid))
             .filter(|path| {
                 matches!(
                     path.rsplit('.').next(),
@@ -718,7 +720,8 @@ impl Resolver {
         index_go_model: bool,
     ) {
         let family = LangFamily::from_lang(&ext.language);
-        let mut file_syms = Vec::new();
+        let file_id = self.interner.intern_path(&ext.file_path);
+        let mut file_syms: Vec<SymbolStrId> = Vec::with_capacity(ext.symbols.len());
         let overloads_by_signature = matches!(
             ext.language.as_str(),
             "kotlin" | "swift" | "java" | "csharp" | "scala"
@@ -756,6 +759,8 @@ impl Resolver {
             })
             .unwrap_or_default();
         for sym in &ext.symbols {
+            let name_id = self.interner.intern_str(&sym.name);
+            let qname_id = self.interner.intern_str(&sym.qualified_name);
             if family == LangFamily::Rust {
                 if let Some(signature) = &sym.signature {
                     self.rust_signatures.insert(
@@ -768,19 +773,19 @@ impl Resolver {
                 && Self::visibility_is_enforced(family)
                 && (family != LangFamily::JsTs || Self::is_js_module(ext))
             {
-                self.unexported_symbols
-                    .insert((ext.file_path.clone(), sym.qualified_name.clone()));
+                self.unexported_symbols.insert((file_id, qname_id));
             }
             let canonical =
                 devmap_extract::model::cfg_canonical(sym.qualified_name.as_str(), &file_names);
-            let identity: Arc<str> = if canonical != sym.qualified_name
+            let identity_str = if canonical != sym.qualified_name
                 && !sym_chains.is_empty()
                 && sym_chains.get(canonical) != sym_chains.get(sym.qualified_name.as_str())
             {
-                Arc::from(sym.qualified_name.as_str())
+                sym.qualified_name.as_str()
             } else {
-                Arc::from(canonical)
+                canonical
             };
+            let identity_id = self.interner.intern_str(identity_str);
             if overloads_by_signature
                 && matches!(sym.kind, SymbolKind::Function | SymbolKind::Method)
                 && callable_names.get(sym.qualified_name.as_str()) > Some(&1)
@@ -792,15 +797,12 @@ impl Resolver {
                 self.shared_identities
                     .insert((ext.file_path.clone(), sym.qualified_name.clone()));
             }
-            self.symbol_index
-                .entry(sym.name.clone())
-                .or_default()
-                .push((
-                    ext.file_path.clone(),
-                    sym.kind,
-                    family,
-                    Arc::clone(&identity),
-                ));
+            self.symbol_index.entry(name_id).or_default().push((
+                file_id,
+                sym.kind,
+                family,
+                identity_id,
+            ));
             let is_swift_enum_case = family == LangFamily::Swift
                 && sym.kind == SymbolKind::Field
                 && !sym.is_member_property();
@@ -818,6 +820,7 @@ impl Resolver {
                         }
                     })
                 {
+                    let type_id = self.interner.intern_str(type_name);
                     let target_map = if sym.kind == SymbolKind::Field && !is_swift_enum_case {
                         &mut self.type_fields
                     } else {
@@ -830,9 +833,9 @@ impl Resolver {
                         }
                     }
                     target_map
-                        .entry((family, type_name.to_string(), sym.name.clone()))
+                        .entry((family, type_id, name_id))
                         .or_default()
-                        .push((ext.file_path.clone(), sym.qualified_name.clone()));
+                        .push((file_id, qname_id));
                 }
             }
             if let Some(written) = &sym.return_type {
@@ -841,36 +844,31 @@ impl Resolver {
                     written.clone(),
                 );
             }
-            self.symbol_index
-                .entry(sym.qualified_name.clone())
-                .or_default()
-                .push((
-                    ext.file_path.clone(),
-                    sym.kind,
-                    family,
-                    Arc::clone(&identity),
-                ));
+            self.symbol_index.entry(qname_id).or_default().push((
+                file_id,
+                sym.kind,
+                family,
+                identity_id,
+            ));
             self.qualified_names
-                .entry((ext.file_path.clone(), sym.name.clone()))
+                .entry((file_id, name_id))
                 .and_modify(|known| {
-                    if known.as_deref() != Some(identity.as_ref()) {
+                    if *known != Some(identity_id) {
                         *known = None;
                     }
                 })
-                .or_insert_with(|| Some(Arc::clone(&identity)));
-            let parent = self
+                .or_insert(Some(identity_id));
+            let default_parent_id = self
+                .interner
+                .intern_str(sym.parent_symbol.as_deref().unwrap_or(&ext.file_path));
+            let parent_id = *self
                 .symbol_parents
-                .entry((ext.file_path.clone(), sym.qualified_name.clone()))
-                .or_insert_with(|| {
-                    sym.parent_symbol
-                        .clone()
-                        .unwrap_or_else(|| ext.file_path.clone())
-                })
-                .clone();
+                .entry((file_id, qname_id))
+                .or_insert(default_parent_id);
             self.scope_children
-                .entry((ext.file_path.clone(), parent, sym.name.clone()))
+                .entry((file_id, parent_id, name_id))
                 .or_default()
-                .push((sym.kind, Arc::clone(&identity)));
+                .push((sym.kind, identity_id));
             if matches!(sym.kind, SymbolKind::MarkupAnchor | SymbolKind::StyleRule) {
                 let declaring = self.selector_symbols.entry(sym.name.clone()).or_default();
                 if !declaring.iter().any(|known| known.file == ext.file_path) {
@@ -880,13 +878,13 @@ impl Resolver {
                     });
                 }
             }
-            file_syms.push(sym.name.clone());
+            file_syms.push(name_id);
         }
         if family == LangFamily::CStyle {
             for qname in &ext.tu_private_statics {
                 let identity = devmap_extract::model::cfg_canonical(qname.as_str(), &file_names);
-                self.unexported_symbols
-                    .insert((ext.file_path.clone(), identity.to_string()));
+                let identity_id = self.interner.intern_str(identity);
+                self.unexported_symbols.insert((file_id, identity_id));
             }
             if !ext.cpp_namespace_scopes.is_empty()
                 && !cpp_using::is_cpp_header_file(&ext.file_path)
@@ -903,21 +901,22 @@ impl Resolver {
                             sym.qualified_name.as_str(),
                             &file_names,
                         );
-                        self.unexported_symbols
-                            .insert((ext.file_path.clone(), identity.to_string()));
+                        let identity_id = self.interner.intern_str(identity);
+                        self.unexported_symbols.insert((file_id, identity_id));
                     }
                 }
             }
         }
-        self.file_symbols.insert(ext.file_path.clone(), file_syms);
+        self.file_symbols.insert(file_id, file_syms);
         self.index_entry_names(ext);
         for (scope, local) in &ext.scope_locals {
             if local.starts_with(|c: char| c.is_ascii_uppercase()) {
                 self.uppercase_local_names
                     .insert((ext.file_path.clone(), local.clone()));
             }
-            self.scope_locals
-                .insert((ext.file_path.clone(), scope.clone(), local.clone()));
+            let sid = self.interner.intern_str(scope);
+            let lid = self.interner.intern_str(local);
+            self.scope_locals.insert((file_id, sid, lid));
         }
         // With the scope locals, and before any file's imports are bound: what a
         // star import takes from this file depends on both.
@@ -1215,15 +1214,25 @@ impl Resolver {
                 continue;
             };
             let summary = (
-                binding.declared_type.clone(),
-                binding.initializer.clone(),
-                binding.element_of.clone(),
+                binding
+                    .declared_type
+                    .as_deref()
+                    .map(|s| self.interner.intern_str(s)),
+                binding
+                    .initializer
+                    .as_deref()
+                    .map(|s| self.interner.intern_str(s)),
+                binding
+                    .element_of
+                    .as_deref()
+                    .map(|s| self.interner.intern_str(s)),
             );
             per_key
                 .entry((scope.to_string(), binding.name.clone()))
                 .or_default()
                 .push((binding.start_byte, summary));
         }
+        let file_id = self.interner.intern_path(&ext.file_path);
         for ((scope, name), mut entries) in per_key {
             entries.sort_by_key(|(start_byte, _)| *start_byte);
             let mut compressed: Vec<(usize, RustLocalSummary)> = Vec::new();
@@ -1235,8 +1244,10 @@ impl Resolver {
                 }
                 compressed.push((start_byte, summary));
             }
+            let sid = self.interner.intern_str(&scope);
+            let nid = self.interner.intern_str(&name);
             self.rust_local_bindings
-                .insert((ext.file_path.clone(), scope, name), compressed);
+                .insert((file_id, sid, nid), compressed);
         }
     }
 
@@ -1470,9 +1481,9 @@ impl Resolver {
                             if ext.language == "rust" {
                                 self.rust_declared_file_level(file, name)
                             } else {
-                                self.file_symbols
-                                    .get(file)
-                                    .is_some_and(|symbols| symbols.iter().any(|s| s == name))
+                                self.file_symbols_get(file).is_some_and(|symbols| {
+                                    symbols.iter().any(|&s| self.resolve_str(s) == name)
+                                })
                             }
                         });
                     // The barrel's own statement, used before the
@@ -1700,15 +1711,16 @@ impl Resolver {
                 if alias == Some(STAR_IMPORT) {
                     for file in targets.iter().filter(|file| **file != ext.file_path) {
                         let listed = self.python_literal_all(file);
-                        for symbol in self.file_symbols.get(file).into_iter().flatten() {
+                        for &symbol_id in self.file_symbols_get(file).into_iter().flatten() {
+                            let symbol = self.resolve_str(symbol_id);
                             let taken = match &listed {
-                                Some(names) => names.contains(symbol.as_str()),
+                                Some(names) => names.contains(symbol),
                                 None => !symbol.starts_with('_'),
                             };
                             if taken && self.declared_at_file_level(file, symbol) {
                                 file_bindings
-                                    .entry(symbol.clone())
-                                    .or_insert_with(|| (file.clone(), symbol.clone()));
+                                    .entry(symbol.to_string())
+                                    .or_insert_with(|| (file.clone(), symbol.to_string()));
                             }
                         }
                     }
@@ -1754,8 +1766,9 @@ impl Resolver {
                         if file == &ext.file_path {
                             continue;
                         }
-                        if let Some(syms) = self.file_symbols.get(file) {
-                            for name in syms {
+                        if let Some(syms) = self.file_symbols_get(file) {
+                            for &name_id in syms {
+                                let name = self.resolve_str(name_id);
                                 if ext.language == "rust" {
                                     let visible = self
                                         .rust_site_scope
@@ -1772,12 +1785,12 @@ impl Resolver {
                                     if shadowed(name) || !visible {
                                         continue;
                                     }
-                                    propose_rust(name, Some((file.clone(), name.clone())));
+                                    propose_rust(name, Some((file.clone(), name.to_string())));
                                     continue;
                                 }
                                 file_bindings
-                                    .entry(name.clone())
-                                    .or_insert_with(|| (file.clone(), name.clone()));
+                                    .entry(name.to_string())
+                                    .or_insert_with(|| (file.clone(), name.to_string()));
                             }
                         }
                         if ext.language == "rust"
@@ -2003,8 +2016,20 @@ impl Resolver {
             }
         }
         if !file_bindings.is_empty() {
-            self.import_bindings
-                .insert(ext.file_path.clone(), file_bindings);
+            let file_id = self.interner.intern_path(&ext.file_path);
+            let interned_bindings: BTreeMap<SymbolStrId, (PathId, SymbolStrId)> = file_bindings
+                .into_iter()
+                .map(|(local, (target_file, target_sym))| {
+                    (
+                        self.interner.intern_str(&local),
+                        (
+                            self.interner.intern_path(&target_file),
+                            self.interner.intern_str(&target_sym),
+                        ),
+                    )
+                })
+                .collect();
+            self.import_bindings.insert(file_id, interned_bindings);
         }
         if !file_path_modules.is_empty() {
             self.path_module_bindings
@@ -2202,9 +2227,9 @@ impl Resolver {
         // symbol: 44% of the profiler samples under `index_extractions` in a
         // build of this repository.
         let declared_types = DeclaredTypes::of(ext);
-        let mut explicit_jsts_annotations: std::collections::HashSet<String> =
+        let mut explicit_jsts_annotations: std::collections::HashSet<(Option<String>, String)> =
             std::collections::HashSet::new();
-        let mut jsts_call_assigned_keys: Vec<String> = Vec::new();
+        let mut jsts_call_assigned_keys: Vec<(Option<String>, String)> = Vec::new();
         let calls = CallIndex::new(&ext.calls);
         for reference in &ext.references {
             let Some(raw_receiver) = &reference.assigned_to else {
@@ -2221,32 +2246,31 @@ impl Resolver {
                                 .and_then(|s| self.jsts_enclosing_or_self_class(&ext.file_path, s))
                                 .map(|owner| format!("{}::{}", ext.file_path, owner));
                             if let Some(target_scope) = owner_scope.as_deref().or(scope) {
-                                let key =
-                                    format!("{}:{}:{}@elem", ext.file_path, target_scope, stripped);
-                                Self::bind_receiver(
-                                    &mut self.declared_types,
-                                    &mut self.poisoned_receiver_keys,
-                                    key,
+                                self.bind_declared_type(
+                                    &ext.file_path,
+                                    Some(target_scope),
+                                    stripped,
+                                    DeclaredSlot::Elem,
                                     &reference.name,
                                 );
                             }
                         } else {
                             let scope = reference.enclosing_symbol.as_deref();
                             if let Some(scope) = scope {
-                                let key = format!("{}:{}:{}@elem", ext.file_path, scope, stripped);
-                                Self::bind_receiver(
-                                    &mut self.declared_types,
-                                    &mut self.poisoned_receiver_keys,
-                                    key,
+                                self.bind_declared_type(
+                                    &ext.file_path,
+                                    Some(scope),
+                                    stripped,
+                                    DeclaredSlot::Elem,
                                     &reference.name,
                                 );
                             }
                             if scope.is_none() || scope == Some(ext.file_path.as_str()) {
-                                let key = format!("{}:{}@elem", ext.file_path, stripped);
-                                Self::bind_receiver(
-                                    &mut self.declared_types,
-                                    &mut self.poisoned_receiver_keys,
-                                    key,
+                                self.bind_declared_type(
+                                    &ext.file_path,
+                                    None,
+                                    stripped,
+                                    DeclaredSlot::Elem,
                                     &reference.name,
                                 );
                             }
@@ -2295,10 +2319,8 @@ impl Resolver {
                     let target_scope = owner_scope.as_deref().or(scope);
                     if reference.kind == ReferenceKind::Call {
                         if let Some(target_scope) = target_scope {
-                            jsts_call_assigned_keys.push(format!(
-                                "{}:{}:{}@type",
-                                ext.file_path, target_scope, receiver
-                            ));
+                            jsts_call_assigned_keys
+                                .push((Some(target_scope.to_string()), receiver.to_string()));
                         }
                     } else if (reference.kind == ReferenceKind::Type
                         || (reference.kind == ReferenceKind::Constructor
@@ -2306,19 +2328,26 @@ impl Resolver {
                         && !reference.name.is_empty()
                     {
                         if let Some(target_scope) = target_scope {
-                            let key =
-                                format!("{}:{}:{}@type", ext.file_path, target_scope, receiver);
                             if reference.kind == ReferenceKind::Type && !is_js_literal_slot {
-                                explicit_jsts_annotations.insert(key.clone());
+                                explicit_jsts_annotations
+                                    .insert((Some(target_scope.to_string()), receiver.to_string()));
                             }
-                            let compatible = self.declared_types.get(&key).is_some_and(|prev| {
-                                Self::jsts_compatible_declared_type(prev, &reference.name)
-                            });
+                            let compatible = self
+                                .declared_types_get(
+                                    &ext.file_path,
+                                    Some(target_scope),
+                                    receiver,
+                                    DeclaredSlot::Type,
+                                )
+                                .is_some_and(|prev| {
+                                    Self::jsts_compatible_declared_type(prev, &reference.name)
+                                });
                             if !compatible {
-                                Self::bind_receiver(
-                                    &mut self.declared_types,
-                                    &mut self.poisoned_receiver_keys,
-                                    key,
+                                self.bind_declared_type(
+                                    &ext.file_path,
+                                    Some(target_scope),
+                                    receiver,
+                                    DeclaredSlot::Type,
                                     &reference.name,
                                 );
                             }
@@ -2330,11 +2359,10 @@ impl Resolver {
                     let scope = reference.enclosing_symbol.as_deref();
                     if let Some(scope) = scope {
                         jsts_call_assigned_keys
-                            .push(format!("{}:{}:{}@type", ext.file_path, scope, receiver));
+                            .push((Some(scope.to_string()), receiver.to_string()));
                     }
                     if scope.is_none() || scope == Some(ext.file_path.as_str()) {
-                        jsts_call_assigned_keys
-                            .push(format!("{}:{}@type", ext.file_path, receiver));
+                        jsts_call_assigned_keys.push((None, receiver.to_string()));
                     }
                 }
             }
@@ -2354,21 +2382,10 @@ impl Resolver {
                     {
                         let file = ext.file_path.as_str();
                         let owner_scope = format!("{file}::{owner}");
-                        let bare_key = format!("{file}:{owner_scope}:{field}");
-                        let sigil_key = format!("{file}:{owner_scope}:@{field}");
+                        let sigil_field = format!("@{field}");
                         let ty = reference.name.as_str();
-                        Self::bind_receiver(
-                            &mut self.scoped_receiver_types,
-                            &mut self.poisoned_receiver_keys,
-                            bare_key,
-                            ty,
-                        );
-                        Self::bind_receiver(
-                            &mut self.scoped_receiver_types,
-                            &mut self.poisoned_receiver_keys,
-                            sigil_key,
-                            ty,
-                        );
+                        self.bind_scoped_receiver(file, &owner_scope, field, ty);
+                        self.bind_scoped_receiver(file, &owner_scope, &sigil_field, ty);
                         continue;
                     }
                 }
@@ -2466,29 +2483,32 @@ impl Resolver {
                 // package called `Foo` and a type called `Foo` cannot
                 // overwrite one another.
                 let slot = if reference.kind == ReferenceKind::TypeQualifier {
-                    "@mod"
+                    DeclaredSlot::Mod
                 } else {
-                    "@type"
+                    DeclaredSlot::Type
                 };
                 let is_explicit_jsts = family == LangFamily::JsTs
                     && reference.kind == ReferenceKind::Type
                     && !is_js_literal_slot;
                 let scope = reference.enclosing_symbol.as_deref();
                 if let Some(scope) = scope {
-                    let key = format!("{}:{}:{}{}", ext.file_path, scope, receiver, slot);
                     if is_explicit_jsts {
-                        explicit_jsts_annotations.insert(key.clone());
+                        explicit_jsts_annotations
+                            .insert((Some(scope.to_string()), receiver.to_string()));
                     }
                     let compatible = family == LangFamily::JsTs
-                        && slot == "@type"
-                        && self.declared_types.get(&key).is_some_and(|prev| {
-                            Self::jsts_compatible_declared_type(prev, &reference.name)
-                        });
+                        && slot == DeclaredSlot::Type
+                        && self
+                            .declared_types_get(&ext.file_path, Some(scope), receiver, slot)
+                            .is_some_and(|prev| {
+                                Self::jsts_compatible_declared_type(prev, &reference.name)
+                            });
                     if !compatible {
-                        Self::bind_receiver(
-                            &mut self.declared_types,
-                            &mut self.poisoned_receiver_keys,
-                            key,
+                        self.bind_declared_type(
+                            &ext.file_path,
+                            Some(scope),
+                            receiver,
+                            slot,
                             &reference.name,
                         );
                     }
@@ -2498,20 +2518,22 @@ impl Resolver {
                         || scope.is_none()
                         || scope == Some(ext.file_path.as_str()));
                 if write_file_fallback {
-                    let key = format!("{}:{}{}", ext.file_path, receiver, slot);
                     if is_explicit_jsts {
-                        explicit_jsts_annotations.insert(key.clone());
+                        explicit_jsts_annotations.insert((None, receiver.to_string()));
                     }
                     let compatible = family == LangFamily::JsTs
-                        && slot == "@type"
-                        && self.declared_types.get(&key).is_some_and(|prev| {
-                            Self::jsts_compatible_declared_type(prev, &reference.name)
-                        });
+                        && slot == DeclaredSlot::Type
+                        && self
+                            .declared_types_get(&ext.file_path, None, receiver, slot)
+                            .is_some_and(|prev| {
+                                Self::jsts_compatible_declared_type(prev, &reference.name)
+                            });
                     if !compatible {
-                        Self::bind_receiver(
-                            &mut self.declared_types,
-                            &mut self.poisoned_receiver_keys,
-                            key,
+                        self.bind_declared_type(
+                            &ext.file_path,
+                            None,
+                            receiver,
+                            slot,
                             &reference.name,
                         );
                     }
@@ -2520,13 +2542,13 @@ impl Resolver {
             if is_js_builtin_slot || is_js_literal_slot {
                 continue;
             }
-            let Some(candidates) = self.symbol_index.get(&reference.name) else {
+            let Some(candidates) = self.symbol_index_get(&reference.name) else {
                 continue;
             };
             let types: Vec<_> = candidates
                 .iter()
-                .filter(|(path, kind, candidate_family, identity)| {
-                    family.admits(*candidate_family)
+                .filter(|&&(path, kind, candidate_family, identity)| {
+                    family.admits(candidate_family)
                             && matches!(kind, SymbolKind::Class | SymbolKind::Struct)
                             // Swift: a `private`/`fileprivate` type of another
                             // file is not a type this file can write, so it
@@ -2535,11 +2557,11 @@ impl Resolver {
                                 || self.candidate_is_visible_from(
                                     family,
                                     &ext.file_path,
-                                    path,
-                                    identity,
+                                    self.resolve_path(path),
+                                    self.resolve_str(identity),
                                 ))
                 })
-                .map(|(path, kind, _, _)| (path, kind))
+                .map(|&(path, kind, _, _)| (path, kind))
                 .collect();
             // Python says which class a name is — this file's own `class`
             // statement, else the import that bound it — so a name more
@@ -2568,11 +2590,11 @@ impl Resolver {
                     .is_some_and(|qualifier| {
                         let root = qualifier.split('.').next().unwrap_or(qualifier);
                         let declares_class = |name: &str| {
-                            self.symbol_index.get(name).into_iter().flatten().any(
-                                |(path, kind, candidate_family, _)| {
-                                    *path == ext.file_path
-                                        && *kind == SymbolKind::Class
-                                        && *candidate_family == LangFamily::Python
+                            self.symbol_index_get(name).into_iter().flatten().any(
+                                |&(path, kind, candidate_family, _)| {
+                                    self.resolve_path(path) == ext.file_path
+                                        && kind == SymbolKind::Class
+                                        && candidate_family == LangFamily::Python
                                 },
                             )
                         };
@@ -2607,27 +2629,26 @@ impl Resolver {
                     .is_some();
             if (types.len() == 1 && !class_attribute) || python_names_one_class {
                 if let Some(scope) = reference.enclosing_symbol.as_deref() {
-                    Self::bind_receiver(
-                        &mut self.scoped_receiver_types,
-                        &mut self.poisoned_receiver_keys,
-                        format!("{}:{}:{}", ext.file_path, scope, receiver),
-                        &reference.name,
-                    );
+                    self.bind_scoped_receiver(&ext.file_path, scope, receiver, &reference.name);
                 }
                 if !is_type_scope {
-                    Self::bind_receiver(
-                        &mut self.receiver_types,
-                        &mut self.poisoned_receiver_keys,
-                        format!("{}:{}", ext.file_path, receiver),
-                        &reference.name,
-                    );
+                    self.bind_file_receiver(&ext.file_path, receiver, &reference.name);
                 }
             }
         }
-        for key in jsts_call_assigned_keys {
-            if !explicit_jsts_annotations.contains(&key) {
-                self.declared_types.remove(&key);
-                self.poisoned_receiver_keys.insert(key);
+        for (scope, receiver) in jsts_call_assigned_keys {
+            if !explicit_jsts_annotations.contains(&(scope.clone(), receiver.clone())) {
+                let pid = self.interner.intern_path(&ext.file_path);
+                let sid = scope.as_deref().map(|s| self.interner.intern_str(s));
+                let vid = self.interner.intern_str(&receiver);
+                self.declared_types
+                    .remove(&(pid, sid, vid, DeclaredSlot::Type));
+                self.poisoned_receiver_keys.insert(ReceiverKey::declared(
+                    pid,
+                    sid,
+                    vid,
+                    DeclaredSlot::Type,
+                ));
             }
         }
         self.index_module_value_types(ext, family);
@@ -2668,21 +2689,15 @@ impl Resolver {
             };
             let field = reference.name.as_str();
             let file = ext.file_path.as_str();
-            let field_type = [
-                format!("{file}:{file}::{type_name}:{field}"),
-                format!("{file}:{type_name}:{field}"),
-            ]
-            .into_iter()
-            .find_map(|key| self.scoped_receiver_types.get(&key).cloned());
+            let owner_scope = format!("{file}::{type_name}");
+            let field_type = self
+                .scoped_receiver_types_get(file, &owner_scope, field)
+                .or_else(|| self.scoped_receiver_types_get(file, &type_name, field))
+                .map(str::to_string);
             let Some(field_type) = field_type else {
                 continue;
             };
-            Self::bind_receiver(
-                &mut self.scoped_receiver_types,
-                &mut self.poisoned_receiver_keys,
-                format!("{file}:{caller}:{local}"),
-                &field_type,
-            );
+            self.bind_scoped_receiver(file, caller, local, &field_type);
         }
     }
 
@@ -3118,9 +3133,12 @@ impl Resolver {
             if local != export.exported_name
                 && export.exported_name != "default"
                 && self
-                    .file_symbols
-                    .get(&ext.file_path)
-                    .is_some_and(|symbols| symbols.iter().any(|symbol| symbol == local))
+                    .file_symbols_get(&ext.file_path)
+                    .is_some_and(|symbols| {
+                        symbols
+                            .iter()
+                            .any(|&symbol| self.resolve_str(symbol) == local)
+                    })
             {
                 hops.entry(format!("{}::{}", ext.file_path, export.exported_name))
                     .or_insert((ext.file_path.clone(), local.to_string()));
@@ -3364,7 +3382,8 @@ impl Resolver {
                 complete = false;
                 continue;
             };
-            for name in self.file_symbols.get(&globbed).into_iter().flatten() {
+            for &name_id in self.file_symbols_get(&globbed).into_iter().flatten() {
+                let name = self.resolve_str(name_id);
                 if root_blocked.contains(name)
                     || Self::glob_name_collides(
                         &self.rust_restricted_claims,
@@ -3380,7 +3399,7 @@ impl Resolver {
                     continue;
                 }
                 published
-                    .entry(name.clone())
+                    .entry(name.to_string())
                     .and_modify(|declarer| {
                         if declarer.as_deref() != Some(globbed.as_str()) {
                             *declarer = None;
@@ -3623,7 +3642,8 @@ impl Resolver {
                     })
                     .or_insert(declarer);
             };
-            for name in self.file_symbols.get(globbed).into_iter().flatten() {
+            for &name_id in self.file_symbols_get(globbed).into_iter().flatten() {
+                let name = self.resolve_str(name_id);
                 if self.declared_at_file_level(globbed, name) {
                     merge(name, Some(globbed.clone()));
                 }
@@ -4003,19 +4023,20 @@ impl Resolver {
             if private_glob {
                 return None;
             }
-            for name in self.file_symbols.get(file).into_iter().flatten() {
+            for &name_id in self.file_symbols_get(file).into_iter().flatten() {
+                let name = self.resolve_str(name_id);
                 let visible = scope
                     .root_decl(name)
                     .is_some_and(|decl| self.rust_decl_is_visible_to(importer, file, &decl.vis));
                 if visible {
                     names
-                        .entry(name.clone())
+                        .entry(name.to_string())
                         .and_modify(|bound| {
                             if bound.as_ref().is_some_and(|(declarer, _)| declarer != file) {
                                 *bound = None;
                             }
                         })
-                        .or_insert_with(|| Some((file.to_string(), name.clone())));
+                        .or_insert_with(|| Some((file.to_string(), name.to_string())));
                 }
             }
             // Present, but from a declaration this walk does not name.
@@ -4190,17 +4211,25 @@ impl Resolver {
         let glob_symbols: BTreeMap<String, Vec<String>> = self
             .file_symbols
             .iter()
-            .map(|(file, names)| {
+            .map(|(&file_id, names)| {
+                let file = self.resolve_path(file_id);
                 let is_rust = file.ends_with(".rs") || self.rust_site_scope.contains_key(file);
                 if !is_rust {
-                    return (file.clone(), names.clone());
+                    return (
+                        file.to_string(),
+                        names
+                            .iter()
+                            .map(|&name| self.resolve_str(name).to_string())
+                            .collect(),
+                    );
                 }
                 let filtered = names
                     .iter()
+                    .map(|&name| self.resolve_str(name))
                     .filter(|name| self.rust_declared_file_level(file, name))
-                    .cloned()
+                    .map(str::to_string)
                     .collect();
-                (file.clone(), filtered)
+                (file.to_string(), filtered)
             })
             .collect();
         let cutoff = Self::expand_glob_hops_with_claims(
@@ -4240,18 +4269,18 @@ impl Resolver {
                 // `import * as ns from './m'; export { ns }`) names the target
                 // module itself rather than a symbol called `*`.
                 if name == "*" {
-                    if self.file_symbols.contains_key(file) {
+                    if self.file_symbols_contains(file) {
                         terminal = Some(next);
                     }
                     break;
                 }
                 // The file this hop names declares the symbol itself, so the
                 // walk is over and this is the answer.
-                if self
-                    .file_symbols
-                    .get(file)
-                    .is_some_and(|symbols| symbols.iter().any(|symbol| symbol == name))
-                {
+                if self.file_symbols_get(file).is_some_and(|symbols| {
+                    symbols
+                        .iter()
+                        .any(|&symbol| self.resolve_str(symbol) == name)
+                }) {
                     terminal = Some(next);
                     break;
                 }
@@ -4267,9 +4296,9 @@ impl Resolver {
     }
 
     pub(super) fn rust_corpus_declares_type(&self, name: &str) -> bool {
-        self.symbol_index.get(name).is_some_and(|hits| {
-            hits.iter().any(|(_, kind, candidate_family, _)| {
-                LangFamily::Rust.admits(*candidate_family)
+        self.symbol_index_get(name).is_some_and(|hits| {
+            hits.iter().any(|&(_, kind, candidate_family, _)| {
+                LangFamily::Rust.admits(candidate_family)
                     && matches!(
                         kind,
                         SymbolKind::Struct
