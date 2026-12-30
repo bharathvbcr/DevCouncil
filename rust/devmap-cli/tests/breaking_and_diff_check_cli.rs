@@ -942,6 +942,35 @@ fn an_express_handler_is_looked_up_in_the_module_that_it_is_imported_from() {
     }
 }
 
+/// The earlier handler is in a package that is not in the repository. The one
+/// function of its name here is another one: what that wrote out is a guess, which
+/// can withhold the verdict and never blocks.
+#[test]
+fn a_namesake_of_a_handler_that_was_not_found_does_not_block() {
+    let app = |handler: &str, module: &str| {
+        format!(
+            "import express from 'express';\nimport {{ {handler} }} from '{module}';\n\
+             const app = express();\napp.get('/api/me', {handler});\n"
+        )
+    };
+    let (from, to) = (app("getMe", "accounts-pkg"), app("getMeV2", "./h"));
+    let base = [
+        ("s.ts", from.as_str()),
+        (
+            "h.ts",
+            "export function getMeV2() {\n  return { name: 1 };\n}\n",
+        ),
+        (
+            "svc/other.ts",
+            "export function getMe() {\n  return { name: 1, zip: 1 };\n}\n",
+        ),
+        ("web.ts", &web_client("zip")),
+    ];
+    let client = web_client("zip + 1");
+    let head = [("s.ts", to.as_str()), ("web.ts", &client)];
+    assert_eq!(verdict_of("namesake", &base, &head), UNPROVEN);
+}
+
 /// As above, for a decorator that moves.
 #[test]
 fn a_flask_route_that_moves_to_another_handler_is_compared_with_the_earlier_one() {

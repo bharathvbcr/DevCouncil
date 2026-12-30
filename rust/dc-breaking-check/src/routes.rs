@@ -581,7 +581,14 @@ impl<'a> Versions<'a> {
 
     /// What a handler that a file no longer binds was before the change: one text
     /// for each declaration that it can be, and none when it cannot be told.
-    fn handler_before(&mut self, dropped: &Dropped<'_>, now: &[&Binding]) -> Vec<HandlerText> {
+    ///
+    /// The flag says that they were found where the registration takes the name
+    /// from. Otherwise they only share it, and are a guess.
+    fn handler_before(
+        &mut self,
+        dropped: &Dropped<'_>,
+        now: &[&Binding],
+    ) -> (Vec<HandlerText>, bool) {
         let (path, binding) = (dropped.path, dropped.binding);
         let name = binding.handler.as_str();
         if name.is_empty() {
@@ -589,12 +596,12 @@ impl<'a> Versions<'a> {
             let stays = now.iter().any(|now| binding.wraps(&now.handler));
             let known = stays || binding.is_inline;
             let text = known.then(|| binding.arguments.clone());
-            return text.into_iter().collect();
+            return (text.into_iter().collect(), true);
         }
         if binding.module.is_none() {
             match self.declared_before(path, name) {
                 Some(found) if found.is_empty() => {}
-                found => return found.unwrap_or_default(),
+                found => return (found.unwrap_or_default(), true),
             }
         }
         let graph = self.graph;
@@ -614,19 +621,19 @@ impl<'a> Versions<'a> {
                 let of_module = all.iter().filter(|(_, key)| is_module(key));
                 let of_module = Vec::from_iter(of_module.map(|(path, _)| *path));
                 if of_module.len() > MAX_HANDLER_FILES {
-                    return Vec::new();
+                    return (Vec::new(), false);
                 }
                 let found = self.all_declared_before(of_module, name);
                 if !found.is_empty() {
-                    return found;
+                    return (found, true);
                 }
             }
         }
         if files.len() > MAX_HANDLER_FILES {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         files.extend(changed);
-        self.all_declared_before(files, name)
+        (self.all_declared_before(files, name), false)
     }
 
     /// The `file_key` of a file before the change.
@@ -701,12 +708,11 @@ impl<'a> Versions<'a> {
             if rebound.now.iter().any(|b| b.wraps(name)) {
                 continue;
             }
-            let old = self.handler_before(dropped, &rebound.now);
-            if old.is_empty() {
+            let (old, is_placed) = self.handler_before(dropped, &rebound.now);
+            if old.is_empty() || !is_placed {
                 edit.appeared = Some(now.clone());
-                continue;
             }
-            let is_known = old.len() == 1 && dropped.replaced;
+            let is_known = is_placed && old.len() == 1 && dropped.replaced;
             let old = HandlerText::join(old);
             edit.lose(&old, &now);
             if is_known {

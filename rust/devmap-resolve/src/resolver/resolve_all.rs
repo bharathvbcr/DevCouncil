@@ -326,8 +326,8 @@ use devmap_extract::par_try_map_largest_first;
 ///
 /// 53 also covers const object fields: a `ReferenceKind::Name` read of a static
 /// key of a module-level `const` object literal or `StyleSheet.create({...})`
-/// resolves to its `SymbolKind::Field` symbol (`SameFile` or `ImportScoped`),
-/// while a `Call` on a data field continues to abstain. Stored JS/TS/TSX edges and
+/// resolves to its `SymbolKind::Field` symbol (`SameFile` or `ImportScoped`, and
+/// `ReceiverType` for `this.key` in a method of the object), while a `Call` on a data field continues to abstain. Stored JS/TS/TSX edges and
 /// unresolved rows of such files are stale.
 ///
 /// Under the same number: a split-file method's `Contains` edge no longer names

@@ -195,12 +195,15 @@ fn receiver<'a>(arguments: &'a str, handler: &str) -> &'a str {
     let is_part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
     let mut found = arguments.rmatch_indices(handler).filter_map(|(at, _)| {
         let before = arguments[..at].strip_suffix('.')?;
-        let ends = !arguments[at + handler.len()..].starts_with(is_part);
+        // Asked first: only the match that is returned is scanned backwards.
+        if arguments[at + handler.len()..].starts_with(is_part) {
+            return None;
+        }
         let start = before.rfind(|c| !is_part(c) && c != '.');
         let start = start.map_or(0, |at| {
             at + before[at..].chars().next().map_or(1, char::len_utf8)
         });
-        ends.then_some(&before[start..])
+        Some(&before[start..])
     });
     found.next().unwrap_or("")
 }

@@ -1346,6 +1346,10 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// payload lacks those field symbols and `JsObjectPart::Field` facts. The keys
 /// take the room a file's declarations leave under `MAX_FILE_SYMBOLS`; past it
 /// the file is `Partial` over the dropped ones.
+///
+/// 160 also marks a Rust test function by the span of its item, so a production
+/// function of the same name is no longer marked, and records the declaration's
+/// own name of a JS/TS const that is exported under two names.
 pub const EXTRACTION_SCHEMA_VERSION: &str = "160";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
