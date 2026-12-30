@@ -666,6 +666,26 @@ fn contains_edges(edges: &[ResolvedEdge]) -> Vec<(&str, &str, &str)> {
         .collect()
 }
 
+/// The `Contains` edges whose source is neither their file nor a symbol the
+/// index holds for it.
+#[cfg(feature = "parse")]
+fn dangling_contains_sources<'a>(
+    resolver: &Resolver,
+    edges: &'a [ResolvedEdge],
+) -> Vec<(&'a str, &'a str, &'a str)> {
+    contains_edges(edges)
+        .into_iter()
+        .filter(|(file, source, _)| {
+            source != file
+                && !resolver
+                    .symbol_index_get(source)
+                    .into_iter()
+                    .flatten()
+                    .any(|(path, ..)| resolver.resolve_path(*path) == *file)
+        })
+        .collect()
+}
+
 #[cfg(feature = "parse")]
 fn index_and_resolve(extractions: &[Extraction]) -> (Resolver, ResolutionResult) {
     let mut resolver = Resolver::new();
@@ -709,10 +729,7 @@ fn a_go_split_file_method_is_contained_by_its_file_alone() {
         into("policy/file.go::FileGate.Check"),
         ["policy/file.go", "policy/file.go::FileGate"]
     );
-    assert_eq!(
-        resolver.dangling_contains_sources(&result),
-        Vec::<String>::new()
-    );
+    assert_eq!(dangling_contains_sources(&resolver, &result.edges), []);
 }
 
 /// The same for a Rust `impl` of a type a sibling file declares, by an
@@ -756,8 +773,5 @@ fn a_rust_impl_of_a_type_from_elsewhere_adds_no_parent() {
         contains.contains(&("src/lib.rs", "src/lib.rs::Engine", "src/lib.rs::Engine.own")),
         "{contains:?}"
     );
-    assert_eq!(
-        resolver.dangling_contains_sources(&result),
-        Vec::<String>::new()
-    );
+    assert_eq!(dangling_contains_sources(&resolver, &result.edges), []);
 }

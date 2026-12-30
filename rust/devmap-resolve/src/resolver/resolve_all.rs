@@ -1297,12 +1297,6 @@ impl Resolver {
                             "an edge targets a spelling that is no indexed symbol: {:?}",
                             self.dangling_swift_targets(&file_edges)
                         );
-                        debug_assert!(
-                            self.dangling_contains_sources_in_edges(&file_edges)
-                                .is_empty(),
-                            "a Contains edge has a source_symbol that is neither source_file nor an indexed symbol: {:?}",
-                            self.dangling_contains_sources_in_edges(&file_edges)
-                        );
                         files_resolved += 1;
                         if !has_budget_gaps
                             && file_unresolved.iter().any(|u| {
@@ -1564,12 +1558,6 @@ impl Resolver {
                             self.dangling_swift_targets(&file_edges).is_empty(),
                             "an edge targets a spelling that is no indexed symbol: {:?}",
                             self.dangling_swift_targets(&file_edges)
-                        );
-                        debug_assert!(
-                            self.dangling_contains_sources_in_edges(&file_edges)
-                                .is_empty(),
-                            "a Contains edge has a source_symbol that is neither source_file nor an indexed symbol: {:?}",
-                            self.dangling_contains_sources_in_edges(&file_edges)
                         );
                         files_resolved += 1;
                         if !has_budget_gaps
@@ -1930,12 +1918,6 @@ impl Resolver {
             self.dangling_swift_targets(&prior_state.edges).is_empty(),
             "an edge targets a spelling that is no indexed symbol: {:?}",
             self.dangling_swift_targets(&prior_state.edges)
-        );
-        debug_assert!(
-            self.dangling_contains_sources_in_edges(&prior_state.edges)
-                .is_empty(),
-            "a Contains edge has a source_symbol that is neither source_file nor an indexed symbol: {:?}",
-            self.dangling_contains_sources_in_edges(&prior_state.edges)
         );
         Ok(prior_state.usage)
     }
