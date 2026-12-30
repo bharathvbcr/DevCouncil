@@ -1,7 +1,7 @@
 use crate::cli::Cli;
 use crate::output::{
-    emit_recovery, emit_text_footer, emit_truncation, emit_walk_incomplete, open_for_read,
-    TextFooter, WIDEN_BUDGET,
+    emit_honesty_summary, emit_recovery, emit_text_footer, emit_truncation, emit_walk_incomplete,
+    open_for_read, TextFooter, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -31,7 +31,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     } else {
         emit_literals(&report, cli.verbose);
         emit_text_footer(
-            &TextFooter::freshness_and_lane(None, Some(&store)),
+            &TextFooter::freshness_and_lane(Some(&report.source_freshness), Some(&store)),
             cli.verbose,
         )?;
     }
@@ -62,7 +62,9 @@ fn emit_literals(report: &devmap_query::LiteralReport, verbose: bool) {
         report.truncated,
         Some(WIDEN_BUDGET),
     );
-    if let Some(reason) = &report.walk_incomplete {
+    if !report.honesty.is_empty() {
+        emit_honesty_summary(&report.honesty, verbose);
+    } else if let Some(reason) = &report.walk_incomplete {
         emit_walk_incomplete(reason, verbose);
     }
     emit_recovery(report.recovery.as_ref(), None);

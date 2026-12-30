@@ -3951,7 +3951,7 @@ Candidate list to verify, not a delete list.",
         "preview" => devmap_query::contract::preview_output_schema(false),
         // Fields transcribed from `ExploreReport` in `devmap-query/src/model.rs`;
         // `required` names only what that struct always serializes.
-        "explore" => json!({
+        "explore" => devmap_query::contract::with_composite_completeness_schema(json!({
             "type": "object",
             "properties": {
                 "index_state": {"type": "string",
@@ -3978,7 +3978,7 @@ Candidate list to verify, not a delete list.",
             },
             "required": ["index_state", "query", "definitions", "limit", "blast_radius", "budget"],
             "additionalProperties": true
-        }),
+        })),
         // Fields transcribed from `AffectedTestsReport`.
         "affected" => devmap_query::contract::with_composite_completeness_schema(json!({
             "type": "object",
@@ -4649,7 +4649,7 @@ Candidate list to verify, not a delete list.",
                          "repos_total", "unavailable", "complete", "queued_ms"],
             "additionalProperties": true
         }),
-        "literals" => json!({
+        "literals" => devmap_query::contract::with_composite_completeness_schema(json!({
             "type": "object",
             "properties": {
                 "index_state": {"type": "string",
@@ -4671,14 +4671,14 @@ Candidate list to verify, not a delete list.",
                 "truncated": {"type": "boolean"},
                 "tokens_used": {"type": "integer"},
                 "walk_incomplete": {"type": ["string", "null"],
-                    "description": "Set when the page cap cut the read, so hidden includes sites \
-        this page never loaded, or when no generation was available."},
+                    "description": "Set when the page cap cut the read, corpus files had parse or \
+        pattern-recovery gaps, or no generation was available."},
                 "recovery": recovery_schema()
             },
             "required": ["index_state", "query", "exact", "items", "shown", "hidden", "total",
                 "truncated", "tokens_used"],
             "additionalProperties": true
-        }),
+        })),
         "doc_drift" => json!({
             "type": "object",
             "properties": {
@@ -9882,6 +9882,8 @@ mod cache_open_stat_and_poison_tests {
             "affected",
             "diff_check",
             "arch_check",
+            "explore",
+            "literals",
         ];
 
         // Explicit, documented exemption list for non-composite utility tools
@@ -9906,8 +9908,6 @@ mod cache_open_stat_and_poison_tests {
             "ask_evidence",
             "skeleton",
             "clones",
-            "explore",
-            "literals",
             "doc_drift",
             "suspects",
             "workspace_search",
@@ -10051,9 +10051,25 @@ mod cache_open_stat_and_poison_tests {
             .preview("src/demo.py", "def f():\n    return 1\n", 2000, 0.5)
             .unwrap();
         let mut preview_val = serde_json::to_value(&preview).unwrap();
-        preview_val["repository"] = attribution;
+        preview_val["repository"] = attribution.clone();
         assert_eq!(
             super::structured_content_violation("devmap_preview", &preview_val),
+            None
+        );
+
+        let explore = engine.explore("missing_sym", 5, 2000, 0.0, 2).unwrap();
+        let mut explore_val = serde_json::to_value(&explore).unwrap();
+        explore_val["repository"] = attribution.clone();
+        assert_eq!(
+            super::structured_content_violation("devmap_explore", &explore_val),
+            None
+        );
+
+        let literals = engine.literals("missing_lit", false, 2000).unwrap();
+        let mut literals_val = serde_json::to_value(&literals).unwrap();
+        literals_val["repository"] = attribution;
+        assert_eq!(
+            super::structured_content_violation("devmap_literals", &literals_val),
             None
         );
     }

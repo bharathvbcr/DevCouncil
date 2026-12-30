@@ -1412,6 +1412,8 @@ pub struct ExploreReport {
     pub index_state: IndexState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_action: Option<RecoveryAction>,
+    #[serde(flatten)]
+    pub completeness: CompositeCompleteness,
     pub query: String,
     /// Ranked before truncation, and `total` is the measured match count for
     /// the whole index — not the size of the page the budget could show.
@@ -1425,6 +1427,16 @@ pub struct ExploreReport {
     /// an unscoped answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
+}
+
+impl CompletenessReport for ExploreReport {
+    fn completeness(&self) -> &CompositeCompleteness {
+        &self.completeness
+    }
+
+    fn completeness_mut(&mut self) -> &mut CompositeCompleteness {
+        &mut self.completeness
+    }
 }
 
 /// One place a string literal is written, and the symbol that encloses it.
@@ -1469,6 +1481,13 @@ pub struct LiteralReport {
     pub tokens_used: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_incomplete: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::honesty::HonestySummary::is_empty"
+    )]
+    pub honesty: crate::honesty::HonestySummary,
+    #[serde(default)]
+    pub source_freshness: SourceFreshness,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryHint>,
 }
@@ -1835,6 +1854,7 @@ mod composite_completeness_tests {
         assert_impl::<DiagnosticsReport>();
         assert_impl::<PreviewReport>();
         assert_impl::<AffectedTestsReport>();
+        assert_impl::<ExploreReport>();
     }
 
     #[test]

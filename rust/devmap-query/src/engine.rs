@@ -3620,6 +3620,7 @@ path, or `file::symbol` for both `from` and `to`"
                         qualify_response(&mut definition.callers, note);
                         qualify_response(&mut definition.callees, note);
                     }
+                    report.completeness.push_legacy_reason(note);
                 },
             )
         })
@@ -3646,26 +3647,42 @@ path, or `file::symbol` for both `from` and `to`"
             validate_blast_cursor_generation(cursor, latest)?;
         }
         let budget = explore_budget(token_budget);
-        let empty = |reason: String| ExploreReport {
-            index_state: IndexState::Ready,
-            recovery_action: None,
-            query: query.to_string(),
-            definitions: unavailable_response(ResolutionAvailability::Unavailable {
+        let empty = |reason: String| {
+            let definitions = unavailable_response(ResolutionAvailability::Unavailable {
                 reason: reason.clone(),
-            }),
-            limit: u32::try_from(limit).unwrap_or(u32::MAX),
-            blast_radius: BlastRadius {
+            });
+            let blast_radius = BlastRadius {
                 seeds: Vec::new(),
                 unmatched_targets: Vec::new(),
-                layers: unavailable_response(ResolutionAvailability::Unavailable { reason }),
+                layers: unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.clone(),
+                }),
                 seeds_total: 0,
                 seeds_omitted: 0,
                 total_impacted: 0,
                 nodes_omitted: 0,
                 next_cursor: None,
-            },
-            budget,
-            scope: None,
+            };
+            let mut completeness = CompositeCompleteness::from_responses([
+                ResponseCompleteness::from(&definitions),
+                ResponseCompleteness::from(&blast_radius.layers),
+            ]);
+            completeness.push_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::CoverageGap,
+                None,
+                reason,
+            ));
+            ExploreReport {
+                index_state: IndexState::Ready,
+                recovery_action: None,
+                completeness,
+                query: query.to_string(),
+                definitions,
+                limit: u32::try_from(limit).unwrap_or(u32::MAX),
+                blast_radius,
+                budget,
+                scope: None,
+            }
         };
         if query.trim().is_empty() {
             return Ok(empty("explore requires a non-empty query".to_string()));
@@ -3896,9 +3913,18 @@ path, or `file::symbol` for both `from` and `to`"
                 definitions.shown, definitions.total,
             ));
         }
+        let mut inner_responses = Vec::with_capacity(2 + definitions.items.len() * 2);
+        inner_responses.push(ResponseCompleteness::from(&definitions));
+        inner_responses.push(ResponseCompleteness::from(&blast_radius.layers));
+        for definition in &definitions.items {
+            inner_responses.push(ResponseCompleteness::from(&definition.callers));
+            inner_responses.push(ResponseCompleteness::from(&definition.callees));
+        }
+        let completeness = CompositeCompleteness::from_responses(inner_responses);
         Ok(ExploreReport {
             index_state: IndexState::Ready,
             recovery_action: None,
+            completeness,
             query: query.to_string(),
             definitions,
             limit: u32::try_from(limit).unwrap_or(u32::MAX),
@@ -6450,6 +6476,14 @@ path, or `file::symbol` for both `from` and `to`"
         }
         self.exit(|| {
             if self.require_built_generation()?.is_none() {
+                let envelope = crate::honesty::HonestyEnvelope::with_freshness(
+                    SourceFreshness::default(),
+                )
+                .with_coverage_gap(
+                    crate::honesty::HonestyCategory::CoverageGap,
+                    None,
+                    "no persisted generation is available",
+                );
                 return Ok(LiteralReport {
                     index_state: IndexState::Unbuilt,
                     recovery_action: Some(self.index_recovery_action()),
@@ -6461,7 +6495,9 @@ path, or `file::symbol` for both `from` and `to`"
                     total: 0,
                     truncated: false,
                     tokens_used: 0,
-                    walk_incomplete: Some("no persisted generation is available".to_string()),
+                    walk_incomplete: envelope.walk_incomplete(),
+                    honesty: envelope.honesty,
+                    source_freshness: envelope.source_freshness,
                     recovery: None,
                 });
             }
@@ -6471,6 +6507,14 @@ path, or `file::symbol` for both `from` and `to`"
                 self.store.search_literals(query, exact, LITERAL_PAGE_CAP)?
             };
             let Some(page) = page else {
+                let envelope = crate::honesty::HonestyEnvelope::with_freshness(
+                    SourceFreshness::default(),
+                )
+                .with_coverage_gap(
+                    crate::honesty::HonestyCategory::CoverageGap,
+                    None,
+                    "no persisted generation is available",
+                );
                 return Ok(LiteralReport {
                     index_state: IndexState::Unbuilt,
                     recovery_action: Some(self.index_recovery_action()),
@@ -6482,7 +6526,9 @@ path, or `file::symbol` for both `from` and `to`"
                     total: 0,
                     truncated: false,
                     tokens_used: 0,
-                    walk_incomplete: Some("no persisted generation is available".to_string()),
+                    walk_incomplete: envelope.walk_incomplete(),
+                    honesty: envelope.honesty,
+                    source_freshness: envelope.source_freshness,
                     recovery: None,
                 });
             };
@@ -6516,12 +6562,20 @@ path, or `file::symbol` for both `from` and `to`"
             let shown = u32::try_from(items.len()).unwrap_or(u32::MAX);
             let total = page.total;
             let hidden = total.saturating_sub(shown);
-            let walk_incomplete =
-                (shown == u32::try_from(fetched).unwrap_or(u32::MAX) && total > shown).then(|| {
-                    format!(
+            let mut envelope = crate::honesty::HonestyEnvelope::with_freshness(
+                SourceFreshness::default(),
+            )
+            .with_store_analysis_status(self.store)
+            .with_store_pattern_recovered(self.store);
+            if shown == u32::try_from(fetched).unwrap_or(u32::MAX) && total > shown {
+                envelope.push_caveat(crate::honesty::HonestyCaveat::WalkCap {
+                    category: crate::honesty::HonestyCategory::NodeLimit,
+                    count: Some(LITERAL_PAGE_CAP),
+                    message: format!(
                         "literal page cap of {LITERAL_PAGE_CAP} cut the read; {total} sites match and {fetched} were loaded"
-                    )
+                    ),
                 });
+            }
             Ok(LiteralReport {
                 index_state: IndexState::Ready,
                 recovery_action: None,
@@ -6533,7 +6587,9 @@ path, or `file::symbol` for both `from` and `to`"
                 total,
                 truncated: hidden > 0,
                 tokens_used,
-                walk_incomplete,
+                walk_incomplete: envelope.walk_incomplete(),
+                honesty: envelope.honesty,
+                source_freshness: envelope.source_freshness,
                 recovery: (total == 0).then(|| crate::recovery::literals_empty_hint(query, exact)),
             })
         })
