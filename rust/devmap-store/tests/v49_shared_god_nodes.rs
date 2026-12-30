@@ -448,3 +448,43 @@ fn a_fresh_and_a_migrated_store_keep_what_a_v48_reader_requires() {
     assert_eq!((fresh, migrated), (Vec::new(), Vec::new()));
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Readers take the stored order as the rank, so the write owns it: a caller's
+/// list in another order must not become the answer.
+#[test]
+fn a_precomputed_list_is_ranked_when_it_is_written() {
+    let dir = scratch("ranked-at-write");
+    let store = Store::open(dir.join("devmap.sqlite")).unwrap();
+    let files = sample_tree();
+    let (res, ana) = pipeline(&files);
+    let node = |id: &str, degree| GodNode {
+        id: id.to_string(),
+        path: "src/core.py".to_string(),
+        name: id.to_string(),
+        degree,
+        fan_in: degree,
+        fan_out: 0,
+        body_nodes: None,
+        byte_span: None,
+    };
+    let generation = store
+        .save_generation_with_opts(
+            &files,
+            &res,
+            &ana,
+            GenerationWriteOpts {
+                precomputed_intel: Some(PrecomputedGraphIntel {
+                    god_nodes: vec![node("b", 3), node("c", 9), node("a", 3)],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (nodes, _) = store
+        .precomputed_god_nodes(generation, None, None, true)
+        .unwrap();
+    let order: Vec<(&str, u32)> = nodes.iter().map(|n| (n.id.as_str(), n.degree)).collect();
+    assert_eq!(order, [("c", 9), ("a", 3), ("b", 3)]);
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -5431,12 +5431,18 @@ impl Store {
                          (list_id, ordinal, file_id, symbol_id, degree, fan_in, fan_out, body_nodes, byte_span)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     )?;
-                    for (ordinal, node) in precomputed.god_nodes.iter().enumerate() {
+                    // Readers take the ordinal as the rank, whatever order the
+                    // caller's list was in.
+                    let mut ranked: Vec<&devmap_analyze::GodNode> =
+                        precomputed.god_nodes.iter().collect();
+                    ranked.sort_by(|a, b| b.degree.cmp(&a.degree).then_with(|| a.id.cmp(&b.id)));
+                    for (ordinal, node) in ranked.into_iter().enumerate() {
                         let file_id = Self::ensure_path_id_cached(&tx, &mut path_ids, &node.path)?;
                         let symbol_id = god_symbols.id(&node.id)?;
                         insert_god.execute(params![
                             gen_id,
-                            i64::try_from(ordinal).unwrap_or(i64::MAX),
+                            i64::try_from(ordinal)
+                                .map_err(|_| refusal("god-node ordinal does not fit"))?,
                             i64::from(file_id),
                             symbol_id,
                             i64::from(node.degree),
