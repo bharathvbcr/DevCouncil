@@ -4200,14 +4200,6 @@ impl RustModuleGraph {
         self.crate_set_of.get(file).copied()
     }
 
-    #[allow(dead_code)]
-    pub(super) fn crate_view_key(&self, file: &str) -> String {
-        match self.crate_set_of.get(file) {
-            Some(id) => format!("crate-set:{id}"),
-            None => "crate-set:unowned".to_string(),
-        }
-    }
-
     pub(super) fn shares_crate_or_unowned(&self, caller: &str, callee: &str) -> bool {
         let Some(&callee_set_id) = self.crate_set_of.get(callee) else {
             return true;
