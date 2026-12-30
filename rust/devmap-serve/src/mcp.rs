@@ -3304,8 +3304,14 @@ index lacks is refused, and an unbuilt index answers `index_state: unbuilt` with
                         "maximum": devmap_query::MAX_MERGE_QUEUE_TARGETS,
                         "default": devmap_query::DEFAULT_MERGE_QUEUE_MAX_TARGETS,
                         "description": "Maximum number of targets analyzed in one planning call (capped at 32)."},
+                    "budget_ms": {"type": "integer", "minimum": 1,
+                        "maximum": devmap_query::MAX_MERGE_QUEUE_BUDGET_MS,
+                        "default": devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS,
+                        "description": "Wall-clock planning budget in milliseconds (1 to 300000, default 15000). Daemon IPC and MCP calls remain capped by the 30s daemon query timeout; standalone CLI invocations support the full budget range."},
                     "include_merge_tree": {"type": "boolean", "default": true,
                         "description": "When true (default), run a quarantined git merge-tree pass over commit-resolvable target pairs and merge textual conflicts into the conflict matrix."},
+                    "block_on_1hop": {"type": "boolean", "default": false,
+                        "description": "When true, treat 1-hop caller/callee adjacency links as hard batch-splitting conflicts in conflict_matrix instead of soft ordering advisories."},
                     "external_conflicts": {
                         "type": "array",
                         "items": {
@@ -13006,6 +13012,26 @@ def handle_request(token):
             json!({"targets": ["HEAD"], "limit": 129})
         )
         .is_err());
+        assert!(validate_tool_call(
+            "devmap_merge_queue_plan",
+            json!({"targets": ["HEAD"], "budget_ms": 0})
+        )
+        .is_err());
+        assert!(validate_tool_call(
+            "devmap_merge_queue_plan",
+            json!({"targets": ["HEAD"], "budget_ms": devmap_query::MAX_MERGE_QUEUE_BUDGET_MS + 1})
+        )
+        .is_err());
+        assert!(validate_tool_call(
+            "devmap_merge_queue_plan",
+            json!({"targets": ["HEAD"], "budget_ms": 1, "block_on_1hop": true})
+        )
+        .is_ok());
+        assert!(validate_tool_call(
+            "devmap_merge_queue_plan",
+            json!({"targets": ["HEAD"], "budget_ms": devmap_query::MAX_MERGE_QUEUE_BUDGET_MS})
+        )
+        .is_ok());
 
         assert!(validate_tool_call(
             "devmap_semantic_conflicts",
@@ -13593,12 +13619,35 @@ fn describe(cmd: &str) -> (&'static str, Value) {
             }
         ));
 
-        // 2. devmap_merge_queue_plan accepts include_merge_tree and external_conflicts.
+        // 2. devmap_merge_queue_plan defaults omitted block_on_1hop and budget_ms,
+        // and accepts include_merge_tree, block_on_1hop, budget_ms, and external_conflicts.
+        let mq_default_cmd = round_trip(
+            "devmap_merge_queue_plan",
+            json!({
+                "targets": ["pr-1", "pr-2"]
+            }),
+        );
+        match mq_default_cmd {
+            crate::protocol::IpcCommand::MergeQueuePlan {
+                include_merge_tree,
+                block_on_1hop,
+                budget_ms,
+                ..
+            } => {
+                assert!(include_merge_tree);
+                assert!(!block_on_1hop);
+                assert_eq!(budget_ms, devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
         let mq_cmd = round_trip(
             "devmap_merge_queue_plan",
             json!({
                 "targets": ["pr-1", "pr-2"],
                 "include_merge_tree": false,
+                "block_on_1hop": true,
+                "budget_ms": 45_000,
                 "external_conflicts": [
                     {
                         "target_a": "pr-1",
@@ -13617,11 +13666,15 @@ fn describe(cmd: &str) -> (&'static str, Value) {
             crate::protocol::IpcCommand::MergeQueuePlan {
                 targets,
                 include_merge_tree,
+                block_on_1hop,
+                budget_ms,
                 external_conflicts,
                 ..
             } => {
                 assert_eq!(targets, vec!["pr-1".to_string(), "pr-2".to_string()]);
                 assert!(!include_merge_tree);
+                assert!(block_on_1hop);
+                assert_eq!(budget_ms, 45_000);
                 assert_eq!(external_conflicts.len(), 2);
                 assert_eq!(external_conflicts[0].target_a, "pr-1");
                 assert_eq!(external_conflicts[0].target_b, "pr-2");

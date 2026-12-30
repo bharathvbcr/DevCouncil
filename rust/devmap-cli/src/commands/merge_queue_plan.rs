@@ -59,6 +59,15 @@ pub(crate) struct Args {
     /// Skip native `git merge-tree` textual conflict checks and run CSR-only semantic planning.
     #[arg(long, default_value_t = false)]
     pub(crate) no_merge_tree: bool,
+    /// Treat 1-hop caller/callee adjacency links as hard batch-splitting conflicts
+    /// instead of soft ordering advisories.
+    #[arg(long, default_value_t = false)]
+    pub(crate) block_on_1hop: bool,
+    /// Wall-clock planning budget in milliseconds (1 to 300000, default 15000).
+    /// Standalone CLI runs support the full budget range; daemon IPC and MCP
+    /// calls remain capped by the daemon query timeout (30s).
+    #[arg(long, default_value_t = devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS)]
+    pub(crate) budget_ms: u64,
 }
 
 fn load_external_conflicts_file(
@@ -174,7 +183,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         base_ref: args.base_ref.clone(),
         limit: args.limit,
         max_targets: args.max_targets,
+        budget_ms: args.budget_ms,
         include_merge_tree: !args.no_merge_tree,
+        block_on_1hop: args.block_on_1hop,
         external_conflicts,
         ..Default::default()
     };
