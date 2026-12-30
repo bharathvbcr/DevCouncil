@@ -265,7 +265,7 @@ fn a_symptom_the_graph_does_not_know_is_named_as_such() {
 }
 
 #[test]
-fn an_ambiguous_bare_symptom_is_refused_with_sorted_capped_candidates() {
+fn an_ambiguous_bare_symptom_unions_its_targets_and_lists_sorted_capped_candidates() {
     let repo = init_repo("ambiguous-symptom");
     write(&repo, "src/lib.rs", V1);
     let base = commit(&repo, "v1");

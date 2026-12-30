@@ -2316,6 +2316,21 @@ fn run_suite_b_scenario(
             .collect();
         for sym in all_syms.iter().take(8) {
             let susp = suspects(&root, &graph, sym, &parent_of_head, &head_sha, depth);
+            // A suspect taken from the symptom file's blame alone claims no
+            // evidence about a body and no distance, and in a one-commit window
+            // it can only be that commit.
+            if let Some(stray) = susp.suspects.iter().find(|s| {
+                s.touched.is_empty()
+                    && (s.commit != head_sha
+                        || s.evidence != dc_regress::EvidenceClass::Unknown
+                        || s.nearest_distance != u32::MAX)
+            }) {
+                return Some(CheckFailure::new(
+                    "suspects_file_only_shape",
+                    "DualityCheck",
+                    format!("suspects({sym:?}, {parent_of_head}..{head_sha}): {stray:?}"),
+                ));
+            }
             // Graph-cone duality applies to graph-attributed suspects (`!touched.is_empty()`);
             // `rank_fused` intentionally also surfaces symptom-file blame-recency suspects
             // (`touched.is_empty()`) for edits elsewhere in the symptom's file.
