@@ -118,31 +118,8 @@ fn invoked_object_reference<'tree>(node: Node<'tree>) -> Option<(Node<'tree>, No
         // the reference rather than the whole statement, which would otherwise
         // claim the trigger's entire declaration as one call site.
         "create_trigger" => trigger_routine(node).map(|reference| (reference, reference)),
-        // `CALL [schema.]routine(...)` when parsed as an AST call statement.
-        "call_statement" | "call" => {
-            call_statement_routine(node).map(|reference| (reference, node))
-        }
         _ => None,
     }
-}
-
-/// The routine a `CALL [schema.]routine(...)` AST node invokes.
-fn call_statement_routine<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if child.kind() == "object_reference" {
-            return Some(child);
-        }
-        if child.kind() == "invocation" {
-            if let Some(reference) = child
-                .named_child(0)
-                .filter(|c| c.kind() == "object_reference")
-            {
-                return Some(reference);
-            }
-        }
-    }
-    None
 }
 
 /// The routine a trigger executes: the `object_reference` whose preceding

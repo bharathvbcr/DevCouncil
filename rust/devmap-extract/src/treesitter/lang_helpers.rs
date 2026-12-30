@@ -2062,7 +2062,8 @@ pub(crate) fn generic_symbol_kind(kind: &str) -> Option<SymbolKind> {
         "create_table" | "create_view" | "create_materialized_view" | "create_type" => {
             SymbolKind::Struct
         }
-        "create_function" | "create_procedure" | "create_trigger" => SymbolKind::Function,
+        // The grammar has no procedure; `sqlddl` recovers one from the text.
+        "create_function" | "create_trigger" => SymbolKind::Function,
         "create_schema" => SymbolKind::Module,
         "function_definition"
         | "function_declaration"
