@@ -339,7 +339,7 @@ fn skip_definer(source: &str, after: usize) -> Option<usize> {
         return None;
     }
     let mut cursor = skip_sep(source, part(skip_sep(source, equals + 1)?)?)?;
-    if source[cursor..].starts_with("()") {
+    if bytes.get(cursor..cursor + 2) == Some(b"()".as_slice()) {
         cursor = skip_sep(source, cursor + 2)?;
     }
     if bytes.get(cursor) == Some(&b'@') {
