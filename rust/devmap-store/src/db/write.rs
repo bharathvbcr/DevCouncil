@@ -1545,9 +1545,7 @@ impl Store {
                 self.withhold_fts_vouch();
             }
         }
-        if let Ok(mut cache) = self.docstrings_cache.lock() {
-            *cache = None;
-        }
+        self.caches.docstrings_cache.clear();
         spent.attribute_residual(write_started.elapsed().as_secs_f64());
         Ok((gen_id, spent))
     }

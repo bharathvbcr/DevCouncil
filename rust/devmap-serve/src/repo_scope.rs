@@ -23,10 +23,10 @@ pub const STORE_CACHE_CAP: usize = 8;
 /// Maximum number of concurrent read-only `Store` handles pooled per database
 /// path in `StoreLru`.
 ///
-/// Tightly bounded because each `Store` allocates its own `edge_index`,
-/// `generation_counts`, `fts_reachable`, and `source_freshness_cache`. Four
-/// handles let pipelined read queries (e.g. `devmap_search`) execute in
-/// parallel alongside a slow `devmap_ask` without unbounded heap duplication.
+/// Four handles let pipelined read queries (e.g. `devmap_search`) execute in
+/// parallel alongside a slow `devmap_ask` while sharing one per-entry
+/// [`devmap_store::SharedGenerationCaches`] container and keeping the total
+/// SQLite page cache budget bounded (`POOLED_READER_MEMORY` × 4 = 16 MiB).
 pub const STORE_POOL_CAP: usize = 4;
 
 /// Page cache and file mapping of the connections this server keeps open.
@@ -181,6 +181,15 @@ pub struct StoreFileIdentity {
 }
 
 impl StoreFileIdentity {
+    /// The identity of the regular file at `path` now, or `None` when there is
+    /// none that can be read.
+    pub fn at(path: &Path) -> Option<Self> {
+        std::fs::metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map(|metadata| Self::of(&metadata, path))
+    }
+
     /// The identity of the file at `path`, whose metadata is `metadata`.
     pub fn of(metadata: &std::fs::Metadata, path: &Path) -> Self {
         #[cfg(unix)]
@@ -226,6 +235,13 @@ pub enum CacheLookup {
     Miss,
 }
 
+/// Return value of [`StoreLru::attach_checked_out`]: `(lease, shared_caches, evicted)`.
+pub type AttachedCheckout = (
+    Option<(PathBuf, u64)>,
+    Option<Arc<devmap_store::SharedGenerationCaches>>,
+    Vec<Arc<Store>>,
+);
+
 /// Result of attempting to check out a pooled store handle from [`StoreLru`].
 pub enum PoolCheckout {
     /// Checked out a healthy handle from the pool (or cloned a caller-owned
@@ -245,6 +261,10 @@ pub enum PoolCheckout {
     NeedOpen {
         key: PathBuf,
         epoch: u64,
+        /// The file `shared_caches` was decoded from. The caller opens the path
+        /// after this was checked, so it must check again before it attaches.
+        identity: StoreFileIdentity,
+        shared_caches: Arc<devmap_store::SharedGenerationCaches>,
         dropped: Vec<Arc<Store>>,
     },
     /// All `pool_cap` handles for this path are currently checked out.
@@ -261,6 +281,11 @@ struct LruEntry {
     /// Idle handles available for checkout (LIFO for cache warmth). For
     /// `StoreOrigin::CallerOwned`, holds the single shared handle.
     idle: Vec<Arc<Store>>,
+    /// Per-generation decoded graph/query caches and freshness state shared by
+    /// every sibling handle opened on this entry's `StoreFileIdentity`.
+    /// Evicting or replacing the entry drops this container and allocates a
+    /// fresh one for the new epoch.
+    shared_caches: Arc<devmap_store::SharedGenerationCaches>,
     /// Number of handles currently checked out or reserved for opening.
     /// Always 0 for `StoreOrigin::CallerOwned`.
     checked_out: usize,
@@ -448,7 +473,7 @@ impl StoreLru {
         let mut entry = self.entries.remove(pos);
         entry.last_used = (self.clock)();
 
-        if matches!(entry.origin, StoreOrigin::CallerOwned) {
+        let StoreOrigin::Opened(identity) = entry.origin else {
             let store = Arc::clone(&entry.idle[0]);
             self.entries.push(entry);
             return PoolCheckout::Hit {
@@ -456,7 +481,7 @@ impl StoreLru {
                 lease: None,
                 dropped: Vec::new(),
             };
-        }
+        };
 
         let mut dropped = Vec::new();
         while let Some(store) = entry.idle.pop() {
@@ -478,10 +503,13 @@ impl StoreLru {
             entry.checked_out += 1;
             let key = entry.key.clone();
             let epoch = entry.epoch;
+            let shared_caches = Arc::clone(&entry.shared_caches);
             self.entries.push(entry);
             PoolCheckout::NeedOpen {
                 key,
                 epoch,
+                identity,
+                shared_caches,
                 dropped,
             }
         } else {
@@ -501,7 +529,7 @@ impl StoreLru {
         &mut self,
         key: PathBuf,
         identity: StoreFileIdentity,
-    ) -> (Option<(PathBuf, u64)>, Vec<Arc<Store>>) {
+    ) -> AttachedCheckout {
         if let Some(pos) = self.entries.iter().position(|entry| entry.key == key) {
             if self.entries[pos].origin == StoreOrigin::Opened(identity)
                 && self.entries[pos].checked_out < self.pool_cap
@@ -510,10 +538,11 @@ impl StoreLru {
                 entry.checked_out += 1;
                 entry.last_used = (self.clock)();
                 let lease = (entry.key.clone(), entry.epoch);
+                let shared_caches = Arc::clone(&entry.shared_caches);
                 self.entries.push(entry);
-                return (Some(lease), Vec::new());
+                return (Some(lease), Some(shared_caches), Vec::new());
             }
-            return (None, Vec::new());
+            return (None, None, Vec::new());
         }
         let mut evicted = Vec::new();
         if self.entries.len() >= STORE_CACHE_CAP {
@@ -521,15 +550,17 @@ impl StoreLru {
         }
         let epoch = self.alloc_epoch();
         let last_used = (self.clock)();
+        let shared_caches = Arc::new(devmap_store::SharedGenerationCaches::new());
         self.entries.push(LruEntry {
             key: key.clone(),
             idle: Vec::new(),
+            shared_caches: Arc::clone(&shared_caches),
             checked_out: 1,
             epoch,
             origin: StoreOrigin::Opened(identity),
             last_used,
         });
-        (Some((key, epoch)), evicted)
+        (Some((key, epoch)), Some(shared_caches), evicted)
     }
 
     /// Return a checked-out handle to the pool.
@@ -589,9 +620,11 @@ impl StoreLru {
         }
         let epoch = self.alloc_epoch();
         let last_used = (self.clock)();
+        let shared_caches = store.shared_caches();
         self.entries.push(LruEntry {
             key,
             idle: vec![store],
+            shared_caches,
             checked_out: 0,
             epoch,
             origin,
@@ -2399,12 +2432,15 @@ pub(crate) mod tests {
         let cache = Arc::new(Mutex::new(StoreLru::new().with_pool_cap(2)));
         let notify = Arc::new(tokio::sync::Notify::new());
 
-        let s1 = Arc::new(Store::open_in_memory().unwrap());
-        let (lease_meta, evicted) = cache
+        let mut s1 = Store::open_in_memory().unwrap();
+        let (lease_meta, shared1, evicted) = cache
             .lock()
             .unwrap()
             .attach_checked_out(file.clone(), identity);
         assert!(evicted.is_empty());
+        let shared1 = shared1.expect("first handle gets shared caches");
+        s1.attach_shared_caches(Arc::clone(&shared1));
+        let s1 = Arc::new(s1);
         let (k1, e1) = lease_meta.expect("first handle attaches");
         let lease1 = super::StoreLease::pooled(
             Arc::clone(&s1),
@@ -2422,13 +2458,22 @@ pub(crate) mod tests {
         let super::PoolCheckout::NeedOpen {
             key,
             epoch,
+            identity: checked,
+            shared_caches: shared2,
             dropped,
         } = second
         else {
             panic!("second checkout must request a new handle");
         };
         assert!(dropped.is_empty());
-        let s2 = Arc::new(Store::open_in_memory().unwrap());
+        assert_eq!(checked, identity);
+        assert!(
+            Arc::ptr_eq(&shared1, &shared2),
+            "sibling handle must receive the same SharedGenerationCaches"
+        );
+        let mut s2 = Store::open_in_memory().unwrap();
+        s2.attach_shared_caches(shared2);
+        let s2 = Arc::new(s2);
         let lease2 =
             super::OpenReservation::new(Arc::downgrade(&cache), Arc::clone(&notify), key, epoch)
                 .into_lease(Arc::clone(&s2));
@@ -2502,7 +2547,7 @@ pub(crate) mod tests {
         let cache = Arc::new(Mutex::new(StoreLru::with_clock(clock).with_pool_cap(2)));
         let notify = Arc::new(tokio::sync::Notify::new());
 
-        let (m1, _) = cache
+        let (m1, _, _) = cache
             .lock()
             .unwrap()
             .attach_checked_out(file.clone(), identity);

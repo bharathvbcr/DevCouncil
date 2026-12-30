@@ -2614,6 +2614,81 @@ mod tests {
         assert_eq!((edges, unresolved), resolved(&cold));
     }
 
+    /// Edits to what the index passes read, most of them no symbol, import or
+    /// export of the file. An update refuses each one or leaves the index and the
+    /// resolution a cold index of the edited file gives.
+    #[test]
+    fn an_update_refuses_an_edit_or_equals_a_cold_index() {
+        let manifests = devmap_extract::ProjectManifests::default();
+        let body = ("a.rs", "fn a() -> u8 { 1 }\n", "fn a() -> u8 { 2 }\n");
+        for (path, old, new) in [
+            (
+                "a.rs",
+                "pub struct H { pub a: A }\n",
+                "pub struct H { pub a: B }\n",
+            ),
+            (
+                "a.rs",
+                "pub struct H { pub a: Vec<A> }\n",
+                "pub struct H { pub a: Vec<B> }\n",
+            ),
+            (
+                "a.rs",
+                "macro_rules! m { () => { f(); } }\n",
+                "macro_rules! m { () => { fn f() {} } }\n",
+            ),
+            (
+                "a.ts",
+                "export class H { a: A }\n",
+                "export class H { a: B }\n",
+            ),
+            (
+                "a.go",
+                "package p\ntype H struct{ a A }\n",
+                "package p\ntype H struct{ a B }\n",
+            ),
+            ("a.kt", "package p\nclass H\n", "package q\nclass H\n"),
+            (
+                "a.py",
+                "__all__ = ['f']\ndef f(): pass\n",
+                "__all__ = ['g']\ndef f(): pass\n",
+            ),
+            (
+                "a.rs",
+                "fn a() {}\nfn b() {}\n",
+                "// moved\nfn a() {}\nfn b() {}\n",
+            ),
+            body,
+        ] {
+            let (prior, edited) = (vec![extract(path, old)], vec![extract(path, new)]);
+            let index = |extractions: &[Extraction]| {
+                let mut resolver = Resolver::new();
+                resolver.index_project_manifests(&manifests);
+                resolver.index_extractions(extractions);
+                resolver
+            };
+            let mut warm = index(&prior);
+            let outcome = warm.update_extractions_delta(&edited, &prior, &[]);
+            if let DeltaIndexOutcome::FallbackRequired(why) = outcome {
+                assert_ne!((path, old, new), body, "{why}");
+                continue;
+            }
+            let cold = index(&edited);
+            assert_eq!(
+                warm.bucket_fingerprints_sorted(),
+                cold.bucket_fingerprints_sorted(),
+                "{old:?} -> {new:?}"
+            );
+            let resolved = |resolver: &Resolver| {
+                let result = resolver
+                    .resolve_all_with_limits(&edited, ResolutionLimits::default())
+                    .expect("resolve");
+                serde_json::to_string(&(result.edges, result.unresolved)).unwrap()
+            };
+            assert_eq!(resolved(&warm), resolved(&cold), "{old:?} -> {new:?}");
+        }
+    }
+
     /// Every part of a Go signature other files read still forces a full index.
     #[test]
     fn a_go_signature_edit_still_falls_back() {

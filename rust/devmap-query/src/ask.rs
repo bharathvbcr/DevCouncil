@@ -449,6 +449,294 @@ pub fn call_neighborhood_weighted_adjacency(
     ))
 }
 
+/// Cold SQLite-backed counterpart to [`call_neighborhood_weighted_adjacency`].
+///
+/// Queries `edge_facts` by symbol ID in batched BFS frontier layers (at most
+/// [`ASK_NEIGHBORHOOD_MAX_DEPTH`] SQLite round-trips) with `edge_kind = 'Calls'`,
+/// avoiding full `generation_edge_snapshots` deserialization while preserving
+/// exact node discovery order, `any_call_touched_seed` /
+/// `admitted_call_touched_seed` semantics, scope filtering, and edge weights.
+#[allow(clippy::type_complexity)]
+pub fn call_neighborhood_weighted_adjacency_from_store(
+    store: &devmap_store::Store,
+    generation: u32,
+    seed_names: &[String],
+    scope: Option<&crate::scope::ResolvedScope>,
+    min_confidence: f32,
+    cancel: &Cancel,
+) -> anyhow::Result<(Vec<String>, Vec<Vec<(usize, f32)>>, bool, bool)> {
+    use std::collections::{HashSet, VecDeque};
+
+    // Preserve exact seed slot order even for seeds that do not appear in
+    // `symbol_texts`.
+    let mut node_names: Vec<Option<String>> = Vec::with_capacity(seed_names.len());
+    let mut node_sym_ids: Vec<Option<i64>> = Vec::with_capacity(seed_names.len());
+    let mut seen_seed_names: HashSet<&str> = HashSet::with_capacity(seed_names.len());
+    let mut unique_seeds: Vec<&str> = Vec::with_capacity(seed_names.len());
+
+    for (i, seed) in seed_names.iter().enumerate() {
+        cancel.check_every(i)?;
+        if seen_seed_names.insert(seed.as_str()) {
+            unique_seeds.push(seed.as_str());
+            node_names.push(Some(seed.clone()));
+            node_sym_ids.push(None);
+        }
+    }
+
+    if unique_seeds.is_empty() {
+        return Ok((Vec::new(), Vec::new(), false, false));
+    }
+
+    // Resolve seed symbol IDs once.
+    let seed_id_pairs = store.symbol_ids_for_texts(&unique_seeds)?;
+    let seed_text_to_id: HashMap<String, i64> = seed_id_pairs.into_iter().collect();
+
+    let mut id_to_rank: HashMap<i64, usize> = HashMap::with_capacity(unique_seeds.len());
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::with_capacity(unique_seeds.len());
+    let mut initial_seed_ids: Vec<i64> = Vec::with_capacity(unique_seeds.len());
+    for (idx, seed) in unique_seeds.iter().enumerate() {
+        if let Some(&sym_id) = seed_text_to_id.get(*seed) {
+            node_sym_ids[idx] = Some(sym_id);
+            id_to_rank.insert(sym_id, idx);
+            initial_seed_ids.push(sym_id);
+            queue.push_back((idx, 0));
+        }
+    }
+
+    if initial_seed_ids.is_empty() {
+        let nodes = node_names.into_iter().flatten().collect();
+        let weighted = vec![Vec::new(); unique_seeds.len()];
+        return Ok((nodes, weighted, false, false));
+    }
+
+    // If scoped, resolve allowed file IDs once so scope checks stay integer-only.
+    let allowed_file_ids: Option<HashSet<i64>> = match scope {
+        Some(s) => {
+            let file_refs: Vec<&str> = s.files().iter().map(String::as_str).collect();
+            Some(store.file_ids_for_paths(&file_refs)?.into_iter().collect())
+        }
+        None => None,
+    };
+
+    let admits_conf = |conf: f32| -> bool {
+        (conf * 1000.0).round() as i64 >= (min_confidence * 1000.0).round() as i64
+    };
+    let edge_in_scope = |edge: &devmap_store::StoredCallEdgeIds| -> bool {
+        allowed_file_ids.as_ref().is_none_or(|allowed| {
+            allowed.contains(&edge.source_file_id) && allowed.contains(&edge.target_file_id)
+        })
+    };
+
+    // Depth 0: fetch all `Calls` edges touching any seed at floor 0.0 so we can
+    // compute `any_call_touched_seed` vs `admitted_call_touched_seed` and reuse
+    // the admitted edges for depth-0 expansion in one SQLite round-trip.
+    let depth0_edges = store.call_edge_ids_for_symbol_ids_in_generation(
+        generation,
+        &initial_seed_ids,
+        devmap_store::SymbolEdgeSide::Either,
+        0.0,
+    )?;
+
+    let mut any_call_touched_seed = false;
+    let mut admitted_call_touched_seed = false;
+    for edge in &depth0_edges {
+        if id_to_rank.contains_key(&edge.source_id) || id_to_rank.contains_key(&edge.target_id) {
+            any_call_touched_seed = true;
+            if admits_conf(edge.confidence) {
+                admitted_call_touched_seed = true;
+                break;
+            }
+        }
+    }
+
+    if any_call_touched_seed && !admitted_call_touched_seed {
+        return Ok((Vec::new(), Vec::new(), true, false));
+    }
+
+    let mut weighted: Vec<Vec<(usize, f32)>> = vec![Vec::new(); node_names.len()];
+    let mut steps = 0usize;
+    let mut cached_depth0 = Some(depth0_edges);
+
+    for current_depth in 0..ASK_NEIGHBORHOOD_MAX_DEPTH {
+        let mut layer_indices: Vec<usize> = Vec::new();
+        while let Some(&(idx, depth)) = queue.front() {
+            if depth != current_depth {
+                break;
+            }
+            queue.pop_front();
+            layer_indices.push(idx);
+        }
+        if layer_indices.is_empty() {
+            break;
+        }
+        let mut layer_edges = if current_depth == 0 {
+            cached_depth0.take().unwrap_or_default()
+        } else {
+            let frontier_ids: Vec<i64> = layer_indices
+                .iter()
+                .filter_map(|&idx| node_sym_ids[idx])
+                .collect();
+            // Once `ASK_NEIGHBORHOOD_MAX_NODES` is full, no new nodes can be
+            // added and every edge to earlier layers was already added when
+            // those layers expanded. Outbound-only lookup finds every edge
+            // between two nodes in this layer in half the index probes.
+            let side = if node_names.len() >= ASK_NEIGHBORHOOD_MAX_NODES {
+                devmap_store::SymbolEdgeSide::Outbound
+            } else {
+                devmap_store::SymbolEdgeSide::Either
+            };
+            store.call_edge_ids_for_symbol_ids_in_generation(
+                generation,
+                &frontier_ids,
+                side,
+                min_confidence,
+            )?
+        };
+        layer_edges.retain(|e| admits_conf(e.confidence) && edge_in_scope(e));
+
+        // If this layer could cross `ASK_NEIGHBORHOOD_MAX_NODES`, sort the
+        // layer's edges in exact `EdgeOrder::ReadOrder` so cap tie-breaking
+        // matches warm `GenerationEdges` even across incremental builds.
+        if node_names.len() < ASK_NEIGHBORHOOD_MAX_NODES {
+            let mut potential_new: HashSet<i64> = HashSet::new();
+            for e in &layer_edges {
+                if !id_to_rank.contains_key(&e.source_id) {
+                    potential_new.insert(e.source_id);
+                }
+                if !id_to_rank.contains_key(&e.target_id) {
+                    potential_new.insert(e.target_id);
+                }
+            }
+            if node_names.len() + potential_new.len() > ASK_NEIGHBORHOOD_MAX_NODES {
+                let mut sym_ids: Vec<i64> = Vec::with_capacity(layer_edges.len() * 2);
+                let mut file_ids: Vec<i64> = Vec::with_capacity(layer_edges.len() * 2);
+                for e in &layer_edges {
+                    sym_ids.push(e.source_id);
+                    sym_ids.push(e.target_id);
+                    file_ids.push(e.source_file_id);
+                    file_ids.push(e.target_file_id);
+                }
+                sym_ids.sort_unstable();
+                sym_ids.dedup();
+                file_ids.sort_unstable();
+                file_ids.dedup();
+                let sym_map: HashMap<i64, String> =
+                    store.symbol_texts_for_ids(&sym_ids)?.into_iter().collect();
+                let file_map: HashMap<i64, String> =
+                    store.paths_for_ids(&file_ids)?.into_iter().collect();
+                let key = |edge: &devmap_store::StoredCallEdgeIds| devmap_store::EdgeReadKey {
+                    confidence: f64::from(edge.confidence),
+                    files: [
+                        file_map.get(&edge.source_file_id),
+                        file_map.get(&edge.target_file_id),
+                    ],
+                    symbols: [sym_map.get(&edge.source_id), sym_map.get(&edge.target_id)],
+                    // Every row is a call, and two that differ only in their
+                    // evidence reach the same node.
+                    kind: (),
+                    resolution: (),
+                };
+                layer_edges.sort_by(|a, b| key(a).read_order(&key(b)));
+            }
+        }
+
+        let mut by_source: HashMap<i64, Vec<usize>> = HashMap::new();
+        let mut by_target: HashMap<i64, Vec<usize>> = HashMap::new();
+        for (edge_pos, edge) in layer_edges.iter().enumerate() {
+            by_source.entry(edge.source_id).or_default().push(edge_pos);
+            by_target.entry(edge.target_id).or_default().push(edge_pos);
+        }
+
+        for cur_idx in layer_indices {
+            steps += 1;
+            cancel.check_every(steps)?;
+            let Some(cur_sym_id) = node_sym_ids[cur_idx] else {
+                continue;
+            };
+
+            if let Some(out_positions) = by_source.get(&cur_sym_id) {
+                for &edge_pos in out_positions {
+                    let target_id = layer_edges[edge_pos].target_id;
+                    let to_idx = if let Some(&existing) = id_to_rank.get(&target_id) {
+                        existing
+                    } else if node_names.len() < ASK_NEIGHBORHOOD_MAX_NODES {
+                        let idx = node_names.len();
+                        node_names.push(None);
+                        node_sym_ids.push(Some(target_id));
+                        id_to_rank.insert(target_id, idx);
+                        weighted.push(Vec::new());
+                        queue.push_back((idx, current_depth + 1));
+                        idx
+                    } else {
+                        continue;
+                    };
+                    if cur_idx != to_idx {
+                        weighted[cur_idx].push((to_idx, 1.0));
+                        weighted[to_idx].push((cur_idx, ASK_INBOUND_EDGE_WEIGHT));
+                    }
+                }
+            }
+
+            if let Some(in_positions) = by_target.get(&cur_sym_id) {
+                for &edge_pos in in_positions {
+                    let source_id = layer_edges[edge_pos].source_id;
+                    let from_idx = if let Some(&existing) = id_to_rank.get(&source_id) {
+                        existing
+                    } else if node_names.len() < ASK_NEIGHBORHOOD_MAX_NODES {
+                        let idx = node_names.len();
+                        node_names.push(None);
+                        node_sym_ids.push(Some(source_id));
+                        id_to_rank.insert(source_id, idx);
+                        weighted.push(Vec::new());
+                        queue.push_back((idx, current_depth + 1));
+                        idx
+                    } else {
+                        continue;
+                    };
+                    if cur_idx != from_idx {
+                        weighted[from_idx].push((cur_idx, 1.0));
+                        weighted[cur_idx].push((from_idx, ASK_INBOUND_EDGE_WEIGHT));
+                    }
+                }
+            }
+        }
+    }
+
+    for neighbours in &mut weighted {
+        neighbours.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+        neighbours.dedup_by_key(|(dst, _)| *dst);
+    }
+
+    // Resolve names for newly discovered non-seed nodes once at the end.
+    let unresolved_ids: Vec<i64> = node_names
+        .iter()
+        .zip(&node_sym_ids)
+        .filter_map(|(name, sym_id)| if name.is_none() { *sym_id } else { None })
+        .collect();
+    let resolved_map: HashMap<i64, String> = store
+        .symbol_texts_for_ids(&unresolved_ids)?
+        .into_iter()
+        .collect();
+    let nodes: Vec<String> = node_names
+        .into_iter()
+        .zip(node_sym_ids)
+        .map(|(name, sym_id)| {
+            name.unwrap_or_else(|| {
+                sym_id
+                    .and_then(|id| resolved_map.get(&id).cloned())
+                    .unwrap_or_default()
+            })
+        })
+        .collect();
+
+    Ok((
+        nodes,
+        weighted,
+        any_call_touched_seed,
+        admitted_call_touched_seed,
+    ))
+}
+
 /// Personalized PageRank over weighted adjacency lists with restart probability
 /// [`ASK_RESTART`].
 pub fn personalized_pagerank_weighted(

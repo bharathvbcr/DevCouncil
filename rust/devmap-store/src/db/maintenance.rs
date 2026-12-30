@@ -839,13 +839,8 @@ impl Store {
         };
 
         // The memos described the index/file this just replaced.
+        self.caches.clear_after_repair();
         if let Ok(mut cache) = self.fts_reachable.lock() {
-            *cache = None;
-        }
-        if let Ok(mut cache) = self.generation_counts.lock() {
-            *cache = None;
-        }
-        if let Ok(mut cache) = self.edge_index.lock() {
             *cache = None;
         }
         if let Ok(mut cache) = self.generation_analysis_status.lock() {

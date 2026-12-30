@@ -3,8 +3,9 @@ use super::{
     checked_span, fts_damage_reason, fts_match_query, lock_conn, refusal, sqlite_limit,
     stored_symbol_from_row, validate_head_sha, BuildHistoryRow, CachedSourceFreshness,
     CachedStoreHealth, ConnectionStamp, FileSymbolsPage, Keyed, LedgerKey, MultiFileSymbolsPage,
-    QuerySourceFreshness, SourceTreeDelta, Store, StoreHealthSummary, StoreStatus, StoredSymbol,
-    UnresolvedSiteRow, UnresolvedSitesByName, FTS_PAYLOAD_SQL, MAX_PENDING_ATTEMPTS,
+    QuerySourceFreshness, SharedGenerationCaches, SourceTreeDelta, Store, StoreHealthSummary,
+    StoreStatus, StoredSymbol, UnresolvedSiteRow, UnresolvedSitesByName, FTS_PAYLOAD_SQL,
+    MAX_PENDING_ATTEMPTS,
 };
 use crate::coverage::{CoverageGapRow, CoverageGapSample, CoverageGaps, DiscoveryRefusal};
 use crate::edge_index::ResolutionSource;
@@ -1846,7 +1847,7 @@ impl Store {
         snapshot: &rusqlite::Transaction<'_>,
         generation: u32,
     ) -> Result<(usize, usize)> {
-        if let Ok(cache) = self.generation_counts.lock() {
+        if let Ok(cache) = self.caches.generation_counts.lock() {
             if let Some((cached, nodes, edges)) = *cache {
                 if cached == generation {
                     return Ok((nodes, edges));
@@ -1884,7 +1885,7 @@ impl Store {
                 (nodes, edges)
             }
         };
-        if let Ok(mut cache) = self.generation_counts.lock() {
+        if let Ok(mut cache) = self.caches.generation_counts.lock() {
             *cache = Some((generation, nodes, edges));
         }
         Ok((nodes, edges))
@@ -2663,10 +2664,20 @@ impl Store {
     /// Used by one-shot CLI queries so small repositories verify freshness
     /// inline while larger trees cancel cleanly at the CLI latency bound.
     pub fn enable_lazy_source_verification_with_budget(&self, budget: std::time::Duration) {
-        if let Ok(mut gate) = self.lazy_walk.lock() {
+        if let Ok(mut gate) = self.caches.lazy_walk.lock() {
             gate.budget = Some(budget);
         }
         self.enable_lazy_source_verification();
+    }
+
+    /// Number of lazy source-freshness walks started on this store's shared
+    /// cache container.
+    pub fn lazy_walk_count(&self) -> usize {
+        self.caches
+            .lazy_walk
+            .lock()
+            .map(|gate| gate.walks)
+            .unwrap_or(0)
     }
 
     /// Whether [`Self::enable_lazy_source_verification`] has been called.
@@ -2721,6 +2732,7 @@ impl Store {
             }
         }
         let cache = self
+            .caches
             .source_freshness_cache
             .lock()
             .ok()
@@ -2841,7 +2853,7 @@ generation {latest}; run `devmap status` to re-verify",
         // The gate is held only to read and write the walk bookkeeping, never
         // across the walk, so no query is turned away because another is
         // merely checking the clock.
-        let mut gate = match self.lazy_walk.lock() {
+        let mut gate = match self.caches.lazy_walk.lock() {
             Ok(gate) => gate,
             Err(_) => return fallback,
         };
@@ -2894,10 +2906,7 @@ generation {latest}; run `devmap status` to re-verify",
         gate.last_attempt = Some(now);
         gate.in_flight = true;
         gate.last_failure = None;
-        #[cfg(test)]
-        {
-            gate.walks += 1;
-        }
+        gate.walks += 1;
         #[cfg(test)]
         let (budget, probe, max_source_bytes, fail_spawn) = (
             gate.budget
@@ -2916,7 +2925,7 @@ generation {latest}; run `devmap status` to re-verify",
         drop(gate);
         // Ends the walk's bookkeeping on every exit, a panic included.
         let mut ending = EndLazyWalk {
-            gate: &self.lazy_walk,
+            gate: &self.caches.lazy_walk,
             failure: None,
         };
         let was_poisoned = self.conn.is_poisoned();
@@ -3036,27 +3045,41 @@ generation {latest}; run `devmap status` to re-verify",
     /// edit the watcher sees ends the verdict through the pending queue. A
     /// store nothing watches never sets it, and its verdicts age out.
     pub fn set_watcher_live(&self, live: bool) {
-        self.source_freshness_watcher_live
+        self.caches
+            .source_freshness_watcher_live
             .store(live, std::sync::atomic::Ordering::Release);
     }
 
     /// Whether [`Self::set_watcher_live`] is currently set.
     pub fn watcher_live(&self) -> bool {
-        self.source_freshness_watcher_live
+        self.caches
+            .source_freshness_watcher_live
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Share the in-memory source-freshness verdict cache and live-watcher flag
-    /// with `other`.
+    /// Return a handle to this store's [`SharedGenerationCaches`] container so
+    /// sibling handles opened on the same store file can attach to it.
+    pub fn shared_caches(&self) -> std::sync::Arc<SharedGenerationCaches> {
+        std::sync::Arc::clone(&self.caches)
+    }
+
+    /// Attach this store to an existing [`SharedGenerationCaches`] container.
     ///
-    /// Used by pooled read-only `Store` handles in the daemon so `WatcherLive`,
-    /// post-drain freshness walks, and watcher-driven cache clears on the
-    /// daemon's primary writer handle are observed consistently by every pooled
-    /// reader handle without diverging.
-    pub fn share_freshness_state_from(&mut self, other: &Store) {
-        self.source_freshness_cache = std::sync::Arc::clone(&other.source_freshness_cache);
-        self.source_freshness_watcher_live =
-            std::sync::Arc::clone(&other.source_freshness_watcher_live);
+    /// Both handles must have the same file open: a container is keyed by
+    /// generation id, which says nothing about which file it was read from.
+    /// Memos keyed by a `ConnectionStamp` remain private to this handle.
+    pub fn attach_shared_caches(&mut self, shared: std::sync::Arc<SharedGenerationCaches>) {
+        self.caches = shared;
+    }
+
+    /// Share all per-generation decoded graph/query caches and source-freshness
+    /// state with `other`.
+    ///
+    /// Used by pooled read-only `Store` handles (e.g. `DaemonReaderPool`) so
+    /// sibling handles share one decoded copy of each generation's graph caches
+    /// and observe consistent freshness verdicts and `WatcherLive` state.
+    pub fn share_caches_from(&mut self, other: &Store) {
+        self.caches = std::sync::Arc::clone(&other.caches);
     }
 
     /// Why the latest generation's stored edges are not the ones this binary
@@ -3078,7 +3101,7 @@ generation {latest}; run `devmap status` to re-verify",
     }
 
     pub(super) fn clear_source_freshness_cache(&self) {
-        if let Ok(mut cache) = self.source_freshness_cache.lock() {
+        if let Ok(mut cache) = self.caches.source_freshness_cache.lock() {
             *cache = None;
         }
     }
@@ -3089,7 +3112,7 @@ generation {latest}; run `devmap status` to re-verify",
         fresh: Option<bool>,
         reason: Option<String>,
     ) {
-        if let Ok(mut cache) = self.source_freshness_cache.lock() {
+        if let Ok(mut cache) = self.caches.source_freshness_cache.lock() {
             *cache = Some(CachedSourceFreshness {
                 verified_at: crate::db::memo_now(),
                 watcher_backed: self.watcher_live(),
@@ -4995,7 +5018,7 @@ mod lazy_source_verification {
     }
 
     fn walks(store: &Store) -> usize {
-        store.lazy_walk.lock().expect("gate").walks
+        store.caches.lazy_walk.lock().expect("gate").walks
     }
 
     /// What `status` stamps for the tree as it is now.
@@ -5085,7 +5108,7 @@ mod lazy_source_verification {
         let saw_cancel = Arc::new(AtomicBool::new(false));
         {
             let seen = Arc::clone(&saw_cancel);
-            let mut gate = f.store.lazy_walk.lock().expect("gate");
+            let mut gate = f.store.caches.lazy_walk.lock().expect("gate");
             gate.budget = Some(std::time::Duration::ZERO);
             // A walk that does not finish until it is told to stop.
             gate.probe = Some(Arc::new(move |cancel: &AtomicBool| {
@@ -5134,7 +5157,7 @@ mod lazy_source_verification {
         budget: std::time::Duration,
         probe: impl Fn(&AtomicBool) + Send + Sync + 'static,
     ) {
-        let mut gate = store.lazy_walk.lock().expect("gate");
+        let mut gate = store.caches.lazy_walk.lock().expect("gate");
         gate.budget = Some(budget);
         gate.probe = Some(Arc::new(probe));
     }
@@ -5151,7 +5174,7 @@ mod lazy_source_verification {
         let verdict = outcome.expect("a panicking walk must not panic the query");
         assert_eq!(verdict.fresh, None, "{verdict:?}");
         assert!(
-            f.store.lazy_walk.lock().is_ok(),
+            f.store.caches.lazy_walk.lock().is_ok(),
             "a panicking walk poisoned the gate"
         );
         let reason = verdict.reason.expect("reason");
@@ -5197,14 +5220,14 @@ mod lazy_source_verification {
     fn a_query_that_finds_the_gate_briefly_held_reads_the_cached_verdict() {
         let f = indexed("brief");
         verified_by_status(&f);
-        f.store.lazy_walk.lock().expect("gate").last_attempt = Some(crate::db::memo_now());
+        f.store.caches.lazy_walk.lock().expect("gate").last_attempt = Some(crate::db::memo_now());
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let verdict = std::thread::scope(|scope| {
             // Another query inside its "walked recently" check, holding the gate.
             let store = &f.store;
             let holder = scope.spawn(move || {
-                let _gate = store.lazy_walk.lock().expect("gate");
+                let _gate = store.caches.lazy_walk.lock().expect("gate");
                 held_tx.send(()).expect("held");
                 let _ = release_rx.recv();
             });
@@ -5256,7 +5279,7 @@ mod lazy_source_verification {
             "the walk's panic left every later query on this store refused"
         );
         // The next window walks for real and certifies the tree.
-        f.store.lazy_walk.lock().expect("gate").probe = None;
+        f.store.caches.lazy_walk.lock().expect("gate").probe = None;
         advance_clock(crate::db::SOURCE_FRESHNESS_MAX_AGE * 4);
         let after = f.store.query_source_freshness();
         assert_eq!(after.fresh, Some(true), "{after:?}");
@@ -5334,7 +5357,7 @@ mod lazy_source_verification {
             let reason = second.reason.expect("reason");
             assert!(reason.contains("already running"), "{reason}");
         });
-        let gate = f.store.lazy_walk.lock().expect("gate");
+        let gate = f.store.caches.lazy_walk.lock().expect("gate");
         assert!(!gate.in_flight, "the walk's bookkeeping did not end");
     }
 
@@ -5370,7 +5393,7 @@ mod lazy_source_verification {
         let b = indexed("cap-b");
         let slots = Arc::new(crate::db::WalkSlots::new(1));
         for store in [&a.store, &b.store] {
-            store.lazy_walk.lock().expect("gate").slots = Some(Arc::clone(&slots));
+            store.caches.lazy_walk.lock().expect("gate").slots = Some(Arc::clone(&slots));
         }
         let started = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
@@ -5406,7 +5429,12 @@ mod lazy_source_verification {
     #[test]
     fn a_tree_over_the_walks_memory_bound_is_not_walked_and_says_why() {
         let f = indexed("bounded");
-        f.store.lazy_walk.lock().expect("gate").max_source_bytes = Some(1);
+        f.store
+            .caches
+            .lazy_walk
+            .lock()
+            .expect("gate")
+            .max_source_bytes = Some(1);
         let verdict = f.store.query_source_freshness();
         assert_eq!(verdict.fresh, None, "{verdict:?}");
         let reason = verdict.reason.expect("reason");
@@ -5565,7 +5593,7 @@ mod lazy_source_verification {
         let f = indexed("no-thread");
         let slots = Arc::new(crate::db::WalkSlots::new(1));
         {
-            let mut gate = f.store.lazy_walk.lock().expect("gate");
+            let mut gate = f.store.caches.lazy_walk.lock().expect("gate");
             gate.fail_spawn = true;
             gate.slots = Some(Arc::clone(&slots));
         }
@@ -5574,7 +5602,7 @@ mod lazy_source_verification {
         let reason = verdict.reason.expect("reason");
         assert!(reason.contains("could not be started"), "{reason}");
         {
-            let gate = f.store.lazy_walk.lock().expect("gate");
+            let gate = f.store.caches.lazy_walk.lock().expect("gate");
             assert!(
                 !gate.in_flight,
                 "a walk that never started stayed in flight"
