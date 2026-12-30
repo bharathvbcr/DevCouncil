@@ -134,6 +134,190 @@ $$;
 }
 
 #[test]
+fn sql_resolves_mixed_case_declarations_via_lowercase_calls_and_preserves_other_language_case() {
+    let defs = r#"
+CREATE TABLE MixedTable (id integer);
+
+CREATE FUNCTION CalcBonus(n integer) RETURNS integer AS $$
+  SELECT n + 1;
+$$ LANGUAGE sql;
+
+CREATE PROCEDURE LocalCaller() LANGUAGE sql AS $$
+  SELECT calcbonus(1);
+  SELECT mixedtable();
+$$;
+"#;
+    let other = r#"
+CREATE PROCEDURE RemoteCaller() LANGUAGE sql AS $$
+  SELECT calcbonus(2);
+  SELECT public.calcbonus(3);
+  SELECT mixedtable();
+$$;
+"#;
+    let py_defs = r#"
+def ComputeValue():
+    return 1
+
+def lower_only():
+    return 2
+
+def call_same():
+    computevalue()
+    LOWER_ONLY()
+"#;
+    let py_caller = r#"
+def call_cross():
+    computevalue()
+    LOWER_ONLY()
+"#;
+    let result = resolve(&[
+        ("defs.sql", defs),
+        ("other.sql", other),
+        ("py_defs.py", py_defs),
+        ("py_caller.py", py_caller),
+    ]);
+
+    let has_edge = |src_sym: &str, dst_sym: &str| {
+        result.edges.iter().any(|edge| {
+            edge.edge_kind == devmap_extract::model::EdgeKind::Calls
+                && edge.source_symbol == src_sym
+                && edge.target_symbol == dst_sym
+        })
+    };
+
+    assert!(
+        has_edge("defs.sql::LocalCaller", "defs.sql::CalcBonus"),
+        "expected same-file lowercase call to resolve to mixed-case SQL function CalcBonus, edges: {:?}",
+        result.edges
+    );
+    assert!(
+        has_edge("other.sql::RemoteCaller", "defs.sql::CalcBonus"),
+        "expected cross-file lowercase call to resolve to mixed-case SQL function CalcBonus, edges: {:?}",
+        result.edges
+    );
+    assert!(
+        !has_edge("defs.sql::LocalCaller", "defs.sql::MixedTable")
+            && !has_edge("other.sql::RemoteCaller", "defs.sql::MixedTable"),
+        "SQL tables must never resolve as call targets, edges: {:?}",
+        result.edges
+    );
+    assert!(
+        !has_edge("py_defs.py::call_same", "py_defs.py::ComputeValue")
+            && !has_edge("py_defs.py::call_same", "py_defs.py::lower_only")
+            && !has_edge("py_caller.py::call_cross", "py_defs.py::ComputeValue")
+            && !has_edge("py_caller.py::call_cross", "py_defs.py::lower_only"),
+        "non-SQL languages must remain case-sensitive for both same-file and global calls, edges: {:?}",
+        result.edges
+    );
+}
+
+#[test]
+fn sql_same_file_routine_disambiguates_over_duplicate_global_definitions() {
+    let first = r#"
+CREATE TABLE dup_target (id integer);
+
+CREATE FUNCTION shared_fn(n integer) RETURNS integer AS $$
+  SELECT n + 1;
+$$ LANGUAGE sql;
+
+CREATE PROCEDURE call_bare() LANGUAGE sql AS $$
+  SELECT shared_fn(1);
+$$;
+
+CREATE PROCEDURE call_upper() LANGUAGE sql AS $$
+  SELECT SHARED_FN(2);
+$$;
+
+CREATE PROCEDURE call_schema() LANGUAGE sql AS $$
+  SELECT public.shared_fn(3);
+$$;
+
+CREATE PROCEDURE call_table() LANGUAGE sql AS $$
+  SELECT dup_target();
+$$;
+"#;
+    let second = r#"
+CREATE FUNCTION shared_fn(n integer) RETURNS integer AS $$
+  SELECT n + 2;
+$$ LANGUAGE sql;
+"#;
+    let result = resolve(&[("first.sql", first), ("second.sql", second)]);
+
+    let has_edge = |src_sym: &str, dst_sym: &str| {
+        result.edges.iter().any(|edge| {
+            edge.edge_kind == devmap_extract::model::EdgeKind::Calls
+                && edge.source_symbol == src_sym
+                && edge.target_symbol == dst_sym
+        })
+    };
+
+    for caller in [
+        "first.sql::call_bare",
+        "first.sql::call_upper",
+        "first.sql::call_schema",
+    ] {
+        assert!(
+            has_edge(caller, "first.sql::shared_fn"),
+            "expected {caller} to resolve deterministically to same-file first.sql::shared_fn, edges: {:?}",
+            result.edges
+        );
+        assert!(
+            !has_edge(caller, "second.sql::shared_fn"),
+            "expected {caller} not to bind to second.sql::shared_fn when same-file definition exists, edges: {:?}",
+            result.edges
+        );
+    }
+    assert!(
+        !has_edge("first.sql::call_table", "first.sql::dup_target"),
+        "same-file SQL table must not be resolved as a call target, edges: {:?}",
+        result.edges
+    );
+}
+
+#[test]
+fn sql_exact_case_global_match_is_not_overwritten_by_lowercase_fallback() {
+    let mixed = r#"
+CREATE FUNCTION MixCase(n integer) RETURNS integer AS $$
+  SELECT n + 1;
+$$ LANGUAGE sql;
+"#;
+    let lower = r#"
+CREATE FUNCTION mixcase(n integer) RETURNS integer AS $$
+  SELECT n + 2;
+$$ LANGUAGE sql;
+"#;
+    let caller = r#"
+CREATE PROCEDURE run_exact() LANGUAGE sql AS $$
+  SELECT MixCase(1);
+$$;
+"#;
+    let result = resolve(&[
+        ("mixed.sql", mixed),
+        ("lower.sql", lower),
+        ("caller.sql", caller),
+    ]);
+
+    let has_edge = |src_sym: &str, dst_sym: &str| {
+        result.edges.iter().any(|edge| {
+            edge.edge_kind == devmap_extract::model::EdgeKind::Calls
+                && edge.source_symbol == src_sym
+                && edge.target_symbol == dst_sym
+        })
+    };
+
+    assert!(
+        has_edge("caller.sql::run_exact", "mixed.sql::MixCase"),
+        "expected exact-case MixCase() to resolve to mixed.sql::MixCase, edges: {:?}",
+        result.edges
+    );
+    assert!(
+        !has_edge("caller.sql::run_exact", "lower.sql::mixcase"),
+        "exact-case MixCase() must not fall through to lowercase mixcase, edges: {:?}",
+        result.edges
+    );
+}
+
+#[test]
 fn field_and_method_declarations_do_not_veto_host_global_objects() {
     // Member declarations (Field and Method) sharing host-global names must NOT
     // veto HOST_GLOBAL_OBJECTS globally.
