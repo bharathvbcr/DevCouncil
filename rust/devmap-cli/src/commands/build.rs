@@ -2901,6 +2901,8 @@ fn run_build(
                         "edges_added": report.edges_added,
                         "sites_resolved": report.sites_resolved,
                         "sites_left_unresolved": report.sites_left_unresolved,
+                        // Never asked about; they are among those left unresolved.
+                        "sites_shadowed": report.sites_shadowed,
                         // The part of this build's language-server work taken
                         // from the reuse cache: files not asked about again,
                         // and how much of `edges_added` and `sites_resolved`

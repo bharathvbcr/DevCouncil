@@ -741,6 +741,10 @@ pub struct LspPassReport {
     pub edges_added: usize,
     pub sites_resolved: usize,
     pub sites_left_unresolved: usize,
+    /// Rust sites this pass did not ask a server about because a macro or a
+    /// cfg-gated import shadows them; they stay in the unresolved ledger. Files
+    /// re-applied from the reuse cache are not counted again.
+    pub sites_shadowed: usize,
 }
 
 impl LspPassReport {
@@ -852,6 +856,12 @@ impl LspPassReport {
             lines.push(format!(
                 "lsp: {} skipped (no configured server) — {} file(s), {} unresolved site(s)",
                 skipped.language, skipped.files, skipped.sites
+            ));
+        }
+        if self.sites_shadowed > 0 {
+            lines.push(format!(
+                "lsp: {} Rust site(s) not asked about: a macro or a cfg-gated import shadows them",
+                self.sites_shadowed
             ));
         }
         if self.servers.is_empty() && self.skipped_languages.is_empty() {
@@ -1128,6 +1138,11 @@ fn site_priority_for(site: &UnresolvedReference, selective_hybrid: bool) -> Opti
 fn site_priority(site: &UnresolvedReference) -> Option<u8> {
     site_priority_for(site, false)
 }
+
+/// Which sites [`is_rust_macro_or_cfg_shadowed_site`] withholds from a server.
+/// Part of the LSP reuse cache's key: bump it whenever that answer changes, so
+/// edges a previous rule let through are not re-applied.
+pub const LSP_SITE_FILTER_REVISION: u32 = 1;
 
 /// Returns `true` when a Rust unresolved site sits in a macro-shadowed scope or
 /// under `#[cfg(...)]`-gated imports where `rust-analyzer` (evaluating a single
@@ -1442,15 +1457,16 @@ fn enrich_with_servers_configured_with_reuse(
         if !matches!(site.kind, UnresolvedKind::Call | UnresolvedKind::Reference) {
             continue;
         }
+        let Some(priority) = site_priority_for(site, config.selective_hybrid) else {
+            continue;
+        };
         if extractions_by_file
             .get(site.source_file.as_str())
             .is_some_and(|extraction| is_rust_macro_or_cfg_shadowed_site(site, extraction))
         {
+            report.sites_shadowed += 1;
             continue;
         }
-        let Some(priority) = site_priority_for(site, config.selective_hybrid) else {
-            continue;
-        };
         let Some(spec) = servers
             .iter()
             .find(|spec| spec.covers_path(&site.source_file))
@@ -4589,6 +4605,43 @@ mod polyglot_coverage_tests {
             matches!(refused.1, LspDidNotRun::RefusedBinary(_)),
             "in-repo primary must fail closed with RefusedBinary, got: {:?}",
             refused.1
+        );
+    }
+
+    #[test]
+    fn a_shadowed_site_is_counted_and_said_in_the_report() {
+        let scratch = super::uris_and_positions::Scratch::new("lsp-shadowed-count");
+        let repo = scratch.0.join("repo");
+        let empty_bin = scratch.0.join("empty-bin");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&empty_bin).unwrap();
+
+        let source = "pub fn caller(v: Unknown) {\n    println!(\"x\");\n    v.run();\n}\n";
+        let extractions = vec![devmap_extract::extract_file("src/lib.rs", source)];
+        let mut resolver = crate::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let mut resolution = resolver.resolve_all(&extractions).unwrap();
+
+        let config = LspEnrichmentConfig {
+            path_override: Some(empty_bin.into_os_string()),
+            ..LspEnrichmentConfig::default()
+        };
+        let report = enrich_with_language_servers_with_reuse(
+            &repo,
+            &extractions,
+            &BTreeMap::new(),
+            &mut resolution,
+            &config,
+            &BTreeSet::new(),
+            &AtomicBool::new(false),
+        )
+        .report;
+
+        assert_eq!(report.sites_shadowed, 1, "{:?}", resolution.unresolved);
+        let status = report.status_lines().join("\n");
+        assert!(
+            status.contains("lsp: 1 Rust site(s) not asked about"),
+            "{status}"
         );
     }
 
