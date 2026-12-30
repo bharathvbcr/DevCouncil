@@ -2399,7 +2399,7 @@ impl Resolver {
                     return None;
                 }
                 return self
-                    .rust_called_member(&HopValue::at(file, scope, prefix_raw), member)
+                    .rust_called_member(&HopValue::at(file, scope, prefix_raw), member, false)
                     .map(|reading| reading.raw);
             }
 

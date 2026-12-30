@@ -942,3 +942,42 @@ func f(x: Box<Int2>) { x.me().m() }
     assert!(reaches(&result, "::f", "Box.m"));
     assert!(!reaches(&result, "::f", "Int2.m"));
 }
+
+/// Syntax trees have a field `by_ref`. In a struct a macro declares it is not
+/// indexed, and it is still not `Iterator::by_ref`, which hands the value back.
+#[test]
+fn rust_field_named_by_ref_is_not_the_iterator_method() {
+    let result = resolve(&[(
+        "src/lib.rs",
+        r#"
+ast_struct! { pub struct PatIdent { pub by_ref: Option<Token![ref]> } }
+impl Clone for PatIdent {
+    fn clone(&self) -> Self { PatIdent { by_ref: self.by_ref.clone() } }
+}
+pub struct Lines { at: usize }
+impl Lines { pub fn advance(&mut self) {} }
+pub fn called(lines: &mut Lines) { lines.by_ref().advance(); }
+"#,
+    )]);
+    assert!(!reaches(&result, "PatIdent.clone", "PatIdent.clone"));
+    assert!(reaches(&result, "::called", "Lines.advance"));
+}
+
+/// Kotlin's `x!!` is the value of `x`.
+#[test]
+fn kotlin_non_null_assertion_keeps_the_chain_on_its_type() {
+    let result = resolve(&[(
+        "a.kt",
+        r#"
+class Leaf { fun next(): Leaf = this
+  fun other(): Other = Other()
+  fun finish() {} }
+class Other { fun finish() {} }
+fun kept(x: Leaf) { x.next()!!.finish() }
+fun changed(x: Leaf) { x.other()!!.finish() }
+"#,
+    )]);
+    assert!(reaches(&result, "::kept", "Leaf.finish"));
+    assert!(reaches(&result, "::changed", "Other.finish"));
+    assert!(!reaches(&result, "::changed", "Leaf.finish"));
+}
