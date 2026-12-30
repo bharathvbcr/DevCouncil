@@ -2603,7 +2603,7 @@ impl Resolver {
                     return None;
                 }
                 return self
-                    .rust_called_member(&HopValue::at(file, scope, prefix_raw), member)
+                    .rust_called_member(&HopValue::at(file, scope, prefix_raw), member, false)
                     .map(|reading| reading.raw);
             }
 
@@ -3400,6 +3400,15 @@ impl Resolver {
             .return_types
             .get(&(callee_file.clone(), callee.clone()))?;
         let written = written.trim();
+        // A call on a nullable result is a call on the value in it. Kotlin
+        // refuses any other (`x.me()?.end()`, `x.me()!!.end()`). In C# the
+        // members of `Nullable<T>` are in reach of a `T?` as well (`.Value`), so
+        // only a method that hands back its own type is read there.
+        let written = match (family, written.strip_suffix('?')) {
+            (LangFamily::Kotlin, Some(value)) => value.trim_end(),
+            (LangFamily::CSharp, Some(value)) if value.trim_end() == bare_base => bare_base,
+            _ => written,
+        };
 
         // Builder pattern: method returns Self / &mut Self / this
         if written == "Self"

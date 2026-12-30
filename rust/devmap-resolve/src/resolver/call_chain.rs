@@ -234,9 +234,14 @@ impl ReceiverHops {
                     closed = true;
                     at += 1;
                 }
-                // `a?.b`, `a!.b`: optional chaining and a non-null assertion
-                // do not change which type declares the member.
-                '?' | '!' if rest[1..].starts_with(['.', '-']) || rest.len() == 1 => {
+                // `a?.b`, `a!.b`, Kotlin's `a!!.b`: optional chaining and a
+                // non-null assertion do not change which type declares the
+                // member.
+                '?' | '!'
+                    if rest[1..].starts_with(['.', '-'])
+                        || rest.len() == 1
+                        || (family == LangFamily::Kotlin && rest.starts_with("!!")) =>
+                {
                     current.as_ref()?;
                     closed = true;
                     at += 1;
@@ -1043,7 +1048,7 @@ impl Resolver {
         let called = (hop.called != Some(false)
             && !(reads_field && field.is_some())
             && !Self::is_rust_tuple_index(&hop.name))
-        .then(|| self.rust_called_member(value, &hop.name))
+        .then(|| self.rust_called_member(value, &hop.name, hop.called == Some(true)))
         .flatten();
         [field, called]
             .into_iter()
@@ -1053,9 +1058,10 @@ impl Resolver {
     }
 
     /// Whether a call `value.name()` is taken for an accessor of the field
-    /// `name`, if there is one, because it gives no type of its own: the type has no such method, so a macro
-    /// made it from the field (`unsafe_pinned!(io: Io)`), or the method returns
-    /// an associated type (`fn config(&self) -> &Self::Config`).
+    /// `name`, if there is one, because it gives no type of its own: the type has
+    /// no such method, so a macro made it from the field
+    /// (`unsafe_pinned!(io: Io)`), or the method returns an associated type
+    /// (`fn config(&self) -> &Self::Config`).
     ///
     /// A method in an item-level macro can be any method, so there the field's
     /// type has to declare what is used on it next.
@@ -1125,8 +1131,14 @@ impl Resolver {
             })
     }
 
-    /// The written type of `value.member()`.
-    pub(super) fn rust_called_member(&self, value: &HopValue, member: &str) -> Option<HopValue> {
+    /// The written type of `value.member()`. `seen` says that a call of it was
+    /// seen, and not only a name that can be a field's.
+    pub(super) fn rust_called_member(
+        &self,
+        value: &HopValue,
+        member: &str,
+        seen: bool,
+    ) -> Option<HopValue> {
         if let Some(held) = rustsig::peel_result_or_option(&value.raw) {
             if RUST_UNWRAPPING_METHODS.contains(&member) {
                 return Some(value.with(held));
@@ -1152,7 +1164,9 @@ impl Resolver {
             let key = (LangFamily::Rust, bare.to_string(), member.to_string());
             if !self.type_methods.contains_key(&key) {
                 // `Clone`, `ToOwned` of a `Clone` type, `Iterator` and `Read`.
-                if matches!(member, "clone" | "to_owned" | "by_ref") {
+                // `by_ref` is also what syntax trees call a field, which is not
+                // indexed when a macro declares the struct.
+                if matches!(member, "clone" | "to_owned") || (seen && member == "by_ref") {
                     return Some(value.clone());
                 }
                 // `service.ready().await?.call(..)`: the service itself.

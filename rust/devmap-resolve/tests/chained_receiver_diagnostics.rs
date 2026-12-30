@@ -942,3 +942,96 @@ func f(x: Box<Int2>) { x.me().m() }
     assert!(reaches(&result, "::f", "Box.m"));
     assert!(!reaches(&result, "::f", "Int2.m"));
 }
+
+/// Syntax trees have a field `by_ref`. In a struct a macro declares it is not
+/// indexed, and it is still not `Iterator::by_ref`, which hands the value back.
+#[test]
+fn rust_field_named_by_ref_is_not_the_iterator_method() {
+    let result = resolve(&[(
+        "src/lib.rs",
+        r#"
+ast_struct! { pub struct PatIdent { pub by_ref: Option<Token![ref]> } }
+impl Clone for PatIdent {
+    fn clone(&self) -> Self { PatIdent { by_ref: self.by_ref.clone() } }
+}
+pub struct Lines { at: usize }
+impl Lines { pub fn advance(&mut self) {} }
+pub fn called(lines: &mut Lines) { lines.by_ref().advance(); }
+"#,
+    )]);
+    assert!(!reaches(&result, "PatIdent.clone", "PatIdent.clone"));
+    assert!(reaches(&result, "::called", "Lines.advance"));
+}
+
+/// Kotlin's `x!!` is the value of `x`.
+#[test]
+fn kotlin_non_null_assertion_keeps_the_chain_on_its_type() {
+    let result = resolve(&[(
+        "a.kt",
+        r#"
+class Leaf { fun next(): Leaf = this
+  fun other(): Other = Other()
+  fun finish() {} }
+class Other { fun finish() {} }
+fun kept(x: Leaf) { x.next()!!.finish() }
+fun changed(x: Leaf) { x.other()!!.finish() }
+"#,
+    )]);
+    assert!(reaches(&result, "::kept", "Leaf.finish"));
+    assert!(reaches(&result, "::changed", "Other.finish"));
+    assert!(!reaches(&result, "::changed", "Leaf.finish"));
+}
+
+/// A chain goes on through a result that may be null: the next call is on the
+/// value in it.
+#[test]
+fn a_chain_goes_on_through_a_nullable_result() {
+    let kotlin = resolve(&[(
+        "a.kt",
+        r#"
+class Leaf { fun me(): Leaf? = this
+  fun other(): Other? = Other()
+  fun finish() {} }
+class Other { fun finish() {} }
+fun asserted(x: Leaf) { x.me()!!.finish() }
+fun safe(x: Leaf) { x.me()?.finish() }
+fun changed(x: Leaf) { x.other()?.finish() }
+"#,
+    )]);
+    assert!(reaches(&kotlin, "::asserted", "Leaf.finish"));
+    assert!(reaches(&kotlin, "::safe", "Leaf.finish"));
+    assert!(reaches(&kotlin, "::changed", "Other.finish"));
+    assert!(!reaches(&kotlin, "::changed", "Leaf.finish"));
+
+    let csharp = resolve(&[(
+        "a.cs",
+        r#"
+class Leaf { public Leaf? Me() { return this; }
+  public Other? Next() { return null; }
+  public void Finish() {} }
+class Other { public void Finish() {} }
+class Use {
+  void Asserted(Leaf x) { x.Me()!.Finish(); }
+  void Safe(Leaf x) { x.Me()?.Finish(); }
+  void Changed(Leaf x) { x.Next()!.Finish(); }
+}
+"#,
+    )]);
+    assert!(reaches(&csharp, "Use.Asserted", "Leaf.Finish"));
+    assert!(reaches(&csharp, "Use.Safe", "Leaf.Finish"));
+    assert!(!reaches(&csharp, "Use.Changed", "Leaf.Finish"));
+
+    let swift = resolve(&[(
+        "a.swift",
+        r#"
+class Leaf { func me() -> Leaf? { return self }
+  func other() -> Other? { return nil }
+  func finish() {} }
+class Other { func finish() {} }
+func kept(x: Leaf) { x.me()?.finish() }
+func changed(x: Leaf) { x.other()?.finish() }
+"#,
+    )]);
+    assert!(reaches(&swift, "::kept", "Leaf.finish"));
+    assert!(!reaches(&swift, "::changed", "Leaf.finish"));
+}
