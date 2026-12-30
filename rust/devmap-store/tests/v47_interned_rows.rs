@@ -553,9 +553,9 @@ fn a_v45_store_with_reasons_and_no_rows_migrates_with_its_symbol_index() {
         .unwrap();
     assert_eq!(kept, reasons);
     assert_eq!(
-        count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_symbol_texts_text'"),
+        count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_symbol_texts_hash'"),
         1,
-        "the migration kept the index that makes a symbol one row"
+        "the migration built the v49 hash index on symbol_texts"
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1285,23 +1285,34 @@ fn a_symbol_is_looked_up_by_itself() {
     assert_eq!(exported(0, "prose.rs"), None);
 }
 
-/// A schema-45 reader asks the `payload_literals` view for one symbol's
-/// literals, once per symbol an `explore` reaches. Each must be a seek.
+/// A reader asking for one symbol's literals seeks `symbol_texts` by
+/// `idx_symbol_texts_hash` and `literal_rows` by `idx_literal_rows_owner`
+/// without any full-table scan.
 #[test]
 fn an_older_reader_finds_a_symbols_literals_without_a_scan() {
     let dir = scratch("old-reader-plan");
     let db = dir.join("store.sqlite");
     commit(&Store::open(&db).unwrap(), &extractions(0));
     let conn = Connection::open(&db).unwrap();
-    let plan = rows(
-        &conn,
+    let hash = devmap_store::text_hash("app.py::helper");
+    let sql = format!(
         "EXPLAIN QUERY PLAN
-         SELECT l.value FROM payload_literals l
+         SELECT v.text FROM literal_rows l
            JOIN file_rows r ON r.payload_id = l.payload_id
            JOIN generations g
              ON g.id = 1 AND g.id >= r.valid_from
             AND (r.valid_to IS NULL OR g.id < r.valid_to)
-          WHERE l.qualified_name = 'app.py::helper'",
+           LEFT JOIN literal_values v ON v.id = l.value_id
+          WHERE l.owner_id = (
+                SELECT id FROM symbol_texts
+                 WHERE text_hash = {hash} AND text = 'app.py::helper'
+          )"
+    );
+    let plan = rows(&conn, &sql);
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("idx_symbol_texts_hash")),
+        "{plan:#?}"
     );
     assert!(
         plan.iter()

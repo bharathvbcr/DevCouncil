@@ -61,10 +61,10 @@ fn manifest(package_id: &str, root_dir: &str, declared_deps: &[&str]) -> Package
 
 #[test]
 fn a_generation_with_no_unattributed_call_has_no_bucket_index() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 48);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 49);
     assert!(SCHEMA_READER_FLOORS.contains(&(43, 30)));
     // v48 moved the buckets, so it is the version that raised the floor.
-    assert_eq!(SCHEMA_READER_FLOORS.last(), Some(&(48, 48)));
+    assert_eq!(SCHEMA_READER_FLOORS.last(), Some(&(49, 49)));
 
     let dir = tmp_dir("compat");
     let db = dir.join("devmap.sqlite");

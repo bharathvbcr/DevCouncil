@@ -2711,13 +2711,47 @@ SELECT l.generation_id     AS generation_id,
   LEFT JOIN paths p ON p.id = d.file_id;
 "#;
 
+/// Full-text unique dictionary indexes replaced by 64-bit hash indexes in v49.
+///
+/// The earlier v47 batches still declare them so v45 -> v47 -> v48 -> v49 walks
+/// can build and backfill the v47 tables before v49 swaps to hash indexes.
+/// Named here once so `declared_index_statements()` and `declared_index_names()`
+/// neither demand them nor recreate them on v49 stores.
+pub const INDEXES_REMOVED_BY_V49: &[&str] = &["idx_symbol_texts_text", "idx_literal_values_text"];
+
+/// v49: add deterministic 64-bit `text_hash` columns to both text dictionaries.
+pub const V49_HASH_COLUMNS: &str = r#"
+ALTER TABLE symbol_texts ADD COLUMN text_hash INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE literal_values ADD COLUMN text_hash INTEGER NOT NULL DEFAULT 0;
+"#;
+
+/// v49: non-unique 64-bit hash index for `symbol_texts`, rebuilt by `TextIds::finish`.
+pub const V49_SYMBOL_TEXTS_INDEX: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_symbol_texts_hash ON symbol_texts(text_hash);
+"#;
+
+/// v49: literal indexes rebuilt by `TextIds::finish` after a bulk cold load.
+pub const V49_LITERAL_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_literal_values_hash ON literal_values(text_hash);
+CREATE INDEX IF NOT EXISTS idx_payload_literals_value ON literal_rows(value_id);
+CREATE INDEX IF NOT EXISTS idx_literal_rows_owner ON literal_rows(owner_id);
+"#;
+
+/// v49: create both dictionary hash indexes and drop the full-text unique indexes.
+pub const V49_HASH_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_symbol_texts_hash ON symbol_texts(text_hash);
+CREATE INDEX IF NOT EXISTS idx_literal_values_hash ON literal_values(text_hash);
+DROP INDEX IF EXISTS idx_symbol_texts_text;
+DROP INDEX IF EXISTS idx_literal_values_text;
+"#;
+
 /// Relations earlier batches create as tables and index, and that v47 turned
 /// into views. Their old `CREATE INDEX` text is still in those batches; it is
 /// neither demanded by the index gate nor replayed against the view. Each name
 /// is declared again on the table that replaced it.
 pub const RELATIONS_MOVED_BY_V47: &[&str] = &["unresolved_rows", "payload_literals", "edge_rows"];
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 48;
+pub const CURRENT_SCHEMA_VERSION: i32 = 49;
 
 /// Numbers below [`CURRENT_SCHEMA_VERSION`] that no release wrote.
 ///
@@ -2759,7 +2793,7 @@ pub const SKIPPED_SCHEMA_VERSIONS: &[i32] = &[46];
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 48;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 49;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
@@ -2788,6 +2822,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (45, 30),
     (47, 30),
     (48, 48),
+    (49, 49),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -3045,6 +3080,9 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // v48 holds the attribution buckets and dead lists once (see `Store::migrate_to_v48`).
     V48_TABLES,
     V48_DEAD_SWAP,
+    // v49 replaces full-text dictionary unique indexes with 64-bit hash indexes.
+    V49_HASH_COLUMNS,
+    V49_HASH_INDEXES,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
@@ -3159,6 +3197,7 @@ pub fn declared_index_statements() -> Vec<String> {
             };
             let statement = format!("CREATE {};", chunk[..end].trim());
             if INDEXES_REMOVED_BY_V28.contains(&index_name_of(body))
+                || INDEXES_REMOVED_BY_V49.contains(&index_name_of(body))
                 || RELATIONS_MOVED_BY_V47.contains(&indexed_relation_of(body))
             {
                 continue;

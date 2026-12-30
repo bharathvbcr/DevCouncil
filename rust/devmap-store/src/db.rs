@@ -39,6 +39,7 @@ mod generation;
 pub use generation::{ResolverStamp, RESOLVER_NEWER_REASON};
 mod integrity;
 mod interned;
+pub use interned::text_hash;
 mod maintenance;
 pub(crate) use maintenance::RETIRE_DEAD_LABELS;
 mod migrate;
@@ -3383,16 +3384,28 @@ fn distinct_kinds(
 /// case-sensitive, as `str::contains` is. A prefix-only match missed a CSS
 /// custom property `--sky-time` asked for as `sky-time`.
 fn literal_predicate(generation: u32, query: &str, exact: bool) -> (String, Vec<Box<dyn ToSql>>) {
-    let params: Vec<Box<dyn ToSql>> =
-        vec![Box::new(i64::from(generation)), Box::new(query.to_string())];
     // Over the dictionary, so each distinct value is compared once and the rows
     // are reached by its id.
-    let predicate = if exact {
-        "l.value_id = (SELECT v.id FROM literal_values v WHERE v.text = ?)"
+    if exact {
+        let params: Vec<Box<dyn ToSql>> = vec![
+            Box::new(i64::from(generation)),
+            Box::new(interned::text_hash(query)),
+            Box::new(query.to_string()),
+        ];
+        (
+            "l.value_id = (SELECT v.id FROM literal_values v WHERE v.text_hash = ? AND v.text = ?)"
+                .to_string(),
+            params,
+        )
     } else {
-        "l.value_id IN (SELECT v.id FROM literal_values v WHERE instr(v.text, ?) > 0)"
-    };
-    (predicate.to_string(), params)
+        let params: Vec<Box<dyn ToSql>> =
+            vec![Box::new(i64::from(generation)), Box::new(query.to_string())];
+        (
+            "l.value_id IN (SELECT v.id FROM literal_values v WHERE instr(v.text, ?) > 0)"
+                .to_string(),
+            params,
+        )
+    }
 }
 
 /// The stored byte span of a symbol row, or a refusal naming the row.
@@ -3826,12 +3839,12 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     // built the pool with the wrong columns would pass the gate and fail at the
     // first write.
     ("unresolved_texts", &["id", "text"]),
-    // v47's base tables, for the same reason.
-    ("symbol_texts", &["id", "text"]),
+    // v47's base tables (and v49's `text_hash`), for the same reason.
+    ("symbol_texts", &["id", "text", "text_hash"]),
     ("symbol_text_sweep", &["singleton", "swept_at"]),
     ("ledger_text_shapes", &["id", "head", "mid", "tail"]),
     ("ledger_texts", &["id", "shape_id", "symbol_id", "file_id"]),
-    ("literal_values", &["id", "text"]),
+    ("literal_values", &["id", "text", "text_hash"]),
     (
         "literal_rows",
         &[

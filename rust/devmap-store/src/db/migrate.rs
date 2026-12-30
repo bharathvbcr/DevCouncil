@@ -23,7 +23,7 @@ use crate::schema::{
     V47_EDGE_SWAP, V47_EDGE_TABLES, V47_LEDGER_INDEXES, V47_LEDGER_SWAP, V47_LEDGER_TABLES,
     V47_LITERAL_INDEXES, V47_PAYLOAD_BACKFILL, V47_PAYLOAD_SWAP, V47_PAYLOAD_TABLES,
     V47_PAYLOAD_VERSION_INDEX, V47_SYMBOL_TEXTS, V48_DEAD_BACKFILL, V48_DEAD_SWAP, V48_TABLES,
-    VALIDITY_RANGE_TABLES,
+    V49_HASH_INDEXES, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -684,6 +684,70 @@ impl Store {
                 row.get(0)
             })?;
         Self::drop_dead_lists_before(conn, newest)
+    }
+
+    /// The v49 rung: add deterministic 64-bit `text_hash` columns to
+    /// `symbol_texts` and `literal_values`, backfill them, create
+    /// `idx_symbol_texts_hash` and `idx_literal_values_hash`, drop the
+    /// full-text unique indexes `idx_symbol_texts_text` and
+    /// `idx_literal_values_text`, and verify row counts.
+    fn migrate_to_v49(conn: &Connection) -> Result<()> {
+        let count_rows = |table: &str| -> Result<i64> {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+        };
+        let before_symbols = count_rows("symbol_texts")?;
+        let before_literals = count_rows("literal_values")?;
+
+        if !Self::has_column(conn, "symbol_texts", "text_hash")? {
+            conn.execute_batch(
+                "ALTER TABLE symbol_texts ADD COLUMN text_hash INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        if !Self::has_column(conn, "literal_values", "text_hash")? {
+            conn.execute_batch(
+                "ALTER TABLE literal_values ADD COLUMN text_hash INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+
+        for table in ["symbol_texts", "literal_values"] {
+            let mut updates: Vec<(i64, i64)> = Vec::new();
+            {
+                let mut stmt = conn.prepare(&format!("SELECT id, text, text_hash FROM {table}"))?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let id: i64 = row.get(0)?;
+                    let text = row.get_ref(1)?.as_str()?;
+                    let stored: i64 = row.get(2)?;
+                    let expected = super::interned::text_hash(text);
+                    if stored != expected {
+                        updates.push((id, expected));
+                    }
+                }
+            }
+            if !updates.is_empty() {
+                let mut stamp =
+                    conn.prepare(&format!("UPDATE {table} SET text_hash = ?1 WHERE id = ?2"))?;
+                for (id, hash) in updates {
+                    stamp.execute(params![hash, id])?;
+                }
+            }
+        }
+
+        conn.execute_batch(V49_HASH_INDEXES)?;
+
+        let after_symbols = count_rows("symbol_texts")?;
+        let after_literals = count_rows("literal_values")?;
+        if before_symbols != after_symbols || before_literals != after_literals {
+            return Err(refusal(format!(
+                "moving dictionary indexes to schema 49 changed row counts \
+                 (symbol_texts: {before_symbols} -> {after_symbols}, \
+                 literal_values: {before_literals} -> {after_literals}); \
+                 the store has been left unmigrated"
+            )));
+        }
+        Ok(())
     }
 
     /// Take the dead-symbol list out of the analysis document of every
@@ -1538,6 +1602,7 @@ impl Store {
             Self::migrate_to_v45(tx)?;
             Self::migrate_to_v47(tx)?;
             Self::migrate_to_v48(tx)?;
+            Self::migrate_to_v49(tx)?;
             // v28 drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -2056,6 +2121,11 @@ impl Store {
             Self::migrate_to_v48(conn)?;
             conn.execute("PRAGMA user_version = 48", [])?;
             version = 48;
+        }
+        if version == 48 {
+            Self::migrate_to_v49(conn)?;
+            conn.execute("PRAGMA user_version = 49", [])?;
+            version = 49;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

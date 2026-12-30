@@ -8,7 +8,20 @@
 
 use super::{refusal, Store};
 use rusqlite::{params, Connection, OptionalExtension, Result};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+
+/// Deterministic 64-bit hash of UTF-8 dictionary text, used as the indexed key
+/// on `symbol_texts(text_hash)` and `literal_values(text_hash)`.
+///
+/// Exact lookups always check `text_hash = ? AND text = ?` so distinct strings
+/// that happen to share a 64-bit hash coexist safely.
+pub fn text_hash(text: &str) -> i64 {
+    let digest = Sha256::digest(text.as_bytes());
+    i64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
 
 /// One SQLite statement bound without rusqlite's per-row `ToSql` copy.
 ///
@@ -137,6 +150,8 @@ impl BoundStmt {
 }
 
 /// A text dictionary and the indexes a bulk load builds after its rows.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "parse"), allow(dead_code))]
 pub(super) struct Dictionary {
     table: &'static str,
     #[cfg(feature = "parse")]
@@ -145,12 +160,13 @@ pub(super) struct Dictionary {
     create_indexes: &'static str,
 }
 
+#[cfg_attr(not(feature = "parse"), allow(dead_code))]
 pub(super) const SYMBOL_TEXTS: Dictionary = Dictionary {
     table: "symbol_texts",
     #[cfg(feature = "parse")]
-    drop_indexes: "DROP INDEX IF EXISTS idx_symbol_texts_text;",
+    drop_indexes: "DROP INDEX IF EXISTS idx_symbol_texts_hash;",
     #[cfg(feature = "parse")]
-    create_indexes: crate::schema::V47_SYMBOL_TEXTS,
+    create_indexes: crate::schema::V49_SYMBOL_TEXTS_INDEX,
 };
 
 /// `literal_rows` is only written through this dictionary, so its value index
@@ -158,13 +174,14 @@ pub(super) const SYMBOL_TEXTS: Dictionary = Dictionary {
 #[cfg(feature = "parse")]
 pub(super) const LITERAL_VALUES: Dictionary = Dictionary {
     table: "literal_values",
-    drop_indexes: "DROP INDEX IF EXISTS idx_literal_values_text;
+    drop_indexes: "DROP INDEX IF EXISTS idx_literal_values_hash;
                    DROP INDEX IF EXISTS idx_payload_literals_value;
                    DROP INDEX IF EXISTS idx_literal_rows_owner;",
-    create_indexes: crate::schema::V47_LITERAL_INDEXES,
+    create_indexes: crate::schema::V49_LITERAL_INDEXES,
 };
 
 /// The ids of one text dictionary for one write.
+#[cfg_attr(not(feature = "parse"), allow(dead_code))]
 pub(super) struct TextIds {
     dictionary: Dictionary,
     ids: HashMap<Box<str>, i64>,
@@ -179,6 +196,7 @@ pub(super) struct TextIds {
     bulk: bool,
 }
 
+#[cfg_attr(not(feature = "parse"), allow(dead_code))]
 impl TextIds {
     /// An empty dictionary is known whole; otherwise a miss is a point lookup
     /// until [`Self::load`] reads the rest. The indexes stay in place.
@@ -249,12 +267,13 @@ impl TextIds {
         if self.complete {
             return Ok(None);
         }
+        let hash = text_hash(text);
         let id: Option<i64> = tx
             .prepare_cached(&format!(
-                "SELECT id FROM {} WHERE text = ?1",
+                "SELECT id FROM {} WHERE text_hash = ?1 AND text = ?2",
                 self.dictionary.table
             ))?
-            .query_row(params![text], |row| row.get(0))
+            .query_row(params![hash, text], |row| row.get(0))
             .optional()?;
         if let Some(id) = id {
             self.ids.insert(text.into(), id);
@@ -294,10 +313,14 @@ impl TextIds {
         fresh.sort_unstable();
         let insert = BoundStmt::prepare(
             tx,
-            &format!("INSERT INTO {} (text) VALUES (?1)", self.dictionary.table),
+            &format!(
+                "INSERT INTO {} (text, text_hash) VALUES (?1, ?2)",
+                self.dictionary.table
+            ),
         )?;
         for text in fresh {
             insert.bind_text(1, text)?;
+            insert.bind_i64(2, text_hash(text))?;
             insert.step_done()?;
             self.ids.insert(text.into(), insert.last_insert_rowid());
         }
@@ -561,8 +584,19 @@ pub(super) fn backfill_ledger(conn: &Connection) -> Result<()> {
         [],
     )?;
     {
-        let mut symbols = TextIds::open(conn, SYMBOL_TEXTS)?;
-        symbols.load(conn)?;
+        // This rung runs at v47, before v49 adds `text_hash`, so it reads and
+        // inserts `symbol_texts(text)` directly. `migrate_to_v49` backfills
+        // `text_hash` for every row immediately after.
+        let mut symbols: HashMap<Box<str>, i64> = HashMap::new();
+        {
+            let mut read = conn.prepare("SELECT id, text FROM symbol_texts")?;
+            let mut rows = read.query([])?;
+            while let Some(row) = rows.next()? {
+                symbols.insert(row.get_ref(1)?.as_str()?.into(), row.get(0)?);
+            }
+        }
+        let insert_symbol =
+            BoundStmt::prepare(conn, "INSERT INTO symbol_texts (text) VALUES (?1)")?;
         let mut pool = LedgerTexts::open(conn)?;
         let mut path_id = conn.prepare("SELECT id FROM paths WHERE path = ?1")?;
         let insert = BoundStmt::prepare(
@@ -582,9 +616,18 @@ pub(super) fn backfill_ledger(conn: &Connection) -> Result<()> {
             };
             let (shape, symbol, file) = match split {
                 Some((split, file)) => {
-                    symbols.intern_all(conn, std::iter::once(split.symbol))?;
+                    let symbol_id = match symbols.get(split.symbol) {
+                        Some(&id) => id,
+                        None => {
+                            insert_symbol.bind_text(1, split.symbol)?;
+                            insert_symbol.step_done()?;
+                            let id = insert_symbol.last_insert_rowid();
+                            symbols.insert(split.symbol.into(), id);
+                            id
+                        }
+                    };
                     let shape = pool.shape(conn, [split.head, split.mid, split.tail])?;
-                    (shape, symbols.id(split.symbol)?, file)
+                    (shape, symbol_id, file)
                 }
                 None => (pool.shape(conn, [text, "", ""])?, 0, 0),
             };
@@ -1083,6 +1126,10 @@ mod tests {
     fn an_id_found_by_address_is_the_id_of_the_text() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::schema::V47_SYMBOL_TEXTS).unwrap();
+        conn.execute_batch(crate::schema::V47_PAYLOAD_TABLES)
+            .unwrap();
+        conn.execute_batch(crate::schema::V49_HASH_COLUMNS).unwrap();
+        conn.execute_batch(crate::schema::V49_HASH_INDEXES).unwrap();
         let mut texts: Vec<String> = (0..500).map(|n| format!("pkg::name_{}", n % 200)).collect();
         texts.push(String::new());
         let joined = String::from("abab");
@@ -1119,5 +1166,56 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM symbol_texts", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 203);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn forced_hash_collision_in_text_ids_retrieves_and_deduplicates_exact_strings() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::V47_SYMBOL_TEXTS).unwrap();
+        conn.execute_batch(crate::schema::V47_PAYLOAD_TABLES)
+            .unwrap();
+        conn.execute_batch(crate::schema::V49_HASH_COLUMNS).unwrap();
+        conn.execute_batch(crate::schema::V49_HASH_INDEXES).unwrap();
+
+        for (dict, table) in [
+            (super::SYMBOL_TEXTS, "symbol_texts"),
+            (super::LITERAL_VALUES, "literal_values"),
+        ] {
+            let real = "pkg::real_value";
+            let decoy = "pkg::colliding_decoy";
+            let shared_hash = super::text_hash(real);
+
+            // Plant a colliding decoy row with the exact same `text_hash` as `real`.
+            conn.execute(
+                &format!("INSERT INTO {table} (text, text_hash) VALUES (?1, ?2)"),
+                rusqlite::params![decoy, shared_hash],
+            )
+            .unwrap();
+            let decoy_id = conn.last_insert_rowid();
+
+            // `TextIds::find` must NOT confuse `real` with `decoy`.
+            let mut ids = super::TextIds::open(&conn, dict).unwrap();
+            assert_eq!(ids.find(&conn, real).unwrap(), None);
+
+            // Interning `real` twice must insert it once alongside `decoy`.
+            ids.intern_all(&conn, [real, real].into_iter()).unwrap();
+            let real_id = ids.id(real).unwrap();
+            assert_ne!(real_id, decoy_id);
+
+            // A fresh `TextIds` (uncached, hitting SQLite `WHERE text_hash = ? AND text = ?`)
+            // must resolve `real` to `real_id` and not insert a duplicate on re-intern.
+            let mut fresh = super::TextIds::open(&conn, dict).unwrap();
+            assert_eq!(fresh.find(&conn, real).unwrap(), Some(real_id));
+            fresh.intern_all(&conn, [real].into_iter()).unwrap();
+            assert_eq!(fresh.id(real).unwrap(), real_id);
+
+            let total: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(total, 2, "{table} must hold exactly decoy + real");
+        }
     }
 }
