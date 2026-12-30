@@ -162,7 +162,17 @@ pub fn suspects_bounded<G: CodeGraph>(
     //    from two targets is as close as its closest route.
     let mut cone: BTreeMap<String, (String, u32)> = BTreeMap::new();
     let mut cone_completeness = WalkReasonCollector::default();
-    for target in &targets {
+    for (traced, target) in targets.iter().enumerate() {
+        // A cone is one unit of graph work and an ambiguous symptom asks for
+        // many. Once the budget is gone no blame could follow either.
+        if let Err(stop) = budget.check() {
+            unavailable.push(Unavailable::BudgetExhausted {
+                reason: stop.describe(),
+                completed: traced,
+                total: targets.len(),
+            });
+            return SuspectReport::refused(symptom.to_string(), unavailable);
+        }
         let (entries, completeness) = graph.cone(target, depth);
         cone_completeness.merge(completeness);
         for entry in entries {
@@ -713,6 +723,54 @@ mod tests {
             .any(|u| matches!(u, crate::Unavailable::SymptomAmbiguous { .. })));
         assert_eq!(report.suspects.len(), 1);
         assert_eq!(report.suspects[0].commit, head_sha);
+    }
+
+    fn graph_of(targets: Vec<String>) -> MockGraph {
+        MockGraph {
+            cones: targets
+                .iter()
+                .map(|target| {
+                    let entry = crate::ConeEntry {
+                        qualified_name: target.clone(),
+                        file_path: "a.rs".to_string(),
+                        distance: 0,
+                        confidence: 1.0,
+                    };
+                    (target.clone(), vec![entry])
+                })
+                .collect(),
+            targets,
+            symbols: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_cancelled_budget_stops_an_ambiguous_symptom_before_it_traces_any_cone() {
+        let graph = graph_of(vec!["a.rs::one".to_string(), "a.rs::two".to_string()]);
+        let report = super::suspects_bounded(
+            std::ffi::OsStr::new("git"),
+            std::path::Path::new("."),
+            &graph,
+            "foo",
+            "HEAD",
+            "HEAD",
+            3,
+            &crate::Budget::default().with_cancel(|| true),
+        );
+        assert!(!report.complete);
+        assert_eq!(report.cone_size, 0, "no cone was traced: {report:?}");
+        assert!(report.unavailable.iter().any(|u| matches!(
+            u,
+            crate::Unavailable::BudgetExhausted {
+                completed: 0,
+                total: 2,
+                ..
+            }
+        )));
+        assert!(report
+            .unavailable
+            .iter()
+            .any(|u| matches!(u, crate::Unavailable::SymptomAmbiguous { .. })));
     }
 
     #[test]
