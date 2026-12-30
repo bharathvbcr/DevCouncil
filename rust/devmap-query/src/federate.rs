@@ -4028,7 +4028,8 @@ pub fn federate_clones_in_with_options(
             let mut repo_filter = CloneSignatureFilter::new(include_near);
             for candidate in &candidates {
                 if !options.include_tests
-                    && devmap_extract::languages::is_test_path(&candidate.file_path)
+                    && (devmap_extract::languages::is_test_path(&candidate.file_path)
+                        || candidate.is_test_scoped)
                 {
                     continue;
                 }
@@ -4141,7 +4142,8 @@ pub fn federate_clones_in_with_options(
             }
             let filtered = candidates.into_iter().filter(|candidate| {
                 options.include_tests
-                    || !devmap_extract::languages::is_test_path(&candidate.file_path)
+                    || (!devmap_extract::languages::is_test_path(&candidate.file_path)
+                        && !candidate.is_test_scoped)
             });
             aggregator.ingest_repo(&entry.spec.name, filtered, unsigned);
             drop(opened);
@@ -4213,7 +4215,8 @@ pub fn federate_clones_in_with_options(
             repos_queried += 1;
             let filtered = candidates.into_iter().filter(|candidate| {
                 options.include_tests
-                    || !devmap_extract::languages::is_test_path(&candidate.file_path)
+                    || (!devmap_extract::languages::is_test_path(&candidate.file_path)
+                        && !candidate.is_test_scoped)
             });
             aggregator.ingest_repo(&entry.spec.name, filtered, unsigned);
             drop(opened);

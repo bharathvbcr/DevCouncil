@@ -3538,7 +3538,8 @@ impl Store {
     ) -> Result<(Vec<CloneCandidate>, usize)> {
         let mut stmt = snapshot.prepare(
             "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
-                    n.body_exact, n.body_structural, n.body_nodes, n.body_sketch
+                    n.body_exact, n.body_structural, n.body_nodes, n.body_sketch,
+                    n.is_test_scoped
              FROM generations g
              JOIN file_rows r
                ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
@@ -3559,13 +3560,26 @@ impl Store {
                 row.get::<_, Option<i64>>(7)?,
                 row.get::<_, Option<i64>>(8)?,
                 row.get::<_, Option<Vec<u8>>>(9)?,
+                row.get::<_, i64>(10)?,
             ))
         })?;
 
         let mut candidates = Vec::new();
         let mut unsigned = 0usize;
         for row in rows {
-            let (path, name, qn, kind, start, end, exact, structural, nodes, sketch_blob) = row?;
+            let (
+                path,
+                name,
+                qn,
+                kind,
+                start,
+                end,
+                exact,
+                structural,
+                nodes,
+                sketch_blob,
+                is_test_scoped,
+            ) = row?;
             if excluded_paths.contains(path.as_str()) {
                 continue;
             }
@@ -3598,6 +3612,7 @@ impl Store {
                 sketch: decode_sketch(sketch_blob),
                 is_block: false,
                 block_kind: None,
+                is_test_scoped: is_test_scoped != 0,
             });
         }
         Ok((candidates, unsigned))
@@ -3631,7 +3646,14 @@ impl Store {
         let mut stmt = snapshot.prepare(
             "SELECT p.path, b.owner_name, b.owner_qualified_name, b.block_kind,
                     b.span_start, b.span_end, b.body_exact, b.body_structural,
-                    b.body_nodes, b.body_sketch
+                    b.body_nodes, b.body_sketch,
+                    EXISTS (
+                        SELECT 1
+                          FROM payload_nodes n
+                         WHERE n.payload_id = b.payload_id
+                           AND n.qualified_name = b.owner_qualified_name
+                           AND n.is_test_scoped != 0
+                    )
              FROM generations g
              JOIN file_rows r
                ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
@@ -3652,6 +3674,7 @@ impl Store {
                 row.get::<_, i64>(7)?,
                 row.get::<_, i64>(8)?,
                 row.get::<_, Option<Vec<u8>>>(9)?,
+                row.get::<_, i64>(10)?,
             ))
         })?;
 
@@ -3668,6 +3691,7 @@ impl Store {
                 structural,
                 nodes,
                 sketch_blob,
+                is_test_scoped,
             ) = row?;
             let (span_start, span_end) = checked_span(&path, &owner_name, start, end)?;
             candidates.push(CloneCandidate {
@@ -3684,6 +3708,7 @@ impl Store {
                 sketch: decode_sketch(sketch_blob),
                 is_block: true,
                 block_kind: Some(block_kind),
+                is_test_scoped: is_test_scoped != 0,
             });
         }
         Ok(candidates)
@@ -3717,7 +3742,7 @@ impl Store {
         };
         let mut stmt = snapshot.prepare(
             "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
-                    n.is_exported, n.body_nodes
+                    n.is_exported, n.body_nodes, n.is_test_scoped
              FROM generations g
              JOIN file_rows r
                ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
@@ -3737,13 +3762,14 @@ impl Store {
                 row.get::<_, i64>(5)?,
                 row.get::<_, i64>(6)?,
                 row.get::<_, Option<i64>>(7)?,
+                row.get::<_, i64>(8)?,
             ))
         })?;
 
         let mut records = Vec::new();
         let mut unrecognized = 0usize;
         for row in rows {
-            let (path, name, qn, kind, start, end, is_exported, nodes) = row?;
+            let (path, name, qn, kind, start, end, is_exported, nodes, is_test_scoped) = row?;
             if excluded_paths.contains(path.as_str()) {
                 continue;
             }
@@ -3764,6 +3790,7 @@ impl Store {
                 span_end,
                 is_exported: is_exported != 0,
                 body_nodes: nodes.map(|v| v.clamp(0, i64::from(u32::MAX)) as u32),
+                is_test_scoped: is_test_scoped != 0,
             });
         }
         Ok((records, unrecognized))

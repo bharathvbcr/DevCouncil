@@ -81,7 +81,7 @@ fn bloat_query_reads_v30_payload_nodes_with_denominators_and_path_scoping() {
     // bumps merged beside it in wave 2 brought the pin to v37, wave 3's
     // #373 (v38) and #353 (v39) to v39, and wave 4's #408 (v40) and #417
     // (v41) to v41.
-    assert_eq!(CURRENT_SCHEMA_VERSION, 48);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 49);
     let (store, _, _, _) = build_fixture();
     let engine = StoreQueryEngine::new(&store);
 
@@ -419,4 +419,134 @@ fn bloat_and_graph_intel_surface_partial_corpus_caveats_on_precomputed_and_live_
     drop(precomputed_engine);
     drop(precomputed_store);
     let _ = std::fs::remove_file(&db);
+}
+
+#[test]
+fn inline_rust_cfg_test_excluded_from_default_clones_and_bloat_but_restored_with_include_tests() {
+    // Build a non-test Rust file containing:
+    // 1) A small production function.
+    // 2) Duplicate inline #[cfg(test)] functions with a duplicated compound block.
+    // 3) An oversized inline #[cfg(test)] function exceeding the bloat threshold.
+    let mut big_test_body =
+        String::from("    fn oversized_inline_test(x: i32) -> i32 {\n        let mut total = x;\n");
+    for i in 1..=80 {
+        big_test_body.push_str(&format!(
+            "        if total % {i} == 0 {{ total += {i}; }} else {{ total += 1; }}\n"
+        ));
+    }
+    big_test_body.push_str("        total\n    }\n");
+
+    let dup_body = r#"        let mut acc = x;
+        for step in 0..8 {
+            if step % 2 == 0 {
+                let delta = step * 3 + 1;
+                acc = acc.wrapping_add(delta);
+                acc ^= delta << 1;
+            } else {
+                let delta = step * 5 + 2;
+                acc = acc.wrapping_sub(delta);
+                acc ^= delta >> 1;
+            }
+        }
+        acc
+"#;
+
+    let rust_src = format!(
+        r#"pub fn prod_ok(x: i32) -> i32 {{
+    x + 1
+}}
+
+#[cfg(test)]
+mod tests {{
+    fn dup_inline_test_a(x: i32) -> i32 {{
+{dup_body}    }}
+
+    fn dup_inline_test_b(x: i32) -> i32 {{
+{dup_body}    }}
+
+{big_test_body}}}
+"#
+    );
+
+    let extractions = vec![extract_file("src/lib.rs", &rust_src)];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).expect("resolve");
+    let analysis = analyze(&extractions, &resolution);
+
+    let store = Store::open_in_memory().expect("open store");
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .expect("save generation");
+
+    let engine = StoreQueryEngine::new(&store);
+
+    // 1. Default clones (symbols and all/blocks) must exclude inline #[cfg(test)] duplicates.
+    let default_clones = engine
+        .clones_with_options(
+            8000,
+            &devmap_query::CloneQueryOptions {
+                granularity: devmap_analyze::CloneGranularity::All,
+                include_tests: false,
+                ..Default::default()
+            },
+        )
+        .expect("default clones");
+    assert!(
+        default_clones.groups.items.is_empty(),
+        "inline #[cfg(test)] functions and blocks must be excluded from default clones: {:?}",
+        default_clones.groups.items
+    );
+
+    // 2. include_tests=true must restore the inline #[cfg(test)] clone group(s).
+    let with_test_clones = engine
+        .clones_with_options(
+            8000,
+            &devmap_query::CloneQueryOptions {
+                granularity: devmap_analyze::CloneGranularity::All,
+                include_tests: true,
+                ..Default::default()
+            },
+        )
+        .expect("clones with include_tests");
+    assert!(
+        with_test_clones.groups.items.iter().any(|g| {
+            g.members
+                .iter()
+                .any(|m| m.symbol_name == "dup_inline_test_a")
+                && g.members
+                    .iter()
+                    .any(|m| m.symbol_name == "dup_inline_test_b")
+        }),
+        "include_tests=true must restore inline #[cfg(test)] clones: {:?}",
+        with_test_clones.groups.items
+    );
+
+    // 3. Default bloat must exclude oversized_inline_test in src/lib.rs.
+    let default_bloat = engine
+        .bloat(4000, None, None, None, false)
+        .expect("default bloat");
+    assert!(
+        default_bloat
+            .oversized_symbols
+            .items
+            .iter()
+            .all(|s| s.symbol_name != "oversized_inline_test"),
+        "inline #[cfg(test)] oversized symbol must be excluded from default bloat: {:?}",
+        default_bloat.oversized_symbols.items
+    );
+
+    // 4. include_tests=true must restore oversized_inline_test.
+    let with_test_bloat = engine
+        .bloat(4000, None, None, None, true)
+        .expect("bloat with include_tests");
+    assert!(
+        with_test_bloat
+            .oversized_symbols
+            .items
+            .iter()
+            .any(|s| s.symbol_name == "oversized_inline_test"),
+        "include_tests=true must restore oversized_inline_test: {:?}",
+        with_test_bloat.oversized_symbols.items
+    );
 }

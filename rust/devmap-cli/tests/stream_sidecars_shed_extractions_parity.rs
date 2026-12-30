@@ -249,7 +249,7 @@ fn query_summary_snapshot_blobs(db: &Path) -> Vec<(i64, Vec<u8>)> {
 
 #[test]
 fn streaming_sidecars_and_staged_pipeline_match_in_memory_and_leave_no_orphans() {
-    assert_eq!(devmap_store::CURRENT_SCHEMA_VERSION, 48);
+    assert_eq!(devmap_store::CURRENT_SCHEMA_VERSION, 49);
     assert_eq!(devmap_store::MIN_READER_SCHEMA_VERSION, 48);
 
     let dir = TestTempDir::new("stream_sidecars_parity");

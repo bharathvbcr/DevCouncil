@@ -5960,6 +5960,12 @@ impl StackedStore {
         dirty_paths.sort();
         for path in dirty_paths {
             if let Some(ext) = self.overlay.added_extractions.get(path) {
+                let test_scoped_owners: HashSet<&str> = ext
+                    .symbols
+                    .iter()
+                    .filter(|s| s.is_test_scoped)
+                    .map(|s| s.qualified_name.as_str())
+                    .collect();
                 for block in &ext.clone_blocks {
                     candidates.push(devmap_analyze::CloneCandidate {
                         repo: None,
@@ -5975,6 +5981,8 @@ impl StackedStore {
                         sketch: block.sketch,
                         is_block: true,
                         block_kind: Some(block.block_kind.clone()),
+                        is_test_scoped: test_scoped_owners
+                            .contains(block.owner_qualified_name.as_str()),
                     });
                 }
             }
@@ -6017,6 +6025,7 @@ impl StackedStore {
                         span_end: sym.span.end_byte,
                         is_exported: sym.is_exported,
                         body_nodes: sym.body_signature.map(|sig| sig.nodes),
+                        is_test_scoped: sym.is_test_scoped,
                     });
                 }
             }
