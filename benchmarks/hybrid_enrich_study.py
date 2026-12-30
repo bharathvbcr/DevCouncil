@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Offline 3-repeat evaluation harness for DEVMAP_EXP_HYBRID_ENRICH=1.
 
+The study is closed and the flag is gone, so `--devmap` must name a build from
+before its removal; a binary that ignores the flag is refused, since both arms
+would be the same.
+
 Evaluates default DevMap (`DEVMAP_EXP_HYBRID_ENRICH=0`) vs selective hybrid
 SCIP/LSP build-time enrichment (`DEVMAP_EXP_HYBRID_ENRICH=1`) on:
   1. The four-language subset of benchmarks/results/accuracy/20261221-multirepo/
@@ -76,6 +80,11 @@ def build_devmap_index(
                 data = json.loads(proc.stdout)
             except json.JSONDecodeError:
                 data = {}
+        if hybrid_enrich and proc.returncode == 0 and data.get("lsp") is None:
+            raise SystemExit(
+                f"{devmap_bin} ran no enrichment pass under DEVMAP_EXP_HYBRID_ENRICH=1: "
+                "pass a build from before the flag was removed"
+            )
         return {
             "rc": proc.returncode,
             "wall_s": round(wall, 4),
@@ -150,22 +159,24 @@ def aggregate_suspects_arm(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _load_oracle_manifest(manifest_path: Path) -> dict[str, Any]:
+def _load_oracle_manifest(
+    manifest_path: Path, *, allow_unverified: bool = False
+) -> tuple[dict[str, Any], str]:
+    """The oracle, and whether its indexer digest was verified."""
     try:
-        return cb.load_scip_manifest(manifest_path)
+        return cb.load_scip_manifest(manifest_path), "verified"
     except cb.BenchError as exc:
-        if "no verified indexer digest" not in str(exc):
+        if not allow_unverified or "no verified indexer digest" not in str(exc):
             raise
-        return json.loads(manifest_path.read_text(encoding="utf-8"))
+        return json.loads(manifest_path.read_text(encoding="utf-8")), "unverified indexer digest"
 
 
 def eval_devcouncil_scip_oracle(
     devmap_bin: Path,
-    manifest_path: Path,
+    manifest: dict[str, Any],
     repeats: int,
     scip_index: Path | None,
 ) -> dict[str, Any]:
-    manifest = _load_oracle_manifest(manifest_path)
     queries_by_sym: dict[str, set[str]] = {}
     for edge in manifest["edges"]:
         callee = edge["callee"]
@@ -479,7 +490,12 @@ def eval_four_repo_suite(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--devmap", type=Path, default=REPO_ROOT / "rust/target/release/devmap")
+    ap.add_argument("--devmap", type=Path, required=True, help="a build from before the flag was removed")
+    ap.add_argument(
+        "--allow-unverified-indexer",
+        action="store_true",
+        help="score against an oracle with no verified indexer digest, and record that in results.json",
+    )
     ap.add_argument("--repos-dir", type=Path, default=Path("/tmp/accuracy-corpus"))
     ap.add_argument(
         "--cases-dir",
@@ -499,8 +515,11 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     started = datetime.now(timezone.utc).isoformat()
 
+    manifest, indexer_digest = _load_oracle_manifest(
+        args.scip_manifest, allow_unverified=args.allow_unverified_indexer
+    )
     oracle_results = eval_devcouncil_scip_oracle(
-        args.devmap, args.scip_manifest, args.repeats, args.devcouncil_scip_index
+        args.devmap, manifest, args.repeats, args.devcouncil_scip_index
     )
     four_repo_results = eval_four_repo_suite(
         args.devmap, args.repos_dir, args.cases_dir, args.repeats
@@ -514,6 +533,7 @@ def main() -> int:
         "devmap_bin": str(args.devmap),
         "devmap_sha256": ra.sha256_file(args.devmap),
         "scip_oracle": oracle_results,
+        "scip_oracle_indexer_digest": indexer_digest,
         "four_repo_suite": four_repo_results,
     }
     (args.out / "results.json").write_text(
