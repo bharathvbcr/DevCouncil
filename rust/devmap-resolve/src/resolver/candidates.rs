@@ -1629,9 +1629,7 @@ mod unexported_and_candidate_cache_tests {
             extract_file(
                 "src/Declaring.swift",
                 &format!(
-                    "class C {{ {access}func foo() {{}} }}\n\
-                     class E {{ func bar() {{ foo() }} func a() {{}} func b() {{}} \
-                     func c() {{}} func d() {{}} }}\n"
+                    "class C {{ {access}func foo() {{}} }}\nclass E {{ func bar() {{ foo() }} }}\n"
                 ),
             )
         };
@@ -1655,7 +1653,9 @@ mod unexported_and_candidate_cache_tests {
                         &seam_state,
                         ResolutionLimits::default(),
                         reused,
-                        4,
+                        // One file per chunk, so the declaring file, listed
+                        // first, is the one that computes the shared set.
+                        1,
                         |start, count| Ok(exts[start..(start + count).min(exts.len())].to_vec()),
                         &mut sink,
                     )

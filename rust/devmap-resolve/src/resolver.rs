@@ -653,9 +653,9 @@ pub struct Resolver {
     unexported_symbols: TrackedSet<(String, String)>,
     /// Precomputed set of `symbol_index` keys that have at least one entry in
     /// `unexported_symbols`. Derived from `symbol_index` and
-    /// `unexported_symbols` during indexing, delta updates, and snapshot load
-    /// so `global_candidates` checks `hidden_somewhere` in O(1) without
-    /// scanning `hits` or cloning `(path, identity)` pairs.
+    /// `unexported_symbols` during indexing, delta updates, and snapshot load.
+    /// `global_candidates` clones and looks up `(path, identity)` pairs only
+    /// for a listed name; every name still has each hit's read recorded.
     #[serde(skip)]
     names_with_unexported: HashSet<String>,
     /// `<file>::<exported name>` -> the file that declares it, for

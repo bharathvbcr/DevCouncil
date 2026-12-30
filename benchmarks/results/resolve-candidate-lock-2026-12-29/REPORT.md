@@ -18,15 +18,17 @@
 
 ## Findings
 
-- **Resolve is faster**: median -5.31 s (-9.13%). The two arms' ranges do not overlap (57.61-59.30 s against 51.62-53.45 s), and the candidate was lower in all four rounds.
+- **Resolve was faster**: median -5.31 s (-9.13%). The two arms' ranges do not overlap (57.61-59.30 s against 51.62-53.45 s), and the candidate was lower in all four rounds.
 - **Peak RSS is higher**: median +46.26 MiB (+1.96%), higher in all four rounds.
-- **Total wall is within noise**: the median difference (-3.74 s, -2.25%) is smaller than the spread of either arm (3.41% and 4.02%), and the arms' ranges overlap. No wall-time saving is claimed.
+- **Total wall is within noise**: the median difference (-3.74 s, -2.25%) is smaller than the spread of either arm (3.41% and 4.02%), and the arms' ranges overlap. The candidate was lower in all four rounds (by 3.2 to 5.0 s), but with n = 4 no wall-time saving is claimed.
 
-These figures are for the two binaries above. Changes made to the candidate after it was measured (each file's visibility reads recorded before the shared candidate set, the overlapped resolve kept on the caller's rayon pool) have not been re-measured.
+These figures are for the two binaries above. The candidate as measured recorded no visibility read per declaration before the shared cache lookup; the code that landed does, so its resolve gain is expected to be smaller. Neither that change nor keeping the overlapped resolve on the caller's rayon pool has been re-measured.
+
+The harness stores `ru_maxrss` as `peak_rss_kib`. Linux reports that field in KiB and macOS in bytes. These values are only plausible as KiB, so the run was presumably on Linux; on macOS the same harness records values 1024 times larger.
 
 ## Graph Parity (`benchmarks/devmap_graph_parity.sh`)
 
-Zero diff across all five dumps between baseline and candidate on frozen `GitPulse@ff8eefbd2`:
+As reported for the two binaries above, before the later changes, and not reproduced since: zero diff across all five dumps between baseline and candidate on frozen `GitPulse@ff8eefbd2`:
 
 - `nodes.tsv` (`189,673` rows): `aa7496335cc633d1345ba8d041594e3ddd1fad143aa5a3c145101455e94c71f4`
 - `edges.tsv` (`758,429` rows): `13d20f333ec9694bee00ceadf7eb54b6fb3f51e4280de9bd282d7ee0f300b08f`
