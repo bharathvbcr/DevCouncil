@@ -657,6 +657,35 @@ fn breaking_check_reads_the_clients_of_a_route_and_never_a_stale_verdict() {
     assert_eq!(route["missing_in_handler"], serde_json::json!(["age"]));
 }
 
+/// The change takes a key out of the response and leaves the client that reads
+/// it as it was.
+#[test]
+fn a_response_key_removed_without_touching_its_client_blocks() {
+    let repo = ScratchRepo::new("handler-only");
+    let handler = |keys: &str| {
+        format!(
+            "from flask import Flask\napp = Flask(__name__)\n\
+             @app.route('/api/me')\ndef me():\n    return {{{keys}}}\n"
+        )
+    };
+    write(&repo, "app.py", &handler("'name': 1, 'age': 2"));
+    write(
+        &repo,
+        "web.ts",
+        "async function load() {\n  const res = await fetch('/api/me');\n  \
+         const data = await res.json();\n  return data.age;\n}\n",
+    );
+    let base = repo.commit("base");
+    write(&repo, "app.py", &handler("'name': 1"));
+    repo.commit("drop a key");
+    repo.build();
+    let report = json_report(&repo, &["breaking-check", "--base", &base]);
+    assert_eq!(report["verdict"], "blocking", "{report}");
+    let route = &report["route_contracts"][0];
+    assert_eq!(route["handler_file"], "app.py", "{report}");
+    assert_eq!(route["missing_in_handler"], serde_json::json!(["age"]));
+}
+
 /// The scan reads 5,000 files at most. By name, the changed client and its
 /// handler come after them.
 #[test]

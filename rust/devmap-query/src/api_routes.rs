@@ -1004,16 +1004,25 @@ pub fn route_map_for_change(
     let mut key_reader = HandlerKeyReader::new(&sources);
     let (rows, provenance) = routes_from_graph(graph);
 
-    // The limit on handler bytes is spent on the routes that a changed file calls
-    // first. A handler that is left out after them takes nothing from the check.
-    let changed_sites: Vec<&Site> = sites
-        .iter()
-        .filter(|site| changed.contains(&site.path))
-        .collect();
+    // The limit on handler bytes is spent first on the routes that a changed file
+    // calls, and on those of a changed handler that any file calls. A handler that
+    // is left out after them takes nothing from the check.
     for row in &rows {
-        if changed_sites.iter().any(|site| site.calls(row)) {
-            for handler in &row.handlers {
-                key_reader.keys(&resolve_handler(handler, &by_id, &by_name));
+        let handlers: Vec<Value> = row
+            .handlers
+            .iter()
+            .map(|handler| resolve_handler(handler, &by_id, &by_name))
+            .collect();
+        let handler_changed = handlers
+            .iter()
+            .filter_map(|handler| handler["path"].as_str())
+            .any(|path| changed.contains(path));
+        if sites
+            .iter()
+            .any(|site| (handler_changed || changed.contains(&site.path)) && site.calls(row))
+        {
+            for handler in &handlers {
+                key_reader.keys(handler);
             }
         }
     }

@@ -79,8 +79,9 @@ fn evaluate_route_contracts_over_graph(
     let checked = shape_check_over(&mapped, None);
 
     // A changed file may be a client of any route. The handler of a touched route
-    // is concerned when its keys are not known. When the change edits that handler,
-    // any file may be a client that reads a key it no longer returns.
+    // is concerned when a client was found and the handler's keys are not known.
+    // When the change edits that handler, any file may be a client that reads a key
+    // it no longer returns.
     let mut concerned: BTreeSet<&str> = changed_files.iter().map(String::as_str).collect();
     let mut findings = Vec::new();
     let checks = checked
@@ -106,16 +107,15 @@ fn evaluate_route_contracts_over_graph(
             .unwrap_or("ANY")
             .to_string();
         let verdict = check.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
-        let handler_file = check
-            .get("handler_file")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
+        let handlers = row["handlers"].as_array().into_iter().flatten();
+        let handlers: Vec<&str> = handlers.filter_map(|h| h["path"].as_str()).collect();
 
         // Check if this route's handler file (or any consumer file) was touched.
-        let handler_touched = handler_file
-            .as_deref()
-            .map(|f| changed_files.contains(f))
-            .unwrap_or(false);
+        let changed_handler = handlers.iter().find(|path| changed_files.contains(**path));
+        let handler_touched = changed_handler.is_some();
+        let handler_file = changed_handler
+            .or(handlers.first())
+            .map(ToString::to_string);
 
         let route_id = format!("{verb} {route}");
         let impact = api_impact_over(&mapped, &route_id, None);
@@ -134,12 +134,11 @@ fn evaluate_route_contracts_over_graph(
         if !handler_touched && !consumer_touched {
             continue;
         }
-        let handlers = row["handlers"].as_array().into_iter().flatten();
-        let handlers: Vec<&str> = handlers.filter_map(|h| h["path"].as_str()).collect();
-        if handlers.iter().any(|path| changed_files.contains(*path)) {
+        if handler_touched {
             concerned.extend(unsearched.iter().map(String::as_str));
         }
-        if row["handler_keys_available"] != true {
+        // Without a client there is nothing to compare the keys with.
+        if row["handler_keys_available"] != true && row["consumers"] != serde_json::json!([]) {
             concerned.extend(handlers);
         }
 
@@ -365,6 +364,39 @@ mod tests {
         assert_eq!(tree.found("s.py z.ts", files(2)), (0, 1));
         // The handler stays as it was, so the change breaks no other client.
         assert_eq!(tree.found("z.ts", files(2)), (0, 0));
+    }
+
+    /// `s.py` no longer returns `age` and `z.ts`, which reads it, did not change.
+    #[test]
+    fn a_key_removed_from_the_handler_alone_is_a_break() {
+        let tree = Tree::new("handler_alone", &[("b.ts", "")]);
+        let check = tree.check("s.py", &ScanBudget::default());
+        let check = check.unwrap().unwrap();
+        assert_eq!(check.findings.len(), 1, "{check:?}");
+        let found = &check.findings[0];
+        assert!(found.blocking);
+        assert_eq!(found.missing_in_handler, ["age"]);
+        assert_eq!(found.handler_file.as_deref(), Some("s.py"));
+        assert_eq!(check.unsearched, 0);
+
+        // A client that was not searched may be the one that breaks.
+        let files = |max_files| ScanBudget {
+            max_files,
+            ..ScanBudget::default()
+        };
+        assert_eq!(tree.found("s.py", files(1)), (0, 2));
+        // A handler whose clients read what it returns is fine.
+        let agrees = CLIENT.replace("age", "name");
+        std::fs::write(tree.root.join("z.ts"), agrees).unwrap();
+        assert_eq!(tree.found("s.py", ScanBudget::default()), (0, 0));
+    }
+
+    /// The keys of a changed handler with a client are read before those of the
+    /// handlers that nothing calls.
+    #[test]
+    fn the_key_limit_does_not_cut_a_changed_handler_that_has_a_client() {
+        let tree = many_handlers("handler_first");
+        assert_eq!(tree.found("s.py", ScanBudget::default()), (1, 0));
     }
 
     #[test]
