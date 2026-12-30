@@ -12,8 +12,11 @@ use devmap_extract::model::{
     confidence_millis, EdgeKind, Extraction, FileLiveness, ParseOutcome, SymbolKind, WiringKind,
 };
 use devmap_resolve::model::{Evidence, ResolutionKind, ResolvedEdge};
+use devmap_resolve::resolver::GoVariantDeclarations;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+use crate::liveness::go_package_key;
 
 /// Milliconfidence floor for the confident (`extracted`) tier.
 ///
@@ -280,44 +283,31 @@ fn is_wiring_evidence(edge: &ResolvedEdge) -> bool {
     is_wiring_evidence_fields(edge.edge_kind, edge.confidence.0)
 }
 
-fn parent_dir(path: &str) -> &str {
-    path.rfind(['/', '\\']).map_or("", |at| &path[..at])
-}
-
 /// Production Go package-level function targets declared across two or more
-/// mutually exclusive `//go:build`-constrained files in the same package.
+/// mutually exclusive `//go:build`-constrained files in the same package, by
+/// `(file, qualified name)` and by `(file, name)`.
 ///
-/// Mirrors `Resolver::go_build_variants` in `devmap-resolve` and
-/// `go_build_variant_identities` in `liveness.rs`: Go forbids two
-/// package-level declarations of one name in a package, so two or more
-/// build-constrained files declaring the same function name in one
-/// `(dir, package)` can only coexist because their build tags are mutually
-/// exclusive. Any unconstrained sibling or duplicate declaration in the same
-/// file disqualifies the group.
+/// [`GoVariantDeclarations`] says which sets those are; the declarations asked
+/// about are the ones a production call can reach, so no method and no test file.
 fn go_build_variant_function_targets<'a>(
     extractions: &'a [Extraction],
 ) -> HashSet<(&'a str, &'a str)> {
+    #[derive(Default)]
     struct Group<'a> {
-        files: HashSet<&'a str>,
-        constrained: usize,
-        has_same_file_dup: bool,
+        declared: GoVariantDeclarations<'a>,
         targets: Vec<(&'a str, &'a str, &'a str)>,
     }
 
-    let mut groups: HashMap<(&'a str, &'a str, &'a str), Group<'a>> = HashMap::new();
+    let mut groups: HashMap<((&'a str, &'a str), &'a str), Group<'a>> = HashMap::new();
     for ext in extractions {
-        if ext.language != "go" {
+        let Some(package) = go_package_key(ext) else {
             continue;
-        }
+        };
         if ext.file_path.ends_with("_test.go")
             || ext.wiring.iter().any(|w| w.kind == WiringKind::TestFile)
         {
             continue;
         }
-        let Some(package) = ext.go_package.as_deref().filter(|p| !p.is_empty()) else {
-            continue;
-        };
-        let dir = parent_dir(&ext.file_path);
         for sym in &ext.symbols {
             if sym.kind != SymbolKind::Function {
                 continue;
@@ -329,41 +319,24 @@ fn go_build_variant_function_targets<'a>(
             if !file_level {
                 continue;
             }
-            let group = groups
-                .entry((dir, package, sym.name.as_str()))
-                .or_insert_with(|| Group {
-                    files: HashSet::new(),
-                    constrained: 0,
-                    has_same_file_dup: false,
-                    targets: Vec::new(),
-                });
-            if group.files.insert(ext.file_path.as_str()) {
-                group.constrained += usize::from(ext.go_build_constrained);
-                group.targets.push((
-                    ext.file_path.as_str(),
-                    sym.qualified_name.as_str(),
-                    sym.name.as_str(),
-                ));
-            } else {
-                group.has_same_file_dup = true;
-            }
+            let group = groups.entry((package, sym.name.as_str())).or_default();
+            group
+                .declared
+                .declare(&ext.file_path, ext.go_build_constrained);
+            group.targets.push((
+                ext.file_path.as_str(),
+                sym.qualified_name.as_str(),
+                sym.name.as_str(),
+            ));
         }
     }
 
-    let mut targets = HashSet::new();
-    for group in groups.into_values() {
-        if group.has_same_file_dup
-            || group.files.len() < 2
-            || group.files.len() != group.constrained
-        {
-            continue;
-        }
-        for (file_path, qualified_name, name) in group.targets {
-            targets.insert((file_path, qualified_name));
-            targets.insert((file_path, name));
-        }
-    }
-    targets
+    groups
+        .into_values()
+        .filter(|group| group.declared.are_variants())
+        .flat_map(|group| group.targets)
+        .flat_map(|(file, qualified_name, name)| [(file, qualified_name), (file, name)])
+        .collect()
 }
 
 /// Whether a resolved edge is a verified Go build-variant dispatch call.

@@ -1522,6 +1522,194 @@ fn an_edit_of_a_literal_all_reaches_the_star_importers() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A name's letter case, whether its declaration is a trigger, and the keys of a
+/// const object are decided in one file and read from others. Each step edits
+/// only the declaring file, and the build after it is the one a cold build makes.
+#[test]
+fn an_edit_of_a_folded_name_a_trigger_or_a_const_key_reaches_its_readers() {
+    let root = scratch("folded-names");
+    write_independent_tree(&root);
+    let write = |path: &str, text: &str| std::fs::write(root.join("src").join(path), text).unwrap();
+    write(
+        "calls.sql",
+        "CREATE FUNCTION g(n int) RETURNS int AS $$ SELECT ADD_ONE(n); $$ LANGUAGE sql;\n\
+         CREATE TRIGGER touch BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION public.touch();\n",
+    );
+    write("main.ps1", "function Go { Get-Service }\n");
+    write(
+        "screen.ts",
+        "import { theme } from './theme';\n\
+         export function paint(k: string) { return [theme.ink, (theme as any)[k]]; }\n",
+    );
+    let function = |name: &str| {
+        format!("CREATE FUNCTION {name}(n int) RETURNS int AS $$ SELECT 1; $$ LANGUAGE sql;\n")
+    };
+    let trigger = |name: &str| {
+        format!("CREATE TRIGGER {name} BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();\n")
+    };
+    let steps: [(&str, String, &str, bool); 13] = [
+        (
+            "names.sql",
+            function("add_one"),
+            "calls.sql::g>src/names.sql::add_one",
+            true,
+        ),
+        (
+            "names.sql",
+            trigger("add_one"),
+            "calls.sql::g>src/names.sql::add_one",
+            false,
+        ),
+        (
+            "names.sql",
+            function("Add_One"),
+            "calls.sql::g>src/names.sql::Add_One",
+            true,
+        ),
+        (
+            "names.sql",
+            function("Add_One") + &function("add_ONE"),
+            "calls.sql::g>src/names.sql::Add_One",
+            false,
+        ),
+        (
+            "names.sql",
+            function("touch"),
+            "calls.sql::touch>src/names.sql::touch",
+            true,
+        ),
+        (
+            "names.sql",
+            function("touch") + &trigger("touch"),
+            "calls.sql::touch>src/names.sql::touch",
+            true,
+        ),
+        (
+            "names.sql",
+            trigger("touch"),
+            "calls.sql::touch>src/names.sql::touch",
+            false,
+        ),
+        (
+            "lib.ps1",
+            "function get-service { return 1 }\n".into(),
+            "main.ps1::Go>src/lib.ps1::get-service",
+            true,
+        ),
+        (
+            "lib.ps1",
+            "function get-other { return 1 }\n".into(),
+            "main.ps1::Go>src/lib.ps1::get-service",
+            false,
+        ),
+        (
+            "theme.ts",
+            "export const theme = { ink: '#000', paper: '#fff' };\n".into(),
+            "screen.ts::paint>src/theme.ts::theme.ink",
+            true,
+        ),
+        (
+            "theme.ts",
+            "const theme = { ink: '#000', paper: '#fff' };\nexport { theme };\n".into(),
+            "screen.ts::paint>src/theme.ts::theme.ink",
+            true,
+        ),
+        (
+            "theme.ts",
+            "export const theme = { paper: '#fff' };\n".into(),
+            "screen.ts::paint>src/theme.ts::theme.ink",
+            false,
+        ),
+        (
+            "theme.ts",
+            "export const theme = { ink() {}, ink: '#000' };\n".into(),
+            "screen.ts::paint>src/theme.ts::theme.ink",
+            // The key is one symbol, the method; a read of the later value is open.
+            false,
+        ),
+    ];
+    build(&root);
+    for (step, (path, text, edge, bound)) in steps.iter().enumerate() {
+        write(path, text);
+        build(&root);
+        let edge = format!("src/{edge}:");
+        assert_eq!(
+            graph(&root).iter().any(|row| row.starts_with(&edge)),
+            *bound,
+            "step {step}, {edge}: {:?}",
+            graph(&root)
+        );
+        let cold = scratch("folded-names-cold");
+        assert_eq!(
+            generation(&root),
+            cold_generation(&root, &cold),
+            "step {step}"
+        );
+        let _ = std::fs::remove_dir_all(&cold);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A stylesheet has no calls to lose, and a const table past the symbol ceiling
+/// loses its own tail: the build that adds, moves and removes them is a cold one.
+#[test]
+fn an_edit_of_a_stylesheet_or_an_oversized_const_table_matches_a_cold_build() {
+    let root = scratch("css-table");
+    write_independent_tree(&root);
+    let write = |path: &str, text: &str| std::fs::write(root.join("src").join(path), text).unwrap();
+    let table = |keys: usize| {
+        let mut text = String::from("export const TABLE = {\n");
+        for key in 0..keys {
+            text.push_str(&format!("  k{key}: {key},\n"));
+        }
+        text + "};\nexport function kept() { return TABLE.k1; }\n"
+    };
+    write(
+        "reader.ts",
+        "import { TABLE } from './table';\nexport const last = () => TABLE.k20010;\n",
+    );
+    write(
+        "site.css",
+        ":root { --ink: red; }\n.a { color: var(--ink); }\n",
+    );
+    build(&root);
+    for (step, (path, text)) in [
+        (
+            "site.css",
+            ":root { --ink: rgb(1, 2, 3); }\n.a { background: url(x.png); color: var(--ink); }\n"
+                .to_string(),
+        ),
+        ("table.ts", table(20_050)),
+        ("table.ts", table(3)),
+        ("table.ts", format!("// moved\n{}", table(20_050))),
+        ("site.css", ".a { width: calc(1px + 2px); }\n".to_string()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write(path, &text);
+        build(&root);
+        let cold = scratch("css-table-cold");
+        assert_eq!(
+            generation(&root),
+            cold_generation(&root, &cold),
+            "step {step}"
+        );
+        let _ = std::fs::remove_dir_all(&cold);
+    }
+    assert!(
+        graph(&root)
+            .iter()
+            .any(|row| row.starts_with("src/table.ts::kept>src/table.ts::TABLE.k1:")),
+        "an oversized table keeps its file"
+    );
+    assert!(
+        !graph(&root).iter().any(|row| row.contains("TABLE.k20010")),
+        "a dropped key is bound by nothing"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A contract artifact's node belongs to no source file, so an incremental
 /// build that reloads the graph file by file has to put it back.
 #[test]

@@ -167,7 +167,7 @@ pub(crate) fn recover_lost_relations(extraction: &mut Extraction, source: &str, 
 /// FUNCTION audit.log_it`), which the symbol's bare name does not keep. It is
 /// read from the source under the symbol, so a routine the grammar parsed and
 /// one recovery installed are read the same way. A call that names a schema is
-/// bound by it.
+/// bound by it. A trigger is marked, because no call names one.
 pub(crate) fn record_routine_schemas(extraction: &mut Extraction, source: &str) {
     if extraction.language != "sql" {
         return;
@@ -178,16 +178,86 @@ pub(crate) fn record_routine_schemas(extraction: &mut Extraction, source: &str) 
         .filter(|symbol| symbol.kind == SymbolKind::Function)
         .filter_map(|symbol| {
             let text = source.get(symbol.span.start_byte..symbol.span.end_byte)?;
-            let declared = declared_name(text)?;
-            Some(SqlRoutineSchema {
+            let declared = declaration_header(text)?;
+            let schema = declared
+                .name
+                .and_then(|name| name.schema)
+                .unwrap_or_default();
+            (declared.is_trigger || !schema.is_empty()).then_some(SqlRoutineSchema {
                 start_byte: symbol.span.start_byte,
-                schema: declared.schema.filter(|schema| !schema.is_empty())?,
+                schema,
+                is_trigger: declared.is_trigger,
             })
         })
         .collect();
     schemas.sort();
     schemas.dedup();
+    settle_trigger_identities(extraction, &schemas);
     extraction.sql_routine_schemas = schemas;
+}
+
+/// Name a trigger `{file}::trigger.{name}` where a routine of the file holds
+/// `{file}::{name}`: the usual `CREATE TRIGGER set_updated_at … EXECUTE FUNCTION
+/// set_updated_at()` would otherwise be one identity calling itself. Every other
+/// trigger keeps the name it has.
+fn settle_trigger_identities(extraction: &mut Extraction, schemas: &[SqlRoutineSchema]) {
+    let is_trigger = |symbol: &ExtractedSymbol| {
+        symbol.kind == SymbolKind::Function
+            && schemas
+                .binary_search_by_key(&symbol.span.start_byte, |entry| entry.start_byte)
+                .is_ok_and(|at| schemas[at].is_trigger)
+    };
+    let held: HashSet<&str> = extraction
+        .symbols
+        .iter()
+        .filter(|symbol| !is_trigger(symbol))
+        .map(|symbol| symbol.qualified_name.as_str())
+        .collect();
+    let mut renamed: HashMap<String, String> = HashMap::new();
+    // Triggers are statements, so their spans are disjoint and sort by start.
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for symbol in extraction
+        .symbols
+        .iter()
+        .filter(|symbol| is_trigger(symbol))
+    {
+        let Some(name) = symbol
+            .qualified_name
+            .strip_prefix(extraction.file_path.as_str())
+            .and_then(|tail| tail.strip_prefix("::"))
+        else {
+            continue;
+        };
+        let settled = format!("{}::trigger.{name}", extraction.file_path);
+        if held.contains(symbol.qualified_name.as_str()) && !held.contains(settled.as_str()) {
+            renamed.insert(symbol.qualified_name.clone(), settled);
+            spans.push((symbol.span.start_byte, symbol.span.end_byte));
+        }
+    }
+    if renamed.is_empty() {
+        return;
+    }
+    spans.sort_unstable();
+    let settle = |identity: &mut String, span: &Span| {
+        let after = spans.partition_point(|&(start, _)| start <= span.start_byte);
+        let inside = after > 0 && span.end_byte <= spans[after - 1].1;
+        if let Some(settled) = renamed.get(identity).filter(|_| inside) {
+            identity.clone_from(settled);
+        }
+    };
+    for symbol in &mut extraction.symbols {
+        settle(&mut symbol.qualified_name, &symbol.span);
+    }
+    for call in &mut extraction.calls {
+        if let Some(caller) = &mut call.caller_symbol {
+            settle(caller, &call.span);
+        }
+    }
+    for reference in &mut extraction.references {
+        if let Some(enclosing) = &mut reference.enclosing_symbol {
+            settle(enclosing, &reference.span);
+        }
+    }
 }
 
 /// Words a declaration may write between `CREATE` and the name it declares
@@ -195,14 +265,27 @@ pub(crate) fn record_routine_schemas(extraction: &mut Extraction, source: &str) 
 /// INVOKER`). Past this the text is not a declaration header.
 const MAX_HEADER_WORDS: usize = 12;
 
+/// What the `CREATE` at the start of a declaration says it declares.
+struct DeclarationHeader {
+    is_trigger: bool,
+    /// `None` when the name cannot be read in full.
+    name: Option<QualifiedName>,
+}
+
 /// The name the `CREATE` at the start of `text` declares. `None` when the text
 /// does not start with a `CREATE` whose name can be read.
 fn declared_name(text: &str) -> Option<QualifiedName> {
+    declaration_header(text)?.name
+}
+
+/// `None` when the text does not start with a `CREATE` of a known kind.
+fn declaration_header(text: &str) -> Option<DeclarationHeader> {
     if !keyword(text, 0, "CREATE") {
         return None;
     }
     let mut cursor = skip_sep(text, "CREATE".len())?;
     let mut kind_seen = false;
+    let mut is_trigger = false;
     for _ in 0..MAX_HEADER_WORDS {
         if let Some((word, next)) = read_word(text, cursor) {
             if !kind_seen && word.eq_ignore_ascii_case("DEFINER") {
@@ -225,6 +308,7 @@ fn declared_name(text: &str) -> Option<QualifiedName> {
                 .iter()
                 .any(|part| word.eq_ignore_ascii_case(part));
             if !kind_seen || guard {
+                is_trigger |= !kind_seen && word.eq_ignore_ascii_case("TRIGGER");
                 kind_seen |= is_kind;
                 cursor = skip_sep(text, next)?;
                 continue;
@@ -232,7 +316,10 @@ fn declared_name(text: &str) -> Option<QualifiedName> {
         } else if !kind_seen {
             return None;
         }
-        return read_qualified_name(text, cursor);
+        return Some(DeclarationHeader {
+            is_trigger,
+            name: read_qualified_name(text, cursor),
+        });
     }
     None
 }
@@ -3325,6 +3412,40 @@ CREATE PROCEDURE ops.run() BEGIN CALL audit.log_it(1); END;
                 .sql_routine_schemas,
             extraction.sql_routine_schemas
         );
+    }
+
+    #[test]
+    fn a_trigger_is_marked_in_every_dialect_that_declares_one() {
+        for create in [
+            "CREATE TRIGGER t BEFORE UPDATE ON a FOR EACH ROW EXECUTE FUNCTION f();",
+            "CREATE OR REPLACE TRIGGER t BEFORE UPDATE ON a FOR EACH ROW EXECUTE FUNCTION f();",
+            "CREATE CONSTRAINT TRIGGER t AFTER INSERT ON a FOR EACH ROW EXECUTE FUNCTION f();",
+            "CREATE TRIGGER IF NOT EXISTS t AFTER INSERT ON a BEGIN DELETE FROM b; END;",
+            "CREATE TEMP TRIGGER t AFTER INSERT ON a BEGIN DELETE FROM b; END;",
+        ] {
+            let source = format!(
+                "{create}\nCREATE FUNCTION trigger_it() RETURNS int AS $$ SELECT 1; $$ LANGUAGE sql;\n"
+            );
+            let extraction = crate::extract_file("a.sql", &source);
+            let trigger = extraction
+                .symbols
+                .iter()
+                .find(|s| s.name == "t")
+                .unwrap_or_else(|| panic!("{create}: {:?}", extraction.symbols));
+            assert_eq!(
+                extraction.sql_routine_schemas,
+                [SqlRoutineSchema {
+                    start_byte: trigger.span.start_byte,
+                    schema: String::new(),
+                    is_trigger: true,
+                }],
+                "{create}"
+            );
+            assert_eq!(
+                extraction.for_durable_store().sql_routine_schemas,
+                extraction.sql_routine_schemas
+            );
+        }
     }
 
     /// Each input is tens of times what the quadratic readers could take in the

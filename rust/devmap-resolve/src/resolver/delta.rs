@@ -655,7 +655,7 @@ impl Resolver {
         for sym in &ext.symbols {
             symbol_index_keys.insert(sym.name.clone());
             symbol_index_keys.insert(sym.qualified_name.clone());
-            symbol_index_keys.extend(Self::sql_routine_keys(ext, sym));
+            symbol_index_keys.extend(Self::folded_routine_keys(ext, sym));
 
             let is_swift_enum_case = family == LangFamily::Swift
                 && sym.kind == SymbolKind::Field
@@ -2878,12 +2878,21 @@ mod tests {
         );
     }
 
+    fn sql_delta_matches_cold(before: &str, after: &str, rest: &[(&str, &str)]) -> Vec<String> {
+        delta_matches_cold("f.sql", before, after, rest)
+    }
+
     /// Resolve `before`, apply `after` for its first file as a delta, and hold
     /// the index and the edges to a cold build of the result. Returns the
     /// `(caller, callee)` pairs of the edited tree.
-    fn sql_delta_matches_cold(before: &str, after: &str, rest: &[(&str, &str)]) -> Vec<String> {
+    fn delta_matches_cold(
+        edited: &str,
+        before: &str,
+        after: &str,
+        rest: &[(&str, &str)],
+    ) -> Vec<String> {
         let tree = |first: &str| -> Vec<Extraction> {
-            std::iter::once(("f.sql", first))
+            std::iter::once((edited, first))
                 .chain(rest.iter().copied())
                 .map(|(path, source)| {
                     let extraction = extract(path, source);
@@ -2950,6 +2959,24 @@ mod tests {
     }
 
     #[test]
+    fn a_powershell_function_edit_leaves_the_index_a_cold_build_makes() {
+        let declare = |name: &str| format!("function {name} {{ return 1 }}\n");
+        let caller = [("main.ps1", "function Go { Get-Service }\n")];
+        let bound = |to: &str| vec![format!("main.ps1::Go -> lib.ps1::{to}")];
+        for (before, after, want) in [
+            ("get-other", "get-service", bound("get-service")),
+            ("get-service", "GET-SERVICE", bound("GET-SERVICE")),
+            ("get-service", "get-other", Vec::new()),
+        ] {
+            assert_eq!(
+                delta_matches_cold("lib.ps1", &declare(before), &declare(after), &caller),
+                want,
+                "{before} -> {after}"
+            );
+        }
+    }
+
+    #[test]
     fn a_sql_routine_edit_leaves_the_index_a_cold_build_makes() {
         fn routine(name: &str) -> String {
             format!(
@@ -3013,6 +3040,20 @@ mod tests {
             sql_delta_matches_cold(&one, &routine("Add_Two"), &both),
             ["g.sql::g -> h.sql::aDD_oNE"]
         );
+        assert_eq!(
+            sql_delta_matches_cold(&routine("Add_Two"), &one, &both),
+            none,
+            "a namesake in another case opens the call"
+        );
+        // A trigger that takes the name over leaves its caller nothing to bind.
+        let fires =
+            "CREATE TRIGGER add_one BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();\n";
+        for (before, after, want) in [
+            (one.as_str(), fires, none.clone()),
+            (fires, one.as_str(), bound("Add_One")),
+        ] {
+            assert_eq!(sql_delta_matches_cold(before, after, &bare), want);
+        }
         // The schema is a key as well: moving a routine moves its callers.
         let qualified = caller("app.add_one");
         let qualified = [("g.sql", qualified.as_str())];

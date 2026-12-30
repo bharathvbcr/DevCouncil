@@ -214,3 +214,36 @@ fn an_external_using_directive_keeps_a_libc_name_open() {
         );
     }
 }
+
+/// PowerShell command names have no letter case, in the cmdlet table and in a
+/// repository's own functions alike.
+#[test]
+fn a_powershell_function_is_found_in_any_letter_case() {
+    let call = |name: &str| format!("Import-Module ./lib.psm1\nfunction Go {{ {name} }}\n");
+    let declare = |name: &str| format!("function {name} {{ return 1 }}\n");
+    for (declared, called) in [
+        ("get-service", "Get-Service"),
+        ("Get-Service", "GET-SERVICE"),
+        ("Invoke-Thing", "invoke-thing"),
+    ] {
+        let across = resolve(&[("lib.psm1", declare(declared)), ("main.ps1", call(called))]);
+        let bound = |file: &str| {
+            vec![(
+                EdgeKind::Calls,
+                file.to_string(),
+                format!("{file}::{declared}"),
+            )]
+        };
+        assert_eq!(edges(&across, "main.ps1"), bound("lib.psm1"), "{called}");
+        let within = resolve(&[("main.ps1", declare(declared) + &call(called))]);
+        assert_eq!(edges(&within, "main.ps1"), bound("main.ps1"), "{called}");
+    }
+    // Two files declare it: the call is open, and that is not an expected miss.
+    let open = resolve(&[
+        ("a.psm1", declare("get-service")),
+        ("b.psm1", declare("Get-service")),
+        ("main.ps1", call("Get-Service")),
+    ]);
+    assert!(edges(&open, "main.ps1").is_empty());
+    assert_eq!(class_of(&open, "Get-Service"), UnresolvedClass::Unresolved);
+}

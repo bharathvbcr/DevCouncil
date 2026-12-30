@@ -885,3 +885,136 @@ fn the_ts_fixture_resolves_identically_on_one_thread_and_four() {
     };
     assert_eq!(run(1), run(4));
 }
+
+// ---------------------------------------------------------------- const object & StyleSheet fields
+
+#[test]
+fn imported_const_object_and_stylesheet_name_references_resolve_to_field_symbols() {
+    use devmap_resolve::Resolution;
+
+    let tokens = "\
+export const colors = {
+  bg: '#090D16',
+  text: '#F8FAFC',
+} as const;
+
+export const spacing = {
+  md: 12,
+} as const;
+";
+    let screen = "\
+import { StyleSheet, Text, View } from 'react-native';
+import { colors, spacing } from './theme/tokens';
+
+export default function Screen() {
+  return (
+    <View style={styles.card}>
+      <Text style={{ color: colors.text }}>Hi</Text>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  card: {
+    backgroundColor: colors.bg,
+    padding: spacing.md,
+  },
+  row: {
+    flexDirection: 'row',
+  },
+});
+";
+    let result = resolve(&[("src/theme/tokens.ts", tokens), ("src/Screen.tsx", screen)]);
+    let refs: Vec<(&str, Option<&Resolution>)> = result
+        .edges
+        .iter()
+        .filter(|e| e.source_file == "src/Screen.tsx" && e.edge_kind == EdgeKind::References)
+        .map(|e| (e.target_symbol.as_str(), e.resolution.as_deref()))
+        .collect();
+
+    assert!(
+        refs.iter().any(|(t, r)| {
+            *t == "src/theme/tokens.ts::colors.text"
+                && matches!(r, Some(Resolution::ImportScoped { .. }))
+        }),
+        "expected ImportScoped References edge to colors.text, got {refs:?}"
+    );
+    assert!(
+        refs.iter().any(|(t, r)| {
+            *t == "src/theme/tokens.ts::colors.bg"
+                && matches!(r, Some(Resolution::ImportScoped { .. }))
+        }),
+        "expected ImportScoped References edge to colors.bg, got {refs:?}"
+    );
+    assert!(
+        refs.iter().any(|(t, r)| {
+            *t == "src/theme/tokens.ts::spacing.md"
+                && matches!(r, Some(Resolution::ImportScoped { .. }))
+        }),
+        "expected ImportScoped References edge to spacing.md, got {refs:?}"
+    );
+    assert!(
+        refs.iter().any(|(t, r)| {
+            *t == "src/Screen.tsx::styles.card" && matches!(r, Some(Resolution::SameFile { .. }))
+        }),
+        "expected SameFile References edge to styles.card, got {refs:?}"
+    );
+}
+
+#[test]
+fn call_on_const_object_data_field_abstains() {
+    let tokens = "export const colors = { text: '#fff' } as const;\n";
+    let screen = "\
+import { StyleSheet } from 'react-native';
+import { colors } from './tokens';
+
+const styles = StyleSheet.create({
+  card: { flex: 1 },
+});
+
+export function run() {
+  (colors as any).text();
+  (styles as any).card();
+}
+";
+    let result = resolve(&[("src/tokens.ts", tokens), ("src/Screen.tsx", screen)]);
+    let calls = calls_in(&result, "src/Screen.tsx");
+    assert!(
+        !calls
+            .iter()
+            .any(|(_, t)| t.ends_with("colors.text") || t.ends_with("styles.card")),
+        "data-only Field symbols must never be bound as Call targets: {calls:?}"
+    );
+}
+
+#[test]
+fn mutated_conditional_and_dynamic_const_objects_abstain_on_name_references() {
+    let src = "\
+const conditional = { text: '#fff' };
+if (Math.random() > 0.5) {
+  conditional.text = '#000';
+}
+const deleted = { text: '#fff' };
+delete (deleted as any).text;
+
+const k = 'text';
+const computed = { text: '#fff', [k]: '#000' };
+const spreadUnknown = { text: '#fff', ...getOverrides() };
+
+export function readAll() {
+  return [conditional.text, deleted.text, computed.text, spreadUnknown.text];
+}
+";
+    let result = resolve(&[("src/a.ts", src)]);
+    let field_refs: Vec<&str> = result
+        .edges
+        .iter()
+        .filter(|e| e.source_file == "src/a.ts" && e.edge_kind == EdgeKind::References)
+        .map(|e| e.target_symbol.as_str())
+        .filter(|t| t.ends_with(".text"))
+        .collect();
+    assert!(
+        field_refs.is_empty(),
+        "mutated, deleted, computed-key, and unknown-spread objects must abstain: {field_refs:?}"
+    );
+}

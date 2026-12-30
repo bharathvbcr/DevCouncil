@@ -1332,8 +1332,20 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///
 /// 160 recovers SQL triggers, procedures and `CALL`s the grammar cannot read,
 /// gives the calls inside them to the routine, and records the schema a routine
-/// is declared in. A Rust function-pointer field has no collection element. An
+/// is declared in and which of them are triggers; a trigger that shares its name
+/// with a routine of its file is `{file}::trigger.{name}`. A Rust function-pointer field has no collection element. An
 /// earlier payload of these files has other symbols, calls and spans.
+///
+/// 160 also stops reading a CSS value function (`url()`, `rgb()`, `calc()`) as a
+/// call. An earlier payload of a stylesheet has a `Call` reference for each, which
+/// the ledger lists as an unresolved call.
+///
+/// 160 also indexes static, non-computed data property keys of module-level `const`
+/// object literals and `StyleSheet.create({...})` calls in JS/JSX/TS/TSX as
+/// `SymbolKind::Field` nodes and `JsObjectPart::Field` entries. An earlier
+/// payload lacks those field symbols and `JsObjectPart::Field` facts. The keys
+/// take the room a file's declarations leave under `MAX_FILE_SYMBOLS`; past it
+/// the file is `Partial` over the dropped ones.
 pub const EXTRACTION_SCHEMA_VERSION: &str = "160";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -1189,6 +1189,8 @@ pub(super) fn extract_treesitter_before_deadline(
                     });
                 }
 
+                let mut unread_keys: Vec<TextRange> = Vec::new();
+                let mut dropped_keys = 0usize;
                 if matches!(lang, "javascript" | "typescript" | "tsx") {
                     // A binding exported by `export { local }` or
                     // `export default local` is exported as surely as one
@@ -1235,9 +1237,23 @@ pub(super) fn extract_treesitter_before_deadline(
                             || (!import_bound.contains(&symbol.name)
                                 && seen.insert(symbol.qualified_name.clone()))
                     });
+                    let room = MAX_FILE_SYMBOLS.saturating_sub(symbols.len().saturating_sub(1));
+                    let fields = js_const_object_fields(
+                        root,
+                        source,
+                        &file_symbol_name,
+                        &clause_exported,
+                        room,
+                    );
+                    symbols.extend(fields.symbols);
+                    unread_keys = fields.unread;
+                    dropped_keys = fields.dropped;
                 }
 
-                if matches!(lang, "rust" | "go" | "typescript" | "tsx" | "python") {
+                if matches!(
+                    lang,
+                    "rust" | "go" | "javascript" | "typescript" | "tsx" | "python"
+                ) {
                     // One `Field` symbol per `(type, field_name)`: e.g. Python
                     // `self.x` assigned across multiple methods or alongside a
                     // class attribute, or Rust enum variants sharing a field
@@ -1350,7 +1366,16 @@ pub(super) fn extract_treesitter_before_deadline(
                     ));
                 }
                 if let Some(start) = unread_from {
-                    parse_outcome = with_unread_tail(parse_outcome, start, source.len());
+                    parse_outcome = with_unread_range(parse_outcome, start, source.len());
+                }
+                if dropped_keys > 0 {
+                    diagnostics.push(format!(
+                        "object keys dropped at the single-file ceiling: {dropped_keys} key(s) of module-level const objects exceeded the {MAX_FILE_SYMBOLS} symbol ceiling"
+                    ));
+                }
+                for range in unread_keys {
+                    parse_outcome =
+                        with_unread_range(parse_outcome, range.start_byte, range.end_byte);
                 }
 
                 // Body signatures are stamped here, after every language arm
@@ -1864,7 +1889,10 @@ pub(crate) fn publish_exports(symbols: &[ExtractedSymbol], exports: &mut Vec<Ext
         .filter(|export| export.module_specifier.is_none() && export.exported_name != "default")
         .filter_map(|export| export.local_name.clone())
         .collect();
-    for symbol in symbols.iter().filter(|symbol| symbol.is_exported) {
+    for symbol in symbols
+        .iter()
+        .filter(|symbol| symbol.is_exported && symbol.kind != SymbolKind::Field)
+    {
         // A symbol already published under another name —
         // `export { local as Public }` — is not also exported as
         // itself. Matching on `exported_name` alone fabricated a
@@ -1898,24 +1926,24 @@ pub(crate) fn publish_exports(symbols: &[ExtractedSymbol], exports: &mut Vec<Ext
 /// `Extraction::for_durable_store` clears them, so a build that re-resolves from
 /// cached payloads reads the file as `Clean`. The notebook and embedded
 /// extractors carry theirs on the outcome for exactly this reason. `Clean`
-/// becomes `Partial` over the tail; a `Partial` gains it; an outcome that is
+/// becomes `Partial` over the range; a `Partial` gains it; an outcome that is
 /// already a failure, a fallback or a skip already says the file was not read in
 /// full and is left alone.
-fn with_unread_tail(outcome: ParseOutcome, start_byte: usize, end_byte: usize) -> ParseOutcome {
-    let tail = TextRange {
+fn with_unread_range(outcome: ParseOutcome, start_byte: usize, end_byte: usize) -> ParseOutcome {
+    let unread = TextRange {
         start_byte,
         end_byte,
     };
     match outcome {
         ParseOutcome::Clean => ParseOutcome::Partial {
-            error_ranges: vec![tail],
+            error_ranges: vec![unread],
             nameless_ranges: Vec::new(),
         },
         ParseOutcome::Partial {
             mut error_ranges,
             nameless_ranges,
         } => {
-            error_ranges.push(tail);
+            error_ranges.push(unread);
             error_ranges.sort();
             error_ranges.dedup();
             ParseOutcome::Partial {
