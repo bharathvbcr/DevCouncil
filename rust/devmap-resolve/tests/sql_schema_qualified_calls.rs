@@ -213,3 +213,46 @@ fn a_trigger_is_never_what_a_call_names() {
         ["tr.sql::touch -> fn.sql::set_updated_at"]
     );
 }
+
+/// The grammar has no `CREATE PROCEDURE`, so recovery installs one, before or
+/// after the trigger of its name.
+#[test]
+fn a_procedure_and_a_trigger_of_one_name_are_two_symbols_in_either_order() {
+    let procedure = "CREATE PROCEDURE refresh_total(IN x INT) BEGIN UPDATE t SET n = x; END;\n";
+    let other = "CREATE PROCEDURE other() BEGIN CALL refresh_total(1); END;\n";
+    for body in [
+        "CALL refresh_total(NEW.x);",
+        "BEGIN CALL refresh_total(NEW.x); END;",
+    ] {
+        let fires = format!("CREATE TRIGGER refresh_total AFTER INSERT ON a FOR EACH ROW {body}\n");
+        for source in [
+            format!("{fires}{procedure}{other}"),
+            format!("{procedure}{fires}{other}"),
+            format!("{other}{fires}{procedure}"),
+        ] {
+            let extraction = extract_file("one.sql", &source);
+            for (name, text) in [
+                ("one.sql::trigger.refresh_total", "CREATE TRIGGER"),
+                ("one.sql::refresh_total", "CREATE PROCEDURE"),
+            ] {
+                let symbol = extraction
+                    .symbols
+                    .iter()
+                    .find(|symbol| symbol.qualified_name == name)
+                    .unwrap_or_else(|| panic!("{name} in {source}"));
+                assert!(
+                    source[symbol.span.start_byte..].starts_with(text),
+                    "{source}"
+                );
+            }
+            assert_eq!(
+                callees(&[("one.sql", source.as_str())]),
+                [
+                    "one.sql::other -> one.sql::refresh_total",
+                    "one.sql::trigger.refresh_total -> one.sql::refresh_total"
+                ],
+                "{source}"
+            );
+        }
+    }
+}

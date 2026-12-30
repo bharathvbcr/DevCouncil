@@ -196,6 +196,11 @@ pub(crate) fn record_routine_schemas(extraction: &mut Extraction, source: &str) 
     extraction.sql_routine_schemas = schemas;
 }
 
+/// The identity of a trigger whose own name something else in the file holds.
+fn trigger_identity(file: &str, name: &str) -> String {
+    format!("{file}::trigger.{name}")
+}
+
 /// Name a trigger `{file}::trigger.{name}` where a routine of the file holds
 /// `{file}::{name}`: the usual `CREATE TRIGGER set_updated_at … EXECUTE FUNCTION
 /// set_updated_at()` would otherwise be one identity calling itself. Every other
@@ -228,7 +233,7 @@ fn settle_trigger_identities(extraction: &mut Extraction, schemas: &[SqlRoutineS
         else {
             continue;
         };
-        let settled = format!("{}::trigger.{name}", extraction.file_path);
+        let settled = trigger_identity(&extraction.file_path, name);
         if held.contains(symbol.qualified_name.as_str()) && !held.contains(settled.as_str()) {
             renamed.insert(symbol.qualified_name.clone(), settled);
             spans.push((symbol.span.start_byte, symbol.span.end_byte));
@@ -358,6 +363,7 @@ struct Install {
     start: usize,
     end: usize,
     is_routine: bool,
+    is_trigger: bool,
     desired: ExtractedSymbol,
 }
 
@@ -410,6 +416,7 @@ fn plan(
                 start: statement.start,
                 end: statement.end,
                 is_routine: matches!(statement.kind, DeclKind::Trigger | DeclKind::Procedure),
+                is_trigger: matches!(statement.kind, DeclKind::Trigger),
                 desired,
             });
         }
@@ -546,7 +553,7 @@ fn apply(
         if install.is_routine {
             installed_routines = true;
         }
-        install_symbol(extraction, &mut by_name, &mut names, install);
+        install_symbol(extraction, source, &mut by_name, &mut names, install);
     }
     apply_scanned_names(extraction, &plan.scan.relations, &file, &mut names);
     normalize_quoted_names(extraction, &file, &mut names);
@@ -754,9 +761,12 @@ fn bare_name(name: &str) -> String {
 /// strings pushed a second copy. A symbol that already has the grammar's span
 /// is left as it is, so a table the grammar parsed — including one whose
 /// `CHECK(...)` is an error inside it — is not rewritten. A qualified name
-/// another symbol already holds is never taken: the install is skipped.
+/// another symbol already holds is never taken: the install is skipped, unless
+/// a trigger and something else want the name, which [`trigger_identity`]
+/// settles in either order.
 fn install_symbol(
     extraction: &mut Extraction,
+    source: &str,
     by_name: &mut HashMap<String, Vec<usize>>,
     names: &mut Names,
     install: Install,
@@ -765,7 +775,8 @@ fn install_symbol(
         start,
         end,
         is_routine: _,
-        desired,
+        is_trigger,
+        mut desired,
     } = install;
     let key = bare_name(&desired.name);
     let candidates = by_name.get(&key).map(Vec::as_slice).unwrap_or(&[]);
@@ -791,8 +802,33 @@ fn install_symbol(
         symbol.span.start_byte == desired.span.start_byte
             && symbol.span.end_byte == desired.span.end_byte
     });
-    if duplicate || names.holds(&desired.qualified_name) {
+    if duplicate {
         return;
+    }
+    if names.holds(&desired.qualified_name) {
+        let holders = names.held[&desired.qualified_name].clone();
+        let held_by_triggers = holders.iter().all(|&index| {
+            let span = &extraction.symbols[index].span;
+            source
+                .get(span.start_byte..span.end_byte)
+                .and_then(declaration_header)
+                .is_some_and(|declared| declared.is_trigger)
+        });
+        let settled = trigger_identity(&extraction.file_path, &desired.name);
+        if is_trigger == held_by_triggers || names.holds(&settled) {
+            return;
+        }
+        if is_trigger {
+            desired.qualified_name = settled;
+        } else if names.try_move(&holders, &desired.qualified_name, &settled) {
+            for index in holders {
+                extraction.symbols[index]
+                    .qualified_name
+                    .clone_from(&settled);
+            }
+        } else {
+            return;
+        }
     }
     let index = extraction.symbols.len();
     names.hold(&desired.qualified_name, index);
