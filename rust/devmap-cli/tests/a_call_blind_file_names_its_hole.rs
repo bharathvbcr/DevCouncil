@@ -1,9 +1,9 @@
 //! ft-37dcb404. A build's JSON names every file counted in
-//! `file_progress.extraction.failed`, with the parse outcome. A call site in
-//! CSS — a language that does not extract calls — is an unresolved ledger
-//! row whose reason says so, and `extracts_calls` stays false for it and for
-//! CFML, the remaining linked grammar with no call extractor. HCL (#192) and
-//! HTML (embedded `<script>` extraction) were once call-blind too; they are now
+//! `file_progress.extraction.failed`, with the parse outcome. CSS declarations
+//! are not scanned as calls (so CSS value functions emit zero call-blind
+//! unresolved rows), while `extracts_calls` stays false for CSS and for CFML,
+//! the remaining linked grammar with no call extractor. HCL (#192) and HTML
+//! (embedded `<script>` extraction) were once call-blind too; they are now
 //! controls beside shell: their calls are real call sites, not call-blind rows. Impact
 //! and dead on a symbol whose caller file failed to parse name that file
 //! instead of answering with an empty caller list.
@@ -73,7 +73,7 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
     .unwrap();
     std::fs::write(
         root.join("site.css"),
-        ".a { background: url(\"x.png\"); }\n",
+        ".a { --ink: red; color: var(--ink); background: url(\"x.png\"); }\n",
     )
     .unwrap();
     // Call-blind files with no call syntax must not grow a call ledger row.
@@ -212,8 +212,11 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
         "an HCL function_call is no longer call-blind: {ledger:?}"
     );
     assert!(
-        blind("site.css", "url"),
-        "a CSS declaration call must be a ledger row: {ledger:?}"
+        !blind("site.css", "url")
+            && ledger.iter().all(|(source, _, reason)| {
+                !(source.ends_with("site.css") && reason.contains("extracts no calls"))
+            }),
+        "CSS declarations must emit zero call-blind unresolved rows: {ledger:?}"
     );
     for quiet in ["quiet.html", "quiet.css", "quiet.cfm"] {
         assert!(
@@ -396,35 +399,21 @@ fn hostile_call_blind_inputs_stay_named_and_bounded() {
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
     };
-    let blind = |suffix: &str, callee: &str| {
-        rows_for(suffix)
-            .iter()
-            .any(|(name, reason)| name == callee && reason.contains("extracts no calls"))
-    };
-    assert!(
-        blind("unclosed.css", "kept"),
-        "a call missing its close still counts"
-    );
-    assert!(
-        blind("uni.css", "名前"),
-        "a non-ascii callee is still a call"
-    );
-    assert!(
-        blind("hostile.css", "url"),
-        "nul and an emoji must not drop the call"
-    );
-    let many_urls = rows_for("many.css")
-        .iter()
-        .filter(|(name, reason)| name == "url" && reason.contains("extracts no calls"))
-        .count();
-    assert_eq!(many_urls, 30, "every url() in the rule is a row");
-    assert!(
-        rows_for("onlyvar.css")
-            .iter()
-            .all(|(_, reason)| !reason.contains("extracts no calls")),
-        "var(--gap) is a selector use, not a call: {:?}",
-        rows_for("onlyvar.css")
-    );
+    for css_fixture in [
+        "unclosed.css",
+        "uni.css",
+        "hostile.css",
+        "many.css",
+        "onlyvar.css",
+    ] {
+        assert!(
+            rows_for(css_fixture)
+                .iter()
+                .all(|(_, reason)| !reason.contains("extracts no calls")),
+            "CSS declarations in {css_fixture} must emit zero call-blind unresolved rows: {:?}",
+            rows_for(css_fixture)
+        );
+    }
     assert!(
         rows_for("attr.tf")
             .iter()
@@ -447,11 +436,11 @@ fn hostile_call_blind_inputs_stay_named_and_bounded() {
 
     let capped_css_urls = rows_for("capped.css")
         .iter()
-        .filter(|(name, reason)| name == "url" && reason.contains("extracts no calls"))
+        .filter(|(_, reason)| reason.contains("extracts no calls"))
         .count();
     assert_eq!(
-        capped_css_urls, 8_000,
-        "the css scan cap is the ledger length"
+        capped_css_urls, 0,
+        "CSS declarations must emit zero call-blind unresolved rows"
     );
     // HCL extracts calls since #192, so the call-blind scan cap no longer
     // applies to it: all 8,001 sites are below the single-file call ceiling and
@@ -488,8 +477,8 @@ fn hostile_call_blind_inputs_stay_named_and_bounded() {
     };
     let css_gap = gap_reason("capped.css");
     assert!(
-        css_gap.contains("dropped"),
-        "a capped stylesheet says the call list is a prefix: {css_gap}"
+        css_gap.contains("symbol list is a prefix") && !css_gap.contains("call"),
+        "CSS emits no calls so capped.css should only report the declaration cap, not dropped calls: {css_gap}"
     );
     // Nothing was dropped from the HCL file, so it carries no call-blind gap
     // and no "dropped" note.
