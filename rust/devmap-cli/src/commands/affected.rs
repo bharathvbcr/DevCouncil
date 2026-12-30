@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
@@ -67,12 +69,19 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     )?;
     match &store {
         ReadStore::Plain(plain) => {
-            let root = std::path::absolute(cli.root_hint())
-                .unwrap_or_else(|_| cli.root_hint().to_path_buf());
+            // `--db` can name another directory's store, so where this command
+            // runs says nothing about where its sources are.
+            let recorded = plain.latest_generation_repo_root()?.map(PathBuf::from);
+            let root = match (&cli.root, recorded) {
+                (None, Some(recorded)) => recorded,
+                _ => std::path::absolute(cli.root_hint())
+                    .unwrap_or_else(|_| cli.root_hint().to_path_buf()),
+            };
             dc_regress_store::widen_affected_tests_report(
                 plain,
                 None,
                 &root,
+                *budget,
                 *depth,
                 *min_confidence,
                 &mut report,
@@ -83,6 +92,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 stacked.base_store(),
                 Some(stacked),
                 stacked.worktree_root(),
+                *budget,
                 *depth,
                 *min_confidence,
                 &mut report,

@@ -1504,6 +1504,24 @@ pub struct AffectedTestsReport {
     pub blast_radius: BlastRadius,
 }
 
+impl AffectedTestsReport {
+    /// Replace the test list with `tests`, a complete list, trimmed to the share
+    /// of `token_budget` this report gives tests. For a caller that found tests
+    /// the walk could not: appending them past the budget would answer over it
+    /// while the counters still said nothing was withheld.
+    pub fn replace_tests(&mut self, mut tests: Vec<AffectedTest>, token_budget: u32) {
+        tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
+        let taken = crate::engine::take_affected_tests(tests, token_budget);
+        self.tests.items = taken.items;
+        self.tests.shown = taken.shown;
+        self.tests.hidden = taken.hidden;
+        self.tests.total = taken.total;
+        self.tests.truncated = taken.truncated;
+        self.tests.tokens_used = taken.tokens_used;
+        self.completeness.truncated = taken.truncated || self.blast_radius.layers.truncated;
+    }
+}
+
 impl CompletenessReport for AffectedTestsReport {
     fn completeness(&self) -> &CompositeCompleteness {
         &self.completeness

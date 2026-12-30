@@ -578,10 +578,10 @@ fn stacked_worktree_blast_suspects_and_route_commands_answer_from_the_lane() {
     }
 }
 
-/// A test that runs the program has no call edge to the program. Without the
-/// flag nothing is claimed about it; with the flag it is selected.
+/// A test that runs the program has no call edge to the program, and is still
+/// one of the tests a change to it needs.
 #[test]
-fn a_test_that_runs_the_binary_is_selected_only_under_the_experiment_flag() {
+fn a_test_that_runs_the_binary_is_selected_by_blast_and_affected() {
     let repo = temp_root("black-box");
     std::fs::create_dir_all(repo.join("tests")).expect("tests dir");
     for (path, text) in [
@@ -642,5 +642,29 @@ fn a_test_that_runs_the_binary_is_selected_only_under_the_experiment_flag() {
             .any(|item| item["path"] == "tests/cli.rs"
                 && item["reason"] == "cargo_binary_integration"),
         "expected tests/cli.rs with cargo_binary_integration reason in affected: {affected_items:?}"
+    );
+
+    // The store says where its sources are; the caller's directory does not.
+    let elsewhere = temp_root("black-box-elsewhere");
+    let out = Command::new(env!("CARGO_BIN_EXE_devmap"))
+        .args(["--json", "affected", "src/main.rs", "--db"])
+        .arg(devmap_extract::paths::store_path(&repo))
+        .current_dir(&elsewhere)
+        .output()
+        .expect("devmap affected runs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let from_elsewhere =
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("affected JSON");
+    assert_eq!(
+        from_elsewhere["tests"]["items"],
+        affected_json["tests"]["items"]
+    );
+    assert_eq!(
+        from_elsewhere["tests"]["walk_incomplete"],
+        affected_json["tests"]["walk_incomplete"]
     );
 }
