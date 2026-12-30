@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ts_chain_types::TsChainMember;
 use super::*;
+use devmap_extract::par_try_map_largest_first;
 
 /// Identity of the resolver rules that produced a resolution.
 ///
@@ -982,61 +983,6 @@ fn file_resolution_weight(ext: &Extraction) -> usize {
         .saturating_add(ext.references.len())
 }
 
-/// Run `work` over `items` in parallel, starting the largest items first
-/// (Longest Processing Time first) via a shared atomic cursor, and return
-/// results in original item order. Stops claiming new items if any worker
-/// returns `Err`.
-fn par_try_map_largest_first<T: Sync, R: Send, E: Send>(
-    items: &[T],
-    size: impl Fn(&T) -> usize,
-    work: impl Fn(&T) -> Result<R, E> + Sync,
-) -> Result<Vec<R>, E> {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    if items.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_unstable_by(|&a, &b| {
-        size(&items[b])
-            .cmp(&size(&items[a]))
-            .then_with(|| a.cmp(&b))
-    });
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let worker_count = rayon::current_num_threads().clamp(1, items.len());
-    let done: Result<Vec<Vec<(usize, R)>>, E> = (0..worker_count)
-        .into_par_iter()
-        .with_max_len(1)
-        .map(|_| {
-            let mut local = Vec::new();
-            while !failed.load(Ordering::Relaxed) {
-                let slot = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&index) = order.get(slot) else {
-                    break;
-                };
-                match work(&items[index]) {
-                    Ok(res) => local.push((index, res)),
-                    Err(err) => {
-                        failed.store(true, Ordering::Relaxed);
-                        return Err(err);
-                    }
-                }
-            }
-            Ok(local)
-        })
-        .collect();
-    let done = done?;
-    let mut results: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
-    for (index, result) in done.into_iter().flatten() {
-        results[index] = Some(result);
-    }
-    Ok(results
-        .into_iter()
-        .map(|result| result.expect("every index is claimed once"))
-        .collect())
-}
-
 impl Resolver {
     pub fn resolve_all(
         &self,
@@ -1249,7 +1195,7 @@ impl Resolver {
                         res_result = Some(par_try_map_largest_first(
                             &current_chunk,
                             file_resolution_weight,
-                            resolve_one,
+                            |_, ext| resolve_one(ext),
                         ));
                     });
                     load_chunk(next_offset, next_count).map_err(StreamedResolutionError::Sink)
@@ -1259,8 +1205,11 @@ impl Resolver {
                 offset += next.len();
                 (res, next)
             } else {
-                let res =
-                    par_try_map_largest_first(&current_chunk, file_resolution_weight, resolve_one)?;
+                let res = par_try_map_largest_first(
+                    &current_chunk,
+                    file_resolution_weight,
+                    |_, ext| resolve_one(ext),
+                )?;
                 (res, Vec::new())
             };
 
@@ -1522,7 +1471,9 @@ impl Resolver {
                     .map(resolve_one)
                     .collect::<Result<Vec<_>, _>>()?
             } else {
-                par_try_map_largest_first(chunk_exts, file_resolution_weight, resolve_one)?
+                par_try_map_largest_first(chunk_exts, file_resolution_weight, |_, ext| {
+                    resolve_one(ext)
+                })?
             };
 
             chunks_processed += 1;

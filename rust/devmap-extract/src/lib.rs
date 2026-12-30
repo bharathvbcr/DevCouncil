@@ -1957,30 +1957,56 @@ pub fn par_map_largest_first<T: Sync, R: Send>(
     size: impl Fn(&T) -> usize,
     work: impl Fn(usize, &T) -> R + Sync,
 ) -> Vec<R> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    let done: Result<Vec<R>, std::convert::Infallible> =
+        par_try_map_largest_first(items, size, |index, item| Ok(work(index, item)));
+    match done {
+        Ok(results) => results,
+        Err(never) => match never {},
+    }
+}
+
+/// [`par_map_largest_first`] for work that can fail. The first failure a worker
+/// sees stops every worker from claiming further items and is returned; when
+/// several items fail at once, which error comes back is not specified.
+pub fn par_try_map_largest_first<T: Sync, R: Send, E: Send>(
+    items: &[T],
+    size: impl Fn(&T) -> usize,
+    work: impl Fn(usize, &T) -> Result<R, E> + Sync,
+) -> Result<Vec<R>, E> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by_key(|&index| std::cmp::Reverse(size(&items[index])));
     let next = AtomicUsize::new(0);
-    let done: Vec<Vec<(usize, R)>> = (0..rayon::current_num_threads().min(items.len()))
+    let failed = AtomicBool::new(false);
+    let done: Result<Vec<Vec<(usize, R)>>, E> = (0..rayon::current_num_threads().min(items.len()))
         .into_par_iter()
         .with_max_len(1)
         .map(|_| {
             let mut done = Vec::new();
-            while let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
-                done.push((index, work(index, &items[index])));
+            while !failed.load(Ordering::Relaxed) {
+                let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                match work(index, &items[index]) {
+                    Ok(result) => done.push((index, result)),
+                    Err(error) => {
+                        failed.store(true, Ordering::Relaxed);
+                        return Err(error);
+                    }
+                }
             }
-            done
+            Ok(done)
         })
         .collect();
     let mut results: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
-    for (index, result) in done.into_iter().flatten() {
+    for (index, result) in done?.into_iter().flatten() {
         results[index] = Some(result);
     }
-    results
+    Ok(results
         .into_iter()
         .map(|result| result.expect("every index is claimed once"))
-        .collect()
+        .collect())
 }
 
 /// [`extract_all_with_progress`] with explicit budgets, a cancellation flag
@@ -2167,7 +2193,37 @@ pub fn retry_budget_refusals(
 
 #[cfg(test)]
 mod par_map_tests {
-    use super::par_map_largest_first;
+    use super::{par_map_largest_first, par_try_map_largest_first};
+
+    #[test]
+    fn a_failure_stops_the_claiming_and_success_keeps_item_order() {
+        let items = [3usize, 50, 1, 7];
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let started = std::sync::Mutex::new(Vec::new());
+        let failed: Result<Vec<usize>, usize> = pool.install(|| {
+            par_try_map_largest_first(
+                &items,
+                |&n| n,
+                |index, &n| {
+                    started.lock().unwrap().push(index);
+                    if n == 7 {
+                        Err(index)
+                    } else {
+                        Ok(n)
+                    }
+                },
+            )
+        });
+        assert_eq!(failed, Err(3));
+        assert_eq!(started.into_inner().unwrap(), [1, 3]);
+
+        let ok: Result<Vec<usize>, ()> =
+            par_try_map_largest_first(&items, |&n| n, |_, &n| Ok(n * 2));
+        assert_eq!(ok, Ok(vec![6, 100, 2, 14]));
+    }
 
     #[test]
     fn results_keep_item_order_and_the_largest_item_starts_first() {
