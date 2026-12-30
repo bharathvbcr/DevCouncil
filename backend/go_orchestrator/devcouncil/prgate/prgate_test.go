@@ -1229,6 +1229,15 @@ func TestRouteScanIncompleteIsDescribedForBreakingCheck(t *testing.T) {
 	}
 }
 
+// The message is fixed, so it says what to look at and where the names are.
+func TestRouteShapeUnprovenIsDescribed(t *testing.T) {
+	const code = "route_shape_unproven"
+	got := FixedDegradedMessage(code)
+	if got == FixedDegradedMessage("no_such_code") || !strings.Contains(got, "devmap breaking-check") {
+		t.Fatalf("FixedDegradedMessage(%q) = %q", code, got)
+	}
+}
+
 func TestEvaluatePreviewsErrFailClosedAndRedacts(t *testing.T) {
 	rawErr := errors.New("RAW_PREVIEWS_STAGE_ERR_SENTINEL /private/repo/secret.go")
 

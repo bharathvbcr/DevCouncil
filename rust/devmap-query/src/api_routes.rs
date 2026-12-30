@@ -389,6 +389,14 @@ fn patterns() -> &'static SitePatterns {
     })
 }
 
+/// Whether a call of `url` with `verb` reaches the route `route_path` of
+/// `route_verb`. A withheld URL matches no route.
+pub fn site_calls_route(url: &str, verb: &str, route_path: &str, route_verb: &str) -> bool {
+    !devmap_extract::route_sites::site_url_is_withheld(url)
+        && paths_match(route_path, url)
+        && verbs_compatible(route_verb, verb)
+}
+
 #[derive(Debug, Clone)]
 struct Site {
     path: String,
@@ -401,9 +409,7 @@ struct Site {
 
 impl Site {
     fn calls(&self, row: &RouteRow) -> bool {
-        !devmap_extract::route_sites::site_url_is_withheld(&self.url)
-            && paths_match(&row.path, &self.url)
-            && verbs_compatible(&row.verb, &self.verb)
+        site_calls_route(&self.url, &self.verb, &row.path, &row.verb)
     }
 
     fn to_json(&self) -> Value {
@@ -443,9 +449,60 @@ struct SiteScan {
     sites: Vec<Site>,
     report: ScanReport,
     sources: BTreeMap<String, String>,
-    /// Files that were not searched to the end. A file that is no longer there
-    /// is not one of them, because it calls nothing.
+    /// Files that were never read, because the file or byte budget was spent.
+    skipped: BTreeSet<String>,
+    /// Files that were refused, or that hold calls past the call budget. A file
+    /// that is no longer there is not one of them, because it calls nothing.
     unsearched: BTreeSet<String>,
+}
+
+/// Adds a call site to `sites` and counts it in `report`. `false` when the
+/// budget for calls was spent.
+fn add_site(
+    site: Site,
+    unreadable_count: usize,
+    max_sites: usize,
+    sites: &mut Vec<Site>,
+    report: &mut ScanReport,
+) -> bool {
+    if unreadable_count > 0 && site.url.is_empty() {
+        report.sites_unreadable_shape += unreadable_count;
+        if report.unreadable_shape_examples.len() < UNREADABLE_EXAMPLES {
+            report
+                .unreadable_shape_examples
+                .push(format!("{}:{}", site.path, site.line));
+        }
+        return true;
+    }
+    report.sites_found += 1;
+    // A withheld URL matches no route, so any route may have this caller.
+    if devmap_extract::route_sites::site_url_is_withheld(&site.url) {
+        report.sites_unreadable_shape += 1;
+    }
+    if sites.len() >= max_sites.min(2_000) {
+        report.sites_dropped_budget += 1;
+        return false;
+    }
+    sites.push(site);
+    true
+}
+
+/// [`add_site`] for a call site that the index holds.
+fn add_indexed_site(
+    row: devmap_store::StoredRouteSite,
+    max_sites: usize,
+    sites: &mut Vec<Site>,
+    report: &mut ScanReport,
+) -> bool {
+    let site = Site {
+        path: row.path,
+        line: row.line,
+        url: row.url,
+        verb: row.verb,
+        response_var: row.response_var,
+        accessed_keys: serde_json::from_str(&row.keys_json).unwrap_or_default(),
+    };
+    add_site(site, row.unreadable_count, max_sites, sites, report)
 }
 
 fn scan_sites_for_files(
@@ -460,6 +517,7 @@ fn scan_sites_for_files(
     };
     let mut sites: Vec<Site> = Vec::new();
     let mut sources = BTreeMap::new();
+    let mut skipped = BTreeSet::new();
     let mut unsearched = BTreeSet::new();
 
     for (position, rel) in files.iter().enumerate() {
@@ -472,7 +530,7 @@ fn scan_sites_for_files(
             || report.source_bytes_read >= SOURCE_BYTES_LIMIT
         {
             report.files_skipped_budget += 1;
-            unsearched.insert(rel.clone());
+            skipped.insert(rel.clone());
             continue;
         }
         report.files_attempted += 1;
@@ -487,10 +545,11 @@ fn scan_sites_for_files(
             Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
                 if remaining < file_limit {
                     report.files_skipped_budget += 1;
+                    skipped.insert(rel.clone());
                 } else {
                     report.files_over_size += 1;
+                    unsearched.insert(rel.clone());
                 }
-                unsearched.insert(rel.clone());
                 continue;
             }
             Err(error) => {
@@ -509,33 +568,24 @@ fn scan_sites_for_files(
         report.source_bytes_read += text.len() as u64;
         let scanned = devmap_extract::route_sites::scan_file(rel, &text);
         for row in scanned.rows {
-            if row.unreadable_count > 0 && row.url.is_empty() {
-                report.sites_unreadable_shape += row.unreadable_count;
-                if report.unreadable_shape_examples.len() < UNREADABLE_EXAMPLES {
-                    report
-                        .unreadable_shape_examples
-                        .push(format!("{rel}:{}", row.line));
-                }
-                continue;
-            }
-            report.sites_found += 1;
-            // A withheld URL matches no route, so any route may have this caller.
-            if devmap_extract::route_sites::site_url_is_withheld(&row.url) {
-                report.sites_unreadable_shape += 1;
-            }
-            if sites.len() >= budget.max_sites.min(2_000) {
-                report.sites_dropped_budget += 1;
-                unsearched.insert(rel.clone());
-                continue;
-            }
-            sites.push(Site {
+            let site = Site {
                 path: rel.clone(),
                 line: row.line,
                 url: row.url,
                 verb: row.verb,
                 response_var: row.response_var,
                 accessed_keys: row.accessed_keys,
-            });
+            };
+            let max_sites = budget.max_sites;
+            if !add_site(
+                site,
+                row.unreadable_count,
+                max_sites,
+                &mut sites,
+                &mut report,
+            ) {
+                unsearched.insert(rel.clone());
+            }
         }
         if retain_sources.is_none_or(|keep| keep.contains(rel.as_str())) {
             sources.insert(rel.clone(), text);
@@ -545,6 +595,7 @@ fn scan_sites_for_files(
         sites,
         report,
         sources,
+        skipped,
         unsearched,
     }
 }
@@ -898,14 +949,7 @@ fn handler_span(line_count: usize, handler: &Value) -> Option<(usize, usize)> {
 /// the same way: its keys are read from the source by pattern, which also
 /// matches inside a string.
 fn handler_return_keys(text: &str, handler: &Value) -> Option<Vec<String>> {
-    let path = handler["path"].as_str().unwrap_or("");
-    if devmap_extract::secret::is_secret_path(path) {
-        return None;
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    let (start, end) = handler_span(lines.len(), handler)?;
-    let chunk = lines[start..end].join("\n");
-
+    let chunk = handler_text(text, handler)?;
     let pat = patterns();
     let mut keys: BTreeSet<String> = BTreeSet::new();
     for caps in pat.ts_return.captures_iter(&chunk) {
@@ -914,6 +958,19 @@ fn handler_return_keys(text: &str, handler: &Value) -> Option<Vec<String>> {
         }
     }
     Some(keys.into_iter().collect())
+}
+
+/// The lines of `handler`, a node with its `path`, `line` and `end_line`, out of
+/// the source `text` of its file. `None` when its span is unknown, and for a
+/// handler in a secret file.
+pub fn handler_text(text: &str, handler: &Value) -> Option<String> {
+    let path = handler["path"].as_str().unwrap_or("");
+    if devmap_extract::secret::is_secret_path(path) {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let (start, end) = handler_span(lines.len(), handler)?;
+    Some(lines[start..end].join("\n"))
 }
 
 /// The path, first line and last line of a handler.
@@ -963,42 +1020,106 @@ impl<'a> HandlerKeyReader<'a> {
 
 /// Routes, their handlers and the clients that call them.
 pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
-    route_map_for_change(root, graph, budget, &BTreeSet::new()).0
+    let scan = scan_sites_for_files(root, &graph_files(graph), budget, None);
+    route_map_over_scan(graph, scan, &BTreeSet::new()).0
 }
 
-/// [`route_map`] for a check of the `changed` files, and the files that it did
-/// not search to the end, for calls or for the keys of a handler that a changed
-/// file calls.
+/// [`route_map`] for a check of a change, and the files that it did not search to
+/// the end, for calls or for the keys of a handler that a changed file calls.
 ///
-/// The changed files are read first and the files that hold a handler next, so
-/// that a budget which runs out cuts files that the change does not concern.
+/// The files in `live` are read first and the files that hold a handler next, so
+/// that a budget which runs out cuts files that the change does not concern. They
+/// are the changed files, and on a lane also the files it edited, which `indexed`
+/// does not hold as they are now. For any other file past the file or byte budget
+/// the calls that `indexed` holds are used.
 pub fn route_map_for_change(
     root: &Path,
     graph: &Value,
     budget: &ScanBudget,
+    live: &BTreeSet<String>,
+    indexed: &devmap_store::Store,
+) -> anyhow::Result<(Value, BTreeSet<String>)> {
+    let handlers = handler_files(graph);
+    let mut files = graph_files(graph);
+    // Stable, so that the files of each group stay in the order of their names.
+    files.sort_by_key(|file| (!live.contains(file), !handlers.contains(file)));
+    let mut scan = scan_sites_for_files(root, &files, budget, None);
+    if scan.skipped.iter().any(|file| !live.contains(file)) {
+        add_skipped_from_index(&mut scan, root, budget, live, &handlers, indexed)?;
+    }
+    Ok(route_map_over_scan(graph, scan, live))
+}
+
+/// The files that hold a route's handler.
+fn handler_files(graph: &Value) -> BTreeSet<String> {
+    let (by_id, by_name) = node_index(graph);
+    let (rows, _) = routes_from_graph(graph);
+    rows.iter()
+        .flat_map(|row| &row.handlers)
+        .filter_map(|handler| {
+            let node = resolve_handler(handler, &by_id, &by_name);
+            node["path"].as_str().map(str::to_string)
+        })
+        .collect()
+}
+
+/// Takes the calls of the skipped files that are not `live` from `indexed`, and
+/// reads the handlers that are in these files.
+fn add_skipped_from_index(
+    scan: &mut SiteScan,
+    root: &Path,
+    budget: &ScanBudget,
+    live: &BTreeSet<String>,
+    handlers: &BTreeSet<String>,
+    indexed: &devmap_store::Store,
+) -> anyhow::Result<()> {
+    let stored = indexed.latest_route_sites_until(&mut || budget.cancel.check().is_err())?;
+    budget.cancel.check()?;
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    let held: BTreeSet<String> = indexed.latest_indexed_file_paths()?.into_iter().collect();
+    let (from_index, skipped): (BTreeSet<String>, _) = std::mem::take(&mut scan.skipped)
+        .into_iter()
+        .partition(|file| held.contains(file) && !live.contains(file));
+    scan.skipped = skipped;
+    scan.report.files_skipped_budget -= from_index.len();
+    for row in stored.rows {
+        if !from_index.contains(&row.path) {
+            continue;
+        }
+        let path = row.path.clone();
+        if !add_indexed_site(row, budget.max_sites, &mut scan.sites, &mut scan.report) {
+            scan.unsearched.insert(path);
+        }
+    }
+    let unread = handlers.intersection(&from_index).map(String::as_str);
+    let unread: BTreeSet<&str> = unread.collect();
+    let sources = read_handler_sources(root, &unread, budget, &mut scan.report);
+    // The index does not hold the keys of a handler.
+    let left_out = unread.iter().filter(|file| !sources.contains_key(**file));
+    scan.unsearched.extend(left_out.map(ToString::to_string));
+    scan.sources.extend(sources);
+    Ok(())
+}
+
+/// The routes with the clients that `scan` found, and the files that were not
+/// searched to the end. The keys of the handlers that `changed` concerns are read
+/// first.
+fn route_map_over_scan(
+    graph: &Value,
+    scan: SiteScan,
     changed: &BTreeSet<String>,
 ) -> (Value, BTreeSet<String>) {
     let (by_id, by_name) = node_index(graph);
-    let mut files = graph_files(graph);
-    if !changed.is_empty() {
-        let handlers: BTreeSet<String> = routes_from_graph(graph)
-            .0
-            .iter()
-            .flat_map(|row| &row.handlers)
-            .filter_map(|handler| {
-                let node = resolve_handler(handler, &by_id, &by_name);
-                node["path"].as_str().map(str::to_string)
-            })
-            .collect();
-        // Stable, so that the files of each group stay in the order of their names.
-        files.sort_by_key(|file| (!changed.contains(file), !handlers.contains(file)));
-    }
     let SiteScan {
         mut sites,
         mut report,
         sources,
+        mut skipped,
         mut unsearched,
-    } = scan_sites_for_files(root, &files, budget, None);
+    } = scan;
+    unsearched.append(&mut skipped);
     // The order of reading decides what a budget cuts, not how clients are listed.
     sites.sort_by(|a, b| a.path.cmp(&b.path));
     let mut key_reader = HandlerKeyReader::new(&sources);
@@ -2036,34 +2157,7 @@ fn route_map_with_analysis_from_store(
             };
             let mut sites = Vec::new();
             for row in indexed.rows {
-                if row.unreadable_count > 0 && row.url.is_empty() {
-                    report.sites_unreadable_shape += row.unreadable_count;
-                    if report.unreadable_shape_examples.len() < UNREADABLE_EXAMPLES {
-                        report
-                            .unreadable_shape_examples
-                            .push(format!("{}:{}", row.path, row.line));
-                    }
-                    continue;
-                }
-                report.sites_found += 1;
-                // A withheld URL matches no route, so any route may have this caller.
-                if devmap_extract::route_sites::site_url_is_withheld(&row.url) {
-                    report.sites_unreadable_shape += 1;
-                }
-                if sites.len() >= budget.max_sites.min(2_000) {
-                    report.sites_dropped_budget += 1;
-                    continue;
-                }
-                let accessed_keys: Vec<String> =
-                    serde_json::from_str(&row.keys_json).unwrap_or_default();
-                sites.push(Site {
-                    path: row.path,
-                    line: row.line,
-                    url: row.url,
-                    verb: row.verb,
-                    response_var: row.response_var,
-                    accessed_keys,
-                });
+                add_indexed_site(row, budget.max_sites, &mut sites, &mut report);
             }
             let sources = read_handler_sources(root, &handler_paths, budget, &mut report);
             (sites, report, sources)
@@ -3371,6 +3465,69 @@ async function load() {
         assert!(empty_reason.contains("devmap_routes"), "{empty_reason}");
         assert!(!empty_reason.contains("Close routes:"), "{empty_reason}");
 
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The index stands in for a file past the file limit. It does not for a file
+    /// that is live, for a call past the limit on calls or for the keys of a handler
+    /// that cannot be read.
+    #[test]
+    #[cfg(feature = "parse")]
+    fn a_file_past_the_file_limit_is_answered_from_the_index() {
+        let root = tempdir("indexed_sites");
+        let call = "const r = await fetch('/api/me');\nconst d = await r.json();\nd.age;\n";
+        let handler = "def me():\n    return {\"name\": 1}\n";
+        let files = [("a.ts", call), ("s.py", handler), ("z.ts", call)];
+        let mut nodes = vec![
+            json!({"id": "s.py::me", "name": "me", "path": "s.py", "line": 1, "end_line": 2,
+                "kind": "function"}),
+        ];
+        for (path, text) in files {
+            write(&root, path, text);
+            nodes.push(json!({"id": path, "name": path, "path": path, "kind": "file"}));
+        }
+        let edge = json!({"kind": "routes_to", "source": "GET /api/me", "target": "s.py::me"});
+        let graph = graph(json!(nodes), json!([edge]));
+        let extractions = files.map(|(path, text)| devmap_extract::extract_file(path, text));
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolved);
+        let store = devmap_store::Store::open(root.join("index.sqlite")).unwrap();
+        let opts = devmap_store::GenerationWriteOpts::default();
+        store
+            .save_generation_with_metadata(&extractions, &resolved, &analysis, opts, "head")
+            .unwrap();
+
+        // Reads one file. Answers with the clients, whether the keys of the handler
+        // are known, and the files that were not searched.
+        let map = |live: &[&str], max_sites: usize| {
+            let budget = ScanBudget {
+                max_files: 1,
+                max_sites,
+                ..ScanBudget::default()
+            };
+            let live = live.iter().map(ToString::to_string).collect();
+            let (mapped, unsearched) =
+                route_map_for_change(&root, &graph, &budget, &live, &store).unwrap();
+            let route = &mapped["routes"][0];
+            let clients = route["consumers"].as_array().unwrap().iter();
+            let clients: Vec<String> = clients
+                .map(|client| client["path"].as_str().unwrap().to_string())
+                .collect();
+            let keys_known = route["handler_keys_available"] == true;
+            (clients.join(" "), keys_known, Vec::from_iter(unsearched))
+        };
+        let all = "a.ts z.ts".to_string();
+        assert_eq!(map(&["s.py"], 9), (all.clone(), true, vec![]));
+        assert_eq!(map(&["z.ts"], 9), (all.clone(), true, vec![]));
+        let of_a = |left_out: &str| ("a.ts".to_string(), true, vec![left_out.to_string()]);
+        assert_eq!(map(&["s.py", "z.ts"], 9), of_a("z.ts"));
+        assert_eq!(map(&["s.py"], 1), of_a("z.ts"));
+
+        std::fs::remove_file(root.join("s.py")).unwrap();
+        std::fs::create_dir(root.join("s.py")).unwrap();
+        assert_eq!(map(&["z.ts"], 9), (all, false, vec!["s.py".to_string()]));
         std::fs::remove_dir_all(&root).ok();
     }
 }

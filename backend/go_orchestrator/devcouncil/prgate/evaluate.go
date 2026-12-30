@@ -100,6 +100,8 @@ func FixedDegradedMessage(code string) string {
 		return "Breaking-change check degraded on repository or graph read."
 	case "route_scan_incomplete":
 		return FixedDiffCheckDegradedMessage(code)
+	case "route_shape_unproven":
+		return "A client reads a response field that a changed handler may no longer return; devmap breaking-check names the route and the field."
 	case "preview_unavailable":
 		return "DevMap preview check failed or timed out."
 	case "preview_parse_failed":
