@@ -3293,7 +3293,10 @@ impl Daemon {
         );
 
         let delta_eligible = warm_entry.as_ref().is_some_and(|w| {
+            // No language server is asked here, and an entry left by a drain that
+            // asked one holds its edges.
             !full_scope
+                && self.lsp_config.is_none()
                 && !manifest_changed
                 && w.go_dirs_incomplete == go_dirs_incomplete
                 && deleted_set.is_empty()
