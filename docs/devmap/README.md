@@ -649,7 +649,7 @@ diagnostics with the panel state and its existing rotating logs.
 | `devmap deps <file>` | What this file depends on |
 | `devmap trace <a> <b>` | A path between two symbols |
 | `devmap neighbors <targets…>` | Callers and callees for several targets at once |
-| `devmap affected <targets…>` | Files holding tests the change reaches, nearest first — test-path files, and runner-invoked tests (`#[test]`, pytest `test_*`, JUnit `@Test`) beside the code |
+| `devmap affected <targets…>` | Files holding tests the change reaches, nearest first — test-path files, and runner-invoked tests (`#[test]`, pytest `test_*`, JUnit `@Test`) beside the code. For Rust, `affected` and `blast` also add a changed file's inline tests and the integration test targets of the workspace binaries built from it, each with a `reason` |
 | `devmap dead` | Dead-symbol candidates: confident vs unconfirmed, each with reason and site evidence, plus what was never examined |
 | `devmap clones` | Duplicated and structurally similar bodies |
 | `devmap doc-drift [PATH…]` | Markdown references to code that no longer exists or has moved — see below |
