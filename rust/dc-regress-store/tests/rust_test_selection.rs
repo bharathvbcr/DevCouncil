@@ -155,7 +155,7 @@ fn per_file_deep_walk_not_suppressed_by_another_changed_file_with_shallow_test()
     let mut affected_report = engine
         .affected_tests_with_cursor(&seeds, 40_000, 0.0, 2, None)
         .expect("affected_tests");
-    widen_affected_tests_report(&store, None, &repo, 2, 0.0, &mut affected_report);
+    widen_affected_tests_report(&store, None, &repo, 40_000, 2, 0.0, &mut affected_report);
     assert!(
         affected_report
             .tests
@@ -261,7 +261,7 @@ fn store_graph_and_affected_report_share_widening_and_exclude_out_of_workspace_c
     let mut affected_report = engine
         .affected_tests_with_cursor(&seeds, 40_000, 0.0, 3, None)
         .expect("affected_tests");
-    widen_affected_tests_report(&store, None, &repo, 3, 0.0, &mut affected_report);
+    widen_affected_tests_report(&store, None, &repo, 40_000, 3, 0.0, &mut affected_report);
     let affected_paths: Vec<&str> = affected_report
         .tests
         .items
@@ -272,6 +272,209 @@ fn store_graph_and_affected_report_share_widening_and_exclude_out_of_workspace_c
         blast_paths, affected_paths,
         "blast and affected must return identical widened Rust test sets"
     );
+}
+
+/// `cli` runs `core`; both are standalone packages. Extra files are written
+/// before the commit. Returns the repository and its files, `Cargo.toml`s
+/// included, as an index holds them.
+fn core_and_cli(tag: &str, below: &str) -> (std::path::PathBuf, std::path::PathBuf, Vec<String>) {
+    let top = testdir::create(tag);
+    let root = top.join(below);
+    let files = [
+        ("core/Cargo.toml", "[package]\nname = \"core1\"\n"),
+        ("core/src/lib.rs", "pub fn answer() -> u32 { 42 }\n"),
+        (
+            "cli/Cargo.toml",
+            "[package]\nname = \"cli\"\n[dependencies]\ncore1 = { path = \"../core\" }\n",
+        ),
+        ("cli/src/main.rs", "fn main() {}\n"),
+        ("cli/tests/e2e.rs", "#[test]\nfn runs_cli() {}\n"),
+    ];
+    for (path, text) in files {
+        write(&root, path, text);
+    }
+    git(&top, &["init", "-q"]);
+    git(&top, &["add", "."]);
+    git(&top, &["commit", "-q", "-m", "base"]);
+    let paths = files.iter().map(|(path, _)| path.to_string()).collect();
+    (top, root, paths)
+}
+
+fn write(root: &Path, path: &str, text: &str) {
+    let path = root.join(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn affected(
+    root: &Path,
+    files: &[String],
+    target: &str,
+    budget: u32,
+) -> devmap_query::AffectedTestsReport {
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let store = build_store(root, &files);
+    let mut report = StoreQueryEngine::new(&store)
+        .affected_tests_with_cursor(&[target.to_string()], budget, 0.0, 3, None)
+        .expect("affected_tests");
+    widen_affected_tests_report(&store, None, root, budget, 3, 0.0, &mut report);
+    report
+}
+
+/// Widening gaps, leaving out what the walk itself says about its answer.
+fn widening_gaps(report: &devmap_query::AffectedTestsReport) -> Vec<String> {
+    report
+        .tests
+        .honesty
+        .caveats
+        .iter()
+        .map(|caveat| caveat.message().to_string())
+        .filter(|message| message.contains("rust "))
+        .collect()
+}
+
+fn paths(report: &devmap_query::AffectedTestsReport) -> Vec<&str> {
+    report.tests.items.iter().map(|t| t.path.as_str()).collect()
+}
+
+/// `affected` describes the indexed working tree: a file added since the last
+/// commit is in it, whether it is the target or a test.
+#[test]
+fn affected_sees_uncommitted_files() {
+    let (_top, root, mut files) = core_and_cli("affected-uncommitted", "");
+    write(
+        &root,
+        "core/src/new.rs",
+        "pub fn new() {}\n#[cfg(test)]\nmod t {}\n",
+    );
+    write(&root, "cli/tests/new.rs", "#[test]\nfn fresh() {}\n");
+    write(&root, "tool/src/main.rs", "fn main() {}\n");
+    write(&root, "tool/tests/tool.rs", "#[test]\nfn t() {}\n");
+    write(
+        &root,
+        "tool/Cargo.toml",
+        "[package]\nname = \"tool\"\n[dependencies]\ncore1 = { path = \"../core\" }\n",
+    );
+    for path in [
+        "core/src/new.rs",
+        "cli/tests/new.rs",
+        "tool/src/main.rs",
+        "tool/tests/tool.rs",
+        "tool/Cargo.toml",
+    ] {
+        files.push(path.to_string());
+    }
+    let report = affected(&root, &files, "core/src/new.rs", 40_000);
+    assert_eq!(
+        paths(&report),
+        [
+            "core/src/new.rs",
+            "cli/tests/e2e.rs",
+            "cli/tests/new.rs",
+            "tool/tests/tool.rs"
+        ]
+    );
+    assert_eq!(widening_gaps(&report), Vec::<String>::new());
+}
+
+/// A deleted test cannot be run, though the commit still has it.
+#[test]
+fn affected_leaves_out_a_test_deleted_from_the_working_tree() {
+    let (_top, root, mut files) = core_and_cli("affected-deleted", "");
+    std::fs::remove_file(root.join("cli/tests/e2e.rs")).unwrap();
+    files.retain(|path| path != "cli/tests/e2e.rs");
+    let report = affected(&root, &files, "core/src/lib.rs", 40_000);
+    assert_eq!(paths(&report), Vec::<&str>::new());
+}
+
+/// Paths in an index rooted below the repository are relative to that root.
+#[test]
+fn affected_answers_for_an_index_rooted_in_a_subdirectory() {
+    let (_top, root, files) = core_and_cli("affected-subdirectory", "rust");
+    let report = affected(&root, &files, "core/src/lib.rs", 40_000);
+    assert_eq!(paths(&report), ["cli/tests/e2e.rs"]);
+    assert_eq!(widening_gaps(&report), Vec::<String>::new());
+}
+
+/// Everything needed is in the index, so git's silence is no gap; a target that
+/// cannot be read is one.
+#[test]
+fn affected_needs_no_git_but_names_a_file_it_cannot_read() {
+    let (top, root, files) = core_and_cli("affected-without-git", "");
+    let store = build_store(&root, &files.iter().map(String::as_str).collect::<Vec<_>>());
+    std::fs::rename(top.join(".git"), top.join("not-git")).unwrap();
+    let ask = || {
+        let targets = ["core/src/lib.rs".to_string()];
+        let mut report = StoreQueryEngine::new(&store)
+            .affected_tests_with_cursor(&targets, 40_000, 0.0, 3, None)
+            .expect("affected_tests");
+        widen_affected_tests_report(&store, None, &root, 40_000, 3, 0.0, &mut report);
+        report
+    };
+    let report = ask();
+    assert_eq!(paths(&report), ["cli/tests/e2e.rs"]);
+    assert_eq!(widening_gaps(&report), Vec::<String>::new());
+
+    std::fs::remove_file(root.join("core/src/lib.rs")).unwrap();
+    let gaps = widening_gaps(&ask());
+    assert!(
+        gaps.iter().any(|gap| gap.contains("core/src/lib.rs")),
+        "{gaps:?}"
+    );
+}
+
+/// Added tests spend the same budget as the rest. When the walk's own list was
+/// already cut, the whole of it is counted, and nothing is counted twice.
+#[test]
+fn widened_tests_stay_within_the_affected_budget() {
+    let (_top, root, mut files) = core_and_cli("affected-budget", "");
+    write(&root, "cli/src/run.rs", "pub fn go() {}\n");
+    files.push("cli/src/run.rs".to_string());
+    let mut manifest = std::fs::read_to_string(root.join("cli/Cargo.toml")).unwrap();
+    for i in 0..30 {
+        // Calls the change, so the walk finds it. The first twenty are test
+        // targets too, so the manifests find those again.
+        let walked = format!("cli/src/t{i:02}_test.rs");
+        write(
+            &root,
+            &walked,
+            "use crate::run::go;\n#[test]\nfn t() { go(); }\n",
+        );
+        if i < 20 {
+            manifest.push_str(&format!("[[test]]\npath = \"src/t{i:02}_test.rs\"\n"));
+        }
+        let run = format!("cli/tests/t{i:02}.rs");
+        write(&root, &run, "#[test]\nfn t() {}\n");
+        files.extend([walked, run]);
+    }
+    write(&root, "cli/Cargo.toml", &manifest);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "tests"]);
+
+    let whole = affected(&root, &files, "cli/src/run.rs", 40_000);
+    assert!(!whole.tests.truncated);
+    assert_eq!(whole.tests.total, 61);
+    let walked = whole.tests.items.iter().filter(|t| t.reason.is_none());
+    assert_eq!(walked.count(), 30, "{:?}", whole.tests.items);
+
+    let cut = affected(&root, &files, "cli/src/run.rs", 200);
+    assert!(cut.tests.truncated && cut.completeness.truncated);
+    assert!(cut.tests.tokens_used <= 100, "{}", cut.tests.tokens_used);
+    assert_eq!(cut.tests.shown as usize, cut.tests.items.len());
+    assert_eq!(cut.tests.total, 61);
+    assert_eq!(cut.tests.shown + cut.tests.hidden, cut.tests.total);
+    assert_eq!(paths(&cut), paths(&whole)[..cut.tests.items.len()]);
+}
+
+/// `blast` must not call an empty list complete here either.
+#[test]
+fn blast_selects_across_crates_without_a_workspace() {
+    let (_top, root, files) = core_and_cli("blast-no-workspace", "");
+    let store = build_store(&root, &files.iter().map(String::as_str).collect::<Vec<_>>());
+    let graph = StoreGraph::new(&store, &root).expect("StoreGraph");
+    let (tests, _) = graph.affected_tests(&["core/src/lib.rs::answer".to_string()], 3);
+    let found: Vec<&str> = tests.iter().map(|t| t.path.as_str()).collect();
+    assert_eq!(found, ["cli/tests/e2e.rs"]);
 }
 
 include!("../../testsupport/scratch.rs");

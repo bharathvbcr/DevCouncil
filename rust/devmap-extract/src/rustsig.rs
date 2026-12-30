@@ -93,6 +93,9 @@ pub fn returns_type(header: &Header<'_>, type_name: &str, unwrapped: bool) -> bo
     let mut ty = returns.trim();
     let mut peeled_wrapper = false;
     for _ in 0..8 {
+        if is_raw_pointer(ty) {
+            return false;
+        }
         ty = strip_ref_prefixes(ty);
         if names_type(ty, type_name) {
             return !peeled_wrapper || unwrapped;
@@ -120,7 +123,9 @@ pub fn returns_type(header: &Header<'_>, type_name: &str, unwrapped: bool) -> bo
 /// `Option` is peeled to its first type argument at most once when the caller
 /// `unwrapped` it (`?`, `.unwrap()`, `.expect(..)`): a `Result<T>` has its own
 /// methods and is not a `T`. Non-nominal Rust container wrappers in
-/// [`crate::deref::RUST_NON_NOMINAL_CONTAINERS`] answer `None`. Any other
+/// [`crate::deref::RUST_NON_NOMINAL_CONTAINERS`] and
+/// [`crate::deref::RUST_STD_COLLECTIONS`] answer `None`, and so does a raw
+/// pointer, which has its own methods and never auto-dereferences. Any other
 /// balanced generic type answers its path-qualified nominal head before
 /// `<...>` (e.g. `tauri::App` for `tauri::App<tauri::test::MockRuntime>`,
 /// `Response` for `Response<devmap_query::SymbolHit>`). Whether the answer
@@ -129,6 +134,9 @@ pub fn value_type(returns: &str, unwrapped: bool) -> Option<&str> {
     let mut ty = returns.trim();
     let mut peeled_wrapper = false;
     for _ in 0..8 {
+        if is_raw_pointer(ty) {
+            return None;
+        }
         ty = strip_ref_prefixes(ty);
         if ty.is_empty() {
             return None;
@@ -140,7 +148,9 @@ pub fn value_type(returns: &str, unwrapped: bool) -> Option<&str> {
             } else if !peeled_wrapper && unwrapped && (outer == "Result" || outer == "Option") {
                 peeled_wrapper = true;
                 ty = first;
-            } else if crate::deref::RUST_NON_NOMINAL_CONTAINERS.contains(&outer) {
+            } else if crate::deref::RUST_NON_NOMINAL_CONTAINERS.contains(&outer)
+                || crate::deref::RUST_STD_COLLECTIONS.contains(&outer)
+            {
                 return None;
             } else {
                 return Some(head);
@@ -150,6 +160,23 @@ pub fn value_type(returns: &str, unwrapped: bool) -> Option<&str> {
         }
     }
     None
+}
+
+/// Whether `ty` is a raw pointer (`*const T`, `*mut T`), possibly behind
+/// references. `p.read()` on one is the pointer's own `read`, not `T`'s.
+pub fn is_raw_pointer(ty: &str) -> bool {
+    let mut ty = ty.trim();
+    while let Some(rest) = ty.strip_prefix('&') {
+        let rest = rest.trim_start();
+        let rest = match rest.strip_prefix('\'') {
+            Some(named) => named
+                .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                .trim_start(),
+            None => rest,
+        };
+        ty = rest.strip_prefix("mut ").unwrap_or(rest).trim_start();
+    }
+    ty.starts_with('*')
 }
 
 /// Strip leading `&`, `*`, `mut `, `const `, and `'lifetime ` prefixes.
@@ -710,6 +737,39 @@ mod tests {
         assert_eq!(value_type("Option<Node<'_>>", true), Some("Node"));
         assert_eq!(value_type("Option<Node<'_>>", false), None);
         assert_eq!(value_type("Response<Broken", false), None);
+    }
+
+    /// `p.read()` on a `*const Slot<u8>` is the pointer's own `read`: Rust
+    /// does not dereference a raw pointer for a method call.
+    #[test]
+    fn a_raw_pointer_return_is_not_its_pointee() {
+        for pointer in [
+            "*const Slot<u8>",
+            "*mut Slot",
+            "&'a *const Slot<u8>",
+            "&mut *mut Slot",
+            "Box<*mut Slot<u8>>",
+        ] {
+            assert_eq!(value_type(pointer, false), None, "{pointer}");
+            let header = format!("fn raw() -> {pointer}");
+            let header = parse_header(&header).unwrap();
+            assert!(!returns_type(&header, "Slot", false), "{pointer}");
+        }
+        assert_eq!(value_type("Option<*mut Slot<u8>>", true), None);
+        for (reference, held) in [("&'static mut Slot<u8>", "Slot"), ("&Slot", "Slot")] {
+            assert!(!is_raw_pointer(reference));
+            assert_eq!(value_type(reference, false), Some(held));
+        }
+    }
+
+    /// A function pointer that returns a collection is not that collection.
+    #[test]
+    fn a_function_pointer_has_no_collection_element() {
+        assert_eq!(
+            peel_collection_element("fn(&a::B) -> std::vec::Vec<Item>"),
+            None
+        );
+        assert_eq!(peel_collection_element("std::vec::Vec<Item>"), Some("Item"));
     }
 
     #[test]

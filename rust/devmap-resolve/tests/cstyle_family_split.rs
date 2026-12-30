@@ -490,7 +490,7 @@ fn the_family_table_has_three_groups() {
 /// non-C builtins out of all three families, and keep host globals `None` for
 /// all three.
 #[test]
-fn the_split_families_keep_no_builtins_and_no_host_globals() {
+fn only_the_c_family_has_the_c_builtins_and_none_has_host_globals() {
     let families = [
         ("c", LangFamily::from_lang("c")),
         ("cpp", LangFamily::from_lang("cpp")),

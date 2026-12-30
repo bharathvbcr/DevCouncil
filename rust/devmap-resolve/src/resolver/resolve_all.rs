@@ -308,7 +308,17 @@ use super::*;
 /// the function below it, and in Rust `a::b::foo(a::b)` no longer hides the
 /// argument's unresolved row in one. Stored Python edges and Rust unresolved rows
 /// of such files are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "52";
+///
+/// 53: a step of a call chain that cannot be typed no longer answers with the
+/// type of the chain's first value, and more steps are typed (Rust above all,
+/// some Python, JS/TS and Swift). A Rust function's generic return type is read
+/// by its path. C, C++, Objective-C, CUDA and PowerShell names of the standard
+/// library are `Builtin` unless the repository declares them, and more DOM names
+/// are `HostGlobal`. SQL routines bind without regard to letter case and by the
+/// schema a call names. The saved resolver snapshot gains a table. A Go file
+/// reached only through a build-variant call counts as wired. Stored edges,
+/// unresolved rows and dead verdicts of these languages are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "53";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -2525,6 +2535,17 @@ impl Resolver {
                 }
                 if let Some(class_type) = resolved_receiver
                     .filter(|_| family.admits(family))
+                    .filter(|ty| {
+                        family != LangFamily::Rust
+                            || site_binding.is_some()
+                            || !self.rust_receiver_is_module_of(
+                                &ext.file_path,
+                                recv,
+                                ty,
+                                &call.callee_name,
+                                Site::of(call.span.start_byte),
+                            )
+                    })
                     .and_then(|ty| {
                         self.rust_generic_receiver_type(
                             &ext.file_path,
@@ -3535,6 +3556,14 @@ impl Resolver {
             // passes. A `self.`/`this.` receiver keeps reaching methods,
             // because there the receiver *is* the declaring type.
             let sql_schema_call = family == LangFamily::Sql && call.receiver_expr.is_some();
+            // What the two bare-name rungs look a SQL callee up as: the folded
+            // name, and for a call that writes its schema only the routines
+            // that schema can hold.
+            let sql_names = if family == LangFamily::Sql && resolution.is_none() {
+                self.sql_call_names(&call.callee_name, call.receiver_expr.as_deref())
+            } else {
+                Vec::new()
+            };
             if resolution.is_none()
                 && (call
                     .receiver_expr
@@ -3544,31 +3573,21 @@ impl Resolver {
             {
                 if call.receiver_expr.is_none() || sql_schema_call {
                     if ext.language != "java" {
-                        if let Some(target_symbol) = self
-                            .lexical_call_target(
+                        let declared_in_scope = |name: &str| {
+                            self.lexical_call_target(
                                 &ext.file_path,
                                 family,
                                 &ext.language,
                                 call.caller_symbol.as_deref(),
-                                &call.callee_name,
+                                name,
                             )
-                            .or_else(|| {
-                                (family == LangFamily::Sql)
-                                    .then(|| {
-                                        let lower = call.callee_name.to_ascii_lowercase();
-                                        (lower != call.callee_name).then(|| {
-                                            self.lexical_call_target(
-                                                &ext.file_path,
-                                                family,
-                                                &ext.language,
-                                                call.caller_symbol.as_deref(),
-                                                &lower,
-                                            )
-                                        })
-                                    })
-                                    .flatten()
-                                    .flatten()
-                            })
+                        };
+                        let in_scope = if family == LangFamily::Sql {
+                            sql_names.iter().find_map(|name| declared_in_scope(name))
+                        } else {
+                            declared_in_scope(&call.callee_name)
+                        };
+                        if let Some(target_symbol) = in_scope
                             .or_else(|| {
                                 // Two declarations of the name in this file,
                                 // in different modules: the scope walk names
@@ -4309,9 +4328,8 @@ impl Resolver {
             if java_bare {
                 resolution = Some(Arc::new(self.java_bare_call_resolution(ext, call)));
             }
-            let sql_schema_call = family == LangFamily::Sql && call.receiver_expr.is_some();
             if resolution.is_none()
-                && (call.receiver_expr.is_none() || sql_schema_call)
+                && (call.receiver_expr.is_none() || !sql_names.is_empty())
                 && (sql_schema_call
                     || !self.bare_name_has_other_evidence(
                         &ext.file_path,
@@ -4325,37 +4343,32 @@ impl Resolver {
                     family,
                     call.caller_symbol.as_deref(),
                 );
-                let mut candidates =
+                let look_up = |name: &str| {
+                    self.global_candidates(
+                        global_candidates,
+                        &ext.file_path,
+                        family,
+                        name,
+                        in_type,
+                        limits,
+                    )
+                };
+                let mut candidates = if sql_schema_call {
+                    look_up(&sql_names[0])?
+                } else {
                     match local_candidates.get(&(call.callee_name.as_str(), in_type)) {
                         Some(candidates) => Arc::clone(candidates),
                         None => {
-                            let candidates = self.global_candidates(
-                                global_candidates,
-                                &ext.file_path,
-                                family,
-                                &call.callee_name,
-                                in_type,
-                                limits,
-                            )?;
+                            let candidates = look_up(&call.callee_name)?;
                             local_candidates
                                 .insert((&call.callee_name, in_type), Arc::clone(&candidates));
                             candidates
                         }
-                    };
-                if family == LangFamily::Sql
-                    && candidates.declarations == 0
-                    && candidates.cap.is_none()
-                {
-                    let lower = call.callee_name.to_ascii_lowercase();
-                    if lower != call.callee_name {
-                        candidates = self.global_candidates(
-                            global_candidates,
-                            &ext.file_path,
-                            family,
-                            &lower,
-                            in_type,
-                            limits,
-                        )?;
+                    }
+                };
+                for name in sql_names.iter().skip(1) {
+                    if candidates.declarations == 0 && candidates.cap.is_none() {
+                        candidates = look_up(name)?;
                     }
                 }
                 if let Some(cap) = candidates.cap.as_ref().filter(|cap| !cap.looked_up) {

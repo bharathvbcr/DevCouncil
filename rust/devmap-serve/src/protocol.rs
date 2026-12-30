@@ -3837,6 +3837,7 @@ pub(crate) fn dispatch_with_stacked(
                     store,
                     stacked,
                     &root,
+                    budget,
                     depth,
                     effective_min_conf,
                     &mut report,

@@ -1818,6 +1818,45 @@ impl Resolver {
         None
     }
 
+    /// Whether the receiver `recv` of a call to `callee`, typed `ty` as the
+    /// value of a function `recv`, is really the module `recv`.
+    ///
+    /// `zip_longest(a).size()` and `zip_longest::zip_longest(a, b)` both have
+    /// the receiver text `zip_longest`, and a module is often named after the
+    /// function it exports. The module is meant when it declares a function
+    /// `callee` and the value's type has no such method.
+    pub(super) fn rust_receiver_is_module_of(
+        &self,
+        file: &str,
+        recv: &str,
+        ty: &str,
+        callee: &str,
+        site: super::rust_site_scope::Site,
+    ) -> bool {
+        if !Self::is_plain_ident(recv) || self.member_reachable(LangFamily::Rust, ty, callee) {
+            return false;
+        }
+        let scope_id = self
+            .rust_site_scope
+            .get(file)
+            .map_or(0, |scope| scope.module_of(scope.scope_at(site.pos)));
+        let path = format!("{recv}::{callee}");
+        self.rust_called_function(file, None, &path).is_some()
+            || self
+                .rust_module_handle(file, scope_id, recv)
+                .and_then(|module_file| {
+                    let (declared_in, name) = self.declaring_site(module_file, callee);
+                    let (declared_in, name) = self.lookup_in_package(&declared_in, &name)?;
+                    self.symbol_kind_in(&declared_in, &name)
+                })
+                == Some(SymbolKind::Function)
+            || self
+                .rust_path_through_use(file, scope_id, &path)
+                .is_some_and(|used| {
+                    used != path && self.rust_called_function(file, None, &used).is_some()
+                })
+    }
+
     /// The nominal type a call to the function `(callee_file, callee)` yields
     /// at a call site in `file`, or `None` unless it names one indexed type.
     pub(super) fn rust_function_value_type(
@@ -1836,9 +1875,14 @@ impl Resolver {
         } else {
             devmap_extract::rustsig::value_type(written, false)?
         };
+        if devmap_extract::rustsig::is_raw_pointer(value) {
+            return None;
+        }
         let mut nominal = Self::admissible_nominal_type_for(Some(LangFamily::Rust), value)?;
         if nominal == "Self" {
             nominal = self.declaring_type_of(callee_file, callee)?.to_string();
+        } else if !self.rust_written_type_may_be_indexed(callee_file, callee, value) {
+            return None;
         }
         (self.unique_indexed_type(LangFamily::Rust, &nominal)
             || self.unique_indexed_trait(&nominal)
@@ -1846,6 +1890,165 @@ impl Resolver {
             || (!value.contains("::")
                 && self.rust_names_same_type_in_crate(file, callee_file, callee, &nominal)))
         .then_some(nominal)
+    }
+
+    /// Whether the type `written` on the declaration `written_on` of
+    /// `written_file` can be an indexed declaration of its bare name.
+    ///
+    /// The receiver maps hold a bare name, so `std::sync::MutexGuard<'_, T>`
+    /// and a repository `struct MutexGuard` look alike once the path is gone.
+    /// A path says which one it means: it must lead, through the writing
+    /// file's `use` items and modules, to an indexed type of that name. A bare
+    /// name is refused only when the writing file imports it from outside the
+    /// index.
+    fn rust_written_type_may_be_indexed(
+        &self,
+        written_file: &str,
+        written_on: &str,
+        written: &str,
+    ) -> bool {
+        let Some(path) = Self::rust_nominal_type_path(written) else {
+            return true;
+        };
+        let Some((_, name)) = path.rsplit_once("::") else {
+            return !self.rust_type_is_external_in_caller(written_file, &path, None);
+        };
+        // An associated type is declared by a trait, not by a module: which
+        // type `Self::Iter` stands for is not a question a path answers.
+        if path.starts_with("Self::") {
+            return true;
+        }
+        let Some(scope_id) = self.rust_module_scope_of(written_file, written_on) else {
+            return false;
+        };
+        self.rust_type_path_may_be_indexed(written_file, scope_id, &path, name, 0)
+    }
+
+    /// Whether the path `path`, read in module `scope_id` of `file`, can name
+    /// an indexed type called `name`.
+    ///
+    /// The scopes of the modules on the way settle it when they lead to a
+    /// declaration. When they do not (a macro or an unread glob may supply the
+    /// name), the path still counts if its first segment is a crate or module
+    /// of the index, that crate declares a type `name`, and the module the path
+    /// names does not import `name` from outside.
+    fn rust_type_path_may_be_indexed(
+        &self,
+        file: &str,
+        scope_id: usize,
+        path: &str,
+        name: &str,
+        depth: usize,
+    ) -> bool {
+        let Some(path) = self.rust_path_through_use(file, scope_id, path) else {
+            return false;
+        };
+        if let Some((_, declared)) = self.rust_type_path_origin_in(file, scope_id, &path) {
+            return declared == name;
+        }
+        // The rest of the path, read where a module handle or the crate root
+        // continues it: `pub use dc_proc as subprocess;` in the root of
+        // `devmap_extract` makes `devmap_extract::subprocess::T` dc_proc's.
+        let continued = |module_file: &str, tail: &str| {
+            depth < 4 && self.rust_type_path_may_be_indexed(module_file, 0, tail, name, depth + 1)
+        };
+        let crate_file = match path.split_once("::") {
+            None => file.to_string(),
+            Some((root, tail)) => {
+                if let Some(module_file) = self.rust_module_handle(file, scope_id, root) {
+                    return continued(module_file, tail);
+                }
+                match self.rust_path_root(file, root) {
+                    RustPathRoot::Child => file.to_string(),
+                    RustPathRoot::Keyword if root != "crate" => file.to_string(),
+                    RustPathRoot::Keyword | RustPathRoot::Crate(_) => {
+                        let RustModulePlace::Unique(root_file) = self.rust_exact_module(file, root)
+                        else {
+                            return false;
+                        };
+                        let first = tail.split("::").next().unwrap_or(tail);
+                        if self.rust_module_handle(&root_file, 0, first).is_some()
+                            || self.rust_path_through_use(&root_file, 0, tail).as_deref()
+                                != Some(tail)
+                        {
+                            return continued(&root_file, tail);
+                        }
+                        root_file
+                    }
+                    // `w::x::T` beside an inline `mod w { pub mod x; }`: the
+                    // module is this file's own, which `self::` says outright.
+                    RustPathRoot::Unknown
+                        if self
+                            .rust_site_scope
+                            .get(file)
+                            .is_some_and(|scope| scope.declares_inline_module(scope_id, root)) =>
+                    {
+                        return depth < 4
+                            && self.rust_type_path_may_be_indexed(
+                                file,
+                                scope_id,
+                                &format!("self::{path}"),
+                                name,
+                                depth + 1,
+                            );
+                    }
+                    RustPathRoot::Ambiguous | RustPathRoot::Unknown => return false,
+                }
+            }
+        };
+        // An inline module's imports are held under the file that writes it.
+        let module_file = match path.rsplit_once("::") {
+            None => Some(file.to_string()),
+            Some((module, _)) => self
+                .rust_exact_module_target(file, module)
+                .and_then(Result::ok)
+                .map(|(module_file, _)| module_file),
+        };
+        if module_file.is_some_and(|module_file| {
+            self.rust_type_is_external_in_caller(&module_file, name, None)
+        }) {
+            return false;
+        }
+        let in_crate = self.rust_same_crate_as(&crate_file);
+        self.symbol_index
+            .get(name)
+            .into_iter()
+            .flatten()
+            .any(|(declared_in, kind, family, _)| {
+                LangFamily::Rust.admits(*family)
+                    && Self::rust_type_kind(*kind)
+                    && in_crate(declared_in)
+            })
+    }
+
+    /// `written`, the return type written on the function `(callee_file, callee)`,
+    /// with the type under its `Result`/`Option` layers bracketed (`Option<T>`
+    /// as `Option<<T>>`) when it is not a type its bare name may be looked up
+    /// by: a raw pointer, or a path or import that leads out of the index to a
+    /// type the repository has a namesake of.
+    ///
+    /// The raw text is read far from the file that wrote it, where a path is
+    /// only its last segment. `<T>` is `T` to Rust and no nominal type to the
+    /// readers here, while the layers around it still peel.
+    fn rust_mark_foreign_return(&self, callee_file: &str, callee: &str, written: &str) -> String {
+        let mut value = written;
+        for _ in 0..8 {
+            match devmap_extract::rustsig::peel_result_or_option(value) {
+                Some(inner) => value = inner,
+                None => break,
+            }
+        }
+        let foreign = devmap_extract::rustsig::is_raw_pointer(value)
+            || (Self::admissible_nominal_type_for(Some(LangFamily::Rust), value)
+                .is_some_and(|nominal| self.symbol_index.contains_key(nominal.as_str()))
+                && !self.rust_written_type_may_be_indexed(callee_file, callee, value));
+        if !foreign {
+            return written.to_string();
+        }
+        // `value` is a slice of `written`.
+        let start = value.as_ptr() as usize - written.as_ptr() as usize;
+        let (before, after) = (&written[..start], &written[start + value.len()..]);
+        format!("{before}<{value}>{after}")
     }
 
     /// Raw written return type of a resolved Rust function or associated
@@ -1859,11 +2062,11 @@ impl Resolver {
         if written.is_empty() {
             return None;
         }
-        let substituted = match self.declaring_type_of(callee_file, callee) {
-            Some(owner) => devmap_extract::rustsig::substitute_self(written, owner),
-            None => written.to_string(),
-        };
-        Some(substituted)
+        let written = self.rust_mark_foreign_return(callee_file, callee, written);
+        Some(match self.declaring_type_of(callee_file, callee) {
+            Some(owner) => devmap_extract::rustsig::substitute_self(&written, owner),
+            None => written,
+        })
     }
 
     /// Raw written return type of calling `method` on Rust type `base_type`,
@@ -1944,6 +2147,7 @@ impl Resolver {
         if written.is_empty() {
             return None;
         }
+        let written = self.rust_mark_foreign_return(&callee_file, &callee, written);
         // `Self` is the type the method was called on, path and all: the bare
         // name of `&mut dfa::regex::Builder` can mean several types.
         let owner = if owner_name == bare_base {
@@ -1951,7 +2155,7 @@ impl Resolver {
         } else {
             &owner_name
         };
-        let substituted = devmap_extract::rustsig::substitute_self(written, owner);
+        let substituted = devmap_extract::rustsig::substitute_self(&written, owner);
         Some(if substituted == written {
             HopValue::at(&callee_file, Some(&callee), substituted)
         } else {
@@ -2645,6 +2849,14 @@ impl Resolver {
                 .get(&(hit_file.clone(), hit_identity.clone()))
                 .and_then(|header| rustsig::parse_header(header))
                 .is_some_and(|header| rustsig::returns_type(&header, &type_name, unwrapped))
+                && self
+                    .return_types
+                    .get(&(hit_file.clone(), hit_identity.clone()))
+                    .and_then(|written| rustsig::value_type(written, unwrapped))
+                    .is_none_or(|value| {
+                        value == "Self"
+                            || self.rust_written_type_may_be_indexed(hit_file, hit_identity, value)
+                    })
         });
         (!hits.is_empty() && every_hit_returns_it).then_some(type_name)
     }
@@ -3206,6 +3418,9 @@ impl Resolver {
                 if val == "Self" {
                     return Some(bare_base.to_string());
                 }
+                if !self.rust_written_type_may_be_indexed(&callee_file, &callee, val) {
+                    return None;
+                }
                 if let Some(nominal) =
                     Self::admissible_nominal_type_for(Some(LangFamily::Rust), val)
                 {
@@ -3220,6 +3435,11 @@ impl Resolver {
         let mut nominal = Self::admissible_nominal_type_for(Some(family), written)?;
         if nominal == "Self" {
             nominal = bare_base.to_string();
+        } else if family == LangFamily::Rust
+            && (devmap_extract::rustsig::is_raw_pointer(written)
+                || !self.rust_written_type_may_be_indexed(&callee_file, &callee, written))
+        {
+            return None;
         }
         Some(nominal)
     }
@@ -3580,11 +3800,11 @@ impl Resolver {
             return None;
         }
         let bare = head.rsplit("::").next()?.rsplit('.').next()?.trim();
-        // Non-Rust container wrappers own their own methods and must never
-        // resolve parameterized stdlib collections as nominal user types.
-        // Rust container wrappers live in
-        // `devmap_extract::deref::RUST_NON_NOMINAL_CONTAINERS` so extractor
-        // and resolver cannot drift.
+        // Container wrappers own their own methods and must never unwrap to T
+        // nor resolve as nominal user types. The Rust ones are the extractor's
+        // `RUST_NON_NOMINAL_CONTAINERS`, so the two cannot drift. Its
+        // `RUST_STD_COLLECTIONS` are not refused here: a repository may
+        // declare its own `HashMap`, and this has no file to ask.
         const NON_RUST_CONTAINER_WRAPPERS: &[&str] = &[
             "weak_ptr",
             "List",

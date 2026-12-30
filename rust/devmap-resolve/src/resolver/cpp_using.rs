@@ -1075,9 +1075,7 @@ impl Resolver {
                         ),
                     };
                 }
-                if self.family_declares(LangFamily::CStyle, callee)
-                    && !crate::builtins::is_builtin(LangFamily::CStyle, callee)
-                {
+                if self.family_declares(LangFamily::CStyle, callee) {
                     return CppBareVerdict::External {
                         module: ext_ns.clone(),
                         reason: format!(
@@ -1085,8 +1083,8 @@ impl Resolver {
                         ),
                     };
                 }
-                // No in-repo namesake exists (or it's a C/C++ builtin): nothing
-                // to protect from `UniqueGlobal`.
+                // No in-repo namesake exists: nothing to protect from
+                // `UniqueGlobal`.
                 continue;
             }
 

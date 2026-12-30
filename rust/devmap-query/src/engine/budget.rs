@@ -82,6 +82,21 @@ pub(super) fn affected_test_tokens(test: &AffectedTest) -> u32 {
         .saturating_add(10)
 }
 
+/// Split an `affected` budget into its blast-radius share and its test share.
+pub(super) fn affected_budget_shares(token_budget: u32) -> (u32, u32) {
+    let layers = token_budget / 2;
+    (layers, token_budget.saturating_sub(layers))
+}
+
+/// Trim a ranked affected-test list to its share of an `affected` budget.
+pub(crate) fn take_affected_tests(
+    tests: Vec<AffectedTest>,
+    token_budget: u32,
+) -> Response<AffectedTest> {
+    let (_, share) = affected_budget_shares(token_budget);
+    budget_take(tests, share, affected_test_tokens)
+}
+
 /// Whether `path` names a test file.
 ///
 /// Deliberately stricter than the Python predicate it replaces, which asked

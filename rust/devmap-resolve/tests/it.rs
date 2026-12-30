@@ -230,6 +230,8 @@ mod reexport_chains;
 #[cfg(feature = "parse")]
 mod reexported_module_surfaces;
 #[cfg(feature = "parse")]
+mod repository_names_outrank_builtin_tables;
+#[cfg(feature = "parse")]
 mod resolution_honesty;
 mod resolution_kind_is_one_owner;
 #[cfg(feature = "parse")]
@@ -435,5 +437,7 @@ mod java_route_verdict;
 mod rust_compile_fail_record;
 #[cfg(feature = "parse")]
 mod rust_item_visibility;
+#[cfg(feature = "parse")]
+mod sql_schema_qualified_calls;
 #[cfg(feature = "parse")]
 mod streaming_resolution_parity;

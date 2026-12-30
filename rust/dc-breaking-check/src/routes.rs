@@ -79,7 +79,8 @@ fn evaluate_route_contracts_over_graph(
     let checked = shape_check_over(&mapped, None);
 
     // A changed file may be a client of any route. The handler of a touched route
-    // is concerned when its keys are not known.
+    // is concerned when its keys are not known. When the change edits that handler,
+    // any file may be a client that reads a key it no longer returns.
     let mut concerned: BTreeSet<&str> = changed_files.iter().map(String::as_str).collect();
     let mut findings = Vec::new();
     let checks = checked
@@ -133,9 +134,13 @@ fn evaluate_route_contracts_over_graph(
         if !handler_touched && !consumer_touched {
             continue;
         }
+        let handlers = row["handlers"].as_array().into_iter().flatten();
+        let handlers: Vec<&str> = handlers.filter_map(|h| h["path"].as_str()).collect();
+        if handlers.iter().any(|path| changed_files.contains(*path)) {
+            concerned.extend(unsearched.iter().map(String::as_str));
+        }
         if row["handler_keys_available"] != true {
-            let handlers = row["handlers"].as_array().into_iter().flatten();
-            concerned.extend(handlers.filter_map(|handler| handler["path"].as_str()));
+            concerned.extend(handlers);
         }
 
         let risk = impact
@@ -221,12 +226,12 @@ mod tests {
         }
 
         fn check(&self, changed: &str, budget: &ScanBudget) -> anyhow::Result<Option<RouteCheck>> {
-            let changed = BTreeSet::from([changed.to_string()]);
+            let changed = changed.split(' ').map(str::to_string).collect();
             evaluate_route_contracts_over_graph(&self.root, &self.graph, &changed, budget)
         }
 
-        /// How many breaks a change of `changed` has, and how many files that it
-        /// concerns were left out.
+        /// How many breaks a change of `changed` (names with a space between) has,
+        /// and how many files that it concerns were left out.
         fn found(&self, changed: &str, budget: ScanBudget) -> (usize, usize) {
             let check = self.check(changed, &budget).unwrap().unwrap();
             (check.findings.len(), check.unsearched)
@@ -304,5 +309,70 @@ mod tests {
             tree.name(&name);
         }
         assert_eq!(tree.found("z.ts", ScanBudget::default()), (1, 0));
+    }
+
+    /// `s.py` is 1,000 KiB and has 80 handlers, each charged for the whole file, so
+    /// the 64 MiB for keys do not reach the one of `/api/me`, the last by path.
+    fn many_handlers(tag: &str) -> Tree {
+        let mut tree = Tree::new(tag, &[]);
+        let handlers = "def me():\n    return {\"name\": 1}\n".repeat(80);
+        let text = format!("{handlers}#{}\n", " ".repeat(1_000 << 10));
+        std::fs::write(tree.root.join("s.py"), text).unwrap();
+        for n in 0..79 {
+            let id = format!("s.py::a{n}");
+            let edge = json!({"kind": "routes_to", "source": format!("GET /a/{n}"), "target": id});
+            let node = json!({"id": id, "name": format!("a{n}"), "path": "s.py",
+                "line": 2 * n + 3, "end_line": 2 * n + 4, "kind": "function"});
+            tree.graph["edges"].as_array_mut().unwrap().push(edge);
+            tree.graph["nodes"].as_array_mut().unwrap().push(node);
+        }
+        tree
+    }
+
+    /// Most of the keys are read for no client, and the changed client's come
+    /// first. The other handlers of the file may be left out, changed or not.
+    #[test]
+    fn the_key_limit_does_not_cut_the_handler_of_the_changed_client() {
+        let tree = many_handlers("handlers");
+        assert_eq!(tree.found("z.ts", ScanBudget::default()), (1, 0));
+        assert_eq!(tree.found("s.py z.ts", ScanBudget::default()), (1, 0));
+    }
+
+    /// A changed client that calls all of them needs more than the limit.
+    #[test]
+    fn a_handler_whose_keys_the_limit_left_out_is_named() {
+        let tree = many_handlers("left_out");
+        let calls = (0..79).map(|n| format!("fetch('/a/{n}');\n"));
+        std::fs::write(
+            tree.root.join("z.ts"),
+            CLIENT.to_string() + &calls.collect::<String>(),
+        )
+        .unwrap();
+        assert_eq!(tree.found("z.ts", ScanBudget::default()), (0, 1));
+    }
+
+    /// `b.ts` reads the missing key and did not change; the client that changed
+    /// does not read it.
+    #[test]
+    fn a_changed_handler_concerns_the_unchanged_clients_that_a_limit_cut() {
+        let tree = Tree::new("cut", &[("b.ts", CLIENT)]);
+        std::fs::write(tree.root.join("z.ts"), CLIENT.replace("age", "name")).unwrap();
+        let files = |max_files| ScanBudget {
+            max_files,
+            ..ScanBudget::default()
+        };
+        assert_eq!(tree.found("s.py z.ts", files(3)), (1, 0));
+        assert_eq!(tree.found("s.py z.ts", files(2)), (0, 1));
+        // The handler stays as it was, so the change breaks no other client.
+        assert_eq!(tree.found("z.ts", files(2)), (0, 0));
+    }
+
+    #[test]
+    fn a_changed_file_that_is_gone_is_not_left_out() {
+        let mut tree = Tree::new("gone", &[("api", "")]);
+        for path in ["gone/x.ts", "api/x.ts"] {
+            tree.name(path);
+            assert_eq!(tree.found(path, ScanBudget::default()), (0, 0), "{path}");
+        }
     }
 }

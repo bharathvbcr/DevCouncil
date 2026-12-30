@@ -655,6 +655,7 @@ impl Resolver {
         for sym in &ext.symbols {
             symbol_index_keys.insert(sym.name.clone());
             symbol_index_keys.insert(sym.qualified_name.clone());
+            symbol_index_keys.extend(Self::sql_routine_keys(ext, sym));
 
             let is_swift_enum_case = family == LangFamily::Swift
                 && sym.kind == SymbolKind::Field
@@ -2798,5 +2799,156 @@ mod tests {
             !err.is_empty(),
             "rejected DMRSLV05 snapshot should return a diagnostic error"
         );
+    }
+
+    /// Resolve `before`, apply `after` for its first file as a delta, and hold
+    /// the index and the edges to a cold build of the result. Returns the
+    /// `(caller, callee)` pairs of the edited tree.
+    fn sql_delta_matches_cold(before: &str, after: &str, rest: &[(&str, &str)]) -> Vec<String> {
+        let tree = |first: &str| -> Vec<Extraction> {
+            std::iter::once(("f.sql", first))
+                .chain(rest.iter().copied())
+                .map(|(path, source)| {
+                    let extraction = extract(path, source);
+                    assert_eq!(
+                        extraction.parse_outcome,
+                        devmap_extract::model::ParseOutcome::Clean,
+                        "{path}: {source}"
+                    );
+                    extraction
+                })
+                .collect()
+        };
+        let (old, new) = (tree(before), tree(after));
+        let limits = ResolutionLimits::default();
+        let mut delta = Resolver::new();
+        delta.index_extractions(&old);
+        let first = delta
+            .resolve_all_with_limits_reusing(&old, limits, Default::default())
+            .expect("first resolve");
+        let mut state = ResolutionStateSnapshot::from_full_resolve(
+            &old,
+            first.result.edges,
+            first.result.unresolved,
+            first.file_index_deps,
+            first.budget,
+        );
+        let mutated = match delta.update_extractions_delta(&new[..1], &old[..1], &[]) {
+            DeltaIndexOutcome::Applied {
+                mutated_buckets, ..
+            } => mutated_buckets,
+            DeltaIndexOutcome::FallbackRequired(why) => panic!("no delta: {why}"),
+        };
+        let mut cold = Resolver::new();
+        cold.index_extractions(&new);
+        assert_eq!(
+            delta.bucket_fingerprints_sorted(),
+            cold.bucket_fingerprints_sorted(),
+            "{before} -> {after}"
+        );
+        let edited: BTreeSet<String> = [new[0].file_path.clone()].into();
+        let stale = state.invalidated_files(&mutated, &edited);
+        let stale: Vec<Extraction> = new[1..]
+            .iter()
+            .filter(|ext| stale.contains(&ext.file_path))
+            .cloned()
+            .collect();
+        delta
+            .resolve_delta_with_limits(&new[..1], &stale, &[], &mut state, limits)
+            .expect("delta resolve");
+        let got = state.into_resolution_result(&delta);
+        let want = cold
+            .resolve_all_with_limits(&new, limits)
+            .expect("cold resolve");
+        assert_eq!(
+            serde_json::to_string(&(&got.edges, &got.unresolved)).unwrap(),
+            serde_json::to_string(&(&want.edges, &want.unresolved)).unwrap(),
+            "{before} -> {after}"
+        );
+        want.edges
+            .iter()
+            .filter(|edge| edge.edge_kind == devmap_extract::model::EdgeKind::Calls)
+            .map(|edge| format!("{} -> {}", edge.source_symbol, edge.target_symbol))
+            .collect()
+    }
+
+    #[test]
+    fn a_sql_routine_edit_leaves_the_index_a_cold_build_makes() {
+        fn routine(name: &str) -> String {
+            format!(
+                "CREATE FUNCTION {name}(n int) RETURNS int AS $$ SELECT n + 1; $$ LANGUAGE sql;\n"
+            )
+        }
+        let caller = |callee: &str| {
+            format!(
+                "CREATE FUNCTION g(n int) RETURNS int AS $$ SELECT {callee}(n); $$ LANGUAGE sql;\n"
+            )
+        };
+        let bound = |to: &str| vec![format!("g.sql::g -> f.sql::{to}")];
+        let none: Vec<String> = Vec::new();
+        let bare = caller("ADD_ONE");
+        let bare = [("g.sql", bare.as_str())];
+        let one = routine("Add_One");
+        let cases = [
+            (
+                "comment",
+                one.clone(),
+                format!("-- note\n{one}"),
+                bound("Add_One"),
+            ),
+            ("rename away", one.clone(), routine("Add_Two"), none.clone()),
+            (
+                "rename to",
+                routine("Add_Two"),
+                one.clone(),
+                bound("Add_One"),
+            ),
+            (
+                "case change",
+                one.clone(),
+                routine("add_one"),
+                bound("add_one"),
+            ),
+            (
+                "add",
+                routine("other"),
+                routine("other") + &one,
+                bound("Add_One"),
+            ),
+            (
+                "delete",
+                routine("other") + &one,
+                routine("other"),
+                none.clone(),
+            ),
+        ];
+        for (what, before, after, want) in cases {
+            assert_eq!(
+                sql_delta_matches_cold(&before, &after, &bare),
+                want,
+                "{what}"
+            );
+        }
+        // Another file declares the name too: only the edited one's entry moves.
+        let namesake = routine("aDD_oNE");
+        let both = [bare[0], ("h.sql", namesake.as_str())];
+        assert_eq!(
+            sql_delta_matches_cold(&one, &routine("Add_Two"), &both),
+            ["g.sql::g -> h.sql::aDD_oNE"]
+        );
+        // The schema is a key as well: moving a routine moves its callers.
+        let qualified = caller("app.add_one");
+        let qualified = [("g.sql", qualified.as_str())];
+        for (before, after, want) in [
+            ("app.add_one", "audit.add_one", none.clone()),
+            ("audit.add_one", "app.add_one", bound("add_one")),
+            ("audit.add_one", "add_one", bound("add_one")),
+        ] {
+            assert_eq!(
+                sql_delta_matches_cold(&routine(before), &routine(after), &qualified),
+                want,
+                "{before} -> {after}"
+            );
+        }
     }
 }

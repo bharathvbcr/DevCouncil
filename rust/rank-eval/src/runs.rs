@@ -131,11 +131,6 @@ pub fn dcgrep_rank(
 #[derive(Debug, Default, Clone)]
 pub struct RunTelemetry {
     pub latencies_ms: Vec<f64>,
-    pub tokens_used: Vec<u64>,
-    pub focal_counts: Vec<usize>,
-    pub neighbor_counts: Vec<usize>,
-    pub budget_exhausted: usize,
-    pub csr_used: usize,
 }
 
 impl RunTelemetry {
@@ -148,25 +143,10 @@ impl RunTelemetry {
         let p50 = sorted[(sorted.len() - 1) / 2];
         let p95 = sorted[((sorted.len() - 1) as f64 * 0.95).round() as usize];
         let mean_ms = sorted.iter().sum::<f64>() / sorted.len() as f64;
-        if self.tokens_used.is_empty() {
-            eprintln!(
-                "rank-eval {arm}: n={} latency mean={mean_ms:.1}ms p50={p50:.1}ms p95={p95:.1}ms",
-                sorted.len()
-            );
-        } else {
-            let mean_tok =
-                self.tokens_used.iter().sum::<u64>() as f64 / self.tokens_used.len() as f64;
-            let mean_focal = self.focal_counts.iter().sum::<usize>() as f64
-                / self.focal_counts.len().max(1) as f64;
-            let mean_nbr = self.neighbor_counts.iter().sum::<usize>() as f64
-                / self.neighbor_counts.len().max(1) as f64;
-            eprintln!(
-                "rank-eval {arm}: n={} latency mean={mean_ms:.1}ms p50={p50:.1}ms p95={p95:.1}ms tokens_mean={mean_tok:.0} focal_mean={mean_focal:.1} neighbors_mean={mean_nbr:.1} budget_exhausted={} csr_used={}",
-                sorted.len(),
-                self.budget_exhausted,
-                self.csr_used,
-            );
-        }
+        eprintln!(
+            "rank-eval {arm}: n={} latency mean={mean_ms:.1}ms p50={p50:.1}ms p95={p95:.1}ms",
+            sorted.len()
+        );
     }
 }
 

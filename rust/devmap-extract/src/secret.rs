@@ -193,6 +193,7 @@ fn kind_of(list: &str, field: &str) -> Text {
             "signature"
             | "return_type"
             | "php_namespace"
+            | "schema"
             | "go_package"
             | "jvm_package"
             | "csharp_project_root"

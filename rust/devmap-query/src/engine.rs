@@ -22,10 +22,12 @@ pub(crate) mod traversal;
 mod verdict;
 pub(crate) mod workspace;
 
+pub(crate) use self::budget::take_affected_tests;
 use self::budget::{
-    affected_test_tokens, atomic_budget_take, blast_layer_tokens, budget_page_size,
-    edges_per_direction, explore_budget, explore_definition_tokens, record_test_hit,
-    search_page_size, search_rank_pool_size, unavailable_response, unbuilt_response,
+    affected_budget_shares, affected_test_tokens, atomic_budget_take, blast_layer_tokens,
+    budget_page_size, edges_per_direction, explore_budget, explore_definition_tokens,
+    record_test_hit, search_page_size, search_rank_pool_size, unavailable_response,
+    unbuilt_response,
 };
 pub use self::budget::{
     budget_take, budget_take_with_total, is_test_path, BYTES_PER_TOKEN, SEARCH_PAGE_MAX,
@@ -3989,8 +3991,7 @@ path, or `file::symbol` for both `from` and `to`"
     ) -> anyhow::Result<AffectedTestsReport> {
         devmap_store::checked_min_confidence(min_confidence)?;
         validate_blast_cursor_bounds(cursor)?;
-        let layer_budget = token_budget / 2;
-        let list_budget = token_budget.saturating_sub(layer_budget);
+        let (layer_budget, _) = affected_budget_shares(token_budget);
         let empty_report = |reason: String| {
             let tests = unavailable_response(ResolutionAvailability::Unavailable {
                 reason: reason.clone(),
@@ -4098,7 +4099,7 @@ path, or `file::symbol` for both `from` and `to`"
             .collect();
         // Nearest first, then alphabetically — ranked before the budgeter cuts.
         tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
-        let mut response = budget_take(tests, list_budget, affected_test_tokens);
+        let mut response = take_affected_tests(tests, token_budget);
         if let Some(reason) = walk.unavailable_reason() {
             if walk.unresolved_seeds || response.items.is_empty() {
                 response.resolution = ResolutionAvailability::Unavailable { reason };

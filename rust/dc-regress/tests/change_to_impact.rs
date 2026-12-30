@@ -1338,4 +1338,56 @@ fn widen_at_commit_reads_indexed_commit_not_working_tree_and_records_gaps() {
     assert!(!bad.gaps.is_empty(), "expected gap for missing revision");
 }
 
+/// A `Cargo.toml` that is a link is committed as the path it points at, which is
+/// not TOML; Cargo reads what is behind it.
+#[cfg(unix)]
+#[test]
+fn a_linked_manifest_is_read_through_the_link_at_the_commit() {
+    let repo = testdir::create("widen-linked-manifest");
+    git(&repo, &["init", "-q"]);
+    for dir in ["core/src", "cli/src", "cli/tests", "manifests"] {
+        std::fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    for (path, text) in [
+        ("core/Cargo.toml", "[package]\nname = 'core1'\n"),
+        ("core/src/lib.rs", "pub fn f() {}\n"),
+        (
+            "manifests/cli.toml",
+            "[package]\nname = 'cli'\n[dependencies]\ncore1 = { path = '../core' }\n",
+        ),
+        ("cli/src/main.rs", "fn main() {}\n"),
+        ("cli/tests/e2e.rs", "#[test]\nfn t() {}\n"),
+    ] {
+        std::fs::write(repo.join(path), text).unwrap();
+    }
+    std::os::unix::fs::symlink("../manifests/cli.toml", repo.join("cli/Cargo.toml")).unwrap();
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "x",
+        ],
+    );
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let program = std::ffi::OsStr::new("git");
+    let outcome = dc_regress::rust_tests::widen_at_commit(
+        program,
+        &repo,
+        &dc_regress::BlobReader::new(program, &repo),
+        &head,
+        &["core/src/lib.rs".to_string()],
+        3,
+    );
+    assert!(outcome.gaps.is_empty(), "{:?}", outcome.gaps);
+    let paths: Vec<&str> = outcome.added.iter().map(|t| t.path.as_str()).collect();
+    assert_eq!(paths, ["cli/tests/e2e.rs"]);
+}
+
 include!("../../testsupport/scratch.rs");

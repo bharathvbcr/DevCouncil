@@ -2,13 +2,13 @@
 
 - **Study ID**: `context-pack`
 - **Repository**: `DevCouncil`
-- **Flag**: `DEVMAP_EXP_CONTEXT_PACK` (environment variable; `1|true|yes|on` enables it)
-- **Code references**: `rust/devmap-query/src/engine/context_pack.rs`, `rust/devmap-cli/src/cli.rs` (`devmap context-pack`), `rust/devmap-serve/src/mcp.rs` and `rust/devmap-serve/src/protocol.rs` (`devmap_context_pack`), `rust/rank-eval/src/runs.rs` (`context-pack` arm)
-- **Status**: `iterate`
+- **Flag**: `DEVMAP_EXP_CONTEXT_PACK` (environment variable; retired and removed from code)
+- **Code references** (all removed; the last commit that has them is `8b4344ae`): `rust/devmap-query/src/engine/context_pack.rs`, `rust/devmap-cli/src/cli.rs` (`devmap context-pack`), `rust/devmap-serve/src/mcp.rs` and `rust/devmap-serve/src/protocol.rs` (`devmap_context_pack`), `rust/rank-eval/src/runs.rs` (`context-pack` arm), `benchmarks/agenttokens` (arm G)
+- **Status**: `drop` (2026-12-30)
 - **Owning loop**: `devmap-query`
 - **Measurements**: [graph-guided-context-packing.md](graph-guided-context-packing.md), from pull request #567, and the Stage 1 release-build evaluation of 2026-12-18 reported in #740
 
-This file binds the flag to the research ledger. The measurements, the
+This file binds the retired flag to the research ledger. The measurements, the
 reproduction commands and the failure analysis live in the report linked
 above and are not repeated here.
 
@@ -41,15 +41,15 @@ On `W-stranger-all` the paired difference is +0.087 with a 95% CI of
 [-0.000, +0.183], which does not clear zero. Latency was measured on a debug
 build only: mean 4,433 ms per query against about 607 ms for `devmap ask`.
 The paired agent arms (`agenttokens` arm G, `manvibench --retrieval-arm`)
-have not been run.
+were not run.
 
 ### Stage 1 release-build evaluation (2026-12-18)
 
 Reported in pull request #740 (closed without merging); the tables and
 commands are in section 5 of the report. It wired the
-`<store>.body_fts.sqlite` sidecar into `devmap build` on that branch. Main does
-not, so this is not a measurement of what main builds today, and it has not
-been repeated here.
+`<store>.body_fts.sqlite` sidecar into `devmap build` on that branch. Main never
+did, so this is not a measurement of what main built, and it was not repeated
+here.
 
 - **Latency gate (p95 under 250 ms at about 3,000 files): FAIL.** p95 772.7 ms
   (mean 557.8 ms) on DevCouncil at 3,295 files.
@@ -63,26 +63,26 @@ been repeated here.
 
 ## Decision
 
-**Status: `iterate`, with drop recommended pending an owner decision.** The
-Stage 1 evaluation met the refuting result on both counts. Whether to drop the
-experiment is the owner's call and has not been made, so the ledger status and
-all code are unchanged: the tool stays behind `DEVMAP_EXP_CONTEXT_PACK`, off
-by default, omitted from `tools/list`, `CORE_TOOL_NAMES` and
-`protocols/devmap/tools.v1.json`, and refused by `devmap context-pack` when
-the variable is unset. Do not promote it.
+**Status: `drop` (study closed 2026-12-30, approved by the repository
+owner).** The Stage 1 evaluation met the refuting result on both counts: p95
+latency was 772.7 ms against a limit of 250 ms, and the paired MRR interval
+includes zero on both slices.
+
+Removed in the same change: `DEVMAP_EXP_CONTEXT_PACK`, the packer
+(`rust/devmap-query/src/engine/context_pack.rs`), the `devmap context-pack`
+command, the `devmap_context_pack` MCP tool and its daemon request, and the
+`rank-eval context-pack` arm. Arm G of `benchmarks/agenttokens` went with them,
+because without the packer it is arm F again. None of the DevMap parts was on
+by default or in `protocols/devmap/tools.v1.json`. `devmap ask --evidence`,
+which scored higher on `W-stranger-nodocs`, stays.
 
 ## Owning-loop handover spec
 
-- **Owner**: `devmap-query` maintainers (the packer), with `devmap-serve` and
-  `devmap-cli` for the two surfaces.
-- **Next step**: the owner decides whether to drop. A further iteration would
-  first have to decide how the body index gets built (`devmap build` does not
-  build the sidecar), then re-measure latency and both retrieval slices on a
-  release build.
-- **Graduation criteria**: both slices clear zero on the paired MRR interval,
-  release-build p95 is under 250 ms at about 3,000 files, and the paired agent
-  arms show no regression in task pass rate. Then set `status` to `adopt` and
-  remove the flag from code in the same change, or set `drop` and delete the
-  experimental surface.
-- **Guardrails**: the default MCP tool list and the committed tool contract must
-  not change while the flag exists.
+- **Owner**: none; the study is closed.
+- **Next step**: none.
+- **Reopening**: a new study needs a new flag and a hypothesis written down
+  before the first measurement. It would first have to decide how the body index
+  gets built (`devmap build` never built the sidecar), and must meet the gates
+  this one failed: both slices clear zero on the paired MRR interval, and
+  release-build p95 is under 250 ms at about 3,000 files. The code to start
+  from is at commit `8b4344ae`.
