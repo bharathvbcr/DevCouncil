@@ -539,6 +539,9 @@ pub struct Resolver {
     /// and symbol/scope/type names (`SymbolStrId`) across the high-cardinality
     /// index tables below.
     interner: CorpusInterner,
+    /// Bytes of text the interner held after the last full index. An update
+    /// only adds to it: see [`Self::interner_outgrown`].
+    interner_indexed_bytes: usize,
     symbol_index: TrackedMap<SymbolStrId, Vec<IndexedSymbol>>,
     file_symbols: TrackedMap<PathId, Vec<SymbolStrId>>, // file_path -> symbol_names
     /// Markup and stylesheet declarations, by their selector-form name:
@@ -1414,6 +1417,7 @@ impl Resolver {
     pub fn new() -> Self {
         Self {
             interner: CorpusInterner::new(),
+            interner_indexed_bytes: 0,
             symbol_index: TrackedMap::new(TableId::SymbolIndex),
             file_symbols: TrackedMap::new(TableId::FileSymbols),
             selector_symbols: TrackedMap::new(TableId::SelectorSymbols),

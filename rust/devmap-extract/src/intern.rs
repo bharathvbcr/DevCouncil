@@ -352,6 +352,11 @@ impl CorpusInterner {
     pub fn heap_bytes(&self) -> usize {
         self.paths.heap_bytes() + self.strings.heap_bytes()
     }
+
+    /// Bytes of text in both arenas, without the slack of their buffers.
+    pub fn text_bytes(&self) -> usize {
+        self.paths.data.len() + self.strings.data.len()
+    }
 }
 
 #[cfg(test)]

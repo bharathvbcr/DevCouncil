@@ -25,6 +25,23 @@ impl Resolver {
         self.interner.resolve_str(id)
     }
 
+    /// Text a small tree's updates may add before the interner is rebuilt.
+    const INTERNER_SLACK_BYTES: usize = 1 << 20;
+
+    /// Whether updates have added more text to the interner than a full index
+    /// left in it, past a fixed allowance.
+    ///
+    /// An id is a position, so a name no row uses any more cannot be taken out,
+    /// and the saved snapshot carries every one. A full index numbers the live
+    /// names afresh, so the update asks for one instead of growing further.
+    pub(super) fn interner_outgrown(&self) -> bool {
+        self.interner.text_bytes()
+            > self
+                .interner_indexed_bytes
+                .saturating_mul(2)
+                .saturating_add(Self::INTERNER_SLACK_BYTES)
+    }
+
     /// Diagnostic summary of the resolver's string interner pool:
     /// `(unique_paths, unique_symbols, arena_heap_bytes)`.
     pub fn interner_stats(&self) -> (usize, usize, usize) {

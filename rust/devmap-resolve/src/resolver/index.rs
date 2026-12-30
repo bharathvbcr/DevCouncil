@@ -559,6 +559,7 @@ impl Resolver {
         self.rust_slice_impl_types.set(rust_slice_impl_types);
         self.build_structural_types(extractions);
         self.rebuild_names_with_unexported();
+        self.interner_indexed_bytes = self.interner.text_bytes();
         self.refresh_bucket_fingerprints();
         Ok(())
     }

@@ -868,6 +868,12 @@ impl Resolver {
             };
         }
 
+        if self.interner_outgrown() {
+            return DeltaIndexOutcome::FallbackRequired(
+                "the interner holds more names of past edits than live ones".to_string(),
+            );
+        }
+
         // File deletions alter directory/basename/crate/package-root tables
         // (`files_by_dir`, `unique_basename`, `py_package_parents`,
         // `rust_crate_roots`, `max_indexed_path_depth`, `rust_module_graph`).
@@ -2564,6 +2570,55 @@ mod tests {
             figures(last),
             "a refusal keeps the charge"
         );
+    }
+
+    /// An update adds every new name to the interner and can take none out, and
+    /// the saved snapshot carries what it holds. The names of edits long undone
+    /// must not pile up in either.
+    #[test]
+    fn names_of_past_edits_do_not_grow_the_interner_without_bound() {
+        let manifests = devmap_extract::ProjectManifests::default();
+        let source = |edit: usize| {
+            let name = format!("v{edit}_{}", "x".repeat(30_000));
+            extract(
+                "a.ts",
+                &format!("class A {{ go() {{}} }}\nfunction f() {{ const {name} = new A(); {name}.go(); }}\n"),
+            )
+        };
+        let mut resolver = Resolver::new();
+        resolver.index_project_manifests(&manifests);
+        let mut prior = source(0);
+        resolver.index_extractions(std::slice::from_ref(&prior));
+        let indexed = resolver.interner.text_bytes();
+        let one_edit = indexed;
+        let mut rebuilt = 0;
+        for edit in 1..80 {
+            // What the store does between builds: the limit must hold for a
+            // resolver that was saved and loaded, not only for a live one.
+            let saved = resolver.to_snapshot_bytes().expect("snapshot");
+            resolver = Resolver::from_snapshot_bytes(&saved, &manifests).expect("reload");
+            let next = source(edit);
+            match resolver.update_extractions_delta(
+                std::slice::from_ref(&next),
+                std::slice::from_ref(&prior),
+                &[],
+            ) {
+                DeltaIndexOutcome::Applied { .. } => {}
+                DeltaIndexOutcome::FallbackRequired(reason) => {
+                    assert!(reason.contains("interner"), "{reason}");
+                    rebuilt += 1;
+                    resolver.index_extractions(std::slice::from_ref(&next));
+                }
+            }
+            let held = resolver.interner.text_bytes();
+            assert!(
+                held <= 2 * indexed + (1 << 20) + one_edit,
+                "edit {edit}: {held} bytes of names for {indexed} live"
+            );
+            prior = next;
+        }
+        assert!(rebuilt > 0, "80 edits must pass the limit once");
+        assert!(rebuilt < 10, "and not rebuild on every edit: {rebuilt}");
     }
 
     /// An update takes out the rows of an edited file by the start of their keys
