@@ -126,18 +126,14 @@ pub(crate) fn parse_scip_symbol(query: &str) -> Option<(&str, &str)> {
     if path.is_empty() || rest.is_empty() {
         return None;
     }
-    // Strip trailing SCIP descriptor markers (`().`, `()`, `.`, `#`, `:`, `!`)
-    // and take the leaf symbol name if nested under a container (`Type#method().`).
+    // Strip trailing SCIP descriptor markers (`().`, `()`, `.`, `#`, `:`, `!`).
     let stripped = rest.trim_end_matches(['.', '(', ')', '#', ':', '!']);
-    let leaf = stripped
-        .rsplit(['#', '/'])
-        .next()
-        .unwrap_or(stripped)
-        .trim_end_matches(['.', '(', ')', '#', ':', '!']);
-    if leaf.is_empty() {
+    // A member of a container (`Type#method().`) is not named by its last
+    // descriptor alone, so a nested symbol is left unparsed.
+    if stripped.is_empty() || stripped.contains(['#', '/']) {
         return None;
     }
-    Some((path, leaf))
+    Some((path, stripped))
 }
 
 /// True when `file` resides directly inside a directory matching `dir`
@@ -893,6 +889,32 @@ mod tests {
         assert!(!symbol_matches(inst, "+render"));
         assert!(symbol_matches(cls, "+render"));
         assert!(!symbol_matches(cls, "-render"));
+    }
+
+    /// Keeping only the last name of `Type#method` would answer for every
+    /// type in the file that has a method of that name.
+    #[test]
+    fn a_nested_scip_descriptor_is_not_reduced_to_its_member_name() {
+        for nested in [
+            "scip-python local demo 1.0 `a.py`/A#run().",
+            "scip-typescript npm demo 1.0 `a.ts`/A#run().",
+            "rust-analyzer cargo demo 1.0 `src/a.rs`/impl#[A]run().",
+        ] {
+            assert_eq!(parse_scip_symbol(nested), None, "{nested}");
+            for other in ["A.run", "B.run", "run"] {
+                for file in ["a.py", "a.ts", "src/a.rs"] {
+                    assert!(
+                        !traversal_start_matches(nested, &format!("{file}::{other}"), file),
+                        "{nested} matched {file}::{other}"
+                    );
+                }
+            }
+        }
+        // A type on its own is not nested.
+        assert_eq!(
+            parse_scip_symbol("scip-python local demo 1.0 `a.py`/A#"),
+            Some(("a.py", "A"))
+        );
     }
 
     #[test]
