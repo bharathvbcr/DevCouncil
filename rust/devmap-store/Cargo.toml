@@ -88,6 +88,11 @@ required-features = ["parse"]
 
 # Builds its generation from extracted source.
 [[test]]
+name = "delta_rows_are_the_resolvers_rows"
+required-features = ["parse"]
+
+# Builds its generation from extracted source.
+[[test]]
 name = "full_text_damage_open"
 required-features = ["parse"]
 
