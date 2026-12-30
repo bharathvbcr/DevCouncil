@@ -1136,3 +1136,32 @@ fn a_member_of_an_imported_value_is_not_a_const_of_its_module() {
         ["theme.ts::dark.primary"]
     );
 }
+
+#[test]
+fn a_const_object_method_reads_its_own_keys_through_this() {
+    let own = "export const Theme = {\n  text: '#fff',\n  get() { return this.text; },\n\
+               fn: function() { return this.text; },\n};\n";
+    let one = "export interface Theme { text: string }\n";
+    let want = ["own.ts::Theme.text", "own.ts::Theme.text"];
+    assert_eq!(reads_of(&[("own.ts", own)], "own.ts", "text"), want);
+    // Types of the same name in other files are not what `this` is.
+    let files = [("own.ts", own), ("one.ts", one), ("two.ts", one)];
+    assert_eq!(reads_of(&files[..2], "own.ts", "text"), want);
+    assert_eq!(reads_of(&files, "own.ts", "text"), want);
+}
+
+#[test]
+fn a_const_exported_inline_and_under_an_alias_has_both_names() {
+    let module = "export const colors = { primary: 1 };\nexport { colors as palette };\n";
+    let uses = "import * as theme from './theme';\n\
+                export function f() { return theme.colors.primary; }\n\
+                export function g() { return theme.palette.primary; }\n";
+    assert_eq!(
+        reads_of(
+            &[("theme.ts", module), ("use.ts", uses)],
+            "use.ts",
+            "primary"
+        ),
+        ["theme.ts::colors.primary", "theme.ts::colors.primary"]
+    );
+}

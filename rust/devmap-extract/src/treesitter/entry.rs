@@ -1199,6 +1199,30 @@ pub(super) fn extract_treesitter_before_deadline(
                     // retained with `is_exported = false` (matching Python,
                     // Rust, and Go) and deduplicated by qualified name.
                     let clause_exported = js_locally_exported_names(root, source, &exports);
+                    // `export const a = …; export { a as b }` publishes both names.
+                    // Only the declaration says so, and the loop below hides it.
+                    let published: BTreeSet<&str> = exports
+                        .iter()
+                        .map(|export| export.exported_name.as_str())
+                        .collect();
+                    let twice_published: Vec<ExtractedExport> = symbols
+                        .iter()
+                        .filter(|symbol| {
+                            symbol.kind == SymbolKind::Variable
+                                && symbol.is_exported
+                                && symbol.parent_symbol.as_deref()
+                                    == Some(file_symbol_name.as_str())
+                                && clause_exported.contains(&symbol.name)
+                                && !published.contains(symbol.name.as_str())
+                        })
+                        .map(|symbol| ExtractedExport {
+                            exported_name: symbol.name.clone(),
+                            local_name: Some(symbol.name.clone()),
+                            module_specifier: None,
+                            span: symbol.span.clone(),
+                        })
+                        .collect();
+                    exports.extend(twice_published);
                     for symbol in symbols.iter_mut() {
                         if symbol.kind != SymbolKind::File
                             && symbol.parent_symbol.as_deref() == Some(file_symbol_name.as_str())

@@ -204,6 +204,19 @@ impl Resolver {
             return None;
         }
         if family == LangFamily::JsTs {
+            if let Some((owner, target)) = self.js_own_object_key(ext, reference, receiver) {
+                return self.reference_edge(
+                    ext,
+                    &ext.file_path,
+                    &target,
+                    reference,
+                    Resolution::ReceiverType {
+                        target_symbol: target.clone(),
+                        target_file: ext.file_path.clone(),
+                        receiver_type: owner.to_string(),
+                    },
+                );
+            }
             match self.ts_chain_member(
                 &ext.file_path,
                 reference.enclosing_symbol.as_deref(),

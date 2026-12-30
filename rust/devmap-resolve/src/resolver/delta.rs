@@ -3282,6 +3282,21 @@ mod tests {
         }
     }
 
+    /// `this` in a const object's method is the object, whatever type of its
+    /// name another file declares.
+    #[test]
+    fn a_const_object_this_read_edit_leaves_the_index_a_cold_build_makes() {
+        let rest = [("one.ts", "export interface Theme { text: string }\n")];
+        let reads = "export const Theme = { text: 1, get() { return this.text; } };\n";
+        let other = "export const Theme = { bg: 1, get() { return 0; } };\n";
+        for before in [reads, other] {
+            assert!(delta_edges_match_cold("a.ts", before, reads, &rest)
+                .iter()
+                .any(|(_, edge)| edge == "a.ts::Theme.get -> a.ts::Theme.text"));
+            delta_edges_match_cold("a.ts", before, other, &rest);
+        }
+    }
+
     #[test]
     fn a_powershell_function_edit_leaves_the_index_a_cold_build_makes() {
         let declare = |name: &str| format!("function {name} {{ return 1 }}\n");

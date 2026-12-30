@@ -254,6 +254,30 @@ impl Resolver {
         }
     }
 
+    /// The const object whose method reads `this.key`, and the key's symbol. The
+    /// keys of a const object are in no type's table, so they are read here.
+    pub(super) fn js_own_object_key(
+        &self,
+        ext: &Extraction,
+        read: &ExtractedReference,
+        receiver: &str,
+    ) -> Option<(&str, String)> {
+        if receiver != "this" {
+            return None;
+        }
+        let owner = self.declaring_type_of(&ext.file_path, read.enclosing_symbol.as_deref()?)?;
+        let object = format!("{}::{owner}", ext.file_path);
+        let key = format!("{object}.{}", read.name);
+        let declares = |identity: &str, wanted: SymbolKind| {
+            self.symbol_index.get(identity).is_some_and(|hits| {
+                hits.iter()
+                    .any(|(path, kind, ..)| *path == ext.file_path && *kind == wanted)
+            })
+        };
+        (declares(&object, SymbolKind::Variable) && declares(&key, SymbolKind::Field))
+            .then_some((owner, key))
+    }
+
     /// The declaration a forwarded identifier names in `file`: a named import,
     /// or a top-level declaration of the file itself.
     fn forwarded_declaration(&self, file: &str, identifier: &str) -> ObjectMember {
