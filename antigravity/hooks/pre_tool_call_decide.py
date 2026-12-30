@@ -80,7 +80,14 @@ _PS_ENCODED_UNCONDITIONAL_RE = re.compile(r"(?i)(?:^|\s)-(?:enc|encodedcommand)(
 _PS_ENCODED_CONTEXT_RE = re.compile(
     r"(?i)(?:^|\s)-(?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?:\s|$)"
 )
-_PS_INVOKE_EXPR_RE = re.compile(r"(?i)(?:^|[\s;&|()\"'])(?:invoke-expression|iex)(?:[\s;|&()\"']|$)")
+# The name also starts after a block's brace, an assignment or a backtick, and
+# may hold backticks: PowerShell drops one that escapes an ordinary character,
+# so i`ex runs iex. No `=` after it: `iex=1` is the name of another command.
+_PS_INVOKE_EXPR_RE = re.compile(
+    r"(?i)(?:^|[\s;&|(){}=`\"'])(?:"
+    + "|".join("`?".join(map(re.escape, name)) for name in ("invoke-expression", "iex"))
+    + r")(?:[\s;|&(){}`\"']|$)"
+)
 _CMD_DELAYED_EXPANSION_RE = re.compile(r"(?i)(?:\bsetlocal\s+enabledelayedexpansion\b|(?:\s|^)/v:on(?:\s|$))")
 
 _CLAUSE_SEPARATORS = {";", "&&", "||", "|", "&"}
