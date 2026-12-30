@@ -578,10 +578,10 @@ fn stacked_worktree_blast_suspects_and_route_commands_answer_from_the_lane() {
     }
 }
 
-/// A test that runs the program has no call edge to the program. Without the
-/// flag nothing is claimed about it; with the flag it is selected.
+/// A test that runs the program has no call edge to the program. `blast` and
+/// `affected` both select it and say why, and selecting it opens no gap.
 #[test]
-fn a_test_that_runs_the_binary_is_selected_only_under_the_experiment_flag() {
+fn a_test_that_runs_the_binary_is_selected_with_its_reason() {
     let repo = temp_root("black-box");
     std::fs::create_dir_all(repo.join("tests")).expect("tests dir");
     for (path, text) in [
@@ -620,6 +620,7 @@ fn a_test_that_runs_the_binary_is_selected_only_under_the_experiment_flag() {
         serde_json::from_slice::<serde_json::Value>(&blast_out.stdout).expect("blast JSON");
     assert_eq!(blast_json["tests"][0]["path"], "tests/cli.rs");
     assert_eq!(blast_json["tests"][0]["reason"], "cargo_binary_integration");
+    assert_eq!(blast_json["complete"], true, "{blast_json:#}");
 
     let affected_out = Command::new(env!("CARGO_BIN_EXE_devmap"))
         .args(["--json", "affected", "src/main.rs", "--root"])

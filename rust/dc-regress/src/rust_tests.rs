@@ -890,6 +890,17 @@ mod tests {
         assert!(gaps.is_empty(), "unexpected gaps: {gaps:?}");
         let got = black_box_tests(&manifests, &files, &strings(&["crates/core/src/lib.rs"]));
         assert_eq!(got.into_iter().collect::<Vec<_>>(), ["tests/cli.rs"]);
+
+        // `other` depends on the library too, but builds no binary and no binary
+        // contains it; prose belongs to no crate's binary either.
+        for unbuilt in ["crates/other/src/lib.rs", "README.txt.rs.md"] {
+            let got = black_box_tests(&manifests, &files, &strings(&[unbuilt]));
+            assert!(got.is_empty(), "{unbuilt}: {got:?}");
+        }
+        // The nearest package owns a file: `crates/corex` has no manifest, so
+        // it is the root package's and not `crates/core`'s.
+        let got = black_box_tests(&manifests, &files, &strings(&["crates/corex/src/lib.rs"]));
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), ["tests/cli.rs"]);
     }
 
     #[test]
