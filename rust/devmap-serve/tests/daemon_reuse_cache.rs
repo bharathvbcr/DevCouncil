@@ -651,6 +651,51 @@ fn a_warm_entry_keeps_what_the_whole_tree_was_charged() {
     }
 }
 
+/// A daemon that starts on an earlier build's blobs charges only what it resolves
+/// again, so the first warm entry it keeps has to add what the blobs were charged.
+#[test]
+fn a_warm_entry_made_from_the_cache_on_disk_counts_the_whole_tree() {
+    for through_build in [false, true] {
+        let fixture = Fixture::new("charge-from-disk");
+        for (path, text) in charging_files() {
+            fs::write(fixture.root.join(path), text).unwrap();
+        }
+        let charged = |daemon: &Daemon| {
+            let generation = fixture.store().latest_generation_id().unwrap().unwrap();
+            daemon
+                .warm_cache()
+                .take_matching(&fixture.root, generation)
+                .expect("warm entry")
+                .resolution_state
+                .usage
+                .visits
+        };
+        let first = fixture.daemon();
+        first
+            .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+            .unwrap();
+        let whole = charged(&first);
+        drop(first);
+        assert!(whole >= 40, "fixture: {whole}");
+
+        fs::write(fixture.root.join("z.py"), "def z():\n    return 2\n").unwrap();
+        let second = fixture.daemon();
+        if through_build {
+            second
+                .run_incremental_build(devmap_serve::DaemonBuildRequest { full: false })
+                .unwrap();
+        } else {
+            fixture.enqueue("z.py");
+            assert_eq!(second.drain_pending_batch().unwrap(), 1);
+        }
+        let now = charged(&second);
+        assert!(
+            now >= whole,
+            "through_build={through_build}: {now} after {whole}"
+        );
+    }
+}
+
 /// A process that starts cold has only the receipt beside the blobs to say what
 /// the tree was charged, so a build that reused files writes it as well.
 #[test]
