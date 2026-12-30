@@ -1324,6 +1324,15 @@ fn opens_unquoted_body(source: &str, i: usize) -> Option<usize> {
     (!quoted).then_some(after)
 }
 
+/// PostgreSQL's `EXECUTE FUNCTION f()`, which is all the body its trigger has:
+/// the `AS` of `REFERENCING NEW TABLE AS n` before it opened none.
+fn executes_a_function(source: &str, i: usize) -> bool {
+    keyword(source, i, "EXECUTE")
+        && skip_sep(source, i + "EXECUTE".len()).is_some_and(|next| {
+            keyword(source, next, "FUNCTION") || keyword(source, next, "PROCEDURE")
+        })
+}
+
 fn find_statement_end(
     source: &str,
     start: usize,
@@ -1412,6 +1421,8 @@ fn find_statement_end(
                         i = next;
                     }
                     None if routine && paren == 0 && block == 0 => {
+                        // The `AS` before this named a transition table.
+                        undecided_body &= !executes_a_function(source, i);
                         match opens_unquoted_body(source, i) {
                             Some(next) => {
                                 undecided_body = true;
@@ -3238,6 +3249,23 @@ CREATE PROCEDURE r() LANGUAGE plpgsql AS $$CALL glued(1)$$;
         let extraction = crate::extract_file("a.sql", &source);
         assert_eq!(symbol_text(&extraction, &source, "p"), plain);
         assert_eq!(call_rows(&extraction), [(Some("a.sql::q"), "p")]);
+    }
+
+    #[test]
+    fn the_name_of_a_transition_table_does_not_open_a_trigger_body() {
+        let trigger = "CREATE TRIGGER tr AFTER INSERT ON a REFERENCING NEW TABLE AS n \
+                       FOR EACH STATEMENT EXECUTE FUNCTION f();";
+        let source = format!("{trigger}\nCALL load(1);\nNOT SQL AT ALL;\nBEGIN CALL x(1); END;\n");
+        let extraction = crate::extract_file("a.sql", &source);
+        assert_eq!(
+            symbol_text(&extraction, &source, "tr"),
+            trigger.trim_end_matches(';'),
+            "the grammar's own span is kept"
+        );
+        let rows = call_rows(&extraction);
+        assert!(rows.contains(&(None, "load")), "{rows:?}");
+        assert!(!rows.contains(&(Some("a.sql::tr"), "load")), "{rows:?}");
+        assert!(!rows.contains(&(Some("a.sql::tr"), "x")), "{rows:?}");
     }
 
     #[test]
