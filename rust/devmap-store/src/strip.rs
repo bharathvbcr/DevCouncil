@@ -516,6 +516,7 @@ fn rewrite_ledger_reasons(conn: &Connection) -> Result<usize> {
     /// Reasons made of an expression or a literal, by how they begin.
     const DISPATCH: &str = "dynamic_dispatch: ";
     const MIDDLEWARE: &str = "route middleware ";
+    const CHAIN: &str = "chained receiver ";
     const KEPT: &str = "<withheld ";
     let shapes = conn
         .prepare("SELECT id, head FROM ledger_text_shapes")?
@@ -533,7 +534,14 @@ fn rewrite_ledger_reasons(conn: &Connection) -> Result<usize> {
         let says = |family: &str| head.find(family).map(|at| at + family.len());
         // A quoted text with a quoted text in it is an expression, too.
         let nested = || head.find(r#"\\\""#).and(says("reason: \""));
-        let Some(at) = says(DISPATCH).or_else(|| says(MIDDLEWARE)).or_else(nested) else {
+        // The receiver of a chain is an expression unless it is names and calls
+        // alone. Its quotes are of any kind, and some literals have none.
+        let chain = || says(CHAIN).filter(|at| !is_plain_chain(&head[*at..]));
+        let Some(at) = says(DISPATCH)
+            .or_else(|| says(MIDDLEWARE))
+            .or_else(nested)
+            .or_else(chain)
+        else {
             continue;
         };
         if head[at..].starts_with(KEPT) {
@@ -545,6 +553,21 @@ fn rewrite_ledger_reasons(conn: &Connection) -> Result<usize> {
         }
     }
     Ok(changed)
+}
+
+/// Whether the escaped quoted receiver `text` starts with holds only names,
+/// their separators and calls without a literal argument.
+fn is_plain_chain(text: &str) -> bool {
+    let Some(receiver) = text
+        .strip_prefix(r#"\""#)
+        .and_then(|text| text.split_once(r#"\""#))
+        .map(|(receiver, _)| receiver)
+    else {
+        return false;
+    };
+    receiver
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || "_$.:?!()&->".contains(ch))
 }
 
 /// The dictionary's id for `text`, added if it is new.
@@ -690,6 +713,26 @@ mod tests {
 
     /// A table nobody decided about is what lets text through, in an archive
     /// and in a cleaned store alike. A new one fails here until it is listed.
+    #[test]
+    fn only_a_chain_of_names_and_calls_is_plain() {
+        for (receiver, plain) in [
+            ("input.clone().span", true),
+            ("this.items?.first()!", true),
+            ("$db->table(name)", true),
+            ("connect('key').open", false),
+            ("connect(`key`).open", false),
+            ("words(%w[key]).first", false),
+            ("split(/key/).first", false),
+            ("connect(\"key\").open", false),
+        ] {
+            let reason = format!("chained receiver {receiver:?} for \"m\" stopped");
+            let stored = format!("{reason:?}");
+            let at = stored.find("receiver ").unwrap() + "receiver ".len();
+            assert_eq!(is_plain_chain(&stored[at..]), plain, "{stored}");
+        }
+        assert!(!is_plain_chain("cut off"));
+    }
+
     #[test]
     fn every_table_is_listed_and_every_listed_one_exists() {
         let (dir, conn) = fresh("listed");
