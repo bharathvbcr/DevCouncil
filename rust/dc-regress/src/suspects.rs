@@ -215,18 +215,14 @@ pub fn suspects_bounded<G: CodeGraph>(
     let window = match commit_window_with_program(program, repo, since, until) {
         Ok(window) => window,
         Err(HistoryRefusal::GitUnavailable { reason }) => {
-            return SuspectReport::refused(
-                symptom.to_string(),
-                vec![Unavailable::GitUnavailable { reason }],
-            )
+            unavailable.push(Unavailable::GitUnavailable { reason });
+            return SuspectReport::refused(symptom.to_string(), unavailable);
         }
         Err(other) => {
-            return SuspectReport::refused(
-                symptom.to_string(),
-                vec![Unavailable::GitUnavailable {
-                    reason: other.describe(),
-                }],
-            )
+            unavailable.push(Unavailable::GitUnavailable {
+                reason: other.describe(),
+            });
+            return SuspectReport::refused(symptom.to_string(), unavailable);
         }
     };
     if window.capped {
@@ -271,12 +267,10 @@ pub fn suspects_bounded<G: CodeGraph>(
     let until_oid = match blobs.commit(until) {
         Ok(oid) => oid,
         Err(refusal) => {
-            return SuspectReport::refused(
-                symptom.to_string(),
-                vec![Unavailable::GitUnavailable {
-                    reason: refusal.describe(),
-                }],
-            )
+            unavailable.push(Unavailable::GitUnavailable {
+                reason: refusal.describe(),
+            });
+            return SuspectReport::refused(symptom.to_string(), unavailable);
         }
     };
     let blamed_files = files.len().min(MAX_BLAMED_FILES);
@@ -806,6 +800,59 @@ mod tests {
             "{:?}",
             report.unavailable
         );
+    }
+
+    #[cfg(unix)]
+    /// An ambiguous symptom whose history cannot be read, through a `git` that
+    /// fails as `script` says.
+    fn refused_for_git(script: &str, label: &str, since: Option<&str>) -> crate::SuspectReport {
+        let (dir, base_sha, head_sha, _) =
+            init_temp_git_repo(label, &[("a.rs", "one\n")], &[("a.rs", "two\n")]);
+        let program = dir.path().join("fake-git");
+        std::fs::write(&program, format!("#!/bin/sh\n{script}\nexec git \"$@\"\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let graph = graph_of(vec!["a.rs::one".to_string(), "a.rs::two".to_string()]);
+        super::suspects_bounded(
+            program.as_os_str(),
+            dir.path(),
+            &graph,
+            "foo",
+            since.unwrap_or(&base_sha),
+            // A name rather than an id, so that each resolution asks git.
+            if since.is_some() { &head_sha } else { "HEAD" },
+            3,
+            &crate::Budget::default(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_git_refusal_keeps_the_caveats_recorded_before_it() {
+        for (label, script, since) in [
+            // The commit window refuses: `since` names nothing.
+            ("window", "", Some("no-such-revision")),
+            // The window reads; the second resolution of `until` refuses.
+            (
+                "until",
+                "case \"$*\" in *rev-parse*HEAD*) \
+                 if [ -e \"$0.seen\" ]; then exit 1; fi; : > \"$0.seen\";; esac",
+                None,
+            ),
+        ] {
+            let report = refused_for_git(script, label, since);
+            let has = |wanted: fn(&crate::Unavailable) -> bool| report.unavailable.iter().any(wanted);
+            assert!(
+                has(|u| matches!(u, crate::Unavailable::GitUnavailable { .. })),
+                "{label}: {:?}",
+                report.unavailable
+            );
+            assert!(
+                has(|u| matches!(u, crate::Unavailable::SymptomAmbiguous { .. })),
+                "{label}: {:?}",
+                report.unavailable
+            );
+        }
     }
 
     #[test]
