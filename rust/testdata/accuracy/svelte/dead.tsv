@@ -27,3 +27,5 @@ live	src/lib/posts.ts::savePost	named only as onclick={savePost}
 live	src/lib/posts.ts::archivePost	named only as on:click={archivePost}
 live	src/Handlers.svelte::reset	named only as onclick={reset}
 exported_unreferenced	src/lib/decoy.ts::savePost	never imported; the decoy for a same-named import
+truly_dead	src/Stores.svelte::obj.$item	unreferenced static const object literal field
+truly_dead	src/Stores.svelte::obj.$zap	unreferenced static const object literal field
