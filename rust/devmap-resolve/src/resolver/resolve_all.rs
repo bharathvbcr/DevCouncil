@@ -2273,6 +2273,7 @@ impl Resolver {
             // declares, derefs to, inherits and is blanket-supplied no
             // member of this name (set by the typed-receiver rung).
             let mut rust_member_miss = false;
+            let mut chain_outcome: Option<receiver_types::ChainReceiverOutcome> = None;
             let mut rust_derived_clone = false;
             let mut typed_member_absent = false;
             // A Rust call the receiver's wrapper answers itself
@@ -2463,39 +2464,57 @@ impl Resolver {
                 let is_go_import = go_index
                     .as_ref()
                     .is_some_and(|index| self.go_receiver_is_import(&ext.file_path, index, call));
-                if let Some(class_type) = if is_type_qualifier_chain
+                let resolved_receiver = if is_type_qualifier_chain
                     || is_go_import
                     || ts_member != TsChainMember::NotDecided
                     || resolution.is_some()
                 {
                     None
                 } else if let Some(chain) = receiver_chain {
-                    self.resolve_structured_receiver_chain(
+                    match self.resolve_structured_receiver_chain(
                         &ext.file_path,
                         call.caller_symbol.as_deref(),
                         chain,
                         site_binding,
-                    )
+                    ) {
+                        Some(receiver_types::ChainReceiverOutcome::Resolved(ty)) => Some(ty),
+                        Some(hop @ receiver_types::ChainReceiverOutcome::UninferredHop { .. }) => {
+                            chain_outcome = Some(hop);
+                            None
+                        }
+                        None => None,
+                    }
                 } else {
                     match call_result {
                         Some(result_type) => result_type,
-                        None => self.receiver_type_for(
+                        None => match self.receiver_type_outcome(
                             &ext.file_path,
                             call.caller_symbol.as_deref(),
                             recv,
                             site_binding,
-                        ),
+                        ) {
+                            Some(receiver_types::ChainReceiverOutcome::Resolved(ty)) => Some(ty),
+                            Some(
+                                hop @ receiver_types::ChainReceiverOutcome::UninferredHop { .. },
+                            ) => {
+                                chain_outcome = Some(hop);
+                                None
+                            }
+                            None => None,
+                        },
                     }
-                }
-                .filter(|_| family.admits(family))
-                .and_then(|ty| {
-                    self.rust_generic_receiver_type(
-                        &ext.file_path,
-                        family,
-                        call.caller_symbol.as_deref(),
-                        ty,
-                    )
-                }) {
+                };
+                if let Some(class_type) = resolved_receiver
+                    .filter(|_| family.admits(family))
+                    .and_then(|ty| {
+                        self.rust_generic_receiver_type(
+                            &ext.file_path,
+                            family,
+                            call.caller_symbol.as_deref(),
+                            ty,
+                        )
+                    })
+                {
                     // Python names its class: the file's own `class`
                     // statement, else the import that bound it. A flat
                     // `type_methods` hit in another file's namesake is
@@ -4569,6 +4588,13 @@ impl Resolver {
                                         call.receiver_expr.as_deref(),
                                         &call.callee_name,
                                     )
+                                })
+                                .or_else(|| {
+                                    chain_outcome.as_ref().and_then(|outcome| {
+                                        call.receiver_expr.as_deref().and_then(|recv| {
+                                            outcome.format_reason(recv, &call.callee_name)
+                                        })
+                                    })
                                 })
                                 .unwrap_or_else(|| {
                                     format!(
