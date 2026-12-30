@@ -21805,9 +21805,21 @@ pub fn beta(value: i32) -> i32 {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO payload_nodes (payload_id, ord_in_file, name, qualified_name, kind, span_start, span_end, is_exported)
-                 VALUES (1, 0, 'alpha', 'src/shared.rs::alpha', 'function', ?1, ?2, 1),
-                        (1, 1, 'beta', 'src/shared.rs::beta', 'function', ?3, ?4, 1)",
+                "INSERT OR IGNORE INTO symbol_texts (text)
+                 VALUES ('alpha'), ('src/shared.rs::alpha'), ('beta'), ('src/shared.rs::beta')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO node_rows (payload_id, ord_in_file, name_id, qualified_name_id, kind, span_start, span_end, is_exported)
+                 VALUES (1, 0,
+                         (SELECT id FROM symbol_texts WHERE text = 'alpha'),
+                         (SELECT id FROM symbol_texts WHERE text = 'src/shared.rs::alpha'),
+                         'function', ?1, ?2, 1),
+                        (1, 1,
+                         (SELECT id FROM symbol_texts WHERE text = 'beta'),
+                         (SELECT id FROM symbol_texts WHERE text = 'src/shared.rs::beta'),
+                         'function', ?3, ?4, 1)",
                 rusqlite::params![alpha_start, alpha_end, beta_start, beta_end],
             )
             .unwrap();
@@ -23049,8 +23061,17 @@ pub fn beta(y: i32) -> i32 {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO payload_nodes (payload_id, ord_in_file, name, qualified_name, kind, span_start, span_end, is_exported)
-                 VALUES (1, 0, 'alpha', 'src/lib.rs::alpha', 'Function', ?1, ?2, 1)",
+                "INSERT OR IGNORE INTO symbol_texts (text)
+                 VALUES ('alpha'), ('src/lib.rs::alpha')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO node_rows (payload_id, ord_in_file, name_id, qualified_name_id, kind, span_start, span_end, is_exported)
+                 VALUES (1, 0,
+                         (SELECT id FROM symbol_texts WHERE text = 'alpha'),
+                         (SELECT id FROM symbol_texts WHERE text = 'src/lib.rs::alpha'),
+                         'Function', ?1, ?2, 1)",
                 rusqlite::params![alpha_start, alpha_end],
             )
             .unwrap();

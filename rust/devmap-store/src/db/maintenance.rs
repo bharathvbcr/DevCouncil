@@ -1,5 +1,5 @@
 use super::integrity::StoredSummary;
-use super::interned::{literal_values_of, retire_literal_values};
+use super::interned::{literal_values_of, retire_body_sketches, retire_literal_values};
 use super::{
     lock_conn, refusal, PageSizeConversion, Store, VacuumAction, VacuumOutcome, WalCheckpointMode,
     WalCheckpointResult,
@@ -144,12 +144,19 @@ fn refuse_dangling_references(tx: &Connection, parent: &str) -> Result<()> {
 /// What [`Store::delete_payload_rows`] removed that a caller acts on.
 pub(super) struct DeletedPayloadRows {
     pub(super) fts: usize,
+    pub(super) had_sketches: bool,
     /// Dictionary texts that went with their last row: a [`TextIds`] that read
     /// them must forget.
     ///
     /// [`TextIds`]: super::interned::TextIds
     #[cfg(feature = "parse")]
     pub(super) literal_values: usize,
+    /// Deduplicated sketches that went with their last referencing row: a
+    /// [`SketchIds`] that read them must forget.
+    ///
+    /// [`SketchIds`]: super::interned::SketchIds
+    #[cfg(feature = "parse")]
+    pub(super) body_sketches: usize,
 }
 
 impl Store {
@@ -1107,6 +1114,7 @@ impl Store {
     pub(super) fn delete_payload_rows(
         tx: &Connection,
         payload_id: i64,
+        retire_sketches_now: bool,
     ) -> Result<DeletedPayloadRows> {
         let low = payload_id << crate::schema::NODE_ORD_BITS;
         let high = low + i64::from(crate::schema::MAX_NODES_PER_PAYLOAD);
@@ -1117,10 +1125,24 @@ impl Store {
             .execute(params![low, high])?;
         tx.prepare_cached("DELETE FROM ask_body_fts WHERE rowid >= ?1 AND rowid < ?2")?
             .execute(params![low, high])?;
-        tx.prepare_cached("DELETE FROM payload_nodes WHERE payload_id = ?1")?
+        let had_sketches: bool = tx
+            .prepare_cached(
+                "SELECT EXISTS(
+                     SELECT 1 FROM node_rows WHERE payload_id = ?1 AND sketch_id IS NOT NULL
+                 ) OR EXISTS(
+                     SELECT 1 FROM clone_block_rows WHERE payload_id = ?1 AND sketch_id IS NOT NULL
+                 )",
+            )?
+            .query_row(params![payload_id], |row| row.get(0))?;
+        tx.prepare_cached("DELETE FROM node_rows WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM clone_block_rows WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
+        let _body_sketches = if retire_sketches_now && had_sketches {
+            retire_body_sketches(tx)?
+        } else {
+            0
+        };
         let values = literal_values_of(tx, "payload_id = ?1", &[&payload_id])?;
         tx.prepare_cached("DELETE FROM literal_rows WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
@@ -1131,8 +1153,11 @@ impl Store {
             .execute(params![payload_id])?;
         Ok(DeletedPayloadRows {
             fts,
+            had_sketches,
             #[cfg(feature = "parse")]
             literal_values: _literal_values,
+            #[cfg(feature = "parse")]
+            body_sketches: _body_sketches,
         })
     }
 
@@ -1237,10 +1262,16 @@ impl Store {
             }
         }
         let mut fts_rows = 0;
+        let mut any_sketches = false;
         for payload_id in &orphans {
-            fts_rows += Self::delete_payload_rows(tx, *payload_id)?.fts;
+            let deleted = Self::delete_payload_rows(tx, *payload_id, false)?;
+            fts_rows += deleted.fts;
+            any_sketches |= deleted.had_sketches;
             tx.prepare_cached("DELETE FROM file_payloads WHERE payload_id = ?1")?
                 .execute(params![payload_id])?;
+        }
+        if any_sketches {
+            retire_body_sketches(tx)?;
         }
         Ok(fts_rows)
     }

@@ -23,6 +23,7 @@ use crate::schema::{
     V47_EDGE_SWAP, V47_EDGE_TABLES, V47_LEDGER_INDEXES, V47_LEDGER_SWAP, V47_LEDGER_TABLES,
     V47_LITERAL_INDEXES, V47_PAYLOAD_BACKFILL, V47_PAYLOAD_SWAP, V47_PAYLOAD_TABLES,
     V47_PAYLOAD_VERSION_INDEX, V47_SYMBOL_TEXTS, V48_DEAD_BACKFILL, V48_DEAD_SWAP, V48_TABLES,
+    V49_BACKFILL, V49_NODE_INDEXES, V49_NODE_TABLES, V49_SKETCH_TABLE, V49_SWAP,
     VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
@@ -520,10 +521,14 @@ impl Store {
     /// The v37 rung: add `payload_nodes.body_sketch` and the payload-scoped
     /// `payload_clone_blocks` table.
     fn migrate_to_v37(conn: &Connection) -> Result<()> {
-        if !Self::has_column(conn, "payload_nodes", "body_sketch")? {
+        if Self::relation_is_table(conn, "payload_nodes")?
+            && !Self::has_column(conn, "payload_nodes", "body_sketch")?
+        {
             conn.execute("ALTER TABLE payload_nodes ADD COLUMN body_sketch BLOB", [])?;
         }
-        conn.execute_batch(MIGRATION_V36_TO_V37_TABLE)?;
+        if !Self::relation_is_table(conn, "clone_block_rows")? {
+            conn.execute_batch(MIGRATION_V36_TO_V37_TABLE)?;
+        }
         Ok(())
     }
 
@@ -548,7 +553,7 @@ impl Store {
     /// `route_sites_bytes = NULL` because durable payloads strip `source_code`,
     /// so `route_map_from_store` falls back cleanly until those payloads are rebuilt.
     fn migrate_to_v40(conn: &Connection) -> Result<()> {
-        conn.execute_batch(MIGRATION_V39_TO_V40)?;
+        Self::index_row_tables(conn, MIGRATION_V39_TO_V40)?;
         if !Self::has_column(conn, "file_payloads", "route_sites_bytes")? {
             conn.execute_batch(MIGRATION_V39_TO_V40_BYTES_COLUMN)?;
         }
@@ -684,6 +689,68 @@ impl Store {
                 row.get(0)
             })?;
         Self::drop_dead_lists_before(conn, newest)
+    }
+
+    /// The v49 rung: split `body_sketch` out of `payload_nodes` and
+    /// `clone_block_rows` into deduplicated `body_sketches`, intern
+    /// `payload_nodes` text (`name`, `qualified_name`) and
+    /// `clone_block_rows.block_kind` in `symbol_texts`, and expose
+    /// `payload_nodes`, `payload_clone_blocks`, and `generation_nodes` as views.
+    fn migrate_to_v49(conn: &Connection) -> Result<()> {
+        let refuse_lost_rows = |moved: &[(&str, &str)]| -> Result<()> {
+            for (old, new) in moved {
+                let (before, after): (i64, i64) = conn.query_row(
+                    &format!("SELECT (SELECT COUNT(*) FROM {old}), (SELECT COUNT(*) FROM {new})"),
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                if before != after {
+                    return Err(refusal(format!(
+                        "moving `{old}` to schema 49 changed its row count: {before} before, \
+                         {after} after; the store has been left unmigrated"
+                    )));
+                }
+            }
+            Ok(())
+        };
+        conn.execute_batch(V49_SKETCH_TABLE)?;
+        if Self::relation_is_table(conn, "payload_nodes")? {
+            conn.execute_batch(V49_NODE_TABLES)?;
+            conn.execute_batch(
+                "CREATE TEMP TABLE _v49_sketch_map (
+                     sketch BLOB PRIMARY KEY,
+                     id     INTEGER NOT NULL
+                 ) WITHOUT ROWID;",
+            )?;
+            {
+                let mut select = conn.prepare(
+                    "SELECT body_sketch FROM payload_nodes WHERE body_sketch IS NOT NULL
+                      UNION
+                     SELECT body_sketch FROM clone_block_rows WHERE body_sketch IS NOT NULL",
+                )?;
+                let mut insert_sketch = conn
+                    .prepare("INSERT INTO body_sketches (sketch_hash, sketch) VALUES (?1, ?2)")?;
+                let mut insert_map =
+                    conn.prepare("INSERT INTO temp._v49_sketch_map (sketch, id) VALUES (?1, ?2)")?;
+                let mut rows = select.query([])?;
+                while let Some(row) = rows.next()? {
+                    let blob: &[u8] = row.get_ref(0)?.as_blob()?;
+                    let hash = super::interned::sketch_hash(blob);
+                    insert_sketch.execute(params![hash, blob])?;
+                    let id = conn.last_insert_rowid();
+                    insert_map.execute(params![blob, id])?;
+                }
+            }
+            conn.execute_batch(V49_BACKFILL)?;
+            conn.execute_batch("DROP TABLE temp._v49_sketch_map;")?;
+            refuse_lost_rows(&[
+                ("payload_nodes", "node_rows"),
+                ("clone_block_rows", "clone_block_rows_v49"),
+            ])?;
+            conn.execute_batch(V49_SWAP)?;
+            conn.execute_batch(V49_NODE_INDEXES)?;
+        }
+        Ok(())
     }
 
     /// Take the dead-symbol list out of the analysis document of every
@@ -1538,6 +1605,7 @@ impl Store {
             Self::migrate_to_v45(tx)?;
             Self::migrate_to_v47(tx)?;
             Self::migrate_to_v48(tx)?;
+            Self::migrate_to_v49(tx)?;
             // v28 drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -2056,6 +2124,11 @@ impl Store {
             Self::migrate_to_v48(conn)?;
             conn.execute("PRAGMA user_version = 48", [])?;
             version = 48;
+        }
+        if version == 48 {
+            Self::migrate_to_v49(conn)?;
+            conn.execute("PRAGMA user_version = 49", [])?;
+            version = 49;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

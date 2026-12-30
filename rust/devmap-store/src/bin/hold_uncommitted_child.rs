@@ -47,7 +47,14 @@ fn main() {
             )
             .expect("torn payload");
             conn.execute(
-                "INSERT INTO payload_nodes (payload_id, ord_in_file, name, qualified_name, kind, span_start, span_end, is_exported) SELECT last_insert_rowid(), 0, 'torn', 'torn', 'Function', 0, 1, 0",
+                "INSERT OR IGNORE INTO symbol_texts (text) VALUES ('torn')",
+                [],
+            )
+            .expect("torn symbol text");
+            conn.execute(
+                "INSERT INTO node_rows (payload_id, ord_in_file, name_id, qualified_name_id, kind, span_start, span_end, is_exported)
+                 SELECT (SELECT MAX(payload_id) FROM file_payloads), 0, t.id, t.id, 'Function', 0, 1, 0
+                   FROM symbol_texts t WHERE t.text = 'torn'",
                 [],
             )
             .expect("torn node");

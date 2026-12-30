@@ -34,12 +34,12 @@ fn latest_symbol_sizes_excluding_omits_excluded_paths_and_their_unrecognized_kin
         let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
         let updated = conn
             .execute(
-                "UPDATE payload_nodes
+                "UPDATE node_rows
                  SET kind = 'FutureUnknownKind'
-                 WHERE name = 'dropped'",
+                 WHERE name_id = (SELECT id FROM symbol_texts WHERE text = 'dropped')",
                 [],
             )
-            .expect("update payload_nodes kind");
+            .expect("update node_rows kind");
         assert_eq!(updated, 1);
     }
 

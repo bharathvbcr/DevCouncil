@@ -2711,13 +2711,186 @@ SELECT l.generation_id     AS generation_id,
   LEFT JOIN paths p ON p.id = d.file_id;
 "#;
 
-/// Relations earlier batches create as tables and index, and that v47 turned
-/// into views. Their old `CREATE INDEX` text is still in those batches; it is
-/// neither demanded by the index gate nor replayed against the view. Each name
-/// is declared again on the table that replaced it.
-pub const RELATIONS_MOVED_BY_V47: &[&str] = &["unresolved_rows", "payload_literals", "edge_rows"];
+/// Deduplicated MinHash body sketches shared by `node_rows` and `clone_block_rows`.
+///
+/// Each 128-byte sketch (`SHINGLE_SKETCH_LEN = 32` u32 values) is stored once
+/// and referenced by integer id so non-clone scans of `node_rows` never read
+/// sketch blobs and identical blocks/symbols share one copy.
+pub const V49_SKETCH_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS body_sketches (
+    id          INTEGER PRIMARY KEY,
+    sketch_hash INTEGER NOT NULL,
+    sketch      BLOB NOT NULL
+);
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 48;
+CREATE INDEX IF NOT EXISTS idx_body_sketches_hash
+    ON body_sketches(sketch_hash);
+"#;
+
+/// Compact `node_rows` and sketch-split `clone_block_rows` tables (schema 49).
+///
+/// `node_rows` interns `name` and `qualified_name` in `symbol_texts` and moves
+/// `body_sketch` out to `body_sketches`. `clone_block_rows_v49` interns
+/// `block_kind` in `symbol_texts` and moves `body_sketch` out to `body_sketches`,
+/// then replaces `clone_block_rows` in [`V49_SWAP`].
+pub const V49_NODE_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS node_rows (
+    payload_id        INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file       INTEGER NOT NULL CHECK (ord_in_file >= 0 AND ord_in_file < 16777216),
+    name_id           INTEGER NOT NULL,
+    qualified_name_id INTEGER NOT NULL,
+    kind              TEXT NOT NULL,
+    span_start        INTEGER NOT NULL,
+    span_end          INTEGER NOT NULL,
+    is_exported       INTEGER NOT NULL,
+    body_exact        INTEGER,
+    body_structural   INTEGER,
+    body_nodes        INTEGER,
+    sketch_id         INTEGER,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS clone_block_rows_v49 (
+    payload_id      INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file     INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    owner_id        INTEGER NOT NULL,
+    name_id         INTEGER NOT NULL,
+    block_kind_id   INTEGER NOT NULL,
+    span_start      INTEGER NOT NULL,
+    span_end        INTEGER NOT NULL,
+    body_exact      INTEGER NOT NULL,
+    body_structural INTEGER NOT NULL,
+    body_nodes      INTEGER NOT NULL,
+    sketch_id       INTEGER,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+"#;
+
+/// Copy the v48 `payload_nodes` and `clone_block_rows` into [`V49_NODE_TABLES`]
+/// and deduplicate their sketches into [`V49_SKETCH_TABLE`].
+pub const V49_BACKFILL: &str = r#"
+INSERT OR IGNORE INTO symbol_texts (text)
+SELECT name FROM payload_nodes
+ UNION SELECT qualified_name FROM payload_nodes
+ UNION SELECT block_kind FROM clone_block_rows
+ ORDER BY 1;
+
+INSERT INTO node_rows
+    (payload_id, ord_in_file, name_id, qualified_name_id, kind, span_start,
+     span_end, is_exported, body_exact, body_structural, body_nodes, sketch_id)
+SELECT n.payload_id, n.ord_in_file, nm.id, qn.id, n.kind, n.span_start,
+       n.span_end, n.is_exported, n.body_exact, n.body_structural, n.body_nodes, s.id
+  FROM payload_nodes n
+  JOIN symbol_texts nm ON nm.text = n.name
+  JOIN symbol_texts qn ON qn.text = n.qualified_name
+  LEFT JOIN temp._v49_sketch_map s ON s.sketch = n.body_sketch;
+
+INSERT INTO clone_block_rows_v49
+    (payload_id, ord_in_file, owner_id, name_id, block_kind_id, span_start,
+     span_end, body_exact, body_structural, body_nodes, sketch_id)
+SELECT b.payload_id, b.ord_in_file, b.owner_id, b.name_id, k.id, b.span_start,
+       b.span_end, b.body_exact, b.body_structural, b.body_nodes, s.id
+  FROM clone_block_rows b
+  JOIN symbol_texts k ON k.text = b.block_kind
+  LEFT JOIN temp._v49_sketch_map s ON s.sketch = b.body_sketch;
+"#;
+
+/// Replace the v48 `payload_nodes` and `clone_block_rows` tables with `node_rows`,
+/// the sketch-split `clone_block_rows`, and compatibility views.
+pub const V49_SWAP: &str = r#"
+DROP VIEW IF EXISTS generation_nodes;
+DROP VIEW IF EXISTS nodes_fts_map;
+DROP VIEW IF EXISTS payload_clone_blocks;
+DROP TABLE payload_nodes;
+DROP TABLE clone_block_rows;
+ALTER TABLE clone_block_rows_v49 RENAME TO clone_block_rows;
+
+CREATE VIEW payload_nodes AS
+SELECT n.payload_id      AS payload_id,
+       n.ord_in_file     AS ord_in_file,
+       nm.text           AS name,
+       qn.text           AS qualified_name,
+       n.kind            AS kind,
+       n.span_start      AS span_start,
+       n.span_end        AS span_end,
+       n.is_exported     AS is_exported,
+       n.body_exact      AS body_exact,
+       n.body_structural AS body_structural,
+       n.body_nodes      AS body_nodes,
+       s.sketch          AS body_sketch
+  FROM node_rows n
+  LEFT JOIN symbol_texts nm ON nm.id = n.name_id
+  LEFT JOIN symbol_texts qn ON qn.id = n.qualified_name_id
+  LEFT JOIN body_sketches s ON s.id = n.sketch_id;
+
+CREATE VIEW payload_clone_blocks AS
+SELECT b.payload_id      AS payload_id,
+       b.ord_in_file     AS ord_in_file,
+       n.text            AS owner_name,
+       q.text            AS owner_qualified_name,
+       k.text            AS block_kind,
+       b.span_start      AS span_start,
+       b.span_end        AS span_end,
+       b.body_exact      AS body_exact,
+       b.body_structural AS body_structural,
+       b.body_nodes      AS body_nodes,
+       s.sketch          AS body_sketch
+  FROM clone_block_rows b
+  LEFT JOIN symbol_texts n  ON n.id = b.name_id
+  LEFT JOIN symbol_texts q  ON q.id = b.owner_id
+  LEFT JOIN symbol_texts k  ON k.id = b.block_kind_id
+  LEFT JOIN body_sketches s ON s.id = b.sketch_id;
+
+CREATE VIEW generation_nodes AS
+SELECT g.id              AS generation_id,
+       (n.payload_id << 24) | n.ord_in_file AS ordinal,
+       r.file_id         AS file_id,
+       nm.text           AS name,
+       qn.text           AS qualified_name,
+       n.kind            AS kind,
+       n.span_start      AS span_start,
+       n.span_end        AS span_end,
+       n.is_exported     AS is_exported,
+       n.body_exact      AS body_exact,
+       n.body_structural AS body_structural,
+       n.body_nodes      AS body_nodes
+  FROM file_rows r
+  JOIN generations g
+    ON g.id >= r.valid_from
+   AND (r.valid_to IS NULL OR g.id < r.valid_to)
+  JOIN node_rows n ON n.payload_id = r.payload_id
+  LEFT JOIN symbol_texts nm ON nm.id = n.name_id
+  LEFT JOIN symbol_texts qn ON qn.id = n.qualified_name_id;
+
+CREATE VIEW nodes_fts_map AS
+SELECT (n.payload_id << 24) | n.ord_in_file AS rowid_ref,
+       g.id                                 AS generation_id
+  FROM file_rows r
+  JOIN generations g
+    ON g.id >= r.valid_from
+   AND (r.valid_to IS NULL OR g.id < r.valid_to)
+  JOIN node_rows n ON n.payload_id = r.payload_id;
+"#;
+
+/// Integer name index on `node_rows(name_id)`, replacing the v40 text index
+/// `idx_payload_nodes_name` on `payload_nodes(name)`.
+pub const V49_NODE_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_node_rows_name
+    ON node_rows(name_id);
+"#;
+
+/// Relations earlier batches create as tables and index, and that v47 or v49
+/// turned into views. Their old `CREATE INDEX` text is still in those batches;
+/// it is neither demanded by the index gate nor replayed against the view. Each
+/// name is declared again on the table that replaced it.
+pub const RELATIONS_MOVED_BY_V47: &[&str] = &[
+    "unresolved_rows",
+    "payload_literals",
+    "edge_rows",
+    "payload_nodes",
+];
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 49;
 
 /// Numbers below [`CURRENT_SCHEMA_VERSION`] that no release wrote.
 ///
@@ -2757,9 +2930,14 @@ pub const SKIPPED_SCHEMA_VERSIONS: &[i32] = &[46];
 ///   v47 reader takes for a store that never had buckets. It then answers by
 ///   name alone and leaves out caveats it would have given, without an error.
 ///
+/// v49 is this as well: it replaces `payload_nodes` with `node_rows` +
+/// `body_sketches` and replaces `clone_block_rows`'s inline `block_kind` and
+/// `body_sketch` columns with `block_kind_id` and `sketch_id`, changing the
+/// `payload_clone_blocks` view SQL that v48 readers validate on open.
+///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 48;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 49;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
@@ -2788,6 +2966,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (45, 30),
     (47, 30),
     (48, 48),
+    (49, 49),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -3045,6 +3224,11 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // v48 holds the attribution buckets and dead lists once (see `Store::migrate_to_v48`).
     V48_TABLES,
     V48_DEAD_SWAP,
+    // v49 splits sketches out of row tables and interns `payload_nodes` (see `Store::migrate_to_v49`).
+    V49_SKETCH_TABLE,
+    V49_NODE_TABLES,
+    V49_SWAP,
+    V49_NODE_INDEXES,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

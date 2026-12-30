@@ -72,7 +72,127 @@ BEGIN
             (SELECT id FROM dead_labels WHERE text = NEW.test_reachability),
             NEW.test_caller_count);
 END;
+CREATE TEMP TRIGGER plant_payload_nodes INSTEAD OF INSERT ON main.payload_nodes
+BEGIN
+    INSERT OR IGNORE INTO symbol_texts (text)
+        SELECT NEW.name UNION SELECT NEW.qualified_name;
+    INSERT OR IGNORE INTO body_sketches (sketch)
+        SELECT NEW.body_sketch WHERE NEW.body_sketch IS NOT NULL;
+    INSERT INTO node_rows
+        (payload_id, ord_in_file, name_id, qualified_name_id, kind, span_start,
+         span_end, is_exported, body_exact, body_structural, body_nodes, sketch_id)
+    VALUES (NEW.payload_id, NEW.ord_in_file,
+            (SELECT id FROM symbol_texts WHERE text = NEW.name),
+            (SELECT id FROM symbol_texts WHERE text = NEW.qualified_name),
+            NEW.kind, NEW.span_start, NEW.span_end, NEW.is_exported,
+            NEW.body_exact, NEW.body_structural, NEW.body_nodes,
+            (SELECT id FROM body_sketches WHERE sketch = NEW.body_sketch));
+END;
 ";
+
+macro_rules! v49_to_v48 {
+    () => {
+        "
+        CREATE TABLE payload_nodes_v48 (
+            payload_id      INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+            ord_in_file     INTEGER NOT NULL CHECK (ord_in_file >= 0 AND ord_in_file < 16777216),
+            name            TEXT NOT NULL,
+            qualified_name  TEXT NOT NULL,
+            kind            TEXT NOT NULL,
+            span_start      INTEGER NOT NULL,
+            span_end        INTEGER NOT NULL,
+            is_exported     INTEGER NOT NULL,
+            body_exact      INTEGER,
+            body_structural INTEGER,
+            body_nodes      INTEGER,
+            body_sketch     BLOB,
+            PRIMARY KEY (payload_id, ord_in_file)
+        ) WITHOUT ROWID;
+        INSERT INTO payload_nodes_v48 SELECT * FROM payload_nodes ORDER BY 1, 2;
+
+        CREATE TABLE clone_block_rows_v48 (
+            payload_id      INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+            ord_in_file     INTEGER NOT NULL CHECK (ord_in_file >= 0),
+            owner_id        INTEGER NOT NULL,
+            name_id         INTEGER NOT NULL,
+            block_kind      TEXT NOT NULL,
+            span_start      INTEGER NOT NULL,
+            span_end        INTEGER NOT NULL,
+            body_exact      INTEGER NOT NULL,
+            body_structural INTEGER NOT NULL,
+            body_nodes      INTEGER NOT NULL,
+            body_sketch     BLOB,
+            PRIMARY KEY (payload_id, ord_in_file)
+        ) WITHOUT ROWID;
+        INSERT INTO clone_block_rows_v48
+            (payload_id, ord_in_file, owner_id, name_id, block_kind, span_start, span_end,
+             body_exact, body_structural, body_nodes, body_sketch)
+        SELECT b.payload_id, b.ord_in_file, b.owner_id, b.name_id, k.text, b.span_start,
+               b.span_end, b.body_exact, b.body_structural, b.body_nodes, s.sketch
+          FROM clone_block_rows b
+          JOIN symbol_texts k ON k.id = b.block_kind_id
+          LEFT JOIN body_sketches s ON s.id = b.sketch_id
+         ORDER BY 1, 2;
+
+        DROP VIEW generation_nodes;
+        DROP VIEW nodes_fts_map;
+        DROP VIEW payload_nodes;
+        DROP VIEW payload_clone_blocks;
+        DROP TABLE node_rows;
+        DROP TABLE clone_block_rows;
+        DROP TABLE body_sketches;
+        ALTER TABLE payload_nodes_v48 RENAME TO payload_nodes;
+        ALTER TABLE clone_block_rows_v48 RENAME TO clone_block_rows;
+        CREATE INDEX idx_payload_nodes_name ON payload_nodes(name);
+
+        CREATE VIEW payload_clone_blocks AS
+        SELECT b.payload_id      AS payload_id,
+               b.ord_in_file     AS ord_in_file,
+               n.text            AS owner_name,
+               q.text            AS owner_qualified_name,
+               b.block_kind      AS block_kind,
+               b.span_start      AS span_start,
+               b.span_end        AS span_end,
+               b.body_exact      AS body_exact,
+               b.body_structural AS body_structural,
+               b.body_nodes      AS body_nodes,
+               b.body_sketch     AS body_sketch
+          FROM clone_block_rows b
+          LEFT JOIN symbol_texts n ON n.id = b.name_id
+          LEFT JOIN symbol_texts q ON q.id = b.owner_id;
+
+        CREATE VIEW generation_nodes AS
+        SELECT g.id              AS generation_id,
+               (n.payload_id << 24) | n.ord_in_file AS ordinal,
+               r.file_id         AS file_id,
+               n.name            AS name,
+               n.qualified_name  AS qualified_name,
+               n.kind            AS kind,
+               n.span_start      AS span_start,
+               n.span_end        AS span_end,
+               n.is_exported     AS is_exported,
+               n.body_exact      AS body_exact,
+               n.body_structural AS body_structural,
+               n.body_nodes      AS body_nodes
+          FROM file_rows r
+          JOIN generations g
+            ON g.id >= r.valid_from
+           AND (r.valid_to IS NULL OR g.id < r.valid_to)
+          JOIN payload_nodes n ON n.payload_id = r.payload_id;
+
+        CREATE VIEW nodes_fts_map AS
+        SELECT (n.payload_id << 24) | n.ord_in_file AS rowid_ref,
+               g.id                                 AS generation_id
+          FROM file_rows r
+          JOIN generations g
+            ON g.id >= r.valid_from
+           AND (r.valid_to IS NULL OR g.id < r.valid_to)
+          JOIN payload_nodes n ON n.payload_id = r.payload_id;
+
+        PRAGMA user_version = 48;
+"
+    };
+}
 
 macro_rules! v48_to_v47 {
     () => {
@@ -273,17 +393,26 @@ PRAGMA user_version = 45;
     };
 }
 
+/// Undo `Store::migrate_to_v49`: restore `payload_nodes` and `clone_block_rows`
+/// as v48 tables with inline `body_sketch`.
+#[allow(dead_code)]
+pub const REDUCE_V49_TO_V48: &str = v49_to_v48!();
+
 /// Undo `Store::migrate_to_v48`, except for the attribution buckets: SQL cannot
 /// open a compressed run, so the v47 table stays empty, as it is in a store that
 /// has none.
 #[allow(dead_code)]
 pub const REDUCE_V48_TO_V47: &str = v48_to_v47!();
 
+/// Reduce a store at the current schema (v49) to v47.
+#[allow(dead_code)]
+pub const REDUCE_TO_V47: &str = concat!(v49_to_v48!(), v48_to_v47!());
+
 /// Undo `Store::migrate_to_v47`: the v45 tables back under their own names,
 /// with the rows and ids the views report.
 #[allow(dead_code)]
 pub const REDUCE_V47_TO_V45: &str = v47_to_v45!();
 
-/// Both of the above, for a store at the current schema.
+/// All of the above, for a store at the current schema.
 #[allow(dead_code)]
-pub const REDUCE_TO_V45: &str = concat!(v48_to_v47!(), v47_to_v45!());
+pub const REDUCE_TO_V45: &str = concat!(v49_to_v48!(), v48_to_v47!(), v47_to_v45!());

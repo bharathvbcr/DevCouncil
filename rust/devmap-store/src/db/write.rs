@@ -2,9 +2,10 @@
 use super::integrity::StoredSummary;
 #[cfg(feature = "parse")]
 use super::interned::{
-    close_edges, close_ledger_rows, insert_clone_block, insert_literals, intern_ledger_texts,
-    literal_values_of, retire_literal_values, CloneBlockRow, EdgeInsert, EdgeRow, LedgerInsert,
-    LedgerRow, LiteralRow, TextIds, LITERAL_VALUES, SYMBOL_TEXTS,
+    close_edges, close_ledger_rows, insert_clone_block, insert_literals, insert_node_row,
+    intern_ledger_texts, literal_values_of, retire_literal_values, CloneBlockRow, EdgeInsert,
+    EdgeRow, LedgerInsert, LedgerRow, LiteralRow, NodeRow, SketchIds, TextIds, LITERAL_VALUES,
+    SYMBOL_TEXTS,
 };
 use super::Store;
 #[cfg(feature = "parse")]
@@ -814,6 +815,7 @@ impl Store {
         route_sites: Option<&devmap_extract::route_sites::ScannedRouteSites>,
         symbols: &mut TextIds,
         values: &mut TextIds,
+        sketches: &mut SketchIds,
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
         let clone_blocks_slice: &[devmap_extract::model::ExtractedCloneBlock] =
@@ -822,7 +824,7 @@ impl Store {
             extraction.literals.as_slice();
         if state == PayloadState::Reused {
             let stored_nodes: i64 = tx
-                .prepare_cached("SELECT COUNT(*) FROM payload_nodes WHERE payload_id = ?1")?
+                .prepare_cached("SELECT COUNT(*) FROM node_rows WHERE payload_id = ?1")?
                 .query_row(params![payload_id], |row| row.get(0))?;
             let stored_routes: i64 = tx
                 .prepare_cached("SELECT COUNT(*) FROM payload_routes WHERE payload_id = ?1")?
@@ -860,8 +862,12 @@ impl Store {
                 }
                 return Ok(());
             }
-            if Self::delete_payload_rows(tx, payload_id)?.literal_values > 0 {
+            let deleted = Self::delete_payload_rows(tx, payload_id, true)?;
+            if deleted.literal_values > 0 {
                 values.forget();
+            }
+            if deleted.body_sketches > 0 {
+                sketches.forget();
             }
             if let Some(scanned) = route_sites {
                 let expected_bytes = i64::try_from(scanned.source_bytes).unwrap_or(i64::MAX);
@@ -901,33 +907,32 @@ impl Store {
             {
                 let _charge = charge(&mut spent.nodes);
                 let sketch_blob = encode_sketch(sym.body_signature.and_then(|s| s.sketch));
-                tx.prepare_cached(
-                    "INSERT INTO payload_nodes
-                        (payload_id, ord_in_file, name, qualified_name, kind, span_start,
-                         span_end, is_exported, body_exact, body_structural, body_nodes, body_sketch)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                )?
-                .execute(params![
+                insert_node_row(
+                    tx,
+                    symbols,
+                    sketches,
                     payload_id,
-                    ord_in_file as i64,
-                    sym.name,
-                    sym.qualified_name,
-                    sym.kind.as_str(),
-                    i64::try_from(sym.span.start_byte).map_err(|error| {
-                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                    })?,
-                    i64::try_from(sym.span.end_byte).map_err(|error| {
-                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                    })?,
-                    sym.is_exported as i32,
-                    // SQLite integers are signed. The cast is bit-preserving
-                    // and reversed on read, so the stored value round-trips
-                    // even though half the hash space reads back negative.
-                    sym.body_signature.map(|s| s.exact as i64),
-                    sym.body_signature.map(|s| s.structural as i64),
-                    sym.body_signature.map(|s| i64::from(s.nodes)),
-                    sketch_blob,
-                ])?;
+                    &NodeRow {
+                        ord_in_file: ord_in_file as i64,
+                        name: &sym.name,
+                        qualified_name: &sym.qualified_name,
+                        kind: sym.kind.as_str(),
+                        span_start: i64::try_from(sym.span.start_byte).map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                        })?,
+                        span_end: i64::try_from(sym.span.end_byte).map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                        })?,
+                        is_exported: sym.is_exported as i32,
+                        // SQLite integers are signed. The cast is bit-preserving
+                        // and reversed on read, so the stored value round-trips
+                        // even though half the hash space reads back negative.
+                        body_exact: sym.body_signature.map(|s| s.exact as i64),
+                        body_structural: sym.body_signature.map(|s| s.structural as i64),
+                        body_nodes: sym.body_signature.map(|s| i64::from(s.nodes)),
+                        body_sketch: sketch_blob.as_deref(),
+                    },
+                )?;
             }
             // Splitting the text into search words is most of the cost of these rows.
             let tokenize_charge = charge(&mut spent.fts);
@@ -1033,6 +1038,7 @@ impl Store {
                 insert_clone_block(
                     tx,
                     symbols,
+                    sketches,
                     payload_id,
                     &CloneBlockRow {
                         ord_in_file: ord_in_file as i64,
@@ -1867,6 +1873,7 @@ impl Store {
             .collect();
 
         let mut values = TextIds::open_bulk(&tx, LITERAL_VALUES)?;
+        let mut sketches = SketchIds::open_bulk(&tx)?;
         {
             let _charge = charge(&mut spent.fts);
             Self::widen_fts_buffers_of_an_empty_store(&tx)?;
@@ -1885,6 +1892,7 @@ impl Store {
                 &mut member_files,
                 &mut symbols,
                 &mut values,
+                &mut sketches,
                 spent,
             )?;
         } else {
@@ -2005,6 +2013,7 @@ impl Store {
                             route_sites.as_ref(),
                             &mut symbols,
                             &mut values,
+                            &mut sketches,
                             spent,
                         )?;
                         // This file's membership as a delta: nothing when its open
@@ -2065,6 +2074,10 @@ impl Store {
         {
             let _charge = charge(&mut spent.literals);
             values.finish(&tx)?;
+        }
+        {
+            let _charge = charge(&mut spent.nodes);
+            sketches.finish(&tx)?;
         }
 
         // Retire the membership this generation does not keep: every row that
@@ -5541,6 +5554,7 @@ impl Store {
         member_files: &mut std::collections::HashSet<u32>,
         symbols: &mut TextIds,
         values: &mut TextIds,
+        sketches: &mut SketchIds,
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
         struct StagedCursor<'s, T, F> {
@@ -5776,7 +5790,7 @@ impl Store {
             let mut write_children = true;
             if payload_state == PayloadState::Reused {
                 let stored_nodes: i64 = tx
-                    .prepare_cached("SELECT COUNT(*) FROM payload_nodes WHERE payload_id = ?1")?
+                    .prepare_cached("SELECT COUNT(*) FROM node_rows WHERE payload_id = ?1")?
                     .query_row(params![payload_id], |r| r.get(0))?;
                 let stored_routes: i64 = tx
                     .prepare_cached("SELECT COUNT(*) FROM payload_routes WHERE payload_id = ?1")?
@@ -5851,8 +5865,12 @@ impl Store {
                     }
                     write_children = false;
                 } else {
-                    if Self::delete_payload_rows(tx, payload_id)?.literal_values > 0 {
+                    let deleted = Self::delete_payload_rows(tx, payload_id, true)?;
+                    if deleted.literal_values > 0 {
                         values.forget();
+                    }
+                    if deleted.body_sketches > 0 {
+                        sketches.forget();
                     }
                     if let Some(expected_bytes) = route_sites_bytes {
                         tx.prepare_cached(
@@ -5889,26 +5907,25 @@ impl Store {
                         Self::fts_rowid(payload_id, usize::try_from(ord_in_file).unwrap_or(0))?;
                     {
                         let _charge = charge(&mut spent.nodes);
-                        tx.prepare_cached(
-                                "INSERT INTO payload_nodes
-                                    (payload_id, ord_in_file, name, qualified_name, kind, span_start,
-                                     span_end, is_exported, body_exact, body_structural, body_nodes, body_sketch)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                            )?
-                            .execute(params![
-                                payload_id,
+                        insert_node_row(
+                            tx,
+                            symbols,
+                            sketches,
+                            payload_id,
+                            &NodeRow {
                                 ord_in_file,
-                                name,
-                                qualified_name,
-                                kind,
+                                name: &name,
+                                qualified_name: &qualified_name,
+                                kind: &kind,
                                 span_start,
                                 span_end,
                                 is_exported,
                                 body_exact,
                                 body_structural,
                                 body_nodes,
-                                body_sketch,
-                            ])?;
+                                body_sketch: body_sketch.as_deref(),
+                            },
+                        )?;
                     }
                     fts_chunk.push((fts_rowid, name, qualified_name));
                     ask_fts_chunk.push((fts_rowid, ask_name, ask_qname, ask_doc));
@@ -5999,6 +6016,7 @@ impl Store {
                         insert_clone_block(
                             tx,
                             symbols,
+                            sketches,
                             payload_id,
                             &CloneBlockRow {
                                 ord_in_file,
@@ -6430,8 +6448,11 @@ fn compare_fresh_against_prev(
           WHERE generation_id = ?1 AND file_id = ?2",
     )?;
     let mut nodes_stmt = tx.prepare_cached(
-        "SELECT name, qualified_name, kind, span_start, span_end, is_exported, body_nodes
-           FROM payload_nodes WHERE payload_id = ?1",
+        "SELECT nm.text, qn.text, n.kind, n.span_start, n.span_end, n.is_exported, n.body_nodes
+           FROM node_rows n
+           JOIN symbol_texts nm ON nm.id = n.name_id
+           JOIN symbol_texts qn ON qn.id = n.qualified_name_id
+          WHERE n.payload_id = ?1",
     )?;
 
     for ext in fresh {

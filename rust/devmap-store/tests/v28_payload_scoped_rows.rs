@@ -1213,7 +1213,7 @@ fn a_reused_payload_missing_its_rows_gets_them_back() {
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch(
-            "DELETE FROM nodes_fts; DELETE FROM payload_nodes; DELETE FROM literal_rows;",
+            "DELETE FROM nodes_fts; DELETE FROM node_rows; DELETE FROM literal_rows;",
         )
         .unwrap();
     }

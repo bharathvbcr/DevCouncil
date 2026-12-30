@@ -91,7 +91,7 @@ const READ_BY_GENERATION: [&str; 10] = [
 /// index, on the rowid range that payload's symbols occupy).
 const PAYLOAD_RETIREMENT: [&str; 4] = [
     "DELETE FROM nodes_fts WHERE rowid >= ?1 AND rowid < ?2",
-    "DELETE FROM payload_nodes WHERE payload_id = ?1",
+    "DELETE FROM node_rows WHERE payload_id = ?1",
     "DELETE FROM literal_rows WHERE payload_id = ?1",
     "DELETE FROM file_payloads WHERE payload_id = ?1",
 ];
@@ -550,12 +550,7 @@ fn b10_every_child_of_file_payloads_is_cleared_before_the_payload_row() {
         .expect("children")
         .collect::<Result<_, _>>()
         .expect("every child reads");
-    for expected in [
-        "file_rows",
-        "literal_rows",
-        "payload_nodes",
-        "clone_block_rows",
-    ] {
+    for expected in ["file_rows", "literal_rows", "node_rows", "clone_block_rows"] {
         assert!(
             children.iter().any(|child| child == expected),
             "the scan found no `{expected}` among {children:?}; it would pass vacuously"

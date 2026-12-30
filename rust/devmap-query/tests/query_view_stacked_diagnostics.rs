@@ -348,12 +348,12 @@ fn dirty_stacked_bloat_excludes_unrecognized_kinds_of_deleted_or_modified_base_f
             let conn = rusqlite::Connection::open(db).expect("open base sqlite");
             let updated = conn
                 .execute(
-                    "UPDATE payload_nodes
+                    "UPDATE node_rows
                      SET kind = 'FutureUnknownKind'
-                     WHERE name IN ('to_edit', 'to_delete')",
+                     WHERE name_id IN (SELECT id FROM symbol_texts WHERE text IN ('to_edit', 'to_delete'))",
                     [],
                 )
-                .expect("update payload_nodes");
+                .expect("update node_rows");
             assert_eq!(updated, 2);
         },
     );

@@ -150,7 +150,7 @@ fn answers(db: &Path) -> Answers {
 fn reduce_to_v47(db: &Path) {
     let held: Vec<(u32, Buckets)> = answers(db).buckets;
     let conn = Connection::open(db).unwrap();
-    conn.execute_batch(v45_shape::REDUCE_V48_TO_V47).unwrap();
+    conn.execute_batch(v45_shape::REDUCE_TO_V47).unwrap();
     let mut insert = conn
         .prepare(
             "INSERT INTO generation_scoped_attribution_buckets VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -449,6 +449,9 @@ fn no_view_of_schema_47_changed_its_text() {
     let conn = Connection::open_in_memory().unwrap();
     for batch in devmap_store::schema::FRESH_SCHEMA_BATCHES {
         conn.execute_batch(batch).unwrap();
+        if std::ptr::eq(*batch, devmap_store::schema::V48_DEAD_SWAP) {
+            break;
+        }
     }
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut names = Vec::new();

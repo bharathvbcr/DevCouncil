@@ -713,6 +713,154 @@ pub(super) fn insert_literals(
     Ok(())
 }
 
+/// Stable 64-bit FNV-1a hash of a 128-byte MinHash sketch blob.
+///
+/// Indexed by `idx_body_sketches_hash` so SQLite does not duplicate every
+/// 128-byte sketch blob inside a secondary B-tree; lookups verify exact
+/// `sketch` byte equality after matching `sketch_hash`.
+pub(super) fn sketch_hash(bytes: &[u8]) -> i64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash as i64
+}
+
+/// The ids of `body_sketches` for one write.
+///
+/// Mirrors [`TextIds`] for 128-byte MinHash sketch blobs: deduplicates identical
+/// sketches across `node_rows` and `clone_block_rows`, and drops
+/// `idx_body_sketches_hash` during a bulk load into an empty table.
+#[cfg(feature = "parse")]
+pub(super) struct SketchIds {
+    ids: HashMap<Box<[u8]>, i64>,
+    complete: bool,
+    may_drop_indexes: bool,
+    bulk: bool,
+}
+
+#[cfg(feature = "parse")]
+impl SketchIds {
+    pub(super) fn open(tx: &Connection) -> Result<Self> {
+        let empty: bool = tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM body_sketches)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(Self {
+            ids: HashMap::new(),
+            complete: empty,
+            may_drop_indexes: false,
+            bulk: false,
+        })
+    }
+
+    pub(super) fn open_bulk(tx: &Connection) -> Result<Self> {
+        let mut ids = Self::open(tx)?;
+        ids.may_drop_indexes = ids.complete;
+        Ok(ids)
+    }
+
+    pub(super) fn finish(self, tx: &Connection) -> Result<bool> {
+        if self.bulk {
+            tx.execute_batch(crate::schema::V49_SKETCH_TABLE)?;
+        }
+        Ok(self.bulk)
+    }
+
+    pub(super) fn forget(&mut self) {
+        self.ids.clear();
+        self.complete = false;
+    }
+
+    pub(super) fn intern_opt(
+        &mut self,
+        tx: &Connection,
+        sketch: Option<&[u8]>,
+    ) -> Result<Option<i64>> {
+        let Some(blob) = sketch else {
+            return Ok(None);
+        };
+        if let Some(&id) = self.ids.get(blob) {
+            return Ok(Some(id));
+        }
+        let hash = sketch_hash(blob);
+        if !self.complete {
+            let mut stmt =
+                tx.prepare_cached("SELECT id, sketch FROM body_sketches WHERE sketch_hash = ?1")?;
+            let mut rows = stmt.query(params![hash])?;
+            while let Some(row) = rows.next()? {
+                let candidate: &[u8] = row.get_ref(1)?.as_blob()?;
+                if candidate == blob {
+                    let id: i64 = row.get(0)?;
+                    self.ids.insert(blob.into(), id);
+                    return Ok(Some(id));
+                }
+            }
+        }
+        if self.may_drop_indexes {
+            tx.execute_batch("DROP INDEX IF EXISTS idx_body_sketches_hash;")?;
+            self.may_drop_indexes = false;
+            self.bulk = true;
+        }
+        tx.prepare_cached("INSERT INTO body_sketches (sketch_hash, sketch) VALUES (?1, ?2)")?
+            .execute(params![hash, blob])?;
+        let id = tx.last_insert_rowid();
+        self.ids.insert(blob.into(), id);
+        Ok(Some(id))
+    }
+}
+
+/// One symbol node, as the payload writers hold it.
+#[cfg(feature = "parse")]
+pub(super) struct NodeRow<'a> {
+    pub(super) ord_in_file: i64,
+    pub(super) name: &'a str,
+    pub(super) qualified_name: &'a str,
+    pub(super) kind: &'a str,
+    pub(super) span_start: i64,
+    pub(super) span_end: i64,
+    pub(super) is_exported: i32,
+    pub(super) body_exact: Option<i64>,
+    pub(super) body_structural: Option<i64>,
+    pub(super) body_nodes: Option<i64>,
+    pub(super) body_sketch: Option<&'a [u8]>,
+}
+
+#[cfg(feature = "parse")]
+pub(super) fn insert_node_row(
+    tx: &Connection,
+    symbols: &mut TextIds,
+    sketches: &mut SketchIds,
+    payload_id: i64,
+    row: &NodeRow<'_>,
+) -> Result<()> {
+    symbols.intern_all(tx, [row.name, row.qualified_name].into_iter())?;
+    let sketch_id = sketches.intern_opt(tx, row.body_sketch)?;
+    tx.prepare_cached(
+        "INSERT INTO node_rows
+             (payload_id, ord_in_file, name_id, qualified_name_id, kind, span_start,
+              span_end, is_exported, body_exact, body_structural, body_nodes, sketch_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?
+    .execute(params![
+        payload_id,
+        row.ord_in_file,
+        symbols.id(row.name)?,
+        symbols.id(row.qualified_name)?,
+        row.kind,
+        row.span_start,
+        row.span_end,
+        row.is_exported,
+        row.body_exact,
+        row.body_structural,
+        row.body_nodes,
+        sketch_id,
+    ])?;
+    Ok(())
+}
+
 /// One clone block, as the payload writers hold it.
 #[cfg(feature = "parse")]
 pub(super) struct CloneBlockRow<'a> {
@@ -732,14 +880,19 @@ pub(super) struct CloneBlockRow<'a> {
 pub(super) fn insert_clone_block(
     tx: &Connection,
     symbols: &mut TextIds,
+    sketches: &mut SketchIds,
     payload_id: i64,
     row: &CloneBlockRow<'_>,
 ) -> Result<()> {
-    symbols.intern_all(tx, [row.owner_name, row.owner_qualified_name].into_iter())?;
+    symbols.intern_all(
+        tx,
+        [row.owner_name, row.owner_qualified_name, row.block_kind].into_iter(),
+    )?;
+    let sketch_id = sketches.intern_opt(tx, row.body_sketch.as_deref())?;
     tx.prepare_cached(
         "INSERT INTO clone_block_rows
-             (payload_id, ord_in_file, owner_id, name_id, block_kind, span_start, span_end,
-              body_exact, body_structural, body_nodes, body_sketch)
+             (payload_id, ord_in_file, owner_id, name_id, block_kind_id, span_start, span_end,
+              body_exact, body_structural, body_nodes, sketch_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )?
     .execute(params![
@@ -747,15 +900,26 @@ pub(super) fn insert_clone_block(
         row.ord_in_file,
         symbols.id(row.owner_qualified_name)?,
         symbols.id(row.owner_name)?,
-        row.block_kind,
+        symbols.id(row.block_kind)?,
         row.span_start,
         row.span_end,
         row.body_exact,
         row.body_structural,
         row.body_nodes,
-        row.body_sketch,
+        sketch_id,
     ])?;
     Ok(())
+}
+
+/// Delete every `body_sketches` row no `node_rows` or `clone_block_rows` row
+/// names any more. Returns how many sketches were retired.
+pub(super) fn retire_body_sketches(tx: &Connection) -> Result<usize> {
+    tx.execute(
+        "DELETE FROM body_sketches
+          WHERE id NOT IN (SELECT sketch_id FROM node_rows WHERE sketch_id IS NOT NULL)
+            AND id NOT IN (SELECT sketch_id FROM clone_block_rows WHERE sketch_id IS NOT NULL)",
+        [],
+    )
 }
 
 /// The values the literal rows `selected` picks, to hand to
@@ -876,8 +1040,11 @@ pub(super) const SYMBOL_TEXT_REFERENCES: &[(&str, &str)] = &[
     ("ledger_texts", "symbol_id"),
     ("literal_rows", "owner_id"),
     ("literal_rows", "name_id"),
+    ("node_rows", "name_id"),
+    ("node_rows", "qualified_name_id"),
     ("clone_block_rows", "owner_id"),
     ("clone_block_rows", "name_id"),
+    ("clone_block_rows", "block_kind_id"),
     ("edge_facts", "source_id"),
     ("edge_facts", "target_id"),
 ];
@@ -973,6 +1140,9 @@ mod tests {
             crate::schema::V47_LEDGER_TABLES,
             crate::schema::V47_PAYLOAD_TABLES,
             crate::schema::V47_EDGE_TABLES,
+            crate::schema::V49_SKETCH_TABLE,
+            crate::schema::V49_NODE_TABLES,
+            "DROP TABLE clone_block_rows; ALTER TABLE clone_block_rows_v49 RENAME TO clone_block_rows;",
         ] {
             conn.execute_batch(batch).unwrap();
         }
@@ -988,22 +1158,25 @@ mod tests {
     }
 
     /// One row per column that names a symbol, each naming its own.
-    const NAME_ONE_THROUGH_TEN: &str = "
+    const NAME_ONE_THROUGH_THIRTEEN: &str = "
         INSERT INTO ledger_rows (source_file_id, source_id, callee_id, reason_id,
                                  classification_id, receiver_id, valid_from)
             VALUES (1, 1, 2, 1, 1, 3, 1);
         INSERT INTO ledger_texts (shape_id, symbol_id, file_id) VALUES (1, 4, 1);
         INSERT INTO literal_rows VALUES (1, 1, 1, 5, 6, 1);
-        INSERT INTO clone_block_rows VALUES (1, 0, 7, 8, 'for', 0, 1, 1, 1, 1, NULL);
+        INSERT INTO clone_block_rows VALUES (1, 0, 7, 8, 11, 0, 1, 1, 1, 1, NULL);
         INSERT INTO edge_facts (source_file_id, target_file_id, source_id, target_id,
                                 edge_kind, confidence, valid_from)
-            VALUES (1, 1, 9, 10, 'Calls', 1.0, 1);";
+            VALUES (1, 1, 9, 10, 'Calls', 1.0, 1);
+        INSERT INTO node_rows (payload_id, ord_in_file, name_id, qualified_name_id, kind,
+                               span_start, span_end, is_exported)
+            VALUES (1, 0, 12, 13, 'Function', 0, 1, 1);";
 
     #[test]
     fn a_sweep_keeps_every_named_symbol_and_only_those() {
         let conn = store_with_symbols(5000);
-        conn.execute_batch(NAME_ONE_THROUGH_TEN).unwrap();
-        assert_eq!(Store::retire_symbol_texts(&conn, false).unwrap(), 4990);
+        conn.execute_batch(NAME_ONE_THROUGH_THIRTEEN).unwrap();
+        assert_eq!(Store::retire_symbol_texts(&conn, false).unwrap(), 4987);
         let kept: Vec<i64> = conn
             .prepare("SELECT id FROM symbol_texts ORDER BY id")
             .unwrap()
@@ -1011,7 +1184,7 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(kept, (1..=10).collect::<Vec<_>>());
+        assert_eq!(kept, (1..=13).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1034,9 +1207,9 @@ mod tests {
 
     #[test]
     fn a_lost_symbol_is_named_whichever_column_lost_it() {
-        for lost in 1..=10 {
-            let conn = store_with_symbols(10);
-            conn.execute_batch(NAME_ONE_THROUGH_TEN).unwrap();
+        for lost in 1..=13 {
+            let conn = store_with_symbols(13);
+            conn.execute_batch(NAME_ONE_THROUGH_THIRTEEN).unwrap();
             assert_eq!(Store::dangling_symbol_text(&conn).unwrap(), None);
             conn.execute("DELETE FROM symbol_texts WHERE id = ?1", [lost])
                 .unwrap();

@@ -217,15 +217,24 @@ impl Store {
         }
 
         let conn = lock_conn(&self.conn)?;
-        let has_name_index: bool = conn.query_row(
+        let has_node_rows_name_index: bool = conn.query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM sqlite_master
-                  WHERE type = 'index' AND name = 'idx_payload_nodes_name'
+                  WHERE type = 'index' AND name = 'idx_node_rows_name'
              )",
             [],
             |row| row.get(0),
         )?;
-        if !has_name_index {
+        let has_legacy_name_index: bool = !has_node_rows_name_index
+            && conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM sqlite_master
+                      WHERE type = 'index' AND name = 'idx_payload_nodes_name'
+                 )",
+                [],
+                |row| row.get(0),
+            )?;
+        if !has_node_rows_name_index && !has_legacy_name_index {
             let wanted: std::collections::HashSet<&str> = unique.into_iter().collect();
             let all = Self::all_symbols_in(&conn, generation)?;
             return Ok(all
@@ -241,17 +250,33 @@ impl Store {
                 .map(|idx| format!("?{}", idx + 2))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let sql = format!(
-                "SELECT r.row_id, n.ord_in_file, n.name, n.qualified_name, n.kind, p.path,
-                        n.span_start, n.span_end, n.is_exported, f.content_hash
-                 FROM payload_nodes n
-                 JOIN file_rows r
-                   ON r.payload_id = n.payload_id
-                  AND ?1 >= r.valid_from AND (r.valid_to IS NULL OR ?1 < r.valid_to)
-                 JOIN file_payloads f ON f.payload_id = r.payload_id
-                 JOIN paths p ON p.id = r.file_id
-                 WHERE n.name IN ({placeholders})"
-            );
+            let sql = if has_node_rows_name_index {
+                format!(
+                    "SELECT r.row_id, n.ord_in_file, nm.text, qn.text, n.kind, p.path,
+                            n.span_start, n.span_end, n.is_exported, f.content_hash
+                     FROM symbol_texts nm
+                     JOIN node_rows n ON n.name_id = nm.id
+                     JOIN symbol_texts qn ON qn.id = n.qualified_name_id
+                     JOIN file_rows r
+                       ON r.payload_id = n.payload_id
+                      AND ?1 >= r.valid_from AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                     JOIN file_payloads f ON f.payload_id = r.payload_id
+                     JOIN paths p ON p.id = r.file_id
+                     WHERE nm.text IN ({placeholders})"
+                )
+            } else {
+                format!(
+                    "SELECT r.row_id, n.ord_in_file, n.name, n.qualified_name, n.kind, p.path,
+                            n.span_start, n.span_end, n.is_exported, f.content_hash
+                     FROM payload_nodes n
+                     JOIN file_rows r
+                       ON r.payload_id = n.payload_id
+                      AND ?1 >= r.valid_from AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                     JOIN file_payloads f ON f.payload_id = r.payload_id
+                     JOIN paths p ON p.id = r.file_id
+                     WHERE n.name IN ({placeholders})"
+                )
+            };
             let mut stmt = conn.prepare(&sql)?;
             let gen_param = i64::from(generation);
             let mut param_values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
@@ -289,10 +314,23 @@ impl Store {
     }
 
     fn all_symbols_in(snapshot: &Connection, gen: u32) -> Result<Vec<StoredSymbol>> {
-        let mut stmt = snapshot.prepare(
+        let sql = if Self::relation_is_table(snapshot, "node_rows")? {
             // `ORDER BY r.row_id, n.ord_in_file` is the order v27 wrote the
             // symbols in: carried files where they were, files this build
             // rewrote after them (see `MIGRATION_V27_TO_V28`).
+            "SELECT nm.text, qn.text, n.kind, p.path,
+                    n.span_start, n.span_end, n.is_exported, f.content_hash
+             FROM generations g
+             JOIN file_rows r
+               ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+             JOIN node_rows n ON n.payload_id = r.payload_id
+             JOIN symbol_texts nm ON nm.id = n.name_id
+             JOIN symbol_texts qn ON qn.id = n.qualified_name_id
+             JOIN file_payloads f ON f.payload_id = r.payload_id
+             JOIN paths p ON p.id = r.file_id
+             WHERE g.id = ?1
+             ORDER BY r.row_id, n.ord_in_file"
+        } else {
             "SELECT n.name, n.qualified_name, n.kind, p.path,
                     n.span_start, n.span_end, n.is_exported, f.content_hash
              FROM generations g
@@ -302,8 +340,9 @@ impl Store {
              JOIN file_payloads f ON f.payload_id = r.payload_id
              JOIN paths p ON p.id = r.file_id
              WHERE g.id = ?1
-             ORDER BY r.row_id, n.ord_in_file",
-        )?;
+             ORDER BY r.row_id, n.ord_in_file"
+        };
+        let mut stmt = snapshot.prepare(sql)?;
         let rows = stmt.query_map(params![gen], |row| {
             let name: String = row.get(0)?;
             let path: String = row.get(3)?;
@@ -3536,7 +3575,20 @@ impl Store {
         gen: u32,
         excluded_paths: &std::collections::HashSet<&str>,
     ) -> Result<(Vec<CloneCandidate>, usize)> {
-        let mut stmt = snapshot.prepare(
+        let sql = if Self::relation_is_table(snapshot, "node_rows")? {
+            "SELECT p.path, nm.text, qn.text, n.kind, n.span_start, n.span_end,
+                    n.body_exact, n.body_structural, n.body_nodes, s.sketch
+             FROM generations g
+             JOIN file_rows r
+               ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+             JOIN node_rows n ON n.payload_id = r.payload_id
+             JOIN symbol_texts nm ON nm.id = n.name_id
+             JOIN symbol_texts qn ON qn.id = n.qualified_name_id
+             LEFT JOIN body_sketches s ON s.id = n.sketch_id
+             JOIN paths p ON p.id = r.file_id
+             WHERE g.id = ?1
+             ORDER BY r.row_id, n.ord_in_file"
+        } else {
             "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
                     n.body_exact, n.body_structural, n.body_nodes, n.body_sketch
              FROM generations g
@@ -3545,8 +3597,9 @@ impl Store {
              JOIN payload_nodes n ON n.payload_id = r.payload_id
              JOIN paths p ON p.id = r.file_id
              WHERE g.id = ?1
-             ORDER BY r.row_id, n.ord_in_file",
-        )?;
+             ORDER BY r.row_id, n.ord_in_file"
+        };
+        let mut stmt = snapshot.prepare(sql)?;
         let rows = stmt.query_map(params![gen], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -3628,7 +3681,22 @@ impl Store {
     }
 
     fn clone_block_candidates_in(snapshot: &Connection, gen: u32) -> Result<Vec<CloneCandidate>> {
-        let mut stmt = snapshot.prepare(
+        let sql = if Self::relation_is_table(snapshot, "body_sketches")? {
+            "SELECT p.path, nm.text, qn.text, bk.text,
+                    b.span_start, b.span_end, b.body_exact, b.body_structural,
+                    b.body_nodes, s.sketch
+             FROM generations g
+             JOIN file_rows r
+               ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+             JOIN clone_block_rows b ON b.payload_id = r.payload_id
+             JOIN symbol_texts nm ON nm.id = b.name_id
+             JOIN symbol_texts qn ON qn.id = b.owner_id
+             JOIN symbol_texts bk ON bk.id = b.block_kind_id
+             LEFT JOIN body_sketches s ON s.id = b.sketch_id
+             JOIN paths p ON p.id = r.file_id
+             WHERE g.id = ?1
+             ORDER BY r.row_id, b.ord_in_file"
+        } else {
             "SELECT p.path, b.owner_name, b.owner_qualified_name, b.block_kind,
                     b.span_start, b.span_end, b.body_exact, b.body_structural,
                     b.body_nodes, b.body_sketch
@@ -3638,8 +3706,9 @@ impl Store {
              JOIN payload_clone_blocks b ON b.payload_id = r.payload_id
              JOIN paths p ON p.id = r.file_id
              WHERE g.id = ?1
-             ORDER BY r.row_id, b.ord_in_file",
-        )?;
+             ORDER BY r.row_id, b.ord_in_file"
+        };
+        let mut stmt = snapshot.prepare(sql)?;
         let rows = stmt.query_map(params![gen], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -3715,7 +3784,20 @@ impl Store {
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok((Vec::new(), 0));
         };
-        let mut stmt = snapshot.prepare(
+        let sql = if Self::relation_is_table(&snapshot, "node_rows")? {
+            "SELECT p.path, nm.text, qn.text, n.kind, n.span_start, n.span_end,
+                    n.is_exported, n.body_nodes
+             FROM generations g
+             JOIN file_rows r
+               ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+             JOIN node_rows n ON n.payload_id = r.payload_id
+             JOIN symbol_texts nm ON nm.id = n.name_id
+             JOIN symbol_texts qn ON qn.id = n.qualified_name_id
+             JOIN paths p ON p.id = r.file_id
+             WHERE g.id = ?1
+               AND n.kind != 'File'
+             ORDER BY r.row_id, n.ord_in_file"
+        } else {
             "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
                     n.is_exported, n.body_nodes
              FROM generations g
@@ -3725,8 +3807,9 @@ impl Store {
              JOIN paths p ON p.id = r.file_id
              WHERE g.id = ?1
                AND n.kind != 'File'
-             ORDER BY r.row_id, n.ord_in_file",
-        )?;
+             ORDER BY r.row_id, n.ord_in_file"
+        };
+        let mut stmt = snapshot.prepare(sql)?;
         let rows = stmt.query_map(params![gen], |row| {
             Ok((
                 row.get::<_, String>(0)?,

@@ -1299,13 +1299,15 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
 
     let nodes_by_name_plan = explain_plan(
         &conn,
-        "SELECT payload_id, ord_in_file FROM payload_nodes WHERE name IN (?1, ?2)",
+        "SELECT n.payload_id, n.ord_in_file
+           FROM symbol_texts nm
+           JOIN node_rows n ON n.name_id = nm.id
+          WHERE nm.text IN (?1, ?2)",
         &[&"foo", &"bar"],
     );
     assert!(
-        nodes_by_name_plan.contains("idx_payload_nodes_name")
-            && !nodes_by_name_plan.contains("SCAN"),
-        "expected payload_nodes(name) lookup to use idx_payload_nodes_name, got: {nodes_by_name_plan}"
+        nodes_by_name_plan.contains("idx_node_rows_name") && !nodes_by_name_plan.contains("SCAN"),
+        "expected node_rows(name_id) lookup to use idx_node_rows_name, got: {nodes_by_name_plan}"
     );
 
     // The store records the schema it stamps and the floor of that schema.
@@ -1326,9 +1328,11 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
     // dead-symbol test reachability), v43 (scoped attribution buckets), v44
     // (precomputed graph-intelligence summary tables), and v45 (body-token
     // FTS) each raised the store schema and kept the reader floor of v30. v48
-    // moved the attribution buckets and raised it.
-    assert_eq!(version, 48);
-    assert_eq!(floor, 48);
+    // moved the attribution buckets and raised it. v49 split `body_sketch`
+    // out into `body_sketches` and interned `node_rows` and `clone_block_rows`,
+    // raising it again.
+    assert_eq!(version, 49);
+    assert_eq!(floor, 49);
 
     let _ = fs::remove_dir_all(&dir);
 }
