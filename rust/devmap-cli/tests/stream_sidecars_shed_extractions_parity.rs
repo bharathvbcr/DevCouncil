@@ -2,7 +2,7 @@
 //! active `PayloadStagingDb` + `InterningResolutionChunkSink` staged pipeline.
 //!
 //! Verifies:
-//! 1. `CURRENT_SCHEMA_VERSION == 48` and `MIN_READER_SCHEMA_VERSION == 48` are preserved.
+//! 1. `CURRENT_SCHEMA_VERSION == 49` and `MIN_READER_SCHEMA_VERSION == 48` are preserved.
 //! 2. `PayloadStagingDb`, `Extraction::into_index_projection`,
 //!    `Extraction::into_liveness_projection`,
 //!    `InterningResolutionChunkSink::with_sidecar(Stage2SidecarWriter::new(true))`,
