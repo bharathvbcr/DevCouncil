@@ -2481,6 +2481,17 @@ impl Resolver {
                     }
                 }
                 .filter(|_| family.admits(family))
+                .filter(|ty| {
+                    family != LangFamily::Rust
+                        || site_binding.is_some()
+                        || !self.rust_receiver_is_module_of(
+                            &ext.file_path,
+                            recv,
+                            ty,
+                            &call.callee_name,
+                            Site::of(call.span.start_byte),
+                        )
+                })
                 .and_then(|ty| {
                     self.rust_generic_receiver_type(
                         &ext.file_path,
