@@ -215,9 +215,7 @@ impl Resolver {
                 return ObjectRef::Unknown;
             }
             return match self.import_bindings_get(file, root) {
-                Some((module_file, "*")) => {
-                    self.namespace_object(module_file, member)
-                }
+                Some((module_file, "*")) => self.namespace_object(module_file, member),
                 // `theme.colors` of any other import is a property of a value.
                 _ => ObjectRef::Unknown,
             };
@@ -269,9 +267,10 @@ impl Resolver {
         let object = format!("{}::{owner}", ext.file_path);
         let key = format!("{object}.{}", read.name);
         let declares = |identity: &str, wanted: SymbolKind| {
-            self.symbol_index.get(identity).is_some_and(|hits| {
-                hits.iter()
-                    .any(|(path, kind, ..)| *path == ext.file_path && *kind == wanted)
+            self.symbol_index_get(identity).is_some_and(|hits| {
+                hits.iter().any(|(path, kind, ..)| {
+                    self.resolve_path(*path) == ext.file_path && *kind == wanted
+                })
             })
         };
         (declares(&object, SymbolKind::Variable) && declares(&key, SymbolKind::Field))
