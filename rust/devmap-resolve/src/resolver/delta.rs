@@ -2021,6 +2021,8 @@ impl Resolver {
             &mut mutated,
         );
 
+        self.refresh_names_with_unexported_for_keys(&t_symbol_index);
+
         let mutated_buckets = Self::into_sorted_buckets(mutated);
         let resolver_mutated = !mutated_buckets.is_empty()
             || inert_values_changed

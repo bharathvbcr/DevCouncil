@@ -3,7 +3,7 @@ use super::*;
 impl Resolver {
     pub(super) fn global_candidates(
         &self,
-        cache: &Mutex<GlobalCandidateCache>,
+        cache: &RwLock<GlobalCandidateCache>,
         file: &str,
         family: LangFamily,
         name: &str,
@@ -19,66 +19,204 @@ impl Resolver {
             .get(name)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let hidden_somewhere = hits.iter().any(|(path, _, _, identity)| {
-            self.unexported_symbols
-                .contains(&(path.clone(), identity.to_string()))
-        });
+        let hidden_somewhere = self.names_with_unexported.contains(name);
+        let dir_buf: Cow<'_, str>;
         let view = if family == LangFamily::Go && !Self::go_name_is_exported(name) {
-            Self::parent_dir(file)
+            dir_buf = Self::parent_dir_cow(file);
+            CandidateViewRef::Path(dir_buf.as_ref())
         } else if hidden_somewhere && Self::visibility_hides_from_global_rung(family) {
             match family {
-                LangFamily::Rust => self.rust_module_graph.crate_view_key(file),
-                _ => file.to_string(),
+                LangFamily::Rust => {
+                    CandidateViewRef::RustCrateSet(self.rust_module_graph.crate_set_id(file))
+                }
+                _ => CandidateViewRef::Path(file),
             }
         } else {
-            String::new()
+            CandidateViewRef::Global
         };
-        let key = (
+        let key_ref = CandidateKeyRef {
             family,
-            name.to_string(),
-            format!("{view}|{}", u8::from(caller_in_type)),
-        );
-        let mut cache = cache
-            .lock()
+            caller_in_type,
+            name,
+            view,
+        };
+        let degrade = {
+            let guard = cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(known) = guard.sets.get(&key_ref as &dyn CandidateKeyLike) {
+                let known = Arc::clone(known);
+                drop(guard);
+                deps::record_buckets(&known.deps);
+                return Ok(known);
+            }
+            if !guard.degrade {
+                let attempted = guard.visits.saturating_add(hits.len() as u64);
+                if attempted > limits.candidate_visits {
+                    return Err(ResolutionLimitError {
+                        resource: "candidate visits",
+                        limit: limits.candidate_visits,
+                        attempted,
+                    });
+                }
+            }
+            guard.degrade
+        };
+
+        if degrade {
+            let mut guard = cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(known) = guard.sets.get(&key_ref as &dyn CandidateKeyLike) {
+                let known = Arc::clone(known);
+                drop(guard);
+                deps::record_buckets(&known.deps);
+                return Ok(known);
+            }
+            let key = key_ref.to_owned();
+            let candidate_deps = deps::DepRecordGuard::push();
+            let skipped = |cache: &mut GlobalCandidateCache,
+                           key: CandidateKey,
+                           error: ResolutionLimitError,
+                           deps: Vec<u64>|
+             -> Result<Arc<GlobalCandidates>, ResolutionLimitError> {
+                let set = Arc::new(GlobalCandidates {
+                    rows: CandidateSet::from(Vec::new()),
+                    declarations: 0,
+                    cap: Some(CandidateCap {
+                        limit: Arc::from(error.resource),
+                        looked_up: false,
+                        distinct_total: 0,
+                    }),
+                    deps,
+                });
+                cache.sets.insert(key, Arc::clone(&set));
+                Ok(set)
+            };
+            if let Err(error) = charge(
+                &mut guard.visits,
+                hits.len() as u64,
+                limits.candidate_visits,
+                "candidate visits",
+            ) {
+                let deps = candidate_deps.finish_sorted();
+                return skipped(&mut guard, key, error, deps);
+            }
+            let (mut candidates, declarations, retained) =
+                self.compute_global_candidates_inner(hits, file, family, name, caller_in_type);
+            if let Err(error) = charge(
+                &mut guard.retained_bytes,
+                retained,
+                limits.retained_candidate_bytes,
+                "retained candidate bytes",
+            ) {
+                let deps = candidate_deps.finish_sorted();
+                return skipped(&mut guard, key, error, deps);
+            }
+            let mut cap = None;
+            if declarations > 1 {
+                let evidence = evidence_bytes_of(&candidates);
+                if let Err(error) = charge(
+                    &mut guard.evidence_bytes,
+                    evidence,
+                    limits.ambiguity_evidence_bytes,
+                    "ambiguity evidence bytes",
+                ) {
+                    // Keep the sorted prefix, and charge what is kept so the
+                    // degraded lists still add up; a list this short never
+                    // refuses.
+                    //
+                    // `CappedGlobal` means candidates were dropped. A list already
+                    // within the prefix loses nothing, so it stays the complete
+                    // `AmbiguousGlobal` it was: tagging it capped would mark the
+                    // graph degraded for a loss that did not happen.
+                    let keep = limits.degraded_candidates.max(1);
+                    if candidates.len() > keep {
+                        let distinct_total = candidates.len();
+                        candidates.truncate(keep);
+                        cap = Some(CandidateCap {
+                            limit: Arc::from(error.resource),
+                            looked_up: true,
+                            distinct_total,
+                        });
+                    }
+                    guard.evidence_bytes = guard
+                        .evidence_bytes
+                        .saturating_add(evidence_bytes_of(&candidates));
+                }
+            }
+            let candidates = Arc::new(GlobalCandidates {
+                rows: candidates.into(),
+                declarations,
+                cap,
+                deps: candidate_deps.finish_sorted(),
+            });
+            guard.sets.insert(key, Arc::clone(&candidates));
+            return Ok(candidates);
+        }
+
+        // Strict parallel pass: compute candidate filtering, sorting, and
+        // deduplication outside the cache lock so Rayon workers never serialize
+        // on candidate construction.
+        let candidate_deps = deps::DepRecordGuard::push();
+        let (candidates, declarations, retained) =
+            self.compute_global_candidates_inner(hits, file, family, name, caller_in_type);
+        let evidence = if declarations > 1 {
+            evidence_bytes_of(&candidates)
+        } else {
+            0
+        };
+        let deps = candidate_deps.finish_sorted();
+
+        let mut guard = cache
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(known) = cache.sets.get(&key) {
-            deps::record_buckets(&known.deps);
+        if let Some(known) = guard.sets.get(&key_ref as &dyn CandidateKeyLike) {
+            // Another worker inserted this exact key while we computed it.
+            // Do not double-charge budgets; `finish_sorted()` already
+            // propagated the identical dependency buckets into our frame.
             return Ok(Arc::clone(known));
         }
-        let candidate_deps = deps::DepRecordGuard::push();
-        // A budget that is exceeded either refuses the resolution (the strict
-        // pass) or degrades this one set (the degrade pass, which runs the
-        // files in order so that *which* sets degrade is deterministic).
-        let skipped = |cache: &mut GlobalCandidateCache,
-                       key: CandidateKey,
-                       error: ResolutionLimitError,
-                       deps: Vec<u64>|
-         -> Result<Arc<GlobalCandidates>, ResolutionLimitError> {
-            if !cache.degrade {
-                return Err(error);
-            }
-            let set = Arc::new(GlobalCandidates {
-                rows: CandidateSet::from(Vec::new()),
-                declarations: 0,
-                cap: Some(CandidateCap {
-                    limit: Arc::from(error.resource),
-                    looked_up: false,
-                    distinct_total: 0,
-                }),
-                deps,
-            });
-            cache.sets.insert(key, Arc::clone(&set));
-            Ok(set)
-        };
-        if let Err(error) = charge(
-            &mut cache.visits,
+        charge(
+            &mut guard.visits,
             hits.len() as u64,
             limits.candidate_visits,
             "candidate visits",
-        ) {
-            let deps = candidate_deps.finish_sorted();
-            return skipped(&mut cache, key, error, deps);
+        )?;
+        charge(
+            &mut guard.retained_bytes,
+            retained,
+            limits.retained_candidate_bytes,
+            "retained candidate bytes",
+        )?;
+        if declarations > 1 {
+            charge(
+                &mut guard.evidence_bytes,
+                evidence,
+                limits.ambiguity_evidence_bytes,
+                "ambiguity evidence bytes",
+            )?;
         }
+        let candidates = Arc::new(GlobalCandidates {
+            rows: candidates.into(),
+            declarations,
+            cap: None,
+            deps,
+        });
+        guard
+            .sets
+            .insert(key_ref.to_owned(), Arc::clone(&candidates));
+        Ok(candidates)
+    }
+
+    fn compute_global_candidates_inner(
+        &self,
+        hits: &[IndexedSymbol],
+        file: &str,
+        family: LangFamily,
+        name: &str,
+        caller_in_type: bool,
+    ) -> (Vec<(String, String)>, usize, u64) {
         let mut raw_candidates = Vec::new();
         let mut retained = 0u64;
         for (path, kind, candidate_family, identity) in hits {
@@ -99,15 +237,6 @@ impl Resolver {
                 raw_candidates.push((path.clone(), *kind, identity.to_string()));
             }
         }
-        if let Err(error) = charge(
-            &mut cache.retained_bytes,
-            retained,
-            limits.retained_candidate_bytes,
-            "retained candidate bytes",
-        ) {
-            let deps = candidate_deps.finish_sorted();
-            return skipped(&mut cache, key, error, deps);
-        }
         if family == LangFamily::CStyle && raw_candidates.len() > 1 {
             if let Some(unique_impl) = Self::collapse_cstyle_header_and_unique_impl(&raw_candidates)
             {
@@ -121,52 +250,7 @@ impl Resolver {
         let declarations = candidates.len();
         candidates.sort();
         candidates.dedup();
-        let mut cap = None;
-        if declarations > 1 {
-            // Charged once per distinct list — the unit the memory (one shared
-            // `Arc`) and the store (one interned text) actually hold — and not
-            // once per site that names it.
-            let evidence = evidence_bytes_of(&candidates);
-            if let Err(error) = charge(
-                &mut cache.evidence_bytes,
-                evidence,
-                limits.ambiguity_evidence_bytes,
-                "ambiguity evidence bytes",
-            ) {
-                if !cache.degrade {
-                    return Err(error);
-                }
-                // Keep the sorted prefix, and charge what is kept so the
-                // degraded lists still add up; a list this short never
-                // refuses.
-                //
-                // `CappedGlobal` means candidates were dropped. A list already
-                // within the prefix loses nothing, so it stays the complete
-                // `AmbiguousGlobal` it was: tagging it capped would mark the
-                // graph degraded for a loss that did not happen.
-                let keep = limits.degraded_candidates.max(1);
-                if candidates.len() > keep {
-                    let distinct_total = candidates.len();
-                    candidates.truncate(keep);
-                    cap = Some(CandidateCap {
-                        limit: Arc::from(error.resource),
-                        looked_up: true,
-                        distinct_total,
-                    });
-                }
-                cache.evidence_bytes = cache
-                    .evidence_bytes
-                    .saturating_add(evidence_bytes_of(&candidates));
-            }
-        }
-        let candidates = Arc::new(GlobalCandidates {
-            rows: candidates.into(),
-            declarations,
-            cap,
-            deps: candidate_deps.finish_sorted(),
-        });
-        cache.sets.insert(key, Arc::clone(&candidates));
-        Ok(candidates)
+        (candidates, declarations, retained)
     }
 
     /// Within `global_candidates` for `LangFamily::CStyle`, when surviving
@@ -736,6 +820,22 @@ impl Resolver {
         self.dangling_swift_targets(&result.edges)
     }
 
+    pub(super) fn parent_dir_cow(current_file: &str) -> Cow<'_, str> {
+        if !current_file.contains('\\')
+            && !current_file.starts_with('/')
+            && !current_file.ends_with('/')
+            && !current_file.contains("//")
+        {
+            let dir = current_file
+                .rsplit_once('/')
+                .map(|(parent, _)| parent)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".");
+            return Cow::Borrowed(dir);
+        }
+        Cow::Owned(Self::parent_dir(current_file))
+    }
+
     pub(super) fn parent_dir(current_file: &str) -> String {
         // `Path` splits on `/` only on Unix, so `a\b.go` would have no parent
         // (`.`). A repo-relative path may be spelled with either separator, and
@@ -1160,5 +1260,317 @@ mod tests {
             LangFamily::Kotlin,
             Some("src/A.kt::ClassA.m"),
         ));
+    }
+}
+
+#[cfg(all(test, feature = "parse"))]
+mod unexported_and_candidate_cache_tests {
+    use super::*;
+    use crate::resolver::{ChunkFileOutput, ResolutionChunkSink, SeamIndexState};
+    use crate::{LimitPolicy, ResolutionLimits};
+    use devmap_extract::extract_file;
+
+    fn expected_names_with_unexported(resolver: &Resolver) -> BTreeSet<String> {
+        let unexported = resolver.unexported_symbols.as_untracked();
+        resolver
+            .symbol_index
+            .as_untracked()
+            .iter()
+            .filter_map(|(name, hits)| {
+                let any_hidden = hits.iter().any(|(path, _, _, identity)| {
+                    unexported.contains(&(path.clone(), identity.to_string()))
+                });
+                any_hidden.then(|| name.clone())
+            })
+            .collect()
+    }
+
+    fn actual_names_with_unexported(resolver: &Resolver) -> BTreeSet<String> {
+        resolver.names_with_unexported.iter().cloned().collect()
+    }
+
+    #[test]
+    fn names_with_unexported_matches_full_delta_and_snapshot() {
+        let manifests = devmap_extract::ProjectManifests::default();
+        let initial_a = extract_file(
+            "src/a.ts",
+            "export function flipToPriv() { return 1; }\n\
+             function flipToPub() { return 2; }\n\
+             function sharedName() { return 3; }\n\
+             export function alwaysPub() { return flipToPub() + sharedName(); }\n",
+        );
+        let initial_b = extract_file(
+            "src/b.ts",
+            "function sharedName() { return 4; }\n\
+             export function callerB() { return flipToPriv() + alwaysPub() + sharedName(); }\n",
+        );
+        let initial_rs = extract_file(
+            "src/lib.rs",
+            "fn rust_priv() -> i32 { 1 }\n\
+             pub fn rust_pub() -> i32 { rust_priv() }\n",
+        );
+        let initial = vec![initial_a.clone(), initial_b.clone(), initial_rs.clone()];
+
+        let mut resolver = Resolver::new();
+        resolver.index_project_manifests(&manifests);
+        resolver.index_extractions(&initial);
+
+        assert_eq!(
+            actual_names_with_unexported(&resolver),
+            expected_names_with_unexported(&resolver),
+            "full index names_with_unexported must match exact symbol_index/unexported_symbols scan"
+        );
+        assert!(resolver.names_with_unexported.contains("flipToPub"));
+        assert!(resolver.names_with_unexported.contains("sharedName"));
+        assert!(resolver.names_with_unexported.contains("rust_priv"));
+        assert!(!resolver.names_with_unexported.contains("flipToPriv"));
+        assert!(!resolver.names_with_unexported.contains("alwaysPub"));
+        assert!(!resolver.names_with_unexported.contains("rust_pub"));
+
+        // Snapshot round-trip rehydrates `names_with_unexported`.
+        let snap = resolver.to_snapshot_bytes().expect("snapshot");
+        let mut reloaded =
+            Resolver::from_snapshot_bytes(&snap, &manifests).expect("reload snapshot");
+        assert_eq!(
+            actual_names_with_unexported(&reloaded),
+            expected_names_with_unexported(&reloaded),
+            "rehydrated snapshot names_with_unexported must match full index"
+        );
+
+        // Delta edit: flip `flipToPriv` -> unexported, `flipToPub` -> exported,
+        // and `sharedName` in `a.ts` -> exported (while `b.ts` keeps it unexported).
+        let updated_a = extract_file(
+            "src/a.ts",
+            "function flipToPriv() { return 1; }\n\
+             export function flipToPub() { return 2; }\n\
+             export function sharedName() { return 3; }\n\
+             export function alwaysPub() { return flipToPub() + sharedName(); }\n",
+        );
+        let outcome = reloaded.update_extractions_delta(
+            std::slice::from_ref(&updated_a),
+            std::slice::from_ref(&initial_a),
+            &[],
+        );
+        assert!(
+            matches!(outcome, DeltaIndexOutcome::Applied { .. }),
+            "expected delta apply, got {outcome:?}"
+        );
+
+        let mut cold = Resolver::new();
+        cold.index_project_manifests(&manifests);
+        cold.index_extractions(&[updated_a, initial_b, initial_rs]);
+
+        assert_eq!(
+            actual_names_with_unexported(&reloaded),
+            actual_names_with_unexported(&cold),
+            "delta names_with_unexported must match cold full index"
+        );
+        assert!(reloaded.names_with_unexported.contains("flipToPriv"));
+        assert!(!reloaded.names_with_unexported.contains("flipToPub"));
+        assert!(
+            reloaded.names_with_unexported.contains("sharedName"),
+            "sharedName remains unexported in src/b.ts"
+        );
+    }
+
+    struct RecordingSink {
+        file_order: Vec<String>,
+        edges: Vec<ResolvedEdge>,
+        unresolved: Vec<UnresolvedReference>,
+        deps: BTreeMap<String, Vec<u64>>,
+    }
+
+    impl RecordingSink {
+        fn new() -> Self {
+            Self {
+                file_order: Vec::new(),
+                edges: Vec::new(),
+                unresolved: Vec::new(),
+                deps: BTreeMap::new(),
+            }
+        }
+    }
+
+    impl ResolutionChunkSink for RecordingSink {
+        fn reset_for_retry(&mut self) -> Result<(), String> {
+            self.file_order.clear();
+            self.edges.clear();
+            self.unresolved.clear();
+            self.deps.clear();
+            Ok(())
+        }
+
+        fn accept_chunk(&mut self, chunk: Vec<ChunkFileOutput<'_>>) -> Result<(), String> {
+            for item in chunk {
+                self.file_order.push(item.file_path.to_string());
+                self.deps.insert(
+                    item.file_path.to_string(),
+                    item.index_deps.iter().map(|(b, _)| *b).collect(),
+                );
+                self.edges.extend(item.edges);
+                self.unresolved.extend(item.unresolved);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn streamed_chunk_resolution_matches_serial_candidates_order_and_budget() {
+        // Build 16 files with heterogeneous sizes (to exercise LPT reordering
+        // within chunks) across 4 chunks of 4 files (to exercise overlapped
+        // next-chunk loading) with shared exported, ambiguous, and unexported
+        // symbols.
+        let mut exts = Vec::new();
+        exts.push(extract_file(
+            "src/defs_a.ts",
+            "export function uniqueHelper() { return 1; }\n\
+             export function ambigHelper() { return 2; }\n\
+             function secretHelper() { return 3; }\n\
+             export function useSecret() { return secretHelper(); }\n",
+        ));
+        exts.push(extract_file(
+            "src/defs_b.ts",
+            "export function ambigHelper() { return 4; }\n\
+             function secretHelper() { return 5; }\n\
+             export function useSecretB() { return secretHelper(); }\n",
+        ));
+        for i in 0..14 {
+            // Alternate tiny and large files so LPT visibly reorders every chunk.
+            let body = if i % 3 == 0 {
+                let mut s = String::new();
+                for j in 0..20 {
+                    s.push_str(&format!(
+                        "export function big_{i}_{j}() {{ return uniqueHelper() + ambigHelper() + secretHelper(); }}\n"
+                    ));
+                }
+                s
+            } else {
+                format!(
+                    "export function small_{i}() {{ return uniqueHelper() + ambigHelper() + secretHelper(); }}\n"
+                )
+            };
+            exts.push(extract_file(&format!("src/caller_{i:02}.ts"), &body));
+        }
+
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&exts);
+        let mut seam_state = SeamIndexState::default();
+        for ext in &exts {
+            seam_state.insert_file(ext);
+        }
+
+        let limits = ResolutionLimits::default();
+        let serial_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("1-thread pool");
+        let serial = serial_pool
+            .install(|| resolver.resolve_all_with_limits_reusing(&exts, limits, BTreeMap::new()))
+            .expect("serial resolve");
+
+        let parallel_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("4-thread pool");
+        let reused = BTreeMap::new();
+        let mut sink = RecordingSink::new();
+        let summary = parallel_pool
+            .install(|| {
+                resolver.resolve_all_streaming_from_chunks_with_limits_reusing(
+                    exts.len(),
+                    &seam_state,
+                    limits,
+                    &reused,
+                    4,
+                    |start, count| Ok(exts[start..(start + count).min(exts.len())].to_vec()),
+                    &mut sink,
+                )
+            })
+            .expect("parallel streamed resolve");
+
+        let budget_tuple =
+            |b: ResolutionBudgetUsage| (b.visits, b.retained_bytes, b.evidence_bytes);
+        let assert_edges_eq = |actual: &[ResolvedEdge], expected: &[ResolvedEdge]| {
+            assert_eq!(actual.len(), expected.len(), "edge count mismatch");
+            for (a, e) in actual.iter().zip(expected.iter()) {
+                assert_eq!(
+                    (
+                        a.source_file.as_str(),
+                        a.source_symbol.as_str(),
+                        a.target_file.as_str(),
+                        a.target_symbol.as_str(),
+                        a.edge_kind,
+                        a.resolution.as_ref(),
+                        a.confidence.0.to_bits(),
+                    ),
+                    (
+                        e.source_file.as_str(),
+                        e.source_symbol.as_str(),
+                        e.target_file.as_str(),
+                        e.target_symbol.as_str(),
+                        e.edge_kind,
+                        e.resolution.as_ref(),
+                        e.confidence.0.to_bits(),
+                    )
+                );
+            }
+        };
+
+        let expected_order: Vec<String> = exts.iter().map(|e| e.file_path.clone()).collect();
+        assert_eq!(
+            sink.file_order, expected_order,
+            "LPT chunk execution must restore original chunk output order before sink.accept_chunk"
+        );
+        assert_eq!(
+            budget_tuple(summary.budget),
+            budget_tuple(serial.budget),
+            "multi-threaded GlobalCandidateCache budget must match serial exactly"
+        );
+        assert_eq!(
+            sink.deps, serial.file_index_deps,
+            "recorded dependency buckets must match serial exactly"
+        );
+        let parallel_result = summary.finalize(sink.edges, sink.unresolved);
+        assert_edges_eq(&parallel_result.edges, &serial.result.edges);
+        assert_eq!(parallel_result.unresolved, serial.result.unresolved);
+
+        // Verify deterministic Degrade fallback when candidate_visits cap is hit.
+        let tight_limits = ResolutionLimits {
+            candidate_visits: 2,
+            on_exceed: LimitPolicy::Degrade,
+            ..ResolutionLimits::default()
+        };
+        let serial_degraded = serial_pool
+            .install(|| {
+                resolver.resolve_all_with_limits_reusing(&exts, tight_limits, BTreeMap::new())
+            })
+            .expect("serial degrade");
+        let mut degraded_sink = RecordingSink::new();
+        let degraded_summary = parallel_pool
+            .install(|| {
+                resolver.resolve_all_streaming_from_chunks_with_limits_reusing(
+                    exts.len(),
+                    &seam_state,
+                    tight_limits,
+                    &reused,
+                    4,
+                    |start, count| Ok(exts[start..(start + count).min(exts.len())].to_vec()),
+                    &mut degraded_sink,
+                )
+            })
+            .expect("parallel degrade");
+        assert!(degraded_summary.has_budget_gaps);
+        assert_eq!(degraded_sink.file_order, expected_order);
+        assert_eq!(
+            budget_tuple(degraded_summary.budget),
+            budget_tuple(serial_degraded.budget)
+        );
+        let parallel_degraded =
+            degraded_summary.finalize(degraded_sink.edges, degraded_sink.unresolved);
+        assert_edges_eq(&parallel_degraded.edges, &serial_degraded.result.edges);
+        assert_eq!(
+            parallel_degraded.unresolved,
+            serial_degraded.result.unresolved
+        );
     }
 }

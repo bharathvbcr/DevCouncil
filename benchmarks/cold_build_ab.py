@@ -64,6 +64,42 @@ def find_stage(stages: list[dict], name: str) -> dict | None:
     return None
 
 
+def find_stage_prefix(stages: list[dict], prefix: str) -> dict | None:
+    for stage in stages:
+        if str(stage.get("stage", "")).startswith(prefix):
+            return stage
+        found = find_stage_prefix(stage.get("sub", []), prefix)
+        if found is not None:
+            return found
+    return None
+
+
+def run_with_rusage(cmd: list[str]) -> tuple[int, bytes, bytes, int]:
+    """Run cmd and return (returncode, stdout, stderr, maxrss_kib)."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None and proc.stderr is not None
+    # Drain stdout/stderr concurrently via communicate? No, wait4 needs the child
+    # unreaped; use a temp file or threads to drain pipes before wait4.
+    import threading
+
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+
+    def _drain(stream, sink: list[bytes]) -> None:
+        sink.append(stream.read())
+        stream.close()
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks))
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks))
+    t_out.start()
+    t_err.start()
+    t_out.join()
+    t_err.join()
+    _, status, rusage = os.wait4(proc.pid, 0)
+    proc.returncode = os.waitstatus_to_exitcode(status)
+    return proc.returncode, b"".join(out_chunks), b"".join(err_chunks), int(rusage.ru_maxrss)
+
+
 def schedule(rounds: int) -> list[tuple[str, str]]:
     """ABBA: each arm leads in exactly half the rounds, and in each half-block."""
     if rounds < 2 or rounds % 2:
@@ -103,20 +139,28 @@ def main() -> int:
             db = state / "devmap.sqlite"
             load = os.getloadavg()
             begin = time.perf_counter()
-            done = subprocess.run([str(binaries[arm]), "--db", str(db), "--json", "--progress", "never",
-                                   "build", "--full", str(corpus)], capture_output=True)
+            returncode, stdout, stderr, peak_rss_kib = run_with_rusage(
+                [str(binaries[arm]), "--db", str(db), "--json", "--progress", "never",
+                 "build", "--full", str(corpus)]
+            )
             wall = time.perf_counter() - begin
-            if done.returncode != 0:
-                raise SystemExit(f"round {round_index} arm {arm} failed: {done.stderr.decode()[-2000:]}")
-            payload = json.loads(done.stdout.splitlines()[0])
+            if returncode != 0:
+                raise SystemExit(f"round {round_index} arm {arm} failed: {stderr.decode()[-2000:]}")
+            payload = json.loads(stdout.splitlines()[0])
             if args.index and has_index(db, args.index) != (arm == "a"):
                 raise SystemExit(f"round {round_index}: arm {arm} ended with {args.index} "
                                  f"{'present' if arm == 'b' else 'absent'}; the arms converged")
-            write = find_stage(payload["timings"]["stages"], "persist:write")
+            stages = payload["timings"]["stages"]
+            write = find_stage(stages, "persist:write")
+            resolve_stage = find_stage_prefix(stages, "resolving ")
+            resolver_index_stage = find_stage(stages, "resolver:index")
             parts = {sub["stage"]: sub["seconds"] for sub in (write or {}).get("sub", [])}
             records.append({
                 "round": round_index, "position": position, "arm": arm, "load": load,
                 "wall_s": wall,
+                "resolve_s": resolve_stage["seconds"] if resolve_stage else None,
+                "resolver_index_s": resolver_index_stage["seconds"] if resolver_index_stage else None,
+                "peak_rss_kib": peak_rss_kib,
                 "persist_write_s": write["seconds"] if write else None,
                 "persist_unresolved_s": parts.get("unresolved"),
                 "persist_commit_s": parts.get("commit"),
@@ -131,7 +175,10 @@ def main() -> int:
         raise SystemExit(f"arms or rounds disagree on what was built: {sorted(answers)}")
     if {arm: sha256(path) for arm, path in binaries.items()} != hashes:
         raise SystemExit("an executable changed during the A/B; timings invalid")
-    metrics = ("wall_s", "persist_write_s", "persist_unresolved_s", "persist_commit_s", "store_bytes")
+    metrics = (
+        "wall_s", "resolve_s", "resolver_index_s", "peak_rss_kib",
+        "persist_write_s", "persist_unresolved_s", "persist_commit_s", "store_bytes",
+    )
     summary = {
         "binaries": {arm: {"path": str(binaries[arm]), "sha256": hashes[arm]} for arm in ARMS},
         "corpus": str(corpus), "index": args.index, "rounds": args.rounds,

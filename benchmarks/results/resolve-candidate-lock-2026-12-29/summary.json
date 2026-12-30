@@ -1,0 +1,145 @@
+{
+  "binaries": {
+    "a": {
+      "path": "/tmp/devmap-baseline",
+      "sha256": "7dbc337f446345fb2d266bbe0cfdfe06721d0ea9a51ab4ee5b896dab072e10ce"
+    },
+    "b": {
+      "path": "/tmp/devmap-candidate",
+      "sha256": "fea0f67988c110542d623a5d9f4522b49695fd6d4b7bef30e1ae81d350d5545c"
+    }
+  },
+  "corpus": "/tmp/gitpulse-ff8eefbd2",
+  "index": null,
+  "rounds": 4,
+  "schedule": [
+    [
+      "a",
+      "b"
+    ],
+    [
+      "b",
+      "a"
+    ],
+    [
+      "b",
+      "a"
+    ],
+    [
+      "a",
+      "b"
+    ]
+  ],
+  "built": {
+    "files": 6138,
+    "symbols": 189673,
+    "edges": 758429,
+    "unresolved_calls": 1495560
+  },
+  "arms": {
+    "a": {
+      "wall_s": {
+        "n": 4,
+        "min": 162.4308628309991,
+        "median": 165.82665135150046,
+        "max": 167.97446183699958
+      },
+      "resolve_s": {
+        "n": 4,
+        "min": 57.606741787,
+        "median": 58.128350108999996,
+        "max": 59.296788723
+      },
+      "resolver_index_s": {
+        "n": 4,
+        "min": 11.030357198,
+        "median": 11.334734197500001,
+        "max": 12.633146358
+      },
+      "peak_rss_kib": {
+        "n": 4,
+        "min": 2414628,
+        "median": 2419252.0,
+        "max": 2428568
+      },
+      "persist_write_s": {
+        "n": 4,
+        "min": 47.656025646,
+        "median": 48.7411170345,
+        "max": 49.677556454
+      },
+      "persist_unresolved_s": {
+        "n": 4,
+        "min": 14.596243767,
+        "median": 15.1342395635,
+        "max": 15.364023216000001
+      },
+      "persist_commit_s": {
+        "n": 4,
+        "min": 0.22318297299999998,
+        "median": 0.2811842775,
+        "max": 0.48950945
+      },
+      "store_bytes": {
+        "n": 4,
+        "min": 769507328,
+        "median": 769507328.0,
+        "max": 769507328
+      }
+    },
+    "b": {
+      "wall_s": {
+        "n": 4,
+        "min": 157.47504055699937,
+        "median": 162.09070924599973,
+        "max": 163.80227057899992
+      },
+      "resolve_s": {
+        "n": 4,
+        "min": 51.624081189,
+        "median": 52.818640962,
+        "max": 53.452391402
+      },
+      "resolver_index_s": {
+        "n": 4,
+        "min": 11.340239134,
+        "median": 11.582988868000001,
+        "max": 13.319930996
+      },
+      "peak_rss_kib": {
+        "n": 4,
+        "min": 2464128,
+        "median": 2466626.0,
+        "max": 2475784
+      },
+      "persist_write_s": {
+        "n": 4,
+        "min": 46.951959659,
+        "median": 49.066332197,
+        "max": 50.812104549
+      },
+      "persist_unresolved_s": {
+        "n": 4,
+        "min": 14.327069788,
+        "median": 14.9159109385,
+        "max": 16.278626187
+      },
+      "persist_commit_s": {
+        "n": 4,
+        "min": 0.280605873,
+        "median": 0.41441349250000004,
+        "max": 0.49449148
+      },
+      "store_bytes": {
+        "n": 4,
+        "min": 769507328,
+        "median": 769507328.0,
+        "max": 769507328
+      }
+    }
+  },
+  "load_1m_range": [
+    0.7705078125,
+    2.1748046875
+  ]
+}
