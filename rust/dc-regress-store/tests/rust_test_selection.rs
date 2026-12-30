@@ -433,4 +433,42 @@ fn a_stacked_lane_gets_the_same_selection_from_blast_and_affected() {
     assert_eq!(affected_paths, blast_paths);
 }
 
+/// A change that lands in no symbol still changed its crate: the binary's
+/// integration tests and the file's inline tests are selected for it.
+#[test]
+fn a_change_outside_every_symbol_still_selects_the_rust_tests() {
+    let repo = testdir::create("unattributed-selection");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let main = |import: &str| {
+        format!(
+            "use std::{import} as _;\n\nfn main() {{}}\n\n\
+             #[cfg(test)]\nmod tests {{\n    #[test]\n    fn unit() {{}}\n}}\n"
+        )
+    };
+    std::fs::write(repo.join("src/main.rs"), main("fmt::Write")).unwrap();
+    std::fs::write(repo.join("tests/cli.rs"), "#[test]\nfn runs() {}\n").unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("src/main.rs"), main("io::Write")).unwrap();
+    git(&repo, &["commit", "-q", "-am", "swap the import"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+
+    let store = build_store(&repo, &["src/main.rs", "tests/cli.rs"]);
+    let graph = StoreGraph::new(&store, &repo).expect("StoreGraph");
+    let report = dc_regress::blast(&repo, &graph, &base, &head, 3);
+
+    assert!(report.seeds.is_empty(), "{:?}", report.seeds);
+    let paths: Vec<&str> = report.tests.iter().map(|t| t.path.as_str()).collect();
+    assert_eq!(paths, ["src/main.rs", "tests/cli.rs"], "{report:#?}");
+    assert!(!report.complete, "the change is still unattributed");
+}
+
 include!("../../testsupport/scratch.rs");

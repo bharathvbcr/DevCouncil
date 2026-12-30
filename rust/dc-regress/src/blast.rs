@@ -814,11 +814,9 @@ fn blast_change_inner<G: CodeGraph>(
     let files = roll_up_files(&impacted, &ordered, &changed_paths);
     let mut modules = roll_up_modules(&files);
 
-    let (tests, mut tests_completeness) = if seed_names.is_empty() {
-        (Vec::new(), WalkCompleteness::Complete)
-    } else {
-        graph.affected_tests(&seed_names, depth)
-    };
+    let changed_names: Vec<String> = change.files.iter().map(|file| file.path.clone()).collect();
+    let (tests, mut tests_completeness) =
+        graph.affected_tests_of_change(&seed_names, &changed_names, depth);
     if tests.is_empty() && tests_completeness.is_complete() {
         if let Some(reason) = empty_tests_incompleteness_reason(
             blobs,

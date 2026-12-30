@@ -758,6 +758,24 @@ pub trait CodeGraph {
         depth: u32,
     ) -> (Vec<blast::AffectedTestFile>, WalkCompleteness);
 
+    /// [`CodeGraph::affected_tests`] for a change, naming the files it touched
+    /// as well as its seeds: a graph with a selection rule over files applies it
+    /// to a file the change landed in no symbol of. The default has no such
+    /// rule and answers from the seeds alone.
+    fn affected_tests_of_change(
+        &self,
+        seeds: &[String],
+        changed_files: &[String],
+        depth: u32,
+    ) -> (Vec<blast::AffectedTestFile>, WalkCompleteness) {
+        let _ = changed_files;
+        if seeds.is_empty() {
+            (Vec::new(), WalkCompleteness::Complete)
+        } else {
+            self.affected_tests(seeds, depth)
+        }
+    }
+
     /// The reader this graph resolves its spans' basis through, if it has
     /// one. An analysis handed a graph that reads the same repository through
     /// the same program reads blobs through it too, so a blob the graph

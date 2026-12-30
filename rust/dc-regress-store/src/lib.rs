@@ -1110,7 +1110,16 @@ impl CodeGraph for StoreGraph<'_> {
         seeds: &[String],
         depth: u32,
     ) -> (Vec<AffectedTestFile>, WalkCompleteness) {
-        if seeds.is_empty() {
+        self.affected_tests_of_change(seeds, &[], depth)
+    }
+
+    fn affected_tests_of_change(
+        &self,
+        seeds: &[String],
+        changed_files: &[String],
+        depth: u32,
+    ) -> (Vec<AffectedTestFile>, WalkCompleteness) {
+        if seeds.is_empty() && !changed_files.iter().any(|file| file.ends_with(".rs")) {
             return (Vec::new(), WalkCompleteness::Complete);
         }
         // `affected_tests` refuses more than `MAX_NEIGHBOR_TARGETS` targets
@@ -1247,7 +1256,10 @@ impl CodeGraph for StoreGraph<'_> {
             })
             .collect();
 
-        let by_file = rust_seeds_by_file(seeds);
+        let mut by_file = rust_seeds_by_file(seeds);
+        for file in changed_files.iter().filter(|file| file.ends_with(".rs")) {
+            by_file.entry(file.clone()).or_default();
+        }
         if !by_file.is_empty() {
             let (added, gaps) = RustSelection {
                 engine: &engine,
