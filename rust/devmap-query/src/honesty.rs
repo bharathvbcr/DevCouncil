@@ -469,7 +469,8 @@ impl HonestyEnvelope {
                         Some(pattern_recovered),
                         format!(
                             "{pattern_recovered} file(s) were pattern-recovered without a full \
-                             AST, so their symbols are absent from structural clone detection"
+                             AST, so their symbols and literals may be incomplete or absent from \
+                             structural queries"
                         ),
                     );
                 }
@@ -479,7 +480,8 @@ impl HonestyEnvelope {
                         Some(parse_failed),
                         format!(
                             "{parse_failed} file(s) failed to parse without an AST, so their \
-                             symbols are absent from structural clone detection"
+                             symbols and literals may be incomplete or absent from structural \
+                             queries"
                         ),
                     );
                 }

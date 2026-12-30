@@ -257,6 +257,25 @@ struct DeferredAttributionGap {
     trailing_caveat: Option<crate::honesty::HonestyCaveat>,
 }
 
+/// Test files a caller selects beyond the inbound walk, and what it could not
+/// check while selecting them. See [`StoreQueryEngine::affected_tests_selecting`].
+#[derive(Debug, Default)]
+pub struct TestSelection {
+    pub added: Vec<AffectedTest>,
+    pub gaps: Vec<String>,
+}
+
+/// A caller's selection, given the walk's seeds and the tests it reached.
+type SelectTests<'w> = dyn Fn(&[String], &[AffectedTest]) -> TestSelection + 'w;
+
+/// What an `affected_tests` caller brings to the walk, each part optional.
+#[derive(Default)]
+struct AffectedExtras<'w> {
+    test_symbols: Option<&'w std::collections::HashSet<String>>,
+    cursor: Option<&'w BlastBandCursor>,
+    select: Option<&'w SelectTests<'w>>,
+}
+
 impl<'a> StoreQueryEngine<'a> {
     pub fn new(store: &'a Store) -> Self {
         Self {
@@ -3767,6 +3786,7 @@ path, or `file::symbol` for both `from` and `to`"
                         qualify_response(&mut definition.callers, note);
                         qualify_response(&mut definition.callees, note);
                     }
+                    report.completeness.push_legacy_reason(note);
                 },
             )
         })
@@ -3793,26 +3813,42 @@ path, or `file::symbol` for both `from` and `to`"
             validate_blast_cursor_generation(cursor, latest)?;
         }
         let budget = explore_budget(token_budget);
-        let empty = |reason: String| ExploreReport {
-            index_state: IndexState::Ready,
-            recovery_action: None,
-            query: query.to_string(),
-            definitions: unavailable_response(ResolutionAvailability::Unavailable {
+        let empty = |reason: String| {
+            let definitions = unavailable_response(ResolutionAvailability::Unavailable {
                 reason: reason.clone(),
-            }),
-            limit: u32::try_from(limit).unwrap_or(u32::MAX),
-            blast_radius: BlastRadius {
+            });
+            let blast_radius = BlastRadius {
                 seeds: Vec::new(),
                 unmatched_targets: Vec::new(),
-                layers: unavailable_response(ResolutionAvailability::Unavailable { reason }),
+                layers: unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.clone(),
+                }),
                 seeds_total: 0,
                 seeds_omitted: 0,
                 total_impacted: 0,
                 nodes_omitted: 0,
                 next_cursor: None,
-            },
-            budget,
-            scope: None,
+            };
+            let mut completeness = CompositeCompleteness::from_responses([
+                ResponseCompleteness::from(&definitions),
+                ResponseCompleteness::from(&blast_radius.layers),
+            ]);
+            completeness.push_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::CoverageGap,
+                None,
+                reason,
+            ));
+            ExploreReport {
+                index_state: IndexState::Ready,
+                recovery_action: None,
+                completeness,
+                query: query.to_string(),
+                definitions,
+                limit: u32::try_from(limit).unwrap_or(u32::MAX),
+                blast_radius,
+                budget,
+                scope: None,
+            }
         };
         if query.trim().is_empty() {
             return Ok(empty("explore requires a non-empty query".to_string()));
@@ -4099,9 +4135,18 @@ path, or `file::symbol` for both `from` and `to`"
                 definitions.shown, definitions.total,
             ));
         }
+        let mut inner_responses = Vec::with_capacity(2 + definitions.items.len() * 2);
+        inner_responses.push(ResponseCompleteness::from(&definitions));
+        inner_responses.push(ResponseCompleteness::from(&blast_radius.layers));
+        for definition in &definitions.items {
+            inner_responses.push(ResponseCompleteness::from(&definition.callers));
+            inner_responses.push(ResponseCompleteness::from(&definition.callees));
+        }
+        let completeness = CompositeCompleteness::from_responses(inner_responses);
         Ok(ExploreReport {
             index_state: IndexState::Ready,
             recovery_action: None,
+            completeness,
             query: query.to_string(),
             definitions,
             limit: u32::try_from(limit).unwrap_or(u32::MAX),
@@ -4130,7 +4175,13 @@ path, or `file::symbol` for both `from` and `to`"
         max_depth: usize,
     ) -> anyhow::Result<AffectedTestsReport> {
         self.exit(|| {
-            self.affected_tests_inner(targets, token_budget, min_confidence, max_depth, None, None)
+            self.affected_tests_inner(
+                targets,
+                token_budget,
+                min_confidence,
+                max_depth,
+                AffectedExtras::default(),
+            )
         })
     }
 
@@ -4150,8 +4201,38 @@ path, or `file::symbol` for both `from` and `to`"
                 token_budget,
                 min_confidence,
                 max_depth,
-                None,
-                cursor,
+                AffectedExtras {
+                    cursor,
+                    ..AffectedExtras::default()
+                },
+            )
+        })
+    }
+
+    /// [`Self::affected_tests_with_cursor`] with tests the caller selects beyond
+    /// the walk. `select` is handed the walk's seeds and every test the walk
+    /// reached, before any cut; what it adds is ranked and cut to the budget
+    /// with them, so one set of counters describes the whole list.
+    pub fn affected_tests_selecting(
+        &self,
+        targets: &[String],
+        token_budget: u32,
+        min_confidence: f32,
+        max_depth: usize,
+        cursor: Option<&BlastBandCursor>,
+        select: &SelectTests<'_>,
+    ) -> anyhow::Result<AffectedTestsReport> {
+        self.exit(|| {
+            self.affected_tests_inner(
+                targets,
+                token_budget,
+                min_confidence,
+                max_depth,
+                AffectedExtras {
+                    cursor,
+                    select: Some(select),
+                    ..AffectedExtras::default()
+                },
             )
         })
     }
@@ -4173,8 +4254,10 @@ path, or `file::symbol` for both `from` and `to`"
                 token_budget,
                 min_confidence,
                 max_depth,
-                Some(test_symbols),
-                None,
+                AffectedExtras {
+                    test_symbols: Some(test_symbols),
+                    ..AffectedExtras::default()
+                },
             )
         })
     }
@@ -4188,9 +4271,13 @@ path, or `file::symbol` for both `from` and `to`"
         token_budget: u32,
         min_confidence: f32,
         max_depth: usize,
-        preloaded_test_symbols: Option<&std::collections::HashSet<String>>,
-        cursor: Option<&BlastBandCursor>,
+        extras: AffectedExtras<'_>,
     ) -> anyhow::Result<AffectedTestsReport> {
+        let AffectedExtras {
+            test_symbols: preloaded_test_symbols,
+            cursor,
+            select,
+        } = extras;
         devmap_store::checked_min_confidence(min_confidence)?;
         validate_blast_cursor_bounds(cursor)?;
         let layer_budget = token_budget / 2;
@@ -4297,16 +4384,36 @@ path, or `file::symbol` for both `from` and `to`"
                 depth,
                 reached_symbols: u32::try_from(symbols.len()).unwrap_or(u32::MAX),
                 symbols: symbols.into_iter().take(AFFECTED_SYMBOL_SAMPLE).collect(),
+                reason: None,
             })
             .collect();
+        // What the walk itself could not answer is judged on what it found.
+        let walk_found_none = tests.is_empty();
+        let mut selection_gaps = Vec::new();
+        if let Some(select) = select {
+            let seeds: Vec<String> = walk
+                .seeds
+                .iter()
+                .map(|(symbol, _)| symbol.clone())
+                .collect();
+            let selection = select(&seeds, &tests);
+            let held: BTreeSet<String> = tests.iter().map(|test| test.path.clone()).collect();
+            tests.extend(
+                selection
+                    .added
+                    .into_iter()
+                    .filter(|test| !held.contains(&test.path)),
+            );
+            selection_gaps = selection.gaps;
+        }
         // Nearest first, then alphabetically — ranked before the budgeter cuts.
         tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
         let mut response = budget_take(tests, list_budget, affected_test_tokens);
         if let Some(reason) = walk.unavailable_reason() {
-            if walk.unresolved_seeds || response.items.is_empty() {
+            if walk.unresolved_seeds || walk_found_none || response.items.is_empty() {
                 response.resolution = ResolutionAvailability::Unavailable { reason };
             }
-        } else if walk.every_start_is_blind && response.items.is_empty() {
+        } else if walk.every_start_is_blind && (walk_found_none || response.items.is_empty()) {
             let detail = walk
                 .call_blind_caveat
                 .as_ref()
@@ -4333,6 +4440,11 @@ path, or `file::symbol` for both `from` and `to`"
         // A test list derived from a walk that stopped early is a lower bound,
         // and the counters above cannot say so — they describe the budget.
         response.merge_honesty(walk.honesty_summary());
+        let mut unchecked = crate::honesty::HonestySummary::default();
+        for gap in selection_gaps {
+            unchecked.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, gap);
+        }
+        response.merge_honesty(unchecked);
         let blast_radius = walk.into_radius_paginated(layer_budget, cursor, index.generation());
         let completeness = CompositeCompleteness::from_responses([
             ResponseCompleteness::from(&response),
@@ -6653,6 +6765,14 @@ path, or `file::symbol` for both `from` and `to`"
         }
         self.exit(|| {
             if self.require_built_generation()?.is_none() {
+                let envelope = crate::honesty::HonestyEnvelope::with_freshness(
+                    SourceFreshness::default(),
+                )
+                .with_coverage_gap(
+                    crate::honesty::HonestyCategory::CoverageGap,
+                    None,
+                    "no persisted generation is available",
+                );
                 return Ok(LiteralReport {
                     index_state: IndexState::Unbuilt,
                     recovery_action: Some(self.index_recovery_action()),
@@ -6662,9 +6782,13 @@ path, or `file::symbol` for both `from` and `to`"
                     shown: 0,
                     hidden: 0,
                     total: 0,
-                    truncated: false,
                     tokens_used: 0,
-                    walk_incomplete: Some("no persisted generation is available".to_string()),
+                    completeness: CompositeCompleteness {
+                        truncated: false,
+                        walk_incomplete: envelope.walk_incomplete(),
+                        honesty: envelope.honesty,
+                        source_freshness: envelope.source_freshness,
+                    },
                     recovery: None,
                 });
             }
@@ -6674,6 +6798,14 @@ path, or `file::symbol` for both `from` and `to`"
                 self.store.search_literals(query, exact, LITERAL_PAGE_CAP)?
             };
             let Some(page) = page else {
+                let envelope = crate::honesty::HonestyEnvelope::with_freshness(
+                    SourceFreshness::default(),
+                )
+                .with_coverage_gap(
+                    crate::honesty::HonestyCategory::CoverageGap,
+                    None,
+                    "no persisted generation is available",
+                );
                 return Ok(LiteralReport {
                     index_state: IndexState::Unbuilt,
                     recovery_action: Some(self.index_recovery_action()),
@@ -6683,9 +6815,13 @@ path, or `file::symbol` for both `from` and `to`"
                     shown: 0,
                     hidden: 0,
                     total: 0,
-                    truncated: false,
                     tokens_used: 0,
-                    walk_incomplete: Some("no persisted generation is available".to_string()),
+                    completeness: CompositeCompleteness {
+                        truncated: false,
+                        walk_incomplete: envelope.walk_incomplete(),
+                        honesty: envelope.honesty,
+                        source_freshness: envelope.source_freshness,
+                    },
                     recovery: None,
                 });
             };
@@ -6719,12 +6855,20 @@ path, or `file::symbol` for both `from` and `to`"
             let shown = u32::try_from(items.len()).unwrap_or(u32::MAX);
             let total = page.total;
             let hidden = total.saturating_sub(shown);
-            let walk_incomplete =
-                (shown == u32::try_from(fetched).unwrap_or(u32::MAX) && total > shown).then(|| {
-                    format!(
+            let mut envelope = crate::honesty::HonestyEnvelope::with_freshness(
+                SourceFreshness::default(),
+            )
+            .with_store_analysis_status(self.store)
+            .with_store_pattern_recovered(self.store);
+            if shown == u32::try_from(fetched).unwrap_or(u32::MAX) && total > shown {
+                envelope.push_caveat(crate::honesty::HonestyCaveat::WalkCap {
+                    category: crate::honesty::HonestyCategory::NodeLimit,
+                    count: Some(LITERAL_PAGE_CAP),
+                    message: format!(
                         "literal page cap of {LITERAL_PAGE_CAP} cut the read; {total} sites match and {fetched} were loaded"
-                    )
+                    ),
                 });
+            }
             Ok(LiteralReport {
                 index_state: IndexState::Ready,
                 recovery_action: None,
@@ -6734,9 +6878,13 @@ path, or `file::symbol` for both `from` and `to`"
                 shown,
                 hidden,
                 total,
-                truncated: hidden > 0,
                 tokens_used,
-                walk_incomplete,
+                completeness: CompositeCompleteness {
+                    truncated: hidden > 0,
+                    walk_incomplete: envelope.walk_incomplete(),
+                    honesty: envelope.honesty,
+                    source_freshness: envelope.source_freshness,
+                },
                 recovery: (total == 0).then(|| crate::recovery::literals_empty_hint(query, exact)),
             })
         })
@@ -7117,6 +7265,7 @@ path, or `file::symbol` for both `from` and `to`"
                 depth,
                 reached_symbols: u32::try_from(symbols.len()).unwrap_or(u32::MAX),
                 symbols: symbols.into_iter().take(AFFECTED_SYMBOL_SAMPLE).collect(),
+                reason: None,
             })
             .collect();
         tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));

@@ -323,12 +323,41 @@ pub struct Owner {
     pub email: String,
 }
 
+/// Why a test file was added beyond the base inbound call-graph walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AffectedTestReason {
+    /// Found by retrying the inbound walk at deeper depth for a changed Rust
+    /// file whose initial walk found zero tests.
+    DeepWalk,
+    /// Inline unit tests (`#[cfg(test)]` / `#[test]`) inside a changed Rust file.
+    InlineTests,
+    /// Integration test target of a binary crate in the same Cargo workspace
+    /// that transitively depends on a changed Rust crate.
+    CargoBinaryIntegration,
+}
+
+impl AffectedTestReason {
+    /// Stable snake_case label matching the serialized JSON form.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DeepWalk => "deep_walk",
+            Self::InlineTests => "inline_tests",
+            Self::CargoBinaryIntegration => "cargo_binary_integration",
+        }
+    }
+}
+
 /// A test file the inbound walk reached.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AffectedTestFile {
     pub path: String,
     /// Shortest distance from any seed.
     pub distance: u32,
+    /// Provenance reason when widened beyond the base call-graph walk.
+    /// Omitted for tests reached directly by the base inbound call graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<AffectedTestReason>,
 }
 
 fn default_index_state() -> String {
@@ -785,11 +814,20 @@ fn blast_change_inner<G: CodeGraph>(
     let files = roll_up_files(&impacted, &ordered, &changed_paths);
     let mut modules = roll_up_modules(&files);
 
-    let (tests, tests_completeness) = if seed_names.is_empty() {
-        (Vec::new(), WalkCompleteness::Complete)
-    } else {
-        graph.affected_tests(&seed_names, depth)
-    };
+    let changed_names: Vec<String> = change.files.iter().map(|file| file.path.clone()).collect();
+    let (tests, mut tests_completeness) =
+        graph.affected_tests_of_change(&seed_names, &changed_names, depth);
+    if tests.is_empty() && tests_completeness.is_complete() {
+        if let Some(reason) = empty_tests_incompleteness_reason(
+            blobs,
+            until,
+            &ordered,
+            &change.files,
+            &significant_unattributed,
+        ) {
+            tests_completeness = WalkCompleteness::incomplete(reason);
+        }
+    }
     let tests_incomplete = tests_completeness.is_incomplete();
     match tests_completeness {
         WalkCompleteness::Complete => {}
@@ -841,6 +879,64 @@ fn blast_change_inner<G: CodeGraph>(
         unavailable,
     )
     .with_walk_caveats(walk_caveats)
+}
+
+/// When the affected-test list is empty and the walk otherwise reported
+/// complete, fail closed if changed lines live in an unreached implicit
+/// initializer (`func init()` in Go) or a Rust file carrying inline tests.
+fn empty_tests_incompleteness_reason(
+    blobs: &BlobReader,
+    until: &str,
+    seeds: &[SeedSymbol],
+    changed_files: &[FileChange],
+    significant_unattributed: &[&UnattributedChange],
+) -> Option<String> {
+    // 1. Go `func init()` runs automatically at package initialization with no
+    //    inbound call edges.
+    if seeds.iter().any(|seed| {
+        seed.file_path.ends_with(".go")
+            && (seed.qualified_name.ends_with("::init") || seed.qualified_name == "init")
+    }) {
+        return Some(
+            "changed symbol is an implicit Go func init() initializer with no inbound call edges"
+                .to_string(),
+        );
+    }
+
+    let mut active_files: BTreeSet<&str> = seeds.iter().map(|s| s.file_path.as_str()).collect();
+    for entry in significant_unattributed {
+        active_files.insert(entry.path.as_str());
+    }
+    if active_files.is_empty() {
+        return None;
+    }
+
+    for file in changed_files {
+        if !active_files.contains(file.path.as_str()) {
+            continue;
+        }
+        if file.path.ends_with(".go") {
+            if let Ok(resolved) = blobs.read(until, &file.path) {
+                if resolved.content.contains("func init(") {
+                    return Some(format!(
+                        "changed Go file {} contains an implicit func init() initializer not reached by the call graph",
+                        file.path
+                    ));
+                }
+            }
+        } else if file.path.ends_with(".rs") {
+            if let Ok(resolved) = blobs.read(until, &file.path) {
+                if crate::rust_tests::has_inline_tests(&resolved.content) {
+                    return Some(format!(
+                        "changed Rust file {} contains inline tests not reached by the call graph",
+                        file.path
+                    ));
+                }
+            }
+        }
+    }
+
+    None
 }
 
 /// What placing every changed file accumulates: the seed symbols, the
@@ -2237,6 +2333,7 @@ mod tests {
             &[AffectedTestFile {
                 path: "tests/f.rs".into(),
                 distance: 1,
+                reason: None,
             }],
             &[FileChange {
                 path: "src/lib.rs".into(),
@@ -2258,6 +2355,7 @@ mod tests {
             &[AffectedTestFile {
                 path: "tests/f.rs".into(),
                 distance: 1,
+                reason: None,
             }],
             &[FileChange {
                 path: "tests/f.rs".into(),

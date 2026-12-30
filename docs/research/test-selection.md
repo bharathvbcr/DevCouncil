@@ -2,9 +2,9 @@
 
 - **Study ID**: `test-selection`
 - **Repository**: `DevCouncil`
-- **Flag**: `DEVMAP_EXP_TEST_SELECTION` (environment variable, reserved for the one prototype stage 2 allows; stage 1 measures shipped code and needs no flag)
-- **Code references**: `benchmarks/test-selection/`, `rust/dc-regress-store/src/lib.rs` (`StoreGraph::affected_tests`), `rust/devmap-cli/src/commands/{blast,affected}.rs`
-- **Status**: `active`
+- **Flag**: `DEVMAP_EXP_TEST_SELECTION` (removed: the rule is the default for Rust and no binary reads the variable any more)
+- **Code references**: `benchmarks/test-selection/`, `rust/dc-regress/src/rust_tests.rs`, `rust/dc-regress-store/src/lib.rs` (`StoreGraph::affected_tests`, `affected_tests_with_rust_selection`)
+- **Status**: `adopt`
 - **Owning loop**: `dc-regress`
 
 The sections up to and including "Refuting result" were committed before any
@@ -205,8 +205,8 @@ had at least one of these causes:
 
 ### The prototype
 
-`rust/devmap-cli/src/commands/test_widen.rs`, on only when
-`DEVMAP_EXP_TEST_SELECTION=1`, has one rule per cause: walk to depth 16 when the
+`rust/devmap-cli/src/commands/test_widen.rs` (since removed), on only when
+`DEVMAP_EXP_TEST_SELECTION=1`, had one rule per cause: walk to depth 16 when the
 first walk finds no test; select a changed Rust file that has inline tests; and
 select the `tests/` of every Cargo package that builds a binary from the changed
 package, directly or through workspace dependencies. With the flag off, the
@@ -302,9 +302,12 @@ faults would have missed none of them.
 ## Decision
 
 **Study verdict: H1 and H3 refuted, H2 supported. The prototype met all five
-adoption conditions: adopt, for Rust, as specified below. Ledger status: `active`
-pending a graduation PR**, because this ledger's `adopt` requires the flag to be
-gone from the code.
+adoption conditions: adopt, for Rust, as specified below. Ledger status:
+`adopt`**: the rule ships in `rust/dc-regress/src/rust_tests.rs` and the flag is
+gone from the code. What the shipped selector lists, against the prototype, is in
+[`benchmarks/test-selection/results/2026-12-30-shipped-selection.md`](../../benchmarks/test-selection/results/2026-12-30-shipped-selection.md).
+It lists a `[[test]]` target where the prototype listed the target's module
+files, and its false-green rate has not been measured again.
 
 **Owner decision, 2026-12-25: adopt, for Rust.** The handover spec below is
 released to the owning loops.
@@ -352,4 +355,6 @@ and `affected`, and served the same by the CLI, the daemon and MCP.** Beyond wha
 **Accept when** `benchmarks/test-selection` reproduces the prototype's selections
 on `ripgrep` and `just`, apart from differences these fixes explain, the other
 seven repositories' selections do not change, and each defect above has a test.
-Then remove the flag and set the ledger to `adopt`.
+Then remove the flag and set the ledger to `adopt`. Met on 2026-12-30: the only
+files the shipped selector no longer lists on `ripgrep` and `just` are support
+modules of their `[[test]]` targets, and the other seven are unchanged.

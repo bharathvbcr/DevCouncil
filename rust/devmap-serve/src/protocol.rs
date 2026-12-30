@@ -3923,13 +3923,29 @@ pub(crate) fn dispatch_with_stacked(
             min_confidence,
             min_rung,
             cursor,
-        } => Ok(serde_json::to_value(engine.affected_tests_with_cursor(
-            &targets,
-            budget,
-            min_confidence.max(rung_floor(&min_rung)),
-            depth,
-            cursor.as_ref(),
-        )?)?),
+        } => {
+            let effective_min_conf = min_confidence.max(rung_floor(&min_rung));
+            let repo_root = match stacked {
+                Some(stacked) => Some(stacked.worktree_root().to_path_buf()),
+                None => store
+                    .latest_generation_repo_root()
+                    .ok()
+                    .flatten()
+                    .map(std::path::PathBuf::from),
+            };
+            let report = dc_regress_store::affected_tests_with_rust_selection(
+                &engine,
+                store,
+                stacked,
+                repo_root.as_deref(),
+                &targets,
+                budget,
+                effective_min_conf,
+                depth,
+                cursor.as_ref(),
+            )?;
+            Ok(serde_json::to_value(report)?)
+        }
         IpcCommand::Suspects {
             symptom,
             since,

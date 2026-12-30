@@ -151,6 +151,7 @@ mod secret_paths_stay_out_of_answers_and_artifacts;
 mod seed_stacked_collects_bases;
 mod semantic_conflicts_cli;
 mod shipped_skills_name_only_real_devmap_surface;
+mod slice_pr_and_ast_envelopes;
 mod small_native_stack;
 mod sqlite_delta_reuse;
 mod standalone_namespace;

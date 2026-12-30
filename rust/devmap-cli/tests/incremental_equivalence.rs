@@ -2064,6 +2064,12 @@ fn lsp_build_json_reports_skipped_languages_for_uncovered_files() {
                 && row["sites"].as_u64().unwrap_or(0) >= 1),
         "expected php in lsp.skipped_languages, got: {skipped:?}"
     );
+    assert_eq!(
+        parsed["lsp"]["sites_shadowed"].as_u64(),
+        Some(0),
+        "{}",
+        parsed["lsp"]
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -1415,6 +1415,8 @@ pub struct ExploreReport {
     pub index_state: IndexState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_action: Option<RecoveryAction>,
+    #[serde(flatten)]
+    pub completeness: CompositeCompleteness,
     pub query: String,
     /// Ranked before truncation, and `total` is the measured match count for
     /// the whole index — not the size of the page the budget could show.
@@ -1428,6 +1430,16 @@ pub struct ExploreReport {
     /// an unscoped answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
+}
+
+impl CompletenessReport for ExploreReport {
+    fn completeness(&self) -> &CompositeCompleteness {
+        &self.completeness
+    }
+
+    fn completeness_mut(&mut self) -> &mut CompositeCompleteness {
+        &mut self.completeness
+    }
 }
 
 /// One place a string literal is written, and the symbol that encloses it.
@@ -1462,18 +1474,27 @@ pub struct LiteralReport {
     pub index_state: IndexState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_action: Option<RecoveryAction>,
+    #[serde(flatten)]
+    pub completeness: CompositeCompleteness,
     pub query: String,
     pub exact: bool,
     pub items: Vec<LiteralSite>,
     pub shown: u32,
     pub hidden: u32,
     pub total: u32,
-    pub truncated: bool,
     pub tokens_used: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub walk_incomplete: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryHint>,
+}
+
+impl CompletenessReport for LiteralReport {
+    fn completeness(&self) -> &CompositeCompleteness {
+        &self.completeness
+    }
+
+    fn completeness_mut(&mut self) -> &mut CompositeCompleteness {
+        &mut self.completeness
+    }
 }
 
 /// A test file the inbound walk reached, and how far away it was.
@@ -1487,6 +1508,9 @@ pub struct AffectedTest {
     /// exact count.
     pub symbols: Vec<String>,
     pub reached_symbols: u32,
+    /// Provenance reason when widened beyond the base inbound call-graph walk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Test files reachable through the inbound blast radius of some targets.
@@ -1838,6 +1862,8 @@ mod composite_completeness_tests {
         assert_impl::<DiagnosticsReport>();
         assert_impl::<PreviewReport>();
         assert_impl::<AffectedTestsReport>();
+        assert_impl::<ExploreReport>();
+        assert_impl::<LiteralReport>();
     }
 
     #[test]

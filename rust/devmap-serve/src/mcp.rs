@@ -3051,7 +3051,7 @@ or line range.",
             }),
         ),
         "suspects" => (
-            "Which commits since a known-good revision could have caused a symptom. Runs the graph first and git second: the symptom names a symbol, the graph names everything that symbol transitively *depends on*, and only the byte spans of those symbols are blamed — a file's other lines cannot have caused this failure. The direction is deliberate and is the opposite of `devmap_blast`: a symptom is caused by its own body or by what it calls, never by its callers. An empty `suspects` with `complete: true` is a finding; with `complete: false` it is not, and `unavailable` says what could not be examined.",
+            "Which commits since a known-good revision could have caused a symptom. Runs the graph first and git second: the symptom names a symbol, the graph names everything that symbol transitively *depends on*, and the byte spans of those symbols are blamed. When the symptom is ambiguous (up to 32 matches are unioned), its cone holds 8 symbols or fewer, or no commit touched the cone, the blame recency of every line of the symptom's file is fused in: a commit found only there has evidence `unknown` and `touched` is empty. The direction is deliberate and is the opposite of `devmap_blast`: a symptom is caused by its own body or by what it calls, never by its callers. An empty `suspects` with `complete: true` is a finding; with `complete: false` it is not, and `unavailable` says what could not be examined.",
             json!({
                 "type": "object",
                 "properties": {
@@ -4003,7 +4003,7 @@ Candidate list to verify, not a delete list.",
         "preview" => devmap_query::contract::preview_output_schema(false),
         // Fields transcribed from `ExploreReport` in `devmap-query/src/model.rs`;
         // `required` names only what that struct always serializes.
-        "explore" => json!({
+        "explore" => devmap_query::contract::with_composite_completeness_schema(json!({
             "type": "object",
             "properties": {
                 "index_state": {"type": "string",
@@ -4030,7 +4030,7 @@ Candidate list to verify, not a delete list.",
             },
             "required": ["index_state", "query", "definitions", "limit", "blast_radius", "budget"],
             "additionalProperties": true
-        }),
+        })),
         // Fields transcribed from `AffectedTestsReport`.
         "affected" => devmap_query::contract::with_composite_completeness_schema(json!({
             "type": "object",
@@ -4067,10 +4067,13 @@ Candidate list to verify, not a delete list.",
                     "description": "Exact qualified symbol ID(s) or file node(s) analyzed. \
         Empty when the analysis was refused before resolving a single target."},
                 "suspects": {"type": "array",
-                    "description": "Ranked most-suspect first. `evidence` is the primary key and \
-        is a class, not a weight: `body_changed` beats `unknown` beats `moved_only`, and no \
-        amount of churn promotes a pure move above a proven behaviour change. `score` is a \
-        scaled integer comparable only within this report."},
+                    "description": "Ranked most-suspect first. `evidence` is a class, not a \
+        weight: `body_changed` beats `unknown` beats `moved_only`. Where symptom-file blame is \
+        fused in (see the tool description), rows sort by `score` first and `evidence` second. \
+        Otherwise they sort by `evidence` first and `score` second, so no amount of churn \
+        promotes a pure move above a proven behaviour change. `score` is a scaled integer \
+        comparable only within this report. A row whose `touched` is empty came from the \
+        symptom file's blame alone, and its `nearest_distance` is omitted."},
                 "cone_size": {"type": "integer",
                     "description": "Symbols the symptom transitively depends on."},
                 "blamed_symbols": {"type": "integer",
@@ -4701,7 +4704,7 @@ Candidate list to verify, not a delete list.",
                          "repos_total", "unavailable", "complete", "queued_ms"],
             "additionalProperties": true
         }),
-        "literals" => json!({
+        "literals" => devmap_query::contract::with_composite_completeness_schema(json!({
             "type": "object",
             "properties": {
                 "index_state": {"type": "string",
@@ -4723,14 +4726,14 @@ Candidate list to verify, not a delete list.",
                 "truncated": {"type": "boolean"},
                 "tokens_used": {"type": "integer"},
                 "walk_incomplete": {"type": ["string", "null"],
-                    "description": "Set when the page cap cut the read, so hidden includes sites \
-        this page never loaded, or when no generation was available."},
+                    "description": "Set when the page cap cut the read, corpus files had parse or \
+        pattern-recovery gaps, or no generation was available."},
                 "recovery": recovery_schema()
             },
             "required": ["index_state", "query", "exact", "items", "shown", "hidden", "total",
                 "truncated", "tokens_used"],
             "additionalProperties": true
-        }),
+        })),
         "doc_drift" => json!({
             "type": "object",
             "properties": {
@@ -10001,6 +10004,8 @@ mod cache_open_stat_and_poison_tests {
             "affected",
             "diff_check",
             "arch_check",
+            "explore",
+            "literals",
         ];
 
         // Explicit, documented exemption list for non-composite utility tools
@@ -10025,8 +10030,6 @@ mod cache_open_stat_and_poison_tests {
             "ask_evidence",
             "skeleton",
             "clones",
-            "explore",
-            "literals",
             "doc_drift",
             "suspects",
             "workspace_search",
@@ -10170,9 +10173,25 @@ mod cache_open_stat_and_poison_tests {
             .preview("src/demo.py", "def f():\n    return 1\n", 2000, 0.5)
             .unwrap();
         let mut preview_val = serde_json::to_value(&preview).unwrap();
-        preview_val["repository"] = attribution;
+        preview_val["repository"] = attribution.clone();
         assert_eq!(
             super::structured_content_violation("devmap_preview", &preview_val),
+            None
+        );
+
+        let explore = engine.explore("missing_sym", 5, 2000, 0.0, 2).unwrap();
+        let mut explore_val = serde_json::to_value(&explore).unwrap();
+        explore_val["repository"] = attribution.clone();
+        assert_eq!(
+            super::structured_content_violation("devmap_explore", &explore_val),
+            None
+        );
+
+        let literals = engine.literals("missing_lit", false, 2000).unwrap();
+        let mut literals_val = serde_json::to_value(&literals).unwrap();
+        literals_val["repository"] = attribution;
+        assert_eq!(
+            super::structured_content_violation("devmap_literals", &literals_val),
             None
         );
     }
@@ -11337,6 +11356,31 @@ mod cache_open_stat_and_poison_tests {
             json!(-32602),
             "truly unknown tool must still return -32602: {unknown_reply}"
         );
+    }
+
+    /// `suspects` fuses symptom-file blame into some answers, so its published
+    /// text must say so and state both sort orders.
+    #[test]
+    fn suspects_publishes_the_fused_ranking_it_answers_with() {
+        let (description, _) = super::describe("suspects");
+        assert!(!description.contains("cannot have caused"), "{description}");
+        for wanted in ["symptom's file", "`touched` is empty", "ambiguous"] {
+            assert!(
+                description.contains(wanted),
+                "missing {wanted:?}: {description}"
+            );
+        }
+        let suspects = super::describe_output("suspects");
+        let rows = suspects["properties"]["suspects"]["description"]
+            .as_str()
+            .expect("suspects description");
+        for wanted in [
+            "`score` first",
+            "`evidence` first",
+            "`nearest_distance` is omitted",
+        ] {
+            assert!(rows.contains(wanted), "missing {wanted:?}: {rows}");
+        }
     }
 
     #[test]
