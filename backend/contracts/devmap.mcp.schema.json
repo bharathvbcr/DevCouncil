@@ -2243,6 +2243,18 @@
             "maxLength": 4096,
             "type": "string"
           },
+          "block_on_1hop": {
+            "default": false,
+            "description": "When true, treat 1-hop caller/callee adjacency links as hard batch-splitting conflicts in conflict_matrix instead of soft ordering advisories.",
+            "type": "boolean"
+          },
+          "budget_ms": {
+            "default": 15000,
+            "description": "Wall-clock planning budget in milliseconds (1 to 300000, default 15000). Daemon IPC and MCP calls remain capped by the 30s daemon query timeout; standalone CLI invocations support the full budget range.",
+            "maximum": 300000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "external_conflicts": {
             "description": "Optional caller-supplied external (non-CSR) conflict pairs, such as results from git merge-tree.",
             "items": {
