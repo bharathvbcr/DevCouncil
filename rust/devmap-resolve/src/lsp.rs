@@ -70,7 +70,7 @@ pub struct LspEnrichmentConfig {
     /// Optional `PATH` override for server binary discovery; `None` reads the
     /// process `PATH`.
     pub path_override: Option<std::ffi::OsString>,
-    /// When `true` (under `DEVMAP_EXP_HYBRID_ENRICH=1`), restrict queries to
+    /// When `true`, restrict queries to
     /// `uninferred_receiver` (priority 0) and `unresolved_member` (priority 1)
     /// sites across the four target languages (TypeScript, Python, Swift, Rust).
     pub selective_hybrid: bool,
@@ -170,7 +170,7 @@ pub const LSP_SERVERS: &[LspServerSpec] = &[
     },
 ];
 
-/// Four-language target server table used under `DEVMAP_EXP_HYBRID_ENRICH=1`,
+/// Four-language target server table for selective hybrid enrichment,
 /// matching the pinned offline servers (`typescript-language-server`,
 /// `pyright-langserver`, `sourcekit-lsp`, `rust-analyzer`).
 pub const HYBRID_LSP_SERVERS: &[LspServerSpec] = &[
@@ -1129,6 +1129,67 @@ fn site_priority(site: &UnresolvedReference) -> Option<u8> {
     site_priority_for(site, false)
 }
 
+/// Returns `true` when a Rust unresolved site sits in a macro-shadowed scope or
+/// under `#[cfg(...)]`-gated imports where `rust-analyzer` (evaluating a single
+/// host configuration and potentially without expanded external/proc macros)
+/// would emit false-positive HIGH-confidence edges that override the syntax
+/// resolver's deliberate abstention.
+fn is_rust_macro_or_cfg_shadowed_site(site: &UnresolvedReference, extraction: &Extraction) -> bool {
+    if extraction.language != "rust" {
+        return false;
+    }
+    if matches!(
+        site.resolution.as_ref(),
+        Resolution::Unresolved { reason } if reason.starts_with("rust_cfg_")
+    ) {
+        return true;
+    }
+    let Some(facts) = extraction.rust_scope_facts.as_ref() else {
+        return false;
+    };
+    // Any cfg-gated import in the file means `rust-analyzer` evaluates only
+    // the active host platform branch rather than platform-agnostic alternatives.
+    if !facts.cfg_spans.is_empty()
+        && extraction.imports.iter().any(|imp| {
+            facts
+                .cfg_spans
+                .iter()
+                .any(|&(start, end)| imp.span.start_byte >= start && imp.span.start_byte < end)
+        })
+    {
+        return true;
+    }
+    let Some(macros) = facts.macros.as_ref() else {
+        return false;
+    };
+    let Some(site_bytes) = site.site else {
+        return false;
+    };
+    // Find the enclosing caller symbol containing `site_bytes`, if any.
+    let caller_span = extraction
+        .symbols
+        .iter()
+        .filter(|sym| {
+            sym.span.start_byte <= site_bytes.start && site_bytes.end <= sym.span.end_byte
+        })
+        .min_by_key(|sym| sym.span.end_byte.saturating_sub(sym.span.start_byte))
+        .map(|sym| (sym.span.start_byte, sym.span.end_byte));
+    if let Some((scope_start, _scope_end)) = caller_span {
+        let preceded_by_macro_call = macros
+            .calls
+            .iter()
+            .any(|call| call.start >= scope_start && call.start < site_bytes.start);
+        let preceded_by_attr_macro = macros
+            .attrs
+            .iter()
+            .any(|attr| attr.start >= scope_start && attr.start < site_bytes.start);
+        if preceded_by_macro_call || preceded_by_attr_macro {
+            return true;
+        }
+    }
+    false
+}
+
 /// Read the current resident set size (RSS) in bytes for `pid`, if supported.
 #[cfg(target_os = "linux")]
 fn process_rss_bytes(pid: u32) -> Option<u64> {
@@ -1361,6 +1422,10 @@ fn enrich_with_servers_configured_with_reuse(
             )
         })
         .collect();
+    let extractions_by_file: BTreeMap<&str, &Extraction> = extractions
+        .iter()
+        .map(|extraction| (extraction.file_path.as_str(), extraction))
+        .collect();
     let lang_by_file: BTreeMap<&str, &str> = extractions
         .iter()
         .map(|extraction| (extraction.file_path.as_str(), extraction.language.as_str()))
@@ -1375,6 +1440,12 @@ fn enrich_with_servers_configured_with_reuse(
             continue;
         }
         if !matches!(site.kind, UnresolvedKind::Call | UnresolvedKind::Reference) {
+            continue;
+        }
+        if extractions_by_file
+            .get(site.source_file.as_str())
+            .is_some_and(|extraction| is_rust_macro_or_cfg_shadowed_site(site, extraction))
+        {
             continue;
         }
         let Some(priority) = site_priority_for(site, config.selective_hybrid) else {
@@ -4620,5 +4691,139 @@ mod polyglot_coverage_tests {
             ),
             "expected lua skipped line in status:\n{status}"
         );
+    }
+
+    #[test]
+    fn rust_macro_and_cfg_shadowed_sites_are_filtered_from_lsp() {
+        use devmap_extract::model::{
+            ExtractedImport, RustAttrMacro, RustMacroCall, RustMacroFacts, RustScopeFacts, Span,
+        };
+
+        let make_site = |reason: &str, start: usize, end: usize| UnresolvedReference {
+            source_file: "src/lib.rs".into(),
+            source_symbol: "src/lib.rs::caller".into(),
+            callee_name: "mk16".into(),
+            kind: UnresolvedKind::Call,
+            resolution: Arc::new(Resolution::Unresolved {
+                reason: reason.into(),
+            }),
+            class: UnresolvedClass::UninferredReceiver,
+            receiver: Some("Dup".into()),
+            site: Some(crate::model::SiteBytes { start, end }),
+        };
+
+        let mut ext: Extraction = serde_json::from_value(json!({
+            "file_path": "src/lib.rs",
+            "language": "rust",
+            "content_hash": 0,
+            "parse_outcome": "Clean",
+            "symbols": [
+                {
+                    "name": "caller",
+                    "qualified_name": "src/lib.rs::caller",
+                    "kind": "Function",
+                    "span": { "start_byte": 0, "end_byte": 120 },
+                    "is_exported": true
+                }
+            ],
+            "imports": [],
+            "calls": []
+        }))
+        .expect("minimal Extraction JSON");
+        ext.rust_scope_facts = Some(RustScopeFacts {
+            scopes: Vec::new(),
+            item_macros: Vec::new(),
+            restricted_visibility: Vec::new(),
+            cfg_spans: Vec::new(),
+            cfg_attr_spans: Vec::new(),
+            macros: Some(RustMacroFacts {
+                facts_version: devmap_extract::model::RUST_MACRO_FACTS_VERSION,
+                calls: Vec::new(),
+                defined: Vec::new(),
+                inert: Vec::new(),
+                attrs: Vec::new(),
+                macro_use: false,
+                extern_crates: Vec::new(),
+                macro_use_mods: Vec::new(),
+                no_std: false,
+                no_implicit_prelude: false,
+            }),
+            method_impls: Vec::new(),
+            absorbed_super_sites: Vec::new(),
+        });
+
+        // Plain Rust call site with no macros or cfg-gated imports is allowed.
+        let clean = make_site("rust_trait_candidates_ambiguous", 50, 60);
+        assert!(!is_rust_macro_or_cfg_shadowed_site(&clean, &ext));
+
+        // Explicit `rust_cfg_*` abstention is filtered.
+        let cfg_site = make_site("rust_cfg_variant_import", 50, 60);
+        assert!(is_rust_macro_or_cfg_shadowed_site(&cfg_site, &ext));
+
+        // Macro call preceding the site in the same caller is filtered.
+        ext.rust_scope_facts
+            .as_mut()
+            .unwrap()
+            .macros
+            .as_mut()
+            .unwrap()
+            .calls
+            .push(RustMacroCall {
+                name: "info".into(),
+                start: 20,
+                declares: Vec::new(),
+                plain_arguments: None,
+            });
+        assert!(is_rust_macro_or_cfg_shadowed_site(&clean, &ext));
+        ext.rust_scope_facts
+            .as_mut()
+            .unwrap()
+            .macros
+            .as_mut()
+            .unwrap()
+            .calls
+            .clear();
+
+        // Attribute macro preceding the site in the same caller is filtered.
+        ext.rust_scope_facts
+            .as_mut()
+            .unwrap()
+            .macros
+            .as_mut()
+            .unwrap()
+            .attrs
+            .push(RustAttrMacro {
+                name: "pm::with_use".into(),
+                start: 25,
+            });
+        assert!(is_rust_macro_or_cfg_shadowed_site(&clean, &ext));
+        ext.rust_scope_facts
+            .as_mut()
+            .unwrap()
+            .macros
+            .as_mut()
+            .unwrap()
+            .attrs
+            .clear();
+
+        // File with cfg-gated imports is filtered.
+        ext.imports.push(ExtractedImport {
+            raw_import: "use crate::p_da::*;".into(),
+            module_specifier: "crate::p_da".into(),
+            imported_names: vec!["*".into()],
+            local_names: vec!["*".into()],
+            alias: None,
+            span: Span {
+                start_byte: 5,
+                end_byte: 25,
+            },
+            path_load: None,
+        });
+        ext.rust_scope_facts
+            .as_mut()
+            .unwrap()
+            .cfg_spans
+            .push((0, 30));
+        assert!(is_rust_macro_or_cfg_shadowed_site(&clean, &ext));
     }
 }

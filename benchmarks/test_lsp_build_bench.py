@@ -48,7 +48,7 @@ class LspBuildBenchTest(unittest.TestCase):
         self.assertEqual(lsp["lsp_edges_total"], 1)
         self.assertEqual(lsp["lsp_precision"], 1.0)
 
-        # Adding a forbidden HIGH edge drops precision.
+        # Adding a forbidden HIGH edge drops precision and records per-edge diagnostics.
         bad_edges = lsp_edges + [
             EdgeRecord("a.rs::caller", "b.rs::forbidden", "Calls", 0.9, "LanguageServer"),
         ]
@@ -56,6 +56,21 @@ class LspBuildBenchTest(unittest.TestCase):
         self.assertEqual(bad["false_positives"], 1)
         self.assertEqual(bad["lsp_false_positives"], 1)
         self.assertLess(bad["lsp_precision"], 1.0)
+        self.assertEqual(
+            bad["false_positive_details"],
+            [
+                {
+                    "source": "a.rs::caller",
+                    "target": "b.rs::forbidden",
+                    "edge_kind": "Calls",
+                    "confidence": 0.9,
+                    "resolution": "LanguageServer",
+                    "rule_kind": "forbid",
+                    "row_id": "r.3",
+                    "is_lsp": True,
+                }
+            ],
+        )
 
     def test_precision_counts_only_high_forbidden_edges(self) -> None:
         def row(row_id: str, target: str, kind: str) -> TruthRow:
@@ -75,11 +90,103 @@ class LspBuildBenchTest(unittest.TestCase):
         self.assertEqual(scored["precision"], 1.0)
         self.assertEqual(scored["false_positives"], 0)
         self.assertEqual(scored["lower_tier_violations"], 1)
+        self.assertEqual(scored["false_positive_details"], [])
+        self.assertEqual(len(scored["lower_tier_violation_details"]), 1)
+        self.assertEqual(scored["lower_tier_violation_details"][0]["rule_kind"], "forbid_any_tier")
 
         scored = score_edges_against_truth(rows, [good, high])
         self.assertEqual(scored["precision"], 0.5)
         self.assertEqual(scored["false_positives"], 1)
         self.assertEqual(scored["lower_tier_violations"], 0)
+        self.assertEqual(len(scored["false_positive_details"]), 1)
+        self.assertEqual(scored["false_positive_details"][0]["rule_kind"], "forbid_any_tier")
+        self.assertEqual(scored["lower_tier_violation_details"], [])
+
+    def test_render_markdown_includes_false_positive_diagnostics(self) -> None:
+        fixture = {
+            "fixture": "rust",
+            "rounds": 1,
+            "baseline": {
+                "median_wall_ms": 100.0,
+                "median_rss_mb": 40.0,
+                "unresolved_ledger_rows": 2,
+                "precision": 1.0,
+                "expected_found": 1,
+                "expected_total": 1,
+                "expected_recall": 1.0,
+                "must_found": 1,
+                "must_total": 1,
+                "must_recall": 1.0,
+                "false_positives": 0,
+                "false_positive_details": [],
+                "judged_high_edges": 1,
+            },
+            "lsp": {
+                "median_wall_ms": 200.0,
+                "median_rss_mb": 80.0,
+                "unresolved_ledger_rows": 1,
+                "precision": 0.5,
+                "expected_found": 1,
+                "expected_total": 1,
+                "expected_recall": 1.0,
+                "must_found": 1,
+                "must_total": 1,
+                "must_recall": 1.0,
+                "false_positives": 1,
+                "false_positive_details": [
+                    {
+                        "source": "a.rs::caller",
+                        "target": "b.rs::forbidden",
+                        "edge_kind": "Calls",
+                        "confidence": 0.9,
+                        "resolution": "LanguageServer",
+                        "rule_kind": "forbid",
+                        "row_id": "r.3",
+                        "is_lsp": True,
+                    }
+                ],
+                "judged_high_edges": 2,
+                "lsp_edges_added": 1,
+                "lsp_sites_resolved": 1,
+                "lsp_sites_left_unresolved": 1,
+                "lsp_edges_judged": 1,
+                "lsp_false_positives": 1,
+                "lsp_precision": 0.0,
+                "servers_ran": 1,
+                "servers_did_not_run": 0,
+                "skipped_languages_count": 0,
+                "did_not_run_total": 0,
+                "servers": [],
+                "skipped_languages": [],
+            },
+            "delta": {
+                "baseline_missed_expected": 0,
+                "newly_resolved_expected_count": 0,
+                "newly_resolved_expected_ids": [],
+                "regressed_expected_ids": [],
+                "unresolved_expected_recall": None,
+                "wall_ms_delta": 100.0,
+                "wall_ratio": 2.0,
+                "rss_mb_delta": 40.0,
+            },
+        }
+        agg = aggregate_results([fixture])
+        summary = {
+            "schema_version": 1,
+            "git_head": "deadbeef",
+            "platform": "linux/x86_64",
+            "rounds": 1,
+            "lsp_timeout_s": 45,
+            "local_servers": {"rust-analyzer": "/usr/bin/rust-analyzer"},
+            "aggregate": agg,
+            "fixtures": [fixture],
+        }
+        md = render_markdown_report(summary)
+        self.assertIn("## False-Positive Edge Diagnostics (HIGH Confidence)", md)
+        self.assertIn("`a.rs::caller`", md)
+        self.assertIn("`b.rs::forbidden`", md)
+        self.assertIn("`LanguageServer`", md)
+        self.assertIn("`forbid`", md)
 
     def test_aggregate_and_render_markdown(self) -> None:
         fixture = {

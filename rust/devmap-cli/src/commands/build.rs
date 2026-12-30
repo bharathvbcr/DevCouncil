@@ -376,8 +376,8 @@ fn run_build(
     // success.
     let path = &cli.root_hint();
     let progress = progress.expect("main supplies a build reporter");
-    let hybrid_enrich = devmap_resolve::scip::hybrid_enrich_enabled();
-    let effective_lsp = *lsp || hybrid_enrich;
+    let hybrid_enrich = false;
+    let effective_lsp = *lsp;
 
     // Route eligible incremental (and daemon-hosted full) builds through a
     // live, schema-compatible `devmap serve` daemon so consecutive builds
@@ -2053,11 +2053,7 @@ fn run_build(
         let mut lsp_report = None;
         let mut lsp_file_enrichments = std::collections::BTreeMap::new();
         if effective_lsp {
-            progress.display.detail(if hybrid_enrich && !*lsp {
-                "selective hybrid enrichment pass (DEVMAP_EXP_HYBRID_ENRICH=1)"
-            } else {
-                "language-server pass (opt-in)"
-            });
+            progress.display.detail("language-server pass (opt-in)");
             // The hybrid pass asks afresh for every file, so nothing is
             // re-applied from the cache and the reused share it reports is zero.
             let applied = if hybrid_enrich {

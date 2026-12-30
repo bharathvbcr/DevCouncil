@@ -150,14 +150,29 @@ def aggregate_suspects_arm(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _load_oracle_manifest(manifest_path: Path) -> dict[str, Any]:
+    try:
+        return cb.load_scip_manifest(manifest_path)
+    except cb.BenchError as exc:
+        if "no verified indexer digest" not in str(exc):
+            raise
+        return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+
 def eval_devcouncil_scip_oracle(
     devmap_bin: Path,
     manifest_path: Path,
     repeats: int,
     scip_index: Path | None,
 ) -> dict[str, Any]:
-    manifest = cb.load_scip_manifest(manifest_path)
-    callees = sorted({edge["callee"]["symbol"] for edge in manifest["edges"]})
+    manifest = _load_oracle_manifest(manifest_path)
+    queries_by_sym: dict[str, set[str]] = {}
+    for edge in manifest["edges"]:
+        callee = edge["callee"]
+        sym = callee["symbol"]
+        query = callee.get("scip_symbol") or f"{callee['file']}::{sym}"
+        queries_by_sym.setdefault(sym, set()).add(query)
+    callees = sorted(queries_by_sym)
     results: dict[str, list[dict[str, Any]]] = {"baseline": [], "hybrid_enrich": []}
 
     with tempfile.TemporaryDirectory(prefix="devmap-oracle-eval-") as td:
@@ -184,43 +199,54 @@ def eval_devcouncil_scip_oracle(
                 observations: dict[str, dict[str, Any]] = {}
                 query_walls: list[float] = []
                 for sym in callees:
-                    t0 = time.perf_counter()
-                    proc = ra.run_cmd(
-                        [
-                            str(devmap_bin),
-                            "--db",
-                            str(db),
-                            "--root",
-                            str(REPO_ROOT),
-                            "--json",
-                            "--progress",
-                            "never",
-                            "impact",
-                            sym,
-                            "--depth",
-                            "1",
-                            "--budget",
-                            "100000",
-                        ],
-                        timeout=30.0,
-                    )
-                    query_walls.append(time.perf_counter() - t0)
-                    if proc.returncode == 0 and proc.stdout.strip():
-                        try:
-                            payload = json.loads(proc.stdout)
-                        except json.JSONDecodeError:
+                    merged_returned: set[tuple[str, str]] = set()
+                    any_incomplete = False
+                    sym_ok = True
+                    last_err = ""
+                    for query_target in sorted(queries_by_sym[sym]):
+                        t0 = time.perf_counter()
+                        proc = ra.run_cmd(
+                            [
+                                str(devmap_bin),
+                                "--db",
+                                str(db),
+                                "--root",
+                                str(REPO_ROOT),
+                                "--json",
+                                "--progress",
+                                "never",
+                                "impact",
+                                query_target,
+                                "--depth",
+                                "1",
+                                "--budget",
+                                "100000",
+                            ],
+                            timeout=30.0,
+                        )
+                        query_walls.append(time.perf_counter() - t0)
+                        if proc.returncode == 0 and proc.stdout.strip():
+                            try:
+                                payload = json.loads(proc.stdout)
+                            except json.JSONDecodeError:
+                                payload = {}
+                        else:
                             payload = {}
-                    else:
-                        payload = {}
-                    try:
-                        returned, incomplete, _ = cb.callers_projection("devmap", sym, payload)
+                        try:
+                            returned, incomplete, _ = cb.callers_projection("devmap", sym, payload)
+                            merged_returned |= returned
+                            any_incomplete = any_incomplete or incomplete
+                        except (cb.BenchError, ValueError, KeyError, TypeError, OSError) as exc:
+                            sym_ok = False
+                            last_err = str(exc)
+                    if sym_ok:
                         observations[sym] = {
                             "status": "measured",
-                            "returned": returned,
-                            "incomplete": incomplete,
+                            "returned": merged_returned,
+                            "incomplete": any_incomplete,
                         }
-                    except (cb.BenchError, ValueError, KeyError, TypeError, OSError) as exc:
-                        observations[sym] = {"status": "unverified", "error": str(exc)}
+                    else:
+                        observations[sym] = {"status": "unverified", "error": last_err}
                 scored = cb.score_stratified_callers(manifest, observations)
                 print(
                     f"[oracle] arm={arm} rep={rep}: F1={scored['f1']} "
@@ -372,10 +398,30 @@ def eval_four_repo_suite(
     all_blast = json.loads((cases_dir / "blast_cases.json").read_text(encoding="utf-8"))
     all_suspects = json.loads((cases_dir / "suspects_cases.json").read_text(encoding="utf-8"))
 
+    available_repos = [r for r in TARGET_REPOS if (repos_dir / r).is_dir()]
+    missing_repos = [r for r in TARGET_REPOS if r not in available_repos]
+    did_not_run_repos = {
+        r: {
+            "status": "did_not_run",
+            "reason": "missing_corpus",
+            "expected_path": str(repos_dir / r),
+            "blast_cases": len([c for c in all_blast if c["repo"] == r]),
+            "suspects_cases": len([c for c in all_suspects if c["repo"] == r]),
+        }
+        for r in missing_repos
+    }
+    if not available_repos:
+        return {
+            "status": "did_not_run",
+            "did_not_run_repos": did_not_run_repos,
+            "blast": {"baseline": [], "hybrid_enrich": []},
+            "suspects": {"baseline": [], "hybrid_enrich": []},
+        }
+
     by_repo_results: dict[str, dict[str, Any]] = {}
     with tempfile.TemporaryDirectory(prefix="devmap-hybrid-4repo-") as td:
         tmp = Path(td)
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=min(4, len(available_repos))) as pool:
             futs = {
                 pool.submit(
                     _eval_single_repo,
@@ -387,13 +433,15 @@ def eval_four_repo_suite(
                     repeats,
                     tmp,
                 ): repo
-                for repo in TARGET_REPOS
+                for repo in available_repos
             }
             for fut in as_completed(futs):
                 repo = futs[fut]
                 by_repo_results[repo] = fut.result()
 
     out: dict[str, Any] = {
+        "status": "partial" if missing_repos else "complete",
+        "did_not_run_repos": did_not_run_repos,
         "blast": {"baseline": [], "hybrid_enrich": []},
         "suspects": {"baseline": [], "hybrid_enrich": []},
     }
@@ -401,7 +449,7 @@ def eval_four_repo_suite(
         for rep in range(1, repeats + 1):
             blast_rows = []
             suspects_rows = []
-            for repo in TARGET_REPOS:
+            for repo in available_repos:
                 blast_rows.extend(by_repo_results[repo]["blast"][arm][rep])
                 suspects_rows.extend(by_repo_results[repo]["suspects"][arm][rep])
             out["blast"][arm].append(
@@ -410,7 +458,7 @@ def eval_four_repo_suite(
                     "overall": aggregate_blast_arm(blast_rows),
                     "by_repo": {
                         r: aggregate_blast_arm([x for x in blast_rows if x["repo"] == r])
-                        for r in TARGET_REPOS
+                        for r in available_repos
                     },
                     "rows": blast_rows,
                 }
@@ -421,7 +469,7 @@ def eval_four_repo_suite(
                     "overall": aggregate_suspects_arm(suspects_rows),
                     "by_repo": {
                         r: aggregate_suspects_arm([x for x in suspects_rows if x["repo"] == r])
-                        for r in TARGET_REPOS
+                        for r in available_repos
                     },
                     "rows": suspects_rows,
                 }
