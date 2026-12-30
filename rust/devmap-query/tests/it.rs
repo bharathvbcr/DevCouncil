@@ -108,6 +108,8 @@ mod git_is_bounded_on_the_artifact_path;
 mod graph_intel_is_emitted;
 mod guide_write_security;
 #[cfg(feature = "parse")]
+mod honesty_contracts_query_reports;
+#[cfg(feature = "parse")]
 mod honesty_envelope_clones_and_trace;
 #[cfg(feature = "parse")]
 mod honesty_envelope_cypher_and_routes;

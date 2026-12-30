@@ -1,5 +1,7 @@
 use crate::cli::Cli;
-use crate::output::{emit_store_answer, open_for_read};
+use crate::output::{
+    emit_honesty_summary, emit_source_freshness, emit_store_answer, open_for_read,
+};
 use dc_regress::{SlicePrOptions, SlicePrReport, UnattributedReason, Unavailable};
 use devmap_query::bounded::{bounded_reason, bounded_text};
 
@@ -59,10 +61,34 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         },
     );
     sanitize_report(&mut report);
+    let store_envelope = devmap_query::HonestyEnvelope::from_store(&store)
+        .with_store_analysis_status(&store)
+        .with_store_pattern_recovered(&store);
     if cli.json {
-        emit_store_answer(cli, &store, serde_json::to_value(&report)?)?;
+        let mut json_envelope = store_envelope;
+        for item in &report.unavailable {
+            if matches!(
+                item,
+                Unavailable::ConeIncomplete { .. }
+                    | Unavailable::ImpactIncomplete { .. }
+                    | Unavailable::AffectedTestsIncomplete { .. }
+            ) {
+                json_envelope.push_caveat(devmap_query::HonestyCaveat::WalkCap {
+                    category: devmap_query::HonestyCategory::DepthLimit,
+                    count: None,
+                    message: item.describe(),
+                });
+            }
+        }
+        let mut value = serde_json::to_value(&report)?;
+        if let Some(map) = value.as_object_mut() {
+            json_envelope.apply_to_json(map);
+        }
+        emit_store_answer(cli, &store, value)?;
     } else {
         emit_slice_pr(&report);
+        emit_honesty_summary(&store_envelope.honesty, cli.verbose);
+        emit_source_freshness(&store_envelope.source_freshness);
     }
     Ok(())
 }
@@ -135,6 +161,20 @@ fn sanitize_report(report: &mut SlicePrReport) {
             | Unavailable::ChangeUnreadable { reason }
             | Unavailable::OwnersUnavailable { reason }
             | Unavailable::BudgetExhausted { reason, .. } => {
+                *reason = bounded_reason(reason);
+            }
+            Unavailable::ConeIncomplete {
+                reason: Some(reason),
+                ..
+            }
+            | Unavailable::ImpactIncomplete {
+                reason: Some(reason),
+                ..
+            }
+            | Unavailable::AffectedTestsIncomplete {
+                reason: Some(reason),
+                ..
+            } => {
                 *reason = bounded_reason(reason);
             }
             _ => {}
