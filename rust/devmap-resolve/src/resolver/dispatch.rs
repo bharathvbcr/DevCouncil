@@ -731,6 +731,13 @@ impl Resolver {
         // where the shared rule sees through a wrapper of Rust or C++ that has
         // the same name.
         let written = Self::swift_generic_head(written).unwrap_or(written);
+        // `x.me()?.m()` reaches here as `x.me()`: the mark is not in the text.
+        // A method that hands back its own type leaves the chain on that type,
+        // and any other optional stays untyped, since `.map` may be meant.
+        let written = match written.strip_suffix('?') {
+            Some(value) if value == base => value,
+            _ => written,
+        };
         let mut nominal = Self::admissible_nominal_type(written)?;
         if nominal == "Self" {
             // `-> Self` is the receiver's own concrete type, whichever
