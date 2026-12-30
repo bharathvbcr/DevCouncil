@@ -525,6 +525,7 @@ fn a_mixed_language_graph_answers_the_same_by_index_and_decoded() {
         "only {by_index} answers were read by index; {} targets",
         targets.len()
     );
+    drop(warm); // Windows does not remove an open file.
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -598,6 +599,7 @@ fn ask_answers_the_same_by_index_and_decoded_in_a_scope_and_at_the_node_cap() {
         "inner_hub".to_string(),
     ]);
     compare_every_way(&db_path, &hub);
+    drop(warm); // Windows does not remove an open file.
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -363,9 +363,17 @@ fn store_lru_shares_caches_across_siblings_and_allocates_fresh_container_on_file
     drop((lease1, lease2));
 
     // Replace the store file on disk (different inode / StoreFileIdentity).
-    let copy_path = db.with_extension("replacement.sqlite");
-    std::fs::copy(&db, &copy_path).unwrap();
-    std::fs::rename(&copy_path, &db).unwrap();
+    // Windows refuses that while a pooled handle holds the file open, and there
+    // the modification time is part of the identity.
+    if cfg!(unix) {
+        let copy_path = db.with_extension("replacement.sqlite");
+        std::fs::copy(&db, &copy_path).unwrap();
+        std::fs::rename(&copy_path, &db).unwrap();
+    } else {
+        let file = std::fs::File::options().write(true).open(&db).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        file.set_modified(later).unwrap();
+    }
 
     let evicted_checkout = cache
         .lock()
