@@ -118,8 +118,31 @@ fn invoked_object_reference<'tree>(node: Node<'tree>) -> Option<(Node<'tree>, No
         // the reference rather than the whole statement, which would otherwise
         // claim the trigger's entire declaration as one call site.
         "create_trigger" => trigger_routine(node).map(|reference| (reference, reference)),
+        // `CALL [schema.]routine(...)` when parsed as an AST call statement.
+        "call_statement" | "call" => {
+            call_statement_routine(node).map(|reference| (reference, node))
+        }
         _ => None,
     }
+}
+
+/// The routine a `CALL [schema.]routine(...)` AST node invokes.
+fn call_statement_routine<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "object_reference" {
+            return Some(child);
+        }
+        if child.kind() == "invocation" {
+            if let Some(reference) = child
+                .named_child(0)
+                .filter(|c| c.kind() == "object_reference")
+            {
+                return Some(reference);
+            }
+        }
+    }
+    None
 }
 
 /// The routine a trigger executes: the `object_reference` whose preceding
@@ -139,4 +162,61 @@ fn trigger_routine<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
         previous_kind = child.kind();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::extract_file;
+
+    #[test]
+    fn extracts_call_statements_schema_qualified_and_uppercase_routine_calls() {
+        let source = "\
+CREATE PROCEDURE refresh_all() LANGUAGE sql AS $$
+  SELECT public.add_one(1);
+  SELECT ADD_ONE(3);
+$$;
+
+CREATE PROCEDURE run_job() LANGUAGE sql AS $$
+  CALL refresh_all();
+  CALL public.refresh_all();
+$$;
+";
+        let ext = extract_file("routines.sql", source);
+        assert!(
+            ext.calls.iter().any(|c| {
+                c.caller_symbol.as_deref() == Some("routines.sql::run_job")
+                    && c.callee_name == "refresh_all"
+                    && c.receiver_expr.is_none()
+            }),
+            "missing bare CALL refresh_all() attributed to run_job: {:?}",
+            ext.calls
+        );
+        assert!(
+            ext.calls.iter().any(|c| {
+                c.caller_symbol.as_deref() == Some("routines.sql::run_job")
+                    && c.callee_name == "refresh_all"
+                    && c.receiver_expr.as_deref() == Some("public")
+            }),
+            "missing schema-qualified CALL public.refresh_all() attributed to run_job: {:?}",
+            ext.calls
+        );
+        assert!(
+            ext.calls.iter().any(|c| {
+                c.caller_symbol.as_deref() == Some("routines.sql::refresh_all")
+                    && c.callee_name == "add_one"
+                    && c.receiver_expr.as_deref() == Some("public")
+            }),
+            "missing public.add_one(1) attributed to refresh_all: {:?}",
+            ext.calls
+        );
+        assert!(
+            ext.calls.iter().any(|c| {
+                c.caller_symbol.as_deref() == Some("routines.sql::refresh_all")
+                    && c.callee_name == "ADD_ONE"
+                    && c.receiver_expr.is_none()
+            }),
+            "missing uppercase ADD_ONE(3) attributed to refresh_all: {:?}",
+            ext.calls
+        );
+    }
 }

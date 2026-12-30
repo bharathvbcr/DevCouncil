@@ -6116,6 +6116,118 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sqlite_trigger_schema_paired_with_clean_sql_keeps_index_ready() {
+        let clean = devmap_extract::extract_file(
+            "sql/clean.sql",
+            "CREATE TABLE clean_items (id INTEGER PRIMARY KEY);\n",
+        );
+        assert_eq!(clean.parse_outcome, ParseOutcome::Clean);
+
+        let trigger_schema = devmap_extract::extract_file(
+            "sql/schema.sql",
+            "\
+CREATE TABLE work_items (
+    id TEXT PRIMARY KEY,
+    body TEXT NOT NULL CHECK(json_valid(body))
+);
+CREATE VIRTUAL TABLE work_items_fts USING fts5(title, description);
+CREATE TRIGGER work_items_insert AFTER INSERT ON work_items BEGIN
+    INSERT INTO work_items_fts(rowid,title,description) VALUES(new.rowid,new.title,new.description);
+END;
+CREATE TRIGGER work_items_update AFTER UPDATE OF body ON work_items
+WHEN old.title IS NOT new.title BEGIN
+    INSERT INTO work_items_fts(rowid,title,description) VALUES(new.rowid,new.title,new.description);
+END;
+",
+        );
+        let verdicts = partial_region_verdicts(&trigger_schema);
+        assert!(
+            verdicts
+                .iter()
+                .all(|(_, verdict)| *verdict != PartialRegionVerdict::Charged),
+            "SQLite trigger schema must have 0 charged partial_parse regions: {verdicts:?}"
+        );
+        let coverage = extraction_coverage(&[clean, trigger_schema]);
+        assert_eq!(
+            coverage.partial_parse_files, 0,
+            "expected 0 charged SQL partial_parse files: {coverage:?}"
+        );
+        assert!(
+            coverage.degraded_reason().is_none(),
+            "pairing a clean SQL file with a SQLite trigger schema must keep index_state ready, got: {:?}",
+            coverage.degraded_reason()
+        );
+    }
+
+    #[test]
+    fn devcouncil_workbench_sql_files_recover_triggers_and_eliminate_charged_gaps() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut extractions = Vec::new();
+        for relative in [
+            "dc-store/src/workbench/attention.sql",
+            "dc-store/src/workbench/automation.sql",
+            "dc-store/src/workbench/decisions.sql",
+            "dc-store/src/workbench/enhancements.sql",
+            "dc-store/src/workbench/notifications.sql",
+            "dc-store/src/workbench/runs.sql",
+            "dc-store/src/workbench/schema.sql",
+            "tools/fanout.sql",
+        ] {
+            let path = root.join(relative);
+            let source = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            extractions.push(devmap_extract::extract_file(relative, &source));
+        }
+
+        let runs = extractions
+            .iter()
+            .find(|e| e.file_path == "dc-store/src/workbench/runs.sql")
+            .unwrap();
+        let schema = extractions
+            .iter()
+            .find(|e| e.file_path == "dc-store/src/workbench/schema.sql")
+            .unwrap();
+
+        assert!(
+            runs.symbols.iter().any(|s| {
+                s.name == "work_run_inputs_immutable" && s.kind == SymbolKind::Function
+            }),
+            "runs.sql must recover work_run_inputs_immutable as Function"
+        );
+        for trigger in ["work_items_insert", "work_items_update"] {
+            assert!(
+                schema
+                    .symbols
+                    .iter()
+                    .any(|s| s.name == trigger && s.kind == SymbolKind::Function),
+                "schema.sql must recover {trigger} as Function"
+            );
+        }
+
+        for ext in [runs, schema] {
+            let verdicts = partial_region_verdicts(ext);
+            assert!(
+                verdicts
+                    .iter()
+                    .all(|(_, v)| *v != PartialRegionVerdict::Charged),
+                "{} must have 0 charged partial_parse regions, got: {verdicts:?}",
+                ext.file_path
+            );
+        }
+
+        let charged_files: Vec<&str> = extractions
+            .iter()
+            .filter(|ext| partial_parse_charged(ext))
+            .map(|ext| ext.file_path.as_str())
+            .collect();
+        assert_eq!(
+            charged_files,
+            vec!["tools/fanout.sql"],
+            "only index-only tools/fanout.sql may remain charged across DevCouncil SQL files"
+        );
+    }
+
     /// The severity read back from a stored reason is what the producer wrote.
     #[test]
     fn partial_parse_severity_reads_the_producers_sentence() {

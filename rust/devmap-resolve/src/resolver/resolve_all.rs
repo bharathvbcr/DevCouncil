@@ -3489,13 +3489,15 @@ impl Resolver {
             // with one class the name occurs once, so the count test
             // passes. A `self.`/`this.` receiver keeps reaching methods,
             // because there the receiver *is* the declaring type.
+            let sql_schema_call = family == LangFamily::Sql && call.receiver_expr.is_some();
             if resolution.is_none()
-                && call
+                && (call
                     .receiver_expr
                     .as_deref()
                     .is_none_or(Self::receiver_is_self)
+                    || sql_schema_call)
             {
-                if call.receiver_expr.is_none() {
+                if call.receiver_expr.is_none() || sql_schema_call {
                     if ext.language != "java" {
                         if let Some(target_symbol) = self
                             .lexical_call_target(
@@ -3505,6 +3507,23 @@ impl Resolver {
                                 call.caller_symbol.as_deref(),
                                 &call.callee_name,
                             )
+                            .or_else(|| {
+                                (family == LangFamily::Sql)
+                                    .then(|| {
+                                        let lower = call.callee_name.to_ascii_lowercase();
+                                        (lower != call.callee_name).then(|| {
+                                            self.lexical_call_target(
+                                                &ext.file_path,
+                                                family,
+                                                &ext.language,
+                                                call.caller_symbol.as_deref(),
+                                                &lower,
+                                            )
+                                        })
+                                    })
+                                    .flatten()
+                                    .flatten()
+                            })
                             .or_else(|| {
                                 // Two declarations of the name in this file,
                                 // in different modules: the scope walk names
@@ -4245,36 +4264,55 @@ impl Resolver {
             if java_bare {
                 resolution = Some(Arc::new(self.java_bare_call_resolution(ext, call)));
             }
+            let sql_schema_call = family == LangFamily::Sql && call.receiver_expr.is_some();
             if resolution.is_none()
-                && call.receiver_expr.is_none()
-                && !self.bare_name_has_other_evidence(
-                    &ext.file_path,
-                    family,
-                    &call.callee_name,
-                    call.caller_symbol.as_deref(),
-                )
+                && (call.receiver_expr.is_none() || sql_schema_call)
+                && (sql_schema_call
+                    || !self.bare_name_has_other_evidence(
+                        &ext.file_path,
+                        family,
+                        &call.callee_name,
+                        call.caller_symbol.as_deref(),
+                    ))
             {
                 let in_type = self.call_is_inside_a_type(
                     &ext.file_path,
                     family,
                     call.caller_symbol.as_deref(),
                 );
-                let candidates = match local_candidates.get(&(call.callee_name.as_str(), in_type)) {
-                    Some(candidates) => Arc::clone(candidates),
-                    None => {
-                        let candidates = self.global_candidates(
+                let mut candidates =
+                    match local_candidates.get(&(call.callee_name.as_str(), in_type)) {
+                        Some(candidates) => Arc::clone(candidates),
+                        None => {
+                            let candidates = self.global_candidates(
+                                global_candidates,
+                                &ext.file_path,
+                                family,
+                                &call.callee_name,
+                                in_type,
+                                limits,
+                            )?;
+                            local_candidates
+                                .insert((&call.callee_name, in_type), Arc::clone(&candidates));
+                            candidates
+                        }
+                    };
+                if family == LangFamily::Sql
+                    && candidates.declarations == 0
+                    && candidates.cap.is_none()
+                {
+                    let lower = call.callee_name.to_ascii_lowercase();
+                    if lower != call.callee_name {
+                        candidates = self.global_candidates(
                             global_candidates,
                             &ext.file_path,
                             family,
-                            &call.callee_name,
+                            &lower,
                             in_type,
                             limits,
                         )?;
-                        local_candidates
-                            .insert((&call.callee_name, in_type), Arc::clone(&candidates));
-                        candidates
                     }
-                };
+                }
                 if let Some(cap) = candidates.cap.as_ref().filter(|cap| !cap.looked_up) {
                     // The lookup itself was skipped: no claim either
                     // way, and the row says why.
