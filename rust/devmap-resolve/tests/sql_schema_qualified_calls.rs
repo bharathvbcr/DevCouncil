@@ -164,3 +164,52 @@ fn a_namesake_that_differs_in_case_leaves_the_call_open() {
         );
     }
 }
+
+fn trigger(name: &str, routine: &str) -> String {
+    format!("CREATE TRIGGER {name} BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION {routine}();\n")
+}
+
+fn trigger_function(name: &str) -> String {
+    format!(
+        "CREATE FUNCTION {name}() RETURNS trigger AS $$ BEGIN RETURN NEW; END; $$ LANGUAGE plpgsql;\n"
+    )
+}
+
+/// A trigger fires on its table. No statement calls one by name, so its name
+/// never takes a call from the function it is named after.
+#[test]
+fn a_trigger_is_never_what_a_call_names() {
+    let function = trigger_function("set_updated_at");
+    for called in ["set_updated_at", "public.set_updated_at", "SET_UPDATED_AT"] {
+        let fires = trigger("set_updated_at", called);
+        assert_eq!(
+            callees(&[("fn.sql", function.as_str()), ("tr.sql", fires.as_str())]),
+            ["tr.sql::set_updated_at -> fn.sql::set_updated_at"],
+            "{called}"
+        );
+        assert_eq!(
+            callees(&[("tr.sql", fires.as_str())]),
+            Vec::<String>::new(),
+            "{called}: a trigger whose function is not indexed calls nothing"
+        );
+    }
+    let stated = trigger_function("public.set_updated_at");
+    let fires = trigger("set_updated_at", "public.set_updated_at");
+    assert_eq!(
+        callees(&[("fn.sql", stated.as_str()), ("tr.sql", fires.as_str())]),
+        ["tr.sql::set_updated_at -> fn.sql::set_updated_at"]
+    );
+    // In one file the trigger has an identity of its own.
+    for source in [format!("{stated}{fires}"), format!("{fires}{stated}")] {
+        assert_eq!(
+            callees(&[("one.sql", source.as_str())]),
+            ["one.sql::trigger.set_updated_at -> one.sql::set_updated_at"]
+        );
+    }
+    // One trigger per table, all of one name, are not candidates either.
+    let other = trigger("touch", "set_updated_at") + &trigger("set_updated_at", "touch_all");
+    assert_eq!(
+        callees(&[("fn.sql", function.as_str()), ("tr.sql", other.as_str())]),
+        ["tr.sql::touch -> fn.sql::set_updated_at"]
+    );
+}

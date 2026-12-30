@@ -670,19 +670,25 @@ impl Resolver {
         }
     }
 
-    /// Every extra index key of `sym`: none unless it is a SQL routine. The one
-    /// statement of them, read by the full index and by the delta updater, so
-    /// the two cannot come to disagree about what a routine is filed under.
+    /// Every extra index key of `sym`: none unless it is a SQL routine, and none
+    /// for a trigger, which a SQL call therefore never reaches. The one statement
+    /// of them, read by the full index and by the delta updater, so the two cannot
+    /// come to disagree about what a routine is filed under.
     pub(super) fn sql_routine_keys(ext: &Extraction, sym: &ExtractedSymbol) -> Vec<String> {
         if sym.kind != SymbolKind::Function
             || LangFamily::from_lang(&ext.language) != LangFamily::Sql
         {
             return Vec::new();
         }
-        let schema = ext
+        let written = ext
             .sql_routine_schemas
             .binary_search_by_key(&sym.span.start_byte, |entry| entry.start_byte)
-            .map_or("", |at| ext.sql_routine_schemas[at].schema.as_str());
+            .ok()
+            .map(|at| &ext.sql_routine_schemas[at]);
+        if written.is_some_and(|entry| entry.is_trigger) {
+            return Vec::new();
+        }
+        let schema = written.map_or("", |entry| entry.schema.as_str());
         vec![
             Self::sql_routine_key(None, Self::sql_unquoted(&sym.name)),
             Self::sql_routine_key(Some(schema), Self::sql_unquoted(&sym.name)),
@@ -779,8 +785,8 @@ impl Resolver {
                     LangFamily::Rust | LangFamily::Python | LangFamily::JsTs
                 ))
             // SQL tables, views, types (`Struct`) and schemas (`Module`) are
-            // never invoked as routines; only `Function` (functions,
-            // procedures, triggers) can be called.
+            // never invoked as routines; only `Function` (functions and
+            // procedures; a trigger has no key a call looks up) can be called.
             || (family == LangFamily::Sql && kind != SymbolKind::Function)
     }
 

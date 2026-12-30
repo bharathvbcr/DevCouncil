@@ -2941,6 +2941,15 @@ mod tests {
             none,
             "a namesake in another case opens the call"
         );
+        // A trigger that takes the name over leaves its caller nothing to bind.
+        let fires =
+            "CREATE TRIGGER add_one BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();\n";
+        for (before, after, want) in [
+            (one.as_str(), fires, none.clone()),
+            (fires, one.as_str(), bound("Add_One")),
+        ] {
+            assert_eq!(sql_delta_matches_cold(before, after, &bare), want);
+        }
         // The schema is a key as well: moving a routine moves its callers.
         let qualified = caller("app.add_one");
         let qualified = [("g.sql", qualified.as_str())];

@@ -316,10 +316,10 @@ use super::*;
 /// library are `Builtin` unless the repository declares them, and more DOM names
 /// are `HostGlobal`. SQL routines bind without regard to letter case and by the
 /// schema a call names; a bare SQL builtin is the builtin in every file, and two
-/// routines that differ only in case leave a call open. The saved resolver
-/// snapshot gains a table. A Go file
-/// reached only through a build-variant call counts as wired. Stored edges,
-/// unresolved rows and dead verdicts of these languages are stale.
+/// routines that differ only in case leave a call open. No SQL call binds to a
+/// trigger. The saved resolver snapshot gains a table. A Go file reached only
+/// through a build-variant call counts as wired. Stored edges, unresolved rows
+/// and dead verdicts of these languages are stale.
 ///
 /// 53 also covers const object fields: a `ReferenceKind::Name` read of a static
 /// key of a module-level `const` object literal or `StyleSheet.create({...})`
